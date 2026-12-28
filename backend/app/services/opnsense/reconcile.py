@@ -55,6 +55,11 @@ from app.services.integration_ownership import (
     refuse_sync_into_trashed_space,
     retire_vanished_subnet,
 )
+from app.services.ipam.mirror_rows import (
+    free_registered_rows,
+    release_bindings_of_replaced,
+    takes_another_mac,
+)
 from app.services.ipam.utilization import counts_toward_utilization
 from app.services.lock_order import claim_mirror_subnets
 from app.services.opnsense.client import (
@@ -598,12 +603,14 @@ async def _apply_addresses(
                 summary.addresses_updated += 1
             else:
                 gone.append(row)
-                summary.addresses_deleted += 1
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
-    for row in gone:
+    # #6952 — a row a registry entry names is freed, not deleted.
+    for row in await free_registered_rows(db, gone, summary.warnings):
         await db.delete(row)
+        summary.addresses_deleted += 1
 
+    replaced: list[IPAddress] = []
     for addr, d in desired_map.items():
         # A row at this address is owned by another firewall / integration
         # — don't try to create a duplicate (would violate the unique
@@ -630,6 +637,8 @@ async def _apply_addresses(
                 row.subnet_id = subnet.id
                 changed = True
             if row.user_modified_at is None:
+                if takes_another_mac(row, d.mac):
+                    replaced.append(row)
                 if row.status != d.status:
                     row.status = d.status
                     changed = True
@@ -664,6 +673,7 @@ async def _apply_addresses(
             dirty_subnets.add(subnet.id)
             summary.addresses_created += 1
 
+    await release_bindings_of_replaced(db, replaced)
     if dirty_subnets:
         await db.flush()
         for subnet_id in dirty_subnets:

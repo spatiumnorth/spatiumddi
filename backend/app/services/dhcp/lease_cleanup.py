@@ -43,7 +43,7 @@ from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dns.record_ops import purge_trashed_address_records
-from app.services.e911.address_bindings import keep_row_if_bound
+from app.services.e911.address_bindings import keep_row_if_registered
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP_FKS
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
@@ -413,8 +413,9 @@ async def purge_lease(
                         error=str(exc),
                     )
             await purge_trashed_address_records(db, [mirror.id])  # #3186
-            # An address an E911 binding names stays (#3899), as a free row.
-            if not await keep_row_if_bound(db, mirror):
+            # An address a binding or a registry entry names stays (#3899, #6952),
+            # as a free row.
+            if not await keep_row_if_registered(db, mirror):
                 await db.delete(mirror)
             mirror_removed = True
             if touched_subnets is not None:
@@ -904,7 +905,9 @@ async def sweep_orphaned_lease_mirrors(db: AsyncSession, *, limit: int = 500) ->
                     ip=str(row.address),
                     error=str(exc),
                 )
-        await db.delete(row)
+        # A registry entry keeps the row, as a free address (#6952).
+        if not await keep_row_if_registered(db, row):
+            await db.delete(row)
     # #3345 — the freed mirrors no longer count toward their subnets.
     await recount_subnets_and_blocks(db, {row.subnet_id for row in rows})
     return len(rows)

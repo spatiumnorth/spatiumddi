@@ -50,7 +50,7 @@ from app.services.dns.record_ops import purge_trashed_address_records
 # The subnet resolvers now live in services/dhcp/lease_cleanup.py (so a service no
 # longer imports *up* from a task — servers.py:delete_lease used to); the sweep
 # imports them back here.
-from app.services.e911.address_bindings import keep_row_if_bound
+from app.services.e911.address_bindings import keep_row_if_registered
 from app.services.feature_modules import is_module_enabled
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import (
@@ -392,8 +392,8 @@ async def _expire_batch(
                         error=str(exc),
                     )
             await purge_trashed_address_records(db, [row.id])  # #3186
-            # An address an E911 binding names stays (#3899), as a free row.
-            if not await keep_row_if_bound(db, row):
+            # An address a binding or a device names stays (#3899, #6952), free.
+            if not await keep_row_if_registered(db, row):
                 await db.delete(row)
             touched_subnets.add(row.subnet_id)
             freed_addresses.append(str(row.address))

@@ -50,6 +50,11 @@ from app.services.integration_ownership import (
     owned_addresses_in_space,
     retire_vanished_subnet,
 )
+from app.services.ipam.mirror_rows import (
+    free_registered_rows,
+    release_bindings_of_replaced,
+    takes_another_mac,
+)
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import claim_mirror_subnets
@@ -592,7 +597,8 @@ async def apply_addresses(
     summary: MirrorSummary,
 ) -> None:
     """Mirror DHCP leases / fixed reservations / clients as owner-owned IP rows.
-    Un-claims (rather than deletes) a row an operator has since edited."""
+    Un-claims (rather than deletes) a row an operator has since edited, and
+    frees (rather than deletes) one a registry entry names (#6952)."""
     subnets = list(
         (await db.execute(select(Subnet).where(Subnet.space_id == space_id))).scalars().all()
     )
@@ -617,11 +623,11 @@ async def apply_addresses(
                 summary.addresses_updated += 1
             else:
                 gone.append(row)
-                summary.addresses_deleted += 1
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
-    for row in gone:
+    for row in await free_registered_rows(db, gone, summary.warnings):
         await db.delete(row)
+        summary.addresses_deleted += 1
 
     # Rows at a desired address that this target does not own: the subnet's
     # reserved gateway row (#3347), an operator's row, another integration's.
@@ -638,6 +644,7 @@ async def apply_addresses(
         )
         foreign_at = {(sid, str(a)) for sid, a in held.all()}
 
+    replaced: list[IPAddress] = []
     for addr, ma in desired.items():
         subnet = _find_subnet_for_ip(subnets, addr)
         if subnet is None:
@@ -667,6 +674,11 @@ async def apply_addresses(
             summary.addresses_created += 1
         elif row.user_modified_at is None:
             changed = False
+            if takes_another_mac(row, ma.mac):
+                replaced.append(row)
+            # A row freed above, and reported again.
+            if row.status == "available" and row.static_assignment_id is None:
+                row.auto_from_lease = ma.auto_from_lease
             if row.status != ma.status:
                 row.status, changed = ma.status, True
             if (row.hostname or "") != (ma.hostname or ""):
@@ -679,6 +691,7 @@ async def apply_addresses(
                 dirty.add(subnet.id)
                 summary.addresses_updated += 1
 
+    await release_bindings_of_replaced(db, replaced)
     if dirty:
         await recount_subnets_and_blocks(db, dirty)
 
