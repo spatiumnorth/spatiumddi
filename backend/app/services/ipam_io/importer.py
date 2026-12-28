@@ -80,7 +80,7 @@ from app.services.lock_order import (
     lock_zones_for_addresses,
     require_live_target,
 )
-from app.services.tenancy import find_space_by_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -1357,6 +1357,44 @@ def _fqdn_zone(
     return zone_id, None
 
 
+async def _other_tenant_name(
+    db: AsyncSession,
+    subnet: Subnet,
+    fields: dict[str, Any],
+    existing_ip: IPAddress | None,
+    row_zone_id: uuid.UUID | None,
+) -> str | None:
+    """The refusal for a tenant user's row that would publish a name another
+    tenant holds, or None. The rule of ``POST /ipam/addresses``, so it is asked
+    before the row writes anything."""
+    from app.api.v1.ipam.router import _resolve_effective_zone, other_tenant_name_refusal
+    from app.services.dns.sync_check import (
+        NO_DNS_STATUSES,
+        address_own_forward_zone_id,
+        forward_zone_ids_in_order,
+    )
+
+    if session_scope(db) is None:
+        return None
+    hostname = fields.get("hostname") or (existing_ip.hostname if existing_ip else None)
+    ip_status = fields.get("status") or (existing_ip.status if existing_ip else None)
+    # An ``orphan`` row publishes nothing now but holds its name for Restore.
+    if not hostname or (ip_status in NO_DNS_STATUSES and ip_status != "orphan"):
+        return None
+    zone_id = row_zone_id
+    extras: list[str] = []
+    if existing_ip is not None:
+        # An overwrite publishes a name it is given, or one of a row that held none.
+        if "hostname" not in fields and existing_ip.status not in ("orphan", "available"):
+            return None
+        zone_id = await address_own_forward_zone_id(db, existing_ip)
+        extras = existing_ip.extra_zone_ids or []
+    zone_id = zone_id or await _resolve_effective_zone(db, subnet)
+    return await other_tenant_name_refusal(
+        db, hostname, forward_zone_ids_in_order(zone_id, extras), ip=existing_ip
+    )
+
+
 async def preview_address_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -1543,7 +1581,9 @@ async def preview_address_import(
                     DiffRow(kind="address", action="error", network=canonical, reason=boundary)
                 )
                 continue
-            _, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            row_zone_id, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            if zone_err is None:
+                zone_err = await _other_tenant_name(db, subnet, fields, None, row_zone_id)
             if zone_err is not None:
                 preview.errors.append(
                     DiffRow(kind="address", action="error", network=canonical, reason=zone_err)
@@ -1571,6 +1611,12 @@ async def preview_address_import(
         }
         diff_details = {"old": old, "new": fields}
         if strategy == "overwrite":
+            taken = await _other_tenant_name(db, subnet, fields, existing_ip, None)
+            if taken is not None:
+                preview.errors.append(
+                    DiffRow(kind="address", action="error", network=canonical, reason=taken)
+                )
+                continue
             diff_details.update(await _dhcp_flag(canonical, fields, existing_ip))
             diff_details.update(_dns_flag(fields, existing_ip))
         if strategy == "overwrite":
@@ -1832,6 +1878,10 @@ async def commit_address_import(
                 result_obj.skipped += 1
                 continue
             if strategy == "overwrite":
+                taken = await _other_tenant_name(db, subnet, fields, existing_ip, None)
+                if taken is not None:
+                    result_obj.errors.append(f"{canonical}: {taken}")
+                    continue
                 old_snapshot = {
                     "hostname": existing_ip.hostname,
                     "status": existing_ip.status,
@@ -1973,6 +2023,8 @@ async def commit_address_import(
             result_obj.errors.append(boundary)
             continue
         row_zone_id, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+        if zone_err is None:
+            zone_err = await _other_tenant_name(db, subnet, fields, None, row_zone_id)
         if zone_err is not None:
             result_obj.errors.append(f"{canonical}: {zone_err}")
             continue

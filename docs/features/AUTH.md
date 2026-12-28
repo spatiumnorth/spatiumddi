@@ -1216,6 +1216,9 @@ combine and what is deliberately out of scope in phase 1: DNS zones and records,
 and leases, audit history, alerts, dashboards and reports per tenant, a Tenant Admin role,
 per-tenant quotas and webhooks, and rules for server groups shared between tenants.
 
+Give each tenant its own DNS zone: on a zone two tenants share, a tenant user is refused a
+host name the other tenant holds there.
+
 ## Open items
 
 - **SCIM provisioning** — not planned for Phase 1.

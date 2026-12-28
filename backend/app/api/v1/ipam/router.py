@@ -25,7 +25,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
+from sqlalchemy import String, and_, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
@@ -216,7 +216,7 @@ from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
 from app.services.search.schemas import shape_of
 from app.services.tags import apply_tag_filter
-from app.services.tenancy import session_scope
+from app.services.tenancy import every_tenant, session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -1129,6 +1129,82 @@ def _host_records_named(zone_id: uuid.UUID, names: list[str]) -> tuple[Any, ...]
         DNSRecord.auto_generated.is_(True),
         DNSRecord.ip_alias.is_(False),
     )
+
+
+async def _names_of_other_tenants(
+    db: AsyncSession, names: Collection[str], zone_ids: Collection[uuid.UUID]
+) -> set[tuple[str, uuid.UUID]]:
+    """``(lower-cased name, zone id)`` pairs of ``names`` in ``zone_ids`` that an
+    address of another tenant holds, in IPAM or by a record in DNS. Empty for a
+    caller with no tenant scope.
+
+    DNS zones are shared between tenants and a tenant user's reads are narrowed
+    to their own, so this reads every tenant's rows. Nothing it finds may be
+    told to the caller beyond that the name is in use.
+    """
+    scope = session_scope(db)
+    wanted = {n.strip().lower() for n in names if n and n != "gateway"}  # never published
+    if scope is None or not wanted or not zone_ids:
+        return set()
+    others = and_(IPSpace.tenant_id.is_not(None), IPSpace.tenant_id.not_in(list(scope)))
+    in_ipam = (
+        select(func.lower(IPAddress.hostname), IPAddress.forward_zone_id)
+        .join(Subnet, Subnet.id == IPAddress.subnet_id)
+        .join(IPSpace, IPSpace.id == Subnet.space_id)
+        .where(
+            others,
+            func.lower(IPAddress.hostname).in_(wanted),
+            IPAddress.forward_zone_id.in_(zone_ids),
+            holds_address(),
+        )
+    )
+    in_dns = (
+        select(func.lower(DNSRecord.name), DNSRecord.zone_id)
+        .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+        .join(Subnet, Subnet.id == IPAddress.subnet_id)
+        .join(IPSpace, IPSpace.id == Subnet.space_id)
+        .where(
+            others,
+            func.lower(DNSRecord.name).in_(wanted),
+            DNSRecord.zone_id.in_(zone_ids),
+            DNSRecord.record_type.in_(["A", "AAAA", "CNAME"]),
+        )
+    )
+    found: set[tuple[str, uuid.UUID]] = set()
+    with every_tenant(db):
+        for query in (in_ipam, in_dns):
+            found |= {(name, zone_id) for name, zone_id in (await db.execute(query)).all()}
+    return found
+
+
+async def other_tenant_name_refusal(
+    db: AsyncSession,
+    hostname: str | None,
+    zone_ids: Collection[uuid.UUID],
+    *,
+    ip: IPAddress | None = None,
+) -> str | None:
+    """Why a tenant user may not publish ``hostname`` into ``zone_ids``, or
+    None. ``force`` does not lift it, and the words name no tenant, address,
+    subnet or owner. A zone ``ip`` already has a host record in at that name is
+    not asked about, so a row that shares a name stays editable."""
+    if session_scope(db) is None or not hostname:
+        return None
+    zones = set(zone_ids)
+    if ip is not None and zones:
+        zones -= set(
+            await db.scalars(
+                select(DNSRecord.zone_id).where(
+                    DNSRecord.ip_address_id == ip.id,
+                    DNSRecord.ip_alias.is_(False),
+                    DNSRecord.record_type.in_(["A", "AAAA"]),
+                    func.lower(DNSRecord.name) == hostname.strip().lower(),
+                )
+            )
+        )
+    if not await _names_of_other_tenants(db, [hostname], zones):
+        return None
+    return f"The name {hostname.strip()} is already in use."
 
 
 async def _check_ip_collisions(
@@ -12236,6 +12312,11 @@ async def create_address(
     )
     if body.hostname and not no_dns:
         await _assert_alias_names_fit(db, body.aliases, effective_zone)
+        taken = await other_tenant_name_refusal(
+            db, body.hostname, forward_zone_ids_in_order(effective_zone, body.extra_zone_ids)
+        )
+        if taken is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, taken)
     if not body.force:
         warnings = await address_create_warnings(
             db,
@@ -12767,6 +12848,29 @@ async def update_address(
     brought_back = old_status == "orphan" and body.status not in (None, "orphan")
     new_name = body.hostname if "hostname" in touched else ip.hostname
     zone_cleared_now = "dns_zone_id" in touched and not body.dns_zone_id
+    # A tenant user's edit that publishes a name somewhere new: a new name, zone
+    # or additional zone, or a row that held no name (orphan, released) again.
+    if (
+        session_scope(db) is not None
+        and new_name
+        and not zone_cleared_now
+        and (
+            hostname_or_zone_touched
+            or extra_zones_touched
+            or (old_status in ("orphan", "available") and body.status not in (None, old_status))
+        )
+    ):
+        zone_of = uuid.UUID(body.dns_zone_id) if body.dns_zone_id else ip.forward_zone_id
+        if zone_of is None:
+            name_subnet = await db.get(Subnet, ip.subnet_id)
+            if name_subnet is not None:
+                zone_of = await _resolve_effective_zone(db, name_subnet)
+        extras = body.extra_zone_ids if "extra_zone_ids" in touched else ip.extra_zone_ids
+        taken = await other_tenant_name_refusal(
+            db, new_name, forward_zone_ids_in_order(zone_of, extras), ip=ip
+        )
+        if taken is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, taken)
     if (
         new_name
         and not zone_cleared_now
@@ -13906,6 +14010,10 @@ async def _build_bulk_allocate_candidates(
             )
         )
         taken_hosts = {h.lower() for (h,) in rows.all() if h}
+        # A tenant user takes no name another tenant holds in the shared zone.
+        taken_hosts |= {
+            name for name, _ in await _names_of_other_tenants(db, host_set, [effective_zone])
+        }
         # #6143 — nor is one another address's record still answers free.
         answering: dict[str, set[str]] = {}
         for rec_name, rec_address in (
@@ -14387,6 +14495,11 @@ async def allocate_next_ip(
     )
     if body.hostname and not no_dns:
         await _assert_alias_names_fit(db, body.aliases, effective_zone)
+        taken = await other_tenant_name_refusal(
+            db, body.hostname, forward_zone_ids_in_order(effective_zone, body.extra_zone_ids)
+        )
+        if taken is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, taken)
         held = await hostname_cname_refusal(
             db,
             subnet,
@@ -15552,6 +15665,13 @@ async def bulk_edit_addresses(
                     "Not in an address set you can edit, and no write permission on its subnet."
                 )
                 continue
+
+            if new_zone_id is not None and new_zone_id != ip.forward_zone_id:
+                taken = await other_tenant_name_refusal(db, ip.hostname, [new_zone_id], ip=ip)
+                if taken is not None:
+                    skipped.append(ip.id)
+                    skipped_reasons[str(ip.id)] = taken
+                    continue
 
             was = address_state(ip)
             old: dict[str, Any] = {}
