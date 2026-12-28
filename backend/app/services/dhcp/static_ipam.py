@@ -70,18 +70,13 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSZone
-from app.models.ipam import (
-    IP_STATUSES_INTEGRATION_OWNED,
-    IPAddress,
-    IpMacHistory,
-    Subnet,
-)
+from app.models.ipam import IPAddress, IpMacHistory, Subnet
 from app.services.dhcp.ipam_mirror import (
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import _load_subnet_cache, _resolve_lease_subnet_id
-from app.services.dhcp.normalize import canonical_duid, norm_ip
+from app.services.dhcp.normalize import canonical_duid, norm_ip, norm_mac
 from app.services.dhcp.static_conflicts import resolve_static_identity, same_host
 from app.services.dhcp.sync_notes import (
     AddressState,
@@ -94,7 +89,7 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
-from app.services.integration_ownership import owning_integration
+from app.services.integration_ownership import MIRROR_STATUSES, owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
@@ -1044,12 +1039,22 @@ def _record_late(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     # The mirror publishes no records of its own on the row. ``same_device`` off:
     # these are the source's values, which a later save of the reservation must
     # not replace with its own, however much the two hosts look alike (#6934).
-    return {
+    record = {
         **_row_before(row, st),
         "published": False,
         "forward_zone_id": None,
         "same_device": False,
     }
+    # Most mirrors rewrite no ``fqdn``, and some no MAC: what still is the
+    # reservation's there goes with it (#6908). A mirror that does write them
+    # does so again at its next sync.
+    if (row.fqdn or "").split(".")[0].lower() != (row.hostname or "").split(".")[0].lower():
+        record["fqdn"] = None
+    if norm_mac(str(row.mac_address or "")) == norm_mac(str(st.mac_address or "")):
+        record["mac_address"] = None
+    if (row.duid or "").lower() == (st.duid or "").lower():
+        record["duid"] = None
+    return record
 
 
 def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
@@ -1107,15 +1112,16 @@ def _state_to_give_back(
     address = norm_ip(str(row.address))
     gateway = _is_gateway(subnet, address)
     before = _taken_over(st)
-    # #6870 — a mirrored row whose source went while it was reserved has
-    # nothing to go back to: the sync would have deleted it.
-    if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
-        before = None
-    # #6908 — nor has one somebody edited meanwhile: what they wrote stays on the
-    # row, and the host that is gone does not come back with it. ``dhcp`` is a
-    # lease's status too, and those rows have no integration.
-    gone = IP_STATUSES_INTEGRATION_OWNED - {"dhcp"}
-    if before is not None and before.get("status") in gone and owning_integration(row) is None:
+    # #6870 — a mirrored row whose source went while it was reserved has nothing
+    # to go back to: the sync would have deleted it. Text somebody typed on it
+    # meanwhile stays, the host that is gone does not come back with it (#6908).
+    # The takeover locks only a row that nobody else had; one a person had
+    # locked before has a mirror's status to show that its host has gone.
+    if (
+        before is not None
+        and owning_integration(row) is None
+        and (before.get(_LOCKED_AT_KEY) or before.get("status") in MIRROR_STATUSES)
+    ):
         before = None
     if before is not None and before.get(_NOT_RECORDED_KEY):
         before = None

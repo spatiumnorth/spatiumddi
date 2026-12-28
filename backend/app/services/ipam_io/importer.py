@@ -59,7 +59,11 @@ from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
 )
 from app.services.ipam.holds import hold_overlap_detail
-from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.ipam.operator_edit import (
+    edit_snapshot,
+    freed_while_mirrored,
+    stamp_operator_edit,
+)
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -1868,7 +1872,11 @@ async def commit_address_import(
                         resource_id=str(existing_ip.id),
                         resource_display=f"{canonical} ({existing_ip.hostname or ''})",
                         old_value=old_snapshot,
-                        new_value={**fields, "import": True},
+                        new_value={
+                            **fields,
+                            **freed_while_mirrored(existing_ip, str(old_snapshot["status"])),
+                            "import": True,
+                        },
                         result="success",
                     )
                 )

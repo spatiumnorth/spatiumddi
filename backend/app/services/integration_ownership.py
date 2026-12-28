@@ -44,7 +44,13 @@ from sqlalchemy.orm import Session, SessionTransaction, aliased
 
 from app.db import exists_including_deleted
 from app.models.audit import AuditLog
-from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.ipam import (
+    IP_STATUSES_INTEGRATION_OWNED,
+    IPAddress,
+    IPBlock,
+    IPSpace,
+    Subnet,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -66,6 +72,14 @@ INTEGRATION_OWNERSHIP: dict[str, str] = {
 }
 
 INTEGRATION_OWNERSHIP_FKS: frozenset[str] = frozenset(INTEGRATION_OWNERSHIP)
+
+# The address statuses that only a mirror writes. Not ``dhcp`` (a lease's, and a
+# person may set it) nor ``discovered`` (the discovery sweep's). A mirror also
+# writes ``reserved``, which says nothing about who did.
+MIRROR_STATUSES: frozenset[str] = (IP_STATUSES_INTEGRATION_OWNED - {"dhcp", "discovered"}) | {
+    "unifi-client",
+    "kubernetes-pod",
+}
 
 # #2577 — the audit action of the row ``release_outside_space`` writes for each
 # release, one per target per sync that released anything. #3532: also the row

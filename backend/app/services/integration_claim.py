@@ -42,15 +42,18 @@ from typing import Any
 from sqlalchemy import String, Text, and_, cast, exists, not_, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.audit import AuditLog
-from app.models.ipam import IP_STATUSES_INTEGRATION_OWNED, IPAddress
+from app.models.ipam import IPAddress
 from app.services.dhcp.normalize import norm_mac
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP,
+    MIRROR_STATUSES,
     address_registry_ref,
     defer_audit,
 )
+from app.services.ipam.operator_edit import FREED_WHILE_MIRRORED
 
 # Custom-field keys a mirror writes itself (``row.custom_fields``), so they are
 # not a person's. The first key of each is on every row the mirror wrote.
@@ -146,22 +149,34 @@ def _audit_of(row: IPAddress) -> list[Any]:
 
 async def _person_set_available(db: AsyncSession, row: IPAddress) -> bool:
     """Did a person make this row ``available`` while a mirror had a host on it?
+
     Freeing an address before its host came is not that choice, nor is releasing
     a DHCP reservation, which writes ``static_dhcp`` → ``available`` under the
-    user who did it."""
-    old = AuditLog.old_value["status"].astext
-    return bool(
-        await db.scalar(
-            select(
-                exists().where(
-                    *_audit_of(row),
-                    AuditLog.user_id.is_not(None),
-                    AuditLog.new_value["status"].astext == "available",
-                    old.in_(IP_STATUSES_INTEGRATION_OWNED),
-                )
-            )
-        )
+    user who did it. An edit says so itself (``freed_while_mirrored``). One from
+    an earlier build does not; there the row counts as mirrored when that edit
+    or an earlier one replaced a status only a mirror writes. A row the mirror
+    itself had written as ``reserved`` cannot be told that way.
+    """
+    earlier = aliased(AuditLog)
+    mirrored = exists().where(
+        earlier.resource_type == AuditLog.resource_type,
+        earlier.resource_id == AuditLog.resource_id,
+        earlier.seq <= AuditLog.seq,
+        earlier.old_value["status"].astext.in_(MIRROR_STATUSES),
     )
+    choice = exists().where(
+        *_audit_of(row),
+        AuditLog.user_id.is_not(None),
+        or_(
+            AuditLog.new_value.has_key(FREED_WHILE_MIRRORED),
+            and_(
+                AuditLog.new_value["status"].astext == "available",
+                AuditLog.old_value["status"].astext.not_in(("available", "static_dhcp")),
+                mirrored,
+            ),
+        ),
+    )
+    return bool(await db.scalar(select(choice)))
 
 
 def _identity(hostname: Any, mac: Any, duid: Any) -> tuple[str, str, str]:
