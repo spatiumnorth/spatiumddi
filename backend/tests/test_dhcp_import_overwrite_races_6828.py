@@ -20,14 +20,17 @@ from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.api.v1.dhcp import statics as statics_api
 from app.api.v1.ipam import router as ipam_router
 from app.config import settings
 from app.db import get_db
 from app.main import app
 from app.models.auth import User
 from app.models.dhcp import DHCPPool, DHCPStaticAssignment
+from app.models.ipam import IPAddress
 from app.services.ai import operations as ops
 from app.services.dhcp_import import commit as commit_mod
+from app.services.lock_order import lock_scope_gates
 from tests.test_dhcp_import_long_run_6152 import (
     BASE,
     _body,
@@ -333,6 +336,108 @@ async def test_an_add_that_waits_on_the_import_is_told_so(
     assert "A DHCP import is running" in blocked.json()["detail"]
     gate.release.set()
     await _ended(client, env, run["run_id"])
+
+
+# ── A create or edit beside a delete of the scope ───────────────────────────
+
+
+@pytest.mark.parametrize("delete", ["scope", "subnet"])
+@pytest.mark.parametrize("write", ["create", "edit"])
+async def test_a_reservation_write_beside_a_delete_does_not_deadlock(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    own_sessions: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    write: str,
+    delete: str,
+) -> None:
+    """The delete takes the scope row, then address rows; the write the other
+    way round (its foreign key takes the scope)."""
+    env = await _setup(client, db_session)
+    # A lease's mirror, which a subnet delete locks with the scope row.
+    db_session.add(
+        IPAddress(
+            subnet_id=env["subnet"],
+            address=ADDED,
+            status="dhcp",
+            mac_address="02:00:00:00:07:09",
+            auto_from_lease=True,
+        )
+    )
+    await db_session.commit()
+    path = (
+        f"/api/v1/dhcp/scopes/{env['scope']}"
+        if delete == "scope"
+        else f"/api/v1/ipam/subnets/{env['subnet']}?force=true"
+    )
+    deletes: list[asyncio.Task[Any]] = []
+    real = statics_api.lock_reservation_rows
+
+    async def between(db: AsyncSession, *args: Any) -> None:
+        await real(db, *args)
+        deletes.append(asyncio.ensure_future(client.delete(path, headers=env["h"])))
+        await _done_or_waiting_on(db, deletes[0])
+
+    monkeypatch.setattr(statics_api, "lock_reservation_rows", between)
+
+    if write == "create":
+        r = await client.post(
+            f"/api/v1/dhcp/scopes/{env['scope']}/statics",
+            headers=env["h"],
+            json={"ip_address": ADDED, "mac_address": "02:00:00:00:07:09", "force": True},
+        )
+        assert r.status_code == 201, r.text
+    else:
+        r = await client.put(
+            f"/api/v1/dhcp/statics/{env['old']}", headers=env["h"], json={"hostname": "renamed"}
+        )
+        assert r.status_code == 200, r.text
+
+    gone = await deletes[0]
+    assert gone.status_code == 204, gone.text
+
+
+@pytest.mark.parametrize("surface", ["rest", "operation"])
+async def test_a_create_that_waited_out_a_delete_of_its_scope_is_refused(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    own_sessions: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    surface: str,
+) -> None:
+    env = await _setup(client, db_session)
+    async with own_sessions() as other:
+        await lock_scope_gates(other, [uuid.UUID(env["scope"])], exclusive=True)
+
+        async def create() -> str:
+            if surface == "rest":
+                made = await client.post(
+                    f"/api/v1/dhcp/scopes/{env['scope']}/statics",
+                    headers=env["h"],
+                    json={"ip_address": ADDED, "mac_address": "02:00:00:00:07:09"},
+                )
+                return f"{made.status_code} {made.text}"
+            async with own_sessions() as db:
+                user = await db.scalar(select(User))
+                args = ops.CreateDHCPStaticArgs(
+                    scope_id=env["scope"], ip_address=ADDED, mac_address="02:00:00:00:07:09"
+                )
+                try:
+                    await ops._apply_create_dhcp_static(db, user, args)
+                except ValueError as exc:
+                    return f"refused {exc}"
+                return "made"
+
+        task = asyncio.ensure_future(create())
+        await _done_or_waiting_on(other, task)
+        await other.execute(
+            text("UPDATE dhcp_scope SET deleted_at = now() WHERE id = :s"),
+            {"s": uuid.UUID(env["scope"])},
+        )
+        await other.commit()
+
+    outcome = await task
+    assert outcome.startswith(("404", "refused")) and "not found" in outcome, outcome
 
 
 # ── A best-effort DNS step lets a broken transaction out ────────────────────

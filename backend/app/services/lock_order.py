@@ -103,7 +103,8 @@ holds the audit-chain lock and then recounts that row: without the gate each
 could wait on the other (#6448).
 
 A scope's **gate** (#3748, :func:`lock_scope_gates`) sits beside it at step 0,
-ahead of the zone gate: shared for a lease-events batch, exclusive for every
+ahead of the zone gate: shared for a lease-events batch and for a create or edit
+of a reservation, exclusive for every
 delete that takes scope rows ``FOR UPDATE`` or deletes them — the scope delete,
 and the subnet, block and space deletes, for every live scope their cascade
 reaches (soft: before ``_lock_scope_batch_rows``; a permanent subnet delete:
@@ -126,7 +127,9 @@ and before the zones: an edit takes the addresses, then the reservation, before
 it writes it (#6828), and an import's Overwrite takes the addresses, then every
 reservation it replaces, ``FOR UPDATE``, and deletes only those, so one added
 while it runs is kept (#6829). A create takes the row at its address before it
-inserts the reservation.
+inserts the reservation. Both take the scope's gate shared first
+(``hold_scope_for_reservation``): a delete of the scope takes the scope row
+before the address rows, and the insert's foreign key takes it after them.
 
 A scope row (``dhcp_scope``) sits between steps 1 and 2 for the lease writers
 that must not write into a scope in the Trash and the delete that puts it there

@@ -110,6 +110,7 @@ __all__ = [
     "detach_ipam_for_static",
     "exchange_mirror_rows",
     "live_reservations_at",
+    "hold_scope_for_reservation",
     "lock_reservation_rows",
     "lock_static_rows",
     "plan_scope_overwrite",
@@ -2265,6 +2266,19 @@ class PlannedRow:
     other: tuple[DHCPScope, DHCPStaticAssignment] | None = None
     back: dict[str, Any] | None = None
     record: dict[str, Any] | None = None
+
+
+async def hold_scope_for_reservation(db: AsyncSession, scope_id: uuid.UUID) -> bool:
+    """For a request that writes a reservation of ``scope_id``, before its first
+    row lock: the scope's gate, shared, and whether the scope is still live.
+
+    Such a write locks address rows and only then, by its foreign key, the scope
+    row. A delete of the scope, its subnet or block takes them the other way
+    round, so the two wait on each other at the gate, holding nothing."""
+    from app.services.lock_order import lock_scope_gates  # noqa: PLC0415
+
+    await lock_scope_gates(db, [scope_id], exclusive=False)
+    return await db.scalar(select(DHCPScope.id).where(DHCPScope.id == scope_id)) is not None
 
 
 async def lock_reservation_rows(
