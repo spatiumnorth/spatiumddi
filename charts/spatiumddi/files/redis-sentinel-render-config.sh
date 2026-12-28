@@ -13,7 +13,8 @@
 #   - this pod    -> start as master: nobody was promoted while it was gone,
 #                    the sentinels still monitor it, and it holds the newest
 #                    data. But not while they are about to promote another one
-#                    (#6935, below);
+#                    (#6935, below), and on a new, empty volume it holds
+#                    nothing (#6861, below);
 #   - no answer   -> the whole set is starting cold: the ordinal rule, redis-0
 #                    the master, the one state every pod can reach on its own.
 # Peers are asked through their stable FQDNs for the master's address and its
@@ -37,12 +38,25 @@
 # They need 7 to 8 seconds as a rule. If they have not 10 s after down-after, it starts as
 # the master: by then they give up a try that got no majority, and the next one comes after
 # two minutes.
+#
+# In one more case this pod waits, with its Redis down: it is to be the master, and its
+# volume is empty (#6861). The others would copy that, and the jobs that wait in Redis
+# would be gone from every copy. So it never starts as the master while a copy with data
+# answers. When none does, it starts after REDIS_DISCOVERY_SECONDS, and at once when they
+# all say that they are empty. In every other case it starts as it did before that: at the
+# same time, with the same redis.conf and sentinel.conf.
+#
+# The sentinels that saw the master go choose another one within seconds, when they are a
+# majority. If they are not, they never do, and after a try that failed they wait for two
+# times the failover timeout (120 s). So this pod asks one of them to, once most of the set
+# has been without the master for REDIS_FAILOVER_ASK_SECONDS (10 s).
 set -eu
 
 TMPL_DIR="${TMPL_DIR:-/tmpl}"
 DATA_DIR="${DATA_DIR:-/data}"
 DOMAIN="${REDIS_CLUSTER_DOMAIN:-cluster.local}"
 WAIT="${REDIS_DISCOVERY_SECONDS:-60}"
+ASK_AFTER="${REDIS_FAILOVER_ASK_SECONDS:-10}"
 # From the ConfigMap rather than the pod's env, so a promote that grows the set
 # re-renders it without rolling the pods that are already running.
 REPLICAS="$(cat "$TMPL_DIR/replicas" 2>/dev/null || echo 1)"
@@ -64,11 +78,28 @@ if [ -n "${REDIS_PASSWORD:-}" ]; then
     export REDISCLI_AUTH
 fi
 
+T=""
+if command -v timeout >/dev/null 2>&1; then T="timeout 5"; fi
+
+say() {
+    echo "render-config: ${HOSTNAME} $*"
+}
+
+# The other pods of the set, always in the same order.
+peers() {
+    i=0
+    while [ "$i" -lt "$REPLICAS" ]; do
+        if [ "${REDIS_STS}-${i}" != "$HOSTNAME" ]; then
+            pod_fqdn "${REDIS_STS}-${i}"
+            echo
+        fi
+        i=$((i + 1))
+    done
+}
+
 # One peer sentinel's answer, as "<config epoch> <master address> <seconds since the
-# master last answered it> <copies it knows>", or nothing.
+# master last answered it> <copies it knows> <its flags for the master>", or nothing.
 ask() {
-    T=""
-    if command -v timeout >/dev/null 2>&1; then T="timeout 5"; fi
     host="$($T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name \
         "$REDIS_MASTER_SET" 2>/dev/null | head -n 1 || true)"
     case "$host" in
@@ -79,20 +110,15 @@ ask() {
             { is[name] = $0; name = $0 }
             END {
                 heard = int(is["last-ok-ping-reply"] / 1000)
-                print is["config-epoch"] + 0, host, heard, is["num-slaves"] + 0
+                print is["config-epoch"] + 0, host, heard, is["num-slaves"] + 0, is["flags"]
             }'
 }
 
 # What the peers answer, the highest config epoch first. Its master is the one
 # they agree on.
 discover() {
-    i=0
-    while [ "$i" -lt "$REPLICAS" ]; do
-        peer="${REDIS_STS}-${i}"
-        if [ "$peer" != "$HOSTNAME" ]; then
-            ask "$(pod_fqdn "$peer")"
-        fi
-        i=$((i + 1))
+    for peer in $(peers); do
+        ask "$peer"
     done | sort -nr
 }
 
@@ -105,32 +131,130 @@ about_to_promote() {
     [ "$n" -gt $((REPLICAS / 2)) ]
 }
 
+# Does this pod's own volume hold data? Redis loads the files that its AOF
+# manifest lists and nothing else (``appendonly yes``: it does not read a
+# dump.rdb). It makes them, empty, when it first starts, so that they are there
+# says nothing: a copy that never reached a master has them as well. What counts
+# is a key in the base file, or anything written after it. A file that takes longer
+# to read than a call may take has some.
+has_data() {
+    aof="$DATA_DIR/appendonlydir"
+    base=""
+    if [ ! -r "$aof/appendonly.aof.manifest" ]; then return 1; fi
+    # "file <name> seq <number> type <b: base | i: written after it | h: to be deleted>"
+    while read -r _ file _ _ _ type _; do
+        case "$type $file" in
+            "h "*) ;;
+            *.rdb) base="$file" ;;
+            *) if [ -s "$aof/$file" ]; then return 0; fi ;;
+        esac
+    done < "$aof/appendonly.aof.manifest"
+    if [ -z "$base" ]; then return 1; fi
+    ! $T redis-check-rdb "$aof/$base" 2>/dev/null | grep -q '^\[info\] 0 keys read'
+}
+
+# What the Redis of each of these pods says about itself, one line each, as
+# "<address> <data | empty> <up | down | none> <seconds>": whether it has data (one
+# that still loads its files has), its link to its master (none: it is one itself),
+# and for how long that has been down: since it was lost, or since the start of the
+# copy when it had none yet (-1). "?" is no answer.
+look_at() {
+    for peer in "$@"; do
+        { $T redis-cli -h "$peer" -p 6379 INFO 2>/dev/null || true; } |
+            awk -F '[:\r]' -v peer="$peer" '
+                BEGIN { data = link = "?" }
+                /^role:/ { link = "none"; if (data == "?") data = "empty" }
+                /^loading:1/ || /^db[0-9]+:keys=[1-9]/ { data = "data" }
+                /^uptime_in_seconds:/ { up = $2 }
+                /^master_link_status:/ { link = $2 }
+                /^master_link_down_since_seconds:/ { lost = $2 }
+                END { print peer, data, link, (lost < 0 ? up : lost) + 0 }'
+    done
+}
+
+# Has most of the set been without the master for that many seconds? This pod is, and
+# the copies say it of themselves: 0 when they have one. A master that still runs keeps
+# their links up, and so does an old pod of the same name that is still ending.
+gone_for() {
+    n="$(echo "$OTHERS" | awk -v s="$1" '$4 >= s { n++ } END { print n + 1 }')"
+    [ "$n" -gt $((REPLICAS / 2)) ]
+}
+
+# Ask a sentinel for another master. SENTINEL FAILOVER is not put to the vote, so
+# it is sent only when the master is gone for most of the set. None of the sentinels
+# may be at a failover, and the one asked has to name the old master yet, right
+# before, and to have had no answer from it for that many seconds either. When
+# another pod has asked it meanwhile, it answers INPROG. One that knows no copy fit
+# for it refuses (NOGOODSLAVE), and the next one is asked.
+ask_for_a_failover() {
+    case "$SAID" in *failover_in_progress*) return 0 ;; esac
+    for peer in $(peers); do
+        ask "$peer" | awk -v master="$MASTER" -v s="$1" '
+            $2 == master && $3 >= s { n = 1 }
+            END { exit !n }' || continue
+        answer="$($T redis-cli -h "$peer" -p 26379 SENTINEL FAILOVER "$REDIS_MASTER_SET" \
+            2>/dev/null | head -n 1 || true)"
+        say "asked the sentinel of ${peer%%.*} for another master: ${answer:-no answer}"
+        case "$answer" in
+            OK* | *INPROG*) return 0 ;;
+        esac
+    done
+}
+
 MASTER=""
 HOW="a single replica"
 if [ "$REPLICAS" -gt 1 ]; then
     begun="$(date +%s)"
+    heard="$begun" # when a sentinel last answered
+    seen="$begun"  # when another copy last had data
+    asked="$begun"
+    told=0
     # How long the master is away before a sentinel takes it for gone.
     down_after="$(awk '$2 == "down-after-milliseconds" { ms = $4 } END { print int(ms / 1000) }' \
         "$TMPL_DIR/sentinel.conf.tmpl")"
+    OWN=empty
+    if has_data; then OWN=data; fi
     while :; do
         SAID="$(discover)"
         MASTER="$(echo "$SAID" | awk 'NR == 1 { print $2 }')"
-        waited=$(($(date +%s) - begun))
-        if [ "$MASTER" = "$POD_FQDN" ] && [ "$waited" -lt $((down_after + 10)) ] &&
-            about_to_promote $((down_after + 10)); then
+        HOW="the sentinels name it"
+        now="$(date +%s)"
+        if [ "$MASTER" = "$POD_FQDN" ] && [ "$OWN" = data ]; then
+            if [ $((now - begun)) -ge $((down_after + 10)) ] ||
+                ! about_to_promote $((down_after + 10)); then break; fi
             sleep 1
             continue
         fi
-        if [ -n "$MASTER" ] || [ "$waited" -ge "$WAIT" ]; then
+        if [ -n "$MASTER" ]; then
+            heard="$now"
+        elif [ $((now - heard)) -ge "$WAIT" ]; then
+            MASTER="$ORDINAL_MASTER"
+            HOW="no sentinel answered within ${WAIT}s, so the ordinal rule"
+        else
+            sleep 2
+            continue
+        fi
+        if [ "$MASTER" != "$POD_FQDN" ] || [ "$OWN" = data ]; then break; fi
+        # shellcheck disable=SC2046 # one address each
+        OTHERS="$(look_at $(peers))"
+        if echo "$OTHERS" | grep -q ' data '; then
+            seen="$now"
+            if [ $((now - asked)) -ge "$ASK_AFTER" ] && gone_for "$ASK_AFTER"; then
+                asked="$now"
+                ask_for_a_failover "$ASK_AFTER"
+            fi
+        elif [ $((now - seen)) -ge "$WAIT" ] || ! echo "$OTHERS" | grep -q ' ? '; then
+            HOW="${HOW}; its volume is empty, and no other copy says that it has data"
             break
+        fi
+        if [ $((now - told)) -ge 30 ]; then
+            told="$now"
+            say "waits: it would be the master (${HOW}), but its volume is empty. The others:$(
+                echo "$OTHERS" | awk '{ sub(/[.].*/, "", $1); printf "%s %s %s, link %s", s, $1, $2, $3; s = ";" }'
+            ). When that lasts: docs/TROUBLESHOOTING.md, \"Redis has no master\""
         fi
         sleep 2
     done
-    if [ -n "$MASTER" ]; then
-        HOW="the sentinels name it"
-    else
-        HOW="no sentinel answered within ${WAIT}s, so the ordinal rule"
-    fi
 fi
 if [ -z "$MASTER" ]; then
     MASTER="$ORDINAL_MASTER"
@@ -148,8 +272,8 @@ sed -e "s/__PASSWORD__/${ESC}/g" -e "s/__POD_FQDN__/${POD_FQDN}/g" \
     -e "s/__MASTER_HOST__/${MASTER}/g" \
     "$TMPL_DIR/sentinel.conf.tmpl" > "$DATA_DIR/sentinel.conf"
 if [ "$MASTER" = "$POD_FQDN" ]; then
-    echo "render-config: ${HOSTNAME} starts as master (${HOW})"
+    say "starts as master (${HOW})"
 else
     echo "replicaof ${MASTER} 6379" >> "$DATA_DIR/redis.conf"
-    echo "render-config: ${HOSTNAME} starts as a replica of ${MASTER} (${HOW})"
+    say "starts as a replica of ${MASTER} (${HOW})"
 fi

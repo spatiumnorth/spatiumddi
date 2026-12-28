@@ -1071,20 +1071,11 @@ nothing.
 
 **When the copy that waits was the master itself,** the others first have to choose another
 one, which takes from some seconds to a few minutes. Until then its volume stays
-(`supervisor.redis.no_master_yet`): with a new one it would start as an empty master, and
-the others would copy that. The supervisor asks again every half minute.
+(`supervisor.redis.no_master_yet`): on a new one it would have nothing to give them, and
+would wait for a master as well. The supervisor asks again every half minute.
 
 After 10 minutes without a master it logs `supervisor.redis.no_master_chosen`. Do not wait
-longer then. A Sentinel that started while the master was away knows no copy that it could
-choose, and when all of them did (the other copies were restarted too), this never ends.
-Delete the pods of the copies that run, all of them in one command:
-
-```bash
-kubectl -n spatium delete pod spatium-control-spatiumddi-redis-0 spatium-control-spatiumddi-redis-1
-```
-
-`redis-0` looks for a master for a minute, finds none, and starts as the master with the data
-that it has. The others follow it.
+longer then. See [the next section](#redis-has-no-master-or-a-copy-stays-in-init).
 
 **On a release before the fix,** do the same by hand, with the replacement `Ready`. First ask
 which copy is the master:
@@ -1102,6 +1093,51 @@ N=spatium-control-spatiumddi-redis-2     # the one that is Pending
 kubectl -n spatium delete pvc data-$N --wait=false
 kubectl -n spatium delete pod $N
 ```
+
+---
+
+## Redis has no master, or a copy stays in `Init`
+
+With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). No background
+job runs, and `/health/ready` names `redis`.
+
+A copy that starts asks the Sentinels which one is the master. When they name the copy itself,
+and its volume is empty, it waits in `Init:0/1` (#6861). It never starts as the master while a
+copy with data answers, because the others would copy its nothing. Most of the time the
+Sentinels choose another master within seconds. When they do not, the copy asks them to after
+ten seconds. Its log says what it waits for, and what the others have:
+
+```bash
+kubectl -n spatium logs spatium-control-spatiumddi-redis-2 -c render-config
+# ... waits: it would be the master (the sentinels name it), but its volume is empty.
+# The others: ...-redis-0 data, link down; ...-redis-1 data, link down
+```
+
+**When it lasts for more than three minutes,** the Sentinels that run can not choose. They know
+no other copy, because the master went in the few seconds between the start of their pods and
+their own, for instance when its node failed again while all of them were starting after a power
+cut. Or they were restarted alone, long after the master went, and leave out every copy that has
+been without one for much longer than they have. Take a copy that has data and whose pod runs.
+Tell its Sentinel of it, restart both containers, and ask for the failover:
+
+```bash
+COPY=spatium-control-spatiumddi-redis-1
+kubectl -n spatium exec $COPY -c sentinel -- sh -c '
+  name=$(awk "/announce-ip/ { print \$3 }" /data/sentinel.conf | tr -d \")
+  grep -q "known-replica mymaster $name " /data/sentinel.conf ||
+    echo "sentinel known-replica mymaster $name 6379" >> /data/sentinel.conf
+  kill 1'
+kubectl -n spatium exec $COPY -c redis -- sh -c 'kill 1'
+sleep 20
+kubectl -n spatium exec $COPY -c sentinel -- redis-cli -p 26379 sentinel failover mymaster
+```
+
+The containers start again within seconds, with the same data, and the last command answers `OK`.
+(`INPROG` is good too: a copy that waits in `Init` has asked before you.) With a Redis password,
+the last command needs `-a <password>`. The others follow this copy.
+
+Do not delete the pod or the volume of a copy that has data while another one waits in `Init` or
+is away: the StatefulSet makes a copy again only when all copies before it run.
 
 ---
 

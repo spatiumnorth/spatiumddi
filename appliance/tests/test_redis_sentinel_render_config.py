@@ -9,7 +9,8 @@ while redis-0 was still its replica, so no pod was master and Sentinel aborted
 every failover ``no-good-slave`` for good.
 
 These tests run the real script under ``sh``, with a fake ``redis-cli`` on PATH
-playing the peer sentinels, and read what it wrote into the data directory.
+playing the peer pods (sentinel and redis), and read what it wrote into the data
+directory. The clock is a file that the fake ``sleep`` moves on.
 
 Lives in ``appliance/tests`` because that is the hermetic pytest job that runs
 on every PR (the Charts job renders the template but has no pytest).
@@ -38,8 +39,15 @@ def fqdn(i: int) -> str:
     return f"{STS}-{i}.{HEADLESS}.spatium.svc.cluster.local"
 
 
-# Plays every peer sentinel. $FAKE/answers/<host> holds "<master> <epoch> [<first
-# call that answers>]"; a host with no file does not resolve. Every call is logged.
+# Plays every peer. $FAKE/answers/<host> holds "<master> <epoch> <from which second>
+# [<first call that answers>]" lines, of which the last one that has begun counts; a host
+# with no file does not resolve. $FAKE/redis/<host> is what its redis answers to INFO,
+# between the two seconds in $FAKE/until/<host>, and without that file it does not answer.
+# When its link to its master is down, it is so from the second in $FAKE/lost/<host>.
+# $FAKE/failover/<host> is what its sentinel answers to SENTINEL FAILOVER: with "OK" all of
+# them name the host in $FAKE/elects from then on. $FAKE/flags/<host> is what the sentinel
+# says of the master, which last answered it in the second in $FAKE/heard/<host>, and it
+# knows two copies. Every call is logged.
 FAKE_REDIS_CLI = r"""#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 # #2873: a sentinel with requirepass refuses a client that does not send it.
@@ -50,19 +58,60 @@ fi
 n=$(( $(cat "$FAKE/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE/count"
 host="$2"; sub="$6"
-if [ ! -f "$FAKE/answers/$host" ]; then
+if [ "$4 $5" = "6379 INFO" ]; then
+    now="$(cat "$FAKE/clock")"
+    if read -r after until 2>/dev/null < "$FAKE/until/$host" &&
+        [ "$now" -ge "$after" ] && [ "$now" -lt "$until" ]; then
+        lost=$(( now - $(cat "$FAKE/lost/$host") ))
+        if [ "$lost" -lt 0 ]; then
+            sed '/_down_since_/d; s/_link_status:down/_link_status:up/' "$FAKE/redis/$host"
+        else
+            sed "s/@LOST@/$lost/" "$FAKE/redis/$host"
+        fi
+        exit 0
+    fi
+    echo "Could not connect to Redis at $host:6379: Connection refused" >&2
+    exit 1
+fi
+line="$(awk -v now="$(cat "$FAKE/clock")" '$3 <= now' "$FAKE/answers/$host" 2>/dev/null | tail -n 1)"
+if [ -z "$line" ]; then
     echo "Could not connect to Redis at $host:26379: Name does not resolve" >&2
     exit 1
 fi
-read -r master epoch from < "$FAKE/answers/$host"
+read -r master epoch since from <<LINE
+$line
+LINE
 if [ -n "${from:-}" ] && [ "$n" -lt "$from" ]; then
     echo "Could not connect to Redis at $host:26379: Try again" >&2
     exit 1
 fi
 case "$sub" in
     get-master-addr-by-name) printf '%s\n6379\n' "$master" ;;
-    MASTER) printf 'name\nmymaster\nip\n%s\nport\n6379\nflags\nmaster\nconfig-epoch\n%s\nquorum\n2\n' "$master" "$epoch" ;;
+    FAILOVER)
+        cat "$FAKE/failover/$host"
+        if grep -q OK "$FAKE/failover/$host"; then
+            for f in "$FAKE"/answers/*; do echo "$(cat "$FAKE/elects") $((epoch + 1)) 0" > "$f"; done
+        fi ;;
+    MASTER) printf 'name\nmymaster\nip\n%s\nport\n6379\nflags\n%s\n' "$master" \
+            "$(cat "$FAKE/flags/$host" 2>/dev/null || echo s_down,master)"
+        ago=$(( $(cat "$FAKE/clock") - $(cat "$FAKE/heard/$host" 2>/dev/null || echo 940) ))
+        [ "$ago" -ge 0 ] || ago=0
+        printf 'last-ok-ping-reply\n%s\nconfig-epoch\n%s\nnum-slaves\n2\nquorum\n2\n' \
+            "${ago}400" "$epoch" ;;
 esac
+"""
+# The test's data sets say how many keys they have.
+FAKE_CHECK_RDB = """#!/bin/sh
+[ -f "$1" ] || exit 1
+echo "[offset 0] Checking RDB file $1"
+echo "[info] $(cat "$1") keys read"
+"""
+# The time is a file, and only sleep moves it on.
+FAKE_SLEEP = """#!/bin/sh
+echo $(( $(cat "$FAKE/clock") + $1 )) > "$FAKE/clock"
+"""
+FAKE_DATE = """#!/bin/sh
+cat "$FAKE/clock"
 """
 
 
@@ -70,27 +119,75 @@ esac
 def pod(tmp_path):
     """Run the script as one pod of a three-pod set; returns a runner."""
     tmpl, data, fake, fakebin = (tmp_path / d for d in ("tmpl", "data", "fake", "bin"))
-    for d in (tmpl, data, fake / "answers", fakebin):
+    kinds = ("answers", "redis", "until", "lost", "flags", "heard", "failover")
+    for d in (tmpl, data, fakebin, *(fake / kind for kind in kinds)):
         d.mkdir(parents=True)
+    (fake / "clock").write_text("1000")
     (tmpl / "redis.conf.tmpl").write_text(
         "appendonly yes\nreplica-announce-ip __POD_FQDN__\nrequirepass __PASSWORD__\n")
     (tmpl / "sentinel.conf.tmpl").write_text(
         "sentinel resolve-hostnames yes\nsentinel announce-ip __POD_FQDN__\n"
         "sentinel monitor mymaster __MASTER_HOST__ 6379 2\n"
+        "sentinel down-after-milliseconds mymaster 5000\n"
         "sentinel auth-pass mymaster __PASSWORD__\n")
     (tmpl / "replicas").write_text("3")
-    cli = fakebin / "redis-cli"
-    cli.write_text(FAKE_REDIS_CLI)
-    cli.chmod(0o755)
-    # the retry loop's pause, made instant
-    sleep = fakebin / "sleep"
-    sleep.write_text("#!/bin/sh\nexit 0\n")
-    sleep.chmod(0o755)
+    for name, text in {"redis-cli": FAKE_REDIS_CLI, "redis-check-rdb": FAKE_CHECK_RDB,
+                       "sleep": FAKE_SLEEP, "date": FAKE_DATE}.items():
+        (fakebin / name).write_text(text)
+        (fakebin / name).chmod(0o755)
 
-    def answer(peer: int, master: int | str, epoch: int = 3, from_call: int | None = None):
-        host = fqdn(master) if isinstance(master, int) else master
-        line = f"{host} {epoch}" + (f" {from_call}" if from_call else "")
-        (fake / "answers" / fqdn(peer)).write_text(line + "\n")
+    def answer(peer: int, master: int | str, epoch: int = 3, from_call: int | None = None,
+               after: int = 0):
+        """The peer's sentinel names the master, from ``after`` seconds on."""
+        host = fqdn(master) if isinstance(master, int) else master.replace(" ", "_")
+        with open(fake / "answers" / fqdn(peer), "a") as f:
+            f.write(f"{host} {epoch} {1000 + after} {from_call or ''}\n")
+
+    def redis(peer: int, keys: int = 0, link: str = "down", loading: int = 0, text: str = "",
+              after: int = 0, until: int = 8999, lost: int = -60, up: int | None = None):
+        """The peer's redis runs, with as many keys and that link to its master ("none": it
+        is one). When that is down, it is so from the second ``lost`` on, or it never was up
+        since the peer started, ``up`` seconds before this pod."""
+        (fake / "until" / fqdn(peer)).write_text(f"{1000 + after} {1000 + until}\n")
+        (fake / "lost" / fqdn(peer)).write_text(str(1000 + (lost if up is None else -up)))
+        keyspace = f"db1:keys={keys},expires=0,avg_ttl=0\r\n" if keys else ""
+        (fake / "redis" / fqdn(peer)).write_text(text or
+            f"# Server\r\nuptime_in_seconds:{86400 if up is None else '@LOST@'}\r\n"
+            f"# Persistence\r\nloading:{loading}\r\n# Replication\r\n" + {
+                "none": "role:master\r\n",
+                "up": "role:slave\r\nmaster_link_status:up\r\n",
+                "down": "role:slave\r\nmaster_link_status:down\r\n"
+                        f"master_link_down_since_seconds:{'@LOST@' if up is None else -1}\r\n",
+            }[link] + f"# Keyspace\r\n{keyspace}")
+
+    def failover(peer: int, says: str = "OK", elects: int = 0, flags: str = "s_down,master",
+                 heard: int = -60):
+        """What the peer's sentinel says to SENTINEL FAILOVER, and whom it elects. The master
+        last answered it in the second ``heard``."""
+        (fake / "heard" / fqdn(peer)).write_text(str(1000 + heard))
+        (fake / "failover" / fqdn(peer)).write_text(says + "\n")
+        (fake / "elects").write_text(fqdn(elects))
+        (fake / "flags" / fqdn(peer)).write_text(flags + "\n")
+
+    def volume(keys: int = 0, written: str = "", dump: bool = False, base: bool = True,
+               replaced: bool = False):
+        """This pod's own volume after redis ran on it: a base file with as many keys, and
+        what was written after it. ``replaced``: files with data that a rewrite has replaced
+        are still there."""
+        aof = data / "appendonlydir"
+        aof.mkdir()
+        files = [("2.base.rdb", "b", str(keys))] if base else []
+        if replaced:
+            files += [("1.base.rdb", "h", "7"), ("1.incr.aof", "h", "*1")]
+        files += [("2.incr.aof", "i", written)]
+        for name, _, text in files:
+            (aof / f"appendonly.aof.{name}").write_text(text)
+        (aof / "appendonly.aof.manifest").write_text("".join(
+            f"file appendonly.aof.{name} seq {name[0]} type {kind}"
+            + (" startoffset 0 endoffset 0" if kind == "i" else "") + "\n"
+            for name, kind, _ in files))
+        if dump:
+            (data / "dump.rdb").write_text(str(keys))
 
     def run(ordinal: int, wait: str = "0", password: str = "", replicas: str = "3",
             require_auth: str = ""):
@@ -107,12 +204,26 @@ def pod(tmp_path):
         r = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True,
                            timeout=60)
         assert r.returncode == 0, r.stderr
+        assert not r.stderr, r.stderr
         calls = (fake / "calls").read_text().splitlines() if (fake / "calls").exists() else []
-        return {"redis": (data / "redis.conf").read_text(),
-                "sentinel": (data / "sentinel.conf").read_text(),
-                "log": r.stdout, "calls": calls}
+        assert not password or not any(password in c for c in calls), calls
+        redis, sentinel = ((data / f).read_text() for f in ("redis.conf", "sentinel.conf"))
+        # Whatever the pod waited for: these two are the templates with the names filled in,
+        # and one line more in a replica. They were before #6861 as well.
+        master, me = monitored(sentinel), fqdn(ordinal)
+        for text, name in ((redis, "redis"), (sentinel, "sentinel")):
+            was = (tmpl / f"{name}.conf.tmpl").read_text()
+            for mark, value in {"__POD_FQDN__": me, "__MASTER_HOST__": master,
+                                "__PASSWORD__": password}.items():
+                was = was.replace(mark, value)
+            follows = name == "redis" and master != me
+            assert text == was + (f"replicaof {master} 6379\n" if follows else "")
+        return {"redis": redis, "sentinel": sentinel, "log": r.stdout, "calls": calls,
+                "took": int((fake / "clock").read_text()) - 1000}
 
-    run.answer = answer
+    run.answer, run.redis, run.failover, run.volume = answer, redis, failover, volume
+    run.tmpl, run.bin = tmpl, fakebin
+    run.at = lambda second: (fake / "clock").write_text(str(1000 + second))
     return run
 
 
@@ -129,13 +240,265 @@ def monitored(conf: str) -> str:
 def test_the_master_pod_that_comes_back_before_a_failover_starts_as_master(pod):
     # #1442 itself: redis-1 held the master and its node rebooted before
     # Sentinel failed over. The peers still name redis-1, so it must come back
-    # as master, not as a replica of redis-0 (which is ITS replica).
+    # as master, not as a replica of redis-0 (which is ITS replica). It has its
+    # data; on a new volume it has none, see below (#6861).
     pod.answer(0, master=1, epoch=4)
     pod.answer(2, master=1, epoch=4)
+    pod.redis(0, keys=7)
+    pod.redis(2, keys=7)
+    pod.volume(keys=7)
     out = pod(1)
     assert replicaof(out["redis"]) is None
     assert monitored(out["sentinel"]) == fqdn(1)
     assert "starts as master (the sentinels name it)" in out["log"]
+
+
+def failovers(out: dict) -> list[int]:
+    """The peers whose sentinel was asked for a failover, in that order."""
+    return [int(c.split()[1].split(".")[0].rsplit("-", 1)[1])
+            for c in out["calls"] if "FAILOVER" in c]
+
+
+@pytest.mark.parametrize("volume", [None, {}, {"dump": True}, {"replaced": True}, {"base": False}],
+                         ids=["new", "never-synced", "dump", "replaced-files", "no-base-file"])
+def test_an_empty_copy_does_not_become_the_master_of_copies_with_data(pod, volume):
+    # #6861: the master's pod came back on a new volume before the failover, and the
+    # peers still name it. As the master it would have the others copy its nothing.
+    # It waits, so the sentinels choose one of them, and it follows that one. Redis
+    # makes its files at the first start, so files with no key in them are no data.
+    for peer in (0, 2):
+        pod.answer(peer, master=1, epoch=4)
+        pod.answer(peer, master=2, epoch=5, after=7)
+        pod.redis(peer, keys=7)
+    if volume is not None:
+        pod.volume(**volume)
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) == monitored(out["sentinel"]) == fqdn(2)
+    assert out["took"] == 8 and not failovers(out)
+    assert ("waits: it would be the master (the sentinels name it), but its volume is empty. "
+            f"The others: {STS}-0 data, link down; {STS}-2 data, link down. When that lasts: "
+            'docs/TROUBLESHOOTING.md, "Redis has no master"\n') in out["log"]
+
+
+@pytest.mark.parametrize("volume", [{"keys": 1}, {"written": "*1"}], ids=["base", "written-since"])
+def test_a_copy_with_data_is_the_master_again_at_once(pod, volume):
+    for peer in (0, 2):
+        pod.answer(peer, master=1)
+        pod.redis(peer, keys=7)
+    pod.volume(**volume)
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) is None and out["took"] == 0
+
+
+@pytest.mark.parametrize("keys,took", [(0, 40), (7, 11)], ids=["empty", "data"])
+def test_the_two_waits_of_the_old_master_do_not_cut_each_other_short(pod, keys, took):
+    # Its pod is back at once, and the sentinels find no copy fit for 40 seconds. With data it
+    # is the master again after 15 s (#6935, test_chart_redis_roll.py). With an empty volume it
+    # is not, for as long as the others have data.
+    pod.volume(keys=keys)
+    for peer in (0, 2):
+        pod.answer(peer, master=1, epoch=4)
+        pod.answer(peer, master=2, epoch=5, after=40)
+        pod.redis(peer, keys=7, lost=-4)
+        pod.failover(peer, "NOGOODSLAVE No suitable replica to promote", heard=-4)
+    out = pod(1, wait="60")
+    assert out["took"] == took and replicaof(out["redis"]) == (None if keys else fqdn(2))
+    assert bool(failovers(out)) == (not keys)
+
+
+def test_an_empty_copy_asks_for_a_failover_when_none_comes(pod):
+    # Two of three pods went: one sentinel is no majority and never elects.
+    pod.answer(0, master=1)
+    pod.redis(0, keys=7)
+    pod.failover(0, "OK", elects=0)
+    out = pod(1, wait="60", password="s3cretPw9x", require_auth="s3cretPw9x")
+    assert replicaof(out["redis"]) == monitored(out["sentinel"]) == fqdn(0)
+    assert failovers(out) == [0] and out["took"] == 12
+    assert f"asked the sentinel of {STS}-0 for another master: OK" in out["log"]
+    assert not any("s3cretPw9x" in c for c in out["calls"]), out["calls"]
+
+
+@pytest.mark.parametrize("says,asked", [
+    ("NOGOODSLAVE No suitable replica to promote", [0, 2]),
+    ("INPROG Failover already in progress", [0]),
+])
+def test_the_next_sentinel_is_asked_only_when_one_refuses(pod, says, asked):
+    for peer in (0, 2):
+        pod.answer(peer, master=1, epoch=4)
+        pod.answer(peer, master=2, epoch=5, after=15)
+        pod.redis(peer, keys=7)
+        pod.failover(peer, says)
+    out = pod(1, wait="60")
+    assert failovers(out) == asked
+    assert replicaof(out["redis"]) == fqdn(2)
+
+
+def test_no_failover_beside_one_that_another_sentinel_carries_out(pod):
+    # redis-0 does not know of it yet, and would start one of its own.
+    for peer in (0, 2):
+        pod.answer(peer, master=1, epoch=4)
+        pod.answer(peer, master=2, epoch=5, after=25)
+        pod.redis(peer, keys=7)
+        pod.failover(peer)
+    pod.failover(2, flags="s_down,o_down,master,failover_in_progress")
+    out = pod(1, wait="60")
+    assert not failovers(out)
+    assert replicaof(out["redis"]) == fqdn(2)
+
+
+def test_no_failover_while_the_old_master_may_still_run(pod):
+    # An old pod of the same name that is still ending: the others hang on to it, and
+    # what they are sent there would be lost with a failover. The new pod waits.
+    for peer in (0, 2):
+        pod.answer(peer, master=1, epoch=4)
+        pod.answer(peer, master=0, epoch=5, after=70)
+        pod.redis(peer, keys=7, link="up")
+        pod.failover(peer)
+    out = pod(1, wait="60")
+    assert not failovers(out) and out["took"] == 70
+    assert replicaof(out["redis"]) == fqdn(0)
+    assert f"{STS}-0 data, link up; {STS}-2 data, link up" in out["log"]
+
+
+def test_no_failover_until_the_master_has_been_gone_for_ten_seconds(pod):
+    # Its old pod ran on for 21 seconds: the sentinels have not had the time to choose yet.
+    pod.answer(0, master=1)
+    pod.redis(0, keys=7, lost=21)
+    pod.failover(0, "OK", elects=0)
+    out = pod(1, wait="60")
+    assert failovers(out) == [0] and out["took"] == 32 + 2
+    assert replicaof(out["redis"]) == fqdn(0)
+
+
+def test_a_copy_that_had_no_master_yet_counts_from_its_own_start(pod):
+    # It says -1 then: it started after the master went.
+    pod.answer(0, master=1)
+    pod.redis(0, keys=7, up=-5)
+    pod.failover(0, "OK", elects=0)
+    out = pod(1, wait="60")
+    assert failovers(out) == [0] and out["took"] == 16 + 2
+
+
+def test_no_failover_without_a_majority_of_the_set(pod):
+    # Five pods, and only redis-0 is without a master: the others have chosen one, and
+    # it has not heard of that yet.
+    pod.answer(0, master=1, epoch=4)
+    pod.answer(0, master=3, epoch=5, after=20)
+    pod.redis(0, keys=7)
+    pod.redis(3, keys=7, link="none")
+    pod.failover(0)
+    out = pod(1, wait="60", replicas="5")
+    assert not failovers(out)
+    assert replicaof(out["redis"]) == fqdn(3)
+
+
+def test_a_sentinel_that_names_another_master_is_not_asked(pod):
+    # The failover would be one from the master that it has just chosen.
+    pod.answer(0, master=2, epoch=3)
+    pod.answer(2, master=1, epoch=4)
+    for peer in (0, 2):
+        pod.redis(peer, keys=7)
+        pod.failover(peer, "OK", elects=2)
+    assert failovers(pod(1, wait="60")) == [2]
+
+
+@pytest.mark.parametrize("heard,asked", [(8999, [2]), (3, [2, 0])], ids=["still", "until-lately"])
+def test_a_sentinel_that_still_hears_from_the_master_is_not_asked(pod, heard, asked):
+    # The others have lost it, and one sentinel reaches it: an old pod of the same name.
+    # It is asked when it has had no answer for ten seconds either.
+    for peer in (0, 2):
+        pod.answer(peer, master=1, epoch=4)
+        pod.answer(peer, master=2, epoch=5, after=25)
+        pod.redis(peer, keys=7)
+        pod.failover(peer, "NOGOODSLAVE No suitable replica to promote")
+    pod.failover(0, "INPROG Failover already in progress", heard=heard)
+    out = pod(1, wait="60")
+    assert failovers(out)[:len(asked)] == asked and (0 in failovers(out)) == (0 in asked)
+    assert replicaof(out["redis"]) == fqdn(2)
+
+
+def test_an_empty_copy_never_takes_over_while_another_has_data(pod):
+    # Nobody helps for 100 seconds. It still waits, and says so every 30.
+    pod.answer(0, master=1, epoch=4)
+    pod.answer(0, master=0, epoch=5, after=100)
+    pod.redis(0, loading=1)
+    pod.failover(0, "NOGOODSLAVE No suitable replica to promote")
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) == fqdn(0) and out["took"] == 100
+    assert out["log"].count(f"{STS}-0 data, link down; {STS}-2 ?, link ?") == 4
+
+
+def test_a_copy_with_data_that_stops_answering_is_waited_for_from_then_on(pod):
+    pod.answer(0, master=1)
+    pod.redis(0, keys=7, until=50)
+    pod.failover(0, "NOGOODSLAVE No suitable replica to promote")
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) is None and out["took"] == 48 + 60
+
+
+@pytest.mark.parametrize("link", ["down", "none"])
+def test_an_empty_copy_is_the_master_when_no_copy_has_data(pod, link):
+    # "none": one that is a master itself, as nothing told it otherwise yet.
+    for peer in (0, 2):
+        pod.answer(peer, master=1)
+        pod.redis(peer, link=link)
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) is None and out["took"] == 0
+    assert "starts as master (the sentinels name it; its volume is empty, and no other " in out["log"]
+
+
+@pytest.mark.parametrize("other", [None, {}, {"text": "NOAUTH Authentication required.\n"}],
+                         ids=["silent", "empty", "refuses"])
+def test_a_copy_that_does_not_answer_is_waited_for(pod, other):
+    # It may have data. After the time that a cold start waits, it starts all the same.
+    pod.answer(0, master=1)
+    if other is not None:
+        pod.redis(0, **other)
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) is None and out["took"] == 60
+    assert not failovers(out)
+
+
+def test_the_ordinal_rule_does_not_make_an_empty_copy_the_master_either(pod):
+    # No sentinel answers, but a redis with data does: its sentinel is on its way up.
+    pod.redis(2, keys=7)
+    pod.answer(2, master=2, after=90)
+    out = pod(0, wait="60")
+    assert replicaof(out["redis"]) == monitored(out["sentinel"]) == fqdn(2)
+
+
+@pytest.mark.parametrize("keys", [7, 0], ids=["data", "empty"])
+@pytest.mark.parametrize("me,master", [(0, 2), (1, 2), (2, 1), (2, 0), (2, 2), (0, 0)])
+def test_nothing_is_new_while_the_master_answers(pod, me, master, keys):
+    # An ordinary restart: as in the release before #6861, byte for byte (the runner compares
+    # the two files), at once, and with nothing more. (The master's own pod waits when they are
+    # about to promote another one: #6935, test_chart_redis_roll.py. Here they lost it a minute
+    # ago, and have not.)
+    for peer in {0, 1, 2} - {me}:
+        pod.answer(peer, master=master)
+        pod.redis(peer, keys=7, link="none" if peer == master else "up")
+    if me == master:
+        pod.volume(keys=7)
+    elif keys:
+        pod.volume(keys=keys)
+    out = pod(me, wait="60")
+    assert monitored(out["sentinel"]) == fqdn(master)
+    assert out["took"] == 0 and not failovers(out)
+    role = "master" if me == master else f"a replica of {fqdn(master)}"
+    assert out["log"] == f"render-config: {STS}-{me} starts as {role} (the sentinels name it)\n"
+
+
+@pytest.mark.parametrize("me", [0, 1, 2])
+def test_a_power_cut_is_as_it_was(pod, me):
+    # All three start at once and have data, so nobody answers. After the minute redis-0 is
+    # the master, no copy looks at another one first, and the two files are as they were.
+    pod.volume(keys=7)
+    out = pod(me, wait="60")
+    assert monitored(out["sentinel"]) == fqdn(0) and out["took"] == 60
+    assert all(" -p 26379 SENTINEL get-master-addr-by-name " in c for c in out["calls"])
+    role = "master" if me == 0 else f"a replica of {fqdn(0)}"
+    assert out["log"] == (f"render-config: {STS}-{me} starts as {role} "
+                          "(no sentinel answered within 60s, so the ordinal rule)\n")
 
 
 def test_a_pod_follows_the_master_the_sentinels_name(pod):
@@ -162,6 +525,7 @@ def test_the_highest_config_epoch_wins_over_a_peer_that_just_restarted(pod):
     # still says redis-0 (epoch 0); redis-2's saw the failover to redis-1.
     pod.answer(0, master=0, epoch=0)
     pod.answer(2, master=1, epoch=7)
+    pod.volume(keys=7)
     out = pod(1)
     assert replicaof(out["redis"]) is None
     assert monitored(out["sentinel"]) == fqdn(1)
@@ -182,6 +546,7 @@ def test_a_lookup_that_fails_at_first_is_retried_not_taken_for_a_cold_start(pod)
     # not send the master's pod back to the ordinal rule (the cycle again).
     pod.answer(0, master=1, epoch=4, from_call=5)
     pod.answer(2, master=1, epoch=4, from_call=5)
+    pod.volume(keys=7)
     out = pod(1, wait="30")
     assert replicaof(out["redis"]) is None
     assert monitored(out["sentinel"]) == fqdn(1)

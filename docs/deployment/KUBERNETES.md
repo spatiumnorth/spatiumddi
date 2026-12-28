@@ -1354,6 +1354,10 @@ Set `redis.kind: sentinel` to render a StatefulSet where each pod runs a
 sentinels which pod is the master and replicates from it (or starts as master
 when they name the pod itself); only when no sentinel answers, the whole set
 starting cold, does pod-0 start as master with the rest replicating from it.
+A pod on a new, empty volume does not become the master while another copy has
+data. It stays in `Init` until one of those is the master (#6861). If it
+stays in `Init` for minutes, see
+[Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
 The sentinels elect a new master and fail over automatically. The api / worker / beat pick up a `sentinel://` URL and resolve
 the live master through the sentinels — no static master Service needed.
 

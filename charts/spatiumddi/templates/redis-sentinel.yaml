@@ -27,6 +27,8 @@
 # starting cold) does pod-0 start as master and pods 1..N-1 as its
 # replicas. A fixed pod-0-is-master rule on every start turned a
 # re-created master pod into a replica of its own replica (#1442).
+# A pod with an empty volume does not start as master while another
+# one has data: it waits until that one is the master (#6861).
 #
 # Config is rendered by the init container from a ConfigMap template +
 # the password env (so the secret never lands in the ConfigMap).
