@@ -120,6 +120,14 @@ operator-settable lifecycle values
 (`IP_STATUSES_OPERATOR_SETTABLE`) from integration-owned ones
 (`IP_STATUSES_INTEGRATION_OWNED`); an operator override stamps
 `user_modified_at` and locks the row from future reconciler overwrites.
+An override is a change of the host name, description, status, MAC or DUID
+by a person, however it is made (#6870): Edit address, Bulk edit, an address
+import or a NetBox / phpIPAM import with Overwrite, Populate from DNS, Mark as
+Orphan and its Restore. A write that changes none of those values, or only tags,
+custom fields, role or icon, locks nothing. A DHCP reservation that takes over a
+mirrored address locks it too, and releasing the reservation hands the address
+back to the mirror. A locked address an integration still mirrors is never freed
+to `available` by releasing a reservation: it reads `allocated`.
 
 ---
 
