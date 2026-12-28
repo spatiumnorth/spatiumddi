@@ -118,9 +118,9 @@ async def insert_ipam_mirror_row(
 def _nothing_typed_on(row: IPAddress) -> bool:
     """Is a ``discovered`` row still only what discovery wrote on it?
 
-    ``user_modified_at`` alone does not say: bulk edit, CSV import and the
-    fields that are not a row's name, status or MAC leave it null. The one name
-    discovery writes is the reverse-DNS sweep's, which puts the FQDN in the
+    ``user_modified_at`` alone does not say: the fields that are not a row's
+    name, description, status, MAC or DUID leave it null, and before #6870 so
+    did bulk edit and the address import. The one name discovery writes is the reverse-DNS sweep's, which puts the FQDN in the
     description and its first label in the host name.
     """
     name, note = row.hostname or "", row.description or ""

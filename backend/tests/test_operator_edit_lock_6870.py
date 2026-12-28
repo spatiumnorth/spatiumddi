@@ -1,0 +1,441 @@
+"""What an operator writes on a mirrored address holds, however they wrote it
+(#6870).
+
+A mirror leaves a row's host name, status and description alone, and keeps the
+row when the source is gone, once ``user_modified_at`` is set. Edit address set
+it; Bulk edit, the address import, Mark as Orphan and others did not.
+"""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.dhcp import DHCPScope, DHCPServerGroup
+from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
+from app.models.docker import DockerHost
+from app.models.ipam import IPAddress, Subnet
+from app.services.docker.reconcile import reconcile_host
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.netbox_import.canonical import ImportedAddress
+from app.services.netbox_import.commit import _Actor, _commit_address
+from tests.test_docker_reconcile import (
+    _engine,
+    _make_block,
+    _make_host,
+    _make_space,
+    _patch_client,
+)
+from tests.test_ipam_populate_from_dns_2251 import _user
+
+NETWORKS = [("n", "10.68.0.0/24", "10.68.0.1")]
+ADDRS = [f"10.68.0.{n}" for n in (11, 12)]
+SOURCE = ("docker-container", "c0")
+
+
+class _Rig:
+    headers: dict[str, str]
+    host: DockerHost
+    subnet_id: uuid.UUID
+    space_id: uuid.UUID
+
+
+async def _sync(db: AsyncSession, r: _Rig, addrs: list[str] = ADDRS) -> None:
+    containers = [(f"c{ADDRS.index(a)}", "n", a) for a in addrs]
+    await db.refresh(r.host)
+    with _patch_client(_engine(NETWORKS, containers)):
+        summary = await reconcile_host(db, r.host)
+    assert summary.ok, summary.error
+    db.expire_all()
+
+
+async def _rig(db: AsyncSession) -> _Rig:
+    r = _Rig()
+    r.headers = await _user(db)
+    space = await _make_space(db)
+    await _make_block(db, space, "10.0.0.0/8")
+    r.space_id = space.id
+    r.host = await _make_host(db, space, mirror_containers=True)
+    await db.commit()
+    await _sync(db, r)
+    r.subnet_id = (
+        await db.execute(select(Subnet.id).where(Subnet.space_id == r.space_id))
+    ).scalar_one()
+    return r
+
+
+async def _row(db: AsyncSession, r: _Rig, address: str) -> IPAddress | None:
+    return (
+        await db.execute(
+            select(IPAddress)
+            .where(IPAddress.subnet_id == r.subnet_id, IPAddress.address == address)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+def _values(row: IPAddress) -> tuple[str, str, str]:
+    return row.status, row.hostname or "", row.description or ""
+
+
+async def _import(client: AsyncClient, r: _Rig, csv: str) -> None:
+    resp = await client.post(
+        "/api/v1/ipam/import/addresses/commit",
+        headers=r.headers,
+        files={"file": ("a.csv", csv.encode(), "text/csv")},
+        data={"subnet_id": str(r.subnet_id), "strategy": "overwrite"},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+async def _write(client: AsyncClient, db: AsyncSession, r: _Rig, how: str) -> None:
+    row = await _row(db, r, ADDRS[0])
+    assert row is not None
+    ip_id = str(row.id)
+    if how == "bulk":
+        resp = await client.post(
+            "/api/v1/ipam/addresses/bulk-edit",
+            headers=r.headers,
+            json={"ip_ids": [ip_id], "changes": {"status": "reserved", "description": "billing"}},
+        )
+        assert resp.status_code == 200, resp.text
+    else:
+        await _import(client, r, f"address,status,description\n{ADDRS[0]},reserved,billing\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["bulk", "import"])
+async def test_a_bulk_write_survives_the_sync_and_the_source(
+    client: AsyncClient, db_session: AsyncSession, how: str
+) -> None:
+    r = await _rig(db_session)
+    await _write(client, db_session, r, how)
+    written = _values(await _row(db_session, r, ADDRS[0]))
+    assert written[0] == "reserved" and written[2] == "billing"
+
+    await _sync(db_session, r)
+    assert _values(await _row(db_session, r, ADDRS[0])) == written
+    await _sync(db_session, r, [])
+    kept = await _row(db_session, r, ADDRS[0])
+    assert kept is not None and _values(kept) == written
+    # The one nobody touched went with its container.
+    assert await _row(db_session, r, ADDRS[1]) is None
+
+
+@pytest.mark.asyncio
+async def test_a_netbox_overwrite_survives_the_sync(db_session: AsyncSession) -> None:
+    r = await _rig(db_session)
+    result = await _commit_address(
+        db_session,
+        imported=ImportedAddress(address=ADDRS[0], status="reserved", description="billing"),
+        action="overwrite",
+        actor=_Actor(id=None, display_name="admin", auth_source="local"),
+        now=datetime.now(UTC),
+        space_id=r.space_id,
+    )
+    assert result.error is None, result.error
+    await db_session.commit()
+    await _sync(db_session, r, [])
+    kept = await _row(db_session, r, ADDRS[0])
+    assert kept is not None and _values(kept)[::2] == ("reserved", "billing")
+
+
+@pytest.mark.asyncio
+async def test_a_name_picked_from_dns_survives_the_sync(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    zone = await _give_zone(db_session, r)
+    db_session.add(
+        DNSRecord(
+            zone_id=zone.id,
+            name="picked",
+            fqdn=f"picked.{zone.name.rstrip('.')}",
+            record_type="A",
+            value=ADDRS[0],
+            auto_generated=False,
+        )
+    )
+    await db_session.commit()
+    body: dict[str, Any] = {"subnet_id": str(r.subnet_id), "zone_ids": [str(zone.id)]}
+    preview = await client.post("/api/v1/ipam/import/dns/preview", headers=r.headers, json=body)
+    assert preview.status_code == 200, preview.text
+    item = next(i for i in preview.json()["items"] if i["address"] == ADDRS[0])
+    assert item["category"] == "conflict", item
+    body["resolutions"] = {ADDRS[0]: item["records"][0]["id"]}
+    resp = await client.post("/api/v1/ipam/import/dns/commit", headers=r.headers, json=body)
+    assert resp.status_code == 200, resp.text
+    await _sync(db_session, r)
+    assert (await _row(db_session, r, ADDRS[0])).hostname == "picked"
+
+
+@pytest.mark.asyncio
+async def test_a_tag_or_an_unchanged_value_locks_nothing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    row = await _row(db_session, r, ADDRS[0])
+    status, hostname, description = _values(row)
+    for changes in ({"tags": {"team": "billing"}}, {"description": description}):
+        resp = await client.post(
+            "/api/v1/ipam/addresses/bulk-edit",
+            headers=r.headers,
+            json={"ip_ids": [str(row.id)], "changes": changes},
+        )
+        assert resp.status_code == 200, resp.text
+    await _import(client, r, f"address,hostname,description\n{ADDRS[0]},{hostname},{description}\n")
+    assert (await _row(db_session, r, ADDRS[0])).user_modified_at is None
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
+
+
+def test_the_same_mac_written_another_way_is_no_edit() -> None:
+    row = IPAddress(mac_address="02:00:5e:00:00:0a", hostname=None, description="")
+    row.auto_from_lease = False
+    before = edit_snapshot(row)
+    row.mac_address, row.hostname = "02-00-5E-00-00-0A", ""
+    assert stamp_operator_edit(row, before) is False
+    row.hostname = "Web1"
+    assert stamp_operator_edit(row, before) is True
+
+
+async def _give_zone(db: AsyncSession, r: _Rig) -> DNSZone:
+    group = DNSServerGroup(name=f"g6870-{uuid.uuid4().hex[:6]}")
+    db.add(group)
+    await db.flush()
+    db.add(
+        DNSServer(
+            group_id=group.id,
+            driver="bind9",
+            host="10.9.9.9",
+            name=f"ns-{uuid.uuid4().hex[:6]}",
+            is_primary=True,
+            is_enabled=True,
+        )
+    )
+    zone = DNSZone(
+        group_id=group.id,
+        name=f"z{uuid.uuid4().hex[:6]}.test.",
+        zone_type="primary",
+        kind="forward",
+        primary_ns="ns1.x.test.",
+        admin_email="a.x.test.",
+    )
+    db.add(zone)
+    await db.flush()
+    subnet = await db.get(Subnet, r.subnet_id)
+    assert subnet is not None
+    subnet.dns_inherit_settings = False
+    subnet.dns_group_ids = [str(group.id)]
+    subnet.dns_zone_id = str(zone.id)
+    await db.commit()
+    await db.refresh(zone)
+    db.expunge(zone)  # readable after a sync expires the session
+    return zone
+
+
+async def _a_records(db: AsyncSession, zone: DNSZone) -> list[str]:
+    res = await db.execute(
+        select(DNSRecord.value)
+        .where(DNSRecord.zone_id == zone.id, DNSRecord.record_type == "A")
+        .execution_options(populate_existing=True)
+    )
+    return sorted(res.scalars().all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_an_orphan_stays_one_and_restores_with_its_records(
+    client: AsyncClient, db_session: AsyncSession, bulk: bool
+) -> None:
+    r = await _rig(db_session)
+    zone = await _give_zone(db_session, r)
+    ip_id = str((await _row(db_session, r, ADDRS[0])).id)
+    # Publish the name the mirror gave the row.
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}",
+        headers=r.headers,
+        json={"dns_zone_id": str(zone.id), "force": True},
+    )
+    assert resp.status_code == 200, resp.text
+    assert await _a_records(db_session, zone) == [ADDRS[0]]
+    assert (await _row(db_session, r, ADDRS[0])).user_modified_at is None
+
+    if bulk:
+        resp = await client.post(
+            "/api/v1/ipam/addresses/bulk-delete", headers=r.headers, json={"ip_ids": [ip_id]}
+        )
+        assert resp.status_code == 200, resp.text
+    else:
+        resp = await client.delete(f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers)
+        assert resp.status_code == 204, resp.text
+    await _sync(db_session, r)
+    assert (await _row(db_session, r, ADDRS[0])).status == "orphan"
+    assert await _a_records(db_session, zone) == []
+    await _sync(db_session, r, [])
+    assert (await _row(db_session, r, ADDRS[0])).status == "orphan"
+
+    # Restore, as the list's button sends it.
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers, json={"status": "allocated"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert await _a_records(db_session, zone) == [ADDRS[0]]
+    await _sync(db_session, r)
+    restored = await _row(db_session, r, ADDRS[0])
+    assert _values(restored)[:2] == ("allocated", SOURCE[1])
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_holds_and_releasing_it_gives_the_row_back(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r = await _rig(db_session)
+    group = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+    db_session.add(group)
+    await db_session.flush()
+    scope = DHCPScope(group_id=group.id, subnet_id=r.subnet_id, name="sc", address_family="ipv4")
+    db_session.add(scope)
+    await db_session.commit()
+    scope_id = scope.id
+
+    resp = await client.post(
+        f"/api/v1/dhcp/scopes/{scope_id}/statics",
+        headers=r.headers,
+        json={
+            "ip_address": ADDRS[0],
+            "mac_address": "02:00:5e:00:00:0a",
+            "hostname": "printer",
+            "force": True,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    sid = resp.json()["id"]
+    await _sync(db_session, r)
+    assert _values(await _row(db_session, r, ADDRS[0]))[:2] == ("static_dhcp", "printer")
+
+    resp = await client.delete(f"/api/v1/dhcp/statics/{sid}", headers=r.headers)
+    assert resp.status_code == 204, resp.text
+    assert (await _row(db_session, r, ADDRS[0])).user_modified_at is None
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
+
+
+# ── A new operator write path must stamp ──────────────────────────────
+
+APP = pathlib.Path(__file__).resolve().parent.parent / "app"
+_NAMES = {"ip", "ip_row", "ipam_row", "existing_ip", "row", "existing"}
+_FIELDS = {"hostname", "status"}
+
+# Functions that write an address row (or something named like one) and are not
+# an operator's write of it. A new writer goes here only if no person typed or
+# chose the value; otherwise it calls ``stamp_operator_edit``.
+_NOT_AN_OPERATOR_EDIT = {
+    # What a DHCP server, a lease or DDNS reported.
+    "api/v1/dhcp/agents.py": {"_ingest_lease_events", "_apply_lease_fields", "_hold_declined_row"}
+    | {"agent_metrics"},
+    "services/dhcp/pull_leases.py": {"_refresh_lease_owned_row", "_pull_leases_core"},
+    "services/dns/ddns.py": {"_publish_ddns_name"},
+    # A reservation's own mirror: the takeover locks a mirrored row itself, and
+    # the rest release or settle what the reservation had written.
+    "services/dhcp/static_ipam.py": {
+        "upsert_ipam_for_static",
+        "_give_back",
+        "_keep_vacated_row",
+        "_mirror_lease_onto",
+        "_restore_operator_fields",
+        "settle_planned_rows",
+        "settle_moved_reservation",
+        "settle_refused_reservation",
+    },
+    # The system's own rows and housekeeping.
+    "services/e911/address_bindings.py": {"keep_row_if_bound"},
+    "services/ipam/address_create_rules.py": {"reclaim_available_row", "take_address_row"},
+    "services/ipam/reverse_dns.py": {"populate_reverse_dns"},
+    "services/ipam/subnet_placeholders.py": {"add_gateway_row"},
+    "services/integration_ownership.py": {"release_outside_space"},
+    "tasks/ipam_reservation_sweep.py": {"_sweep"},
+    # Seen on the wire by a scan.
+    "api/v1/nmap/router.py": {"stamp_discovered", "cancel_scan", "bulk_delete_scans"},
+    # Not address rows, or a create of one. ``_restore_refused`` puts back what
+    # its caller, which stamps, had changed.
+    "api/v1/ipam/nat.py": {"update_nat_mapping"},
+    "api/v1/bacnet/router.py": {"update_device"},
+    "api/v1/dicom/router.py": {"update_ae"},
+    "api/v1/e911/router.py": {"update_erl", "update_binding"},
+    "services/dns/record_ops.py": {"_mark_applied"},
+    "services/dhcp_import/commit.py": {"_commit_one_scope"},
+    "services/ipam_io/importer.py": {"_commit_import", "_restore_refused"},
+}
+
+
+def _writes_a_row(fn: ast.AST) -> bool:
+    for node in ast.walk(fn):
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+        elif isinstance(node, ast.AnnAssign | ast.AugAssign):
+            targets = [node.target]
+        for t in targets:
+            for one in t.elts if isinstance(t, ast.Tuple) else [t]:
+                if (
+                    isinstance(one, ast.Attribute)
+                    and one.attr in _FIELDS
+                    and isinstance(one.value, ast.Name)
+                    and one.value.id in _NAMES
+                ):
+                    return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "setattr"
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in _NAMES
+        ):
+            return True
+    return False
+
+
+def _stamps(fn: ast.AST) -> bool:
+    return any(
+        isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "stamp_operator_edit"
+        for n in ast.walk(fn)
+    )
+
+
+def test_every_operator_writer_of_an_address_stamps_it() -> None:
+    missing: list[str] = []
+    for path in sorted(APP.rglob("*.py")):
+        rel = path.relative_to(APP).as_posix()
+        # The mirrors write what their source says.
+        if rel.endswith("/reconcile.py") or rel == "services/firewall_mirror.py":
+            continue
+        tree = ast.parse(path.read_text())
+        if not any(
+            isinstance(n, ast.ImportFrom) and any(a.name == "IPAddress" for a in n.names)
+            for n in ast.walk(tree)
+        ):
+            continue
+        for fn in ast.walk(tree):
+            if (
+                isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef)
+                and _writes_a_row(fn)
+                and not _stamps(fn)
+                and fn.name not in _NOT_AN_OPERATOR_EDIT.get(rel, set())
+            ):
+                missing.append(f"app/{rel}: {fn.name}")
+    assert not missing, (
+        "These write an address row's host name or status without "
+        "stamp_operator_edit, so an integration's sync would take an operator's "
+        f"write back (#6870): {missing}"
+    )

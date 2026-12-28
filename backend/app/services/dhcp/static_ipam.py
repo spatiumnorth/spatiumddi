@@ -89,8 +89,10 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
+from app.services.integration_ownership import owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.ipam.orphan_aliases import freed_alias_batch_id
 from app.services.ipam.subnet_placeholders import (
     GATEWAY_DESCRIPTION,
@@ -158,6 +160,8 @@ _MAC_HISTORY_KEY = "mac_history"
 # #6489): what releasing the reservation gives back. Lives as long as the
 # reservation, unlike the Trash round trip's operator columns beside it.
 _TAKEN_OVER_KEY = "taken_over"
+# In a takeover record: the ``user_modified_at`` the takeover itself set (#6870).
+_LOCKED_AT_KEY = "locked_at"
 
 # Snapshot keys ``_restore_operator_fields`` leaves to ``_restore_zone_binding``.
 _ZONE_SNAPSHOT_FIELDS: frozenset[str] = frozenset({"forward_zone_id", "extra_zone_ids"})
@@ -903,6 +907,17 @@ async def upsert_ipam_for_static(
         )
         await _restore_zone_binding(db, row, subnet_row, st.ipam_metadata_snapshot, warnings)
         st.ipam_metadata_snapshot = None
+    # #6870 — a mirrored row the reservation takes over is locked, or the next
+    # sync writes the source's name and status over it. Releasing the
+    # reservation gives the row back to the mirror (``_give_back``).
+    if (
+        taken is not None
+        and not taken.get("created")
+        and owning_integration(row) is not None
+        and row.user_modified_at is None
+    ):
+        row.user_modified_at = datetime.now(UTC)
+        taken = {**taken, _LOCKED_AT_KEY: row.user_modified_at.isoformat()}
     if taken is not None:
         st.ipam_metadata_snapshot = {_TAKEN_OVER_KEY: taken}
     await db.flush()
@@ -1078,6 +1093,10 @@ async def _give_back(
     if not row.description:
         row.description = state.get("description") or ""
     row.static_assignment_id = None
+    # The takeover's own lock goes; a later edit of the row has its own stamp.
+    locked_at = state.get(_LOCKED_AT_KEY)
+    if locked_at and row.user_modified_at == datetime.fromisoformat(locked_at):
+        row.user_modified_at = None
     if state.get("published"):
         try:
             await _sync_dns_record(db, row, subnet, zone_id=row.forward_zone_id, action="create")
@@ -1513,7 +1532,10 @@ async def detach_ipam_for_static(
                 if subnet_row is not None:
                     handovers.append(LeaseHandover(subnet_row, row, lease))
             else:
+                before_edit = edit_snapshot(row)
                 row.status = to_status
+                if to_status == "reserved":  # asked for by the operator (#6870)
+                    stamp_operator_edit(row, before_edit)
             if audits is not None:
                 audits.append(
                     _audit_mirror(
