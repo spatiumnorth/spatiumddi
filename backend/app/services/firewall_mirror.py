@@ -43,8 +43,10 @@ from app.services.dns.record_ops import retract_address_dns
 from app.services.integration_claim import release_vanished
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP_FKS,
+    ResizePlan,
     SpaceRelease,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     owned_addresses_in_space,
     retire_vanished_subnet,
@@ -418,6 +420,27 @@ def _find_enclosing_operator_block(blocks: list[IPBlock], cidr: str) -> IPBlock 
     return best
 
 
+async def plan_resized_subnets(
+    db: AsyncSession,
+    owner: FirewallOwner,
+    target_id: Any,
+    space_id: Any,
+    desired_subnets: list[MirrorSubnet],
+    summary: MirrorSummary,
+) -> ResizePlan:
+    """#6830 — resize or keep the subnets whose interface network changed its
+    size. Call it before the pass writes anything, then hand the plan to
+    :func:`apply_subnets`."""
+    return await follow_resized_networks(
+        db,
+        owner.fk_attr,
+        target_id,
+        space_id,
+        [ms.cidr for ms in desired_subnets if ms.cidr],
+        summary=summary,
+    )
+
+
 async def apply_subnets(
     db: AsyncSession,
     owner: FirewallOwner,
@@ -426,12 +449,15 @@ async def apply_subnets(
     target_name: str,
     desired_subnets: list[MirrorSubnet],
     summary: MirrorSummary,
+    plan: ResizePlan | None = None,
 ) -> None:
     """Mirror firewall interface / VLAN CIDRs as owner-owned subnets. Each subnet
     is parented on the tightest enclosing operator block, or — failing that — a
     per-CIDR wrapper block (``network == cidr``) so the parent always contains
     the subnet. A single shared wrapper would strand subnets in unrelated ranges
     under a wrong-CIDR parent."""
+    plan = plan or ResizePlan()
+    desired_subnets = [ms for ms in desired_subnets if ms.cidr not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, space_id, desired_subnets, lambda ms: ms.cidr, summary.warnings
     )
@@ -469,7 +495,7 @@ async def apply_subnets(
     # Delete owner-owned subnets no longer present (un-claim if operator
     # content — addresses, a DHCP scope live or in Trash, … — lives on, #3532).
     for cidr, row in list(fw_subnets.items()):
-        if cidr in desired:
+        if cidr in desired or row.id in plan.hold:
             continue
         if await retire_vanished_subnet(db, row, owner.fk_attr, warnings=summary.warnings):
             summary.subnets_updated += 1

@@ -681,6 +681,16 @@ class DHCPScope(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ),
         Index("ix_dhcp_scope_group", "group_id"),
         Index("ix_dhcp_scope_subnet", "subnet_id"),
+        # #6867 — Kea refuses a config with one subnet id twice. Live rows only:
+        # a trashed scope keeps its number for a scope recreated in its place.
+        Index(
+            "uq_dhcp_scope_group_kea_subnet_id",
+            "group_id",
+            "address_family",
+            "kea_subnet_id",
+            unique=True,
+            postgresql_where=sa_text("deleted_at IS NULL"),
+        ),
     )
 
     group_id: Mapped[uuid.UUID] = mapped_column(
@@ -704,6 +714,13 @@ class DHCPScope(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     address_family: Mapped[str] = mapped_column(
         String(4), nullable=False, default="ipv4", server_default="ipv4"
     )
+
+    # The id Kea knows this scope's subnet by (#6867). Kea files every lease
+    # under it, so it is chosen once and stays when the subnet's CIDR changes
+    # (resize, merge, split). Set on flush by ``app.models.kea_subnet_id``,
+    # sent to the agent in its config bundle. NULL (a row written by an older
+    # release) means the agent derives it from the CIDR, as it used to.
+    kea_subnet_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # ── DHCPv6 operating mode (issue #52) ───────────────────────────
     # Only meaningful for ``address_family == "ipv6"`` scopes; v4 ignores
@@ -1775,6 +1792,10 @@ class DHCPAgentBundle(UUIDPrimaryKeyMixin, Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
+
+# #6867 — registers the flush hook that gives every scope its Kea subnet id.
+# Imported here so every process that can write a scope has it.
+from app.models import kea_subnet_id as _kea_subnet_id  # noqa: E402,F401
 
 __all__ = [
     "DHCPAgentBundle",

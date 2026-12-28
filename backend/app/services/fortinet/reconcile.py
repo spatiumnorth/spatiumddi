@@ -29,6 +29,7 @@ from app.services.firewall_mirror import (
     apply_nat,
     apply_objects,
     apply_subnets,
+    plan_resized_subnets,
 )
 from app.services.fortinet.client import (
     FortinetClient,
@@ -133,6 +134,9 @@ async def reconcile_firewall(db: AsyncSession, fw: FortinetFirewall) -> MirrorSu
     summary.interface_count = len(interfaces)
     summary.lease_count = len(leases)
 
+    subnets = [_to_subnet(fw, i) for i in interfaces]
+    # #6830 — before anything is written, so a resize locks as a hand-made one.
+    plan = await plan_resized_subnets(db, FORTINET_OWNER, fw.id, fw.ipam_space_id, subnets, summary)
     await apply_objects(
         db, FORTINET_OWNER, fw.id, fw.ipam_space_id, [_to_object(o) for o in objects], summary
     )
@@ -145,8 +149,9 @@ async def reconcile_firewall(db: AsyncSession, fw: FortinetFirewall) -> MirrorSu
         fw.id,
         fw.ipam_space_id,
         fw.name,
-        [_to_subnet(fw, i) for i in interfaces],
+        subnets,
         summary,
+        plan,
     )
     await apply_addresses(
         db, FORTINET_OWNER, fw.id, fw.ipam_space_id, [_to_address(ls) for ls in leases], summary

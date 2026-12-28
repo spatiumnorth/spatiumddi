@@ -573,6 +573,14 @@ async def lock_server_row(db: AsyncSession, server_id: Any) -> None:
     poll, which marks its ops before it writes ``last_config_etag`` (#1929's
     walk of #1923).
 
+    The callers take the audit-chain lock next, before the move writes another
+    server's row (the primary it elects) or the bundle marks lock the group's:
+    with those in hand, the wait for that lock at the audit row deadlocked any
+    audited change of the group and an agent's registration (#6855).
+    A change that has the lock already can still ask for this row just after;
+    taken the other way round, the wait for this row would have the lock in
+    hand, and a record change that queued an op for the server asks for it next.
+
     Runs without autoflush, so a write the caller has already made to the
     instance is not flushed ahead of the locks. A write the caller has already
     FLUSHED holds the weaker lock already, so callers take this before their

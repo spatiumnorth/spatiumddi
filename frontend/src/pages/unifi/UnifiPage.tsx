@@ -1007,7 +1007,8 @@ function DeleteControllerModal({
           from the device); delete is refused while it is armed. Only rows that
           were purely mirrored are removed. Anything you added yourself
           (addresses, DHCP scopes, reservations, edited rows, custom fields) is
-          kept and detached from this integration.
+          kept and detached from this integration. While an E911 location is
+          bound to one of its VLANs, the delete is refused.
         </p>
         <label className="flex cursor-pointer items-start gap-2 text-sm">
           <input

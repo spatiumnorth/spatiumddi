@@ -2164,6 +2164,13 @@ POST requires ``write`` on subnet / ip_block):
   netmask change, and for any network-address shift a dedicated "update
   your ACLs / router docs" reminder).
 
+**DHCP leases.** A subnet's DHCP scopes keep their Kea subnet id when its
+CIDR changes, so Kea keeps the leases it gave out: clients keep their address
+and take the new netmask at their next renewal. This needs DHCP agents on the
+same release as the control plane (see "Subnet ids and leases" in
+``docs/drivers/DHCP_DRIVERS.md``). The same holds for merge (the surviving
+scope) and split (the child that takes the scope).
+
 **Commit request** (``SubnetResizeCommitRequest``):
 
 | Field | Default | Effect |

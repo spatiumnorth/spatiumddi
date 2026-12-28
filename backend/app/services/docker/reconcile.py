@@ -53,6 +53,7 @@ from app.services.integration_ownership import (
     address_taken,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
     owned_addresses_in_space,
@@ -304,6 +305,17 @@ async def _apply_blocks_and_subnets(
     desired_subnets: list[_DesiredSubnet],
     summary: ReconcileSummary,
 ) -> None:
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "docker_host_id",
+        host.id,
+        host.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, host.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
     )
@@ -349,7 +361,7 @@ async def _apply_blocks_and_subnets(
     used_wrapper_cidrs: set[str] = set()
 
     for net_str, row in current_subnets.items():
-        if net_str not in desired_map:
+        if net_str not in desired_map and row.id not in plan.hold:
             # #1558 / #3532: a subnet carrying operator content (addresses,
             # a DHCP scope live or in Trash, tags, links …) is un-claimed,
             # not cascade-deleted with it; either way it is audited.
