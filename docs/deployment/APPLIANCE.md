@@ -1052,6 +1052,10 @@ reach nothing. The join and the rejoin remove the file, and `k3s.service` does t
 same before k3s starts with a tombstone there, whoever starts it. Without a
 tombstone it removes nothing.
 
+A replaced box that still runs also keeps its Kubernetes API server, without the
+cluster's data. The members send it nothing new, and each of them ends what it still
+has open there (#6860): see [Pod and Service networks](#pod-and-service-networks-nodes-and-pods-only).
+
 A node that is switched off joins once it is back. Until then its row reads
 `joining`, and after 5 minutes without a heartbeat it says so.
 
@@ -2077,6 +2081,26 @@ is final, whatever another table accepts).
   cannot answer that peer's pods anyway. A node that was down while another
   was removed may keep the old route, and accept that address, until it
   reboots.
+* **A connection to an API server that has left** is ended (#6860). Pods reach the
+  Kubernetes API through its Service, and an open connection stays with the API
+  server it was given. That one can go on running without a datastore, as on a box
+  that was replaced and not switched off. Its clients then heard of no change any
+  more: a pod that waits for work from the cluster, such as the one that makes
+  volumes, did nothing until it was restarted. So a node asks its own API server
+  which nodes the cluster has and which API servers the Service lists, once a
+  minute and soon after a route change. When a connection of this node or its pods
+  leads to one that has left, the client's next packet is answered with a TCP
+  reset, and the client connects again. That takes about a minute after a Replace.
+  * An API server has left when the address was a node's, no node has it any more
+    and the Service does not list it. A member that is slow, restarts or has no
+    network keeps its node and so its connections, and a node that joins is not
+    judged until it is one.
+  * New connections are not touched, nor are those to a node's own address. The
+    replaced box itself does nothing of this, since its own API server has no
+    answer.
+  * `/run/spatium-cluster-scope.json` holds what the last look found (`node`,
+    `leaving` or `left` for each address), and `journalctl -u
+    spatium-cluster-scope-watch` names each connection it ended.
 * **A node joining** reaches the seed on its node address (6443, etcd), which
   this never matches. On the joiner, a Service CIDR that differs from k3s's
   default is picked up within a minute of its apiserver answering.
