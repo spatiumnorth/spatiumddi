@@ -540,10 +540,14 @@ In order, a login through provider P as subject S with username U:
 
 **RADIUS and TACACS+ names and letter case.** These two protocols return no
 identifier for a person, so the name typed at the sign-in form is the key,
-and a directory such as Active Directory takes it in any letter case. Every
-spelling that differs only in upper and lower case (`kim`, `Kim`, `KIM`) is
-therefore **one person of that provider**, at all of steps 1 to 3, and signs
-in to the one account. The account keeps the name it was created with.
+and a directory such as Active Directory takes it in any letter case. **Two
+spellings are one person when they differ only in letter case, one letter for
+one letter** (`kim` and `KIM`, `müller` and `MÜLLER`; but `strauß` and
+`strauss`, or a Turkish `ı` and `i`, are different people). Such spellings are
+one person of that provider, at all of steps 1 to 3, and sign in to the one
+account. The account keeps the name it was created with. The check that stops a
+**new** account taking an existing name (steps 4 and 5) is wider on purpose and
+refuses `strauss` beside `strauß` too.
 Realm and domain forms (`kim@realm`, `REALM\kim`) are still separate names.
 LDAP, OIDC and SAML keys are what the directory returns and are compared
 exactly.
@@ -1276,7 +1280,8 @@ rather than swallowing the failure. Permission-related rejections
 - **Username collision.** An external subject not linked to an account,
   whose username already belongs to any account — local, or linked to
   another provider — is rejected (`username_collision`) rather than
-  adopting it (#1235). Letter case does not matter, for any provider type:
+  adopting it (#1235). Letter case does not matter, for any provider type
+  (and here `ß` / `ss` and `ı` / `i` count as the same name):
   with a local `admin`, a first sign-in as `Admin` creates no account. An
   account that already exists keeps signing in as before. `POST /users` also
   answers `409` for a name that differs from an existing one only in letter

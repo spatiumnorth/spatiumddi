@@ -15,7 +15,7 @@ from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
-from app.core.auth.name_fold import NAME_KEYED_TYPES, fold_name
+from app.core.auth.name_fold import NAME_KEYED_TYPES, person_key, taken_key
 from app.models.auth import Group, User
 from app.models.auth_provider import AuthGroupMapping, AuthProvider
 
@@ -83,8 +83,8 @@ async def _matched_internal_groups(
 
 
 def _may_fold_to(column: InstrumentedAttribute, folded: str) -> ColumnElement[bool]:
-    """SQL prefilter for ``fold_name(column) == folded``; the caller re-checks
-    with ``fold_name``.
+    """SQL prefilter for ``person_key(column) == folded`` or ``taken_key(column)
+    == folded``; the caller re-checks with that same function.
 
     The database cannot fold names: what its ``lower()`` covers depends on the
     ctype (on an appliance, "C", so A to Z only) and is never case folding. So
@@ -109,7 +109,7 @@ async def name_keyed_accounts(
     ``username``, and accounts from before the provider column with that
     external id (``auth_provider_id`` NULL).
     """
-    folded_key, folded_name = fold_name(key), fold_name(username)
+    folded_key, folded_name = person_key(key), person_key(username)
     rows = await db.execute(
         select(User.id, User.auth_provider_id, User.external_id, User.username)
         .where(
@@ -136,37 +136,38 @@ async def name_keyed_accounts(
     accounts: list[User] = []
     for row in rows:
         if row.external_id is None:
-            same = fold_name(row.username) == folded_name
+            same = person_key(row.username) == folded_name
         else:
-            same = fold_name(row.external_id) == folded_key
+            same = person_key(row.external_id) == folded_key
         if same and (account := await db.get(User, row.id)) is not None:
             accounts.append(account)
     return accounts
 
 
 async def lock_account_name(db: AsyncSession, username: str) -> None:
-    """Serialise, until commit, whatever may create an account for any spelling
-    of ``username``. The unique index on ``user.username`` compares exactly, so
+    """Serialise, until commit, whatever may create an account under any name
+    ``taken_key`` holds equal to ``username``. The unique index on ``user.username`` compares exactly, so
     it does not stop two of them under two spellings."""
     await db.execute(
         select(
             func.pg_advisory_xact_lock(
-                func.hashtextextended(f"account-name:{fold_name(username)}", 0)
+                func.hashtextextended(f"account-name:{taken_key(username)}", 0)
             )
         )
     )
 
 
 async def account_with_name(db: AsyncSession, username: str) -> User | None:
-    """An account holding any spelling of ``username``, the exact one first."""
-    folded = fold_name(username)
+    """An account whose name a new one for ``username`` may not take
+    (``taken_key``), the exact one first."""
+    folded = taken_key(username)
     rows = await db.execute(
         select(User.id, User.username)
         .where(_may_fold_to(User.username, folded))
         .order_by(User.username != username, User.created_at, User.id)
     )
     for row in rows:
-        if fold_name(row.username) == folded:
+        if taken_key(row.username) == folded:
             return await db.get(User, row.id)
     return None
 
@@ -176,8 +177,8 @@ def _name_taken(provider: AuthProvider, held: User, username: str) -> ExternalSy
     if held.auth_provider_id == provider.id and held.external_id is None:
         detail = (
             f"{held.username!r} is waiting for its first sign-in through this provider, "
-            f"which gave the name {username!r}; that sign-in takes exactly the account's "
-            "name, so delete the account and create it with the provider's spelling"
+            f"which gave the name {username!r}, not a spelling this account's name "
+            "accepts, so delete the account and create it with the provider's spelling"
         )
     else:
         detail = (
@@ -424,7 +425,7 @@ async def sync_external_user(
         # A RADIUS / TACACS+ account keeps the spelling it has stored: the
         # one typed this time names the same person, and a release that
         # compares exactly must still find it.
-        if name_keyed and user.external_id and fold_name(user.external_id) == fold_name(key):
+        if name_keyed and user.external_id and person_key(user.external_id) == person_key(key):
             key = user.external_id
         if user.auth_provider_id != provider.id or user.external_id != key:
             logger.info(
@@ -450,7 +451,11 @@ async def sync_external_user(
             display_name = result.display_name
             # RADIUS / TACACS+ send the typed name as the display name: write
             # the account's own spelling, not this sign-in's.
-            if name_keyed and display_name and fold_name(display_name) == fold_name(user.username):
+            if (
+                name_keyed
+                and display_name
+                and person_key(display_name) == person_key(user.username)
+            ):
                 display_name = user.username
             if display_name and user.display_name != display_name:
                 user.display_name = display_name

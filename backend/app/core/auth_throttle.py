@@ -74,7 +74,7 @@ from typing import Any
 import structlog
 
 from app.config import settings
-from app.core.auth.name_fold import fold_name
+from app.core.auth.name_fold import taken_key
 from app.core.redis_client import make_async_redis
 
 logger = structlog.get_logger(__name__)
@@ -298,7 +298,7 @@ _LOGIN_CLAIM_OPEN = LoginClaim(allowed=True)
 def _login_fail_keys(username: str) -> tuple[str, str]:
     # Case-folded so ``Admin`` and ``admin`` share a budget, and hashed so the
     # key length is bounded whatever was submitted.
-    digest = hashlib.sha256(fold_name(username).encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(taken_key(username).encode("utf-8")).hexdigest()[:32]
     return f"login_fail:user:{digest}", _LOGIN_FAIL_GLOBAL_KEY
 
 

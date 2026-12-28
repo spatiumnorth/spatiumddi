@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import app.api.v1.auth.router as auth_router
 import app.services.mfa_enrol_stepup as stepup
-from app.core.auth.name_fold import fold_name
+from app.core.auth.name_fold import person_key, taken_key
 from app.core.auth.user_sync import ExternalAuthResult, ExternalSyncRejected, sync_external_user
 from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
@@ -28,6 +28,14 @@ from app.models.auth_provider import AuthGroupMapping, AuthProvider
 from app.models.base import Base
 
 NAME_KEYED = ["radius", "tacacs"]
+#: Names a full case folding holds equal and a directory need not.
+LOOK_ALIKES = [
+    ("strau\u00df", "strauss"),
+    ("STRAUSS", "strau\u00df"),
+    ("al\u0131", "ali"),
+    ("\u0130lkay", "ilkay"),
+    ("\u017fam", "sam"),
+]
 PASSWORD = "directory-password"
 
 
@@ -127,7 +135,7 @@ async def _admin_headers(db: AsyncSession) -> dict[str, str]:
 
 async def _count(db: AsyncSession, name: str) -> int:
     names = (await db.execute(select(User.username))).scalars().all()
-    return sum(1 for n in names if fold_name(n) == fold_name(name))
+    return sum(1 for n in names if taken_key(n) == taken_key(name))
 
 
 async def _refusal(db: AsyncSession, provider: AuthProvider, result) -> ExternalSyncRejected:
@@ -243,14 +251,19 @@ async def test_duplicates_with_a_disabled_one_are_refused(
 
 
 @pytest.mark.parametrize("ptype", NAME_KEYED)
-@pytest.mark.parametrize("stored", ["KSmith", "Åsa Öberg", "STRASSE"])
+@pytest.mark.parametrize("stored", ["KSmith", "Åsa Öberg", "MÜLLER", "ΝΙΚΟΣ"])
 @pytest.mark.asyncio
 async def test_an_old_row_is_found_by_comparison(
     db_session: AsyncSession, ptype: str, stored: str
 ) -> None:
     p = await _provider(db_session, ptype)
     row = await _account(db_session, p, stored, external_id=f"{p.id}:{stored}")
-    typed = {"KSmith": "ksmith", "Åsa Öberg": "åsa öberg", "STRASSE": "straße"}[stored]
+    typed = {
+        "KSmith": "ksmith",
+        "Åsa Öberg": "åsa öberg",
+        "MÜLLER": "müller",
+        "ΝΙΚΟΣ": "νικος",
+    }[stored]
 
     user = await sync_external_user(db_session, p, _typed(p, typed))
 
@@ -497,6 +510,17 @@ async def test_on_a_database_that_folds_a_to_z_only(
             p = await _provider(db, "radius")
             row = await _account(db, p, "M\u00dcLLER", external_id=f"{p.id}:M\u00dcLLER")
             await _account(db, None, "J\u00fcrgen")
+            if encoding == "UTF8":
+                # Stored outside ASCII, typed in it: the Kelvin sign, long s.
+                kelvin = await _account(db, p, "\u212aay", external_id=f"{p.id}:\u212aay")
+                await _account(db, None, "\u017fam")
+                assert (await sync_external_user(db, p, _typed(p, "kay"))).id == kelvin.id
+                await db.commit()
+                with pytest.raises(ExternalSyncRejected) as long_s:
+                    await sync_external_user(db, p, _typed(p, "sam"))
+                assert long_s.value.reason == "username_collision"
+                await db.rollback()
+                await db.refresh(p)
 
             found = await sync_external_user(db, p, _typed(p, "m\u00fcller"))
             assert found.id == row.id
@@ -512,7 +536,39 @@ async def test_on_a_database_that_folds_a_to_z_only(
         await admin.dispose()
 
 
-def test_fold_name() -> None:
-    assert fold_name("KIM") == fold_name("kim") == "kim"
-    assert fold_name("A\u030asa") == fold_name("\u00e5SA")
-    assert fold_name("kim\u00b2") != fold_name("kim2")
+def test_person_key() -> None:
+    assert person_key("KIM") == person_key("kim") == "kim"
+    assert person_key("A\u030asa") == person_key("\u00e5SA")
+    greek_upper = "\u039d\u0399\u039a\u039f\u03a3"
+    assert person_key(greek_upper) == person_key("\u03bd\u03b9\u03ba\u03bf\u03c2")
+    assert person_key("kim\u00b2") != person_key("kim2")
+    for one, other in LOOK_ALIKES:
+        assert person_key(one) != person_key(other), (one, other)
+        assert taken_key(one) == taken_key(other), (one, other)
+
+
+def test_one_person_is_always_one_taken_name() -> None:
+    """``taken_key`` is the wider of the two for every character."""
+    for point in range(0x110000):
+        if not 0xD800 <= point < 0xE000:
+            char = chr(point)
+            assert taken_key(person_key(char)) == taken_key(char), hex(point)
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("stored,typed", LOOK_ALIKES)
+@pytest.mark.parametrize("ptype", NAME_KEYED)
+@pytest.mark.asyncio
+async def test_a_look_alike_name_is_another_person(
+    db_session: AsyncSession, ptype: str, stored: str, typed: str, active: bool
+) -> None:
+    """Not signed in to the account, and given none beside it."""
+    p = await _provider(db_session, ptype)
+    held = await _account(db_session, p, stored, external_id=f"{p.id}:{stored}", active=active)
+    held_id = held.id
+
+    exc = await _refusal(db_session, p, _typed(p, typed))
+
+    assert exc.reason == "username_collision"
+    assert exc.account_id == held_id
+    assert await _count(db_session, stored) == 1
