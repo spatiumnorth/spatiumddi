@@ -1198,7 +1198,8 @@ work only in their own.
    with a `*` / `*` role cannot be bound. Only a superadmin may remove a member from a
    bound group or delete it. A sign-in through a directory or SSO keeps the membership of a
    bound group that no mapping of that provider names; one that a mapping does name follows
-   the directory.
+   the directory. Removing a group's last mapping therefore removes nobody from it: a
+   superadmin removes the members.
 3. **Pin a token** (optional): an API token created with a `tenant_id` sees that tenant
    only; for a tenant user it can only narrow, never widen.
 

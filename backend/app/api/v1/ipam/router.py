@@ -1170,10 +1170,31 @@ async def _names_of_other_tenants(
             DNSRecord.record_type.in_(["A", "AAAA", "CNAME"]),
         )
     )
+    # A row given no zone takes its subnet's at the next DNS sync.
+    unzoned = (
+        select(func.lower(IPAddress.hostname), Subnet.id)
+        .join(Subnet, Subnet.id == IPAddress.subnet_id)
+        .join(IPSpace, IPSpace.id == Subnet.space_id)
+        .where(
+            others,
+            func.lower(IPAddress.hostname).in_(wanted),
+            IPAddress.forward_zone_id.is_(None),
+            IPAddress.status.not_in(["network", "broadcast"]),
+            holds_address(),
+        )
+    )
     found: set[tuple[str, uuid.UUID]] = set()
     with every_tenant(db):
         for query in (in_ipam, in_dns):
             found |= {(name, zone_id) for name, zone_id in (await db.execute(query)).all()}
+        zone_of: dict[uuid.UUID, uuid.UUID | None] = {}
+        for name, subnet_id in (await db.execute(unzoned)).all():
+            if subnet_id not in zone_of:
+                other = await db.get(Subnet, subnet_id)
+                zone_of[subnet_id] = await _resolve_effective_zone(db, other) if other else None
+            zone_id = zone_of[subnet_id]
+            if zone_id is not None and zone_id in zone_ids:
+                found.add((name, zone_id))
     return found
 
 
@@ -1205,6 +1226,26 @@ async def other_tenant_name_refusal(
     if not await _names_of_other_tenants(db, [hostname], zones):
         return None
     return f"The name {hostname.strip()} is already in use."
+
+
+async def _refuse_name_of_another_tenant(
+    db: AsyncSession,
+    subnet: Subnet,
+    hostname: str,
+    zone_id: uuid.UUID | None,
+    extra_zone_ids: Collection[object] | None,
+) -> None:
+    """409 when a tenant user's new row would hold another tenant's name.
+    ``zone_id`` None (no zone chosen, or "None (no DNS record)") is asked about
+    the subnet's zone, which the next DNS sync would publish the row into."""
+    if session_scope(db) is None:
+        return
+    zone_id = zone_id or await _resolve_effective_zone(db, subnet)
+    taken = await other_tenant_name_refusal(
+        db, hostname, forward_zone_ids_in_order(zone_id, extra_zone_ids)
+    )
+    if taken is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, taken)
 
 
 async def _check_ip_collisions(
@@ -12310,13 +12351,12 @@ async def create_address(
     effective_zone = (
         None if no_dns else (explicit_zone or await _resolve_effective_zone(db, subnet))
     )
+    if body.hostname:
+        await _refuse_name_of_another_tenant(
+            db, subnet, body.hostname, effective_zone, None if no_dns else body.extra_zone_ids
+        )
     if body.hostname and not no_dns:
         await _assert_alias_names_fit(db, body.aliases, effective_zone)
-        taken = await other_tenant_name_refusal(
-            db, body.hostname, forward_zone_ids_in_order(effective_zone, body.extra_zone_ids)
-        )
-        if taken is not None:
-            raise HTTPException(status.HTTP_409_CONFLICT, taken)
     if not body.force:
         warnings = await address_create_warnings(
             db,
@@ -12850,17 +12890,21 @@ async def update_address(
     zone_cleared_now = "dns_zone_id" in touched and not body.dns_zone_id
     # A tenant user's edit that publishes a name somewhere new: a new name, zone
     # or additional zone, or a row that held no name (orphan, released) again.
+    # A cleared zone is the subnet's at the next DNS sync.
     if (
         session_scope(db) is not None
         and new_name
-        and not zone_cleared_now
         and (
             hostname_or_zone_touched
             or extra_zones_touched
             or (old_status in ("orphan", "available") and body.status not in (None, old_status))
         )
     ):
-        zone_of = uuid.UUID(body.dns_zone_id) if body.dns_zone_id else ip.forward_zone_id
+        zone_of = (
+            (uuid.UUID(body.dns_zone_id) if body.dns_zone_id else None)
+            if "dns_zone_id" in touched
+            else ip.forward_zone_id
+        )
         if zone_of is None:
             name_subnet = await db.get(Subnet, ip.subnet_id)
             if name_subnet is not None:
@@ -14010,10 +14054,6 @@ async def _build_bulk_allocate_candidates(
             )
         )
         taken_hosts = {h.lower() for (h,) in rows.all() if h}
-        # A tenant user takes no name another tenant holds in the shared zone.
-        taken_hosts |= {
-            name for name, _ in await _names_of_other_tenants(db, host_set, [effective_zone])
-        }
         # #6143 — nor is one another address's record still answers free.
         answering: dict[str, set[str]] = {}
         for rec_name, rec_address in (
@@ -14042,6 +14082,17 @@ async def _build_bulk_allocate_candidates(
                 items[idx].fqdn_collision = True
             else:
                 seen_in_batch.add(h_lower)
+
+    # A tenant user takes no name another tenant holds in the shared zone, with
+    # DNS records off too: the next DNS sync publishes into the subnet's zone.
+    if name_pairs and session_scope(db) is not None:
+        name_zone = effective_zone or await _resolve_effective_zone(db, subnet)
+        theirs = await _names_of_other_tenants(
+            db, {h for (h, _) in name_pairs}, [name_zone] if name_zone else []
+        )
+        for h_lower, idx in name_pairs:
+            if (h_lower, name_zone) in theirs:
+                items[idx].fqdn_collision = True
 
     return items, warnings, effective_zone
 
@@ -14493,13 +14544,12 @@ async def allocate_next_ip(
     effective_zone = (
         None if no_dns else (explicit_zone or await _resolve_effective_zone(db, subnet))
     )
+    if body.hostname:
+        await _refuse_name_of_another_tenant(
+            db, subnet, body.hostname, effective_zone, None if no_dns else body.extra_zone_ids
+        )
     if body.hostname and not no_dns:
         await _assert_alias_names_fit(db, body.aliases, effective_zone)
-        taken = await other_tenant_name_refusal(
-            db, body.hostname, forward_zone_ids_in_order(effective_zone, body.extra_zone_ids)
-        )
-        if taken is not None:
-            raise HTTPException(status.HTTP_409_CONFLICT, taken)
         held = await hostname_cname_refusal(
             db,
             subnet,
@@ -15666,8 +15716,23 @@ async def bulk_edit_addresses(
                 )
                 continue
 
-            if new_zone_id is not None and new_zone_id != ip.forward_zone_id:
-                taken = await other_tenant_name_refusal(db, ip.hostname, [new_zone_id], ip=ip)
+            # A tenant user's row that changes zone, or holds its name again
+            # (released), is asked as on the single edit.
+            zone_moves = apply_zone and new_zone_id != ip.forward_zone_id
+            holds_again = ip.status == "available" and scalar_changes.get("status") not in (
+                None,
+                "available",
+            )
+            if session_scope(db) is not None and ip.hostname and (zone_moves or holds_again):
+                target = new_zone_id if apply_zone else ip.forward_zone_id
+                if target is None:
+                    named_in = await db.get(Subnet, ip.subnet_id)
+                    if named_in is not None:
+                        target = await _resolve_effective_zone(db, named_in)
+                extras = [] if apply_zone and new_zone_id is None else ip.extra_zone_ids
+                taken = await other_tenant_name_refusal(
+                    db, ip.hostname, forward_zone_ids_in_order(target, extras), ip=ip
+                )
                 if taken is not None:
                     skipped.append(ip.id)
                     skipped_reasons[str(ip.id)] = taken

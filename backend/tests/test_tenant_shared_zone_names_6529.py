@@ -69,6 +69,16 @@ async def _holders(db: AsyncSession, name: str) -> int:
     return len(rows.all())
 
 
+async def _row(db: AsyncSession, side: Side, address: str, name: str, **kw: Any) -> str:
+    """A row put there directly, as data from before the refusal."""
+    row = IPAddress(subnet_id=side.subnet.id, address=address, hostname=name, **kw)
+    db.add(row)
+    await db.commit()
+    ip_id = str(row.id)
+    reset_scope(db)
+    return ip_id
+
+
 def _refused(r: Any) -> None:
     assert r.status_code == 409, r.text
     assert r.json() == {"detail": TAKEN}
@@ -119,17 +129,8 @@ async def test_update_refuses_a_move_into_the_zone(
 ) -> None:
     a, b, _, zone = scene
     await _hold(client, db_session, a)
-    # Named without DNS, then pointed at the shared zone.
-    r = await send(
-        client,
-        db_session,
-        "POST",
-        f"/api/v1/ipam/subnets/{b.subnet.id}/addresses",
-        b.headers,
-        json={"address": "10.70.1.41", "hostname": "alder-mail", "dns_zone_id": ""},
-    )
-    assert r.status_code == 201, r.text
-    ip_id = r.json()["id"]
+    # A row that shares the name and was given no zone.
+    ip_id = await _row(db_session, b, "10.70.1.41", "alder-mail")
     _refused(
         await send(
             client,
@@ -224,6 +225,123 @@ async def test_a_name_held_without_a_record_is_refused(
             json={"address": "10.70.1.41", "hostname": "alder-mail", "status": "reserved"},
         )
     )
+
+
+# Sync DNS gives a row without a zone the subnet's, so naming one is a claim too.
+
+
+async def test_a_name_without_dns_records_is_refused(
+    client: AsyncClient, db_session: AsyncSession, scene
+) -> None:
+    a, b, _, _ = scene
+    await _hold(client, db_session, a)
+    base = f"/api/v1/ipam/subnets/{b.subnet.id}"
+    for path, body in (
+        (f"{base}/addresses", {"address": "10.70.1.41"}),
+        (f"{base}/next", {}),
+    ):
+        _refused(
+            await send(
+                client,
+                db_session,
+                "POST",
+                path,
+                b.headers,
+                json={**body, "hostname": "alder-mail", "dns_zone_id": "", "force": True},
+            )
+        )
+
+
+async def test_bulk_allocate_without_dns_records_skips_the_name(
+    client: AsyncClient, db_session: AsyncSession, scene
+) -> None:
+    a, b, _, _ = scene
+    await _hold(client, db_session, a, "node-2")
+    r = await send(
+        client,
+        db_session,
+        "POST",
+        f"/api/v1/ipam/subnets/{b.subnet.id}/bulk-allocate",
+        b.headers,
+        json={
+            "range_start": "10.70.1.20",
+            "range_end": "10.70.1.22",
+            "hostname_template": "node-{n}",
+            "create_dns_records": False,
+        },
+    )
+    assert r.status_code == 200 and r.json()["created"] == 2, r.text
+
+
+async def test_rename_while_clearing_the_zone_is_refused(
+    client: AsyncClient, db_session: AsyncSession, scene
+) -> None:
+    a, b, _, _ = scene
+    await _hold(client, db_session, a)
+    _refused(
+        await send(
+            client,
+            db_session,
+            "PUT",
+            f"/api/v1/ipam/addresses/{b.address.id}",
+            b.headers,
+            json={"hostname": "alder-mail", "dns_zone_id": "", "force": True},
+        )
+    )
+
+
+async def test_another_tenants_row_without_a_zone_holds_its_name(
+    client: AsyncClient, db_session: AsyncSession, scene
+) -> None:
+    a, b, _, _ = scene
+    r = await send(
+        client,
+        db_session,
+        "POST",
+        f"/api/v1/ipam/subnets/{a.subnet.id}/addresses",
+        a.headers,
+        json={"address": "10.50.1.40", "hostname": "alder-mail", "dns_zone_id": ""},
+    )
+    assert r.status_code == 201, r.text
+    _refused(
+        await send(
+            client,
+            db_session,
+            "POST",
+            f"/api/v1/ipam/subnets/{b.subnet.id}/addresses",
+            b.headers,
+            json={"address": "10.70.1.41", "hostname": "alder-mail"},
+        )
+    )
+
+
+@pytest.mark.parametrize("with_zone", [False, True])
+async def test_bulk_edit_does_not_bring_back_a_released_name(
+    client: AsyncClient, db_session: AsyncSession, scene, with_zone: bool
+) -> None:
+    a, b, _, zone = scene
+    ip_id = await _row(
+        db_session,
+        b,
+        "10.70.1.41",
+        "alder-mail",
+        status="available",
+        mac_address="02:00:00:00:00:41",
+        forward_zone_id=zone.id,
+    )
+    await _hold(client, db_session, a)
+    changes = {"status": "allocated"} | ({"dns_zone_id": str(zone.id)} if with_zone else {})
+    r = await send(
+        client,
+        db_session,
+        "POST",
+        "/api/v1/ipam/addresses/bulk-edit",
+        b.headers,
+        json={"ip_ids": [ip_id], "changes": changes},
+    )
+    assert r.status_code == 200, r.text
+    assert list(r.json()["skipped_reasons"].values()) == [TAKEN]
+    assert await _holders(db_session, "alder-mail") == 1
 
 
 async def test_operator_is_warned_and_may_force(

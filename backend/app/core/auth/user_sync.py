@@ -470,15 +470,16 @@ async def sync_external_user(
     # MissingGreenlet. `awaitable_attrs` is the async-safe way to force the
     # load in an await-context; after this, the plain assignment is safe.
     await user.awaitable_attrs.groups
-    mapped = set(
-        await db.scalars(
-            select(AuthGroupMapping.internal_group_id).where(
-                AuthGroupMapping.provider_id == provider.id
+    bound = [g for g in user.groups if g.tenant_id is not None]
+    if bound:
+        mapped = set(
+            await db.scalars(
+                select(AuthGroupMapping.internal_group_id).where(
+                    AuthGroupMapping.provider_id == provider.id
+                )
             )
         )
-    )
-    user.groups = groups + [
-        g for g in user.groups if g.tenant_id is not None and g.id not in mapped
-    ]
+        bound = [g for g in bound if g.id not in mapped]
+    user.groups = groups + bound
 
     return user
