@@ -38,6 +38,7 @@ from app.api.token_binding import checks_bound_rows
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
+from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
 from app.core.dns_names import (
     MAX_NAME_LEN,
     bind_check_names_error,
@@ -4605,6 +4606,8 @@ async def _sync_dns_record(
                 # zone the address is written to (#4797), which an additional
                 # zone of another view makes different from the subnet's.
                 await ensure_reverse_zones_for_subnet(db, subnet, None, view_zone_id=zone.id)
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — best-effort, don't block IP allocation
             pass
 

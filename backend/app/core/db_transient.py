@@ -18,7 +18,7 @@ from __future__ import annotations
 import errno
 import socket
 
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from sqlalchemy.exc import InterfaceError as SAInterfaceError
 from sqlalchemy.exc import TimeoutError as SAPoolTimeoutError
 
@@ -52,6 +52,13 @@ _ASYNCPG_CONNECTION_GONE = frozenset(
 # drive through its retries and the orphan sweep for as long as the fault
 # lasted, instead of failing the run with the reason.
 _DB_DRIVER_MODULES = ("sqlalchemy", "asyncpg")
+
+
+# After one of these the session's transaction can do nothing more: a
+# statement that timed out, deadlocked or was refused. A best-effort step
+# inside a transaction must let them out; swallowing one only hides the cause
+# from whoever meets the broken transaction next (#6828, #6829).
+BROKEN_TRANSACTION_ERRORS = (TimeoutError, DBAPIError, PendingRollbackError)
 
 
 def _sqlstate_transient(sqlstate: object) -> bool:
