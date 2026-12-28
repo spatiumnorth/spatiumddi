@@ -269,6 +269,11 @@ on inactive.
    Group membership synced from an identity provider at sign-in is not bounded
    by this: it follows the provider group mappings, which only a superadmin
    configures.
+
+   A group bound to a [tenant](#tenant-users-4263) is narrower still: only a
+   superadmin may remove a member from it or delete it, because either ends
+   that member's confinement. A sign-in keeps the membership of a bound group
+   that no mapping of the provider names.
 6. **At least one active superadmin.** Any change that would leave no active
    superadmin — through the `is_superadmin` flag or a `{*, *}` role — is refused
    with 409 and a `denied` audit row: disabling, un-flagging or deleting a user;
