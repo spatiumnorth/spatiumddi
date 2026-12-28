@@ -139,6 +139,10 @@ async def test_an_alias_typed_at_none_waits(client: AsyncClient, db_session: Asy
     # A name cannot be a CNAME and an address at once, waiting or not.
     clash = await client.post(url, headers=headers, json={"name": "www", "record_type": "A"})
     assert clash.status_code == 409, clash.text
+    # One added by mistake can be taken back before it was ever served.
+    extra = await client.post(url, headers=headers, json={"name": "typo", "record_type": "CNAME"})
+    gone = await client.delete(f"{url}/{extra.json()['id']}", headers=headers)
+    assert gone.status_code == 204, gone.text
     await db_session.rollback()
     await db_session.refresh(zone)
     assert await _live_zone(db_session, zone.id) == []
@@ -241,6 +245,51 @@ async def test_none_leaves_no_dns_name_on_the_address(
         .execution_options(populate_existing=True)
     )
     assert row is not None and row.reverse_zone_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("door", ["addresses", "next"])
+@pytest.mark.parametrize(
+    "beside", [{"extra_zone_ids": "other"}, {"aliases": [{"name": "w", "record_type": "A"}]}]
+)
+async def test_create_refuses_what_none_would_drop(
+    client: AsyncClient, db_session: AsyncSession, door: str, beside: dict
+) -> None:
+    headers, sid, _zone, other = await _setup(client, db_session, subnet_zone=True)
+    if "extra_zone_ids" in beside:
+        beside = {"extra_zone_ids": [str(other.id)]}
+    body = {"hostname": "nowhere", "dns_zone_id": "", **beside}
+    if door == "addresses":
+        body["address"] = "10.97.5.40"
+
+    r = await client.post(f"/api/v1/ipam/subnets/{sid}/{door}", headers=headers, json=body)
+
+    assert r.status_code == 422, r.text
+    assert 'DNS zone "None"' in r.json()["detail"]
+    assert await db_session.scalar(select(IPAddress).where(IPAddress.hostname == "nowhere")) is None
+
+
+@pytest.mark.asyncio
+async def test_edit_refuses_a_new_extra_zone_beside_none(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, other = await _setup(client, db_session, subnet_zone=True)
+    zone_id, other_id = zone.id, other.id
+    ip_id = await _alloc(client, headers, sid, "10.97.5.41", "h41")
+
+    await _put(
+        client,
+        headers,
+        ip_id,
+        {"dns_zone_id": None, "extra_zone_ids": [str(other_id)]},
+        expect=422,
+    )
+    await db_session.rollback()
+    assert ("h41", "A", "10.97.5.41") in await _live_zone(db_session, zone_id)
+    # Sending back the extra zones it already has, with "None", still clears.
+    await _put(client, headers, ip_id, {"extra_zone_ids": [str(other_id)]})
+    await _put(client, headers, ip_id, {"dns_zone_id": None, "extra_zone_ids": [str(other_id)]})
+    assert await _live_zone(db_session, other_id) == []
 
 
 @pytest.mark.asyncio

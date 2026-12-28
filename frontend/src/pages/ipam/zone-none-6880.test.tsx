@@ -109,6 +109,38 @@ const address = {
 } as unknown as IPAddress;
 
 describe('DNS Zone "None" in the IPAM dialogs', () => {
+  it("Allocate IP offers and sends no extra zone beside None (#6879)", async () => {
+    stubs();
+    const create = vi.fn((..._a: unknown[]) => new Promise(() => {}));
+    answer("ipamApi", "nextAddress", create);
+    answer("ipamApi", "getSubnet", () =>
+      Promise.resolve({ id: "sub-1", dns_split_horizon: true }),
+    );
+    answer("ipamApi", "previewNextIp", () =>
+      Promise.resolve({ address: "10.0.0.2", strategy: "sequential" }),
+    );
+    open(<AddAddressModal subnetId="sub-1" onClose={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText("Required"), {
+      target: { value: "web" },
+    });
+    fireEvent.click(await screen.findByRole("checkbox", { name: "out.test" }));
+
+    fireEvent.change(await zoneSelect(), { target: { value: "" } });
+
+    expect(screen.queryByRole("checkbox", { name: "out.test" })).toBeNull();
+    expect(screen.getByText(/Not available with DNS Zone None/)).toBeTruthy();
+    const button = screen.getByRole("button", {
+      name: "Allocate",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(create.mock.calls[0][1]).toMatchObject({ dns_zone_id: "" });
+    expect(
+      (create.mock.calls[0][1] as { extra_zone_ids?: string[] }).extra_zone_ids,
+    ).toBeUndefined();
+  });
+
   it("Edit address says aliases wait, and Save re-reads them (#6880)", async () => {
     stubs();
     const listAliases = vi.fn(() => Promise.resolve([]));

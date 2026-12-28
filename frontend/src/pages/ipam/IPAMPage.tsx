@@ -4291,6 +4291,8 @@ export function AddAddressModal({
   const publishZoneId = dnsZoneTouched
     ? dnsZoneId
     : dnsZoneId || effectiveDns?.dns_zone_id || "";
+  // #6879 — "None" picked: published nowhere, so no extra zone goes with it.
+  const noDnsZone = dnsZoneTouched && !dnsZoneId;
   const zoneListUnreadable =
     dnsOn &&
     zonesSettled &&
@@ -4326,7 +4328,8 @@ export function AddAddressModal({
               custom_fields: shownCustomFields,
               tags: tagRowsToRecord(tagRows),
               dns_zone_id: zoneParam,
-              extra_zone_ids: extraZoneIds.length ? extraZoneIds : undefined,
+              extra_zone_ids:
+                !noDnsZone && extraZoneIds.length ? extraZoneIds : undefined,
               aliases: cleanedAliases.length ? cleanedAliases : undefined,
               role: roleParam as IPRole | undefined,
               reserved_until: reservedIso,
@@ -4344,7 +4347,8 @@ export function AddAddressModal({
               custom_fields: shownCustomFields,
               tags: tagRowsToRecord(tagRows),
               dns_zone_id: zoneParam,
-              extra_zone_ids: extraZoneIds.length ? extraZoneIds : undefined,
+              extra_zone_ids:
+                !noDnsZone && extraZoneIds.length ? extraZoneIds : undefined,
               aliases: cleanedAliases.length ? cleanedAliases : undefined,
               role: roleParam as IPRole | undefined,
               reserved_until: reservedIso,
@@ -4676,41 +4680,48 @@ export function AddAddressModal({
             available (otherwise there's nothing to fan out to). */}
         {splitHorizon && availableZones.length > 1 && (
           <Field label="Also publish in (extra zones)">
-            <div className="space-y-1 rounded border bg-muted/20 p-2">
-              {availableZones
-                .filter((z) => z.id !== dnsZoneId)
-                .map((z) => {
-                  const checked = extraZoneIds.includes(z.id);
-                  return (
-                    <label
-                      key={z.id}
-                      className="flex items-center gap-2 text-xs cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        className="h-3.5 w-3.5"
-                        checked={checked}
-                        onChange={(e) => {
-                          setExtraZoneIds((prev) =>
-                            e.target.checked
-                              ? [...prev, z.id]
-                              : prev.filter((id) => id !== z.id),
-                          );
-                        }}
-                      />
-                      <Globe2 className="h-3 w-3 text-muted-foreground" />
-                      <span className="font-mono">
-                        {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
-                      </span>
-                    </label>
-                  );
-                })}
-              <p className="pt-1 text-[11px] text-muted-foreground">
-                Each checked zone publishes its own A/AAAA record. Useful for
-                split-horizon deployments where the same hostname must resolve
-                through both internal and external resolvers.
+            {noDnsZone ? (
+              <p className="py-1 text-xs text-muted-foreground">
+                Not available with DNS Zone None: the address is published in no
+                zone.
               </p>
-            </div>
+            ) : (
+              <div className="space-y-1 rounded border bg-muted/20 p-2">
+                {availableZones
+                  .filter((z) => z.id !== dnsZoneId)
+                  .map((z) => {
+                    const checked = extraZoneIds.includes(z.id);
+                    return (
+                      <label
+                        key={z.id}
+                        className="flex items-center gap-2 text-xs cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          className="h-3.5 w-3.5"
+                          checked={checked}
+                          onChange={(e) => {
+                            setExtraZoneIds((prev) =>
+                              e.target.checked
+                                ? [...prev, z.id]
+                                : prev.filter((id) => id !== z.id),
+                            );
+                          }}
+                        />
+                        <Globe2 className="h-3 w-3 text-muted-foreground" />
+                        <span className="font-mono">
+                          {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
+                        </span>
+                      </label>
+                    );
+                  })}
+                <p className="pt-1 text-[11px] text-muted-foreground">
+                  Each checked zone publishes its own A/AAAA record. Useful for
+                  split-horizon deployments where the same hostname must resolve
+                  through both internal and external resolvers.
+                </p>
+              </div>
+            )}
           </Field>
         )}
         <div className="grid grid-cols-2 gap-2">
@@ -4858,7 +4869,9 @@ export function AddAddressModal({
                 back when it is restored; deleted when the IP is purged.
                 {!publishZoneId && !zonesPending && !effectiveDnsError && (
                   <span className="ml-1 text-amber-600">
-                    Requires a DNS zone on this subnet.
+                    {noDnsZone
+                      ? "Not with DNS Zone None: pick a zone, or add them later."
+                      : "Requires a DNS zone on this subnet."}
                   </span>
                 )}
                 {effectiveDnsError && (

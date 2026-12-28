@@ -1788,6 +1788,28 @@ def _refuse_tenant_probing(db: AsyncSession, detail: str = TENANT_REFUSED_DETAIL
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
+def _refuse_beside_no_dns(
+    dns_zone_id: str | None, extra_zone_ids: Iterable[str] | None, aliases: list[Any]
+) -> None:
+    """422 for a create with DNS zone "None" (``""``) that also asks for an
+    extra zone or an alias (#6879): neither has anything to go with, and both
+    were dropped without a word."""
+    if dns_zone_id != "":
+        return
+    if extra_zone_ids:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'extra_zone_ids cannot be combined with DNS zone "None": an address '
+            "with no zone is published nowhere. Pick a DNS zone, or leave out the extra zones.",
+        )
+    if aliases:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'aliases cannot be combined with DNS zone "None". Pick a DNS zone, or add '
+            "the aliases to the address afterwards: they wait until it has a zone.",
+        )
+
+
 def _refuse_tenant_aliases(db: AsyncSession, aliases: list[Any]) -> None:
     """Aliases are DNS records, and a tenant user is refused the alias endpoints
     (``tenant_policy``), so an address create or Next available may not carry
@@ -12214,6 +12236,7 @@ async def create_address(
     subnet_id: uuid.UUID, body: IPAddressCreate, current_user: CurrentUser, db: DB
 ) -> IPAddress:
     _refuse_tenant_aliases(db, body.aliases)
+    _refuse_beside_no_dns(body.dns_zone_id, body.extra_zone_ids, body.aliases)
     await share_address_write(db, [subnet_id])  # #6448: first lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
@@ -12752,6 +12775,10 @@ async def update_address(
             ],
             already=[ip.forward_zone_id, *(ip.extra_zone_ids or [])],
         )
+    # #6879 — "None" clears the extra zones too, so one it would add is refused
+    # rather than dropped. Sending back those the address has is not adding.
+    if "dns_zone_id" in touched and not body.dns_zone_id:
+        _refuse_beside_no_dns("", set(body.extra_zone_ids or []) - set(ip.extra_zone_ids or []), [])
     # "Touched" means CHANGED, not merely present: a client may send the whole
     # row back (the Edit dialog did), so presence alone re-ran every
     # collision check and an untouched Save of a row that already shared a MAC
@@ -13283,6 +13310,17 @@ async def delete_alias(
     # address's own delete.
     await _require_ip_deletable(db, current_user, ip)
     rec = await db.get(DNSRecord, record_id)
+    if rec is None:
+        # #6880 — one added while the address was out of DNS is stored withdrawn,
+        # and whoever added it may take it back: it was never served.
+        rec = await db.scalar(
+            select(DNSRecord)
+            .where(
+                DNSRecord.id == record_id,
+                DNSRecord.deletion_batch_id == zone_none_alias_batch_id(ip.id),
+            )
+            .execution_options(include_deleted=True)
+        )
     if rec is None or rec.ip_address_id != ip.id:
         raise HTTPException(status_code=404, detail="Alias not found")
     if not rec.ip_alias:
@@ -13293,7 +13331,7 @@ async def delete_alias(
             detail="Can't delete the address's own DNS record — change the IP's hostname, its extra zones, or delete the IP instead.",
         )
     zone = await db.get(DNSZone, rec.zone_id)
-    if zone is not None:
+    if zone is not None and rec.deleted_at is None:
         await _enqueue_dns_op(
             db,
             zone,
@@ -14427,6 +14465,7 @@ async def allocate_next_ip(
 ) -> IPAddress:
     """Atomically allocate the next available IP in the subnet."""
     _refuse_tenant_aliases(db, body.aliases)
+    _refuse_beside_no_dns(body.dns_zone_id, body.extra_zone_ids, body.aliases)
     await validate_custom_field_values(db, "ip_address", body.custom_fields)
     # Lock the subnet row to serialise concurrent allocations. `of=Subnet`
     # restricts the FOR UPDATE to the base table; Subnet has joined-eager
