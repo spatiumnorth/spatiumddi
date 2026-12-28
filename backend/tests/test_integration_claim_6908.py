@@ -430,6 +430,31 @@ async def test_a_name_left_by_a_deleted_reservation_makes_way(
 
 
 @pytest.mark.asyncio
+async def test_an_address_freed_before_its_host_came_is_mended(db_session: AsyncSession) -> None:
+    rig = await _rig(db_session, "docker")
+    row_id = await rig.row(docker_host_id=rig.target.id, user_modified_at=_now())
+    user, _ = await _admin(db_session)
+    db_session.add(
+        AuditLog(
+            user_id=user.id,
+            user_display_name="Op",
+            auth_source="local",
+            action="update",
+            resource_type="ip_address",
+            resource_id=str(row_id),
+            resource_display=ADDRESS,
+            old_value={"status": "allocated"},
+            new_value={"status": "available"},
+        )
+    )
+    await db_session.commit()
+
+    await rig.sync()
+    row = await rig.read()
+    assert row is not None and (row.status, row.hostname) == ("docker-container", "web1")
+
+
+@pytest.mark.asyncio
 async def test_a_lock_on_an_empty_free_row_does_not_outlive_its_host(
     db_session: AsyncSession,
 ) -> None:

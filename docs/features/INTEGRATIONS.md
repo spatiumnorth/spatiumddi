@@ -33,9 +33,9 @@ Every integration follows the same reconciler pattern:
     - A row that does not read `available` is locked.
     - An `available` row with no host name, description, MAC, DUID, DHCP reservation or lease — what a deleted reservation leaves — is **not** locked. The sync writes the host onto it, and it goes when the host does. Tags and custom fields alone do not lock either.
     - An `available` row that a person wrote is locked and keeps what was written, but takes the source's status, so it is not offered as free while a host is on it. The sync warnings and the audit log say so. It reads `available` again when the host leaves, unless a person has set its status since.
-    - A row an earlier release claimed and left reading `available` is put right at the next sync, unless the audit log shows that a person set it to `available` themselves. The name and MAC that an earlier release left on the address of a deleted reservation make way for the host, unless somebody has written the address since.
+    - A row an earlier release claimed and left reading `available` is put right at the next sync, unless the audit log shows that a person set it to `available` while it was mirrored. The name and MAC that an earlier release left on the address of a deleted reservation make way for the host, unless somebody has written the address since.
 
-    When a host leaves, a row that was never locked is deleted. One exception: a row that already carried tags, custom fields, a role, an owner, a manager, a decommission date, an icon, or an OT, BACnet, DICOM, multicast or E911 record when it was claimed is kept instead, freed and left to no integration (an E911 binding is switched off). Deleting the integration keeps such a row too, and so does moving it to another IP space.
+    When a host leaves, a row that was never locked is deleted. One exception: a row that already carried tags, custom fields, a role, an owner, a manager, a decommission date, an icon, or an OT, BACnet, DICOM, multicast or E911 record when it was claimed is kept instead, freed and left to no integration (an E911 binding is switched off). Deleting the integration keeps such a row too, and so does moving it to another IP space, both as it stands.
 
 ---
 

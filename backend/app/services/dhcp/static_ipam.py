@@ -70,7 +70,12 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSZone
-from app.models.ipam import IPAddress, IpMacHistory, Subnet
+from app.models.ipam import (
+    IP_STATUSES_INTEGRATION_OWNED,
+    IPAddress,
+    IpMacHistory,
+    Subnet,
+)
 from app.services.dhcp.ipam_mirror import (
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
@@ -1036,8 +1041,15 @@ def _record_late(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     """
     if row.status == "static_dhcp":
         return {"address": norm_ip(str(row.address)), _NOT_RECORDED_KEY: True}
-    # The mirror publishes no records of its own on the row.
-    return {**_row_before(row, st), "published": False, "forward_zone_id": None}
+    # The mirror publishes no records of its own on the row. ``same_device`` off:
+    # these are the source's values, which a later save of the reservation must
+    # not replace with its own, however much the two hosts look alike (#6934).
+    return {
+        **_row_before(row, st),
+        "published": False,
+        "forward_zone_id": None,
+        "same_device": False,
+    }
 
 
 def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
@@ -1055,6 +1067,19 @@ def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
             _MIRROR_DESCRIPTION_KEY: row.description,
         },
     )
+
+
+async def hold_claimed_reservation(db: AsyncSession, row: IPAddress) -> None:
+    """Lock a reservation's row an integration has just claimed, and record that
+    the lock is nobody's edit (#6908).
+
+    The reservation came first here, and its host after it. With a bare lock,
+    releasing the reservation would leave the row locked and nameless for good
+    instead of the integration's.
+    """
+    st = await _load_reservation_any(db, row.static_assignment_id)
+    if st is not None:
+        _hold_reserved_mirror(st, row)
 
 
 def _is_gateway(subnet: Subnet, address: str) -> bool:
@@ -1085,6 +1110,12 @@ def _state_to_give_back(
     # #6870 — a mirrored row whose source went while it was reserved has
     # nothing to go back to: the sync would have deleted it.
     if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
+        before = None
+    # #6908 — nor has one somebody edited meanwhile: what they wrote stays on the
+    # row, and the host that is gone does not come back with it. ``dhcp`` is a
+    # lease's status too, and those rows have no integration.
+    gone = IP_STATUSES_INTEGRATION_OWNED - {"dhcp"}
+    if before is not None and before.get("status") in gone and owning_integration(row) is None:
         before = None
     if before is not None and before.get(_NOT_RECORDED_KEY):
         before = None

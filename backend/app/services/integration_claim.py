@@ -18,7 +18,7 @@ description and MAC against the sync.
   takes the source's status, so it is not offered while a host is on it.
 
 A row an earlier build locked as ``available`` is mended at the next sync,
-unless the audit log shows a person set it to ``available`` themselves. The name
+unless the audit log shows a person set it to ``available`` while it was mirrored. The name
 and MAC an earlier build left on the row of a deleted reservation are nobody's
 and make way for the host (:func:`_drop_released_identity`).
 
@@ -44,7 +44,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
-from app.models.ipam import IPAddress
+from app.models.ipam import IP_STATUSES_INTEGRATION_OWNED, IPAddress
 from app.services.dhcp.normalize import norm_mac
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP,
@@ -145,9 +145,10 @@ def _audit_of(row: IPAddress) -> list[Any]:
 
 
 async def _person_set_available(db: AsyncSession, row: IPAddress) -> bool:
-    """Did a person make this row ``available`` themselves? Releasing a DHCP
-    reservation also writes ``static_dhcp`` → ``available`` under the user who
-    did it, and is not that choice."""
+    """Did a person make this row ``available`` while a mirror had a host on it?
+    Freeing an address before its host came is not that choice, nor is releasing
+    a DHCP reservation, which writes ``static_dhcp`` → ``available`` under the
+    user who did it."""
     old = AuditLog.old_value["status"].astext
     return bool(
         await db.scalar(
@@ -156,7 +157,7 @@ async def _person_set_available(db: AsyncSession, row: IPAddress) -> bool:
                     *_audit_of(row),
                     AuditLog.user_id.is_not(None),
                     AuditLog.new_value["status"].astext == "available",
-                    old.not_in(("available", "static_dhcp")),
+                    old.in_(IP_STATUSES_INTEGRATION_OWNED),
                 )
             )
         )
@@ -223,7 +224,14 @@ async def claim_address(
         setattr(row, own_fk, target_id)
     if row.status != "available":
         if not ours and row.user_modified_at is None:
-            row.user_modified_at = datetime.now(UTC)
+            if row.status == "static_dhcp" and row.static_assignment_id:
+                from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+                    hold_claimed_reservation,
+                )
+
+                await hold_claimed_reservation(db, row)
+            if row.user_modified_at is None:
+                row.user_modified_at = datetime.now(UTC)
         return set()
 
     if ours:
