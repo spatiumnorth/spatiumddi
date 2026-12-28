@@ -160,6 +160,7 @@ class ScopeConflictOut(BaseModel):
     overwrite_removes: list[str] = Field(default_factory=list)
     overwrite_keeps: list[str] = Field(default_factory=list)
     overwrite_frees: list[str] = Field(default_factory=list)
+    overwrite_returns: list[str] = Field(default_factory=list)
     overwrite_changes: list[str] = Field(default_factory=list)
     overwrite_settings_kept: list[str] = Field(default_factory=list)
 
@@ -234,6 +235,7 @@ class CommitScopeOut(BaseModel):
     addresses_kept: list[str] = Field(default_factory=list)
     addresses_freed: list[str] = Field(default_factory=list)
     addresses_removed: list[str] = Field(default_factory=list)
+    addresses_returned: list[str] = Field(default_factory=list)
     pools_removed: int = 0
     reservations_removed: int = 0
     is_active: bool | None = None
@@ -400,6 +402,7 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 addresses_kept=list(s.addresses_kept),
                 addresses_freed=list(s.addresses_freed),
                 addresses_removed=list(s.addresses_removed),
+                addresses_returned=list(s.addresses_returned),
                 pools_removed=s.pools_removed,
                 reservations_removed=s.reservations_removed,
                 is_active=s.is_active,

@@ -360,6 +360,12 @@ def role_from_env(env: dict[str, str]) -> str:
     return raw if raw in ROLE_LABELS else "control-plane"
 
 
+def pairs_with_control_plane(role: str) -> bool:
+    """True for the role that pairs with a remote control plane.
+    ``application`` is what ``appliance`` was called before #282."""
+    return role in ("appliance", "application")
+
+
 def role_label(role: str) -> str:
     return ROLE_LABELS.get(role, role)
 
@@ -4021,7 +4027,7 @@ def pairing_status(env: dict[str, str], role: str, ps_rows: list[dict]) -> tuple
 
     Returns ``(label, rich-style)`` so the renderer can colour the line.
     """
-    if role not in ("appliance", "application"):
+    if not pairs_with_control_plane(role):
         return None
     if _state_not_mounted():
         # #1910 — every file below is on STATE; without it they read as
@@ -6819,17 +6825,16 @@ def do_health(console: Console, state: "DashboardState") -> None:
 def do_pair(console: Console, tty: str) -> None:
     """Run ``spatium-pair`` to re-enter control-plane URL + pairing code.
 
-    Strict appliance-application gate — refuses on full-stack /
-    frontend-core boxes (those ARE the control plane; nothing to
-    pair against). The CLI itself prints a useful error if invoked
-    on a non-application role, so the gate here is purely a UX
-    polish to avoid running the tool when it can't help.
+    Refuses on a control-plane node: it IS the control plane, so there is
+    nothing to pair against. The CLI itself prints a useful error if invoked
+    there, so the gate here is purely a UX polish to avoid running the tool
+    when it can't help.
     """
     role_config = Path("/etc/spatiumddi/role-config")
     if not role_config.exists():
         console.print(
-            "[yellow]spatium-pair is only available on Application "
-            "appliances; this box has no /etc/spatiumddi/role-config.[/yellow]"
+            "[yellow]spatium-pair is only available on appliances; this box "
+            "has no /etc/spatiumddi/role-config.[/yellow]"
         )
         time.sleep(3)
         return
@@ -6837,13 +6842,14 @@ def do_pair(console: Console, tty: str) -> None:
         text = role_config.read_text(encoding="utf-8")
     except OSError:
         text = ""
-    is_application = any(
-        line.strip() == "ROLE=application" for line in text.splitlines()
-    )
-    if not is_application:
+    role = ""
+    for line in text.splitlines():
+        if line.startswith("ROLE="):
+            role = line[len("ROLE=") :].strip().strip("\"'")
+    if not pairs_with_control_plane(role):
         console.print(
-            "[yellow]This appliance isn't an Application role — "
-            "spatium-pair only applies to remote-paired boxes.[/yellow]"
+            "[yellow]This box doesn't pair with a control plane — "
+            "spatium-pair only applies to appliances that do.[/yellow]"
         )
         time.sleep(3)
         return
@@ -6868,6 +6874,13 @@ def do_pair(console: Console, tty: str) -> None:
                 stdout=tty_io,
                 stderr=tty_io,
             )
+        # The dashboard repaints over the screen: hold it until the outcome
+        # (done, a warning, "cancelled") has been read.
+        console.print("\nPress Enter to return to the dashboard.")
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
     except FileNotFoundError:
         console.print("[red]spatium-pair not installed[/red]")
         time.sleep(3)
@@ -6971,7 +6984,7 @@ def main() -> int:
             # P1.4 — Health drill-down, all roles.
             state.set_action("health")
         elif key == "F8":
-            # Re-pair (application roles only; do_pair() hard-refuses elsewhere).
+            # Re-pair (appliances only; do_pair() hard-refuses elsewhere).
             state.set_action("pair")
         elif key == "F9":
             # #556 — cancel a pending reboot. do_cancel_reboot() no-ops

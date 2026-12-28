@@ -223,8 +223,14 @@ def detect_appliance_variant() -> str | None:
     install time (``spatium-install`` writes ``ROLE=<variant>``);
     firstboot leaves the value untouched across slot swaps. Legacy
     pre-#272 strings are normalised to the two canonical variants.
+
+    ``spatium-pair`` rewrites the file 0600 root, because the pairing code
+    stands in it, and the supervisor does not run as root. Then the role
+    comes from ``APPLIANCE_ROLE``, which the image's entrypoint sets while
+    it still is root (#6790).
+
     Returns ``None`` when the file isn't mounted (docker / k8s) or the
-    parsed value isn't one we recognise — the heartbeat handler treats
+    value isn't one we recognise — the heartbeat handler treats
     ``None`` as "supervisor didn't ship the field" and leaves the
     persisted column alone.
     """
@@ -233,7 +239,7 @@ def detect_appliance_variant() -> str | None:
     try:
         text = _HOST_ROLE_CONFIG.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        text = f"ROLE={os.environ.get('APPLIANCE_ROLE', '')}"
     for line in text.splitlines():
         if line.startswith("ROLE="):
             value = line.split("=", 1)[1].strip().strip('"').strip("'")

@@ -519,14 +519,21 @@ Redis a background commit is refused (503).
 scope's reservations (#6000, #6078). The preview lists, per scope, what will
 happen to each, and the commit decides again on the state it finds:
 
+- An address that a reservation the file does not make again had **taken
+  over** from another host goes **back to that host**, with its host name,
+  MAC, status, aliases and DNS records, as deleting the reservation by hand
+  does (#6488, #6786). The gateway, network and broadcast addresses go back
+  to being those. This does not apply where another scope on the subnet
+  reserves the address: that reservation takes it, and gives it back in its
+  turn.
 - An address the file reserves again for the **same MAC** is **kept**: the row
   itself stays, with its aliases, custom fields and links, and takes the
   file's host name.
 - So is an address with a DNS alias, OT device, BACnet/IP device, multicast
   membership, DICOM AE or E911 location binding. If the file reserves it for
   another MAC, the new reservation takes it over, and its host name and MAC
-  come from the file. Otherwise it stays as an `allocated` address with no
-  reservation.
+  come from the file. Otherwise, unless it goes back to an earlier host, it
+  stays as an `allocated` address with no reservation.
 - So is an address the file does not reserve and another scope on the subnet
   does (a subnet served by two server groups, #6079). That reservation takes
   it, with its own MAC and host name, and the DNS records follow.
@@ -535,15 +542,17 @@ happen to each, and the commit decides again on the state it finds:
   sends its CNAME aliases to the Trash. A file that names it after one of its
   own aliases leaves its DNS as it was, and the result says so.
 - The exception: an address only an **E911 binding** names, which nothing
-  reserves any more, is **freed** and the binding deactivated (#3964).
-- Any other address is **deleted**, with the DNS records published for it,
+  reserves any more and no reservation had taken over, is **freed** and the
+  binding deactivated (#3964).
+- Any other address the file's reservations do not take over is **deleted**, with the DNS records published for it,
   and its custom fields and links. That includes an address you recorded by
   hand that an earlier import took over, so check those before overwriting
   with a trimmed file. If the file reserves it for another MAC, a new address
   row is made for that reservation.
 
 The result, and the scope's audit entry, count what was deleted: the old
-scope's pools, reservations and the IP addresses, each address named.
+scope's pools, reservations and the IP addresses, each address named. The
+addresses given back to what they were are named apart from them.
 
 A scope in the Trash cannot be overwritten (#5815).
 

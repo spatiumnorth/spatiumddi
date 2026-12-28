@@ -28,12 +28,13 @@ from app.main import app
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSZone
+from app.models.ipam import IPAddress
 from app.services.dhcp_import import commit as commit_mod
 from app.services.dhcp_import import runs
 from app.services.dns import sync_job as sj
 from tests.conftest import _TestSessionLocal
 from tests.dns_sync_job_helpers import FakeAsyncRedis
-from tests.test_dhcp_import_reservations_in_ipam_6078 import CIDR, _estate, _res
+from tests.test_dhcp_import_reservations_in_ipam_6078 import CIDR, _estate, _import, _res
 
 pytestmark = pytest.mark.asyncio
 
@@ -84,6 +85,7 @@ class _Gate:
         monkeypatch.setattr(commit_mod, "_mirror_statics", held)
 
 
+_OVERWRITE = {CIDR: {"action": "overwrite"}}
 RESERVATIONS = [
     _res("10.71.5.1", "02:00:00:00:05:01", "one"),
     _res("10.71.5.2", "02:00:00:00:05:02", "two"),
@@ -430,6 +432,81 @@ async def test_a_change_waiting_on_another_lock_is_not_told_it_is_the_import(
     assert "DHCP import" not in blocked.json()["detail"]
     gate.release.set()
     await _ended(client, env, run["run_id"])
+
+
+async def test_deleting_a_reservation_the_import_holds_is_told_so(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    redis: _Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    short_timeout_db: None,
+) -> None:
+    """#6788: the wait is on the reservation's address row, whose statement
+    names neither a subnet nor a zone."""
+    env = await _estate(db_session, dns=True)
+    await _import(client, env, RESERVATIONS)
+    static_id = await db_session.scalar(
+        select(DHCPStaticAssignment.id).where(DHCPStaticAssignment.ip_address == "10.71.5.1")
+    )
+    plan = await _plan(client, env, RESERVATIONS)
+    await db_session.commit()
+    gate = _Gate(monkeypatch)
+    run = (
+        await client.post(
+            f"{BASE}/kea/commit",
+            headers=env["h"],
+            json=_body(env, plan, background=True, conflict_actions=_OVERWRITE),
+        )
+    ).json()
+    await asyncio.wait_for(gate.inside.wait(), 30)
+
+    blocked = await client.delete(f"/api/v1/dhcp/statics/{static_id}", headers=env["h"])
+
+    assert blocked.status_code == 503, blocked.text
+    assert "A DHCP import is running" in blocked.json()["detail"]
+    gate.release.set()
+    await _ended(client, env, run["run_id"])
+
+
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["no_import", "import_of_another"])
+async def test_deleting_a_reservation_another_lock_holds_keeps_the_old_text(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    redis: _Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    short_timeout_db: None,
+    elsewhere: bool,
+) -> None:
+    env = await _estate(db_session, dns=True)
+    await _import(client, env, RESERVATIONS)
+    static_id = await db_session.scalar(
+        select(DHCPStaticAssignment.id).where(DHCPStaticAssignment.ip_address == "10.71.5.1")
+    )
+    await db_session.commit()
+    if elsewhere:
+        # A running import that holds another subnet.
+        run = await runs.ImportRun.start(
+            group_id=uuid.uuid4(),
+            source="kea",
+            scope_keys=["x"],
+            reservations_total=0,
+            requested_by="t",
+        )
+        await run.holding(uuid.uuid4(), set())
+
+    async with _TestSessionLocal() as holder:
+        await holder.execute(
+            select(IPAddress.id)
+            .where(IPAddress.static_assignment_id == str(static_id))
+            .with_for_update()
+        )
+        blocked = await client.delete(f"/api/v1/dhcp/statics/{static_id}", headers=env["h"])
+        await holder.rollback()
+
+    assert blocked.status_code == 503, blocked.text
+    assert "DHCP import" not in blocked.json()["detail"]
+    if elsewhere:
+        await run.fail("done")
 
 
 async def test_a_run_is_listed_again_after_redis_lost_its_data(

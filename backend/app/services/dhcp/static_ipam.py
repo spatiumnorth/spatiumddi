@@ -109,6 +109,7 @@ __all__ = [
     "detach_ipam_for_static",
     "exchange_mirror_rows",
     "live_reservations_at",
+    "lock_reservation_rows",
     "lock_static_rows",
     "plan_scope_overwrite",
     "publish_handover_ddns",
@@ -117,6 +118,7 @@ __all__ = [
     "remove_ipam_for_gone_statics",
     "remove_ipam_for_scope_statics",
     "remove_ipam_for_static",
+    "row_given_back",
     "scope_alias_count",
     "settle_planned_rows",
     "static_aliases",
@@ -563,22 +565,58 @@ async def _lock_shared_addresses(
     )
 
 
+def row_given_back(row: IPAddress, state: dict[str, Any]) -> IPAddress:
+    """``row`` as :func:`_give_back` will publish it, to find the zones that
+    writes. Never added to the session: built only to be read."""
+    return IPAddress(
+        subnet_id=row.subnet_id,
+        address=str(row.address),
+        hostname=state["hostname"],
+        forward_zone_id=(
+            _parse_uuid(state["forward_zone_id"])
+            if "forward_zone_id" in state
+            else row.forward_zone_id
+        ),
+        extra_zone_ids=list(row.extra_zone_ids or []),
+    )
+
+
 async def _lock_hand_overs(
     db: AsyncSession,
     rows: list[IPAddress],
     others: dict[AddressKey, list[tuple[DHCPScope, DHCPStaticAssignment]]],
     *,
     also: Collection[IPAddress] = (),
+    gone: Collection[DHCPStaticAssignment] = (),
+    give_back: bool = True,
+    moving: bool = False,
 ) -> None:
-    """Before handing any of ``rows`` to the reservation in ``others``: lock the
-    rows, then every zone their removal and the other reservations' names (and
-    ``also``) may write, each in id order (``app.services.lock_order``)."""
+    """Before handing any of ``rows`` to the reservation in ``others``, or
+    giving one back to what it was before the reservation in ``gone`` took it
+    over: lock the rows, then every zone their removal, the other
+    reservations' names, the names given back (and ``also``) may write, each
+    in id order (``app.services.lock_order``). A give-back withdraws the PTR
+    before the forward record (#1800), which without this took the two zones
+    in that order (#3617). ``give_back`` and ``moving`` as for the caller."""
     from app.services.lock_order import (  # noqa: PLC0415
         lock_address_rows,
         lock_zones_for_addresses,
     )
 
-    if not any(_address_key(row) in others for row in rows):
+    statics = {str(st.id): st for st in gone}
+    back: dict[uuid.UUID, dict[str, Any]] = {}
+    for row in rows:
+        if not give_back or _address_key(row) in others:
+            continue
+        state = _state_to_give_back(
+            statics.get(row.static_assignment_id or ""),
+            row,
+            await db.get(Subnet, row.subnet_id),
+            moving=moving,
+        )
+        if state is not None:
+            back[row.id] = state
+    if not back and not any(_address_key(row) in others for row in rows):
         return
     await lock_address_rows(db, [row.id for row in rows])
     publishing: list[tuple[Subnet, IPAddress]] = []
@@ -587,6 +625,8 @@ async def _lock_hand_overs(
         if subnet is None:
             continue
         publishing.append((subnet, row))
+        if row.id in back:
+            publishing.append((subnet, row_given_back(row, back[row.id])))
         for _scope, st in others.get(_address_key(row), [])[:1]:
             # Never added to the session: built only to be read.
             coming = IPAddress(
@@ -778,7 +818,7 @@ async def upsert_ipam_for_static(
         removing_statics={st.id},
         removing_scopes={scope.id},
     )
-    await _lock_hand_overs(db, left, others, also=[row])
+    await _lock_hand_overs(db, left, others, also=[row], gone=[st], moving=True)
     for old in left:
         if old.status == "static_dhcp":
             # A row taken over from another host, or the gateway's, goes back
@@ -1420,7 +1460,7 @@ async def detach_ipam_for_static(
         {_address_key(row) for row in rows if row.status == "static_dhcp"},
         removing_statics={st.id},
     )
-    await _lock_hand_overs(db, rows, others)
+    await _lock_hand_overs(db, rows, others, gone=[st], give_back=to_status == "available")
     await lock_zones_for_addresses(db, retracting=rows)
     for row in rows:
         if holders := others.get(_address_key(row)):
@@ -1743,7 +1783,7 @@ async def remove_ipam_for_static(
         removing_statics={st.id},
         removing_scopes={st.scope_id, *removing_scopes},
     )
-    await _lock_hand_overs(db, rows, others)
+    await _lock_hand_overs(db, rows, others, gone=[st], give_back=give_back)
     removed = 0
     new_audits: list[AuditLog] = []
     for row in rows:
@@ -2039,11 +2079,14 @@ async def sweep_orphaned_static_mirrors(db: AsyncSession, *, limit: int = 500) -
     audits: list[AuditLog] = []
     orphans = [(row, sid) for row, sid in parsed if sid is None or sid not in live]
     others = await live_reservations_at(db, {_address_key(row) for row, _sid in orphans})
-    await _lock_hand_overs(db, [row for row, _sid in orphans], others)
+    gone = [await _load_reservation_any(db, row.static_assignment_id) for row, _sid in orphans]
+    await _lock_hand_overs(
+        db, [row for row, _sid in orphans], others, gone=[st for st in gone if st is not None]
+    )
     for row, static_id in orphans:
         if holders := others.get(_address_key(row)):
-            gone = await _load_reservation_any(db, row.static_assignment_id)
-            await _hand_over_row(db, row, gone, holders[0], user=None, audits=audits)
+            was = await _load_reservation_any(db, row.static_assignment_id)
+            await _hand_over_row(db, row, was, holders[0], user=None, audits=audits)
             continue
         # A scope in the Trash keeps its bound reservation's row (#4286); the
         # reservation is in the Trash, not gone, and its restore re-adopts the row.
@@ -2155,7 +2198,7 @@ async def remove_ipam_for_scope_statics(
     others = await live_reservations_at(
         db, {_address_key(row) for row in rows} if hand_over else (), removing_scopes=going
     )
-    await _lock_hand_overs(db, rows, others)
+    await _lock_hand_overs(db, rows, others, gone=statics, give_back=give_back)
     touched: set[uuid.UUID] = set() if touched_subnets is None else touched_subnets
     removed = 0
     for st in statics:
@@ -2192,11 +2235,45 @@ class PlannedRow:
     address takes it, whether or not anything hangs off it, #6079), ``keep`` (kept, as an allocated address with no
     reservation) or ``free`` (only an E911 binding names it and nothing
     reserves it any more: kept as a free address, binding deactivated, #3964).
+
+    ``back``: the state the row goes back to when its reservation goes
+    (``_state_to_give_back``), whatever the fate short of another reservation
+    taking it: a removed, kept or freed row is then given back instead
+    (#6786). ``record``: what its reservation had taken over at the address,
+    for one that takes the address from it. Both are read here, while the
+    reservation that holds them is still there.
     """
 
     row: IPAddress
     fate: str
     other: tuple[DHCPScope, DHCPStaticAssignment] | None = None
+    back: dict[str, Any] | None = None
+    record: dict[str, Any] | None = None
+
+
+async def lock_reservation_rows(
+    db: AsyncSession,
+    static_ids: Collection[uuid.UUID],
+    subnet_id: uuid.UUID,
+    addresses: Collection[str],
+) -> None:
+    """Row-lock, in id order, the IPAM rows of the reservations ``static_ids``
+    and those of ``subnet_id`` at ``addresses``.
+
+    For a caller that reads what it will do with them and then does it: taken
+    first, a reservation deleted by hand either has committed, and is read, or
+    waits (#6787)."""
+    from app.services.lock_order import lock_address_rows  # noqa: PLC0415
+
+    linked = await db.scalars(
+        select(IPAddress.id).where(IPAddress.static_assignment_id.in_([str(i) for i in static_ids]))
+    )
+    at = await db.scalars(
+        select(IPAddress.id).where(
+            IPAddress.subnet_id == subnet_id, IPAddress.address.in_(list(addresses))
+        )
+    )
+    await lock_address_rows(db, [*linked, *at])
 
 
 async def plan_scope_overwrite(
@@ -2244,19 +2321,34 @@ async def _plan_mirror_rows(
         {_address_key(r) for r in rows if str(r.address) not in reserved_ips},
         removing_scopes={scope_id},
     )
+    statics = {
+        str(st.id): st
+        for st in await db.scalars(
+            select(DHCPStaticAssignment)
+            .where(DHCPStaticAssignment.id.in_(static_ids))
+            .execution_options(include_deleted=True, populate_existing=True)
+        )
+    }
     plan: list[PlannedRow] = []
     for row in rows:
         address = str(row.address)
+        st = statics.get(row.static_assignment_id or "")
+        record = _taken_over(st)
+        if record is not None and record.get("address") != norm_ip(address):
+            record = None
         if holders := others.get(_address_key(row)):
-            plan.append(PlannedRow(row, "hand_over", holders[0]))
-        elif row.id not in kept:
-            plan.append(PlannedRow(row, "remove"))
+            plan.append(PlannedRow(row, "hand_over", holders[0], record=record))
+            continue
+        if row.id not in kept:
+            fate = "remove"
         elif address in reserved_ips:
-            plan.append(PlannedRow(row, "reserve"))
+            fate = "reserve"
         elif row.id in dependants:
-            plan.append(PlannedRow(row, "keep"))
+            fate = "keep"
         else:
-            plan.append(PlannedRow(row, "free"))
+            fate = "free"
+        back = _state_to_give_back(st, row, await db.get(Subnet, row.subnet_id))
+        plan.append(PlannedRow(row, fate, back=back, record=record))
     return plan
 
 
@@ -2270,6 +2362,10 @@ async def settle_planned_rows(
     audits: list[AuditLog] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Give every row ``plan`` kept a state that names no deleted reservation.
+
+    A row its reservation had taken over (or the gateway, network or broadcast
+    address) goes back to what it was, as deleting the reservation by hand
+    does, with everything that hangs off it (#6786). It counts as kept.
 
     ``scope`` is the one the rows' reservations are going from, or the one an
     import gives its new reservations. Rows that scope's new reservations take over are
@@ -2288,10 +2384,17 @@ async def settle_planned_rows(
         if item.fate == "remove":
             continue
         address = str(row.address)
+        subnet = await db.get(Subnet, row.subnet_id) if item.back is not None else None
         if item.fate == "hand_over" and item.other is not None:
+            # What the reservation that is gone had taken over is now this
+            # one's to give back.
+            keep_takeover_record(item.other[1], item.record)
             await upsert_ipam_for_static(
                 db, *item.other, action="update", user=user, audits=rows_audit
             )
+        elif item.back is not None and subnet is not None:
+            touched_subnets.add(row.subnet_id)
+            await _give_back(db, row, subnet, item.back, user=user, audits=rows_audit)
         elif item.fate == "free":
             touched_subnets.add(row.subnet_id)
             # Frees the bound row and deactivates its binding (keep_row_if_bound).
@@ -2332,13 +2435,30 @@ async def remove_ipam_for_gone_statics(
     alias or a device record stays, as an allocated address with no
     reservation.
     A kept row is unlinked, or the orphan sweep would take it within the hour.
+    A row its reservation had taken over goes back to what it was instead
+    (#6786).
     Deletes and flushes the reservations too. Does not recount. The audit rows
     go into ``audits``, for the caller to add after its last DNS sync. Returns
     the addresses kept and the number freed.
     """
+    # Locked before the plan reads them, so a delete by hand cannot come
+    # between what is read and what is done (#6787).
+    await lock_reservation_rows(
+        db, [st.id for st in statics], scope.subnet_id, [str(st.ip_address) for st in statics]
+    )
     await _lock_shared_addresses(db, statics, removing_scopes={scope.id})
     plan = await _plan_mirror_rows(db, scope.id, [st.id for st in statics], set())
     by_id = {str(st.id): st for st in statics}
+    # Every zone the give-backs below publish into, in one pass.
+    back = [(item.row, item.back) for item in plan if item.back is not None]
+    if back:
+        subnet = await db.get(Subnet, scope.subnet_id)
+        if subnet is not None:
+            await lock_zones_for_addresses(
+                db,
+                publishing=[(subnet, row_given_back(row, state)) for row, state in back],
+                retracting=[item.row for item in plan],
+            )
     for item in plan:
         if item.fate == "remove":
             row = item.row
