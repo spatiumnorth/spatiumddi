@@ -11508,17 +11508,12 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         {/* DNS zone — only shown when zones are available */}
         {pickerZones.length > 0 && (
           <Field label="DNS Zone">
-            {pickerZones.length === 1 ? (
+            {/* #6911 — one zone gets the select too: named as plain text, it
+                read as the address's zone when nothing was published there. */}
+            {pickerZones.length === 1 && !pickerZones[0].name ? (
               <p className="text-xs text-muted-foreground py-1">
                 <Globe2 className="inline h-3 w-3 mr-1" />
-                {pickerZones[0].name
-                  ? pickerZones[0].name.replace(/\.$/, "")
-                  : "Zone not visible to your role"}
-                {fqdnPreview && (
-                  <span className="ml-2 font-mono text-emerald-600 dark:text-emerald-400">
-                    → {fqdnPreview}
-                  </span>
-                )}
+                Zone not visible to your role
               </p>
             ) : (
               <div className="space-y-1">
@@ -11534,7 +11529,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                     zones={availableZones}
                     primaryId={effectiveDns?.dns_zone_id}
                     additionalIds={effectiveDns?.dns_additional_zone_ids ?? []}
-                    noneOption="None (remove DNS record)"
+                    noneOption={
+                      address.forward_zone_id
+                        ? "None (remove DNS record)"
+                        : "None (no DNS record)"
+                    }
                   />
                   {storedExtraZone && (
                     <option value={storedExtraZone.id}>

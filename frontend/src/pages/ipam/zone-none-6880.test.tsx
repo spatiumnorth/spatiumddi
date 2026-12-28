@@ -235,3 +235,50 @@ describe('DNS Zone "None" in the IPAM dialogs', () => {
     ).toBeTruthy();
   });
 });
+
+describe("Edit address on a subnet with one zone (#6911)", () => {
+  const oneZone = (row: IPAddress) => {
+    stubs();
+    answer("ipamApi", "getAddress", () => Promise.resolve(row));
+    answer("ipamApi", "listAliases", () => Promise.resolve([]));
+    answer("dnsApi", "listZones", () => Promise.resolve([zones[0]]));
+    answer("ipamApi", "getEffectiveSubnetDns", () =>
+      Promise.resolve({
+        dns_group_ids: ["g1"],
+        dns_zone_id: "z-own",
+        dns_additional_zone_ids: [],
+      }),
+    );
+    const update = vi.fn((..._a: unknown[]) => new Promise(() => {}));
+    answer("ipamApi", "updateAddress", update);
+    return update;
+  };
+  const save = () =>
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  it("says an unpublished address has no record, and can publish it", async () => {
+    const row = { ...address, forward_zone_id: null } as IPAddress;
+    const update = oneZone(row);
+    open(<EditAddressModal address={row} onClose={() => {}} />);
+    const select = await zoneSelect();
+    expect(select.value).toBe("");
+    expect(select.selectedOptions[0].textContent).toContain(
+      "None (no DNS record)",
+    );
+    fireEvent.change(select, { target: { value: "z-own" } });
+    save();
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][1]).toMatchObject({ dns_zone_id: "z-own" });
+  });
+
+  it("opens a published address on its zone, and can withdraw it", async () => {
+    const update = oneZone(address);
+    open(<EditAddressModal address={address} onClose={() => {}} />);
+    const select = await zoneSelect();
+    await waitFor(() => expect(select.value).toBe("z-own"));
+    fireEvent.change(select, { target: { value: "" } });
+    save();
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][1]).toMatchObject({ dns_zone_id: null });
+  });
+});
