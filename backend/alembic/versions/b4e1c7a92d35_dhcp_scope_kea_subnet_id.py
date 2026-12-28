@@ -11,7 +11,7 @@ in two IP spaces, one of them inactive). Kea renders only active ones, so an
 active scope keeps the number and the others take the next free one.
 
 Revision ID: b4e1c7a92d35
-Revises: c6157a9e0d24
+Revises: a7d3f9c20b64
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "b4e1c7a92d35"
-down_revision = "c6157a9e0d24"
+down_revision = "a7d3f9c20b64"
 branch_labels = None
 depends_on = None
 
