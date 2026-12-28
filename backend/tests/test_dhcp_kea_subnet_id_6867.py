@@ -459,3 +459,38 @@ async def test_two_new_scopes_in_one_flush_do_not_share_a_number(
         kea_subnet_id_for("10.16.0.0/24"),
         kea_subnet_id_for("10.16.0.0/24") + 1,
     ]
+
+
+@pytest.mark.asyncio
+async def test_an_unnumbered_scope_never_shares_a_stored_number(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A NULL row's CIDR hash is one another scope keeps (a split, then an old
+    api pod created a scope on the freed CIDR): Kea would refuse the whole
+    config, and pinning the hash would fail the unique index."""
+    h = await _auth(db_session)
+    grp, srv = await _group(db_session)
+    number = kea_subnet_id_for("10.7.30.0/24")
+    keeper = await _scope(
+        db_session, grp, await _subnet(db_session, "10.7.33.0/24"), kea_subnet_id=number
+    )
+    subnet = await _subnet(db_session, "10.7.30.0/24")
+    unset = await _scope(db_session, grp, subnet)
+    await db_session.execute(
+        update(DHCPScope).where(DHCPScope.id == unset.id).values(kea_subnet_id=None)
+    )
+    await db_session.commit()
+    ids = [keeper.id, unset.id]
+
+    sent = await _sent(db_session, srv)
+    assert _kea_id(sent["10.7.33.0/24"]) == number
+    given = _kea_id(sent["10.7.30.0/24"])
+    assert given != number
+
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{subnet.id}/resize", headers=h, json={"new_cidr": "10.7.30.0/23"}
+    )
+    assert r.status_code == 200, r.text
+
+    assert await _stored(db_session, ids[1]) == given
+    assert _kea_id((await _sent(db_session, srv))["10.7.30.0/23"]) == given

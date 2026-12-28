@@ -26,9 +26,10 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import uuid
+from collections.abc import Iterable
 from typing import Any, cast
 
-from sqlalchemy import Connection, Table, event, or_, select, update
+from sqlalchemy import Connection, Table, and_, event, or_, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
@@ -49,6 +50,36 @@ def kea_subnet_id_for(cidr: str) -> int:
     ``cidr`` is the string the bundle carries, ``str(subnet.network)``.
     """
     return int.from_bytes(hashlib.sha256(cidr.encode("utf-8")).digest()[:4], "big") or 1
+
+
+def _next(number: int) -> int:
+    return number + 1 if number < KEA_SUBNET_ID_MAX else 1
+
+
+def fallback_clashes(
+    scopes: Iterable[tuple[uuid.UUID, str, int | None, str]],
+) -> dict[uuid.UUID, int]:
+    """Numbers to send for unnumbered scopes whose CIDR hash is already used.
+
+    ``scopes`` are ``(id, family, stored number, cidr)`` of the scopes rendered
+    together. One with no stored number is rendered under the hash of its CIDR,
+    which another scope may keep from before a resize or split, and Kea refuses
+    a config with one id twice. Only the clashing ones are returned, each with
+    the next free number.
+    """
+    rows = list(scopes)
+    taken = {(family, number) for _, family, number, _ in rows if number is not None}
+    out: dict[uuid.UUID, int] = {}
+    for scope_id, family, stored, cidr in sorted(rows, key=lambda r: str(r[0])):
+        if stored is not None:
+            continue
+        number = hashed = kea_subnet_id_for(cidr)
+        while (family, number) in taken:
+            number = _next(number)
+        taken.add((family, number))
+        if number != hashed:
+            out[scope_id] = number
+    return out
 
 
 def _canonical(network: Any) -> str:
@@ -73,51 +104,82 @@ def _allocate(
     database does not show yet.
     """
 
-    def rows(*where: Any) -> list[Any]:
-        stmt = (
-            select(
-                _scope.c.kea_subnet_id,
-                _scope.c.subnet_id,
-                _scope.c.deleted_at,
-                _subnet.c.network,
-            )
-            .join_from(_scope, _subnet, _subnet.c.id == _scope.c.subnet_id)
-            .where(_scope.c.group_id == scope.group_id, _scope.c.address_family == family, *where)
-        )
-        if scope.id is not None:
-            stmt = stmt.where(_scope.c.id != scope.id)
-        return list(conn.execute(stmt))
-
     def number(row: Any) -> int:
         if row.kea_subnet_id is not None:
             return row.kea_subnet_id
         return kea_subnet_id_for(str(row.network))
 
-    others = rows(or_(_scope.c.deleted_at.is_not(None), _scope.c.kea_subnet_id.is_(None)))
-    trashed = sorted(
-        (r for r in others if r.deleted_at is not None), key=lambda r: r.deleted_at, reverse=True
-    )
-    unset_live = {number(r) for r in others if r.deleted_at is None}
+    def mine(stmt: Any) -> Any:
+        stmt = stmt.where(_scope.c.group_id == scope.group_id, _scope.c.address_family == family)
+        return stmt if scope.id is None else stmt.where(_scope.c.id != scope.id)
 
-    def held_live(n: int) -> bool:
-        return (
-            (scope.group_id, family, n) in claimed
-            or n in unset_live
-            or bool(rows(_scope.c.deleted_at.is_(None), _scope.c.kea_subnet_id == n))
+    # This runs once per new scope, and a group can hold thousands of them, live
+    # and in the Trash: fetch only the rows that can decide the number (#6867).
+    # Those are the unnumbered ones (the few an older release wrote), and the
+    # trashed ones of this subnet, this CIDR or this CIDR's hash.
+    n = kea_subnet_id_for(cidr)
+    found = conn.execute(
+        mine(
+            select(
+                _scope.c.kea_subnet_id,
+                _scope.c.subnet_id,
+                _scope.c.deleted_at,
+                _subnet.c.network,
+            ).join_from(_scope, _subnet, _subnet.c.id == _scope.c.subnet_id)
+        ).where(
+            # Scope columns alone, so that the database drops the other scopes
+            # before it joins them to their subnets.
+            or_(_scope.c.kea_subnet_id.is_(None), _scope.c.deleted_at.is_not(None)),
+            or_(
+                _scope.c.kea_subnet_id.is_(None),
+                and_(
+                    _scope.c.deleted_at.is_not(None),
+                    or_(
+                        _scope.c.subnet_id == scope.subnet_id,
+                        _subnet.c.network == cidr,
+                        _scope.c.kea_subnet_id == n,
+                    ),
+                ),
+            ),
         )
+    ).all()
+    unset_live = {number(r) for r in found if r.deleted_at is None}
+    trashed = [r for r in found if r.deleted_at is not None]
+
+    def held_live(candidate: int) -> bool:
+        if (scope.group_id, family, candidate) in claimed or candidate in unset_live:
+            return True
+        stmt = mine(select(_scope.c.kea_subnet_id)).where(
+            _scope.c.deleted_at.is_(None), _scope.c.kea_subnet_id == candidate
+        )
+        return conn.execute(stmt).first() is not None
 
     # A scope recreated where a trashed one stood: the leases in Kea are filed
-    # under the trashed scope's number. Its own subnet first, then the same CIDR.
-    heirs = [r for r in trashed if r.subnet_id == scope.subnet_id]
-    heirs += [r for r in trashed if str(r.network) == cidr]
+    # under the trashed scope's number. Its own subnet first, then the same CIDR,
+    # the last one trashed first.
+    heirs = sorted(
+        (r for r in trashed if r.subnet_id == scope.subnet_id or str(r.network) == cidr),
+        key=lambda r: (r.subnet_id == scope.subnet_id, r.deleted_at),
+        reverse=True,
+    )
     for row in heirs:
         if not held_live(number(row)):
             return number(row)
 
-    taken_in_trash = {number(r) for r in trashed}
-    n = kea_subnet_id_for(cidr)
-    while n > KEA_SUBNET_ID_MAX or n in taken_in_trash or held_live(n):
-        n = n + 1 if n < KEA_SUBNET_ID_MAX else 1
+    held_in_trash = {number(r) for r in trashed}
+
+    def held_trashed(candidate: int) -> bool:
+        if candidate in held_in_trash:
+            return True
+        if candidate == kea_subnet_id_for(cidr):
+            return False  # asked for above
+        stmt = mine(select(_scope.c.kea_subnet_id)).where(
+            _scope.c.deleted_at.is_not(None), _scope.c.kea_subnet_id == candidate
+        )
+        return conn.execute(stmt).first() is not None
+
+    while n > KEA_SUBNET_ID_MAX or held_live(n) or held_trashed(n):
+        n = _next(n)
     return n
 
 
@@ -125,19 +187,40 @@ def _pin_unset(conn: Connection, session: Session, *where: Any) -> None:
     """Give unnumbered scopes the number they have in Kea now.
 
     Read from the database, which still holds the CIDR they were rendered with.
+    A live one whose number another live scope holds takes the next free one,
+    as the bundle sent it (``fallback_clashes``).
     """
     found = conn.execute(
-        select(_scope.c.id, _subnet.c.network)
+        select(
+            _scope.c.id,
+            _scope.c.group_id,
+            _scope.c.address_family,
+            _scope.c.deleted_at,
+            _subnet.c.network,
+        )
         .join_from(_scope, _subnet, _subnet.c.id == _scope.c.subnet_id)
         .where(_scope.c.kea_subnet_id.is_(None), *where)
+        .order_by(_scope.c.id)
     ).all()
-    for scope_id, network in found:
-        value = kea_subnet_id_for(str(network))
-        loaded = session.identity_map.get(session.identity_key(DHCPScope, scope_id))
+    claimed: set[tuple[uuid.UUID, str, int]] = set()
+    for row in found:
+        value = kea_subnet_id_for(str(row.network))
+        if row.deleted_at is None:
+            while (row.group_id, row.address_family, value) in claimed or conn.execute(
+                select(_scope.c.id).where(
+                    _scope.c.group_id == row.group_id,
+                    _scope.c.address_family == row.address_family,
+                    _scope.c.kea_subnet_id == value,
+                    _scope.c.deleted_at.is_(None),
+                )
+            ).first():
+                value = _next(value)
+            claimed.add((row.group_id, row.address_family, value))
+        loaded = session.identity_map.get(session.identity_key(DHCPScope, row.id))
         if loaded is not None:
             loaded.kea_subnet_id = value
         else:
-            conn.execute(update(_scope).where(_scope.c.id == scope_id).values(kea_subnet_id=value))
+            conn.execute(update(_scope).where(_scope.c.id == row.id).values(kea_subnet_id=value))
 
 
 @event.listens_for(Session, "before_flush")
