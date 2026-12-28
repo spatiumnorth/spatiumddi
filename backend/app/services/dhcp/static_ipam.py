@@ -63,6 +63,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
 from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
@@ -70,12 +71,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSZone
-from app.models.ipam import (
-    IP_STATUSES_INTEGRATION_OWNED,
-    IPAddress,
-    IpMacHistory,
-    Subnet,
-)
+from app.models.ipam import IPAddress, IpMacHistory, Subnet
 from app.services.dhcp.ipam_mirror import (
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
@@ -94,7 +90,8 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
-from app.services.integration_ownership import owning_integration
+from app.services.integration_claim import WAS_FREE
+from app.services.integration_ownership import MIRROR_STATUSES, owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
@@ -116,6 +113,7 @@ __all__ = [
     "detach_ipam_for_static",
     "exchange_mirror_rows",
     "live_reservations_at",
+    "hold_scope_for_reservation",
     "lock_reservation_rows",
     "lock_static_rows",
     "plan_scope_overwrite",
@@ -170,6 +168,9 @@ _LOCKED_AT_KEY = "locked_at"
 # In a takeover record: the description the mirror had written on the row, which
 # goes with the reservation if the source has gone by then (#6908).
 _MIRROR_DESCRIPTION_KEY = "mirror_description"
+# Within it: the status the source gives a row that was claimed while the
+# reservation already held it (#6908).
+_CLAIMED_STATUS_KEY = "claimed_status"
 # A takeover record that says nothing about what was there: the reservation was
 # made before the takeover locked the row, and only holds it now (#6908).
 _NOT_RECORDED_KEY = "not_recorded"
@@ -972,6 +973,8 @@ async def upsert_ipam_for_static(
                 zone_id=await address_own_forward_zone_id(db, row),
                 action=action,
             )
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
         held = getattr(row, "_dns_cname_hold", None)
@@ -1047,12 +1050,22 @@ def _record_late(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     # The mirror publishes no records of its own on the row. ``same_device`` off:
     # these are the source's values, which a later save of the reservation must
     # not replace with its own, however much the two hosts look alike (#6934).
-    return {
+    record = {
         **_row_before(row, st),
         "published": False,
         "forward_zone_id": None,
         "same_device": False,
     }
+    # Most mirrors rewrite no ``fqdn``, and some no MAC: what still is the
+    # reservation's there goes with it (#6908). A mirror that does write them
+    # does so again at its next sync.
+    if (row.fqdn or "").split(".")[0].lower() != (row.hostname or "").split(".")[0].lower():
+        record["fqdn"] = None
+    if norm_mac(str(row.mac_address or "")) == norm_mac(str(st.mac_address or "")):
+        record["mac_address"] = None
+    if (row.duid or "").lower() == (st.duid or "").lower():
+        record["duid"] = None
+    return record
 
 
 def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
@@ -1072,17 +1085,34 @@ def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
     )
 
 
-async def hold_claimed_reservation(db: AsyncSession, row: IPAddress) -> None:
+async def hold_claimed_reservation(
+    db: AsyncSession, row: IPAddress, source_status: str | None
+) -> None:
     """Lock a reservation's row an integration has just claimed, and record that
     the lock is nobody's edit (#6908).
 
     The reservation came first here, and its host after it. With a bare lock,
     releasing the reservation would leave the row locked and nameless for good
-    instead of the integration's.
+    instead of the integration's. The mirror has written nothing on the row yet,
+    so a description there is the reservation's or a person's; a person's
+    outlives the reservation (``detach_ipam_for_static``), under the source's
+    status.
     """
     st = await _load_reservation_any(db, row.static_assignment_id)
-    if st is not None:
-        _hold_reserved_mirror(st, row)
+    if st is None or _taken_over(st) is not None:
+        return
+    record: dict[str, Any] = {
+        "address": norm_ip(str(row.address)),
+        _NOT_RECORDED_KEY: True,
+        _CLAIMED_STATUS_KEY: source_status,
+        _MIRROR_DESCRIPTION_KEY: (
+            row.description if row.description == (st.description or "") else None
+        ),
+    }
+    if row.user_modified_at is None:
+        row.user_modified_at = datetime.now(UTC)
+        record[_LOCKED_AT_KEY] = row.user_modified_at.isoformat()
+    keep_takeover_record(st, record)
 
 
 def _is_gateway(subnet: Subnet, address: str) -> bool:
@@ -1110,15 +1140,16 @@ def _state_to_give_back(
     address = norm_ip(str(row.address))
     gateway = _is_gateway(subnet, address)
     before = _taken_over(st)
-    # #6870 — a mirrored row whose source went while it was reserved has
-    # nothing to go back to: the sync would have deleted it.
-    if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
-        before = None
-    # #6908 — nor has one somebody edited meanwhile: what they wrote stays on the
-    # row, and the host that is gone does not come back with it. ``dhcp`` is a
-    # lease's status too, and those rows have no integration.
-    gone = IP_STATUSES_INTEGRATION_OWNED - {"dhcp"}
-    if before is not None and before.get("status") in gone and owning_integration(row) is None:
+    # #6870 — a mirrored row whose source went while it was reserved has nothing
+    # to go back to: the sync would have deleted it. Text somebody typed on it
+    # meanwhile stays, the host that is gone does not come back with it (#6908).
+    # The takeover locks only a row that nobody else had; one a person had
+    # locked before has a mirror's status to show that its host has gone.
+    if (
+        before is not None
+        and owning_integration(row) is None
+        and (before.get(_LOCKED_AT_KEY) or before.get("status") in MIRROR_STATUSES)
+    ):
         before = None
     if before is not None and before.get(_NOT_RECORDED_KEY):
         before = None
@@ -1195,6 +1226,8 @@ async def _give_back(
     if state.get("published"):
         try:
             await _sync_dns_record(db, row, subnet, zone_id=row.forward_zone_id, action="create")
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
     audit = _audit_mirror(user, "update", row, old=before, new=_mirror_audit_view(row))
@@ -1605,6 +1638,8 @@ async def detach_ipam_for_static(
         if subnet_row is not None:
             try:
                 await _sync_dns_record(db, row, subnet_row, action="delete")
+            except BROKEN_TRANSACTION_ERRORS:
+                raise
             except Exception:  # noqa: BLE001 — DNS sync is best-effort
                 pass
         audit_before = _mirror_audit_view(row)
@@ -1643,6 +1678,16 @@ async def detach_ipam_for_static(
                     and row.description == record.get(_MIRROR_DESCRIPTION_KEY)
                 ):
                     row.description = ""
+                # #6908 — text a person had on the row before its host came.
+                kept_text = (
+                    to_status == "available"
+                    and owning_integration(row) is not None
+                    and record is not None
+                    and record.get("address") == norm_ip(str(row.address))
+                    and bool(record.get(_CLAIMED_STATUS_KEY))
+                    and bool(row.description)
+                    and row.description != record.get(_MIRROR_DESCRIPTION_KEY)
+                )
                 before_edit = edit_snapshot(row)
                 row.status = to_status
                 # #6870 — a locked row an integration still mirrors never reads
@@ -1654,14 +1699,18 @@ async def detach_ipam_for_static(
                     and owning_integration(row) is not None
                 ):
                     row.status = "allocated"
+                if kept_text and record is not None:
+                    # As a written free address is claimed: the text stays, and
+                    # the row is freed when its host goes.
+                    row.status = str(record[_CLAIMED_STATUS_KEY])
+                    row.user_modified_at = row.user_modified_at or datetime.now(UTC)
                 if to_status == "reserved":  # asked for by the operator (#6870)
                     stamp_operator_edit(row, before_edit)
             if audits is not None:
-                audits.append(
-                    _audit_mirror(
-                        user, "update", row, old=audit_before, new=_mirror_audit_view(row)
-                    )
-                )
+                after = _mirror_audit_view(row)
+                if lease is None and kept_text:
+                    after[WAS_FREE] = owning_integration(row)
+                audits.append(_audit_mirror(user, "update", row, old=audit_before, new=after))
     return handovers
 
 
@@ -1697,6 +1746,8 @@ async def publish_handover_ddns(db: AsyncSession, handovers: list[LeaseHandover]
             await apply_ddns_for_lease(
                 db, subnet=h.subnet, ipam_row=h.row, client_hostname=h.lease.hostname
             )
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception as exc:  # noqa: BLE001 — see the docstring
             logger.warning(
                 "dhcp_static_delete_lease_ddns_failed",
@@ -2115,6 +2166,8 @@ async def _delete_mirror_row(
     if subnet_row is not None:
         try:
             await _sync_dns_record(db, row, subnet_row, action="delete")
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — DNS sync is best-effort
             pass
     await purge_trashed_address_records(db, [row.id])  # #3186
@@ -2293,6 +2346,7 @@ async def remove_ipam_for_scope_statics(
     keep_rows: Collection[uuid.UUID] = (),
     hand_over: bool = True,
     give_back: bool = True,
+    only: Collection[uuid.UUID] | None = None,
 ) -> int:
     """DELETE the IPAM mirror of every reservation under ``scope_id``.
 
@@ -2315,14 +2369,18 @@ async def remove_ipam_for_scope_statics(
     the rows in ``keep_rows``. ``removing_scopes`` and ``hand_over`` are passed
     through (see ``remove_ipam_for_static``). ``give_back`` is off when the
     subnet itself is going, so nothing is published again inside it (see
-    ``_delete_mirror_row``).
+    ``_delete_mirror_row``). ``only``, when given, limits it to those
+    reservations, for a caller that read the scope's before and leaves one
+    added since alone (#6829).
     """
     res = await db.execute(
         select(DHCPStaticAssignment)
         .where(DHCPStaticAssignment.scope_id == scope_id)
         .execution_options(include_deleted=True)
     )
-    statics = [st for st in res.scalars().all() if st.id not in keep]
+    statics = [
+        st for st in res.scalars().all() if st.id not in keep and (only is None or st.id in only)
+    ]
     going = {scope_id, *removing_scopes}
     if hand_over:
         await _lock_shared_addresses(db, statics, removing_scopes=going)
@@ -2393,6 +2451,19 @@ class PlannedRow:
     record: dict[str, Any] | None = None
 
 
+async def hold_scope_for_reservation(db: AsyncSession, scope_id: uuid.UUID) -> bool:
+    """For a request that writes a reservation of ``scope_id``, before its first
+    row lock: the scope's gate, shared, and whether the scope is still live.
+
+    Such a write locks address rows and only then, by its foreign key, the scope
+    row. A delete of the scope, its subnet or block takes them the other way
+    round, so the two wait on each other at the gate, holding nothing."""
+    from app.services.lock_order import lock_scope_gates  # noqa: PLC0415
+
+    await lock_scope_gates(db, [scope_id], exclusive=False)
+    return await db.scalar(select(DHCPScope.id).where(DHCPScope.id == scope_id)) is not None
+
+
 async def lock_reservation_rows(
     db: AsyncSession,
     static_ids: Collection[uuid.UUID],
@@ -2419,17 +2490,25 @@ async def lock_reservation_rows(
 
 
 async def plan_scope_overwrite(
-    db: AsyncSession, scope_id: uuid.UUID, reserved_ips: set[str]
+    db: AsyncSession,
+    scope_id: uuid.UUID,
+    reserved_ips: set[str],
+    *,
+    static_ids: Collection[uuid.UUID] | None = None,
 ) -> list[PlannedRow]:
     """What overwriting scope ``scope_id`` with reservations on ``reserved_ips``
     would do to each of its reservations' mirror rows. Read-only: the import's
-    preview shows it and its commit acts on it, each on the state it finds."""
-    sts = await db.execute(
-        select(DHCPStaticAssignment.id)
-        .where(DHCPStaticAssignment.scope_id == scope_id)
-        .execution_options(include_deleted=True)
-    )
-    return await _plan_mirror_rows(db, scope_id, list(sts.scalars().all()), reserved_ips)
+    preview shows it and its commit acts on it, each on the state it finds.
+    ``static_ids``, when given, are the reservations to plan for, not all the
+    scope has now."""
+    if static_ids is None:
+        sts = await db.execute(
+            select(DHCPStaticAssignment.id)
+            .where(DHCPStaticAssignment.scope_id == scope_id)
+            .execution_options(include_deleted=True)
+        )
+        static_ids = sts.scalars().all()
+    return await _plan_mirror_rows(db, scope_id, list(static_ids), reserved_ips)
 
 
 async def _plan_mirror_rows(
@@ -3243,9 +3322,7 @@ def _still_the_reservations(st: DHCPStaticAssignment, row: IPAddress, was: Addre
         return False
     if (was.mac or was.duid) and not (row.mac_address or row.duid):
         return False
-    # ``dhcp`` is a status a person may also set; the others are the mirrors'.
-    mirrored = was.status != "dhcp" and was.status in IP_STATUSES_INTEGRATION_OWNED
-    return mirrored or owning_integration(row) is not None
+    return was.status in MIRROR_STATUSES or owning_integration(row) is not None
 
 
 async def _carry_refusal(
@@ -3316,8 +3393,14 @@ async def _take_row_back(
         record = {
             **_record_late(row, st),
             "hostname": was.hostname,
-            "mac_address": was.mac,
-            "duid": was.duid,
+            # Some mirrors write no MAC, and none a DUID: one that is still the
+            # reservation's is not the source's.
+            "mac_address": (
+                None
+                if norm_mac(str(was.mac or "")) == norm_mac(str(st.mac_address or ""))
+                else was.mac
+            ),
+            "duid": None if (was.duid or "") == (st.duid or "") else was.duid,
             _SYNC_DESCRIPTION_KEY: was.description,
         }
         # A name the reservation, or this edit, published is not the source's.
@@ -3472,10 +3555,11 @@ async def sync_static_for_ipam_row(
         # IPAM mirror row never had; a tags-only IPAM save copied the
         # row's empty description over it and cleared it in Kea.
         effective_description = row.description or prev_description
-        # #6934 — nor a description the sync wrote on a row taken back, on this
-        # save or a later one.
-        synced = (_taken_over(linked) or {}).get(_SYNC_DESCRIPTION_KEY)
-        if (taken_back or (synced and row.description == synced)) and (
+        # #6934 — nor a description the sync wrote on a row that was taken over
+        # or taken back, on this save or a later one.
+        record = _taken_over(linked) or {}
+        synced = {record.get(_SYNC_DESCRIPTION_KEY), record.get(_MIRROR_DESCRIPTION_KEY)}
+        if (taken_back or (row.description and row.description in synced)) and (
             "description" not in requested_fields(was, row)
         ):
             effective_description = prev_description

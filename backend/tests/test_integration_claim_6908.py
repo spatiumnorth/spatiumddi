@@ -329,21 +329,32 @@ async def _admin(db: AsyncSession) -> tuple[User, dict[str, str]]:
     return user, {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
 
 
-@pytest.mark.parametrize("how", ["edit", "bulk"])
+@pytest.mark.parametrize("mirrored", ["docker-container", "unifi-client", "reserved"])
+@pytest.mark.parametrize("how", ["edit", "bulk", "import"])
 @pytest.mark.asyncio
 async def test_a_persons_own_choice_of_available_stays(
-    client: AsyncClient, db_session: AsyncSession, how: str
+    client: AsyncClient, db_session: AsyncSession, how: str, mirrored: str
 ) -> None:
-    rig = await _rig(db_session, "docker")
+    rig = await _rig(db_session, "unifi" if mirrored == "unifi-client" else "docker")
     await rig.sync()
     row = await rig.read()
-    assert row is not None and row.status == "docker-container"
+    assert row is not None
+    # ``reserved``: a UniFi fixed address, or the gateway of a Docker network.
+    row.status = mirrored
+    await db_session.commit()
     _, headers = await _admin(db_session)
 
     if how == "edit":
         response = await client.put(
             f"/api/v1/ipam/addresses/{row.id}",
             json={"status": "available", "hostname": "", "description": ""},
+            headers=headers,
+        )
+    elif how == "import":
+        response = await client.post(
+            "/api/v1/ipam/import/addresses/commit",
+            files={"file": ("a.csv", f"address,status\n{ADDRESS},available\n", "text/csv")},
+            data={"subnet_id": str(rig.subnet.id), "strategy": "overwrite"},
             headers=headers,
         )
     else:
@@ -429,29 +440,49 @@ async def test_a_name_left_by_a_deleted_reservation_makes_way(
         assert row.user_modified_at is None
 
 
+@pytest.mark.parametrize(
+    ("steps", "stays"),
+    [
+        (["allocated"], False),
+        # The discovery sweep's status says nothing about a mirror.
+        (["discovered"], False),
+        (["docker-container"], True),
+        (["unifi-client"], True),
+        (["docker-container", "reserved"], True),
+        (["reserved"], False),
+    ],
+)
 @pytest.mark.asyncio
-async def test_an_address_freed_before_its_host_came_is_mended(db_session: AsyncSession) -> None:
+async def test_an_address_an_earlier_build_set_to_available(
+    db_session: AsyncSession, steps: list[str], stays: bool
+) -> None:
+    """``steps``: the statuses a person replaced one after the other."""
     rig = await _rig(db_session, "docker")
     row_id = await rig.row(docker_host_id=rig.target.id, user_modified_at=_now())
     user, _ = await _admin(db_session)
-    db_session.add(
-        AuditLog(
-            user_id=user.id,
-            user_display_name="Op",
-            auth_source="local",
-            action="update",
-            resource_type="ip_address",
-            resource_id=str(row_id),
-            resource_display=ADDRESS,
-            old_value={"status": "allocated"},
-            new_value={"status": "available"},
+    for old, new in zip(steps, [*steps[1:], "available"], strict=True):
+        db_session.add(
+            AuditLog(
+                user_id=user.id,
+                user_display_name="Op",
+                auth_source="local",
+                action="update",
+                resource_type="ip_address",
+                resource_id=str(row_id),
+                resource_display=ADDRESS,
+                old_value={"status": old},
+                new_value={"status": new},
+            )
         )
-    )
-    await db_session.commit()
+        await db_session.commit()
 
     await rig.sync()
     row = await rig.read()
-    assert row is not None and (row.status, row.hostname) == ("docker-container", "web1")
+    assert row is not None
+    if stays:
+        assert row.status == "available"
+    else:
+        assert (row.status, row.hostname) == ("docker-container", "web1")
 
 
 @pytest.mark.asyncio

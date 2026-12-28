@@ -38,6 +38,7 @@ from app.api.token_binding import checks_bound_rows
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
+from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
 from app.core.dns_names import (
     MAX_NAME_LEN,
     bind_check_names_error,
@@ -171,7 +172,11 @@ from app.services.ipam.hygiene import (
 )
 from app.services.ipam.live_address import get_live_address, live_subnet_clause
 from app.services.ipam.mac_history import record_mac_history
-from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.ipam.operator_edit import (
+    edit_snapshot,
+    freed_while_mirrored,
+    stamp_operator_edit,
+)
 from app.services.ipam.orphan_aliases import orphan_alias_batch_id
 from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
@@ -4606,6 +4611,8 @@ async def _sync_dns_record(
                 # zone the address is written to (#4797), which an additional
                 # zone of another view makes different from the subnet's.
                 await ensure_reverse_zones_for_subnet(db, subnet, None, view_zone_id=zone.id)
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — best-effort, don't block IP allocation
             pass
 
@@ -12909,7 +12916,7 @@ async def update_address(
             str(ip.id),
             str(ip.address),
             old_value=old,
-            new_value=changes_for_audit,
+            new_value={**changes_for_audit, **freed_while_mirrored(ip, old_status)},
         )
     )
 
@@ -15588,7 +15595,12 @@ async def bulk_edit_addresses(
                     old_value={
                         k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in old.items()
                     },
-                    new_value={**changes, **stored, "batch_id": str(batch_id)},
+                    new_value={
+                        **changes,
+                        **stored,
+                        **freed_while_mirrored(ip, old_status),
+                        "batch_id": str(batch_id),
+                    },
                 )
             )
             updated += 1

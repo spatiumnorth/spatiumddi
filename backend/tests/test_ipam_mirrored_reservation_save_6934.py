@@ -24,6 +24,8 @@ from app.models.ipam import IPAddress, Subnet
 from app.services.docker.reconcile import reconcile_host
 from tests.test_docker_reconcile import _engine, _make_block, _make_host, _make_space, _patch_client
 from tests.test_ipam_populate_from_dns_2251 import _user
+from tests.test_operator_edit_lock_6870 import ADDRS, _reserve, _row, _scope
+from tests.test_operator_edit_lock_6870 import _rig as _mirror_rig
 
 NET = [("n", "10.68.0.0/24", "10.68.0.1")]
 A = "10.68.0.11"
@@ -343,13 +345,13 @@ async def test_releasing_gives_back_the_sources_values_not_the_typed_ones(
     client: AsyncClient, db_session: AsyncSession, field: str
 ) -> None:
     rig = await _rig(client, db_session)
-    row = await rig.row()
-    row_id, mac = row.id, str(row.mac_address)
+    row_id = (await rig.row()).id
     value = {"hostname": "plotter", "mac_address": "02:00:5e:00:00:99"}[field]
     r = await client.put(f"/api/v1/ipam/addresses/{row_id}", headers=rig.h, json={field: value})
     assert r.status_code == 200, r.text
     row = await rig.release()
-    assert (row.status, row.hostname, str(row.mac_address)) == ("docker-container", "c0", mac)
+    # Docker reports no MAC: the one on the row was the reservation's.
+    assert (row.status, row.hostname, row.mac_address) == ("docker-container", "c0", None)
     assert (row.fqdn or "c0").split(".")[0] == "c0"
 
 
@@ -394,3 +396,28 @@ async def test_setting_static_dhcp_still_reaches_a_trashed_reservation(
     assert r.status_code == 200, r.text
     (st,) = await rig.statics()
     assert (st.hostname, st.deleted_at is not None) == ("plotter", True)
+
+
+@pytest.mark.asyncio
+async def test_a_new_reservation_never_gets_the_mirrors_description(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The takeover of a mirrored row keeps the source's text on the row. A save
+    of only a tag must not put it on the reservation; a text the caller types
+    still goes there."""
+    r = await _mirror_rig(db_session)
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None and row.status == "static_dhcp" and row.description
+    ip_id = str(row.id)
+
+    async def saved(body: dict[str, object]) -> str:
+        resp = await client.put(f"/api/v1/ipam/addresses/{ip_id}", json=body, headers=r.headers)
+        assert resp.status_code == 200, resp.text
+        db_session.expire_all()
+        st = await db_session.get(DHCPStaticAssignment, uuid.UUID(static_id))
+        assert st is not None and st.deleted_at is None
+        return st.description or ""
+
+    assert await saved({"tags": {"rack": "b4"}}) == ""
+    assert await saved({"description": "by the door"}) == "by the door"

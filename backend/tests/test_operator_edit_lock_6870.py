@@ -735,3 +735,50 @@ def test_every_operator_writer_of_an_address_stamps_it() -> None:
         "stamp_operator_edit, so an integration's sync would take an operator's "
         f"write back (#6870): {missing}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_from_an_earlier_build_leaves_nothing_behind(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#6908: a sync wrote the container's name and status under the reservation,
+    and left its DNS name and MAC on the row."""
+    r = await _rig(db_session)
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    st = await db_session.get(DHCPStaticAssignment, uuid.UUID(static_id))
+    row = await _row(db_session, r, ADDRS[0])
+    assert st is not None and row is not None
+    st.ipam_metadata_snapshot = None
+    row.status, row.hostname, row.user_modified_at = "docker-container", SOURCE[1], None
+    row.fqdn = "printer.example.test"
+    await db_session.commit()
+
+    resp = await client.put(
+        f"/api/v1/dhcp/statics/{static_id}", headers=r.headers, json={"description": "floor 2"}
+    )
+    assert resp.status_code == 200, resp.text
+    await _release(client, r, static_id)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None and _values(row)[:2] == SOURCE
+    assert (row.fqdn, row.mac_address, row.user_modified_at) == (None, None, None)
+
+
+@pytest.mark.parametrize("mirrored", ["unifi-client", "reserved"])
+@pytest.mark.asyncio
+async def test_no_gone_host_comes_back_whatever_status_its_mirror_wrote(
+    client: AsyncClient, db_session: AsyncSession, mirrored: str
+) -> None:
+    """#6908: a mirror also writes statuses that are in no list of its own."""
+    r = await _rig(db_session)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None
+    row.status, ip_id = mirrored, str(row.id)
+    await db_session.commit()
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    await _sync(db_session, r, [])
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers, json={"description": "my own text"}
+    )
+    assert resp.status_code == 200, resp.text
+    await _release(client, r, static_id)
+    assert _values(await _row(db_session, r, ADDRS[0])) == ("available", "", "my own text")

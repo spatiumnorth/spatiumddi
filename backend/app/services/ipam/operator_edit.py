@@ -17,6 +17,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.models.ipam import IPAddress
+from app.services.integration_ownership import owning_integration
+
+# In the audit row of an edit that set a mirrored row to ``available``: the
+# integration that had the row then (#6908).
+FREED_WHILE_MIRRORED = "set_available_while_mirrored"
 
 # What a sync would take back. A tag, custom field, role or icon alone locks
 # nothing.
@@ -42,3 +47,13 @@ def stamp_operator_edit(row: IPAddress, before: Any, *, now: datetime | None = N
         return False
     row.user_modified_at = now or datetime.now(UTC)
     return True
+
+
+def freed_while_mirrored(row: IPAddress, old_status: str) -> dict[str, str]:
+    """For the audit row of a person's edit that set ``row`` to ``available``
+    while an integration had it (#6908). The mirror leaves such a row alone; an
+    address freed before its host came makes way for the host."""
+    owner = owning_integration(row)
+    if owner is None or row.status != "available" or old_status == "available":
+        return {}
+    return {FREED_WHILE_MIRRORED: owner}
