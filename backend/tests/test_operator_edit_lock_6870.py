@@ -424,6 +424,34 @@ async def test_a_text_typed_while_reserved_does_not_bring_back_a_gone_host(
     assert _values(await _row(db_session, r, ADDRS[0])) == ("available", "", "my own text")
 
 
+@pytest.mark.parametrize("release_first", [True, False])
+@pytest.mark.asyncio
+async def test_a_written_free_row_is_free_again_after_a_reservation_in_between(
+    client: AsyncClient, db_session: AsyncSession, release_first: bool
+) -> None:
+    """#6908: a reservation's takeover and release are no choice of a status."""
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    await _sync(db_session, r, [])
+    db_session.add(
+        IPAddress(subnet_id=r.subnet_id, address=ADDRS[0], status="available", description="spare")
+    )
+    await db_session.commit()
+    await _sync(db_session, r)
+    assert (await _row(db_session, r, ADDRS[0])).status == "docker-container"
+    static_id = await _reserve(client, r, scope_id)
+    if release_first:
+        await _release(client, r, static_id)
+        assert (await _row(db_session, r, ADDRS[0])).status == "docker-container"
+        await _sync(db_session, r, [])
+    else:
+        await _sync(db_session, r, [])
+        await _release(client, r, static_id)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None and row.docker_host_id is None
+    assert (row.status, row.description) == ("available", "spare")
+
+
 @pytest.mark.parametrize("source_stays", [True, False])
 @pytest.mark.asyncio
 async def test_a_host_that_comes_to_a_reserved_address_gets_the_row_on_release(

@@ -39,7 +39,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import String, Text, and_, cast, exists, or_, select
+from sqlalchemy import String, Text, and_, cast, exists, not_, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -294,7 +294,8 @@ async def _note_content(db: AsyncSession, row: IPAddress, own_fk: str) -> None:
 
 async def _free_again(db: AsyncSession, row: IPAddress) -> None:
     """Give a locked row the ``available`` it had before the claim changed it,
-    unless a person has set its status since."""
+    unless a person has set its status since. A DHCP reservation that came and
+    went is not that: it wrote ``static_dhcp`` and then the claim's status again."""
     mark = (
         await db.execute(
             select(AuditLog)
@@ -305,11 +306,14 @@ async def _free_again(db: AsyncSession, row: IPAddress) -> None:
     ).scalar_one_or_none()
     if mark is None or (mark.new_value or {}).get("status") != row.status:
         return
+    old, new = AuditLog.old_value["status"].astext, AuditLog.new_value["status"].astext
     since = exists().where(
         *_audit_of(row),
         AuditLog.seq > mark.seq,
         AuditLog.user_id.is_not(None),
-        AuditLog.new_value["status"].astext != AuditLog.old_value["status"].astext,
+        new != old,
+        new != "static_dhcp",
+        not_(and_(old == "static_dhcp", new == row.status)),
     )
     if not await db.scalar(select(since)):
         row.status = "available"
