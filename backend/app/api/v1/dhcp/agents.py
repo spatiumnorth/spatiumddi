@@ -80,6 +80,7 @@ from app.services.agents.instance_ownership import (
     refuse_registration,
 )
 from app.services.agents.memory_status import apply_reported_memory
+from app.services.agents.metric_samples import add_counters
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.agents.spool_status import apply_reported_spool
 from app.services.appliance.lldp import lldp_bundle
@@ -1473,10 +1474,10 @@ async def agent_heartbeat(
     server.agent_last_seen = now
     server.last_health_check_at = now
     server.status = "active"
-    if not displaced:
-        await _apply_heartbeat_reports(request, body, db, server)
     # #6295 — whichever process sends it: the agent drops the report once this
     # request is answered, and the repair happened on this server's volume.
+    # Staged before the reports, whose first query writes the server row: the
+    # audit-chain lock comes before that row, as in every DHCP change (#6717).
     for repair in body.lease_repairs:
         logger.warning(
             "dhcp_lease_file_repaired",
@@ -1492,6 +1493,8 @@ async def agent_heartbeat(
             resource_display=server.name,
             new_value=repair.model_dump(mode="json"),
         )
+    if not displaced:
+        await _apply_heartbeat_reports(request, body, db, server)
 
     # A server waiting for approval was handed no op to acknowledge.
     for ack in body.ops_ack if server.agent_approved else []:
@@ -3200,10 +3203,16 @@ async def _publish_ddns_chunk(
     grants: dict[tuple[Any, str], tuple[str | None, str | None]] | None,
     server_id: str,
     clients: dict[tuple[Any, str], tuple[str | None, str | None]] | None = None,
+    *,
+    again: bool = True,
 ) -> _DDNSChunk | None:
     """One chunk's transaction. Returns what it did, timed from the zone locks
     to the commit (the wait for them is the other member's hold, not ours), or
     ``None`` when it published nothing.
+
+    A chunk that a deadlock cancelled runs once more (``again``, #6855). It was
+    rolled back whole, and the second run reads every address again under its
+    locks, so a lease that ended meanwhile publishes nothing.
 
     Every zone the chunk writes has its serial bumped once for the chunk
     (``coalesced_zone_serials``), not once per name: still a higher serial
@@ -3262,6 +3271,12 @@ async def _publish_ddns_chunk(
         # The batch is committed but its publishes are not: the 503 has
         # the agent resend it, and the replay finishes them.
         _reraise_if_database_gone(exc)
+        deadlock = getattr(getattr(exc, "orig", None), "sqlstate", None) == "40P01"
+        if again and deadlock:
+            logger.info("dhcp_agent_lease_ddns_chunk_again", server=server_id, error=str(exc))
+            return await _publish_ddns_chunk(
+                db, chunk, deferred, grants, server_id, clients, again=False
+            )
         logger.warning("dhcp_agent_lease_ddns_chunk_failed", server=server_id, error=str(exc))
         return None
 
@@ -3566,7 +3581,7 @@ async def agent_metrics(
         db, server_id=server.id, batch_id=body.batch_id, stream="dhcp.metrics"
     ):
         return duplicate_response()
-    values = {
+    counters: dict[str, int | None] = {
         "discover": max(0, body.discover),
         "offer": max(0, body.offer),
         "request": max(0, body.request),
@@ -3575,32 +3590,17 @@ async def agent_metrics(
         "decline": max(0, body.decline),
         "release": max(0, body.release),
         "inform": max(0, body.inform),
-    }
-    # #980 — nullable, so kept out of ``values``: None must be stored as NULL
-    # (not measured) and must not be clamped to 0 by the max() above.
-    nullable_values = {
+        # #980: nullable. None must be stored as NULL (not measured) and must
+        # not be clamped to 0 by the max() above. UNKNOWN + n = n: one poll
+        # failing to measure does not erase what its neighbour in the same
+        # bucket did measure. Only two unmeasured polls leave it unmeasured.
         "receive_drop": None if body.receive_drop is None else max(0, body.receive_drop),
         "socket_drop": None if body.socket_drop is None else max(0, body.socket_drop),
         "queue_evicted": None if body.queue_evicted is None else max(0, body.queue_evicted),
     }
-    existing = await db.get(DHCPMetricSample, (server.id, body.bucket_at))
-    if existing is None:
-        db.add(
-            DHCPMetricSample(
-                server_id=server.id, bucket_at=body.bucket_at, **values, **nullable_values
-            )
-        )
-    else:
-        for k, v in values.items():
-            setattr(existing, k, getattr(existing, k, 0) + v)
-        for k, v in nullable_values.items():
-            prior = getattr(existing, k, None)
-            # UNKNOWN + n = n: one poll failing to measure does not erase
-            # what its neighbour in the same bucket did measure. Only two
-            # unmeasured polls leave the bucket unmeasured.
-            if v is None:
-                continue
-            setattr(existing, k, v if prior is None else prior + v)
+    await add_counters(
+        db, DHCPMetricSample, server_id=server.id, bucket_at=body.bucket_at, counters=counters
+    )
     await db.commit()
     return {"status": "ok", "duplicate": False}
 

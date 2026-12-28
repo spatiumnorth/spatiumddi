@@ -21,11 +21,29 @@ under `## Unreleased`, starting with a `### <Section>` heading:
 - `abcdef012345` — #2431, what the migration does.
 ```
 
-Sections: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+Sections: `Highlights`, `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
 `Security`, `Migrations`, `Breaking`. One fragment may use several.
 Indent wrapped lines as in CHANGELOG.md: a line starting with `#` in
 column 0 is refused, because the release-notes formatter reads it as a
 heading. Lines inside a fenced code block are left alone.
+
+**Highlights.** Every release opens with `### Highlights`: the three to
+eight changes a reader should not miss, such as a search that got 30 times
+faster or a wait that is gone. When your change is one of them, add the
+section to your fragment, next to its normal entry:
+
+```markdown
+### Highlights
+
+- **Searching IP addresses is about 30 times faster on a large install
+  (#6821).** With 300,000 addresses a full host name took about 1.5
+  seconds and now takes about 0.05, on a virtual test machine.
+```
+
+Say what the reader notices, in plain words, and give figures only when
+they were measured, with what they were measured on. Release prep picks,
+orders and trims the list, and `release.yml` refuses a final release
+without one.
 
 **Screenshots (#5623).** Every new UI feature in the release notes has a
 screenshot. Under each `### Added` bullet, add an indented line naming the

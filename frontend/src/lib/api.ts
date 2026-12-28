@@ -14534,6 +14534,18 @@ export interface SchemaRollbackCheck {
   } | null;
 }
 
+// #6608 — the 409 that asks before a reboot which leaves the control plane
+// without a majority until `node` is back.
+export interface ControlPlaneOutage {
+  node: string;
+  nodes: number;
+  ready: number;
+  needed: number;
+  not_ready: string[];
+  message: string;
+  advice: string;
+}
+
 // ── Appliance: fleet upgrade orchestration (Phase 8f, issue #138) ──
 export type FleetAgentKind = "dns" | "dhcp";
 export type ApplianceDeploymentKind =
@@ -15558,6 +15570,7 @@ export const applianceApprovalApi = {
       | { kind: "url"; url: string }
       | { kind: "uploaded"; slot_image_id: string },
     acknowledge_schema_rollback = false,
+    acknowledge_control_plane_outage = false,
   ) =>
     api
       .post<ApplianceRow>(`/appliance/appliances/${id}/upgrade`, {
@@ -15566,6 +15579,7 @@ export const applianceApprovalApi = {
           ? { desired_slot_image_url: source.url }
           : { slot_image_id: source.slot_image_id }),
         acknowledge_schema_rollback,
+        acknowledge_control_plane_outage,
       })
       .then((r) => r.data),
   clearUpgrade: (id: string) =>
@@ -15599,9 +15613,11 @@ export const applianceApprovalApi = {
         acknowledge_schema_rollback,
       })
       .then((r) => r.data),
-  scheduleReboot: (id: string) =>
+  scheduleReboot: (id: string, acknowledge_control_plane_outage = false) =>
     api
-      .post<ApplianceRow>(`/appliance/appliances/${id}/reboot`)
+      .post<ApplianceRow>(`/appliance/appliances/${id}/reboot`, {
+        acknowledge_control_plane_outage,
+      })
       .then((r) => r.data),
   // Issue #183 Phase 4 — direct kubeapi action via the supervisor's
   // long-poll proxy. Sub-second on a healthy appliance; surfaces a

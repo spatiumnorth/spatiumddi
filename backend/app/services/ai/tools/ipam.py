@@ -48,6 +48,7 @@ from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.live_address import live_subnet_clause
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.tags import apply_tag_filter
 
@@ -896,9 +897,10 @@ async def find_ip_addresses(
         readable = [s for s in cand if user_has_permission(user, "read", "subnet", s)]
 
     stmt = (
-        select(IPAddress, Subnet.network, Subnet.name, IPSpace.name)
-        .join(Subnet, Subnet.id == IPAddress.subnet_id)
-        .join(IPSpace, IPSpace.id == Subnet.space_id)
+        # ip_space is not joined, as in the search route (#6821).
+        select(IPAddress, Subnet.network, Subnet.name, Subnet.space_id).join(
+            Subnet, Subnet.id == IPAddress.subnet_id
+        )
     )
     for cond in structural:
         stmt = stmt.where(cond)
@@ -923,6 +925,8 @@ async def find_ip_addresses(
         stmt = stmt.where(Subnet.id.in_(readable))
     stmt = stmt.order_by(IPAddress.address).limit(args.limit)
 
+    if args.q or args.hostname or args.mac:
+        await plan_for_the_search_term(db)
     rows = (await db.execute(stmt)).all()
     await refresh_overrides(db)
     ip_objs = [r[0] for r in rows]
@@ -930,7 +934,8 @@ async def find_ip_addresses(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in ip_objs]
     )
     matches: list[dict[str, Any]] = []
-    for ip, net, sub_name, sp_name in rows:
+    space_names = await space_names_by_id(db, {r[3] for r in rows})
+    for ip, net, sub_name, sp_id in rows:
         mac_key = normalize_mac_key(str(ip.mac_address)) if ip.mac_address else None
         vendor = vendors.get(mac_key) if mac_key else None
         matches.append(
@@ -948,7 +953,7 @@ async def find_ip_addresses(
                 "subnet_id": str(ip.subnet_id),
                 "subnet_cidr": str(net),
                 "subnet_name": sub_name or None,
-                "space_name": sp_name or None,
+                "space_name": space_names.get(sp_id) or None,
                 "tags": ip.tags or {},
                 "icon": ip.icon,
                 "effective_icon": _effective_icon(ip),

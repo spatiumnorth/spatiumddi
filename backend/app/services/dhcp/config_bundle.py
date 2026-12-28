@@ -52,6 +52,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import Subnet
+from app.models.kea_subnet_id import fallback_clashes
 from app.services.dhcp import discover_rates
 from app.services.dhcp.class_refs import dangling_changed, dangling_restrictions
 from app.services.dhcp.device_policy import (
@@ -341,6 +342,14 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     # classes of its own profile and Kea evaluates them for that scope alone.
     pxe_classes, pxe_class_names = await _assemble_pxe_classes(db, scope_rows)
 
+    # #6867 — a scope with no stored number (an older release wrote it) is
+    # rendered under its CIDR's hash, which another scope may keep.
+    moved_ids = fallback_clashes(
+        (sc.id, sc.address_family, sc.kea_subnet_id, str(subnet_map[sc.subnet_id].network))
+        for sc in scope_rows
+        if sc.subnet_id in subnet_map and subnet_map[sc.subnet_id].network
+    )
+
     scopes: list[ScopeDef] = []
     for sc in scope_rows:
         subnet = subnet_map.get(sc.subnet_id)
@@ -383,6 +392,7 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         scopes.append(
             ScopeDef(
                 subnet_cidr=subnet_cidr,
+                kea_subnet_id=moved_ids.get(sc.id, sc.kea_subnet_id),
                 lease_time=sc.lease_time,
                 min_lease_time=sc.min_lease_time,
                 max_lease_time=sc.max_lease_time,

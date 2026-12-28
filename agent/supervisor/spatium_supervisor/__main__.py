@@ -585,7 +585,7 @@ def main() -> int:
         # #6516 — not from a heartbeat's answer either: without Redis the
         # control plane may give none.
         try:
-            redis_order.give_first_copy_its_node(log)
+            redis_order.give_waiting_copies_a_node(log)
         except Exception as exc:  # noqa: BLE001 — never fatal to the loop
             log.warning("supervisor.redis.copy_order_crashed", error=str(exc))
         # #6325 — before, and whatever becomes of, the heartbeat: when this is

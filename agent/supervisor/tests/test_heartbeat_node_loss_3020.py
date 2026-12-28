@@ -274,7 +274,7 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(
         hb,
         "_etcd_evictions",
-        types.SimpleNamespace(tick=lambda asked, wanted=(): ([], {})),
+        types.SimpleNamespace(tick=lambda asked, wanted=(): ([], {}), no_member=set()),
     )
     for name in ("_nodes_deleted", "_evicted_pending", "_stranded_pending"):
         monkeypatch.setattr(hb, name, set())

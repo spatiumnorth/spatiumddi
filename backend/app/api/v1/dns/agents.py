@@ -81,12 +81,14 @@ from app.services.agents.ingest_receipt import (
     duplicate_response,
 )
 from app.services.agents.memory_status import apply_reported_memory
+from app.services.agents.metric_samples import add_counters
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.agents.spool_status import apply_reported_spool
 from app.services.appliance.ownership import (
     owning_appliance_for_dns_agent,
     owning_appliance_for_dns_server,
 )
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns import agent_bundle_store as bundle_store
 from app.services.dns import dnssec_signers
 from app.services.dns.agent_bundle_render import render_and_store
@@ -660,6 +662,14 @@ async def agent_register(
             select(DNSServer).where(DNSServer.group_id == group.id, DNSServer.name == body.hostname)
         )
         server = res.scalar_one_or_none()
+
+    # #6855 — the audit row comes last, after queries that write the server's
+    # row, and a record change has the audit-chain lock when it asks for that
+    # row. So the lock first. Not for a row that gets another agent id: that
+    # write waits for every open change that queued an op for this server, and
+    # such a change may need this lock to finish.
+    if server is None or (body.agent_id and server.agent_id == uuid.UUID(body.agent_id)):
+        await lock_audit_chain(db)
 
     # Auto-generate group TSIG key on first registration if not set.
     # Used by the agent's RFC 2136 dynamic update path over loopback.
@@ -2604,7 +2614,7 @@ async def agent_metrics(
     server, _ = auth
     if not await claim_batch(db, server_id=server.id, batch_id=body.batch_id, stream="dns.metrics"):
         return duplicate_response()
-    values = {
+    counters: dict[str, int | None] = {
         "queries_total": max(0, body.queries_total),
         "noerror": max(0, body.noerror),
         "nxdomain": max(0, body.nxdomain),
@@ -2613,12 +2623,9 @@ async def agent_metrics(
         "rate_dropped": max(0, body.rate_dropped),
         "rate_slipped": max(0, body.rate_slipped),
     }
-    existing = await db.get(DNSMetricSample, (server.id, body.bucket_at))
-    if existing is None:
-        db.add(DNSMetricSample(server_id=server.id, bucket_at=body.bucket_at, **values))
-    else:
-        for k, v in values.items():
-            setattr(existing, k, (getattr(existing, k, 0) or 0) + v)
+    await add_counters(
+        db, DNSMetricSample, server_id=server.id, bucket_at=body.bucket_at, counters=counters
+    )
     await db.commit()
     return {"status": "ok", "duplicate": False}
 

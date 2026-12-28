@@ -261,6 +261,10 @@ class ScopeDef:
     # Empty (the default) = no PXE class answers this scope. v4 scopes only,
     # like the classes themselves.
     pxe_class_names: tuple[str, ...] = ()
+    # #6867 — the id Kea files the subnet's leases under, stored on the scope so
+    # that it outlives a change of the CIDR. ``None`` = the agent makes it from
+    # the CIDR.
+    kea_subnet_id: int | None = None
 
 
 @dataclass(frozen=True)

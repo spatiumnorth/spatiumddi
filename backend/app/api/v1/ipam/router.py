@@ -39,6 +39,7 @@ from app.api.token_binding import checks_bound_rows
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
+from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
 from app.core.dns_names import (
     MAX_NAME_LEN,
     bind_check_names_error,
@@ -178,6 +179,7 @@ from app.services.ipam.orphan_aliases import (
     zone_none_alias_batch_id,
 )
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -4762,6 +4764,8 @@ async def _sync_dns_record(
                 # zone the address is written to (#4797), which an additional
                 # zone of another view makes different from the subnet's.
                 await ensure_reverse_zones_for_subnet(db, subnet, None, view_zone_id=zone.id)
+        except BROKEN_TRANSACTION_ERRORS:
+            raise
         except Exception:  # noqa: BLE001 — best-effort, don't block IP allocation
             pass
 
@@ -12135,6 +12139,8 @@ async def list_addresses(
     _enforce_subnet_token_scope(current_user, subnet_id, "read")
     _validate_sort_order(sort, order)
 
+    if q or hostname or mac:
+        await plan_for_the_search_term(db)
     base = select(IPAddress).where(IPAddress.subnet_id == subnet_id)
     for cond in _address_search_conditions(
         q=q, hostname=hostname, mac=mac, status_filter=status_filter
@@ -12467,9 +12473,9 @@ async def search_addresses(
     readable = await _readable_subnet_ids(db, current_user, structural)
 
     def _scoped(stmt: Any) -> Any:
-        stmt = stmt.join(Subnet, Subnet.id == IPAddress.subnet_id).join(
-            IPSpace, IPSpace.id == Subnet.space_id
-        )
+        # No join to ip_space (#6821): it is too small for autovacuum to analyze,
+        # and without its row count PostgreSQL reads every address instead.
+        stmt = stmt.join(Subnet, Subnet.id == IPAddress.subnet_id)
         for cond in structural:
             stmt = stmt.where(cond)
         for cond in _address_search_conditions(
@@ -12481,11 +12487,13 @@ async def search_addresses(
             stmt = stmt.where(Subnet.id.in_(readable))
         return stmt
 
+    if q or hostname or mac:
+        await plan_for_the_search_term(db)
     count_stmt = _scoped(select(IPAddress.id))
     total = await db.scalar(select(func.count()).select_from(count_stmt.subquery())) or 0
 
     data_stmt = (
-        _scoped(select(IPAddress, Subnet.network, Subnet.name, Subnet.space_id, IPSpace.name))
+        _scoped(select(IPAddress, Subnet.network, Subnet.name, Subnet.space_id))
         .order_by(*_address_order_by(sort, order), IPAddress.id)
         .offset(offset)
         .limit(limit)
@@ -12493,13 +12501,14 @@ async def search_addresses(
     result_rows = (await db.execute(data_stmt)).all()
     ip_rows = [row[0] for row in result_rows]
     await _enrich_addresses(db, ip_rows)
+    space_names = await space_names_by_id(db, {row[3] for row in result_rows})
 
     items: list[IPAddressSearchItem] = []
-    for ip, net, sub_name, sp_id, sp_name in result_rows:
+    for ip, net, sub_name, sp_id in result_rows:
         ip.subnet_cidr = str(net)  # type: ignore[attr-defined]
         ip.subnet_name = sub_name or None  # type: ignore[attr-defined]
         ip.space_id = sp_id  # type: ignore[attr-defined]
-        ip.space_name = sp_name or None  # type: ignore[attr-defined]
+        ip.space_name = space_names.get(sp_id) or None  # type: ignore[attr-defined]
         items.append(IPAddressSearchItem.model_validate(ip))
     return AddressSearchResponse(items=items, total=total, limit=limit, offset=offset)
 
@@ -12529,6 +12538,8 @@ async def search_address_ids(
     structural = _search_structural_conds(space_id, block_id, subnet_id)
     readable = await _readable_subnet_ids(db, current_user, structural)
 
+    if q or hostname or mac:
+        await plan_for_the_search_term(db)
     stmt = select(IPAddress.id).join(Subnet, Subnet.id == IPAddress.subnet_id)
     for cond in structural:
         stmt = stmt.where(cond)

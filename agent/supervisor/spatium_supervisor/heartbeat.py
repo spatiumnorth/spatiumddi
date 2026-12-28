@@ -1242,6 +1242,27 @@ def _carry_stranded(previous: set[str], evicted_now: list[str], outcome) -> set[
     return set(outcome.pending_nodes)
 
 
+def _late_nodes(names: set[str], log: structlog.stdlib.BoundLogger) -> list[str]:
+    """#6703: which of these replaced nodes, all without an etcd member, are in the
+    list of k8s Nodes. No read while there is none to look for."""
+    if not names:
+        return []
+    from . import k8s_api  # noqa: PLC0415
+
+    listed, error = k8s_api.cluster_node_names()
+    if listed is None:
+        log.warning("supervisor.heartbeat.late_node_check_failed", error=error)
+        return []
+    late = sorted(k8s_api._k3s_node_names(names) & set(listed))
+    for name in late:
+        log.warning(
+            "supervisor.heartbeat.late_node",
+            node=name,
+            reason="it registered again after the Replace, and etcd has no member for it",
+        )
+    return late
+
+
 _KEY_HISTORY_PRUNE_INTERVAL_S = 600.0
 _last_key_history_prune_at: float | None = None
 
@@ -2908,38 +2929,43 @@ def heartbeat_once(
         evict_names = [str(n) for n in (body_out.get("evict_node_names") or [])]
         evict_addresses = body_out.get("evict_node_addresses") or {}
         evicted_now: list[str] = []
+
+        def _delete_replaced_node(name: str) -> bool:
+            ok, evict_err = k8s_api.delete_node(name)
+            if not ok:
+                log.warning(
+                    "supervisor.heartbeat.node_evict_failed", node=name, error=evict_err
+                )
+                return False
+            evicted_now.append(name)
+            log.info("supervisor.heartbeat.node_deleted", node=name)
+            # #1541 — the slot-image mirror's local-path claim is
+            # stranded like Redis's (its pod sits Pending on the dead
+            # node's PV affinity), and only this re-creates it.
+            owed, mirror_err = k8s_api.reclaim_stranded_mirror_storage(str(name))
+            if owed:
+                _mirror_claims_owed.update(owed)
+                log.info(
+                    "supervisor.heartbeat.mirror_storage_reclaimed",
+                    node=name,
+                    pvcs=sorted(owed),
+                )
+            if mirror_err:
+                log.warning(
+                    "supervisor.heartbeat.mirror_storage_reclaim_failed",
+                    node=name,
+                    error=mirror_err,
+                )
+            return True
+
         # #6514 — a removed node that finds itself on the list published above
         # joins again. So nobody is evicted while the list there can be older
         # than this answer; the next heartbeat tries again.
         for name in evict_names if peers_published else []:
             if name in _evicted_pending or name in _nodes_deleted:
                 continue
-            ok, evict_err = k8s_api.delete_node(name)
-            if ok:
+            if _delete_replaced_node(name):
                 _nodes_deleted.add(name)
-                evicted_now.append(name)
-                log.info("supervisor.heartbeat.node_deleted", node=name)
-                # #1541 — the slot-image mirror's local-path claim is
-                # stranded like Redis's (its pod sits Pending on the dead
-                # node's PV affinity), and only this re-creates it.
-                owed, mirror_err = k8s_api.reclaim_stranded_mirror_storage(str(name))
-                if owed:
-                    _mirror_claims_owed.update(owed)
-                    log.info(
-                        "supervisor.heartbeat.mirror_storage_reclaimed",
-                        node=name,
-                        pvcs=sorted(owed),
-                    )
-                if mirror_err:
-                    log.warning(
-                        "supervisor.heartbeat.mirror_storage_reclaim_failed",
-                        node=name,
-                        error=mirror_err,
-                    )
-            else:
-                log.warning(
-                    "supervisor.heartbeat.node_evict_failed", node=name, error=evict_err
-                )
         if _mirror_claims_owed:
             created, still_owed, recreate_err = k8s_api.recreate_reclaimed_claims(
                 dict(_mirror_claims_owed)
@@ -2975,6 +3001,12 @@ def heartbeat_once(
             _evict_reasons.update(reasons)
             _evicted_pending.intersection_update(set(evict_names))
         _nodes_deleted.intersection_update(set(evict_names))
+        # #6703 — a replaced box that got in once more has a Node again, and k3s
+        # leaves that one there when the runner takes the member out. Right after
+        # etcd's answer, so it cannot be the Node of a box that was promoted since:
+        # that one registers only when its member has been in etcd for a while.
+        for name in _late_nodes(_etcd_evictions.no_member, log):
+            _delete_replaced_node(name)
 
         # #590: the deleted Node strands any local-path Redis claim on it
         # (node-affine PV): the re-created replica sits Pending and its
@@ -3039,7 +3071,7 @@ def heartbeat_once(
             log.warning(
                 "supervisor.heartbeat.postgres_storage_reclaim_jobs_failed",
                 error=pg.jobs_error,
-                effect="the claims and the pod still go; the Job is looked for again",
+                effect="a copy that is still wanted keeps its claims until the Job is gone",
             )
         if pg_deferred:
             log.info(

@@ -136,6 +136,7 @@ This is the most granular part of the DHCP model. Within a **subnet**, you can d
 ```
 DHCPScope
   id, group_id, subnet_id
+  kea_subnet_id           # the id Kea files the leases under; stays when the CIDR changes
   is_active: bool
   lease_time: int (seconds, default 86400)
   max_lease_time: int
@@ -1949,6 +1950,11 @@ removed) or was reassigned to a different MAC — gives operators a
   after 3 minutes and leaves the rest to the next one: its log line
   `dhcp_lease_sweep_cut_short` and `leases_left` in its audit row say how
   many.
+- A lease the sweep fails on stays as it is, and the sweep goes on with the
+  others (#6737). The log line `dhcp_lease_sweep_batch_failed` names it with
+  the error, `leases_failed` in the audit row counts it, and the task ends as
+  failed. Every run tries it again. The log names the first 50 failures of a
+  run.
 - Surfaced on the DHCP server detail as a new **Lease History**
   tab with filtering by MAC / IP / time window.
 - Daily prune task (`app.tasks.dhcp_lease_history_prune`) honours
