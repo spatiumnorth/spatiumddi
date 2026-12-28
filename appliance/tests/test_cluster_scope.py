@@ -15,8 +15,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import types
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -40,6 +42,7 @@ def scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         ("FLANNEL_ENV", tmp_path / "subnet.env"),
         ("KUBECONFIG", tmp_path / "k3s.yaml"),
         ("STATE_FILE", tmp_path / "state" / "state.json"),
+        ("NODES_FILE", tmp_path / "nodes.json"),
     ):
         monkeypatch.setattr(module, name, value)
     return module
@@ -189,6 +192,284 @@ def test_the_rules_and_their_order(scope) -> None:
     ):
         body = text[text.index(f"  set {name} {{") :]
         assert f"elements = {{ {element} }}" in body[: body.index("\n  }\n")]
+
+
+# Messages of ctnetlink about connections of the node 192.168.122.146, as its kernel (6.12)
+# sent them: a pod through the apiserver's Service to another member and to its own node, one
+# over IPv6, and the same when its client has said goodbye.
+TO_MEMBER_CT = bytes.fromhex(
+    "3400018014000180080001000a2a0020080002000a2b00011c000280050001000600000006000200866c0000"
+    "0600030001bb0000340002801400018008000100c0a87acf08000200c0a87a921c0002800500010006000000"
+    "06000200192b0000060003002310000008000300000001be080008000000000008000c00e2d51cf608000b00"
+    "00000001080007000000012b300004802c000180050001000300000005000200070000000500030007000000"
+    "06000400330000000600050023000000"
+)
+TO_ITSELF_CT = bytes.fromhex(
+    "3400018014000180080001000a2a0003080002000a2b00011c000280050001000600000006000200b27e0000"
+    "0600030001bb0000340002801400018008000100c0a87a92080002000a2a00031c0002800500010006000000"
+    "06000200192b000006000300b27e000008000300000001ae080008000000000008000c0025f9976d08000b00"
+    "00000001080007000001517f300004802c000180050001000300000005000200070000000500030007000000"
+    "06000400230000000600050023000000"
+)
+TO_MEMBER_V6_CT = bytes.fromhex(
+    "4c0001802c00018014000300fd42000000000000000000000000000314000400fd4300000000000000000000"
+    "000000011c000280050001000600000006000200b28800000600030001bb00004c0002802c00018014000300"
+    "fd00005000000000000000000000001214000400fd4200000000000000000000000000031c00028005000100"
+    "0600000006000200192b000006000300b288000008000300000001ae080008000000000008000c00bd9deafe"
+    "08000b0000000001080007000006977f300004802c0001800500010003000000050002000700000005000300"
+    "0700000006000400230000000600050023000000"
+)
+ENDING_V6_CT = TO_MEMBER_V6_CT.replace(
+    bytes.fromhex("0006977f300004802c0001800500010003"),
+    bytes.fromhex("0000003b300004802c0001800500010005"),
+)
+TO_MEMBER = ("10.42.0.32", 34412, "10.43.0.1", "192.168.122.207")
+TO_ITSELF = ("10.42.0.3", 45694, "10.43.0.1", "192.168.122.146")
+TO_MEMBER_V6 = ("fd42::3", 45704, "fd43::1", "fd00:50::12")
+
+
+def test_connections_through_the_apiservers_service_are_found(
+    scope, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = {
+        socket.AF_INET: (TO_MEMBER_CT, TO_ITSELF_CT),
+        socket.AF_INET6: (ENDING_V6_CT, TO_MEMBER_V6_CT),
+    }
+    monkeypatch.setattr(scope, "_tracked", lambda family: iter(table[family]))
+    assert scope.api_connections() == [TO_ITSELF, TO_MEMBER, TO_MEMBER_V6]
+
+    def refused(_family):
+        raise PermissionError(1, "Operation not permitted")
+
+    # Not the same as having none: the watcher then keeps what it knows and has loaded.
+    monkeypatch.setattr(scope, "_tracked", refused)
+    with pytest.raises(ValueError, match="connections unreadable"):
+        scope.api_connections()
+
+
+class Looks:
+    """The looks the watcher takes at the cluster of the nodes A (its own), B and C."""
+
+    def __init__(self, scope, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.scope, self.patch = scope, monkeypatch
+        self.known: dict[str, str] = {}
+        self.asked: list[tuple[str, ...]] = []
+
+    def __call__(
+        self, nodes: str | None, listed: str = "", to: str = "ABC", routes: str = ""
+    ) -> str:
+        """Whose connections end, when the cluster has these ``nodes``, the apiserver's
+        Service lists these (``nodes`` None: no answer), pods of A are connected to the
+        apiservers ``to``, and flannel has a route to ``routes``."""
+        found = [
+            self.scope.Connection(
+                f"10.42.0.{n}", 40000 + n, "10.43.0.1", f"192.168.122.{ord(name)}"
+            )
+            for n, name in enumerate(to, 9)
+        ]
+        links = [{"addr_info": [{"local": "192.168.122.65"}]}, {"ifname": "tap0"}]
+        flannel = [
+            {"dst": f"10.42.{n}.0/24", "gateway": f"192.168.122.{ord(name)}"}
+            for n, name in enumerate(routes, 1)
+        ]
+        tables = {"addr": links, "-4": flannel}
+        answer = None
+        if nodes is not None:
+            words = [[f"192.168.122.{ord(name)}" for name in part] for part in (nodes, listed)]
+            answer = [*words[0], "/", *words[1]]
+        self.patch.setattr(self.scope, "api_connections", lambda: found)
+        self.patch.setattr(self.scope, "_ip_json", lambda *a: tables.get(a[0], []))
+        self.patch.setattr(self.scope, "_kubectl_get", lambda *a: self.asked.append(a) or answer)
+        ending, self.known = self.scope.left_behind(self.known)
+        return "".join(chr(int(c.apiserver.rpartition(".")[2])) for c in ending)
+
+
+@pytest.fixture()
+def look(scope, monkeypatch: pytest.MonkeyPatch) -> Looks:
+    return Looks(scope, monkeypatch)
+
+
+def test_connections_to_a_replaced_box_end(look: Looks) -> None:
+    """#6860: its apiserver can run on without a datastore, and its clients hear of no change
+    any more. The Service lists it until its lease has run out, seconds after its node went."""
+    assert look("ABC", "ABC") == ""
+    assert look("AC", "ABC") == ""
+    assert look("AC", "AC") == "B"
+    assert look("AC", "AC") == "B"  # The client has not sent anything since.
+    assert look("AC", "AC", to="ACC") == ""
+
+
+def test_a_member_that_is_slow_or_restarts_keeps_its_connections(look: Looks) -> None:
+    """Its lease runs out when etcd is slow or its k3s restarts. Its node stays."""
+    assert look("ABC", "ABC") == ""
+    for listed in ("AC", "ABC", "AC", "AC", "AB", "AB", "ABC", "A", "BC", "ABC"):
+        assert look("ABC", listed) == ""
+
+
+def test_an_apiserver_that_joins_keeps_its_connections(look: Looks) -> None:
+    """The Service lists it for a moment, not while it starts, and again when it is ready. It
+    has a node a minute or two later, and until then etcd can be slow as well."""
+    for listed in ("AB", "ABC", "AB", "AB", "ABC", "AB", "ABC"):
+        assert look("AB", listed) == ""
+    assert look("ABC", "ABC") == ""
+    assert look("ABC", "AB") == ""
+    # From here on it can leave, like any other.
+    assert look("AB", "AB") == "C"
+
+
+@pytest.mark.parametrize("still", ["", "B"], ids=["forgotten", "a silent client left"])
+def test_a_box_that_comes_back_with_its_address_joins_like_any_other(
+    look: Looks, still: str
+) -> None:
+    """Replaced, and promoted again. With or without a client that has not said anything since."""
+    assert look("ABC", "ABC") == ""
+    assert look("AC", "AC", to="ABC") == "B"
+    assert look("AC", "AC", to="AC" + still) == still
+    # It joins: listed, not listed, and listed before it has a node.
+    for listed in ("ABC", "AC", "AC", "ABC", "AC"):
+        assert look("AC", listed) == ""
+    for listed in ("ABC", "AC", "ABC"):
+        assert look("ABC", listed) == ""
+    # And is replaced a second time.
+    assert look("AC", "ABC") == ""
+    assert look("AC", "AC") == "B"
+
+
+def test_a_box_that_joins_again_keeps_the_connections_to_itself(look: Looks) -> None:
+    """It was a node, heard nothing while it was out, and its own apiserver answers before it
+    is a node again."""
+    assert look("ABC", "ABC") == look(None) == ""
+    for listed in ("ABC", "BC", "ABC", "BC", "BC"):
+        assert look("BC", listed) == ""
+    assert look("ABC", "ABC") == ""
+
+
+def test_a_connection_opened_while_the_box_leaves_ends_as_well(look: Looks) -> None:
+    """As long as the Service lists it, and until kube-proxy has heard that it does not."""
+    assert look("ABC", "ABC", to="AC") == ""
+    assert look("AC", "ABC", to="AC") == ""
+    assert look("AC", "AC", to="AC") == ""
+    assert look("AC", "AC", to="ABC") == "B"
+
+
+def test_nothing_is_left_behind_when_nobody_can_say(look: Looks) -> None:
+    """Such as on a node that Replace took out: its own apiserver answers nothing, and the pods
+    there keep what they have. When it was the node's own k3s that was down, it ends what is
+    left behind once that is back."""
+    assert look(None) == ""
+    assert look("ABC", "ABC") == ""
+    assert look(None) == ""
+    assert look("", "AC") == look("AC", "") == ""  # Half an answer is none.
+    assert look("AC", "AC") == "B"
+    assert look(None) == "B"
+
+
+def test_a_single_node_does_not_ask_its_cluster(look: Looks) -> None:
+    assert look("A", "A", to="A") == ""
+    assert look.asked == [] and look.known == {}
+    # It does so as soon as it has a route to another one, or a connection.
+    assert look("AB", "AB", to="A", routes="B") == ""
+    assert look("A", "A", to="A") == look("A", "A", to="A") == ""
+    asked = len(look.asked)
+    assert asked == 3 and look("A", "A", to="A") == "" and len(look.asked) == asked
+    assert look("AB", "AB", to="AB") == "" and len(look.asked) == asked + 1
+
+
+def test_the_nodes_and_the_service_are_asked_at_once(look: Looks) -> None:
+    """In one answer: a node that comes or goes between two would be in neither."""
+    look("ABC", "ABC")
+    ((what, namespace, _, path),) = look.asked
+    assert (what, namespace) == ("nodes,endpointslices.discovery.k8s.io", "--namespace=default")
+    assert '@.metadata.name=="kubernetes"' in path and " / " in path
+
+
+def test_the_watcher_knows_the_nodes_after_a_restart(scope) -> None:
+    assert scope.load_nodes() == {}
+    known = {"192.168.122.65": "node", "192.168.122.66": "leaving"}
+    scope._write(scope.NODES_FILE, known)
+    assert scope.load_nodes() == known
+    for text in ("", "[1]", "nothing"):
+        scope.NODES_FILE.write_text(text)
+        assert scope.load_nodes() == {}
+
+
+def test_the_watcher_looks_again_soon_while_a_node_leaves(
+    scope, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once a minute, 10 s after the last look when a route has changed since, and every 10 s
+    from the moment a node has gone until its apiserver is off the Service's list."""
+    now, looks, loaded = [0.0], [], []
+    routes_change = [63.0, 65.0, 200.0]
+
+    class Over(Exception):
+        pass
+
+    def select(read, _write, _error, timeout):
+        due = [t for t in routes_change if now[0] < t <= now[0] + timeout]
+        now[0] = due[0] if due else now[0] + timeout
+        if now[0] > 300:
+            raise Over
+        return (read if due else [], [], [])
+
+    gone = scope.Connection("10.42.0.9", 40009, "10.43.0.1", "192.168.122.66")
+
+    def left_behind(known):
+        looks.append((now[0], *known.values()))
+        state = "node" if now[0] < 62 else "leaving" if now[0] < 78 else "left"
+        return [gone] if state == "left" else [], {"192.168.122.66": state}
+
+    monitor = types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda: 99))
+    monkeypatch.setattr(scope.subprocess, "Popen", lambda *a, **k: monitor)
+    monkeypatch.setattr(scope.select, "select", select)
+    monkeypatch.setattr(scope.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(scope.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(scope, "ruleset", lambda ask, ending: f"{len(ending)} resets")
+    monkeypatch.setattr(scope, "apply", lambda text: loaded.append((now[0], text)) or True)
+    monkeypatch.setattr(scope, "_loaded", lambda: True)
+    monkeypatch.setattr(scope, "left_behind", left_behind)
+    scope._write(scope.NODES_FILE, {"192.168.122.66": "from before a restart"})
+    with pytest.raises(Over):
+        scope.watch()
+    assert looks[:3] == [(0, "from before a restart"), (60, "node"), (75, "node")]
+    assert looks[3:] == [(85, "leaving"), (145, "left"), (200, "left"), (260, "left")]
+    # What is found is loaded at once, not at the next look.
+    assert loaded == [(0, "0 resets"), (85, "1 resets")]
+    assert scope.load_nodes() == {"192.168.122.66": "left"}
+
+
+def test_a_connection_left_behind_is_answered_with_a_reset(scope) -> None:
+    """The one connection, not the address: the apiserver can be a member again. Without such
+    a connection the table is what it was before."""
+    cidrs = ["10.42.0.0/16", "fd42::/56"]
+    before = scope.render(cidrs, [], [], [])
+    assert "reject" not in before and "chain output" not in before
+    node = ("192.168.122.146", 40036, "10.43.0.1", "192.168.122.207")
+    ending = [scope.Connection(*c) for c in (TO_MEMBER, node, TO_MEMBER_V6)]
+    text = scope.render(cidrs, [], [], [], ending)
+    ends = "tcp dport 443 counter reject with tcp reset"
+    v4 = "10.42.0.32 . 34412 . 10.43.0.1, 192.168.122.146 . 40036 . 10.43.0.1"
+    v6 = "fd42::3 . 45704 . fd43::1"
+    rules = [
+        f"ip saddr . tcp sport . ip daddr {{ {v4} }} {ends}",
+        f"ip6 saddr . tcp sport . ip6 daddr {{ {v6} }} {ends}",
+    ]
+    lines = [line.strip() for line in text.splitlines()]
+    # Ahead of what lets a pod's packets in, and of the DNAT (priority dstnat, -100).
+    start = lines.index("chain prerouting {")
+    assert lines[start + 1 : start + 5] == [
+        "type filter hook prerouting priority mangle; policy accept;",
+        *rules,
+        'iifname "lo" accept',
+    ]
+    # And for the processes of the node itself.
+    assert lines[lines.index("chain output {") :] == [
+        "chain output {",
+        "type filter hook output priority mangle; policy accept;",
+        *rules,
+        "}",
+        "}",
+    ]
+    assert text.replace("".join(f"    {r}\n" for r in rules), "").startswith(before[:-2])
 
 
 def test_the_disabled_file_takes_the_table_out(scope, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,6 +634,15 @@ def test_peers_follow_cluster_membership(packets) -> None:
     assert packets["turned off: reachable within 15s"]
     assert packets["turned on again: dropped within 15s"]
     assert packets["table removed: restored within 15s"]
+
+
+def test_connections_to_an_apiserver_that_left_the_cluster_end(packets) -> None:
+    """#6860: those of a pod and of a process of the node, over IPv4 and IPv6. One to a member
+    stands, also while the Service does not list it, and so does one to the node's own address:
+    k3s joins a cluster over it. That the watcher was started anew does not matter."""
+    states = ("listed", "slow", "leaving", "leaves", "left")
+    for prefix in (f"apiserver {state}" for state in states):
+        assert [k for k, v in _named(packets, prefix).items() if not v] == []
 
 
 def test_a_flow_opened_without_the_table_does_not_outlive_it(packets) -> None:
