@@ -1037,6 +1037,20 @@ def _mirror_may_overwrite(row: IPAddress) -> bool:
     return owning_integration(row) is not None and row.user_modified_at is None
 
 
+def _still_the_reservations_values(row: IPAddress, st: DHCPStaticAssignment) -> list[str]:
+    """The columns of a row its mirror has rewritten that still hold ``st``'s
+    value, and go with it (#6908). Most mirrors write no ``fqdn``, and some no
+    MAC; one that does writes it again at its next sync."""
+    held: list[str] = []
+    if (row.fqdn or "").split(".")[0].lower() != (row.hostname or "").split(".")[0].lower():
+        held.append("fqdn")
+    if norm_mac(str(row.mac_address or "")) == norm_mac(str(st.mac_address or "")):
+        held.append("mac_address")
+    if (row.duid or "").lower() == (st.duid or "").lower():
+        held.append("duid")
+    return held
+
+
 def _record_late(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     """The takeover record for a reservation that already holds a mirrored row
     nothing locks: one made before the takeover locked it (#6908).
@@ -1056,16 +1070,7 @@ def _record_late(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
         "forward_zone_id": None,
         "same_device": False,
     }
-    # Most mirrors rewrite no ``fqdn``, and some no MAC: what still is the
-    # reservation's there goes with it (#6908). A mirror that does write them
-    # does so again at its next sync.
-    if (row.fqdn or "").split(".")[0].lower() != (row.hostname or "").split(".")[0].lower():
-        record["fqdn"] = None
-    if norm_mac(str(row.mac_address or "")) == norm_mac(str(st.mac_address or "")):
-        record["mac_address"] = None
-    if (row.duid or "").lower() == (st.duid or "").lower():
-        record["duid"] = None
-    return record
+    return {**record, **dict.fromkeys(_still_the_reservations_values(row, st))}
 
 
 def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
@@ -1644,6 +1649,13 @@ async def detach_ipam_for_static(
                 pass
         audit_before = _mirror_audit_view(row)
         row.static_assignment_id = None
+        if row.status != "static_dhcp" and _mirror_may_overwrite(row):
+            # #6908 — a sync has the row back, but does not write every value.
+            for key in _still_the_reservations_values(row, st):
+                setattr(row, key, None)
+            after = _mirror_audit_view(row)
+            if audits is not None and after != audit_before:
+                audits.append(_audit_mirror(user, "update", row, old=audit_before, new=after))
         if row.status == "static_dhcp":
             lease = await _live_lease_at(db, row) if to_status == "available" else None
             if to_status == "available" and lease is None:

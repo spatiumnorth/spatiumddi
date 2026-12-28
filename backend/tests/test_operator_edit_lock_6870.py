@@ -737,9 +737,10 @@ def test_every_operator_writer_of_an_address_stamps_it() -> None:
     )
 
 
+@pytest.mark.parametrize("saved_first", [True, False])
 @pytest.mark.asyncio
 async def test_a_reservation_from_an_earlier_build_leaves_nothing_behind(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, saved_first: bool
 ) -> None:
     """#6908: a sync wrote the container's name and status under the reservation,
     and left its DNS name and MAC on the row."""
@@ -753,10 +754,11 @@ async def test_a_reservation_from_an_earlier_build_leaves_nothing_behind(
     row.fqdn = "printer.example.test"
     await db_session.commit()
 
-    resp = await client.put(
-        f"/api/v1/dhcp/statics/{static_id}", headers=r.headers, json={"description": "floor 2"}
-    )
-    assert resp.status_code == 200, resp.text
+    if saved_first:
+        resp = await client.put(
+            f"/api/v1/dhcp/statics/{static_id}", headers=r.headers, json={"description": "floor 2"}
+        )
+        assert resp.status_code == 200, resp.text
     await _release(client, r, static_id)
     row = await _row(db_session, r, ADDRS[0])
     assert row is not None and _values(row)[:2] == SOURCE
