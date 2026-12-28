@@ -136,6 +136,7 @@ This is the most granular part of the DHCP model. Within a **subnet**, you can d
 ```
 DHCPScope
   id, group_id, subnet_id
+  kea_subnet_id           # the id Kea files the leases under; stays when the CIDR changes
   is_active: bool
   lease_time: int (seconds, default 86400)
   max_lease_time: int

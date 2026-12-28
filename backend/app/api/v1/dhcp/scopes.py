@@ -834,6 +834,12 @@ async def create_scope(
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        if "uq_dhcp_scope_group_kea_subnet_id" in str(exc.orig):
+            # #6867 — two creates picked one Kea subnet id at once.
+            raise HTTPException(
+                status_code=409,
+                detail="Another scope was being created in this group. Try again.",
+            ) from exc
         if "uq_dhcp_scope_group_subnet" not in str(exc.orig):
             raise
         raise HTTPException(

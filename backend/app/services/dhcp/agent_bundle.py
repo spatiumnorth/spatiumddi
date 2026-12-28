@@ -78,7 +78,9 @@ RENDERED_BY_API = "api"
 # 4: ``radvd_conf`` leaves out a resolver address that carries a zone index.
 # 5: #6539 gives a PXE chain rule its iPXE test, puts chain rules first and
 # adds ``excludes_ipxe`` (1.1.1's revision 2).
-RENDERER_REVISION = 5
+# 6: #6867 sends each scope's ``kea_subnet_id``. A body without it, served
+# after a resize, would have the agent make a new id from the new CIDR.
+RENDERER_REVISION = 6
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -116,6 +118,9 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
         "scopes": [
             {
                 "subnet_cidr": s.subnet_cidr,
+                # #6867 — Kea's subnet id. An agent older than this ignores it
+                # and makes one from the CIDR.
+                "kea_subnet_id": s.kea_subnet_id,
                 "lease_time": s.lease_time,
                 # #430 — min/max were settable + in the ETag but
                 # never shipped, so the agent never rendered
