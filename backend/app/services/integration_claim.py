@@ -12,14 +12,15 @@ description and MAC against the sync.
 
 * A row that is not ``available`` is locked, as before.
 * An ``available`` row that holds nothing the sync would overwrite (no host
-  name, description, MAC, DUID, DHCP reservation or lease, and no
-  ``user_modified_at``) is **not** locked: the sync writes the host onto it.
+  name, description, MAC, DUID, DHCP reservation or lease) is **not** locked: the sync writes the host onto it.
   A deleted reservation leaves such a row, and locked it read as free for good.
 * An ``available`` row a person did write is locked, keeps those values, and
   takes the source's status, so it is not offered while a host is on it.
 
 A row an earlier build locked as ``available`` is mended at the next sync,
-unless the audit log shows a person set it to ``available`` themselves.
+unless the audit log shows a person set it to ``available`` themselves. The name
+and MAC an earlier build left on the row of a deleted reservation are nobody's
+and make way for the host (:func:`_drop_released_identity`).
 
 **When the address leaves the source.** Tags, custom fields, a role, an owner,
 a manager, a decommission date, an icon, and an OT / BACnet / DICOM / multicast
@@ -44,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.ipam import IPAddress
+from app.services.dhcp.normalize import norm_mac
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP,
     address_registry_ref,
@@ -161,6 +163,45 @@ async def _person_set_available(db: AsyncSession, row: IPAddress) -> bool:
     )
 
 
+def _identity(hostname: Any, mac: Any, duid: Any) -> tuple[str, str, str]:
+    return str(hostname or "").strip(), norm_mac(str(mac or "")), str(duid or "").lower()
+
+
+async def _drop_released_identity(db: AsyncSession, row: IPAddress) -> None:
+    """Take off an ``available`` row the name, MAC and DUID of a reservation
+    that was deleted before #6134, which left them there.
+
+    They are the reservation's while the last audit row that says anything about
+    them is its release (``static_dhcp`` to ``available``) and names the same
+    ones. Any later write of a person's makes them that person's.
+    """
+    held = _identity(row.hostname, row.mac_address, row.duid)
+    if not any(held) or row.static_assignment_id or row.auto_from_lease:
+        return
+    keys = ("status", "hostname", "mac_address", "duid")
+    last = (
+        await db.execute(
+            select(AuditLog.old_value, AuditLog.new_value)
+            .where(*_audit_of(row), or_(*(AuditLog.new_value.has_key(k) for k in keys)))
+            .order_by(AuditLog.seq.desc())
+            .limit(1)
+        )
+    ).one_or_none()
+    if last is None:
+        return
+    old, new = last.old_value or {}, last.new_value or {}
+    if (old.get("status"), new.get("status")) != ("static_dhcp", "available"):
+        return
+    if held != _identity(new.get("hostname"), new.get("mac_address"), new.get("duid")):
+        return
+    from app.services.dns.record_ops import retract_address_dns  # noqa: PLC0415
+
+    # A Sync DNS of an earlier build may have published the name again.
+    await retract_address_dns(db, [row.id])
+    row.hostname, row.fqdn, row.mac_address, row.duid = "", None, None, None
+    row.dns_record_id = row.reverse_zone_id = None
+
+
 async def claim_address(
     db: AsyncSession,
     row: IPAddress,
@@ -188,16 +229,14 @@ async def claim_address(
     if ours:
         if row.user_modified_at is None or await _person_set_available(db, row):
             return set()
-        if not _holds_values(row, own_fk):
-            row.user_modified_at = None
-            await _note_content(db, row, own_fk)
-            return set()
-    else:
-        if row.user_modified_at is None:
-            if not _holds_values(row, own_fk):
-                await _note_content(db, row, own_fk)
-                return set()
-            row.user_modified_at = datetime.now(UTC)
+    await _drop_released_identity(db, row)
+    if not _holds_values(row, own_fk):
+        # A lock on nothing goes too: an earlier build's claim left it.
+        row.user_modified_at = None
+        await _note_content(db, row, own_fk)
+        return set()
+    if row.user_modified_at is None:
+        row.user_modified_at = datetime.now(UTC)
 
     status = _status_from_source(desired, row, own_fk)
     if status is None or status == "available":

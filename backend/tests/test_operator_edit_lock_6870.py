@@ -573,7 +573,12 @@ _NOT_AN_OPERATOR_EDIT = {
         "settle_refused_reservation",
     },
     # A mirror claiming and releasing its rows (#6908).
-    "services/integration_claim.py": {"claim_address", "_free_again", "release_vanished"},
+    "services/integration_claim.py": {
+        "claim_address",
+        "_drop_released_identity",
+        "_free_again",
+        "release_vanished",
+    },
     # The system's own rows and housekeeping.
     "services/e911/address_bindings.py": {"keep_row_if_bound"},
     "services/ipam/address_create_rules.py": {"reclaim_available_row", "take_address_row"},

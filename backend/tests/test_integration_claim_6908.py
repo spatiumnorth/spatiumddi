@@ -386,6 +386,64 @@ async def test_releasing_a_reservation_is_not_a_choice_of_available(
     assert row is not None and (row.status, row.hostname) == ("docker-container", "web1")
 
 
+@pytest.mark.parametrize("ours", [True, False], ids=["locked-by-earlier-build", "new-host"])
+@pytest.mark.parametrize("written_since", [False, True])
+@pytest.mark.asyncio
+async def test_a_name_left_by_a_deleted_reservation_makes_way(
+    db_session: AsyncSession, ours: bool, written_since: bool
+) -> None:
+    """Before #6134 the row of a deleted reservation kept its name and MAC. They
+    are not a person's, unless somebody has written the row since."""
+    rig = await _rig(db_session, "docker")
+    mac = "02:00:5e:00:00:0a"
+    lock = {"docker_host_id": rig.target.id, "user_modified_at": _now()} if ours else {}
+    row_id = await rig.row(hostname="res-ten", mac_address=mac, **lock)
+    user, _ = await _admin(db_session)
+    steps = [("static_dhcp", "available", "res-ten")]
+    if written_since:
+        steps.append(("available", "available", "res-ten"))
+    for old, new, hostname in steps:
+        db_session.add(
+            AuditLog(
+                user_id=user.id,
+                user_display_name="Op",
+                auth_source="local",
+                action="update",
+                resource_type="ip_address",
+                resource_id=str(row_id),
+                resource_display=ADDRESS,
+                old_value={"status": old, "hostname": hostname, "mac_address": mac},
+                new_value={"status": new, "hostname": hostname, "mac_address": mac},
+            )
+        )
+        await db_session.commit()
+
+    await rig.sync()
+    row = await rig.read()
+    assert row is not None and row.status == "docker-container"
+    if written_since:
+        assert (row.hostname, str(row.mac_address)) == ("res-ten", mac)
+        assert row.user_modified_at is not None
+    else:
+        assert (row.hostname, row.mac_address) == ("web1", None)
+        assert row.user_modified_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_lock_on_an_empty_free_row_does_not_outlive_its_host(
+    db_session: AsyncSession,
+) -> None:
+    """An earlier build's lock stays on the row when its host goes; the next
+    host there must still get its name."""
+    rig = await _rig(db_session, "docker")
+    await rig.row(user_modified_at=_now())
+
+    await rig.sync()
+    row = await rig.read()
+    assert row is not None and (row.status, row.hostname) == ("docker-container", "web1")
+    assert row.user_modified_at is None
+
+
 @pytest.mark.parametrize("name", ["tailscale", "netbird"])
 @pytest.mark.asyncio
 async def test_a_refresh_keeps_a_persons_custom_field(db_session: AsyncSession, name: str) -> None:
