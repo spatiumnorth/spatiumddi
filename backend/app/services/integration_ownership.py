@@ -904,6 +904,8 @@ async def release_outside_space(
     )
 
     # Addresses first, so a subnet left empty by them can go too.
+    from app.services.integration_claim import kept_content  # noqa: PLC0415
+
     addr_fk = getattr(IPAddress, own_fk)
     addr_pure = and_(
         IPAddress.user_modified_at.is_(None),
@@ -915,6 +917,8 @@ async def release_outside_space(
         # An operator registry row, DNS record or reservation on it (#2334's
         # test, shared): deleting the address would cascade into them.
         not_(address_operator_ref(IPAddress.id)),
+        # A row claimed with content on it (#6908).
+        not_(kept_content(own_fk)),
         *_no_other_owner(IPAddress, own_fk),
     )
     rows = (

@@ -162,6 +162,12 @@ _MAC_HISTORY_KEY = "mac_history"
 _TAKEN_OVER_KEY = "taken_over"
 # In a takeover record: the ``user_modified_at`` the takeover itself set (#6870).
 _LOCKED_AT_KEY = "locked_at"
+# In a takeover record: the description the mirror had written on the row, which
+# goes with the reservation if the source has gone by then (#6908).
+_MIRROR_DESCRIPTION_KEY = "mirror_description"
+# A takeover record that says nothing about what was there: the reservation was
+# made before the takeover locked the row, and only holds it now (#6908).
+_NOT_RECORDED_KEY = "not_recorded"
 
 # Snapshot keys ``_restore_operator_fields`` leaves to ``_restore_zone_binding``.
 _ZONE_SNAPSHOT_FIELDS: frozenset[str] = frozenset({"forward_zone_id", "extra_zone_ids"})
@@ -759,6 +765,7 @@ async def upsert_ipam_for_static(
         if refusal is not None:
             return refusal
     audit_before = None if created else _mirror_audit_view(row)
+    description_before = row.description
     # What releasing the reservation has to give back (#6488, #6489).
     taken: dict[str, Any] | None = None
     subnet_row = await db.get(Subnet, scope.subnet_id)
@@ -777,6 +784,8 @@ async def upsert_ipam_for_static(
             taken = {"address": norm_ip(ip_str), "created": True}
     elif row.static_assignment_id == str(st.id):
         taken = mine
+        if taken is None and _mirror_may_overwrite(row):
+            taken = _record_late(row, st)
         if taken is not None and taken.get("same_device"):
             # A later edit of the same device's reservation is that device's.
             new_values = {
@@ -917,7 +926,12 @@ async def upsert_ipam_for_static(
         and row.user_modified_at is None
     ):
         row.user_modified_at = datetime.now(UTC)
-        taken = {**taken, _LOCKED_AT_KEY: row.user_modified_at.isoformat()}
+        taken = {
+            **taken,
+            _LOCKED_AT_KEY: row.user_modified_at.isoformat(),
+            # Unlocked until now, so the description is the mirror's (#6908).
+            _MIRROR_DESCRIPTION_KEY: description_before,
+        }
     if taken is not None:
         st.ipam_metadata_snapshot = {_TAKEN_OVER_KEY: taken}
     await db.flush()
@@ -1007,6 +1021,42 @@ def _row_before(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
     }
 
 
+def _mirror_may_overwrite(row: IPAddress) -> bool:
+    """Would the next sync of the integration that owns ``row`` rewrite it?"""
+    return owning_integration(row) is not None and row.user_modified_at is None
+
+
+def _record_late(row: IPAddress, st: DHCPStaticAssignment) -> dict[str, Any]:
+    """The takeover record for a reservation that already holds a mirrored row
+    nothing locks: one made before the takeover locked it (#6908).
+
+    A row the sync has since rewritten holds the source's values, which are what
+    releasing gives back. One still reading ``static_dhcp`` holds the
+    reservation's, so there is nothing to record.
+    """
+    if row.status == "static_dhcp":
+        return {"address": norm_ip(str(row.address)), _NOT_RECORDED_KEY: True}
+    # The mirror publishes no records of its own on the row.
+    return {**_row_before(row, st), "published": False, "forward_zone_id": None}
+
+
+def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
+    """Lock a reservation's mirrored row that the next sync would rewrite, on a
+    save that leaves the reservation's own values alone (#6908)."""
+    if not _mirror_may_overwrite(row) or _taken_over(st) is not None:
+        return
+    record = _record_late(row, st)
+    row.user_modified_at = datetime.now(UTC)
+    keep_takeover_record(
+        st,
+        {
+            **record,
+            _LOCKED_AT_KEY: row.user_modified_at.isoformat(),
+            _MIRROR_DESCRIPTION_KEY: row.description,
+        },
+    )
+
+
 def _is_gateway(subnet: Subnet, address: str) -> bool:
     return subnet.gateway is not None and norm_ip(str(subnet.gateway)) == norm_ip(address)
 
@@ -1035,6 +1085,8 @@ def _state_to_give_back(
     # #6870 — a mirrored row whose source went while it was reserved has
     # nothing to go back to: the sync would have deleted it.
     if _only_the_takeover_locked(row, before) and owning_integration(row) is None:
+        before = None
+    if before is not None and before.get(_NOT_RECORDED_KEY):
         before = None
     if before is not None and before.get("address") == address:
         if before.get("created") or (moving and before.get("same_device") and not gateway):
@@ -1542,8 +1594,21 @@ async def detach_ipam_for_static(
                     handovers.append(LeaseHandover(subnet_row, row, lease))
             else:
                 # #6870 — the source went while the row was reserved.
-                if _only_the_takeover_locked(row, _taken_over(st)):
+                record = _taken_over(st)
+                unlocked_here = _only_the_takeover_locked(row, record)
+                if unlocked_here:
                     row.user_modified_at = None
+                # #6908 — and with it what the mirror had written, unless a
+                # person has changed it. Kept, it would read as theirs when the
+                # host comes back, and that host would get no name.
+                if (
+                    to_status == "available"
+                    and owning_integration(row) is None
+                    and record is not None
+                    and record.get("address") == norm_ip(str(row.address))
+                    and row.description == record.get(_MIRROR_DESCRIPTION_KEY)
+                ):
+                    row.description = ""
                 before_edit = edit_snapshot(row)
                 row.status = to_status
                 # #6870 — a locked row an integration still mirrors never reads
@@ -1551,7 +1616,7 @@ async def detach_ipam_for_static(
                 # out an address the source holds.
                 if (
                     to_status == "available"
-                    and row.user_modified_at is not None
+                    and (row.user_modified_at is not None or unlocked_here)
                     and owning_integration(row) is not None
                 ):
                     row.status = "allocated"
@@ -3243,6 +3308,7 @@ async def sync_static_for_ipam_row(
             or prev_description != effective_description
         )
         if not changed and row.static_assignment_id == str(linked.id):
+            _hold_reserved_mirror(linked, row)
             return IPAMStaticSync(static=linked, scope=scope)
         perm_warning = _dhcp_permission_warning(acting_user, "write", row, verb="updated")
         if perm_warning is not None:

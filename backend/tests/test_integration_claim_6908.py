@@ -34,7 +34,10 @@ from app.models.unifi import UnifiController
 from app.models.vsphere import VSphereTarget
 from app.services.cloud import reconcile as cloud
 from app.services.docker import reconcile as docker
-from app.services.integration_ownership import release_integration_rows
+from app.services.integration_ownership import (
+    release_integration_rows,
+    release_outside_space,
+)
 from app.services.kubernetes import reconcile as kubernetes
 from app.services.netbird import reconcile as netbird
 from app.services.opnsense import reconcile as opnsense
@@ -350,12 +353,6 @@ async def test_a_persons_own_choice_of_available_stays(
             headers=headers,
         )
     assert response.status_code == 200, response.text
-    # Bulk edit stamps nothing on this release line; the edit does.
-    row = await rig.read()
-    assert row is not None
-    row.user_modified_at = _now()
-    await db_session.commit()
-
     await rig.sync()
     row = await rig.read()
     assert row is not None and row.status == "available"
@@ -457,3 +454,22 @@ async def test_a_tag_put_on_a_mirrored_row_keeps_nothing(db_session: AsyncSessio
 
     await rig.sync(up=False)
     assert await rig.read() is None
+
+
+@pytest.mark.asyncio
+async def test_moving_the_integration_to_another_space_keeps_a_tagged_row(
+    db_session: AsyncSession,
+) -> None:
+    rig = await _rig(db_session, "docker")
+    await rig.row(tags={"rack": "b4"})
+    await rig.sync()
+    other = IPSpace(name=f"other-{uuid.uuid4().hex[:6]}", description="")
+    db_session.add(other)
+    await db_session.commit()
+
+    released = await release_outside_space(db_session, "docker_host_id", rig.target.id, other.id)
+    await db_session.commit()
+
+    assert (released.addresses_deleted, released.addresses_unclaimed) == (0, 1)
+    row = await rig.read()
+    assert row is not None and row.tags == {"rack": "b4"}
