@@ -48,6 +48,7 @@ from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dns.sync_check import ptr_address
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.address_create_rules import boundary_address_refusal
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 
 logger = structlog.get_logger(__name__)
 
@@ -569,12 +570,14 @@ async def commit_plan(
                     "status": row.status,
                     "dns_record_id": str(row.dns_record_id) if row.dns_record_id else None,
                 }
+                before_edit = edit_snapshot(row)
                 if e.category == "new":  # a free ``available`` slot: take it
                     row.status = _status_for(e, opts)
                     row.import_source = IMPORT_SOURCE
                     row.imported_at = now
                 if not row.hostname or e.address in opts.resolutions:
                     row.hostname = e.hostname
+                stamp_operator_edit(row, before_edit)  # #6870
                 row.fqdn = rec.fqdn.rstrip(".")
                 row.forward_zone_id = rec.zone_id
                 row.dns_record_id = rec.id
