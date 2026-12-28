@@ -119,9 +119,10 @@ async def _release_ipam_mirrors(db: Any, cutoff: datetime, touched_subnets: set[
 
 async def _held_for_an_orphan(db: Any) -> Any:
     """Records the retention purge must leave alone (#2604): the aliases an
-    address that is still an orphan withdrew, which its Restore brings back.
+    address that is still an orphan withdrew, which its Restore brings back,
+    and those waiting for an address at DNS Zone "None" (#6880).
     See :mod:`app.services.ipam.orphan_aliases`."""
-    return is_withdrawn_alias(await withdrawn_alias_owners(db))
+    return is_withdrawn_alias(await withdrawn_alias_owners(db, retention=True))
 
 
 async def _retract_records_from_providers(

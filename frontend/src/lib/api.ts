@@ -2213,7 +2213,8 @@ export const ipamApi = {
     api
       .get<DHCPFingerprintResponse>(`/ipam/addresses/${id}/dhcp-fingerprint`)
       .then((r) => r.data),
-  listAliases: (addressId: string) =>
+  // ``includeWaiting`` adds those stored but not served (#6880).
+  listAliases: (addressId: string, includeWaiting = false) =>
     api
       .get<
         {
@@ -2223,8 +2224,11 @@ export const ipamApi = {
           value: string;
           zone_id: string;
           fqdn: string;
+          waiting?: boolean;
         }[]
-      >(`/ipam/addresses/${addressId}/aliases`)
+      >(`/ipam/addresses/${addressId}/aliases`, {
+        params: includeWaiting ? { include_waiting: true } : undefined,
+      })
       .then((r) => r.data),
   /** Pull every distinct MAC ever observed on this IP, newest-first. */
   listMacHistory: (addressId: string) =>
@@ -2243,6 +2247,8 @@ export const ipamApi = {
         value: string;
         zone_id: string;
         fqdn: string;
+        // #6880 — stored, not served yet: the address has no DNS zone.
+        waiting?: boolean;
       }>(`/ipam/addresses/${addressId}/aliases`, data)
       .then((r) => r.data),
   deleteAlias: (addressId: string, recordId: string) =>
