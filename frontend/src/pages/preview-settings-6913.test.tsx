@@ -117,6 +117,18 @@ function held(key: string) {
 
 const sent = (key: string) => server.calls[key] ?? [];
 
+/** Holds a request back until the returned function refuses it. */
+function refusedLater(key: string) {
+  let refuse: ((e: Error) => void) | undefined;
+  server.answers[key] = () => new Promise((_, reject) => (refuse = reject));
+  return async () => {
+    await waitFor(() => expect(refuse).toBeDefined());
+    await act(async () => refuse!(new Error("refused by the server")));
+  };
+}
+/** Off by itself or by a disabled fieldset around it. */
+const locked = (el: Element) => el.matches(":disabled");
+
 async function show(ui: ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
@@ -272,6 +284,20 @@ describe.each(dnsTabs)("DNS import, $tab", (t) => {
     ]);
   });
 
+  it("locks the settings while a commit runs, and keeps a refused preview", async () => {
+    answer(t.preview, dnsPreview);
+    const refuse = refusedLater(t.commit);
+    await dnsForm(t);
+    await click(button("Preview import"));
+    expect(locked(field("Target server group"))).toBe(false);
+    await click(button("Commit import"));
+    expect(locked(field("Target server group"))).toBe(true);
+    await refuse();
+    expect(locked(field("Target server group"))).toBe(false);
+    expect(screen.getByText(/refused by the server/)).toBeTruthy();
+    expect(offered("Commit import")).toBe(true);
+  });
+
   it("drops the preview when the target view changes", async () => {
     answer(t.preview, dnsPreview);
     await dnsForm(t);
@@ -340,6 +366,19 @@ describe.each(dhcpTabs)("DHCP import, $tab", ({ tab, preview }) => {
     expect(offered("Commit import")).toBe(true);
     await edit();
     expect(offered("Commit import")).toBe(false);
+  });
+
+  it("locks the settings while a commit runs, and keeps a refused preview", async () => {
+    answer(preview, dhcpPreview);
+    const refuse = refusedLater("dhcpImportApi.commit");
+    await dhcpForm(tab);
+    await click(button("Preview import"));
+    await click(button("Commit import"));
+    expect(locked(field("Target DHCP server group"))).toBe(true);
+    await refuse();
+    expect(locked(field("Target DHCP server group"))).toBe(false);
+    expect(screen.getByText(/refused by the server/)).toBeTruthy();
+    expect(offered("Commit import")).toBe(true);
   });
 
   it("does not show a preview that answers after the group changed", async () => {
@@ -428,6 +467,21 @@ describe.each(ipamImports)("$name", ({ modal, preview, commit, edits }) => {
     expect(offered("Commit import")).toBe(false);
   });
 
+  it("locks the settings while a commit runs, and keeps a refused preview", async () => {
+    answer(preview, csvPreview);
+    const refuse = refusedLater(commit);
+    await open();
+    await click(button("Preview"));
+    await click(button("Commit import"));
+    expect(locked(field("Conflict strategy"))).toBe(true);
+    expect(locked(field(/^File/))).toBe(true);
+    expect(locked(button("Close"))).toBe(false);
+    await refuse();
+    expect(locked(field("Conflict strategy"))).toBe(false);
+    expect(screen.getByText(/refused by the server/)).toBeTruthy();
+    expect(offered("Commit import")).toBe(true);
+  });
+
   it("commits with the previewed strategy", async () => {
     answer(preview, csvPreview);
     await open();
@@ -471,6 +525,20 @@ describe("DICOM AE table import", () => {
     expect(screen.queryByText("1 to skip")).toBeNull();
   });
 
+  it("locks the settings while a commit runs, and keeps a refused preview", async () => {
+    answer("dicomApi.importPreview", dicomPreview);
+    const refuse = refusedLater("dicomApi.importCommit");
+    await open();
+    await click(button("Preview"));
+    await click(button("Import"));
+    await waitFor(() => expect(locked(field("CSV"))).toBe(true));
+    expect(locked(button("Cancel"))).toBe(false);
+    await refuse();
+    expect(locked(field("CSV"))).toBe(false);
+    expect(screen.getByText(/refused by the server/)).toBeTruthy();
+    expect(offered("Import")).toBe(true);
+  });
+
   it("does not show a preview that answers after a change", async () => {
     const reply = held("dicomApi.importPreview");
     await open();
@@ -507,6 +575,16 @@ describe("Network Devices import", () => {
     await change(community(), "other");
     expect(screen.getByText("created")).toBeTruthy();
     expect(offered(/^Import \d+ device/)).toBe(false);
+  });
+
+  it("locks the settings while the import runs", async () => {
+    await open();
+    server.answers["networkApi.createDevice"] = () => new Promise(() => {});
+    await click(button("Import 1 device"));
+    await waitFor(() => expect(locked(community())).toBe(true));
+    expect(locked(screen.getByPlaceholderText("…or paste CSV here"))).toBe(
+      true,
+    );
   });
 
   it("drops the rows when the CSV changes", async () => {
@@ -554,6 +632,21 @@ describe("NetBox import", () => {
     expect(offered("Commit import")).toBe(false);
   });
 
+  it("locks the settings while a commit runs, and keeps a refused preview", async () => {
+    answer("netboxImportApi.preview", netboxPreview);
+    const refuse = refusedLater("netboxImportApi.commit");
+    await open();
+    await click(button("Preview import"));
+    await click(button("Commit import"));
+    const confirm = screen.getAllByRole("button", { name: "Commit import" });
+    await click(confirm[confirm.length - 1]);
+    expect(locked(field("Base URL"))).toBe(true);
+    await refuse();
+    expect(locked(field("Base URL"))).toBe(false);
+    expect(screen.getByText(/refused by the server/)).toBeTruthy();
+    expect(offered("Commit import")).toBe(true);
+  });
+
   it("does not show a preview that answers after a change", async () => {
     const reply = held("netboxImportApi.preview");
     await open();
@@ -581,6 +674,15 @@ describe("Split subnet", () => {
     expect(screen.queryByLabelText(/Type the parent CIDR/)).toBeNull();
   });
 
+  it("drops the preview when the prefix changes", async () => {
+    answer("ipamApi.splitSubnetPreview", splitPreview);
+    await show(<SplitSubnetModal subnet={subnet} onClose={() => {}} />);
+    await click(button("Preview"));
+    expect(screen.getByLabelText(/Type the parent CIDR/)).toBeTruthy();
+    await change(prefix(), "28");
+    expect(screen.queryByLabelText(/Type the parent CIDR/)).toBeNull();
+  });
+
   it("commits the previewed prefix", async () => {
     answer("ipamApi.splitSubnetPreview", splitPreview);
     await show(<SplitSubnetModal subnet={subnet} onClose={() => {}} />);
@@ -595,8 +697,13 @@ describe("Split subnet", () => {
 });
 
 describe("Merge subnet", () => {
-  it("does not show a preview that answers after the siblings changed", async () => {
-    const reply = held("ipamApi.mergeSubnetPreview");
+  const merged = {
+    merged_cidr: "10.0.0.0/23",
+    source_subnets: [],
+    conflicts: [],
+    warnings: [],
+  };
+  const open = async () => {
     await show(
       <MergeSubnetModal
         subnet={subnet}
@@ -609,14 +716,23 @@ describe("Merge subnet", () => {
     );
     await click(field("Merge with 10.0.1.0/24"));
     await click(button("Preview merge"));
+  };
+
+  it("does not show a preview that answers after the siblings changed", async () => {
+    const reply = held("ipamApi.mergeSubnetPreview");
+    await open();
     await click(field("Merge with 10.0.2.0/24"));
-    await reply({
-      merged_cidr: "10.0.0.0/23",
-      source_subnets: [],
-      conflicts: [],
-      warnings: [],
-    });
+    await reply(merged);
     expect(offered("Confirm merge")).toBe(false);
+    expect(screen.queryByLabelText(/Type the merged CIDR/)).toBeNull();
+  });
+
+  it("keeps the preview while confirming, and drops it on a new sibling", async () => {
+    answer("ipamApi.mergeSubnetPreview", merged);
+    await open();
+    await change(field(/Type the merged CIDR/), "10.0.0.0/23");
+    expect(offered("Confirm merge")).toBe(true);
+    await click(field("Merge with 10.0.2.0/24"));
     expect(screen.queryByLabelText(/Type the merged CIDR/)).toBeNull();
   });
 });
@@ -646,6 +762,23 @@ describe.each([
     () => <ResizeBlockModal block={subnet} onClose={() => {}} />,
   ],
 ])("%s", (_name, preview, modal) => {
+  it("keeps the preview while confirming, and drops it on a new CIDR", async () => {
+    answer(preview, {
+      ...resizePreview,
+      affected_dhcp_scopes: 0,
+      total_ips_before: 256,
+      total_ips_after: 512,
+    });
+    await show(modal());
+    await change(field("New CIDR"), "10.0.0.0/23");
+    await click(button("Preview"));
+    await change(field(/to confirm/i), "10.0.0.0/23");
+    expect(offered(/^Resize (subnet|block)$/)).toBe(true);
+    await change(field("New CIDR"), "10.0.0.0/16");
+    expect(screen.queryByText("Blast radius")).toBeNull();
+    expect(offered(/^Resize (subnet|block)$/)).toBe(false);
+  });
+
   it("does not show a preview that answers after the CIDR changed", async () => {
     const reply = held(preview);
     await show(modal());
@@ -701,6 +834,15 @@ describe("Bulk allocate multicast groups", () => {
     await click(button("Preview"));
     await change(field("Count (max 256)"), "200");
     await reply(preview);
+    expect(offered("Commit")).toBe(false);
+  });
+
+  it("drops the preview when the count changes", async () => {
+    answer("multicastApi.bulkAllocatePreview", preview);
+    await open();
+    await click(button("Preview"));
+    expect(offered("Commit")).toBe(true);
+    await change(field("Count (max 256)"), "200");
     expect(offered("Commit")).toBe(false);
   });
 
@@ -761,6 +903,18 @@ describe("Zone file import", () => {
     await change(paste(), "a 60 IN A 192.0.2.1");
   };
 
+  it.each([
+    ["the text", async () => change(paste(), "b 60 IN A 192.0.2.2")],
+    ["the strategy", async () => change(field("Conflict strategy"), "replace")],
+  ])("drops the preview when %s changes", async (_what, edit) => {
+    answer("dnsApi.importZonePreview", preview);
+    await open();
+    await click(button("Preview"));
+    expect(offered(/^Commit|^Import/)).toBe(true);
+    await edit();
+    expect(offered(/^Commit|^Import/)).toBe(false);
+  });
+
   it("does not show a preview that answers after the text changed", async () => {
     const reply = held("dnsApi.importZonePreview");
     await open();
@@ -772,8 +926,18 @@ describe("Zone file import", () => {
 });
 
 describe("Zone spreadsheet import", () => {
-  it("does not show a preview that answers after the mode changed", async () => {
-    const reply = held("dnsApi.importZoneSheetPreview");
+  const preview = {
+    format: "csv",
+    row_count: 1,
+    examples_ignored: 0,
+    errors: [],
+    to_create: [],
+    to_update: [],
+    to_delete: [],
+    unchanged: [],
+    skipped: [],
+  };
+  const open = async () => {
     await show(
       <ZoneSpreadsheetImportModal
         groupId="g1"
@@ -783,25 +947,28 @@ describe("Zone spreadsheet import", () => {
     );
     await pick(field("File"), file("a.csv"));
     await click(button("Preview"));
+  };
+
+  it("does not show a preview that answers after the mode changed", async () => {
+    const reply = held("dnsApi.importZoneSheetPreview");
+    await open();
     await change(field("Mode"), "replace");
-    await reply({
-      format: "csv",
-      row_count: 1,
-      examples_ignored: 0,
-      errors: [],
-      to_create: [],
-      to_update: [],
-      to_delete: [],
-      unchanged: [],
-      skipped: [],
-    });
+    await reply(preview);
+    expect(screen.queryByText(/Read 1 row/)).toBeNull();
+  });
+
+  it("drops the preview when the mode changes", async () => {
+    answer("dnsApi.importZoneSheetPreview", preview);
+    await open();
+    expect(screen.getByText(/Read 1 row/)).toBeTruthy();
+    await change(field("Mode"), "replace");
     expect(screen.queryByText(/Read 1 row/)).toBeNull();
   });
 });
 
 describe("Apply template", () => {
-  it("does not show a preview that answers after a value changed", async () => {
-    const reply = held("dnsApi.previewApplyTemplate");
+  const result = { items: [], add: 1, conflict: 0, unsupported: 0 };
+  const open = async () => {
     answer("dnsApi.listZoneTemplates", {
       templates: [
         {
@@ -820,8 +987,21 @@ describe("Apply template", () => {
     await click(await screen.findByRole("button", { name: /Mail/ }));
     await change(field("Host *"), "one.example");
     await click(button("Preview"));
+  };
+
+  it("does not show a preview that answers after a value changed", async () => {
+    const reply = held("dnsApi.previewApplyTemplate");
+    await open();
     await change(field("Host *"), "two.example");
-    await reply({ items: [], add: 1, conflict: 0, unsupported: 0 });
+    await reply(result);
+    expect(offered(/^Apply \d/)).toBe(false);
+  });
+
+  it("drops the preview when a value changes", async () => {
+    answer("dnsApi.previewApplyTemplate", result);
+    await open();
+    expect(offered(/^Apply \d/)).toBe(true);
+    await change(field("Host *"), "two.example");
     expect(offered(/^Apply \d/)).toBe(false);
   });
 });
@@ -860,14 +1040,27 @@ describe("Cutover TTL pre-flight", () => {
 });
 
 describe("New network block", () => {
-  it("does not show a preview that answers after the value changed", async () => {
-    const reply = held("blockSyncApi.previewBlock");
+  const open = async () => {
     answer("blockSyncApi.listTargets", []);
     answer("blockSyncApi.listBlocks", []);
     await show(<BlockSyncPage />);
     await click(button(/New block/));
     await change(field("Value"), "192.0.2.10");
     await click(button("Preview"));
+  };
+
+  it("keeps the preview for a new reason, and drops it for a new value", async () => {
+    answer("blockSyncApi.previewBlock", []);
+    await open();
+    await change(field("Reason"), "other");
+    expect(screen.getByText(/No armed targets/)).toBeTruthy();
+    await change(field("Value"), "192.0.2.11");
+    expect(screen.queryByText(/No armed targets/)).toBeNull();
+  });
+
+  it("does not show a preview that answers after the value changed", async () => {
+    const reply = held("blockSyncApi.previewBlock");
+    await open();
     await change(field("Value"), "192.0.2.11");
     await reply([]);
     expect(screen.queryByText(/No armed targets/)).toBeNull();
@@ -875,8 +1068,8 @@ describe("New network block", () => {
 });
 
 describe("ACME domain check", () => {
-  it("does not show a check that answers after the domains changed", async () => {
-    const reply = held("applianceAcmeApi.preview");
+  const checked = [{ domain: "a.example.com", managed: true }];
+  const open = async () => {
     answer("applianceTlsApi.list", []);
     answer("applianceAcmeApi.listOrders", []);
     answer("applianceAcmeApi.getAccount", null);
@@ -886,8 +1079,25 @@ describe("ACME domain check", () => {
     const domains = screen.getByRole("textbox", { name: /domain/i });
     await change(domains, "a.example.com");
     await click(button(/Check which domains/));
+    return domains;
+  };
+
+  it("does not show a check that answers after the domains changed", async () => {
+    const reply = held("applianceAcmeApi.preview");
+    const domains = await open();
     await change(domains, "b.example.com");
-    await reply([{ domain: "a.example.com", managed: true }]);
+    await reply(checked);
+    expect(screen.queryByText(/solvable automatically/)).toBeNull();
+  });
+
+  it("drops the check when the domains change", async () => {
+    answer("applianceAcmeApi.preview", checked);
+    const domains = await open();
+    expect(screen.getByText(/solvable automatically/)).toBeTruthy();
+    // A new line adds no domain.
+    await change(domains, "a.example.com\n");
+    expect(screen.getByText(/solvable automatically/)).toBeTruthy();
+    await change(domains, "b.example.com");
     expect(screen.queryByText(/solvable automatically/)).toBeNull();
   });
 });
