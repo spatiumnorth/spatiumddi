@@ -4444,6 +4444,7 @@ async def _apply_create_dhcp_static(
     from app.models.ipam import Subnet
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
     from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+        lock_reservation_rows,
         settle_moved_reservation,
         upsert_ipam_for_static,
     )
@@ -4476,6 +4477,8 @@ async def _apply_create_dhcp_static(
     await check_static_conflicts(db, scope, args.ip_address, mac, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
 
+    # #6829 — the address row before the reservation, as the REST create.
+    await lock_reservation_rows(db, [], scope.subnet_id, [args.ip_address])
     row = DHCPStaticAssignment(
         scope_id=scope.id,
         ip_address=args.ip_address,

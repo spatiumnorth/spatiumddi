@@ -121,6 +121,13 @@ either: it refuses a group that still has servers, so no agent can post a
 batch for its scopes. Any new delete that takes scope rows ``FOR UPDATE`` must
 take their gates exclusive before its first row lock.
 
+A reservation's row (``dhcp_static_assignment``) comes after its address rows
+and before the zones: an edit takes the addresses, then the reservation, before
+it writes it (#6828), and an import's Overwrite takes the addresses, then every
+reservation it replaces, ``FOR UPDATE``, and deletes only those, so one added
+while it runs is kept (#6829). A create takes the row at its address before it
+inserts the reservation.
+
 A scope row (``dhcp_scope``) sits between steps 1 and 2 for the lease writers
 that must not write into a scope in the Trash and the delete that puts it there
 (#3733). A lease-events batch holds the scopes its events resolve to ``FOR KEY

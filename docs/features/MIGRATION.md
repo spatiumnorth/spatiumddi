@@ -556,6 +556,13 @@ addresses given back to what they were are named apart from them.
 
 A scope in the Trash cannot be overwritten (#5815).
 
+An Overwrite replaces the pools and reservations the scope had when the commit
+began to work on it. One added while it runs is kept, and the result names it
+(#6829); a pool added that way which overlaps one of the file's fails the
+scope, and nothing is written for it. A change to a reservation that is being
+replaced waits for the import: it then answers 404, or, if the import takes
+longer than the change may wait, says that an import holds the rows (#6828).
+
 ### Whether imported scopes are enabled (#6197)
 
 A Windows DHCP server is read live and is still serving its scopes, so a
