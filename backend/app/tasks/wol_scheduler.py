@@ -45,12 +45,11 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.orm import selectinload
 
 from app.celery_app import celery_app
 from app.db import task_session
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.wol_schedule import (
     STATUS_FAILED,
     STATUS_IN_PROGRESS,
@@ -66,6 +65,7 @@ from app.models.wol_schedule import (
     WolSchedule,
 )
 from app.services.feature_modules import get_enabled_modules
+from app.services.time_bound_grants import load_user_with_grants
 from app.services.wol_scheduler.dispatch import dispatch_wol_targets
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
 from app.services.wol_scheduler.resolver import WakeTarget, resolve_wol_targets
@@ -227,22 +227,11 @@ def _write_audit(
 
 
 async def _load_owner(db: AsyncSession, schedule: WolSchedule) -> User | None:
-    """Load the schedule owner with groups → roles eager-loaded.
-
-    The resolver enforces the owner's readable-subnet scope (non-negotiable
-    #3) via the synchronous ``user_has_permission`` RBAC walk, which touches
-    ``user.groups`` / ``group.roles`` — those must be eager-loaded or the walk
-    raises on an async lazy load.
-    """
+    """The schedule owner, with what the resolver's permission walk reads
+    (groups, roles and live time-bound grants, #6875)."""
     if schedule.created_by_user_id is None:
         return None
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == schedule.created_by_user_id)
-        )
-    ).scalar_one_or_none()
+    return await load_user_with_grants(db, schedule.created_by_user_id)
 
 
 async def run_wol_schedule(

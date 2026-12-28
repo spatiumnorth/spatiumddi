@@ -41,9 +41,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.wol_schedule import (
     VERIFY_STATE_DONE,
     WolCalendar,
@@ -58,6 +57,7 @@ from app.services.ai.operations import (
 )
 from app.services.ai.tools.base import register_tool
 from app.services.ai.tools.proposals import _propose_via
+from app.services.time_bound_grants import load_user_with_grants
 
 _MODULE = "tools.wake_scheduler"
 
@@ -144,18 +144,6 @@ def _run_summary(row: WolRun) -> dict[str, Any]:
         "unverified_count": row.unverified_count,
         "error": row.error,
     }
-
-
-async def _load_scoped_user(db: AsyncSession, user_id: uuid.UUID) -> User | None:
-    """Eager-load groups → roles for the resolver's synchronous RBAC walk
-    (mirrors the REST router's ``_load_scoped_user``)."""
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
 
 
 # ── Read tools ───────────────────────────────────────────────────────
@@ -371,9 +359,9 @@ async def preview_wol_schedule_targets(
     # sample detail is a separate concern (see caller-scope filter below).
     principal: User | None = None
     if row.created_by_user_id is not None:
-        principal = await _load_scoped_user(db, row.created_by_user_id)
+        principal = await load_user_with_grants(db, row.created_by_user_id)
     if principal is None:
-        principal = await _load_scoped_user(db, user.id)
+        principal = await load_user_with_grants(db, user.id)
     if principal is None:  # pragma: no cover — caller always exists
         return {"error": "no principal to scope target resolution"}
 

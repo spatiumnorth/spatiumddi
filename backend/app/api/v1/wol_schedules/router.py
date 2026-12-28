@@ -47,14 +47,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.crypto import encrypt_str
 from app.core.permissions import require_any_resource_permission, user_has_permission
 from app.core.stored_secret_guard import require_secret_with_destination_change
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.ipam import Subnet
 from app.models.wol_schedule import (
     WolCalendar,
@@ -66,6 +65,7 @@ from app.models.wol_schedule import (
 from app.services import wol
 from app.services.api_token_scopes import read_only_post
 from app.services.forward_secrets import redact, url_display
+from app.services.time_bound_grants import load_user_with_grants
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
 from app.services.wol_scheduler.resolver import (
     SKIP_NO_MAC,
@@ -321,24 +321,6 @@ def _resolved_to_preview(
 
 
 # ── Internal helpers ─────────────────────────────────────────────────
-
-
-async def _load_scoped_user(db: AsyncSession, user_id: uuid.UUID) -> User | None:
-    """Load a user with groups → roles eager-loaded.
-
-    The resolver's resolve-time permission gate (non-negotiable #3) runs the
-    synchronous ``user_has_permission`` RBAC walk, which touches
-    ``user.groups`` / ``group.roles`` — those must be eager-loaded or the walk
-    trips an async lazy-load. Used to scope both the run-now fire and the
-    preview against the correct principal.
-    """
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
 
 
 async def _caller_visible_subnet_ids(db: AsyncSession, user: User) -> set[uuid.UUID] | None:
@@ -611,7 +593,7 @@ async def run_now(schedule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
         raise HTTPException(status_code=404, detail="Schedule not found")
 
     # Eager-load the caller's groups/roles for the resolver's sync RBAC walk.
-    principal = await _load_scoped_user(db, current_user.id)
+    principal = await load_user_with_grants(db, current_user.id)
 
     # Lazy import — keep the task module (celery bootstrap) off the router's
     # import-time graph (pcap uses the same lazy-import pattern).
@@ -691,8 +673,8 @@ async def preview_schedule_targets(
     # unowned / the owner was deleted) so the count matches fire-time scoping.
     principal: User | None = None
     if row.created_by_user_id is not None:
-        principal = await _load_scoped_user(db, row.created_by_user_id)
-    caller = await _load_scoped_user(db, current_user.id)
+        principal = await load_user_with_grants(db, row.created_by_user_id)
+    caller = await load_user_with_grants(db, current_user.id)
     if principal is None:
         principal = caller
     if principal is None or caller is None:  # pragma: no cover — caller always exists
@@ -730,7 +712,7 @@ async def preview_selector(
     """Resolve an *unsaved* selector against the caller's read scope — the
     create/edit modal's live "N hosts · M no-MAC" match count. No gate /
     next-fire (the schedule isn't persisted yet)."""
-    principal = await _load_scoped_user(db, current_user.id)
+    principal = await load_user_with_grants(db, current_user.id)
     if principal is None:  # pragma: no cover — caller always exists
         raise HTTPException(status_code=422, detail="no principal to scope target resolution")
     resolved = await _resolve_for_preview(db, principal, body.target_selector.to_jsonb())
@@ -793,7 +775,7 @@ async def get_run(run_id: uuid.UUID, db: DB, current_user: CurrentUser) -> WakeR
     # Clamp per-host detail to the caller's readable subnets (None == effective
     # superadmin → no restriction). Rows with a NULL subnet_id (owner-less /
     # legacy) are only shown to an unrestricted caller.
-    caller = await _load_scoped_user(db, current_user.id)
+    caller = await load_user_with_grants(db, current_user.id)
     visible = await _caller_visible_subnet_ids(db, caller) if caller is not None else set()
     if visible is not None:
         targets = [t for t in targets if t.subnet_id is not None and t.subnet_id in visible]

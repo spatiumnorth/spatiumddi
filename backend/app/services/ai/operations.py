@@ -78,6 +78,7 @@ from app.services.pcap import (
 )
 from app.services.refusal import HTTPRefusal, ValueRefusal
 from app.services.superadmin_grant import NewSuperadmins
+from app.services.time_bound_grants import load_user_with_grants
 
 # Per-proposal TTL. 30 minutes is a generous window for a thoughtful
 # review without keeping yesterday's proposals lying around — the
@@ -1713,22 +1714,6 @@ class SetWolScheduleEnabledArgs(BaseModel):
     enabled: bool = Field(description="True to enable (resume sweeping), False to pause.")
 
 
-async def _load_scoped_wol_user(db: AsyncSession, user_id: UUID) -> User | None:
-    """Load a user with groups → roles eager-loaded for the resolver's sync
-    RBAC walk (mirrors the REST router's ``_load_scoped_user``)."""
-    from sqlalchemy.orm import selectinload  # noqa: PLC0415
-
-    from app.models.auth import Group  # noqa: PLC0415
-
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
-
-
 def _normalise_blackouts(values: list[str] | None) -> list[str] | None:
     if values is None:
         return None
@@ -1761,7 +1746,7 @@ async def _resolve_wol_count(
         resolve_wol_targets,
     )
 
-    principal = await _load_scoped_wol_user(db, user.id) or user
+    principal = await load_user_with_grants(db, user.id) or user
     try:
         resolved = await resolve_wol_targets(db, principal, selector)
     except InvalidSelector as exc:
@@ -1976,7 +1961,7 @@ async def _apply_run_wol_schedule_now(
 
     # Scope the manual run against the caller's read permission (matches the
     # REST run-now); the shared runner writes its own wol_run + audit + commit.
-    principal = await _load_scoped_wol_user(db, user.id) or user
+    principal = await load_user_with_grants(db, user.id) or user
     from app.tasks.wol_scheduler import run_schedule_now  # noqa: PLC0415
 
     try:

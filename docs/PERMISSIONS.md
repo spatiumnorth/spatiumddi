@@ -269,6 +269,12 @@ on inactive.
    Group membership synced from an identity provider at sign-in is not bounded
    by this: it follows the provider group mappings, which only a superadmin
    configures.
+
+   Work done for somebody who is not signed in to the request at that moment (a
+   scheduled record change, a wake schedule's timed run or its preview, a
+   portal request's preview) reads the same two, as they are at that moment: a
+   live time-bound grant counts, and one that has run out or was revoked, a
+   group the user has left and a disabled account do not.
 6. **At least one active superadmin.** Any change that would leave no active
    superadmin — through the `is_superadmin` flag or a `{*, *}` role — is refused
    with 409 and a `denied` audit row: disabling, un-flagging or deleting a user;
