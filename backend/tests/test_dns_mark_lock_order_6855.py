@@ -156,6 +156,11 @@ class Estate:
             },
         )
 
+    def assign_group(self, group_id: uuid.UUID) -> Request:
+        """The Fleet page gives the appliance another DNS group."""
+        url = f"/api/v1/appliance/appliances/{self.appliance_id}/roles"
+        return lambda: self.api.put(url, headers=self.admin, json={"dns_group_id": str(group_id)})
+
     def delete_appliance(self) -> Request:
         return lambda: self.api.request(
             "DELETE",
@@ -352,6 +357,40 @@ async def test_a_change_that_waits_for_a_report_has_no_other_server(
         await report.rollback()
         answer = await asyncio.wait_for(task, _STEP)
     assert answer.status_code == 200, answer.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page", "change"),
+    [("dns", "notes"), ("dns", "host"), ("dns", "register"), ("fleet", "host")],
+)
+async def test_a_move_has_the_audit_chain_when_it_waits_for_another_server(
+    estate: Estate,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    page: str,
+    change: str,
+) -> None:
+    """A move has its own server's row before anything else, and writes the
+    one it elects (``mid``) later. The other change has to wait for the
+    audit-chain lock meanwhile: with that lock it would ask for a row the move
+    has, and the move for the lock."""
+    await db_session.execute(
+        update(Appliance)
+        .where(Appliance.id == estate.appliance_id)
+        .values(assigned_roles=["dns-bind9"], assigned_dns_group_id=estate.group_id)
+    )
+    await db_session.commit()
+    move = {
+        "dns": estate.edit(estate.high, group_id=str(estate.other_id)),
+        "fleet": estate.assign_group(estate.other_id),
+    }[page]
+    write = {
+        "notes": estate.edit(estate.mid, notes="rack 7"),
+        "host": estate.edit(estate.low, host="10.68.0.99"),
+        "register": estate.register(monkeypatch, host=None),
+    }[change]
+    assert await _side_by_side(estate.mid, move, write) == [200, 200]
 
 
 @pytest.mark.asyncio

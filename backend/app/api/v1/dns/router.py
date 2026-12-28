@@ -170,6 +170,7 @@ from app.services.appliance.group_names import (
 )
 from app.services.appliance.tls import certificate_store_location
 from app.services.approvals.gate import gate_or_execute
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns import (
     dnssec_policy_support,
     dnssec_signers,
@@ -3486,6 +3487,9 @@ async def update_server(
         # #1703 — before ANY write to the row, or the first autoflush takes the
         # weaker lock and the move deadlocks against the worker's render.
         await lock_server_row(db, server.id)
+        # #6855 — and the audit chain before the row of any other server (the
+        # move demotes and elects), the order of every other audited change.
+        await lock_audit_chain(db)
     # #1540 — a driver change on update is the other path that used to
     # manufacture a mixed group. Enforce single-driver against the OTHER
     # members of the group the server stays in. When the same request

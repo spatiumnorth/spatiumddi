@@ -10,4 +10,7 @@
   change of the server was answered "Internal Server Error". These changes now
   take the rows of the DNS servers in the order that every other DNS change
   does, and names whose publication a deadlock cancels are published by a
-  second attempt.
+  second attempt. Moving a DNS server to another group could fail in the same
+  way, or make another change of the group it leaves fail. The other change now
+  fails far less often. The move can still be refused when such a change runs
+  at the same moment, and can then be made again.
