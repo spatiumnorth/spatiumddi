@@ -29,16 +29,17 @@ import structlog
 from fastapi import HTTPException, Request, status
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.core.agent_wake import collecting_wakes
 from app.core.permissions import is_effective_superadmin
 from app.core.request_meta import clean_user_agent, client_ip
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.change_request import CHANGE_REQUEST_ORIGINS, ChangeRequest
 from app.services.api_token_scopes import enforce_operation_token_scope
 from app.services.dhcp import sync_notes
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -857,14 +858,7 @@ async def requester_preview_text(
     if cr.requested_by_user_id is None:
         return None
     try:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        requester = await load_user_with_grants(db, cr.requested_by_user_id)
         op = get_operation(cr.operation)
         if requester is None or op is None:
             return None
@@ -917,14 +911,7 @@ async def _requester_error(
 
     requester = None
     if cr.requested_by_user_id is not None:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        requester = await load_user_with_grants(db, cr.requested_by_user_id)
     op = get_operation(cr.operation)
     if requester is None or op is None:
         return _SAFE_FALLBACK

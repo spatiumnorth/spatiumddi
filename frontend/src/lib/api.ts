@@ -2213,7 +2213,8 @@ export const ipamApi = {
     api
       .get<DHCPFingerprintResponse>(`/ipam/addresses/${id}/dhcp-fingerprint`)
       .then((r) => r.data),
-  listAliases: (addressId: string) =>
+  // ``includeWaiting`` adds those stored but not served (#6880).
+  listAliases: (addressId: string, includeWaiting = false) =>
     api
       .get<
         {
@@ -2223,8 +2224,11 @@ export const ipamApi = {
           value: string;
           zone_id: string;
           fqdn: string;
+          waiting?: boolean;
         }[]
-      >(`/ipam/addresses/${addressId}/aliases`)
+      >(`/ipam/addresses/${addressId}/aliases`, {
+        params: includeWaiting ? { include_waiting: true } : undefined,
+      })
       .then((r) => r.data),
   /** Pull every distinct MAC ever observed on this IP, newest-first. */
   listMacHistory: (addressId: string) =>
@@ -2243,6 +2247,8 @@ export const ipamApi = {
         value: string;
         zone_id: string;
         fqdn: string;
+        // #6880 — stored, not served yet: the address has no DNS zone.
+        waiting?: boolean;
       }>(`/ipam/addresses/${addressId}/aliases`, data)
       .then((r) => r.data),
   deleteAlias: (addressId: string, recordId: string) =>
@@ -22538,6 +22544,14 @@ export interface WolTargetPreview {
   skipped_count: number;
   /** Per-host skips whose reason is ``no_mac`` — "N hosts have no known MAC". */
   mac_less_count: number;
+  /**
+   * The grant the resolving principal lacks to wake anything ("write on
+   * subnet", #6868): the caller for an unsaved selector, the owner for a saved
+   * schedule. Null / absent when they hold it.
+   */
+  missing_permission?: string | null;
+  /** Hosts the caller can read that would be woken but for that grant. */
+  no_permission_count?: number;
   sample: WolWakeTarget[];
   skipped_sample: WolSkippedTarget[];
   /**
