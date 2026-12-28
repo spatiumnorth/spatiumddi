@@ -96,7 +96,7 @@ MIRROR_CUSTOM_FIELDS: dict[str, tuple[str, ...]] = {
 _ONE_STATUS = {"tailscale": "tailscale-node", "netbird": "netbird-peer"}
 
 # In the audit row of a status the claim changed: the row read ``available``.
-_WAS_FREE = "claimed_while_available"
+WAS_FREE = "claimed_while_available"
 # In the audit row of an unlocked claim of a row that already carried something.
 _ADOPTED = "claimed_with_content"
 
@@ -238,13 +238,15 @@ async def claim_address(
     if not ours:
         setattr(row, own_fk, target_id)
     if row.status != "available":
-        if not ours and row.user_modified_at is None:
-            if row.status == "static_dhcp" and row.static_assignment_id:
-                from app.services.dhcp.static_ipam import (  # noqa: PLC0415
-                    hold_claimed_reservation,
-                )
+        if not ours and row.status == "static_dhcp" and row.static_assignment_id:
+            from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+                hold_claimed_reservation,
+            )
 
-                await hold_claimed_reservation(db, row)
+            await hold_claimed_reservation(db, row, _status_from_source(desired, row, own_fk))
+            # Its tags and the like lock nothing once the reservation is gone.
+            await _note_content(db, row, own_fk)
+        if not ours:
             if row.user_modified_at is None:
                 row.user_modified_at = datetime.now(UTC)
         return set()
@@ -274,7 +276,7 @@ async def claim_address(
         db,
         row,
         old={"status": "available"},
-        new={"status": status, _WAS_FREE: integration},
+        new={"status": status, WAS_FREE: integration},
     )
     return {row.subnet_id}
 
@@ -314,7 +316,7 @@ async def _free_again(db: AsyncSession, row: IPAddress) -> None:
     mark = (
         await db.execute(
             select(AuditLog)
-            .where(*_audit_of(row), AuditLog.new_value.has_key(_WAS_FREE))
+            .where(*_audit_of(row), AuditLog.new_value.has_key(WAS_FREE))
             .order_by(AuditLog.seq.desc())
             .limit(1)
         )

@@ -90,6 +90,7 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
+from app.services.integration_claim import WAS_FREE
 from app.services.integration_ownership import MIRROR_STATUSES, owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
@@ -167,6 +168,9 @@ _LOCKED_AT_KEY = "locked_at"
 # In a takeover record: the description the mirror had written on the row, which
 # goes with the reservation if the source has gone by then (#6908).
 _MIRROR_DESCRIPTION_KEY = "mirror_description"
+# Within it: the status the source gives a row that was claimed while the
+# reservation already held it (#6908).
+_CLAIMED_STATUS_KEY = "claimed_status"
 # A takeover record that says nothing about what was there: the reservation was
 # made before the takeover locked the row, and only holds it now (#6908).
 _NOT_RECORDED_KEY = "not_recorded"
@@ -1078,17 +1082,34 @@ def _hold_reserved_mirror(st: DHCPStaticAssignment, row: IPAddress) -> None:
     )
 
 
-async def hold_claimed_reservation(db: AsyncSession, row: IPAddress) -> None:
+async def hold_claimed_reservation(
+    db: AsyncSession, row: IPAddress, source_status: str | None
+) -> None:
     """Lock a reservation's row an integration has just claimed, and record that
     the lock is nobody's edit (#6908).
 
     The reservation came first here, and its host after it. With a bare lock,
     releasing the reservation would leave the row locked and nameless for good
-    instead of the integration's.
+    instead of the integration's. The mirror has written nothing on the row yet,
+    so a description there is the reservation's or a person's; a person's
+    outlives the reservation (``detach_ipam_for_static``), under the source's
+    status.
     """
     st = await _load_reservation_any(db, row.static_assignment_id)
-    if st is not None:
-        _hold_reserved_mirror(st, row)
+    if st is None or _taken_over(st) is not None:
+        return
+    record: dict[str, Any] = {
+        "address": norm_ip(str(row.address)),
+        _NOT_RECORDED_KEY: True,
+        _CLAIMED_STATUS_KEY: source_status,
+        _MIRROR_DESCRIPTION_KEY: (
+            row.description if row.description == (st.description or "") else None
+        ),
+    }
+    if row.user_modified_at is None:
+        row.user_modified_at = datetime.now(UTC)
+        record[_LOCKED_AT_KEY] = row.user_modified_at.isoformat()
+    keep_takeover_record(st, record)
 
 
 def _is_gateway(subnet: Subnet, address: str) -> bool:
@@ -1654,6 +1675,16 @@ async def detach_ipam_for_static(
                     and row.description == record.get(_MIRROR_DESCRIPTION_KEY)
                 ):
                     row.description = ""
+                # #6908 — text a person had on the row before its host came.
+                kept_text = (
+                    to_status == "available"
+                    and owning_integration(row) is not None
+                    and record is not None
+                    and record.get("address") == norm_ip(str(row.address))
+                    and bool(record.get(_CLAIMED_STATUS_KEY))
+                    and bool(row.description)
+                    and row.description != record.get(_MIRROR_DESCRIPTION_KEY)
+                )
                 before_edit = edit_snapshot(row)
                 row.status = to_status
                 # #6870 — a locked row an integration still mirrors never reads
@@ -1665,14 +1696,18 @@ async def detach_ipam_for_static(
                     and owning_integration(row) is not None
                 ):
                     row.status = "allocated"
+                if kept_text and record is not None:
+                    # As a written free address is claimed: the text stays, and
+                    # the row is freed when its host goes.
+                    row.status = str(record[_CLAIMED_STATUS_KEY])
+                    row.user_modified_at = row.user_modified_at or datetime.now(UTC)
                 if to_status == "reserved":  # asked for by the operator (#6870)
                     stamp_operator_edit(row, before_edit)
             if audits is not None:
-                audits.append(
-                    _audit_mirror(
-                        user, "update", row, old=audit_before, new=_mirror_audit_view(row)
-                    )
-                )
+                after = _mirror_audit_view(row)
+                if lease is None and kept_text:
+                    after[WAS_FREE] = owning_integration(row)
+                audits.append(_audit_mirror(user, "update", row, old=audit_before, new=after))
     return handovers
 
 

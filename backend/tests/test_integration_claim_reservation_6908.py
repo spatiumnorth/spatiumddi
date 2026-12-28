@@ -133,3 +133,78 @@ async def test_saving_only_a_tag_holds_an_earlier_builds_reservation(
     await _sync(db_session, r)
     row = await _mirrored(db_session, r)
     assert (row.status, row.hostname) == ("static_dhcp", "printer")
+
+
+async def _reserved_first(
+    client: AsyncClient, db: AsyncSession, **values: object
+) -> tuple[_Rig, str]:
+    """An address made by hand, a reservation on it, and only then its host."""
+    r = await _rig(db)
+    await _sync(db, r, [])
+    db.add(IPAddress(subnet_id=r.subnet_id, address=ADDRS[0], status="available", **values))
+    await db.commit()
+    static_id = await _reserve(client, r, await _scope(db, r))
+    await _sync(db, r)
+    await _sync(db, r)
+    row = await _mirrored(db, r)
+    assert (row.status, row.hostname) == ("static_dhcp", "printer")
+    assert row.docker_host_id is not None
+    return r, static_id
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["made", "typed-later"])
+@pytest.mark.parametrize("host_first", [True, False], ids=["host-goes-first", "released-first"])
+@pytest.mark.asyncio
+async def test_a_persons_text_from_before_the_host_outlives_both(
+    client: AsyncClient, db_session: AsyncSession, host_first: bool, edited: bool
+) -> None:
+    text = "spare for the printer"
+    r, static_id = await _reserved_first(client, db_session, description="" if edited else text)
+    if edited:
+        row_id = (await _mirrored(db_session, r)).id
+        resp = await client.put(
+            f"/api/v1/ipam/addresses/{row_id}", json={"description": text}, headers=r.headers
+        )
+        assert resp.status_code == 200, resp.text
+    if host_first:
+        await _sync(db_session, r, [])
+        await _release(client, r, static_id)
+    else:
+        await _release(client, r, static_id)
+        row = await _mirrored(db_session, r)
+        assert (row.status, row.hostname, row.description) == ("docker-container", "", text)
+        await _sync(db_session, r)
+        row = await _mirrored(db_session, r)
+        assert (row.status, row.description) == ("docker-container", text)
+        await _sync(db_session, r, [])
+    row = await _mirrored(db_session, r)
+    assert (row.status, row.hostname, row.description) == ("available", "", text)
+    assert row.docker_host_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_tag_from_before_the_host_outlives_both(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r, static_id = await _reserved_first(client, db_session, tags={"rack": "b4"})
+    await _release(client, r, static_id)
+    await _sync(db_session, r)
+    row = await _mirrored(db_session, r)
+    assert row.status == "docker-container" and row.hostname
+    await _sync(db_session, r, [])
+    row = await _mirrored(db_session, r)
+    assert (row.status, row.hostname, row.tags) == ("available", "", {"rack": "b4"})
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_before_its_host_leaves_an_empty_row_to_the_mirror(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    r, static_id = await _reserved_first(client, db_session)
+    await _release(client, r, static_id)
+    assert (await _mirrored(db_session, r)).status == "allocated"  # never offered
+    await _sync(db_session, r)
+    row = await _mirrored(db_session, r)
+    assert row.status == "docker-container" and row.hostname and row.user_modified_at is None
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
