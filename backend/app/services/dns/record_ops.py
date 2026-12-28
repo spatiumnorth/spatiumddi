@@ -2792,7 +2792,7 @@ async def purge_trashed_address_records(
     address_ids: Collection[uuid.UUID],
     *,
     host_records_only: bool = False,
-    keep_batch_id: uuid.UUID | None = None,
+    keep_batch_ids: Collection[uuid.UUID] = (),
     keep_record_deletes: bool = False,
 ) -> int:
     """Hard-delete the trashed auto-generated records bound to these addresses
@@ -2815,9 +2815,9 @@ async def purge_trashed_address_records(
     cannot see would otherwise come back with its zone's restore, for a host
     that no longer publishes one. ``host_records_only`` limits the purge to
     the A / AAAA / PTR the blank-hostname retraction withdraws (its aliases
-    stay), and ``keep_batch_id`` spares the aliases Mark as Orphan has just
-    withdrawn into the address's own batch, which the row's Restore brings
-    back (#2604).
+    stay), and ``keep_batch_ids`` spares the aliases withdrawn into the
+    address's own batches: by Mark as Orphan, which the row's Restore brings
+    back (#2604), and by DNS Zone "None" (#6880).
 
     ``keep_record_deletes`` (Mark as Orphan, #3189) also spares a record the
     operator put in the trash through the record API: one whose batch holds
@@ -2845,8 +2845,8 @@ async def purge_trashed_address_records(
                 DNSRecord.ip_alias.is_(False),
                 DNSRecord.record_type.in_(["A", "AAAA", "PTR"]),
             )
-        if keep_batch_id is not None:
-            stmt = stmt.where(DNSRecord.deletion_batch_id.is_distinct_from(keep_batch_id))
+        for keep in keep_batch_ids:
+            stmt = stmt.where(DNSRecord.deletion_batch_id.is_distinct_from(keep))
         if keep_record_deletes:
             batch_zone = aliased(DNSZone)
             batch_subnet = aliased(Subnet)

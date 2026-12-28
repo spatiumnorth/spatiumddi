@@ -2243,6 +2243,8 @@ export const ipamApi = {
         value: string;
         zone_id: string;
         fqdn: string;
+        // #6880 — stored, not served yet: the address has no DNS zone.
+        waiting?: boolean;
       }>(`/ipam/addresses/${addressId}/aliases`, data)
       .then((r) => r.data),
   deleteAlias: (addressId: string, recordId: string) =>

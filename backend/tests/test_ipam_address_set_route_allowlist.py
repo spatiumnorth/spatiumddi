@@ -275,6 +275,8 @@ async def test_delegate_aliases_only_on_addresses_inside_its_set(
     w = await _world(db_session)
     token = await _delegate(db_session, w)
     admin = await _user(db_session, [], superadmin=True)
+    # Published, so an alias is served at once rather than waiting for a zone (#6880).
+    w["outside"].forward_zone_id = w["inside"].forward_zone_id = w["zone"].id
     await db_session.commit()
 
     # Outside the set, in the delegate's own subnet: refused, nothing written.

@@ -11075,13 +11075,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   });
   const [newAliasName, setNewAliasName] = useState("");
   const [newAliasType, setNewAliasType] = useState<"CNAME" | "A">("CNAME");
+  // #6880 — an alias added while the address is out of DNS waits for a zone.
+  const [waitingAlias, setWaitingAlias] = useState<string | null>(null);
   const addAliasMut = useMutation({
     mutationFn: () =>
       ipamApi.addAlias(address.id, {
         name: newAliasName.trim(),
         record_type: newAliasType,
       }),
-    onSuccess: () => {
+    onSuccess: (alias) => {
+      setWaitingAlias(alias?.waiting ? alias.fqdn : null);
       setNewAliasName("");
       qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
@@ -11330,6 +11333,9 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      // #6880 — a zone change withdraws or publishes the aliases.
+      qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
+      qc.invalidateQueries({ queryKey: ["subnet-aliases", address.subnet_id] });
       // The server may have created / updated / removed the linked
       // reservation on any scope — invalidate every statics list.
       qc.invalidateQueries({ queryKey: ["dhcp-statics"] });
@@ -11706,9 +11712,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             <div className="space-y-1.5">
               <p className="text-[11px] text-muted-foreground -mt-0.5">
                 Extra records pointing to this IP. Added records are withdrawn
-                while the IP is an orphan and come back when it is restored;
-                they are deleted when the IP is purged.
+                while the IP is an orphan or its DNS Zone is None, and come back
+                when it is restored or has a zone again; they are deleted when
+                the IP is purged.
               </p>
+              {waitingAlias && (
+                <p role="status" className="text-[11px] text-amber-600">
+                  {waitingAlias} is saved, and is published once this address
+                  has a DNS zone.
+                </p>
+              )}
               {tenantRefusal ? (
                 <TenantRefusedNote what="DNS aliases are" />
               ) : existingAliases.length === 0 ? (
@@ -12986,6 +12999,7 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
+      qc.invalidateQueries({ queryKey: ["ip-aliases"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
       const skippedReasons = [
@@ -13229,7 +13243,8 @@ export function BulkEditAddressesModal({
                 <p className="text-[11px] text-muted-foreground">
                   Moves every selected IP's forward record to this zone (and
                   deletes the old record if present). Picking &ldquo;None&rdquo;
-                  removes the DNS record entirely.
+                  removes the DNS record entirely; aliases are withdrawn and
+                  come back when the address has a zone again.
                 </p>
               </div>
             )}

@@ -28,6 +28,7 @@ from pydantic import (
 from sqlalchemy import String, asc, desc, func, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -171,7 +172,11 @@ from app.services.ipam.hygiene import (
 )
 from app.services.ipam.live_address import get_live_address, live_subnet_clause
 from app.services.ipam.mac_history import record_mac_history
-from app.services.ipam.orphan_aliases import orphan_alias_batch_id
+from app.services.ipam.orphan_aliases import (
+    orphan_alias_batch_id,
+    waiting_alias_batch_ids,
+    zone_none_alias_batch_id,
+)
 from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
@@ -2724,7 +2729,9 @@ def _is_own_alias(rec: DNSRecord, ip_id: uuid.UUID) -> bool:
 def _reads_zone(db: AsyncSession, user: Any, zone_id: uuid.UUID) -> bool:
     """Whether a refusal may describe another record of ``zone_id`` to ``user``.
     DNS is closed to a tenant user (#4263), whatever its roles say."""
-    return session_scope(db) is None and user_has_permission(user, "read", "dns_zone", str(zone_id))
+    if user is None or session_scope(db) is not None:
+        return False
+    return user_has_permission(user, "read", "dns_zone", str(zone_id))
 
 
 async def _alias_duplicate_detail(
@@ -2736,9 +2743,13 @@ async def _alias_duplicate_detail(
     holder = f"{article} {rtype} record"
     if rec.ip_address_id is not None:
         other_ip = await db.get(IPAddress, rec.ip_address_id)
-        if other_ip is not None and (
-            user_has_permission(user, "read", "subnet", other_ip.subnet_id)
-            or user_has_permission(user, "read", "ip_address", other_ip.id)
+        if (
+            other_ip is not None
+            and user is not None
+            and (
+                user_has_permission(user, "read", "subnet", other_ip.subnet_id)
+                or user_has_permission(user, "read", "ip_address", other_ip.id)
+            )
         ):
             role = "an alias of" if rec.ip_alias else "the host record of"
             holder = f"{article} {rtype} record, {role} address {other_ip.address}"
@@ -2920,8 +2931,13 @@ async def _create_alias_records(
     zone_id: uuid.UUID | None = None,
     *,
     user: Any,
+    waiting: bool = False,
 ) -> None:
     """Create user-specified alias DNS records tied to this IP.
+
+    ``waiting`` stores them withdrawn, for an address that is out of DNS
+    (:func:`_waits_for_a_zone`, #6880): no op is queued, and publishing the
+    address brings them in.
 
     Aliases are marked ``auto_generated=True`` + ``ip_address_id=ip.id`` so
     the existing delete-path in ``_sync_dns_record(action='delete')`` cleans
@@ -2995,9 +3011,14 @@ async def _create_alias_records(
             ip_address_id=ip.id,
             created_by_user_id=ip.created_by_user_id,
         )
+        if waiting:
+            rec.deleted_at = datetime.now(UTC)
+            rec.deleted_by_user_id = user.id
+            rec.deletion_batch_id = zone_none_alias_batch_id(ip.id)
         db.add(rec)
         await db.flush()
-        await _enqueue_dns_op(db, zone, "create", name, rtype, value, None)
+        if not waiting:
+            await _enqueue_dns_op(db, zone, "create", name, rtype, value, None)
 
 
 async def _withdraw_aliases(
@@ -3023,6 +3044,8 @@ async def _withdraw_aliases(
     A deleted DHCP reservation (#6135) passes its own ``batch_id``, which no
     restore of the address brings back, and ``detach``, which unlinks the
     trashed records from the row (``orphan_aliases.freed_alias_batch_id``).
+    DNS Zone "None" passes its own too (#6880), and ``detach`` takes the
+    aliases waiting there along.
     """
     query = select(DNSRecord).where(
         DNSRecord.ip_address_id == ip.id,
@@ -3032,6 +3055,16 @@ async def _withdraw_aliases(
     if only is not None:
         query = query.where(DNSRecord.id.in_(only))
     rows = (await db.execute(query.options(selectinload(DNSRecord.zone)))).scalars().all()
+    if detach:
+        # The host leaves the row: what waits for its zone must not be
+        # published for whoever is named here next (#6880).
+        await _rebatch_aliases(
+            db,
+            ip.id,
+            zone_none_alias_batch_id(ip.id),
+            deletion_batch_id=batch_id,
+            ip_address_id=None,
+        )
     if not rows:
         return 0
     now = datetime.now(UTC)
@@ -3089,6 +3122,23 @@ async def _withdraw_aliases(
     return len(rows)
 
 
+async def _rebatch_aliases(
+    db: AsyncSession, ip_id: uuid.UUID, from_batch: uuid.UUID, **values: Any
+) -> None:
+    """Move an address's already-withdrawn aliases out of ``from_batch``."""
+    await db.execute(
+        sa_update(DNSRecord)
+        .where(
+            DNSRecord.ip_address_id == ip_id,
+            DNSRecord.ip_alias.is_(True),
+            DNSRecord.deleted_at.is_not(None),
+            DNSRecord.deletion_batch_id == from_batch,
+        )
+        .values(**values)
+        .execution_options(include_deleted=True, synchronize_session=False)
+    )
+
+
 async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
     """Does the address have a generated A / AAAA / PTR of its own published?"""
     res = await db.execute(
@@ -3104,8 +3154,28 @@ async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
     return res.first() is not None
 
 
+async def _waits_for_a_zone(db: AsyncSession, ip: IPAddress) -> bool:
+    """Is this named address out of DNS, so that an alias typed now waits (#6880)?
+
+    Publishing no forward record and bound to no zone: "None", or not published
+    yet. A nameless row, the gateway placeholder and a lease mirror never wait.
+    """
+    if not (ip.hostname or "").strip() or ip.hostname == "gateway" or ip.auto_from_lease:
+        return False
+    if ip.forward_zone_id is not None or ip.extra_zone_ids or ip.dns_record_id is not None:
+        return False
+    return not await _has_host_records(db, ip)
+
+
 async def _aliases_to_restore(
-    db: AsyncSession, ip: IPAddress, subnet: Subnet, *, user: Any
+    db: AsyncSession,
+    ip: IPAddress,
+    subnet: Subnet,
+    *,
+    user: Any,
+    batch_id: uuid.UUID | None = None,
+    zones_allowed: Collection[uuid.UUID] = (),
+    skip_refused: bool = False,
 ) -> list[tuple[DNSZone, list[DNSRecord]]]:
     """The aliases withdrawn with the address (Mark as Orphan, or a cleared
     hostname) that naming or restoring it brings back (#2604, #6028).
@@ -3116,6 +3186,11 @@ async def _aliases_to_restore(
     silently left behind. With no hostname there is nothing for a CNAME to
     name, and an alias whose zone is gone (or no longer IPAM-authored) has
     nowhere to go; those stay in the trash.
+
+    ``batch_id`` picks the aliases waiting at DNS Zone "None" instead (#6880).
+    Those in a zone outside ``zones_allowed`` come back only if ``user`` may
+    publish into it, and stay waiting otherwise. ``skip_refused`` leaves a
+    clashing one waiting instead of raising, for a sync with nobody to tell.
     """
     if not ip.hostname:
         return []
@@ -3127,7 +3202,7 @@ async def _aliases_to_restore(
                     DNSRecord.ip_address_id == ip.id,
                     DNSRecord.ip_alias.is_(True),
                     DNSRecord.deleted_at.is_not(None),
-                    DNSRecord.deletion_batch_id == orphan_alias_batch_id(ip.id),
+                    DNSRecord.deletion_batch_id == (batch_id or orphan_alias_batch_id(ip.id)),
                 )
                 .order_by(DNSRecord.created_at)
                 .execution_options(include_deleted=True)
@@ -3144,18 +3219,67 @@ async def _aliases_to_restore(
         zone = await db.get(DNSZone, zone_id)
         if zone is None or zone.deleted_at is not None or not ipam_authors_zone(zone):
             continue
-        await _assert_alias_cname_rules(
-            db,
-            subnet,
-            recs,
-            hostname=ip.hostname,
-            address=ip.address,
-            zone_id=zone_id,
-            user=user,
-            own_ip_id=ip.id,
-        )
-        out.append((zone, recs))
+        if batch_id is not None and zone_id not in zones_allowed:
+            if user is None or not await _may_publish_into(db, user, subnet, zone_id):
+                continue
+        accepted: list[DNSRecord] = []
+        for group in [[r] for r in recs] if skip_refused else [recs]:
+            try:
+                await _assert_alias_cname_rules(
+                    db,
+                    subnet,
+                    [*accepted, *group] if skip_refused else group,
+                    hostname=ip.hostname,
+                    address=ip.address,
+                    zone_id=zone_id,
+                    user=user,
+                    own_ip_id=ip.id,
+                )
+            except HTTPException as exc:
+                if not skip_refused:
+                    raise
+                logger.warning("ipam_dns_alias_left_waiting", ip=str(ip.address), reason=exc.detail)
+                continue
+            accepted.extend(group)
+        if accepted:
+            out.append((zone, accepted))
     return out
+
+
+async def _may_publish_into(
+    db: AsyncSession, user: Any, subnet: Subnet, zone_id: uuid.UUID
+) -> bool:
+    """The zone checks an IPAM write naming ``zone_id`` runs, as a yes / no."""
+    try:
+        await _assert_scoped_zones(db, user, subnet, [zone_id])
+        await _enforce_zone_token_scope(db, user, subnet, [zone_id])
+    except HTTPException:
+        return False
+    return True
+
+
+async def _publish_waiting_aliases(
+    db: AsyncSession,
+    ip: IPAddress,
+    subnet: Subnet,
+    *,
+    user: Any,
+    host_zone_ids: Collection[uuid.UUID],
+) -> None:
+    """The address is published again: bring in what waited for it (#6880)."""
+    _, primary, additional = await _resolve_effective_dns(db, subnet)
+    allowed = {*host_zone_ids, *forward_zone_ids_in_order(primary, additional)}
+    waiting = await _aliases_to_restore(
+        db,
+        ip,
+        subnet,
+        user=user,
+        batch_id=zone_none_alias_batch_id(ip.id),
+        zones_allowed=allowed,
+        skip_refused=True,
+    )
+    if waiting:
+        await _restore_aliases_after_orphan(db, user, ip, waiting)
 
 
 async def _restore_aliases_after_orphan(
@@ -3189,13 +3313,16 @@ async def _restore_aliases_after_orphan(
             # later rows' zones still to write.
             defer_audit(
                 db,
-                _audit(
-                    user,
-                    "restore",
-                    "dns_record",
-                    str(rec.id),
-                    rec.fqdn,
+                AuditLog(
+                    user_id=user.id if user else None,
+                    user_display_name=user.display_name if user else "system",
+                    auth_source=user.auth_source if user else "system",
+                    action="restore",
+                    resource_type="dns_record",
+                    resource_id=str(rec.id),
+                    resource_display=rec.fqdn,
                     new_value={"value": rec.value, "alias_of": str(ip.id)},
+                    result="success",
                 ),
             )
 
@@ -3289,7 +3416,7 @@ async def _repoint_cname_aliases(
 
 
 async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) -> None:
-    """Delete for good the aliases these orphans withdrew (#2604).
+    """Delete for good the aliases these addresses withdrew (#2604, #6880).
 
     Called where an address is deleted permanently: the aliases left DNS when
     it became an orphan, and without the address there is nothing to restore
@@ -3304,7 +3431,9 @@ async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) ->
             DNSRecord.ip_address_id.in_(ip_ids),
             DNSRecord.ip_alias.is_(True),
             DNSRecord.deleted_at.is_not(None),
-            DNSRecord.deletion_batch_id.in_([orphan_alias_batch_id(i) for i in ip_ids]),
+            DNSRecord.deletion_batch_id.in_(
+                [batch for i in ip_ids for batch in waiting_alias_batch_ids(i)]
+            ),
         )
         .execution_options(include_deleted=True, synchronize_session=False)
     )
@@ -3951,15 +4080,16 @@ async def _sync_dns_record(
         # that no longer publishes one. Every path that retracts an address's
         # DNS while keeping the row (reservation removed, hostname / zone
         # cleared, DDNS revoked, Mark as Orphan) comes through here. The
-        # aliases Mark as Orphan withdrew into the row's own batch stay, for
-        # its Restore (#2604). Mark as Orphan also leaves the records the
+        # aliases withdrawn into the row's own batches stay: Mark as Orphan's
+        # for its Restore (#2604), and those waiting at DNS Zone "None" for
+        # the address to be published again (#6880). Mark as Orphan also leaves the records the
         # operator trashed through the record API (#3189): they are Trash
         # rows of their own, and the Trash refuses their restore while the
         # address is an orphan.
         await purge_trashed_address_records(
             db,
             [ip.id],
-            keep_batch_id=orphan_alias_batch_id(ip.id),
+            keep_batch_ids=waiting_alias_batch_ids(ip.id),
             keep_record_deletes=marking_orphan,
         )
         ip.dns_record_id = None
@@ -4586,6 +4716,12 @@ async def _sync_dns_record(
                 skip_existing=skip_existing,
                 kept_names=kept_names,
             )
+
+    # #6880 — the address has a name in DNS again: its waiting aliases follow.
+    if forward_published and ip.status not in NO_DNS_STATUSES and not ip.auto_from_lease:
+        await _publish_waiting_aliases(
+            db, ip, subnet, user=refusal_user, host_zone_ids=desired_zone_ids
+        )
 
     # Backfill the reverse zone if missing. Subnets created before DNS was
     # assigned won't have had `ensure_reverse_zones_for_subnet` run at create
@@ -12488,14 +12624,16 @@ async def list_mac_history(
 # would be circular. See ``_register_network_context_endpoint`` below.
 
 
-async def _clear_ip_dns_zone(db: AsyncSession, ip: IPAddress, subnet: Subnet) -> bool:
+async def _clear_ip_dns_zone(db: AsyncSession, ip: IPAddress, subnet: Subnet, *, user: Any) -> bool:
     """Remove an address's DNS presence: the operator picked "None" as its zone.
 
     The one clear path, shared by single Edit and Bulk edit (#2172) so the two
-    cannot diverge. It deletes every auto-generated record the row owns — the
-    forward A/AAAA in its zone and in any extra zone, the PTR, and its aliases
-    (#2084) — queueing a delete op for each zone IPAM authors. It then nulls
-    ``forward_zone_id`` and empties ``extra_zone_ids``: with either left set,
+    cannot diverge. It deletes the forward A/AAAA in its zone and in any extra
+    zone and the PTR, queueing a delete op for each zone IPAM authors. The
+    aliases are withdrawn, not deleted (#6880): publishing the address again
+    brings them back, and one already waiting on an orphan or a cleared name
+    now waits for the zone. It then
+    nulls ``forward_zone_id`` and empties ``extra_zone_ids``: with either left set,
     the next Sync DNS (and the scheduled auto-sync) lists the record missing
     there and publishes it again, as does a later unrelated edit. A subnet
     that has a forward zone of its own still claims the host: the address
@@ -12508,10 +12646,17 @@ async def _clear_ip_dns_zone(db: AsyncSession, ip: IPAddress, subnet: Subnet) ->
 
     Returns whether any record was removed.
     """
+    from app.services.lock_order import lock_zones_for_sync  # noqa: PLC0415
+
+    # All of the address's zones in id order, before the first is written.
+    await lock_zones_for_sync(db, ip, subnet, action="delete")
+    batch_id = zone_none_alias_batch_id(ip.id)
+    withdrawn = await _withdraw_aliases(db, user, ip, batch_id=batch_id)
+    await _rebatch_aliases(db, ip.id, orphan_alias_batch_id(ip.id), deletion_batch_id=batch_id)
     removed = await _sync_dns_record(db, ip, subnet, action="delete")
     ip.forward_zone_id = None
     ip.extra_zone_ids = []
-    return removed
+    return removed or withdrawn > 0
 
 
 @router.put("/addresses/{address_id}", response_model=IPAddressResponse)
@@ -12564,6 +12709,7 @@ async def update_address(
     old_status = ip.status
     was = address_state(ip)
     old_reserved_until = ip.reserved_until
+    was_out_of_dns = ip.forward_zone_id is None and not ip.extra_zone_ids
 
     # Collision check — only on fields the client actually touched. We use
     # ``exclude_unset`` rather than value-equality so an unchanged field
@@ -12769,7 +12915,14 @@ async def update_address(
     # #6028 — naming an address again brings back what clearing its name
     # withdrew.
     named_again = "hostname" in changes and not old["hostname"] and bool(ip.hostname)
-    if subnet and ip.status != "orphan" and (old_status == "orphan" or named_again):
+    # Not with "None" in the same request: they wait for a zone (#6880).
+    zone_none = "dns_zone_id" in body.model_fields_set and not body.dns_zone_id
+    if (
+        subnet
+        and not zone_none
+        and ip.status != "orphan"
+        and (old_status == "orphan" or named_again)
+    ):
         aliases_back = await _aliases_to_restore(db, ip, subnet, user=current_user)
     # Issue #25 — re-sync when ``extra_zone_ids`` changes too. The
     # sync helper handles fanout + cleanup-on-shrink in one call so a
@@ -12786,6 +12939,24 @@ async def update_address(
     # Operator explicitly chose "None (remove DNS record)" — an empty/null
     # dns_zone_id that was actually sent (vs omitted, which means "keep").
     zone_cleared = dns_zone_explicit and not body.dns_zone_id
+    # #6880 — an edit that publishes the address again brings the waiting
+    # aliases with it (the sync does); a name taken meanwhile is a 409 here,
+    # before anything is written, as on an orphan's Restore.
+    # One already published with an alias left over is not held by it.
+    if (
+        subnet
+        and was_out_of_dns
+        and not zone_cleared
+        and ip.status not in NO_DNS_STATUSES
+        and (dns_zone_explicit or extras_changed or old["hostname"] != ip.hostname)
+    ):
+        await _aliases_to_restore(
+            db,
+            ip,
+            subnet,
+            user=current_user,
+            batch_id=zone_none_alias_batch_id(ip.id),
+        )
     hostname_cleared = "hostname" in changes and not ip.hostname
     # #6621 — a status set to "orphan" here leaves DNS as Delete does.
     orphaning = old_status != "orphan" and ip.status == "orphan"
@@ -12809,7 +12980,7 @@ async def update_address(
             if ip.extra_zone_ids:
                 old["extra_zone_ids"] = list(ip.extra_zone_ids)
                 changes_for_audit["extra_zone_ids"] = []
-            await _clear_ip_dns_zone(db, ip, subnet)
+            await _clear_ip_dns_zone(db, ip, subnet, user=current_user)
         else:
             # #6028 — the aliases go to the Trash, not away for good: naming
             # the address again brings them back under the new name.
@@ -12935,6 +13106,8 @@ class AliasResponse(BaseModel):
     value: str
     zone_id: uuid.UUID
     fqdn: str
+    # #6880 — stored but not served: the address has no DNS zone yet.
+    waiting: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -12975,7 +13148,7 @@ async def add_alias(
     current_user: CurrentUser,
     db: DB,
     response: Response,
-) -> DNSRecord:
+) -> DNSRecord | AliasResponse:
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=404, detail="IP address not found")
@@ -13004,10 +13177,26 @@ async def add_alias(
         )
     if ip.hostname:
         await _assert_alias_names_fit(db, [body], zone_id)
+    # #6880 — out of DNS, the alias waits for a zone, beside those already there.
+    waiting = await _waits_for_a_zone(db, ip)
+    queued: list[DNSRecord] = []
+    if waiting:
+        res = await db.execute(
+            select(DNSRecord)
+            .where(
+                DNSRecord.ip_address_id == ip.id,
+                DNSRecord.ip_alias.is_(True),
+                DNSRecord.zone_id == zone_id,
+                DNSRecord.deleted_at.is_not(None),
+                DNSRecord.deletion_batch_id == zone_none_alias_batch_id(ip.id),
+            )
+            .execution_options(include_deleted=True)
+        )
+        queued = list(res.scalars().all())
     await _assert_alias_cname_rules(
         db,
         subnet,
-        [body],
+        [*queued, body],
         hostname=ip.hostname,
         address=ip.address,
         zone_id=zone_id,
@@ -13027,15 +13216,28 @@ async def add_alias(
     if existing is not None and _is_own_alias(existing, ip.id):
         response.status_code = status.HTTP_200_OK
         return existing
-    await _create_alias_records(db, ip, subnet, [body], zone_id=zone_id, user=current_user)
+    for held in queued:
+        if held.name.lower() == body.name.lower() and held.record_type == written_type:
+            response.status_code = status.HTTP_200_OK
+            return AliasResponse.model_validate(held).model_copy(update={"waiting": True})
+    await _create_alias_records(
+        db, ip, subnet, [body], zone_id=zone_id, user=current_user, waiting=waiting
+    )
     res = await db.execute(
-        select(DNSRecord).where(
+        select(DNSRecord)
+        .where(
             DNSRecord.zone_id == zone_id,
             DNSRecord.name == body.name,
             DNSRecord.record_type == written_type,
             DNSRecord.ip_address_id == ip.id,
             DNSRecord.ip_alias.is_(True),
+            (
+                DNSRecord.deletion_batch_id == zone_none_alias_batch_id(ip.id)
+                if waiting
+                else DNSRecord.deleted_at.is_(None)
+            ),
         )
+        .execution_options(include_deleted=True)
     )
     rec = res.scalar_one_or_none()
     if rec is None:
@@ -13052,12 +13254,13 @@ async def add_alias(
                 "record_type": rec.record_type,
                 "value": rec.value,
                 "alias_of": str(ip.id),
+                **({"waiting": True} if waiting else {}),
             },
         )
     )
+    created = AliasResponse.model_validate(rec).model_copy(update={"waiting": waiting})
     await db.commit()
-    await db.refresh(rec)
-    return rec
+    return created
 
 
 @router.delete(
@@ -15503,7 +15706,7 @@ async def bulk_edit_addresses(
                         # ``zone_id=None`` would resolve a zone instead, moving
                         # the records into the subnet's zone or re-publishing
                         # them where they are.
-                        if await _clear_ip_dns_zone(db, ip, subnet):
+                        if await _clear_ip_dns_zone(db, ip, subnet, user=current_user):
                             dns_cleared.append(ip.id)
                     elif (
                         old_status == "available"

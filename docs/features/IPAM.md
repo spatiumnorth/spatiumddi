@@ -2016,6 +2016,34 @@ name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
 the name given up. Naming the address in Edit IP is the way back, and answers
 409 itself when another record has taken an alias's name meanwhile.
 
+### DNS Zone "None" (#6880, #6528, #6879)
+
+Choosing **None** as an address's DNS zone, in Edit IP or Bulk edit, takes its
+A / AAAA and PTR out of DNS, and the address keeps no DNS name: the list, search,
+exports and the Ansible inventory show the bare hostname, as for an address
+allocated with None. Its aliases are **withdrawn, as Mark as Orphan withdraws
+them**: audited, held under a batch of their own, not listed in Trash, and left
+alone by the retention purge. They are published again by themselves when the
+address is published again (a zone chosen in Edit IP or Bulk edit, or a sync
+that publishes its name, such as Sync DNS or auto-sync in a subnet that has a
+zone). Purging or permanently deleting the address deletes them for good, and
+deleting its DHCP reservation sends them to Trash as it does its other aliases.
+Restoring an orphan that stood at None leaves them waiting.
+
+An alias added while the address is out of DNS waits with them: the API answers
+201 with `waiting: true`, and it is neither served nor listed until then.
+
+If another record has taken an alias's name meanwhile, choosing the zone in Edit
+IP is a 409 naming it. A bulk edit or a sync publishes the address and the other
+aliases and leaves that one waiting; it then shows in Trash, where it can be
+deleted, or restored once the name is free. An alias whose zone is neither one
+the address is published to nor one of the subnet's comes back only if whoever
+publishes the address may write that zone.
+
+`dns_zone_id: ""` on an address create or Next available cannot be combined with
+`extra_zone_ids` or `aliases` (422), and an update cannot add an extra zone
+beside it.
+
 **An address cannot be named after a CNAME** (#1441, #6090), its own alias or
 anyone else's: a name that holds a CNAME holds nothing else. Creating an
 address, Next available, Edit IP, and creating, renaming or moving a DHCP
