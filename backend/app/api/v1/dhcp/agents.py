@@ -1474,10 +1474,10 @@ async def agent_heartbeat(
     server.agent_last_seen = now
     server.last_health_check_at = now
     server.status = "active"
-    if not displaced:
-        await _apply_heartbeat_reports(request, body, db, server)
     # #6295 — whichever process sends it: the agent drops the report once this
     # request is answered, and the repair happened on this server's volume.
+    # Staged before the reports, whose first query writes the server row: the
+    # audit-chain lock comes before that row, as in every DHCP change (#6717).
     for repair in body.lease_repairs:
         logger.warning(
             "dhcp_lease_file_repaired",
@@ -1493,6 +1493,8 @@ async def agent_heartbeat(
             resource_display=server.name,
             new_value=repair.model_dump(mode="json"),
         )
+    if not displaced:
+        await _apply_heartbeat_reports(request, body, db, server)
 
     # A server waiting for approval was handed no op to acknowledge.
     for ack in body.ops_ack if server.agent_approved else []:

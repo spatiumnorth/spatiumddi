@@ -12,7 +12,11 @@ different orders deadlock. This records, per transaction, every:
   UPDATE``) after the transaction locked an ``ip_address`` row: the
   subnet-delete and lease-pull cycles of #3617;
 * zone pre-lock (``lock_zone_rows``) taken after the audit-chain lock, which
-  the #3503 guard cannot see because it watches writes only.
+  the #3503 guard cannot see because it watches writes only;
+* mark of the DHCP bundles, which locks every agent server's ``dhcp_server``
+  row lowest id first (``agent_bundle._lock_agent_rows``), by a transaction
+  that has written one of those rows already: the cycle of #6717. Seen on the
+  connection, because the mark runs below the session.
 
 ``conftest`` fails the test that made one, so a new path cannot reintroduce
 the order unseen. A row inserted by the transaction is held from then on but
@@ -33,13 +37,15 @@ from __future__ import annotations
 
 import itertools
 import random
+import re
 import uuid
 from typing import Any
 
-from sqlalchemy import Delete, Select, Update, event
+from sqlalchemy import Connection, Delete, Engine, Select, Update, event, inspect
 from sqlalchemy.orm import Session, SessionTransaction
 
-from app.models.dhcp import DHCPLease
+from app.drivers.dhcp import is_agentless
+from app.models.dhcp import DHCPLease, DHCPServer
 from app.models.dns import DNSZone
 from app.models.ipam import IPAddress
 from tests._audit_lock_order_guard import _LOCKED as _AUDIT_LOCKED
@@ -49,6 +55,14 @@ _ZONES = "_row_lock_guard_zones"
 _OWN_ZONES = "_row_lock_guard_own_zones"
 _LEASES = "_row_lock_guard_leases"
 _MIRROR = "_row_lock_guard_mirror"
+
+# In ``Connection.info``: the agent servers' rows this transaction has written,
+# and whether it has locked them all.
+_SERVERS = "_row_lock_guard_dhcp_servers"
+_ALL_SERVERS = "_row_lock_guard_dhcp_servers_all"
+_ALL_SERVERS_SQL = re.compile(
+    r"^SELECT dhcp_server\.id\s.*ORDER BY dhcp_server\.id FOR NO KEY UPDATE$", re.DOTALL
+)
 
 _ZONE, _LEASE, _MIRROR_TABLE = "dns_zone", "dhcp_lease", "ip_address"
 _TABLES = {DNSZone: _ZONE, DHCPLease: _LEASE, IPAddress: _MIRROR_TABLE}
@@ -72,7 +86,7 @@ def _next_zone_id() -> uuid.UUID:
     return uuid.UUID(int=_ZONE_ID_HIGH | next(_zone_counter))
 
 
-def _record(session: Session, what: str, *, zone_order: bool = False) -> None:
+def _record(session: Session | None, what: str, *, zone_order: bool = False) -> None:
     frames = _caller_frames()
     if not any(f.filename.startswith(_OWN_DIRS[0]) for f in frames):
         return  # a test arranging its own data, not an app path
@@ -148,6 +162,40 @@ def _after_flush(session: Session, _ctx: Any) -> None:
     for obj in session.new:
         if isinstance(obj, DHCPLease):
             session.info.setdefault(_LEASES, set()).add(obj.id)
+    servers = {
+        str(o.id)
+        for o in (*session.dirty, *session.deleted)
+        if isinstance(o, DHCPServer) and _agents_row(o) and _modified(session, o)
+    }
+    if servers:
+        session.connection().info.setdefault(_SERVERS, set()).update(servers)
+
+
+def _agents_row(server: DHCPServer) -> bool:
+    """Whether the others' marks lock this row. They see the driver it had
+    before this transaction, whatever this one sets."""
+    was = inspect(server).attrs["driver"].history
+    return not is_agentless(next(iter(was.deleted or was.unchanged or was.added), server.driver))
+
+
+def _before_cursor_execute(conn: Connection, _cursor: Any, statement: str, *_rest: Any) -> None:
+    if not _ALL_SERVERS_SQL.match(statement):
+        return
+    held = conn.info.get(_SERVERS)
+    if held and not conn.info.get(_ALL_SERVERS):
+        _record(
+            None,
+            f"every agent's dhcp_server row locked, lowest id first, after this "
+            f"transaction wrote {sorted(held)}",
+        )
+    conn.info[_ALL_SERVERS] = True
+
+
+def _after_connection_transaction(conn: Connection) -> None:
+    if conn.invalidated:  # lost with its ``info``, and asking for that raises
+        return
+    conn.info.pop(_SERVERS, None)
+    conn.info.pop(_ALL_SERVERS, None)
 
 
 def _locked_table(stmt: Select[Any]) -> tuple[Any, str] | None:
@@ -229,3 +277,6 @@ def install() -> None:
     event.listen(Session, "after_flush", _after_flush)
     event.listen(Session, "do_orm_execute", _do_orm_execute)
     event.listen(Session, "after_transaction_end", _after_transaction_end)
+    event.listen(Engine, "before_cursor_execute", _before_cursor_execute)
+    event.listen(Engine, "commit", _after_connection_transaction)
+    event.listen(Engine, "rollback", _after_connection_transaction)
