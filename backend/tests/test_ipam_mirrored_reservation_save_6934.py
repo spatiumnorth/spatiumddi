@@ -421,3 +421,47 @@ async def test_a_new_reservation_never_gets_the_mirrors_description(
 
     assert await saved({"tags": {"rack": "b4"}}) == ""
     assert await saved({"description": "by the door"}) == "by the door"
+
+
+@pytest.mark.asyncio
+async def test_importing_an_older_export_twice_keeps_the_reservation(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The engine's text in the file is a minute old, and after the first
+    import the row no longer reads what the file says."""
+    rig = await _rig(client, db_session)
+    csv = f"address,hostname,status,description\n{A},c0,docker-container,x (Up 1 minute)\n"
+    for _ in range(2):
+        r = await client.post(
+            "/api/v1/ipam/import/addresses/commit",
+            headers=rig.h,
+            files={"file": ("a.csv", csv.encode(), "text/csv")},
+            data={"subnet_id": str(rig.subnet_id), "strategy": "overwrite"},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["updated"] == 1, r.text
+        assert "was not applied" in " ".join(r.json()["dhcp_warnings"])
+        db_session.expire_all()
+        await rig.assert_reserved()
+        (st,) = await rig.statics()
+        assert st.description == ""
+
+
+@pytest.mark.parametrize("change", [{"description": "mine"}, {"tags": {"a": "b"}}])
+@pytest.mark.asyncio
+async def test_bulk_edit_says_why_a_reservation_did_not_take_the_text(
+    client: AsyncClient, db_session: AsyncSession, change: dict[str, object]
+) -> None:
+    rig = await _rig(client, db_session)
+    headers = await _user(rig.db, _IPAM_ONLY)
+    row_id = (await rig.row()).id
+    r = await client.post(
+        "/api/v1/ipam/addresses/bulk-edit",
+        headers=headers,
+        json={"ip_ids": [str(row_id)], "changes": change},
+    )
+    assert r.status_code == 200, r.text
+    refused = [w for w in r.json()["warnings"] if "permission" in w and A in w]
+    assert len(refused) == (1 if "description" in change else 0), r.text
+    (st,) = await rig.statics()
+    assert st.description == ""
