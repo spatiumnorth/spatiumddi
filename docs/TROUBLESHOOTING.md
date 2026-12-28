@@ -1101,11 +1101,19 @@ kubectl -n spatium delete pod $N
 With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). No background
 job runs, and `/health/ready` names `redis`.
 
-A copy that starts asks the Sentinels which one is the master. When they name the copy itself,
-and its volume is empty, it waits in `Init:0/1` (#6861). It never starts as the master while a
-copy with data answers, because the others would copy its nothing. Most of the time the
-Sentinels choose another master within seconds. When they do not, the copy asks them to after
-ten seconds. Its log says what it waits for, and what the others have:
+A copy that starts asks the Sentinels which one is the master. Two kinds of copies wait then, in
+`Init:0/1`:
+
+- One that the Sentinels name as the master, on an empty volume (#6861). It never starts as the
+  master while a copy with data answers, because the others would copy its nothing.
+- One that finds the master silent (#6858). With data it waits for a minute at most, and with an
+  empty volume as long as a copy with data answers.
+
+Most of the time the Sentinels choose another master within seconds. When they do not, the copy
+that waits asks them to: after ten seconds if it is the one that they name, and after 40 if it is
+another one. After a power cut from which the node of `redis-0` does not come back, the other two
+have a master about two minutes after they started. The log of a copy that waits says what for,
+and what the others have:
 
 ```bash
 kubectl -n spatium logs spatium-control-spatiumddi-redis-2 -c render-config

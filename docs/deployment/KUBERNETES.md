@@ -1355,8 +1355,14 @@ sentinels which pod is the master and replicates from it (or starts as master
 when they name the pod itself); only when no sentinel answers, the whole set
 starting cold, does pod-0 start as master with the rest replicating from it.
 A pod on a new, empty volume does not become the master while another copy has
-data. It stays in `Init` until one of those is the master (#6861). If it
-stays in `Init` for minutes, see
+data. It stays in `Init` until one of those is the master (#6861). While the
+sentinels name a master that does not answer, a pod waits too: for a minute, and
+with an empty volume as long as another copy has data. Once that master has been
+gone for 30 seconds and twice `redis.sentinel.downAfterMs` (40 s together), the
+pod asks the sentinels for another one (#6858). When all pods start at once, as
+after a power cut, `redis-0` is the master. If it does not come, the others
+choose another one, about two minutes after they started. If a pod stays in
+`Init` for longer than that, see
 [Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
 The sentinels elect a new master and fail over automatically. The api / worker / beat pick up a `sentinel://` URL and resolve
 the live master through the sentinels — no static master Service needed.

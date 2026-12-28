@@ -28,7 +28,9 @@
 # replicas. A fixed pod-0-is-master rule on every start turned a
 # re-created master pod into a replica of its own replica (#1442).
 # A pod with an empty volume does not start as master while another
-# one has data: it waits until that one is the master (#6861).
+# one has data: it waits until that one is the master (#6861). When
+# the master does not answer it waits too, and after 40 s it asks the
+# sentinels for another one (#6858).
 #
 # Config is rendered by the init container from a ConfigMap template +
 # the password env (so the secret never lands in the ConfigMap).
@@ -225,7 +227,25 @@ spec:
           # Sentinel needs a brief delay so the local redis-server is
           # up + (for replicas) has begun syncing before sentinel
           # starts monitoring; otherwise the first probe flaps.
-          command: ["sh", "-c", "sleep 5 && exec redis-sentinel /data/sentinel.conf"]
+          # render-config leaves sentinel.copies when the pod starts without
+          # an answer from the master: after a power cut, for instance. This
+          # sentinel knows no copy that it could choose then (#6858). For
+          # 40 s it runs like that all the same, because redis-0 may only
+          # need longer, and hears from it that it is the master. A sentinel
+          # that has a master writes the copies into its file. When there
+          # are none in it by then, it starts again with the names.
+          command:
+            - sh
+            - -c
+            - |
+              sleep 5
+              if [ -s /data/sentinel.copies ]; then
+                timeout 40 redis-sentinel /data/sentinel.conf
+                grep -q known-replica /data/sentinel.conf ||
+                  cat /data/sentinel.copies >> /data/sentinel.conf
+                rm /data/sentinel.copies
+              fi
+              exec redis-sentinel /data/sentinel.conf
           ports:
             - name: sentinel
               containerPort: 26379

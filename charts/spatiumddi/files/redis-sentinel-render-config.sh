@@ -39,17 +39,40 @@
 # the master: by then they give up a try that got no majority, and the next one comes after
 # two minutes.
 #
-# In one more case this pod waits, with its Redis down: it is to be the master, and its
-# volume is empty (#6861). The others would copy that, and the jobs that wait in Redis
-# would be gone from every copy. So it never starts as the master while a copy with data
-# answers. When none does, it starts after REDIS_DISCOVERY_SECONDS, and at once when they
-# all say that they are empty. In every other case it starts as it did before that: at the
-# same time, with the same redis.conf and sentinel.conf.
+# In two more cases this pod waits, with its Redis down. In every other one it starts as
+# it did before them: at the same time, with the same redis.conf and sentinel.conf.
+#
+#   - It is to be the master, and its volume is empty (#6861). The others would copy that,
+#     and the jobs that wait in Redis would be gone from every copy. So it never starts as
+#     the master while a copy with data answers. When none does, it starts after
+#     REDIS_DISCOVERY_SECONDS, and at once when they all say that they are empty.
+#   - Another pod is to be the master, and does not answer (#6858). With data this pod
+#     waits until REDIS_DISCOVERY_SECONDS after its start. With an empty volume it waits as
+#     long as a copy with data answers, and for twice that time when none does.
 #
 # The sentinels that saw the master go choose another one within seconds, when they are a
 # majority. If they are not, they never do, and after a try that failed they wait for two
 # times the failover timeout (120 s). So this pod asks one of them to, once most of the set
-# has been without the master for REDIS_FAILOVER_ASK_SECONDS (10 s).
+# has been without the master for long enough:
+#   - for REDIS_FAILOVER_ASK_SECONDS (10 s) when this pod itself is the master;
+#   - for 30 s and two times down-after when it is another one, which is 40 s with the
+#     values of the chart. A master that has just been restarted can look gone for up to
+#     30 s: its pod needs about ten to start, and the others can try its last address for
+#     15 s and more before they look its name up again. It must not be replaced for that.
+#     And two times down-after is the time in which the sentinels choose by themselves.
+# A real loss of the master can take that long, then, and that is all: nothing starts empty
+# meanwhile.
+#
+# Why this pod does not start there and leave the choice to its own sentinel: a sentinel
+# leaves out a copy that has been without the master for longer than the sentinel has, and
+# ten times down-after more. One that starts 45 s after the master went leaves out every
+# copy that kept running, and chooses this pod, which may be behind, or empty.
+#
+# A sentinel hears of the other copies from the master only. One that starts while there is
+# none knows no copy that it could choose, and two like that had no master for good (#6858):
+# after a power cut from which redis-0 does not come back, for instance. So when this pod
+# starts without an answer from the master, it leaves their names in sentinel.copies. The
+# sentinel container takes them when the master has not come 40 s later either.
 set -eu
 
 TMPL_DIR="${TMPL_DIR:-/tmpl}"
@@ -201,8 +224,23 @@ ask_for_a_failover() {
     done
 }
 
+# The copies that a sentinel can choose from: all but the master, by the names that they
+# announce, which is how Sentinel itself writes them into its file. Never one that is known
+# to be empty: the master may come back with its data. A master that is none of the set (the
+# address of a pod, from a chart before #590) may be any of them: no names then.
+copies_to_choose_from() {
+    peers | grep -qxF "$MASTER" || return 0
+    { peers; if [ "$OWN" = data ]; then echo "$POD_FQDN"; fi; } | while read -r copy; do
+        if [ "$copy" != "$MASTER" ] && ! echo "$OTHERS" | grep -q "^${copy} empty "; then
+            echo "sentinel known-replica ${REDIS_MASTER_SET} ${copy} 6379"
+        fi
+    done
+}
+
 MASTER=""
 HOW="a single replica"
+SILENT=no # does this pod start without an answer from the master?
+OTHERS=""
 if [ "$REPLICAS" -gt 1 ]; then
     begun="$(date +%s)"
     heard="$begun" # when a sentinel last answered
@@ -230,26 +268,46 @@ if [ "$REPLICAS" -gt 1 ]; then
         elif [ $((now - heard)) -ge "$WAIT" ]; then
             MASTER="$ORDINAL_MASTER"
             HOW="no sentinel answered within ${WAIT}s, so the ordinal rule"
+            if [ "$OWN" = data ]; then
+                SILENT=yes
+                break
+            fi
         else
             sleep 2
             continue
         fi
-        if [ "$MASTER" != "$POD_FQDN" ] || [ "$OWN" = data ]; then break; fi
+        if [ "$MASTER" = "$POD_FQDN" ]; then
+            why="it would be the master (${HOW}), but its volume is empty"
+            limit="$WAIT"
+            gone="$ASK_AFTER"
+        else
+            SILENT=no
+            if ! look_at "$MASTER" | grep -q ' ? '; then break; fi
+            SILENT=yes
+            if [ "$OWN" = data ] && [ $((now - begun)) -ge "$WAIT" ]; then
+                HOW="${HOW}; it does not answer"
+                break
+            fi
+            why="${MASTER%%.*} is to be the master (${HOW}), but does not answer"
+            limit=$((WAIT * 2)) # a copy with data may start at the same time as this one
+            gone=$((30 + down_after * 2))
+        fi
         # shellcheck disable=SC2046 # one address each
         OTHERS="$(look_at $(peers))"
         if echo "$OTHERS" | grep -q ' data '; then
             seen="$now"
-            if [ $((now - asked)) -ge "$ASK_AFTER" ] && gone_for "$ASK_AFTER"; then
+            if [ $((now - asked)) -ge "$ASK_AFTER" ] && gone_for "$gone"; then
                 asked="$now"
-                ask_for_a_failover "$ASK_AFTER"
+                ask_for_a_failover "$gone"
             fi
-        elif [ $((now - seen)) -ge "$WAIT" ] || ! echo "$OTHERS" | grep -q ' ? '; then
+        elif [ "$OWN" = empty ] &&
+            { [ $((now - seen)) -ge "$limit" ] || ! echo "$OTHERS" | grep -q ' ? '; }; then
             HOW="${HOW}; its volume is empty, and no other copy says that it has data"
             break
         fi
         if [ $((now - told)) -ge 30 ]; then
             told="$now"
-            say "waits: it would be the master (${HOW}), but its volume is empty. The others:$(
+            say "waits: ${why}. The others:$(
                 echo "$OTHERS" | awk '{ sub(/[.].*/, "", $1); printf "%s %s %s, link %s", s, $1, $2, $3; s = ";" }'
             ). When that lasts: docs/TROUBLESHOOTING.md, \"Redis has no master\""
         fi
@@ -271,6 +329,10 @@ sed -e "s/__PASSWORD__/${ESC}/g" -e "s/__POD_FQDN__/${POD_FQDN}/g" \
 sed -e "s/__PASSWORD__/${ESC}/g" -e "s/__POD_FQDN__/${POD_FQDN}/g" \
     -e "s/__MASTER_HOST__/${MASTER}/g" \
     "$TMPL_DIR/sentinel.conf.tmpl" > "$DATA_DIR/sentinel.conf"
+if [ -e "$DATA_DIR/sentinel.copies" ]; then rm "$DATA_DIR/sentinel.copies"; fi
+if [ "$SILENT" = yes ] && [ "$MASTER" != "$POD_FQDN" ]; then
+    copies_to_choose_from > "$DATA_DIR/sentinel.copies"
+fi
 if [ "$MASTER" = "$POD_FQDN" ]; then
     say "starts as master (${HOW})"
 else
