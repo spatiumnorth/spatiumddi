@@ -36,10 +36,10 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import String, Text, and_, cast, exists, not_, or_, select
+from sqlalchemy import String, Text, and_, cast, exists, func, not_, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -179,6 +179,32 @@ async def _person_set_available(db: AsyncSession, row: IPAddress) -> bool:
     return bool(await db.scalar(select(choice)))
 
 
+async def _locked_by_an_earlier_claim(db: AsyncSession, row: IPAddress) -> bool:
+    """Did an earlier build lock this reservation's row when it claimed it?
+
+    That claim left no trace, so releasing the reservation would leave the row
+    locked and nameless for good. A person's edit has its audit entry, stamped
+    with the start of the transaction that set the lock; the entries that made
+    the reservation (``static_dhcp``) locked nothing.
+    """
+    locked_at = row.user_modified_at
+    if row.status != "static_dhcp" or not row.static_assignment_id or locked_at is None:
+        return False
+    from app.services.dhcp.static_ipam import takeover_record  # noqa: PLC0415
+
+    if await takeover_record(db, row) is not None:
+        return False
+    edited = exists().where(
+        *_audit_of(row),
+        AuditLog.user_id.is_not(None),
+        AuditLog.timestamp.between(
+            locked_at - timedelta(minutes=2), locked_at + timedelta(seconds=5)
+        ),
+        func.coalesce(AuditLog.new_value["status"].astext, "") != "static_dhcp",
+    )
+    return not await db.scalar(select(edited))
+
+
 def _identity(hostname: Any, mac: Any, duid: Any) -> tuple[str, str, str]:
     return str(hostname or "").strip(), norm_mac(str(mac or "")), str(duid or "").lower()
 
@@ -208,7 +234,9 @@ async def _drop_released_identity(db: AsyncSession, row: IPAddress) -> None:
     old, new = last.old_value or {}, last.new_value or {}
     if (old.get("status"), new.get("status")) != ("static_dhcp", "available"):
         return
-    if held != _identity(new.get("hostname"), new.get("mac_address"), new.get("duid")):
+    released = _identity(new.get("hostname"), new.get("mac_address"), new.get("duid"))
+    # An earlier build's entry does not name the DUID.
+    if held != released if "duid" in new else held[:2] != released[:2]:
         return
     from app.services.dns.record_ops import retract_address_dns  # noqa: PLC0415
 
@@ -237,6 +265,9 @@ async def claim_address(
     ours = getattr(row, own_fk) == target_id
     if not ours:
         setattr(row, own_fk, target_id)
+    elif await _locked_by_an_earlier_claim(db, row):
+        row.user_modified_at = None
+        ours = False  # claimed again, on the record this time
     if row.status != "available":
         if not ours and row.status == "static_dhcp" and row.static_assignment_id:
             from app.services.dhcp.static_ipam import (  # noqa: PLC0415

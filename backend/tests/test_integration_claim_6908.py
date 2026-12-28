@@ -615,3 +615,31 @@ async def test_moving_the_integration_to_another_space_keeps_a_tagged_row(
     assert (released.addresses_deleted, released.addresses_unclaimed) == (0, 1)
     row = await rig.read()
     assert row is not None and row.tags == {"rack": "b4"}
+
+
+@pytest.mark.asyncio
+async def test_a_name_left_by_a_deleted_duid_reservation_makes_way(
+    db_session: AsyncSession,
+) -> None:
+    """An earlier build's audit entry of the release names no DUID."""
+    rig = await _rig(db_session, "docker")
+    row_id = await rig.row(hostname="res-ten", duid="00:01:00:01:aa:bb")
+    user, _ = await _admin(db_session)
+    db_session.add(
+        AuditLog(
+            user_id=user.id,
+            user_display_name="Op",
+            auth_source="local",
+            action="update",
+            resource_type="ip_address",
+            resource_id=str(row_id),
+            resource_display=ADDRESS,
+            old_value={"status": "static_dhcp", "hostname": "res-ten", "mac_address": None},
+            new_value={"status": "available", "hostname": "res-ten", "mac_address": None},
+        )
+    )
+    await db_session.commit()
+    await rig.sync()
+    row = await rig.read()
+    assert row is not None
+    assert (row.status, row.hostname, row.duid) == ("docker-container", "web1", None)

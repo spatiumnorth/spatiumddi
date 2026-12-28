@@ -9,6 +9,7 @@ row.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -208,3 +209,53 @@ async def test_a_reservation_before_its_host_leaves_an_empty_row_to_the_mirror(
     assert row.status == "docker-container" and row.hostname and row.user_modified_at is None
     await _sync(db_session, r, [])
     assert await _row(db_session, r, ADDRS[0]) is None
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["claimed", "edited"])
+@pytest.mark.asyncio
+async def test_an_earlier_builds_claim_of_a_reserved_row_is_mended(
+    client: AsyncClient, db_session: AsyncSession, edited: bool
+) -> None:
+    """That build locked the row and left no record of it. A person's own edit
+    is told by its audit entry, and its lock stays."""
+    r, static_id = await _reserved_first(client, db_session)
+    await _as_an_earlier_build_left_it(db_session, r, static_id)
+    row = await _mirrored(db_session, r)
+    if edited:
+        resp = await client.put(
+            f"/api/v1/ipam/addresses/{row.id}", json={"hostname": "desk"}, headers=r.headers
+        )
+        assert resp.status_code == 200, resp.text
+        static = await db_session.get(DHCPStaticAssignment, uuid.UUID(static_id))
+        assert static is not None
+        static.ipam_metadata_snapshot = None
+    else:
+        # The claim came some time after the reservation was made.
+        row.user_modified_at = datetime.now(UTC) + timedelta(hours=1)
+    await db_session.commit()
+    locked_at = (await _mirrored(db_session, r)).user_modified_at
+
+    await _sync(db_session, r)
+    if edited:
+        assert (await _mirrored(db_session, r)).user_modified_at == locked_at
+        return
+    await _release(client, r, static_id)
+    await _sync(db_session, r)
+    row = await _mirrored(db_session, r)
+    assert row.status == "docker-container" and row.hostname and row.user_modified_at is None
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
+
+
+@pytest.mark.asyncio
+async def test_releasing_a_reservation_never_frees_a_discovered_address(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The discovery sweep saw a host there; no integration owns the row."""
+    r = await _rig(db_session)
+    await _sync(db_session, r, [])
+    db_session.add(IPAddress(subnet_id=r.subnet_id, address=ADDRS[0], status="discovered"))
+    await db_session.commit()
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    await _release(client, r, static_id)
+    assert (await _mirrored(db_session, r)).status == "discovered"
