@@ -749,6 +749,24 @@ the reference topologies are in
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
+  - **Two copies on one node (#6719).** A node runs one copy, and a copy's
+    volume stays on its node. After a **Replace** the lost member's copy
+    waits for a node without one. A live member that reboots before the
+    replacement is in is that for a few seconds: the volumes of two copies
+    were on it then, and one of the two waited for good. Now such a copy
+    gets another node as soon as one without a copy has been Ready for a
+    minute: its volume claim is deleted, it gets a new one there, and it
+    fetches the data from the master
+    (`supervisor.redis.waiting_copy_gets_a_free_node`). Never the first copy,
+    and only when most Sentinels of the copies that run name one of these as
+    the master. The copy that waits may have been it, and would start as an
+    empty one. Until the others have chosen, its volume stays
+    (`supervisor.redis.no_master_yet`, and
+    `supervisor.redis.no_master_chosen` after 10 minutes, when a person has
+    to look). Each control-plane member's
+    supervisor looks for this in its main loop, because the control plane
+    may not answer without Redis. By hand:
+    [Troubleshooting](../TROUBLESHOOTING.md#redis-stays-at-two-of-three-copies-after-a-replace).
 - **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
   speaker, `frrk8s.external=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
