@@ -293,13 +293,18 @@ def _content(own_fk: str) -> Any:
 
 def kept_content(own_fk: str) -> Any:
     """SQL: a row claimed with content on it (:func:`_note_content`) that still
-    carries some. It outlives its source."""
-    adopted = exists().where(
+    carries some. It outlives its source.
+
+    So does a row with content and no audit row at all. No mirror writes such
+    content, and a person's edit is audited, so its history is lost (a restore
+    without the audit log) and nothing says any more whose row it was.
+    """
+    history = (
         AuditLog.resource_type == "ip_address",
         AuditLog.resource_id == cast(IPAddress.id, String),
-        AuditLog.new_value.has_key(_ADOPTED),
     )
-    return and_(_content(own_fk), adopted)
+    adopted = exists().where(*history, AuditLog.new_value.has_key(_ADOPTED))
+    return and_(_content(own_fk), or_(adopted, ~exists().where(*history)))
 
 
 async def release_vanished(

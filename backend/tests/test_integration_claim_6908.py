@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
@@ -450,10 +450,38 @@ async def test_a_tag_put_on_a_mirrored_row_keeps_nothing(db_session: AsyncSessio
     row = await rig.read()
     assert row is not None
     row.tags = {"team": "billing"}
+    # As every route that writes a tag does.
+    db_session.add(
+        AuditLog(
+            user_display_name="admin",
+            auth_source="local",
+            action="update",
+            resource_type="ip_address",
+            resource_id=str(row.id),
+            resource_display=str(row.address),
+            new_value={"tags": {"team": "billing"}},
+            result="success",
+        )
+    )
     await db_session.commit()
 
     await rig.sync(up=False)
     assert await rig.read() is None
+
+
+@pytest.mark.asyncio
+async def test_a_tagged_row_whose_audit_log_is_lost_is_kept(db_session: AsyncSession) -> None:
+    """After a restore without the audit log nothing says whose row it was."""
+    rig = await _rig(db_session, "docker")
+    await rig.row(tags={"rack": "b4"})
+    await rig.sync()
+    await db_session.execute(text("TRUNCATE audit_log CASCADE"))
+    await db_session.commit()
+
+    await rig.sync(up=False)
+    row = await rig.read()
+    assert row is not None and row.tags == {"rack": "b4"}
+    assert row.status == "available"
 
 
 @pytest.mark.asyncio
