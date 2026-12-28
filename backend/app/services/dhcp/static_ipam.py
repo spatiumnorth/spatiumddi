@@ -102,6 +102,7 @@ from app.services.ipam.subnet_placeholders import (
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import lock_zones_for_addresses
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -3212,7 +3213,7 @@ async def sync_static_for_ipam_row(
     # loading that user.
     acting_user = user
     if acting_user is None and created_by_user_id is not None:
-        acting_user = await db.get(User, created_by_user_id)
+        acting_user = await load_user_with_grants(db, created_by_user_id)
     elif acting_user is not None and created_by_user_id is None:
         created_by_user_id = acting_user.id
 
