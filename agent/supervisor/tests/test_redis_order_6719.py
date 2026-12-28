@@ -764,7 +764,10 @@ def test_no_master_is_said_after_ten_minutes_of_that(cluster: Cluster, new: str)
         (f"*2\r\n$9\r\n{_address(1)}\r\n$4\r\n6379\r\n", f"{REDIS}-1"),
         ("*2\r\n$9\r\n10.42.0.7\r\n$4\r\n6379\r\n", "10"),
         ("*-1\r\n", "*-1"),
-        ("-NOAUTH Authentication required.\r\n", "-NOAUTH Authentication required."),
+        (
+            "-NOAUTH Authentication required.\r\n",
+            "-NOAUTH Authentication required. (the pod names no Secret)",
+        ),
         ("", "no answer"),
         (None, "timed out"),
     ],

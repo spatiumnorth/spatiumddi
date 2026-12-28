@@ -749,6 +749,41 @@ the reference topologies are in
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
+  - **A password (#6907).** Redis has none unless you set one. Add `auth` to
+    the `redis` block that is already in the `spatium-control`
+    HelmChartConfig (`kubectl -n kube-system edit helmchartconfig
+    spatium-control`):
+
+    ```yaml
+        redis:
+          auth:
+            enabled: true
+            # existingSecret: my-redis    # your own: make it first, in the
+            #                             # namespace spatium, key redis-password
+    ```
+
+    Redis, the api, the worker and beat restart with it, one pod after the
+    other, and keep their data. That takes about four minutes on three nodes.
+    For two of them some api pods cannot use Redis yet, and `/health/ready`
+    names it.
+
+    Then look at the copies. One of them can be left behind (#7110): it
+    follows the other copy instead of the master, and no Sentinel knows it.
+
+    ```bash
+    for i in 0 1 2; do
+      kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c redis -- \
+        redis-cli -a <password> info replication |
+        grep -E '^(role|master_host|connected_slaves):'
+    done
+    ```
+
+    All is well when the master has `connected_slaves:2`. If not, delete the
+    pod of the copy whose `master_host` is not the master. The new one asks
+    for the master and follows it.
+
+    The supervisor may read the Secret that has it, because the Sentinels
+    want the password too when it asks them for the master (below).
   - **Two copies on one node (#6719).** A node runs one copy, and a copy's
     volume stays on its node. After a **Replace** the lost member's copy
     waits for a node without one. A live member that reboots before the

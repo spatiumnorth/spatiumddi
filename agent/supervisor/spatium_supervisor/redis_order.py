@@ -39,12 +39,18 @@ that does not run.
 * Only while the copies before it are Ready. Else the StatefulSet would not make it
   again. So one at a time, and never the first copy, which the step above looks after.
 
+#6907: with a password on Redis its Sentinels want it too. The copy's own pod names the
+Secret that has it, and the control plane's chart lets the supervisor read that one. When
+it can not, or a Sentinel refuses it, nobody has said that there is no master, so the log
+says just that.
+
 It runs from the main loop, not from a heartbeat's answer, because the control
 plane may not answer without Redis.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import socket
 from datetime import UTC, datetime
@@ -214,14 +220,51 @@ def copy_without_a_node(pods: list[dict], now: datetime) -> _Moves | None:
     return None
 
 
+def _password(pod: dict) -> tuple[bytes, str]:
+    """The password that this copy started with, and what is wrong when its Sentinel refuses
+    us all the same. Empty when the pod names no Secret, or that can not be read."""
+    refs = [
+        (env.get("valueFrom") or {}).get("secretKeyRef")
+        for container in (pod.get("spec") or {}).get("initContainers") or []
+        for env in container.get("env") or []
+        if env.get("name") == "REDIS_PASSWORD"
+    ]
+    if not refs or not refs[0]:
+        return b"", "the pod names no Secret"
+    name, key = refs[0]["name"], refs[0]["key"]
+    status, body = k8s_api._request("GET", f"{_NAMESPACE}/secrets/{quote(name)}")
+    if status == 403:
+        return b"", f"the supervisor may not read the Secret {name}"
+    if status == 404:
+        return b"", f"there is no Secret {name}"
+    if status != 200:
+        # Never the answer itself: it may have the password in it.
+        raise RuntimeError(f"Secret {name}: kubeapi status {status}")
+    password = base64.b64decode((json.loads(body).get("data") or {}).get(key) or "")
+    if not password:
+        return b"", f"the Secret {name} has no {key}"
+    return password, f"the Secret {name} has another password"
+
+
 def _sentinel_says(pod: dict) -> str:
-    """The copy that the Sentinel beside this one names as the master, or why it names none."""
+    """The copy that the Sentinel beside this one names as the master, or why it names none.
+    One that refuses to say so answers with an error, which starts with a "-"."""
+    password, wrong = _password(pod)
+    question = b"SENTINEL GET-MASTER-ADDR-BY-NAME mymaster\r\n"
+    if password:
+        question = b"*2\r\n$4\r\nAUTH\r\n$%d\r\n%b\r\n%b" % (len(password), password, question)
     address = (pod["status"].get("podIP"), SENTINEL_PORT)
     try:
         with socket.create_connection(address, timeout=ASKS_S) as sentinel:
-            sentinel.sendall(b"SENTINEL GET-MASTER-ADDR-BY-NAME mymaster\r\n")
+            sentinel.sendall(question)
             with sentinel.makefile(encoding="utf-8", errors="replace") as answer:
+                if password:
+                    # Whatever it says to that: one that has no password (before #2873)
+                    # answers with an error, and then the question all the same.
+                    answer.readline()
                 kind = answer.readline().strip()
+                if kind.startswith("-NOAUTH"):
+                    return f"{kind} ({wrong})"
                 if kind != "*2":
                     return kind or "no answer"
                 answer.readline()  # how long the name is
@@ -239,7 +282,9 @@ def _without_a_master(copies: list[dict]) -> dict[str, str]:
 
 
 def _waits_for_a_master(log: Any, moves: _Moves, said: dict[str, str], now: datetime) -> str:
-    """Logged when it starts, and again when it has lasted for long. Which of the two it is."""
+    """What it waits for. Logged when it starts and when it has lasted for long, and while a
+    Sentinel refuses to say who the master is, once for each new answer."""
+    refused = any(answer.startswith("-") for answer in said.values())
     long = _has_been(moves.copy, "PodScheduled", "False", now, NO_MASTER_S) and all(
         _has_been(pod, "Ready", "True", now, NO_MASTER_S) for pod in moves.others
     )
@@ -252,10 +297,16 @@ def _waits_for_a_master(log: Any, moves: _Moves, said: dict[str, str], now: date
             "supervisor.redis.no_master_chosen",
             "the other copies have chosen no master in 10 minutes: see docs/TROUBLESHOOTING.md",
         )
-    if event != _failure_logged:
-        write = log.error if long else log.warning
+    if refused:
+        event, reason = (
+            "supervisor.redis.sentinels_refuse",
+            "the master is not known, so this copy keeps its volume: see docs/TROUBLESHOOTING.md",
+        )
+    waits_for = f"{event} {said}" if refused else event
+    if waits_for != _failure_logged:
+        write = log.error if long or refused else log.warning
         write(event, copy=moves.copy["metadata"]["name"], sentinels=said, reason=reason)
-    return event
+    return waits_for
 
 
 def _move(log: Any, moves: _Moves, now: datetime) -> str:

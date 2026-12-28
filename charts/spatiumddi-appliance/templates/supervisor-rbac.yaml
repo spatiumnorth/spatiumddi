@@ -13,6 +13,10 @@
        * Read/list nodes for cluster-level introspection (capabilities
          reporting).
 
+       One right is not here: ``get`` on the Secret with the password of
+       Redis, when it has one. Only the control plane's chart knows its
+       name (spatiumddi, redis-supervisor-rbac.yaml, #6907).
+
        Phase 3 default: enabled when ``supervisor.enabled`` is true.
        Phase 1+2 left supervisor.enabled=false, so this whole block
        is dormant until the operator opts in. */}}
