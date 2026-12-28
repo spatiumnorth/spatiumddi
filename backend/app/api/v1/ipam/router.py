@@ -10,7 +10,7 @@ import re
 import secrets
 import string
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal, NamedTuple, cast
 
@@ -1790,6 +1790,44 @@ def _refuse_tenant_aliases(db: AsyncSession, aliases: list[Any]) -> None:
     (``tenant_policy``), so an address create or Next available may not carry
     any either."""
     if aliases and session_scope(db) is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_REFUSED_DETAIL)
+
+
+# Body fields that name an object of a list shared by the whole install, whose
+# own routes are refused to tenant users.
+_TENANT_SHARED_REF_FIELDS = (
+    "vlan_ref_id",
+    "vrf_id",
+    "asn_id",
+    "customer_id",
+    "site_id",
+    "owner_user_id",
+)
+
+
+def _refuse_tenant_shared_refs(db: AsyncSession, body: BaseModel, row: Any = None) -> None:
+    """A tenant user does not point an IPAM row at a VLAN, VRF, ASN, customer,
+    site or owner (#6531). As with the DNS / DHCP columns, the value ``row``
+    already holds may be sent back, and the field may be cleared."""
+    if session_scope(db) is None:
+        return
+    for field in _TENANT_SHARED_REF_FIELDS:
+        value = getattr(body, field, None)
+        if value is not None and (row is None or getattr(row, field) != value):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "A tenant user cannot assign VLANs, VRFs, ASNs, customers, sites or "
+                    "owners to IPAM rows (they are shared across tenants)"
+                ),
+            )
+
+
+def _refuse_tenant_template(db: AsyncSession, template_id: uuid.UUID | None) -> None:
+    """The template catalogue is shared by the whole install and a tenant user
+    is refused its routes (``tenant_policy``), so a create may not apply one
+    either (#6529)."""
+    if template_id is not None and session_scope(db) is not None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=TENANT_REFUSED_DETAIL)
 
 
@@ -6418,6 +6456,7 @@ async def list_spaces(
 @router.post("/spaces", response_model=IPSpaceResponse, status_code=status.HTTP_201_CREATED)
 async def create_space(body: IPSpaceCreate, current_user: CurrentUser, db: DB) -> IPSpace:
     _require_type_write(current_user, "ip_space")
+    _refuse_tenant_shared_refs(db, body)
     # A space's zone binding is inherited by every subnet under it, so a
     # zone it names must be one the token holds a grant on.
     await _enforce_zone_token_scope(
@@ -6501,6 +6540,7 @@ async def update_space(
     space = await db.get(IPSpace, space_id)
     if space is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
+    _refuse_tenant_shared_refs(db, body, space)
     _assert_scoped_item_bindings(
         current_user,
         "ip_space",
@@ -6801,6 +6841,8 @@ async def list_blocks(
 @router.post("/blocks", response_model=IPBlockResponse, status_code=status.HTTP_201_CREATED)
 async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -> dict[str, Any]:
     _require_type_write(current_user, "ip_block")
+    _refuse_tenant_template(db, body.template_id)
+    _refuse_tenant_shared_refs(db, body)
     # Verify space exists
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -7011,6 +7053,7 @@ async def update_block(
     block = await db.get(IPBlock, block_id)
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
+    _refuse_tenant_shared_refs(db, body, block)
     _assert_scoped_item_bindings(
         current_user,
         "ip_block",
@@ -7569,6 +7612,27 @@ def _aggregation_candidate_key(block_id: uuid.UUID, child_cidrs: list[str]) -> s
     return hashlib.sha256(payload.encode()).hexdigest()[:32]
 
 
+def _mergeable_groups(rows: Sequence[Any]) -> list[tuple[Any, list[tuple[Any, Any]]]]:
+    """``(supernet, [(subnet id, network), ...])`` for every set of sibling
+    subnets ``(id, network)`` of one block that packs into a supernet."""
+    parsed = [(rid, ipaddress.ip_network(str(net), strict=False)) for rid, net in rows]
+    try:
+        collapsed = list(ipaddress.collapse_addresses([n for _, n in parsed]))  # type: ignore[type-var]
+    except TypeError:
+        # Mixed v4/v6 inside one block — collapse_addresses refuses; nothing
+        # meaningful to suggest in that case.
+        return []
+    out = []
+    for super_net in collapsed:
+        members = [(rid, n) for rid, n in parsed if n.subnet_of(super_net)]  # type: ignore[arg-type]
+        if len(members) < 2:
+            continue
+        if super_net.prefixlen >= max(n.prefixlen for _, n in members):
+            continue
+        out.append((super_net, members))
+    return out
+
+
 def _snooze_active(value: str, now: datetime) -> bool:
     """``True`` if a snooze entry should still hide the candidate."""
     if value == "permanent":
@@ -7616,27 +7680,14 @@ async def get_aggregation_suggestions(
     if len(rows) < 2:
         return []
 
-    parsed = [(rid, ipaddress.ip_network(str(net), strict=False)) for rid, net in rows]
-    networks = [n for _, n in parsed]
-
-    try:
-        collapsed = list(ipaddress.collapse_addresses(networks))  # type: ignore[type-var]
-    except TypeError:
-        # Mixed v4/v6 inside one block — collapse_addresses refuses; nothing
-        # meaningful to suggest in that case.
-        return []
+    groups = _mergeable_groups(rows)
 
     settings = (await db.execute(select(PlatformSettings).limit(1))).scalar_one_or_none()
     snooze_map: dict[str, str] = dict(settings.aggregation_snooze) if settings else {}
     now = datetime.now(UTC)
 
     out: list[AggregationSuggestion] = []
-    for super_net in collapsed:
-        members = [(rid, n) for rid, n in parsed if n.subnet_of(super_net)]  # type: ignore[arg-type]
-        if len(members) < 2:
-            continue
-        if super_net.prefixlen >= max(n.prefixlen for _, n in members):
-            continue
+    for super_net, members in groups:
         child_cidrs = [str(n) for _, n in members]
         key = _aggregation_candidate_key(block_id, child_cidrs)
         snooze_value = snooze_map.get(key)
@@ -7704,16 +7755,42 @@ def _aggregation_snooze_audit(
     )
 
 
+async def _refuse_foreign_candidate(
+    db: AsyncSession, current_user: User, candidate_key: str
+) -> None:
+    """A tenant user changes the entry of a suggestion on their own tenant's
+    blocks only (#6530). The session filter narrows the subnets read here, so
+    another tenant's key and a made-up one both read as not found."""
+    if session_scope(db) is None:
+        return
+    query = select(Subnet.block_id, Subnet.id, Subnet.network)
+    scoped_subnets = _token_subnet_scope_uuids(current_user)
+    if scoped_subnets is not None:
+        query = query.where(Subnet.id.in_(scoped_subnets))
+    blocks: dict[uuid.UUID, list[tuple[uuid.UUID, Any]]] = {}
+    for block_id, subnet_id, network in (await db.execute(query)).all():
+        blocks.setdefault(block_id, []).append((subnet_id, network))
+    for block_id, rows in blocks.items():
+        for _, members in _mergeable_groups(rows):
+            if _aggregation_candidate_key(block_id, [str(n) for _, n in members]) == candidate_key:
+                return
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail="Aggregation suggestion not found"
+    )
+
+
 # The snooze map is platform-wide (``platform_settings.aggregation_snooze``):
 # changing it changes the suggestions every operator sees, so these routes
 # require type-level write on ``ip_block`` — the resource the suggestions are
 # computed over (the router gate asks the same, #3058) — and audit every change.
+# A tenant user is further held to the suggestions of their own blocks.
 @router.post("/aggregation-snoozes/snooze", status_code=status.HTTP_204_NO_CONTENT)
 async def snooze_aggregation_candidate(
     body: AggregationSnoozeRequest, current_user: CurrentUser, db: DB
 ) -> None:
     """Hide a candidate from the badge for ``days`` days (default 30)."""
     _require_type_write(current_user, "ip_block")
+    await _refuse_foreign_candidate(db, current_user, body.candidate_key)
     settings = await _load_or_create_settings(db)
     until = datetime.now(UTC) + timedelta(days=body.days)
     snooze = dict(settings.aggregation_snooze)
@@ -7734,6 +7811,7 @@ async def dismiss_aggregation_candidate(
 ) -> None:
     """Hide a candidate permanently — operator-flagged "don't suggest again"."""
     _require_type_write(current_user, "ip_block")
+    await _refuse_foreign_candidate(db, current_user, body.candidate_key)
     settings = await _load_or_create_settings(db)
     snooze = dict(settings.aggregation_snooze)
     old = snooze.get(body.candidate_key)
@@ -7752,6 +7830,7 @@ async def clear_aggregation_snooze(
     Clearing a key that has no entry changes nothing and writes no audit row.
     """
     _require_type_write(current_user, "ip_block")
+    await _refuse_foreign_candidate(db, current_user, body.candidate_key)
     settings = await _load_or_create_settings(db)
     snooze = dict(settings.aggregation_snooze)
     if body.candidate_key in snooze:
@@ -7930,6 +8009,8 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
+    _refuse_tenant_template(db, body.template_id)
+    _refuse_tenant_shared_refs(db, body)
     if body.discovery_enabled or body.auto_profile_on_dhcp_lease:
         _refuse_tenant_probing(db)
     # The token's zone grants come before the existence check, so the answer
@@ -9284,6 +9365,7 @@ async def update_subnet(
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
     _enforce_subnet_token_scope(current_user, subnet_id, "write")
+    _refuse_tenant_shared_refs(db, body, subnet)
     # GHSA-875w — rebinding the subnet's zones would make every later address
     # write publish there: a zone it names must be one the token may write
     # (its current effective zones pass, so a re-save is not refused).
@@ -12084,6 +12166,7 @@ async def create_address(
     subnet_id: uuid.UUID, body: IPAddressCreate, current_user: CurrentUser, db: DB
 ) -> IPAddress:
     _refuse_tenant_aliases(db, body.aliases)
+    _refuse_tenant_shared_refs(db, body)
     await share_address_write(db, [subnet_id])  # #6448: first lock
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
@@ -12537,6 +12620,7 @@ async def update_address(
     # said about the row, so a caller without access learns nothing of it.
     await _require_ip_writable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id, "write")
+    _refuse_tenant_shared_refs(db, body, ip)
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
     # here would be overwritten on the next pull cycle, so refuse outright —

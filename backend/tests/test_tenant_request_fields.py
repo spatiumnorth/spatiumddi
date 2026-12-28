@@ -132,7 +132,7 @@ _REVIEWED = {
     "ddns_inherit_settings": "a flag; names no DNS object",
     "ddns_ttl": "a number; names no DNS object",
     "skip_reverse_zone": "a flag; turns a zone off",
-    "template_id": "open: #6529",
+    "template_id": "refused for a tenant user (_refuse_tenant_template)",
     "hostname_template": "a pattern for the tenant's own host names",
     "template_start": "a number",
 }
