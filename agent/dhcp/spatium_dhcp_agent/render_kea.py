@@ -958,7 +958,7 @@ def _scope_to_subnet6(
     serve_options = mode in ("stateful", "stateless")
 
     out: dict[str, Any] = {
-        "id": _stable_subnet_id(cidr),
+        "id": _subnet_id(scope),
         "subnet": cidr,
     }
     # Only dynamic pools become Kea lease pools, less the excluded/reserved
@@ -1195,13 +1195,27 @@ def _subnet(subnet: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _subnet_id(scope: dict[str, Any]) -> int:
+    """The Kea subnet-id of a wire scope.
+
+    Kea tracks leases by subnet-id and loses them if the id changes between
+    renders. The control plane stores it on the scope and sends it as
+    ``kea_subnet_id``, so it stays when the CIDR changes (#6867). A bundle
+    without it (an older control plane, or one cached from it) gets the number
+    made from the CIDR, which is what the stored one was filled with.
+    """
+    sent = scope.get("kea_subnet_id")
+    if isinstance(sent, int) and 0 < sent <= 4294967294:
+        return sent
+    return _stable_subnet_id(scope["subnet_cidr"])
+
+
 def _stable_subnet_id(cidr: str) -> int:
     """Derive a deterministic Kea subnet-id from the CIDR.
 
-    Kea tracks leases by subnet-id and loses them if the id changes
-    between renders. The control-plane wire format carries no numeric
-    id, so we hash the CIDR into a stable uint32. Never zero (Kea
-    treats 0 as "unassigned").
+    Hashes the CIDR into a stable uint32. Never zero (Kea treats 0 as
+    "unassigned"). The control plane makes the same number for a new scope
+    (``app.models.kea_subnet_id``).
     """
     digest = hashlib.sha256(cidr.encode("utf-8")).digest()
     n = int.from_bytes(digest[:4], "big")
@@ -1217,7 +1231,7 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     """
     cidr = scope["subnet_cidr"]
     out: dict[str, Any] = {
-        "id": _stable_subnet_id(cidr),
+        "id": _subnet_id(scope),
         "subnet": cidr,
     }
     # Only dynamic pools are Kea lease pools; excluded/reserved ranges must
