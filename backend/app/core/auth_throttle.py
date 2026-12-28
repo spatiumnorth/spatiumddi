@@ -12,7 +12,7 @@ Two complements to the per-account lockout (#71):
   otherwise take a fresh budget from every address in it.
 * ``claim_login_attempt`` / ``refund_login_attempt`` — failed-password
   ceilings on ``/auth/login`` that no choice of source address escapes: one
-  per submitted username (lower-cased, counted whether or not the account
+  per submitted username (case-folded, counted whether or not the account
   exists, so a refusal says nothing about which names are real), and one
   across the whole install. Modelled on the pairing claim: spent before the
   credential is checked, refunded on a right one.
@@ -74,6 +74,7 @@ from typing import Any
 import structlog
 
 from app.config import settings
+from app.core.auth.name_fold import taken_key
 from app.core.redis_client import make_async_redis
 
 logger = structlog.get_logger(__name__)
@@ -295,9 +296,9 @@ _LOGIN_CLAIM_OPEN = LoginClaim(allowed=True)
 
 
 def _login_fail_keys(username: str) -> tuple[str, str]:
-    # Lower-cased so ``Admin`` and ``admin`` share a budget, and hashed so the
+    # Case-folded so ``Admin`` and ``admin`` share a budget, and hashed so the
     # key length is bounded whatever was submitted.
-    digest = hashlib.sha256(username.lower().encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(taken_key(username).encode("utf-8")).hexdigest()[:32]
     return f"login_fail:user:{digest}", _LOGIN_FAIL_GLOBAL_KEY
 
 
@@ -308,7 +309,7 @@ async def claim_login_attempt(username: str) -> LoginClaim:
     gives it back with ``refund_login_attempt`` when the password was right,
     so only failures stay counted.
 
-    The username budget is keyed by the name as submitted (lower-cased),
+    The username budget is keyed by the name as submitted (case-folded),
     existing or not: a refusal is the same for a real account and an
     invented one.
 

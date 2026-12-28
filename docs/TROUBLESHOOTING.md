@@ -1251,7 +1251,7 @@ k3s kubectl -n spatium get pods -l app.kubernetes.io/name=spatium-supervisor -o 
 
 **Cause.** All supervisors run one image, and the seed's boot into the new release changes it. The member is still on its old release, which does not have the new image, and the pod never pulls it (`imagePullPolicy: Never`). Without a supervisor nobody on the member carries out the upgrade that would bring the image.
 
-Since [#6607](https://github.com/spatiumnorth/spatiumddi/issues/6607)'s fix the supervisors of the other nodes put this right by themselves, within about two minutes, as soon as one of them runs a release with the fix.
+Since [#6607](https://github.com/spatiumnorth/spatiumddi/issues/6607)'s fix the supervisors of the other nodes put this right by themselves, within about two minutes, as soon as one of them runs a release with the fix. A member that still runs a release before [#6745](https://github.com/spatiumnorth/spatiumddi/issues/6745)'s fix and has more than 50 images may stay as it is, because it tells the cluster only the 50 biggest and its supervisor's image may not be one of them: use the recovery below.
 
 **Recovery on a release without the fix.** Give the one pod the image of the release that the member runs:
 
