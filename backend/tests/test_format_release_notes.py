@@ -145,3 +145,19 @@ def test_main_condenses_only_over_max_chars(fmt, monkeypatch, capsys):
     assert "detail line" not in captured.out
     assert len(captured.out) <= fmt.DEFAULT_MAX_CHARS
     assert "release notes condensed" in captured.err
+
+
+def test_a_highlights_list_of_its_own_is_the_only_highlights_heading(fmt) -> None:
+    """The summary above it is not given a second one, and condensing keeps it whole."""
+    text = (
+        "The summary\nof the release.\n\n### Highlights\n\n"
+        "- **Much faster (#1).** It took 1.5 s\n  and now takes 0.05.\n\n"
+        "### Fixed\n\n" + "\n".join(_bullet(n) for n in range(200))
+    )
+    out = fmt.transform(text)
+    assert out.startswith("The summary of the release.\n\n### 🚀 Highlights\n\n- **Much faster")
+    assert out.count("Highlights") == 1
+    assert fmt.transform(out) == out
+    short = fmt.condense(out, 60_000)
+    assert "- **Much faster (#1).** It took 1.5 s and now takes 0.05." in short
+    assert "detail line" not in short
