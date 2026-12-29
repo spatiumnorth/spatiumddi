@@ -201,6 +201,13 @@ DNS and DHCP servers:
   happens by itself after 30 days. SPF, DKIM and DMARC records at
   Route 53, Google and Azure can be refused or published wrong. All of
   this is in 1.1.0 too (#7074 to #7084).
+- **Names from the Kubernetes, NetBird and Tailscale integrations can
+  stay old or missing on the DNS servers.** The zone page shows the
+  new state and the servers do not. After a change at the source, add
+  any zone to the server group or restart its DNS agents. Do not press
+  Sync with Servers for these zones: it can bring an old name back. For
+  hosted and Windows DNS servers see the issue. 1.1.0 does it too
+  (#7141).
 - **Windows DNS servers without WinRM credentials** get an MX
   priority of 0 as 10 (#6748).
 - **Type the target of a CNAME or DNAME with letters outside ASCII
@@ -237,6 +244,10 @@ Appliance:
 - **Changing the address of a node with one network port on its
   Network screen (F4)** needs a reboot right away. Allow about 20
   minutes for it (#6642).
+- **Setting, changing or removing the Redis password on a running
+  cluster** can lose background jobs that start during the restart.
+  Do it at a quiet time, and check the three Redis copies afterwards
+  as the issue describes (#7110, #7123).
 - **Restoring the backup of a cluster onto one node** asks the
   database for more copies than there are nodes, and an upgrade does
   not finish in that state. Ask us before you upgrade such an
