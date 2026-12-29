@@ -5686,11 +5686,13 @@ For a control plane that predates the header, the supervisor also accepts
 the two 403 details it answered for the same refusals.
 
 **What happens to its servers (#197).** The appliance's DNS and DHCP servers
-go with it: the DHCP servers at once, the DNS servers in the background, listed
-as **Removing…** until their query log has been taken off them (#6943; see
-[DNS.md](../features/DNS.md#designating-the-group-primary-934)). After
-Re-authorize the agents register again as new servers, a DNS agent as soon as its
-old server is gone.
+go with it. They are out of service at once and taken out in the background,
+listed as **Removing…** meanwhile: a DNS server until its query log has been taken
+off it (#6943; see [DNS.md](../features/DNS.md#designating-the-group-primary-934)),
+a DHCP server until its activity log and its leases are worked off (#6977; see
+[DHCP.md](../features/DHCP.md#deleting-a-server-2290-6977)). After Re-authorize
+the agents register again as new servers, a DHCP agent at once, a DNS agent as
+soon as its old server is gone.
 
 **Bringing a revoked appliance back (#6738).** Registration and
 `/supervisor/poll` refuse a revoked row with the same 403, before anything

@@ -1746,6 +1746,8 @@ export function DashboardPage() {
   >({
     queryKey: ["dhcp-servers"],
     queryFn: () => dhcpApi.listServers(),
+    // A deleted server is no part of the fleet while its rows go (#6977).
+    select: (servers) => servers.filter((s) => !s.removing),
     refetchInterval: pollUnlessRefused(30_000),
     enabled: dhcpOn && dhcpGate.may,
   });

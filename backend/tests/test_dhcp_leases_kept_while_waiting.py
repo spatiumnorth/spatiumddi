@@ -24,6 +24,7 @@ from app.services.dhcp import lease_cleanup
 from app.tasks.dhcp_lease_cleanup import _sweep
 from tests import test_lease_events_insert_order_3480 as two_agents
 from tests.test_agent_server_held_for_approval import _admin
+from tests.test_appliance_delete_dependents import finish_removals
 from tests.test_lease_events_insert_order_3480 import _ddns_subnet, _two_agents
 
 pytestmark = pytest.mark.asyncio
@@ -278,7 +279,8 @@ async def test_deleting_the_waiting_server_cleans_up(
 
     answer = await agent_client.delete(f"/api/v1/dhcp/servers/{h.id}", headers=admin)
 
-    assert answer.status_code in (200, 204), answer.text
+    assert answer.status_code == 202, answer.text
+    await finish_removals(db_session)
     assert await _state(db_session, subnet) == {}
 
 
@@ -328,5 +330,6 @@ async def test_deleting_the_partner_keeps_what_the_waiting_server_has(
 
     answer = await agent_client.delete(f"/api/v1/dhcp/servers/{p.id}", headers=admin)
 
-    assert answer.status_code in (200, 204), answer.text
+    assert answer.status_code == 202, answer.text
+    await finish_removals(db_session)
     assert await _state(db_session, subnet) == {_IP: (_MAC1, 1)}

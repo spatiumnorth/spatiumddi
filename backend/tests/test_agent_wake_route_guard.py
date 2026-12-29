@@ -45,6 +45,9 @@ DELEGATES: dict[tuple[str, str], str] = {
     ("DELETE", "/api/v1/dhcp/scopes/{scope_id}"): (
         "app.services.ai.operations_risky._apply_delete_scope"
     ),
+    ("DELETE", "/api/v1/dhcp/servers/{server_id}"): (
+        "app.services.dhcp.server_removal.mark_removing"
+    ),
     ("POST", "/api/v1/dhcp/leases/{lease_id}/reprovision"): (
         "app.services.dhcp.reprovision.commit_reprovision"
     ),

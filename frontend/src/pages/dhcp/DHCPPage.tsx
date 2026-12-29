@@ -190,8 +190,16 @@ function GroupSidebar({
   const { data: serversData, error: serversError } = useQuery({
     queryKey: ["dhcp-servers", "all"],
     queryFn: () => dhcpApi.listServers(),
+    // While a delete is being worked off (#6977) poll, so "Removing…" clears.
+    refetchInterval: (query) =>
+      query.state.data?.some((s) => s.removing) ? 3_000 : false,
   });
-  const ungrouped = serversData ?? [];
+  const ungrouped = (serversData ?? []).filter((s) => !s.removing);
+  // Shown where they were, or with the ungrouped ones when that group is gone.
+  const removing = (serversData ?? []).filter((s) => s.removing);
+  const removingUngrouped = removing.filter(
+    (s) => !groups.some((g) => g.id === s.removing_group_id),
+  );
 
   useEffect(() => {
     if (autoExpandGroupId)
@@ -281,6 +289,9 @@ function GroupSidebar({
           const serversInGroup = ungrouped.filter(
             (s) => s.server_group_id === g.id,
           );
+          const removingFromGroup = removing.filter(
+            (s) => s.removing_group_id === g.id,
+          );
 
           return (
             <div key={g.id}>
@@ -335,6 +346,7 @@ function GroupSidebar({
                     </p>
                   )}
                   {serversInGroup.length === 0 &&
+                    removingFromGroup.length === 0 &&
                     serversData !== undefined &&
                     serversError == null && (
                       <p className="py-1 text-xs text-muted-foreground/70">
@@ -364,6 +376,13 @@ function GroupSidebar({
                       </button>
                     );
                   })}
+                  {removingFromGroup.map((s) => (
+                    <RemovingServer
+                      key={s.id}
+                      server={s}
+                      className="px-2 py-1"
+                    />
+                  ))}
                 </div>
               )}
             </div>
@@ -371,7 +390,8 @@ function GroupSidebar({
         })}
 
         {/* Ungrouped servers */}
-        {ungrouped.some((s) => !s.server_group_id) && (
+        {(ungrouped.some((s) => !s.server_group_id) ||
+          removingUngrouped.length > 0) && (
           <div className="mt-3 border-t pt-2">
             <p className="px-4 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/60">
               Ungrouped Servers
@@ -400,10 +420,51 @@ function GroupSidebar({
                   </button>
                 );
               })}
+            {removingUngrouped.map((s) => (
+              <RemovingServer
+                key={s.id}
+                server={s}
+                className="mx-1 px-3 py-1.5"
+              />
+            ))}
           </div>
         )}
       </div>
     </ResizablePane>
+  );
+}
+
+/** "Removing…" as on the DNS page (#4173): a worker is taking the server out. */
+function RemovingChip() {
+  return (
+    <span
+      className="inline-flex flex-shrink-0 items-center rounded bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+      title="Being deleted in the background: it serves nothing any more, its agent is refused, and it disappears here when done"
+    >
+      Removing…
+    </span>
+  );
+}
+
+/** A server on its way out (#6977). There is nothing to open: no page of it
+ * takes a change any more. */
+function RemovingServer({
+  server,
+  className,
+}: {
+  server: DHCPServer;
+  className: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-2 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <span className="truncate">{server.name}</span>
+      <RemovingChip />
+    </div>
   );
 }
 
@@ -3430,6 +3491,7 @@ export function ServerDetailView({
                   pending approval
                 </span>
               )}
+              {server.removing && <RemovingChip />}
             </div>
             <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
               <span className="font-mono">

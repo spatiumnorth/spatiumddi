@@ -786,7 +786,9 @@ async def _auth_any_agent(
     if not server_id:
         raise AgentAuthRefused(401, "Token missing subject", agent="dhcp", reason="no_subject")
     server = await db.get(DHCPServer, uuid.UUID(server_id))
-    if server is None:
+    if server is None or server.removing_at is not None:
+        # A server that is being removed (#6977) answers like a gone one: 404 is
+        # what makes an agent register again, and that gives it a new server.
         raise AgentAuthRefused(
             404,
             "Server not found",
@@ -1094,6 +1096,10 @@ async def agent_config_longpoll(
             # collections, which repopulates them; the server row it is handed
             # rather than re-selecting, so it is refreshed here.
             await refresh_agent_server(db, server)
+            if server.removing_at is not None:
+                # #6977 — deleted while this poll waited. It has no group any more,
+                # and the config of that would have Kea drop every scope it serves.
+                raise HTTPException(status_code=404, detail="Server not found")
             if instance is not None and server.agent_instance not in (None, instance):
                 # #3143 — another agent process took the server over while
                 # this poll waited: a replacement (this poll is the departed
