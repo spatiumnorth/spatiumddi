@@ -98,6 +98,7 @@ class CloudflareDNSDriver(RowDNSDriverBase):
     """Agentless driver for Cloudflare-hosted authoritative zones."""
 
     name = "cloudflare"
+    collapses_zone_suffix = True
     provider_ns_suffix = ".ns.cloudflare.com"
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:

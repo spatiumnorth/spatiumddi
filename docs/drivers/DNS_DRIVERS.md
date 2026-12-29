@@ -350,7 +350,9 @@ name is never left empty. A CNAME holds one value, so its row is rewritten in
 place. The deleted rows include one added at the provider's own console, by
 design: SpatiumDDI owns the RRsets it manages, so a value it does not know is
 removed on the next create or update at that name + type, as with the other
-drivers that write whole RRsets. The provider's own name servers at the apex
+drivers that write whole RRsets. That holds whoever makes the change, an
+operator or IPAM publishing an address. To keep such a value, bring it in first
+with *Sync with Servers*; the zone's Drift lists them as extra on the server. The provider's own name servers at the apex
 are left in place. A delete removes only the rows that hold the deleted value,
 and logs any other rows it found there. Without a resolved set (`rrset=None`)
 a driver changes only the op's own value.

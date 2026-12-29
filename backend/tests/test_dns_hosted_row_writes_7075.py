@@ -521,6 +521,20 @@ async def test_the_providers_own_apex_ns_stays(
     assert len(provider.rows) == 2
 
 
+@pytest.mark.parametrize(("typed", "real"), [("www.example.com", "www"), ("example.com", "@")])
+async def test_a_name_typed_with_the_zone_in_it_leaves_the_other_name_alone(
+    monkeypatch: pytest.MonkeyPatch, provider: _Provider, typed: str, real: str
+) -> None:
+    """``www.example.com`` as a record name is ``www.example.com.example.com``
+    to the database, whose set for it does not hold ``www``'s values."""
+    drv = provider.driver(monkeypatch)
+    await _apply(drv, "create", _rec("A", "192.0.2.10", name=real))
+    await _apply(drv, "create", _rec("A", "192.0.2.99", name=typed))
+    await _apply(drv, "update", _rec("A", "192.0.2.98", name=typed))
+
+    assert "192.0.2.10" in [v for _, _, v in provider.held()]
+
+
 # ── Failure half way, pagination ────────────────────────────────────────
 
 

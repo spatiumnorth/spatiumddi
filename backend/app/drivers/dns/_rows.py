@@ -150,6 +150,25 @@ class RowDNSDriverBase(CloudDNSDriverBase):
 
     #: Host-name suffix of the provider's own name servers.
     provider_ns_suffix: str = ""
+    #: True where a record name that ends in the zone name is sent as the part
+    #: before it: ``www.example.com`` typed in zone ``example.com`` lands on
+    #: ``www``.
+    collapses_zone_suffix: bool = False
+
+    def _name_key(self, name: str, zone_fqdn: str) -> str:
+        """A record name, ours or a row's, in the form this driver writes it.
+        Where it is sent as typed, ``www.example.com`` without a root dot is a
+        name below the zone, not ``www``."""
+        text = (name or "").strip().lower()
+        if self.collapses_zone_suffix or text.endswith("."):
+            return _relative(text, zone_fqdn)
+        return _a_labels(text) or "@"
+
+    def _lands_elsewhere(self, name: str, zone_fqdn: str) -> bool:
+        """Whether ``name`` is written under another name than it is stored as,
+        so the database's set for it says nothing about the rows there."""
+        literal = _a_labels((name or "").strip().lower().rstrip(".")) or "@"
+        return self._name_key(name, zone_fqdn) != literal
 
     @abstractmethod
     async def _list_rows(self, client: Any, zone_ref: Any, name: str, rtype: str) -> list[dict]:
@@ -190,15 +209,14 @@ class RowDNSDriverBase(CloudDNSDriverBase):
         self, client: Any, zone_ref: Any, zone_fqdn: str, record: RecordData
     ) -> list[HeldRow]:
         rtype = record.record_type.upper()
-        name = _relative(record.name, zone_fqdn)
+        name = self._name_key(record.name, zone_fqdn)
         held: list[HeldRow] = []
         query = self._query_name(record, zone_fqdn)
         for raw in await self._list_rows(client, zone_ref, query, record.record_type):
             if str(raw.get("type")).upper() != rtype:
                 continue
-            read = self._row_record(raw, zone_fqdn)
-            if _relative(read.name, zone_fqdn) == name:
-                held.append(HeldRow(raw, read))
+            if self._name_key(str(raw.get("name") or ""), zone_fqdn) == name:
+                held.append(HeldRow(raw, self._row_record(raw, zone_fqdn)))
         return held
 
     async def _apply_rows(self, client: Any, zone_ref: Any, change: RecordChange) -> None:
@@ -214,10 +232,11 @@ class RowDNSDriverBase(CloudDNSDriverBase):
             await self._delete_value(client, zone_ref, change, held, members)
             return
 
-        if not members:
+        if not members or self._lands_elsewhere(rec.name, zone_fqdn):
             # No resolved set (DNS pools, the cutover TTL pre-flight, or an op
-            # that predates #783): only this value is known, so no other row
-            # is removed. An empty set is never read as "remove everything".
+            # that predates #783), or one that belongs to another name: only
+            # this value is known, so no other row is removed. An empty set is
+            # never read as "remove everything".
             row = next((r for r in held if _holds(r, rec, zone_fqdn)), None)
             if row is None and change.op == "update" and rtype in _SINGLE_VALUE_TYPES:
                 row = held[0] if held else None
