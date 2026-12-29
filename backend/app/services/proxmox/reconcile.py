@@ -72,7 +72,7 @@ from app.services.proxmox.client import (
     _ProxmoxSDNSubnet,
     _ProxmoxSDNVnet,
 )
-from app.services.proxmox.held import Held, hold_unread
+from app.services.proxmox.held import Held, hold_unread, remembered_vnets
 
 logger = structlog.get_logger(__name__)
 
@@ -582,14 +582,16 @@ async def _apply_blocks_and_subnets(
             if str(s.network) in held.networks or _vnet_sticky(s, desired_subnets, sdn_vnets)
         ],
         summary=summary,
-        # A VNet range guessed from guest addresses, and, while a guest could
-        # not be read, any range taken from the guests, is nothing to resize to.
+        # A VNet range guessed from guest addresses, and, while a guest's
+        # configuration or a node could not be read, any range taken from the
+        # guests, is nothing to resize to. A silent agent hides no
+        # configuration, and what it would have said only makes a guess.
         unsure=[
             d.network
             for d in desired_subnets
             if _GUESSED in d.description
             or (
-                (summary.unreadable_guests or summary.silent_guests or summary.unreadable_nodes)
+                (summary.unreadable_guests or summary.unreadable_nodes)
                 and "CIDR inferred from" in d.description
             )
         ],
@@ -1216,8 +1218,13 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
             # VNets are fetched regardless of the infer toggle — cheap
             # single call and the metadata is useful for future surfaces.
             sdn_vnets = await client.list_sdn_vnets()
+            if not client.no_sdn and SDN_VNET_LIST not in client.unreadable_sdn:
+                listed = {v.vnet for v in sdn_vnets}
+                for vnet, zone in (await remembered_vnets(db, node)).items():
+                    if vnet not in listed:
+                        await client.note_hidden_vnet(vnet, zone)
 
-            unreadable_sdn = set(getattr(client, "unreadable_sdn", ()))
+            unreadable_sdn = set(client.unreadable_sdn)
 
             all_networks: list[Any] = []
             all_guests: list[Any] = []

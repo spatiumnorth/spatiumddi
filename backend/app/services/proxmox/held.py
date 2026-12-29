@@ -26,6 +26,9 @@ from app.models.ipam import IPAddress, Subnet
 from app.models.proxmox import ProxmoxNode
 from app.services.proxmox.client import SDN_VNET_LIST, _normalise_mac
 
+#: The zone in the description ``_compute_desired`` writes on a VNet's subnet.
+_ZONE = re.compile(r" — zone (\S+)")
+
 #: The description ``_compute_desired`` writes on a guest's address.
 _GUEST_DESCRIPTION = re.compile(r"^(qemu|lxc) (\d+) on (\S+) \(")
 
@@ -50,6 +53,21 @@ def _address(value: Any) -> str:
         return str(ipaddress.ip_address(str(value).split("/")[0]))
     except ValueError:
         return str(value)
+
+
+async def remembered_vnets(db: AsyncSession, target: ProxmoxNode) -> dict[str, str]:
+    """The VNets this mirror has rows from, each with its zone ("" if unknown)."""
+    before = ((target.last_discovery or {}).get("read") or {}).get("sdn") or {}
+    found: dict[str, str] = {name: entry.get("zone") or "" for name, entry in before.items()}
+    for name, description in await db.execute(
+        select(Subnet.name, Subnet.description).where(
+            Subnet.proxmox_node_id == target.id, Subnet.name.startswith("vnet:")
+        )
+    ):
+        zone = _ZONE.search(description or "")
+        if not found.get(name[len("vnet:") :]):
+            found[name[len("vnet:") :]] = zone[1] if zone else ""
+    return found
 
 
 async def hold_unread(
@@ -87,6 +105,12 @@ async def hold_unread(
         )
     ).all()
 
+    by_mac: dict[str, list[str]] = {}
+    for row in rows:
+        if row.mac_address:
+            mac = _normalise_mac(str(row.mac_address))
+            by_mac.setdefault(mac, []).append(_address(row.address))
+
     held = Held()
     nodes: dict[str, Any] = {}
     machines: dict[str, Any] = {}
@@ -121,14 +145,7 @@ async def hold_unread(
         else:
             held.silent_guests.append(f"{g.node}/{g.kind}/{g.vmid}")
             old = old_guests.get(str(g.vmid))
-            if old is not None:
-                known = old.get("cards") or {}
-            else:
-                known = {}
-                for row in rows:
-                    if row.mac_address:
-                        mac = _normalise_mac(str(row.mac_address))
-                        known.setdefault(mac, []).append(_address(row.address))
+            known = by_mac if old is None else old.get("cards") or {}
             # A card that is gone from the configuration takes its addresses
             # with it, and an address this sync wants anyway (another guest
             # reports it, say) is no longer remembered as this one's.
@@ -182,7 +199,11 @@ async def hold_unread(
     # ── SDN ──────────────────────────────────────────────────────────
     for d in desired_subnets:
         if d.name.startswith("vnet:"):
-            entry = sdn.setdefault(d.name[len("vnet:") :], {"networks": [], "gateways": []})
+            zone = _ZONE.search(d.description)
+            entry = sdn.setdefault(
+                d.name[len("vnet:") :],
+                {"zone": zone[1] if zone else "", "networks": [], "gateways": []},
+            )
             entry["networks"].append(d.network)
             if d.gateway:
                 entry["gateways"].append(_address(d.gateway))
@@ -208,12 +229,18 @@ async def hold_unread(
             held.networks.update(str(s.network) for s in subnets if s.name == f"vnet:{vnet}")
 
     # A held network over which the source now reports one of another size is
-    # left to ``follow_resized_networks`` (#6830), not kept beside it.
-    reported_nets = [ipaddress.ip_network(d.network, strict=False) for d in desired_subnets]
+    # left to ``follow_resized_networks`` (#6830), not kept beside it. Only a
+    # new range can be that: one already mirrored was there next to it before.
+    mirrored_nets = {ipaddress.ip_network(str(s.network)) for s in subnets}
+    reported_nets = [
+        n
+        for d in desired_subnets
+        if (n := ipaddress.ip_network(d.network, strict=False)) not in mirrored_nets
+    ]
     for cidr in list(held.networks):
         old_net = ipaddress.ip_network(cidr, strict=False)
         if any(
-            n != old_net and n.version == old_net.version and n.overlaps(old_net)  # type: ignore[arg-type]
+            n.version == old_net.version and n.overlaps(old_net)  # type: ignore[arg-type]
             for n in reported_nets
         ):
             held.networks.discard(cidr)
@@ -222,4 +249,4 @@ async def hold_unread(
     return held
 
 
-__all__ = ["Held", "hold_unread"]
+__all__ = ["Held", "hold_unread", "remembered_vnets"]

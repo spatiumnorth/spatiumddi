@@ -321,6 +321,8 @@ class ProxmoxClient:
         # #7010 — SDN questions that got no usable answer: a VNet name for
         # its subnets, ``SDN_VNET_LIST`` for the list of VNets itself.
         self.unreadable_sdn: set[str] = set()
+        # The cluster said it has no SDN at all, so nothing of it is left.
+        self.no_sdn = False
         self._sdn_vnets: list[Any] | None = None
 
     async def __aenter__(self) -> ProxmoxClient:
@@ -349,10 +351,10 @@ class ProxmoxClient:
             await self._client.aclose()
             self._client = None
 
-    async def _get(self, path: str) -> Any:
+    async def _get(self, path: str, params: dict[str, str] | None = None) -> Any:
         assert self._client is not None, "use within 'async with'"
         try:
-            resp = await self._client.get(path)
+            resp = await self._client.get(path, params=params)
         except httpx.HTTPError as exc:
             raise ProxmoxClientError(f"{path}: {describe_exc(exc)}") from exc
         if resp.status_code == 401:
@@ -472,7 +474,8 @@ class ProxmoxClient:
         return out
 
     async def _sdn_list(self, path: str, unread_key: str) -> list[Any]:
-        """One SDN question. Only a 404 means "there is none" (#7010).
+        """One SDN question. Only "no such thing" means "there is none" (#7010):
+        404, or the 501 Proxmox answers when its SDN package is not installed.
 
         Any other failure, a 403 included, leaves the answer unknown: it is
         noted on ``unreadable_sdn`` and the sync keeps what it mirrored
@@ -482,7 +485,9 @@ class ProxmoxClient:
         try:
             items = await self._get(path)
         except ProxmoxClientError as exc:
-            if exc.status_code != 404:
+            if exc.status_code in (404, 501):
+                self.no_sdn = self.no_sdn or unread_key == SDN_VNET_LIST
+            else:
                 self.unreadable_sdn.add(unread_key)
                 logger.warning("proxmox_sdn_unreadable", path=path, error=str(exc))
             return []
@@ -497,6 +502,29 @@ class ProxmoxClient:
         if self._sdn_vnets is None:
             self._sdn_vnets = await self._sdn_list("/cluster/sdn/vnets", SDN_VNET_LIST)
         return self._sdn_vnets
+
+    async def note_hidden_vnet(self, vnet: str, zone: str) -> None:
+        """A VNet mirrored before is not in the list: gone, or not shown?
+
+        Proxmox does not refuse a token without ``SDN.Audit`` the VNet list;
+        it answers 200 with only the VNets the token may see (#7010). So the
+        token's own permissions on the VNet are asked, and without the right,
+        or without an answer, the VNet's subnets are unknown.
+        """
+        path = f"/sdn/zones/{zone}/{vnet}" if zone else "/sdn"
+        try:
+            data = await self._get("/access/permissions", {"path": path})
+        except ProxmoxClientError as exc:
+            logger.warning("proxmox_sdn_unreadable", path=path, error=str(exc))
+        else:
+            held = data.values() if isinstance(data, dict) else ()
+            if any(
+                isinstance(privs, dict) and ({"SDN.Audit", "SDN.Allocate"} & privs.keys())
+                for privs in held
+            ):
+                return
+            logger.warning("proxmox_sdn_unreadable", path=path, error="token may not read it")
+        self.unreadable_sdn.add(vnet)
 
     async def list_sdn_vnets(self) -> list[_ProxmoxSDNVnet]:
         """Every VNet the cluster knows about, regardless of whether

@@ -14,11 +14,15 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
+from app.models.feature_module import FeatureModule
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.proxmox import ProxmoxNode
 from app.services.proxmox.client import ProxmoxClient
@@ -53,8 +57,11 @@ class Cluster:
         self.silent: set[str] = set()
         self.stopped: set[str] = set()
         self.broken: dict[str, int] = {}  # path -> status
+        #: Whether the token has SDN.Audit. Without it Proxmox does not refuse
+        #: the VNet list, it answers with the VNets the token may see: none.
+        self.sdn_audit = True
 
-    def answer(self, path: str) -> tuple[int, Any]:
+    def answer(self, path: str, asked: str = "") -> tuple[int, Any]:
         part = path.split("/")
         if path in self.broken:
             return self.broken[path], None
@@ -65,7 +72,9 @@ class Cluster:
                 {"type": "node", "name": n} for n in self.bridges
             ]
         if path == "cluster/sdn/vnets":
-            return 200, [{"vnet": v, "zone": "main"} for v in self.sdn]
+            return 200, [{"vnet": v, "zone": "main"} for v in self.sdn if self.sdn_audit]
+        if path == "access/permissions":
+            return 200, {asked: {"SDN.Audit": 1}} if self.sdn_audit else {}
         if path.startswith("cluster/sdn/vnets/"):
             cidr, gateway = self.sdn[part[3]]
             return 200, [{"cidr": cidr, "gateway": gateway}]
@@ -127,7 +136,9 @@ class Cluster:
 
 async def _sync(db: AsyncSession, node: ProxmoxNode, cluster: Cluster) -> ReconcileSummary:
     def handler(request: httpx.Request) -> httpx.Response:
-        status, data = cluster.answer(request.url.path.split("/api2/json/", 1)[1])
+        status, data = cluster.answer(
+            request.url.path.split("/api2/json/", 1)[1], request.url.params.get("path", "")
+        )
         return httpx.Response(status, json={"data": data})
 
     async def enter(client: ProxmoxClient) -> ProxmoxClient:
@@ -428,11 +439,36 @@ async def test_unread_sdn_keeps_subnet_and_gateway(
     assert "10.59.148.1" not in await _rows(db_session, node)
 
 
+@pytest.mark.parametrize("forgot", [False, True])
 @pytest.mark.asyncio
-async def test_sdn_404_means_no_sdn(db_session: AsyncSession) -> None:
+async def test_token_without_sdn_audit_is_answered_with_an_empty_list(
+    db_session: AsyncSession, forgot: bool
+) -> None:
     cluster, node = Cluster(), await _endpoint(db_session)
     await _sync(db_session, node, cluster)
-    cluster.broken = {"cluster/sdn/vnets": 404}
+    if forgot:  # the first sync after an upgrade
+        node.last_discovery = None
+        await db_session.commit()
+    cluster.sdn_audit = False
+    for _ in range(2):
+        summary = await _sync(db_session, node, cluster)
+    assert (await _nets(db_session, node))[SHOP] == "vnet:shop"
+    assert (await _rows(db_session, node))["10.59.148.1"].status == "reserved"
+    assert summary.unreadable_sdn == 1
+
+    # With the role back, an empty list is an answer again.
+    cluster.sdn_audit, cluster.sdn = True, {}
+    summary = await _sync(db_session, node, cluster)
+    assert SHOP not in await _nets(db_session, node) and not summary.unreadable_sdn
+
+
+@pytest.mark.parametrize("status", [404, 501])
+@pytest.mark.asyncio
+async def test_sdn_404_or_501_means_no_sdn(db_session: AsyncSession, status: int) -> None:
+    """501 is what Proxmox answers when the SDN package is not installed."""
+    cluster, node = Cluster(), await _endpoint(db_session)
+    await _sync(db_session, node, cluster)
+    cluster.broken = {"cluster/sdn/vnets": status}
     summary = await _sync(db_session, node, cluster)
     assert SHOP not in await _nets(db_session, node) and not summary.unreadable_sdn
 
@@ -499,3 +535,79 @@ async def test_sync_with_an_unread_config_does_not_move_the_memory(
     cluster.broken, cluster.silent = {}, {"app-2"}
     await _sync(db_session, node, cluster)
     assert "10.59.144.22" in await _rows(db_session, node)
+
+
+@pytest.mark.asyncio
+async def test_silent_guest_does_not_stop_a_configured_range_from_resizing(
+    db_session: AsyncSession,
+) -> None:
+    """A range inferred from static addresses does not depend on any agent."""
+    cluster, node = Cluster(), await _endpoint(db_session, infer_vnet_subnets=True)
+    cluster.sdn = {}
+    cluster.silent = {"app-2"}
+
+    def answer(path: str, asked: str = "") -> tuple[int, Any]:
+        if path == "cluster/sdn/vnets":
+            return 200, [{"vnet": "plain", "zone": "main"}]
+        if path == "cluster/sdn/vnets/plain/subnets":
+            return 200, []
+        status, data = Cluster.answer(cluster, path, asked)
+        if path == "nodes/pve1/qemu/105/config":
+            data["ipconfig0"] = f"ip=10.59.150.21/{prefix}"
+        return status, data
+
+    cluster.answer = answer  # type: ignore[method-assign]
+    cluster.machines["till-1"] = ["pve1", 105, "qemu", "plain", {}]
+    prefix = 24
+    await _sync(db_session, node, cluster)
+    subnet = (
+        await db_session.scalars(select(Subnet).where(Subnet.network == "10.59.150.0/24"))
+    ).one()
+    subnet.tags = {"owner": "tills"}  # a person's, so the sync resizes and keeps it
+    await db_session.commit()
+    prefix = 23
+    await _sync(db_session, node, cluster)
+    nets = await _nets(db_session, node)
+    assert "10.59.150.0/23" in nets and "10.59.150.0/24" not in nets, nets
+
+
+@pytest.mark.asyncio
+async def test_offline_network_inside_a_wider_one_is_still_kept(
+    db_session: AsyncSession,
+) -> None:
+    cluster, node = Cluster(), await _endpoint(db_session, include_stopped=True)
+    cluster.bridges["pve1"]["vmbr7"] = "10.59.0.11/16"
+    await _sync(db_session, node, cluster)
+    assert ONLY_PVE2 in await _nets(db_session, node)
+    cluster.offline = {"pve2"}
+    await _sync(db_session, node, cluster)
+    assert ONLY_PVE2 in await _nets(db_session, node)
+    assert "10.59.145.21" in await _rows(db_session, node)
+
+
+@pytest.mark.asyncio
+async def test_api_does_not_serve_the_syncs_own_memory(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    cluster, node = Cluster(), await _endpoint(db_session)
+    await _sync(db_session, node, cluster)
+    assert node.last_discovery and node.last_discovery["read"]["guests"]
+    user = User(
+        username=f"a-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="Admin",
+        hashed_password=hash_password("x" * 12),
+        auth_source="local",
+        is_superadmin=True,
+    )
+    db_session.add(user)
+    db_session.add(FeatureModule(id="integrations.proxmox", enabled=True))
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    served = await client.get("/api/v1/proxmox/nodes", headers=headers)
+
+    assert served.status_code == 200, served.text
+    (one,) = served.json()
+    assert "read" not in one["last_discovery"]
+    assert one["last_discovery"]["guests"] and one["last_discovery"]["summary"]
