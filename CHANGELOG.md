@@ -210,6 +210,11 @@ Appliance:
   few hours** (CPU pressure about 30 % to 51 %, light load about 25 %
   slower in our test). Nothing fails and it returns to normal by
   itself. 1.1.0 does it too. The cause is still being looked into.
+- **After all nodes of a cluster were shut down or lost power, look at
+  the Cluster page once they are back.** One of the three database
+  copies can stay behind for good, and the page then says that it is
+  not streaming. The database works on with the other two copies.
+  What to do is in the issue; never delete the primary's copy (#7044).
 - **Changing the address of a node with one network port on its
   Network screen (F4)** needs a reboot right away. Allow about 20
   minutes for it (#6642).
