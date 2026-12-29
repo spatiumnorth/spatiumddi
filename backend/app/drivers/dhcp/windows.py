@@ -10,6 +10,10 @@ WinRM by invoking the ``DhcpServer`` PowerShell module.
   * Reads — ``get_leases`` (``Get-DhcpServerv4Lease``) and
     ``get_scopes`` (``Get-DhcpServerv4Scope`` + option values +
     exclusions + reservations rolled into one PowerShell call).
+  * Server options (#6987) — ``get_server_options``, the options set for the
+    whole server, which every scope hands out unless it sets its own. Read by
+    the import and by the cutover's parity check only: they are not options of
+    a scope, so the sync never stores them and no write sends them back.
   * Failover reads (#1110) — ``get_failover_relationships``
     (``Get-DhcpServerv4Failover``, for the topology poll) and
     ``probe_scopes`` (live presence + relationships, for the
@@ -236,6 +240,22 @@ foreach ($s in $scopes) {
     }
 }
 $result | ConvertTo-Json -Compress -Depth 5
+"""
+
+
+# The options set for the whole server (#6987): no ``-ScopeId`` reads that
+# level. A call of its own, since ``_PS_LIST_TOPOLOGY`` has no room left. ``ok``
+# keeps a failed read apart from a server with no options of its own.
+_PS_LIST_SERVER_OPTIONS = r"""
+$ErrorActionPreference = 'Stop'
+$ok = $true; $err = $null; $options = @{}
+try {
+    foreach ($o in @(Get-DhcpServerv4OptionValue -ErrorAction Stop)) {
+        if ($null -eq $o) { continue }
+        $options["" + $o.OptionId] = [PSCustomObject]@{ name = $o.Name; value = @($o.Value) }
+    }
+} catch { $ok = $false; $err = "$($_.Exception.Message)" }
+[PSCustomObject]@{ ok = $ok; error = $err; options = $options } | ConvertTo-Json -Compress -Depth 5
 """
 
 
@@ -716,6 +736,35 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
             _run_ps, server, creds, _PS_LIST_TOPOLOGY, connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC
         )
         return _parse_scopes(raw)
+
+    async def get_server_options(self, server: Any) -> dict[str, Any]:
+        """The options set for the whole server, not for one scope (#6987).
+
+        Returns ``{"ok", "error", "options"}``, ``options`` keyed like a
+        scope's. A scope's clients get these too, and the scope's own value of
+        an option wins. ``ok`` false means the read failed and ``options`` is
+        empty because unknown, not because the server has none. Never raises.
+
+        Policies, reservations and vendor or user classes hold options of their
+        own, which are not read.
+        """
+        try:
+            creds = _load_credentials(server)
+            raw = await asyncio.to_thread(
+                _run_ps,
+                server,
+                creds,
+                _PS_LIST_SERVER_OPTIONS,
+                connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
+            )
+            return _parse_server_options(raw)
+        except Exception as exc:  # noqa: BLE001 — reported, never fatal to the caller
+            logger.warning(
+                "windows_dhcp_server_options_failed",
+                server=str(getattr(server, "id", "")),
+                error=str(exc),
+            )
+            return {"ok": False, "error": str(exc), "options": {}}
 
     async def get_failover_relationships(self, server: Any) -> dict[str, Any]:
         """Every failover relationship on the server (#1110).
@@ -2032,6 +2081,21 @@ def _parse_probe(raw: str, scope_ids: Sequence[str]) -> dict[str, Any]:
             raise RuntimeError(f"Windows DHCP scope probe did not report scope {requested!r}")
         scopes[sid] = by_id[sid]
     return {"scopes": scopes, "failover": _shape_failover_block(parsed.get("failover"))}
+
+
+def _parse_server_options(raw: str) -> dict[str, Any]:
+    """Shape the JSON of ``_PS_LIST_SERVER_OPTIONS``. No usable output is a
+    failed read, never a server without options."""
+    parsed = json.loads((raw or "").strip() or "null")
+    if not isinstance(parsed, dict) or "ok" not in parsed:
+        raise RuntimeError("server option read returned no usable output")
+    if not parsed["ok"]:
+        error = str(parsed.get("error") or "server option read failed")
+        return {"ok": False, "error": error, "options": {}}
+    options = _translate_options(parsed.get("options") or {})
+    # Option 81 at this level is the server's DNS dynamic-update setting.
+    options.pop(f"opt-{_DNS_SETTINGS_OPTION_ID}", None)
+    return {"ok": True, "error": None, "options": options}
 
 
 def _translate_options(raw_options: dict[str, Any]) -> dict[str, Any]:

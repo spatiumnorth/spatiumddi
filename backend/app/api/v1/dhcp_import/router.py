@@ -57,6 +57,7 @@ from app.services.dhcp_import import (
     drop_invalid_reservations,
     drop_unservable_hostnames,
     fix_lease_times,
+    leave_out_server_options,
     parse_isc_config,
     parse_kea_config,
     parse_windows_dhcp_server,
@@ -147,6 +148,8 @@ class ImportedScopeOut(BaseModel):
     skipped_options: dict = Field(default_factory=dict)
     ha_info: str | None = None
     parse_warnings: list[str] = Field(default_factory=list)
+    # The names in ``options`` that come from the source server's own options.
+    server_options: list[str] = Field(default_factory=list)
 
 
 class ScopeConflictOut(BaseModel):
@@ -328,6 +331,7 @@ def _scope_to_pydantic(s: ImportedScope) -> ImportedScopeOut:
         skipped_options=dict(s.skipped_options),
         ha_info=s.ha_info,
         parse_warnings=list(s.parse_warnings),
+        server_options=list(s.server_options),
     )
 
 
@@ -369,6 +373,7 @@ def _scope_from_pydantic(o: ImportedScopeOut) -> ImportedScope:
         skipped_options=dict(o.skipped_options),
         ha_info=o.ha_info,
         parse_warnings=list(o.parse_warnings),
+        server_options=list(o.server_options),
     )
 
 
@@ -593,6 +598,10 @@ async def _attach_conflicts(
         scope_cidrs=[s.subnet_cidr for s in preview.scopes],
         target_group_id=target_group_id,
         ipam_space_id=ipam_space_id,
+    )
+    # #6987 — a Windows group's scopes take no copy of another server's options.
+    preview.warnings.extend(
+        await leave_out_server_options(db, preview, target_group_id=target_group_id)
     )
     # #3335 — a reservation outside its subnet is never stored; say so here.
     # First, so a dropped reservation is not also named for its hostname.

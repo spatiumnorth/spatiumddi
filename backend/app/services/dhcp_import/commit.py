@@ -64,7 +64,7 @@ from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp.class_refs import reserved_name_reason
 from app.services.dhcp.normalize import canonical_duid, distinct_client_id, norm_duid, norm_mac
-from app.services.dhcp.option_spelling import group_raw_codes
+from app.services.dhcp.option_spelling import group_drivers, group_raw_codes
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
     raw_code_keys,
@@ -100,6 +100,7 @@ from app.services.lock_order import lock_ipam_spaces, share_ipam_hold
 
 from .canonical import (
     MAX_LEASE_SECONDS,
+    SERVER_OPTIONS_NOTE,
     ConflictAction,
     ImportedClientClass,
     ImportedPool,
@@ -330,6 +331,38 @@ def drop_invalid_pools(scopes: list[ImportedScope]) -> list[str]:
                     continue
             scope.pools.append(pool)
     return warnings + bounded_lines(overlaps)
+
+
+async def leave_out_server_options(
+    db: AsyncSession, preview: ImportPreview, *, target_group_id: uuid.UUID
+) -> list[str]:
+    """Take the source server's own options back out of the scopes when the
+    target group is served by Windows only (#6987).
+
+    A Windows server hands its own options to every scope itself. A copy on the
+    scope would be written back to Windows as a scope option by the next save,
+    and the sync, which reads scope options only, would remove it again. Runs on
+    the preview and again on the commit; returns the line to show, once.
+    """
+    if await group_drivers(db, target_group_id) != {"windows_dhcp"}:
+        return []
+    left_out: set[str] = set()
+    for scope in preview.scopes:
+        for name in scope.server_options:
+            scope.options.pop(name, None)
+            left_out.add(name)
+        scope.server_options = []
+        scope.parse_warnings = [
+            w for w in scope.parse_warnings if not w.startswith(SERVER_OPTIONS_NOTE)
+        ]
+    if not left_out:
+        return []
+    return [
+        f"Not copied to the scopes, because the target group is served by Windows: "
+        f"{', '.join(sorted(left_out))}. These are set in the source server's own options "
+        "(Server Options), which Windows gives to every scope itself. If the target group's "
+        "server is another one, set them in its Server Options."
+    ]
 
 
 def _drop_refused_options(options: dict[str, Any], *, address_family: str, owner: str) -> list[str]:
@@ -807,10 +840,13 @@ async def describe_client_classes(
 async def describe_raw_options(
     db: AsyncSession, preview: ImportPreview, *, target_group_id: uuid.UUID
 ) -> list[str]:
-    """Name, before the commit, each option of a Kea file that only its code
-    names and that the target group's servers cannot be given. The commit drops
-    them (``rekey_raw_options``). Read-only."""
-    if preview.source != "kea":
+    """Name, before the commit, each option of a Kea file or a Windows server
+    that only its code names and that the target group's servers cannot be
+    given. The commit drops them (``rekey_raw_options``). Read-only.
+
+    A Windows server's own options (#6987) often hold such codes (44 and 46,
+    WINS), and the preview shows them on each scope."""
+    if preview.source not in ("kea", "windows_dhcp"):
         return []
     owners: list[tuple[str, str, dict[str, Any]]] = []
     for scope in preview.scopes:
@@ -2642,6 +2678,7 @@ async def commit_import(
     now = datetime.now(UTC)
     results: list[CommitScopeResult] = []
     warnings = [w for w in preview.warnings if not w.startswith(_FORECAST_PREFIX)]
+    warnings.extend(await leave_out_server_options(db, preview, target_group_id=target_group_id))
     # Reservations first, so a dropped one is not also named for its hostname.
     warnings.extend(drop_invalid_reservations(preview.scopes))
     warnings.extend(drop_duplicate_reservations(preview.scopes))

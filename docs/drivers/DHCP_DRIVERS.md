@@ -338,6 +338,7 @@ Located at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spati
 | `get_leases` | ✅ | `Get-DhcpServerv4Scope` → `Get-DhcpServerv4Lease` per scope via WinRM. |
 | `get_scope_leases` | ✅ | `Get-DhcpServerv4Lease -ScopeId` for one scope, for the cutover's lease handover (#6193). |
 | `get_scopes` | ✅ | `Get-DhcpServerv4Scope` + options + exclusions + reservations in one PowerShell call, JSON-serialised back. |
+| `get_server_options` | ✅ | `Get-DhcpServerv4OptionValue` with neither `-ScopeId` nor `-ReservedIP`: the options of the whole server (#6987). Used by the import and the cutover parity check only; the sync stores scope options, so a server option is never written back as a scope option. `ok` false means the read failed, not "no options". |
 | `apply_scope` / `remove_scope` | ✅ | `Add-DhcpServerv4Scope` / `Remove-DhcpServerv4Scope`. Called per-object from the API — not via a bundle push. |
 | `apply_reservation` / `remove_reservation` | ✅ | `Add-DhcpServerv4Reservation` / `Remove-DhcpServerv4Reservation`. |
 | `apply_exclusion` / `remove_exclusion` | ✅ | `Add-DhcpServerv4ExclusionRange` / `Remove-DhcpServerv4ExclusionRange`. |

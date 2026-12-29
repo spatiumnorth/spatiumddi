@@ -262,7 +262,14 @@ Three sources, all reducing to canonical `ImportedScope` +
 - **Windows DHCP live-pull** *(Phase 2)* — pick a registered
   `windows_dhcp` server with WinRM credentials; the importer reuses the
   Path A read driver (`Get-DhcpServerv4Scope` + option values +
-  exclusion ranges + reservations). IPv4 only.
+  exclusion ranges + reservations). IPv4 only. The options set for the
+  whole server (**Server Options**) are read too: each scope takes those
+  it does not set itself, and the preview names them on the scope. A
+  target group served by Windows only takes no copy, because a Windows
+  server gives its own options to every scope; the preview says which.
+  Options in policies, on reservations, or for a vendor or user class are
+  not read, and the preview says so. If the server options cannot be
+  read, the preview says that too.
 - **ISC `dhcpd.conf`** *(Phase 3)* — upload a `dhcpd.conf`. A hand-rolled
   tokeniser + walker maps `subnet` / `subnet6` → scopes, `range` /
   `range6` / `prefix6` / `pool {}` → pools, `host` → reservations (a
@@ -923,7 +930,15 @@ the pre-flight's business, not parity's.
 
 **DHCP** diffs `get_scopes()` against the managed scope — lease time,
 the pool set as `(start, end, type)` triples, reservations keyed by
-MAC, and scope options by canonical name. Activation posture is
+MAC, and options by canonical name. The Windows side is what a client of
+the scope gets: the scope's own options over the server's (**Server
+Options**), so a server option missing here is a difference. The subnet's
+domain name counts as option 15 for a Kea target, which serves it. If the
+server options cannot be read, the report is `unverified`. Options in
+policies, on reservations, or for a vendor or user class are not compared,
+and the report says so. A DHCP report stored by an earlier release
+compared scope options only and has to be run again before the switch.
+Activation posture is
 reported as a *warning*, never as a difference: through the parallel
 run the two sides are deliberately never both active, so a mismatch
 there is the expected posture, and recording it as a difference would
