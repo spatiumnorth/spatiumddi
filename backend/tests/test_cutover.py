@@ -15,19 +15,24 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from httpx import AsyncClient
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.crypto import encrypt_dict
 from app.core.security import create_access_token
+from app.db import get_db
 from app.drivers.dhcp import windows as windows_mod
 from app.drivers.dns.base import RecordData
 from app.drivers.dns.windows import PulledRecords
+from app.main import app
+from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.cutover import CutoverItem, CutoverPlan
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup, DHCPStaticAssignment
@@ -1617,3 +1622,176 @@ async def test_lease_handover_of_a_quiet_scope_can_be_committed(
     await db_session.refresh(item)
     assert item.lease_handover["created"] == 0
     assert item.stage == "preflight_done"
+
+
+# ── #6986 / #7001 — what the plan says of a DHCP switch ─────────────────
+
+_DENIED = (
+    "winrm exit=1: Failed to set the state of scope 10.20.0.0 on DHCP server win-dhcp. "
+    "Access is denied."
+)
+
+
+class _Windows(_FakeDHCPDriver):
+    """One Windows scope that keeps its state, and can refuse or lose a write."""
+
+    def __init__(self, *, active: bool = True) -> None:
+        super().__init__()
+        self.active = active
+        self.refuse: Exception | None = None
+        self.apply_anyway = False  # the change lands and its answer is lost
+        self.away = False  # not even a read answers
+
+    async def get_scopes(self, server: Any) -> list[dict[str, Any]]:
+        if self.away:
+            raise RuntimeError("cannot connect to 10.0.0.11:5985")
+        return [_windows_scope(is_active=self.active)]
+
+    async def set_scope_state(self, server: Any, scope_id: str, *, active: bool) -> None:
+        if self.refuse is None or self.apply_anyway:
+            self.active = active
+        self.state_calls.append((scope_id, active))
+        if self.refuse is not None:
+            raise self.refuse
+
+
+class _Switch:
+    """A plan driven through the API, one session per request as in production,
+    and read back on a session of its own."""
+
+    base: str
+    headers: dict[str, str]
+    item_id: uuid.UUID
+    scope_id: uuid.UUID
+
+    def __init__(self, db: AsyncSession, client: AsyncClient, windows: _Windows) -> None:
+        self.client, self.windows = client, windows
+        self.sessions = async_sessionmaker(db.bind, expire_on_commit=False)
+
+    async def post(self, action: str, **body: Any) -> Any:
+        return await self.client.post(
+            f"{self.base}/items/{self.item_id}/{action}",
+            headers=self.headers,
+            **({"json": body} if action == "cutover" else {}),
+        )
+
+    async def plan(self) -> dict[str, Any]:
+        res = await self.client.get(self.base, headers=self.headers)
+        assert res.status_code == 200, res.text
+        item: dict[str, Any] = res.json()["items"][0]
+        return item
+
+    async def events(self) -> list[dict[str, Any]]:
+        res = await self.client.get(f"{self.base}/events", headers=self.headers)
+        return list(reversed(res.json()))
+
+    async def audit(self) -> list[tuple[str, str]]:
+        async with self.sessions() as fresh:
+            rows = await fresh.execute(
+                select(AuditLog.action, AuditLog.result)
+                .where(AuditLog.resource_type == "cutover_plan")
+                .order_by(AuditLog.seq)
+            )
+            return [(a, r) for a, r in rows.all()]
+
+    async def managed_active(self) -> bool:
+        async with self.sessions() as fresh:
+            scope = await fresh.get(DHCPScope, self.scope_id)
+            assert scope is not None
+            return scope.is_active
+
+
+@pytest_asyncio.fixture
+async def switch(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_Switch]:
+    windows = _Windows()
+    monkeypatch.setattr(switch_mod, "WindowsDHCPReadOnlyDriver", lambda: windows)
+    monkeypatch.setattr(readiness_mod, "get_dhcp_driver", lambda _d: windows)
+    run = _Switch(db_session, client, windows)
+
+    db_session.add(FeatureModule(id="migration.cutover", enabled=True))
+    user = await _user(db_session)
+    group, source, scope, _subnet = await _dhcp_side(db_session)
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dhcp_scope",
+        source_ref="10.20.0.0",
+        user=user,
+        source_dhcp=source,
+        dhcp_group_id=group.id,
+        scope=scope,
+        parity_ok=True,
+    )
+    await db_session.commit()
+    run.base = f"/api/v1/migration/cutover/plans/{plan.id}"
+    run.item_id, run.scope_id = item.id, scope.id
+    run.headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    async def _per_request() -> AsyncIterator[AsyncSession]:
+        async with run.sessions() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _per_request
+    yield run
+
+
+async def test_dhcp_switch_and_way_back_are_stored(switch: _Switch) -> None:
+    res = await switch.post("cutover", force=True)
+    assert res.status_code == 200, res.text
+
+    item = await switch.plan()
+    assert item["stage"] == "cut_over"
+    assert item["cut_over_at"][:19] == res.json()["cut_over_at"][:19]
+    assert [e["kind"] for e in await switch.events()] == ["cutover"]
+
+    res = await switch.post("rollback")
+    assert res.status_code == 200, res.text
+    item = await switch.plan()
+    assert (item["stage"], item["cut_over_at"]) == ("rolled_back", None)
+    assert item["rolled_back_at"] is not None
+    assert [e["kind"] for e in await switch.events()] == ["cutover", "rollback"]
+    assert (switch.windows.active, await switch.managed_active()) == (True, False)
+
+
+async def test_dhcp_item_switched_but_not_stored_can_be_recorded(switch: _Switch) -> None:
+    """What 1.1.0 / 1.1.1 left behind: SpatiumDDI serves, the item says
+    ``parity_checked``. It must not be told to deactivate the only server."""
+    async with switch.sessions() as other:
+        scope = await other.get(DHCPScope, switch.scope_id)
+        assert scope is not None
+        scope.is_active = True
+        await other.commit()
+    switch.windows.active = False
+
+    res = await switch.post("cutover")
+    assert res.status_code == 409, res.text
+    codes = {b["code"]: b["severity"] for b in res.json()["detail"]["blockers"]}
+    assert codes["managed_scope_active"] == "warn"
+    assert "Deactivate the SpatiumDDI scope" not in res.text
+
+    res = await switch.post("cutover", force=True)
+    assert res.status_code == 200, res.text
+    assert (await switch.plan())["stage"] == "cut_over"
+    assert (switch.windows.active, await switch.managed_active()) == (False, True)
+
+
+async def test_dhcp_recording_a_made_switch_never_wakes_windows_on_failure(
+    switch: _Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with switch.sessions() as other:
+        scope = await other.get(DHCPScope, switch.scope_id)
+        assert scope is not None
+        scope.is_active = True
+        await other.commit()
+    switch.windows.active = False
+
+    def _boom(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("storing failed")
+
+    monkeypatch.setattr(switch_mod, "_record_event", _boom)
+    with pytest.raises(RuntimeError, match="storing failed"):
+        await switch.post("cutover", force=True)
+
+    assert ("10.20.0.0", True) not in switch.windows.state_calls
+    assert await switch.managed_active() is True

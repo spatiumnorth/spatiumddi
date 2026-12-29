@@ -1696,6 +1696,7 @@ function SwitchControls({
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
     qc.invalidateQueries({ queryKey: ["cutover", "plans"] });
+    qc.invalidateQueries({ queryKey: ["cutover", "events", planId] });
   };
 
   const cutMut = useMutation({

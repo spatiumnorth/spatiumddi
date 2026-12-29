@@ -24,7 +24,8 @@ least clever code in the package:
   this module decides when to invoke it — see ``_cutover_dhcp`` /
   ``_rollback_dhcp``. Committing at the wrong point is how a failed transaction
   ends with both servers answering, which is the one outcome the ordering above
-  exists to prevent.
+  exists to prevent. Whatever the plan is to keep (stage, time, timeline event)
+  is staged *before* a commit: nothing after the last commit is stored (#6986).
 * **DNS is not switched here at all.** There is no server-side flag we own:
   which server answers for a zone is decided by the delegation at the parent
   (or by what the resolvers forward to), and both live outside SpatiumDDI. So
@@ -272,13 +273,17 @@ async def _cutover_dhcp(
     source_server = await _require_source_dhcp_server(db, plan)
     driver = WindowsDHCPReadOnlyDriver()
     actions: list[str] = []
+    # Already on: the switch was made before (a plan switched on 1.1.0 / 1.1.1
+    # still shows the stage before, #6986). Nothing to activate, and nothing to
+    # give back to Windows if storing it fails.
+    managed_was_active = scope.is_active
 
     # #4376 — re-check at the point of no return: the preflight verdict can be
     # stale, and once Windows is down a refusal here would leave the subnet
     # with no DHCP at all.
     from app.api.v1.dhcp.pools import scope_activation_class_problems  # noqa: PLC0415
 
-    problems = await scope_activation_class_problems(db, scope)
+    problems = [] if managed_was_active else await scope_activation_class_problems(db, scope)
     if problems:
         raise CutoverBlocked(
             f"{item.source_ref} is not ready to cut over: the managed scope cannot be "
@@ -297,14 +302,54 @@ async def _cutover_dhcp(
     )
 
     try:
-        scope.is_active = True
-        await db.flush()
-        collect_wake(dhcp_group_channel(scope.group_id))
-        # Commit here, inside the guard. The Windows scope is already down; if
-        # sealing the managed scope's activation fails, the database rolls back
-        # to "managed inactive" while the subnet has no DHCP at all — so the
-        # compensation below has to cover a failed commit exactly as it covers a
-        # failed flush.
+        if not managed_was_active:
+            scope.is_active = True
+            await db.flush()
+            collect_wake(dhcp_group_channel(scope.group_id))
+            actions.append(f"Activated the managed scope for {scope.id} in SpatiumDDI")
+        else:
+            actions.append("The managed scope was already active in SpatiumDDI")
+
+        now = datetime.now(UTC)
+        item.stage = "cut_over"
+        item.cut_over_at = now
+        item.rolled_back_at = None
+
+        result: dict[str, Any] = {
+            "kind": item.kind,
+            "source_ref": item.source_ref,
+            "stage": item.stage,
+            "cut_over_at": now.isoformat(),
+            "actions": actions,
+            "instructions": [
+                "Watch the DHCP activity log for the first renewals landing on the managed "
+                "server.",
+                "Leave the Windows scope deactivated (not deleted) until the longest lease has "
+                "expired — deactivated is what makes the rollback a single call.",
+            ],
+            "recovery_estimate_seconds": scope.lease_time,
+            "acknowledged_warnings": [b.as_dict() for b in acknowledged],
+        }
+        _record_event(
+            db,
+            plan=plan,
+            item=item,
+            kind="cutover",
+            summary=(
+                f"Recorded the cutover of DHCP scope {item.source_ref}: already inactive on "
+                f"{source_server.name} and active in SpatiumDDI"
+                if managed_was_active
+                else f"Cut DHCP scope {item.source_ref} over: deactivated on "
+                f"{source_server.name}, activated in SpatiumDDI"
+            ),
+            detail=result,
+            current_user=current_user,
+        )
+        # Commit here, inside the guard, with the stage and the event in it. The
+        # Windows scope is already down; if sealing the managed scope's
+        # activation fails, the database rolls back to "managed inactive" while
+        # the subnet has no DHCP at all — so the compensation below has to cover
+        # a failed commit exactly as it covers a failed flush.
         if finalize is not None:
             await finalize()
     except Exception:
@@ -313,59 +358,27 @@ async def _cutover_dhcp(
         # server back before surfacing the failure. Best-effort — if the
         # compensation itself fails there is nothing further we can do from
         # here, and the original error is the one worth reporting.
-        try:
-            await driver.set_scope_state(source_server, item.source_ref, active=True)
-            logger.warning(
-                "cutover_dhcp_compensated",
-                plan_id=str(plan.id),
-                item_id=str(item.id),
-                scope_id=item.source_ref,
-                detail="managed scope activation failed; Windows scope re-activated",
-            )
-        except Exception as comp_exc:  # noqa: BLE001 — report, never mask the original
-            logger.error(
-                "cutover_dhcp_compensation_failed",
-                plan_id=str(plan.id),
-                item_id=str(item.id),
-                scope_id=item.source_ref,
-                error=str(comp_exc),
-                detail="subnet may currently have NO active DHCP server — re-activate by hand",
-            )
+        if not managed_was_active:
+            try:
+                await driver.set_scope_state(source_server, item.source_ref, active=True)
+                logger.warning(
+                    "cutover_dhcp_compensated",
+                    plan_id=str(plan.id),
+                    item_id=str(item.id),
+                    scope_id=item.source_ref,
+                    detail="managed scope activation failed; Windows scope re-activated",
+                )
+            except Exception as comp_exc:  # noqa: BLE001 — report, never mask the original
+                logger.error(
+                    "cutover_dhcp_compensation_failed",
+                    plan_id=str(plan.id),
+                    item_id=str(item.id),
+                    scope_id=item.source_ref,
+                    error=str(comp_exc),
+                    detail="subnet may currently have NO active DHCP server — re-activate by hand",
+                )
         raise
 
-    actions.append(f"Activated the managed scope for {scope.id} in SpatiumDDI")
-
-    now = datetime.now(UTC)
-    item.stage = "cut_over"
-    item.cut_over_at = now
-    item.rolled_back_at = None
-
-    result: dict[str, Any] = {
-        "kind": item.kind,
-        "source_ref": item.source_ref,
-        "stage": item.stage,
-        "cut_over_at": now.isoformat(),
-        "actions": actions,
-        "instructions": [
-            "Watch the DHCP activity log for the first renewals landing on the managed server.",
-            "Leave the Windows scope deactivated (not deleted) until the longest lease has "
-            "expired — deactivated is what makes the rollback a single call.",
-        ],
-        "recovery_estimate_seconds": scope.lease_time,
-        "acknowledged_warnings": [b.as_dict() for b in acknowledged],
-    }
-    _record_event(
-        db,
-        plan=plan,
-        item=item,
-        kind="cutover",
-        summary=(
-            f"Cut DHCP scope {item.source_ref} over: deactivated on {source_server.name}, "
-            "activated in SpatiumDDI"
-        ),
-        detail=result,
-        current_user=current_user,
-    )
     return result
 
 
@@ -575,6 +588,10 @@ async def _rollback_dhcp(
         detail=result,
         current_user=current_user,
     )
+    # A second commit: the one above was made before Windows was asked, and
+    # without this one the event is lost (#6986).
+    if finalize is not None:
+        await db.commit()
     return result
 
 

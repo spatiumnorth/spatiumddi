@@ -1064,6 +1064,8 @@ to name the transport error when that is what happened); no target zone
 or not trustworthy; and `managed_scope_active`, which refuses a DHCP
 item whose managed scope is already active while Windows is still
 serving — the parallel run must be structurally unreachable to clients.
+With the Windows scope already inactive it is a warning instead (see
+Phase 3c).
 Warnings: parity differences, a missing reverse zone, nonsecure dynamic
 updates, an AD-integrated source zone, a view-scoped target zone, an
 already-inactive source scope, and a pending lease handover.
@@ -1181,6 +1183,16 @@ seconds. If activating the managed scope then fails, the Windows scope
 is put back (best-effort, logged); if that compensation also fails, the
 log says in so many words that the subnet may currently have no active
 DHCP server.
+
+The item's stage, its time and the timeline entry are stored with the
+switch.
+
+SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the
+stage. Such an item still reads `parity_checked` or `preflight_done`
+while SpatiumDDI serves. **Do not deactivate the SpatiumDDI scope.** Run
+the parity check again, then **Cut over** and acknowledge the warnings:
+with Windows already inactive this changes neither server and records
+the switch, with the time of this second press.
 
 **DNS is not switched here at all**, because there is no server-side
 flag SpatiumDDI owns: which server answers for a zone is decided by the
