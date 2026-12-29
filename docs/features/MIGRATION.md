@@ -1185,7 +1185,13 @@ log says in so many words that the subnet may currently have no active
 DHCP server.
 
 The item's stage, its time and the timeline entry are stored with the
-switch.
+switch. When Windows does not change its scope (access denied, service
+stopped, host not answering), the answer is **502** with what Windows
+said and which side serves now, the timeline and the audit log record
+the failed attempt, and the item keeps its stage. On the way back the
+item reads `rolled_back` only after Windows has activated its scope. One
+DHCP scope takes one switch or way back at a time: a second request gets
+**409** while the first runs.
 
 SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the
 stage. Such an item still reads `parity_checked` or `preflight_done`

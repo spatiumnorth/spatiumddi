@@ -1712,6 +1712,8 @@ function SwitchControls({
       setConfirmOpen(false);
       setError(extractError(err));
       setRefused(extractBlockers(err));
+      // A refusal or a failure is stored too: blockers, scope state, timeline.
+      invalidate();
     },
   });
 
@@ -1728,6 +1730,8 @@ function SwitchControls({
       setRollbackOpen(false);
       setError(extractError(err));
       setRefused(extractBlockers(err));
+      // A refusal or a failure is stored too: blockers, scope state, timeline.
+      invalidate();
     },
   });
 

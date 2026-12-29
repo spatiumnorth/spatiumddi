@@ -1754,6 +1754,74 @@ async def test_dhcp_switch_and_way_back_are_stored(switch: _Switch) -> None:
     assert (switch.windows.active, await switch.managed_active()) == (True, False)
 
 
+async def test_dhcp_switch_refused_by_windows_is_told_and_recorded(switch: _Switch) -> None:
+    switch.windows.refuse = RuntimeError(_DENIED)
+
+    res = await switch.post("cutover", force=True)
+    assert res.status_code == 502, res.text
+    detail = res.json()["detail"]
+    assert detail.startswith("Windows DHCP push failed: win-dhcp: ")
+    assert "Access is denied." in detail and "still active and serving" in detail
+
+    item = await switch.plan()
+    assert (item["stage"], item["cut_over_at"]) == ("parity_checked", None)
+    assert (switch.windows.active, await switch.managed_active()) == (True, False)
+    (event,) = await switch.events()
+    assert event["kind"] == "cutover" and "failed" in event["summary"]
+    assert "Access is denied" in event["detail"]["error"]
+    assert await switch.audit() == [("cutover_item_failed", "error")]
+
+
+async def test_dhcp_way_back_refused_leaves_the_plan_cut_over(switch: _Switch) -> None:
+    assert (await switch.post("cutover", force=True)).status_code == 200
+    before = await switch.plan()
+    switch.windows.refuse = RuntimeError(_DENIED)
+
+    res = await switch.post("rollback")
+    assert res.status_code == 502, res.text
+    assert "Access is denied." in res.json()["detail"]
+
+    item = await switch.plan()
+    assert item["stage"] == "cut_over"
+    assert (item["cut_over_at"], item["rolled_back_at"]) == (before["cut_over_at"], None)
+    assert (switch.windows.active, await switch.managed_active()) == (False, True)
+    last = (await switch.events())[-1]
+    assert last["kind"] == "rollback" and "failed" in last["summary"]
+    assert (await switch.audit())[-1] == ("rollback_cutover_item_failed", "error")
+
+    # And it can be run again once Windows accepts it.
+    switch.windows.refuse = None
+    assert (await switch.post("rollback")).status_code == 200
+    assert (await switch.plan())["stage"] == "rolled_back"
+
+
+async def test_dhcp_way_back_with_the_host_away_keeps_spatiumddi_serving(
+    switch: _Switch,
+) -> None:
+    assert (await switch.post("cutover", force=True)).status_code == 200
+    switch.windows.refuse = ConnectionError()
+    switch.windows.away = True
+
+    res = await switch.post("rollback")
+    assert res.status_code == 502, res.text
+    assert "ConnectionError" in res.json()["detail"]
+    assert await switch.managed_active() is True
+    assert (await switch.plan())["stage"] == "cut_over"
+
+
+async def test_dhcp_way_back_that_applied_but_lost_its_answer_does_not_overlap(
+    switch: _Switch,
+) -> None:
+    assert (await switch.post("cutover", force=True)).status_code == 200
+    switch.windows.refuse = RuntimeError("read timed out")
+    switch.windows.apply_anyway = True
+
+    res = await switch.post("rollback")
+    assert res.status_code == 502, res.text
+    assert "Run Roll back again" in res.json()["detail"]
+    assert (switch.windows.active, await switch.managed_active()) == (True, False)
+
+
 async def test_dhcp_item_switched_but_not_stored_can_be_recorded(switch: _Switch) -> None:
     """What 1.1.0 / 1.1.1 left behind: SpatiumDDI serves, the item says
     ``parity_checked``. It must not be told to deactivate the only server."""
@@ -1795,3 +1863,39 @@ async def test_dhcp_recording_a_made_switch_never_wakes_windows_on_failure(
 
     assert ("10.20.0.0", True) not in switch.windows.state_calls
     assert await switch.managed_active() is True
+
+
+async def test_dhcp_switch_whose_commit_fails_is_recorded(
+    switch: _Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = switch_mod._record_event
+
+    def _boom(db: AsyncSession, **kw: Any) -> None:
+        real(db, **kw)
+        raise RuntimeError("storing failed")
+
+    monkeypatch.setattr(switch_mod, "_record_event", _boom)
+    with pytest.raises(RuntimeError, match="storing failed"):
+        await switch.post("cutover", force=True)
+
+    assert (switch.windows.active, await switch.managed_active()) == (True, False)
+    assert (await switch.plan())["stage"] == "parity_checked"
+    (event,) = await switch.events()
+    assert "failed while storing it" in event["summary"]
+    assert await switch.audit() == [("cutover_item_failed", "error")]
+
+
+@pytest.mark.parametrize("action", ["cutover", "rollback"])
+async def test_dhcp_second_switch_of_a_scope_is_refused_while_one_runs(
+    switch: _Switch, action: str
+) -> None:
+    async with switch.sessions() as other:
+        await other.execute(
+            text("SELECT pg_advisory_xact_lock(:ns, hashtext(:key))"),
+            {"ns": switch_mod.CUTOVER_SWITCH_NS, "key": str(switch.scope_id)},
+        )
+        res = await switch.post(action, force=True)
+
+    assert res.status_code == 409, res.text
+    assert "still running" in res.json()["detail"]
+    assert switch.windows.state_calls == []

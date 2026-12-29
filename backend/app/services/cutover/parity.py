@@ -697,7 +697,7 @@ def _diff_dhcp_activation(
 
     ``is_active`` is migration *state*, not configuration. Through the whole
     parallel-run phase the two sides are deliberately never both active (an
-    active managed scope is a hard blocker in
+    active managed scope beside a serving Windows one is a hard blocker in
     :mod:`app.services.cutover.readiness`, precisely so the two never answer at
     once), so a mismatch here is the expected posture rather than drift.
     Recording it as a ``ParityDifference`` would make ``is_parity`` structurally
