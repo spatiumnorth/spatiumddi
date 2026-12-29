@@ -651,7 +651,10 @@ timeline number at different points (#7044). The cluster-health row then names
 the copy as `not streaming`, and its log repeats `invalid resource manager ID`
 or `invalid record length` at one position. To confirm it, compare the history
 file of the highest number in that copy's `pg_wal` with the primary's file of
-the same name; different switch points mean the copy can never follow:
+the same name; different switch points mean the copy can never follow. The same
+switch points do not prove that it can: two copies that were promoted from the
+very same position hold identical files. A copy that stays `not streaming` with
+such a loop is rebuilt by hand:
 
 ```bash
 kubectl -n spatium exec <cluster>-<n> -c postgres -- ls /var/lib/postgresql/data/pgdata/pg_wal
@@ -668,8 +671,9 @@ copy that is named, never the primary:
 ```bash
 # k3s appliance; <n> is the stuck instance's number, not the primary's.
 kubectl -n spatium cnpg destroy <cluster> <n>
-# or, without the plugin: delete its PVC, then its pod
-kubectl -n spatium delete pvc <cluster>-<n>
+# or, without the plugin: delete its PVC, then its pod. --wait=false, because
+# the claim is only removed once the pod that uses it is gone.
+kubectl -n spatium delete pvc <cluster>-<n> --wait=false
 kubectl -n spatium delete pod <cluster>-<n>
 ```
 

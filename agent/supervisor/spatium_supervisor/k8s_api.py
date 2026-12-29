@@ -2041,7 +2041,10 @@ def _exec_at(
         except (OSError, http.client.HTTPException) as exc:
             raise RuntimeError(f"kubeapi exec: {exc}") from exc
         if resp.status != 101:
-            body = resp.read(512).decode("utf-8", "replace")
+            try:
+                body = resp.read(512).decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException) as exc:
+                body = f"(body not read: {exc})"
             return resp.status, None, f"kubeapi status {resp.status}: {body[:200]}"
         try:
             # ``resp.fp`` is the buffered reader of the socket: frames that
@@ -2056,7 +2059,8 @@ def _exec_at(
 
 def _exec_in_postgres(namespace: str, pod: str, command: list[str]) -> tuple[str | None, str]:
     """stdout of ``command`` in ``pod``'s postgres container, or ``(None,
-    why)``. The same apiserver order as :func:`_request` (this node's first)."""
+    why)``. The same apiserver order as :func:`_request`: this node's first,
+    and not at all while it is skipped there after a failed attempt."""
     cfg = get_config()
     if cfg is None:
         return None, "k3s kubeapi not reachable (no config resolved)"
@@ -2067,7 +2071,14 @@ def _exec_in_postgres(namespace: str, pod: str, command: list[str]) -> tuple[str
     path = f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(pod)}/exec?{query}"
     targets = [(cfg.host, cfg.port)]
     local = _local_apiserver_host(cfg)
-    if local and local != cfg.host:
+    if (
+        local
+        and local != cfg.host
+        and (
+            _local_failed_at is None
+            or time.monotonic() - _local_failed_at >= _LOCAL_APISERVER_RETRY_AFTER_S
+        )
+    ):
         targets.insert(0, (local, _LOCAL_APISERVER_PORT))
     why = ""
     for host, port in targets:
@@ -2119,7 +2130,11 @@ def _history_fork(
     number never meet again. Anything that cannot be read is not a difference,
     nor is one list being the start of the other. A copy that is merely behind
     holds the same file as the primary, or one of an earlier number the primary
-    holds too."""
+    holds too.
+
+    The same file is not proof of the opposite: two copies that promoted from
+    the very same position write the same lines and still cannot follow each
+    other. That is not detected here, and such a copy stays held."""
     listing, why = _exec_in_postgres(namespace, copy, ["ls", _PG_WAL_DIR])
     if listing is None:
         return None, f"its timeline history could not be read: {why}"

@@ -372,3 +372,26 @@ def test_the_chart_grants_the_exec_and_narrows_it_to_what_the_supervisor_runs():
     assert re.search(pod, f"{CLUSTER}-12") and not re.search(pod, "spatium-control-api-0")
     assert re.search(path, f"{k8s_api._PG_WAL_DIR}/{FILE_24}")
     assert not re.search(path, f"{k8s_api._PG_WAL_DIR}/../global/pg_control")
+
+
+@pytest.mark.parametrize("failed_at, asked", [(None, ["10.0.0.7", "kube"]), (995.0, ["kube"])])
+def test_the_exec_skips_this_nodes_apiserver_while_the_other_calls_do(
+    monkeypatch, failed_at, asked
+):
+    cfg = k8s_api.KubeConfig.__new__(k8s_api.KubeConfig)
+    for name, value in (("host", "kube"), ("port", 443), ("in_cluster", True)):
+        object.__setattr__(cfg, name, value)
+    hosts: list[str] = []
+
+    def at(host, port, cfg, path, token):
+        hosts.append(host)
+        raise RuntimeError("timed out")
+
+    monkeypatch.setenv("HOST_IP", "10.0.0.7")
+    monkeypatch.setattr(k8s_api, "get_config", lambda: cfg)
+    monkeypatch.setattr(k8s_api, "current_token", lambda: "t")
+    monkeypatch.setattr(k8s_api.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(k8s_api, "_local_failed_at", failed_at)
+    monkeypatch.setattr(k8s_api, "_exec_at", at)
+    assert k8s_api._exec_in_postgres("spatium", P1, ["ls"]) == (None, "timed out")
+    assert hosts == asked

@@ -695,7 +695,8 @@ the reference topologies are in
     cluster-health page reads `degraded` (`readyInstances` below
     `instances`, or the copy named as not streaming). The manual equivalent
     is `kubectl cnpg destroy <cluster> <n>`, or deleting the instance's PVC
-    and then its pod; only for the copy that is named, never the primary.
+    (`--wait=false`) and then its pod; only for the copy that is named, never
+    the primary.
   - **Two copies on the same timeline number (#7044).** When all nodes are
     shut down and started minutes apart, two copies can each be promoted to
     the same new timeline, at different points. The former primary's
@@ -713,7 +714,10 @@ the reference topologies are in
     exec into the database pods. A ValidatingAdmissionPolicy
     (`spatium-supervisor-exec`) narrows the supervisor's `pods/exec` to `ls`
     of `pg_wal` and `cat` of one history file in the postgres container of an
-    instance pod. A copy that streams without a loop is not compared.
+    instance pod. A copy that streams without a loop is not compared. Two
+    copies that were promoted from the very same position hold identical files
+    although they cannot follow each other; that case is not detected, and the
+    copy is rebuilt by hand.
   - **A node that reboots while another one is lost (#6562).** CloudNativePG
     makes no pod while one of the database's pods is Pending or on its way
     out, and the pod on a lost node is that for as long as the node is away.
