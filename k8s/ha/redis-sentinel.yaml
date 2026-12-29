@@ -52,6 +52,9 @@ data:
     # credential itself.
     requirepass __PASSWORD__
     masterauth __PASSWORD__
+    # #7110: the user's name goes with the password: a master that has no
+    # password (yet) refuses a password alone, and takes it with the name.
+    masteruser default
 
   sentinel.conf.tmpl: |
     sentinel resolve-hostnames yes
