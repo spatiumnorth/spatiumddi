@@ -82,6 +82,12 @@ DGA_ALERTING_SCORE = 80.0
 # gone.
 RAW_LOG_RETENTION_HOURS = 24
 
+# How far back the newest scored hour may have begun for the scores to be up
+# to date. The rollup comes every 15 minutes and scores the running hour and
+# the one before it, so while it runs this is an hour and a quarter at most.
+# The rest is room for three missed runs.
+UP_TO_DATE_WITHIN = timedelta(hours=2)
+
 # Rows fetched per round trip from the server-side cursor in
 # ``aggregate_window``. They are all the rows it holds: what it keeps of a
 # client does not grow with the client's queries (#6978).
@@ -327,6 +333,28 @@ async def run_aggregation(
     }
 
 
+async def newest_scored_hour(db: AsyncSession) -> datetime | None:
+    """Start of the newest hour that has a score, or None without any score.
+
+    An hour that nobody scored has no row, so the rows of a period cannot
+    show that its last hours are missing (#7104). This asks for the whole
+    install and leaves no client out: a mute hides what a client did, not
+    that its hour was scored.
+
+    The start and not the end, because the running hour is scored while it
+    goes on. Only what came before its start has been looked at for sure.
+    """
+    newest = select(DNSClientWindow.window_start).order_by(DNSClientWindow.window_start.desc())
+    return (await db.execute(newest.limit(1))).scalar_one_or_none()
+
+
+def is_up_to_date(scored_until: datetime | None, *, now: datetime | None = None) -> bool:
+    """Whether ``newest_scored_hour`` is as new as it is while the rollup runs."""
+    if scored_until is None:
+        return False
+    return (now or datetime.now(UTC)) - scored_until <= UP_TO_DATE_WITHIN
+
+
 async def compute_threat_summary(
     db: AsyncSession, *, hours: int = 24, min_score: float = INTERESTING_SCORE
 ) -> dict[str, Any]:
@@ -391,6 +419,7 @@ async def compute_threat_summary(
             .limit(1)
         )
     ).scalar_one_or_none()
+    scored_until = await newest_scored_hour(db)
     return {
         "windows_scored": totals.windows or 0,
         "clients_seen": totals.clients or 0,
@@ -404,4 +433,7 @@ async def compute_threat_summary(
         # surface — an idle feature rendering as an all-clear is the
         # failure this whole feature exists to avoid.
         "has_data": (totals.windows or 0) > 0,
+        # Nor may "no threats" stand for hours that nobody has scored.
+        "scored_until": scored_until,
+        "up_to_date": is_up_to_date(scored_until),
     }

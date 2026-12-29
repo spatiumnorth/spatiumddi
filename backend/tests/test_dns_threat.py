@@ -569,6 +569,131 @@ async def test_muted_client_drops_out_of_summary_and_windows(
     assert any(w["client_ip"] == "10.0.0.8" and w["muted"] for w in shown)
 
 
+# ── until when the queries were scored (#7104) ────────────────────────
+#
+# An hour that nobody scored has no row, so a summary of the rows alone
+# reads the same whether the network was quiet or the scoring stood still.
+
+
+async def _score_a_quiet_hour(db: AsyncSession, *, hours_ago: int, client: str) -> datetime:
+    """Ordinary traffic of one client, scored by the rollup itself."""
+    server = await _make_dns_server(db)
+    hour = floor_hour(datetime.now(UTC)) - timedelta(hours=hours_ago)
+    await _seed_queries(db, server.id, _ordinary_rows(30), ts=hour, client=client)
+    assert await aggregate_window(db, window_start=hour) == 1
+    return hour
+
+
+def test_up_to_date_allows_for_the_first_minutes_of_an_hour() -> None:
+    from app.services.dns_threat.aggregate import is_up_to_date
+
+    hour = datetime(2026, 12, 29, 10, tzinfo=UTC)
+    # The rollup comes every 15 minutes, so at 11:14 the hour from 11:00 can
+    # still be without a row, and nothing is wrong.
+    assert is_up_to_date(hour, now=hour + timedelta(minutes=1))
+    assert is_up_to_date(hour, now=hour + timedelta(hours=1, minutes=14))
+    # A whole hour went by without one.
+    assert not is_up_to_date(hour, now=hour + timedelta(hours=2, minutes=1))
+    # Never scored at all is not up to date either.
+    assert not is_up_to_date(None, now=hour)
+
+
+@pytest.mark.asyncio
+async def test_summary_says_until_when_it_was_scored(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _enable_module(db_session)
+    _, token = await _make_user(db_session, username="scoreduntil")
+    h = {"Authorization": f"Bearer {token}"}
+
+    never = (await client.get("/api/v1/dns-threat/summary", headers=h)).json()
+    assert never["has_data"] is False
+    assert never["scored_until"] is None
+    assert never["up_to_date"] is False
+
+    # One quiet client, scored eight hours ago, and nothing since.
+    old = await _score_a_quiet_hour(db_session, hours_ago=8, client="10.0.0.5")
+    stopped = (await client.get("/api/v1/dns-threat/summary", headers=h)).json()
+    assert stopped["has_data"] is True
+    assert stopped["suspicious_clients"] == 0
+    assert datetime.fromisoformat(stopped["scored_until"]) == old
+    assert stopped["up_to_date"] is False
+
+    # A shorter period holds no score at all. The time is still the answer.
+    short = (await client.get("/api/v1/dns-threat/summary?hours=6", headers=h)).json()
+    assert short["has_data"] is False
+    assert datetime.fromisoformat(short["scored_until"]) == old
+
+    new = await _score_a_quiet_hour(db_session, hours_ago=0, client="10.0.0.5")
+    running = (await client.get("/api/v1/dns-threat/summary", headers=h)).json()
+    assert datetime.fromisoformat(running["scored_until"]) == new
+    assert running["up_to_date"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_muted_client_still_shows_that_the_scoring_runs(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A mute hides a client's findings. That its hour was scored stays true,
+    and with only muted clients around the scoring must not look stopped."""
+    from app.models.dns_threat_mute import DNSThreatMute
+
+    await _enable_module(db_session)
+    _, token = await _make_user(db_session, username="mutedscored")
+    await _score_a_quiet_hour(db_session, hours_ago=8, client="10.0.0.5")
+    new = await _score_a_quiet_hour(db_session, hours_ago=0, client="10.0.0.6")
+    db_session.add(DNSThreatMute(client_ip="10.0.0.6", reason="reviewed", muted_until=None))
+    await db_session.flush()
+
+    got = (
+        await client.get("/api/v1/dns-threat/summary", headers={"Authorization": f"Bearer {token}"})
+    ).json()
+    assert got["clients_seen"] == 1
+    assert datetime.fromisoformat(got["scored_until"]) == new
+    assert got["up_to_date"] is True
+
+
+@pytest.mark.asyncio
+async def test_copilot_does_not_take_a_stopped_scoring_for_an_all_clear(
+    db_session: AsyncSession,
+) -> None:
+    from app.services.ai.tools.dns_threat import (
+        DNSThreatSummaryArgs,
+        FindBeaconingClientsArgs,
+        FindDGAClientsArgs,
+        FindSuspiciousDNSClientsArgs,
+        find_beaconing_clients,
+        find_dga_clients,
+        find_suspicious_dns_clients,
+        get_dns_threat_summary,
+    )
+
+    user, _ = await _make_user(db_session, username="copilotscored")
+
+    async def answers() -> list[dict[str, Any]]:
+        out = [await get_dns_threat_summary(db_session, user, DNSThreatSummaryArgs())]
+        for found in (
+            await find_suspicious_dns_clients(db_session, user, FindSuspiciousDNSClientsArgs()),
+            await find_beaconing_clients(db_session, user, FindBeaconingClientsArgs()),
+            await find_dga_clients(db_session, user, FindDGAClientsArgs()),
+        ):
+            assert len(found) == 1, "nobody is above a threshold here"
+            out += found
+        return out
+
+    old = await _score_a_quiet_hour(db_session, hours_ago=8, client="10.0.0.5")
+    for answer in await answers():
+        assert answer["scored_until"] == old.isoformat()
+        assert answer["up_to_date"] is False
+        assert "NOT an all-clear" in answer["note"]
+
+    new = await _score_a_quiet_hour(db_session, hours_ago=0, client="10.0.0.5")
+    for answer in await answers():
+        assert answer["scored_until"] == new.isoformat()
+        assert answer["up_to_date"] is True
+        assert "NOT an all-clear" not in answer.get("note", "")
+
+
 # ── DGA detection (issue #699) ────────────────────────────────────────
 #
 # Same philosophy as the tunneling tests above: pin the things that
