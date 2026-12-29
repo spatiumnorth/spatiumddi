@@ -40,6 +40,7 @@ from app.models.ipam import IPAddress, IPBlock, NATMapping, Subnet
 from app.models.panos import FIREWALL_OBJECT_KINDS, FirewallObject
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import release_vanished
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP_FKS,
     ResizePlan,
@@ -597,8 +598,9 @@ async def apply_addresses(
     summary: MirrorSummary,
 ) -> None:
     """Mirror DHCP leases / fixed reservations / clients as owner-owned IP rows.
-    Un-claims (rather than deletes) a row an operator has since edited, and
-    frees (rather than deletes) one a registry entry names (#6952)."""
+    Un-claims (rather than deletes) a row an operator has since edited
+    (``integration_claim.release_vanished``), and frees (rather than deletes)
+    one a registry entry names (#6952)."""
     subnets = list(
         (await db.execute(select(Subnet).where(Subnet.space_id == space_id))).scalars().all()
     )
@@ -614,15 +616,9 @@ async def apply_addresses(
             desired[ma.address] = ma
 
     dirty: set[Any] = set()
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired:
-            dirty.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                setattr(row, owner.fk_attr, None)
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
+    vanished = [row for addr, row in current.items() if addr not in desired]
+    dirty.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, owner.fk_attr, summary, lease_mirror=True)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in await free_registered_rows(db, gone, summary.warnings):

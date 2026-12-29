@@ -207,7 +207,8 @@ def reservation_removed(
 
     Silent when the address *was* a reservation before this request: the caller
     ended it (changed its status, or cleared its MAC / DUID). Otherwise the
-    address was already out of step and this save settled it.
+    address was already out of step and this save settled it. A mirrored row a
+    sync rewrote keeps its reservation instead (#6934).
     """
     if was is not None and was.is_reservation:
         return None

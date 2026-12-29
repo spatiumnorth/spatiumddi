@@ -47,7 +47,13 @@ from sqlalchemy.orm import Session, SessionTransaction, aliased
 from app.core.agent_wake import collecting_wakes
 from app.db import exists_including_deleted
 from app.models.audit import AuditLog
-from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.ipam import (
+    IP_STATUSES_INTEGRATION_OWNED,
+    IPAddress,
+    IPBlock,
+    IPSpace,
+    Subnet,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -69,6 +75,14 @@ INTEGRATION_OWNERSHIP: dict[str, str] = {
 }
 
 INTEGRATION_OWNERSHIP_FKS: frozenset[str] = frozenset(INTEGRATION_OWNERSHIP)
+
+# The address statuses that only a mirror writes. Not ``dhcp`` (a lease's, and a
+# person may set it) nor ``discovered`` (the discovery sweep's). A mirror also
+# writes ``reserved``, which says nothing about who did.
+MIRROR_STATUSES: frozenset[str] = (IP_STATUSES_INTEGRATION_OWNED - {"dhcp", "discovered"}) | {
+    "unifi-client",
+    "kubernetes-pod",
+}
 
 # #2577 — the audit action of the row ``release_outside_space`` writes for each
 # release, one per target per sync that released anything. #3532: also the row
@@ -137,12 +151,14 @@ async def subnet_has_surviving_addresses(
     survivor: the system wrote it and nobody has made it theirs, so it goes
     with the subnet rather than keeping a mirror's subnet forever.
     """
+    from app.services.integration_claim import kept_content  # noqa: PLC0415
     from app.services.ipam.subnet_placeholders import untouched_gateway_row  # noqa: PLC0415
 
     if own_fk not in INTEGRATION_OWNERSHIP:
         raise ValueError(f"not an integration ownership FK: {own_fk!r}")
     survivor = or_(
         IPAddress.user_modified_at.is_not(None),
+        kept_content(own_fk),
         getattr(IPAddress, own_fk).is_(None),
         *(getattr(IPAddress, fk).is_not(None) for fk in INTEGRATION_OWNERSHIP if fk != own_fk),
     )
@@ -496,8 +512,10 @@ async def release_integration_rows(
     handler, in the same transaction, immediately before ``db.delete``.
 
     * Addresses the target owns that an operator touched
-      (``user_modified_at``), another integration owns, or that carry a DNS
-      record / static reservation are un-claimed (FK cleared, row kept).
+      (``user_modified_at``), that were claimed with content on them
+      (``integration_claim.kept_content``), another integration owns, or
+      that carry a DNS record / static reservation are un-claimed (FK cleared,
+      row kept).
     * A subnet is un-claimed when :func:`subnet_operator_state` finds
       operator content on it: an address in it survives, a DHCP scope (live
       or in Trash), a registry row or a subnet-domain link hangs off it, it
@@ -513,6 +531,7 @@ async def release_integration_rows(
     if own_fk not in INTEGRATION_OWNERSHIP:
         raise ValueError(f"not an integration ownership FK: {own_fk!r}")
     from app.models.ipam import IPBlock, Subnet  # noqa: PLC0415
+    from app.services.integration_claim import kept_content  # noqa: PLC0415
 
     summary = ReleaseSummary()
     fk_addr = getattr(IPAddress, own_fk)
@@ -520,6 +539,7 @@ async def release_integration_rows(
     # 1. Addresses. A purely mirrored one is left for the FK cascade.
     survivor = or_(
         IPAddress.user_modified_at.is_not(None),
+        kept_content(own_fk),
         *(getattr(IPAddress, fk).is_not(None) for fk in INTEGRATION_OWNERSHIP if fk != own_fk),
         address_operator_ref(IPAddress.id),
     )
@@ -903,6 +923,8 @@ async def release_outside_space(
     )
 
     # Addresses first, so a subnet left empty by them can go too.
+    from app.services.integration_claim import kept_content  # noqa: PLC0415
+
     addr_fk = getattr(IPAddress, own_fk)
     addr_pure = and_(
         IPAddress.user_modified_at.is_(None),
@@ -914,6 +936,8 @@ async def release_outside_space(
         # An operator registry row, DNS record or reservation on it (#2334's
         # test, shared): deleting the address would cascade into them.
         not_(address_operator_ref(IPAddress.id)),
+        # A row claimed with content on it (#6908).
+        not_(kept_content(own_fk)),
         *_no_other_owner(IPAddress, own_fk),
     )
     rows = (

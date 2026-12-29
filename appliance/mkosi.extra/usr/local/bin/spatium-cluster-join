@@ -31,7 +31,8 @@
 #
 # `spatium-cluster-join rejoin` (#6514) has no trigger. A timer runs it twice
 # a minute, and it does something only on a member that Fleet's Replace took
-# out and that is promoted again: see do_rejoin.
+# out and that is promoted again: see do_rejoin. `new-subnet` is a step of
+# k3s.service before k3s starts: see do_new_subnet.
 #
 # k3s HA model: the seed booted `cluster-init: true` (a 1-member etcd
 # cluster). A joining server runs `k3s server --server https://<seed>:
@@ -305,7 +306,9 @@ require_appliance() {
 
 # #277: the pod subnet of the cluster this node was in, and the addresses its
 # pods held there (see backup_and_wipe_identity). Flannel writes both again.
+# #6859: and its routes to the other nodes, which only a reboot takes away.
 drop_pod_network_state() {
+    clear_stale_pod_routes    # first: it reads the pod network from the file
     rm -f "$FLANNEL_SUBNET_ENV" 2>/dev/null || true
     rm -rf "$CNI_NETWORKS_DIR" 2>/dev/null || true
 }
@@ -409,6 +412,13 @@ _pod_networks() {
 # A fresh node has no peers, so no route into the pod network may go through
 # a gateway. Only gateway routes are removed: cni0's own route has none. Runs
 # while k3s is stopped, so flannel cannot put them back.
+#
+# #6859: a member that Replace took out hears nothing more of the cluster, so
+# its routes to nodes that left after it stay too. When it is promoted again it
+# can be given such a subnet, and its row then stayed `joining`: the pods had no
+# network, and nothing took the route away. So these routes go wherever the rest
+# of the pod network goes (drop_pod_network_state), and before any start of k3s
+# that joins as a new member (do_new_subnet). Flannel lays the ones it needs again.
 #
 # Flannel installs its routes without a protocol (RTPROT_BOOT, which `ip route`
 # does not print), so a route that names one belongs to something else: an
@@ -1126,8 +1136,6 @@ do_leave() {
 
     systemctl stop k3s || true
     clean_k3s_runtime
-    # #1682 — before the wipe removes flannel's subnet.env, which names them.
-    clear_stale_pod_routes
     rm -f "$JOIN_DROPIN"
     # Drop the join coordinates + restore cluster-init so the node
     # re-initialises its OWN etcd as a fresh standalone seed.
@@ -1255,13 +1263,27 @@ do_rejoin() {
     exit 0
 }
 
+# #6514, #6859: k3s.service runs this before every start of k3s. With its tombstone
+# there k3s joins as a new member, whoever starts it (it ended by itself, an operator
+# restarts it, a join order finds it hanging), and gets another pod subnet. What names
+# the old network goes, as in a rejoin. The pods of before still run and hold their
+# addresses, so CNI_NETWORKS_DIR stays. On a member there is no tombstone, and
+# nothing of its network is touched.
+do_new_subnet() {
+    [ -e "$ETCD_TOMBSTONE" ] || return 0
+    clear_stale_pod_routes
+    rm -f "$FLANNEL_SUBNET_ENV"
+}
+
 # Sourced as a library by appliance/tests/ — expose the helpers without
 # running (or gating on) the destructive dispatch below.
 if [ "${SPATIUM_CLUSTER_JOIN_LIB:-}" = "1" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
-# The timer asks on every appliance: say nothing on one that joined nobody.
+# k3s.service and the timer ask on every appliance: say nothing on one that has
+# nothing to do.
+[ "$MODE" != new-subnet ] || { do_new_subnet; exit 0; }
 [ "$MODE" != rejoin ] || node_was_cluster_member || exit 0
 require_appliance
 case "$MODE" in
@@ -1269,7 +1291,7 @@ case "$MODE" in
     leave) do_leave ;;
     rejoin) do_rejoin ;;
     *)
-        log "usage: spatium-cluster-join join|leave|rejoin (got: '${MODE}')"
+        log "usage: spatium-cluster-join join|leave|rejoin|new-subnet (got: '${MODE}')"
         exit 2
         ;;
 esac

@@ -4291,6 +4291,8 @@ export function AddAddressModal({
   const publishZoneId = dnsZoneTouched
     ? dnsZoneId
     : dnsZoneId || effectiveDns?.dns_zone_id || "";
+  // #6879 — "None" picked: published nowhere, so no extra zone goes with it.
+  const noDnsZone = dnsZoneTouched && !dnsZoneId;
   const zoneListUnreadable =
     dnsOn &&
     zonesSettled &&
@@ -4326,7 +4328,8 @@ export function AddAddressModal({
               custom_fields: shownCustomFields,
               tags: tagRowsToRecord(tagRows),
               dns_zone_id: zoneParam,
-              extra_zone_ids: extraZoneIds.length ? extraZoneIds : undefined,
+              extra_zone_ids:
+                !noDnsZone && extraZoneIds.length ? extraZoneIds : undefined,
               aliases: cleanedAliases.length ? cleanedAliases : undefined,
               role: roleParam as IPRole | undefined,
               reserved_until: reservedIso,
@@ -4344,7 +4347,8 @@ export function AddAddressModal({
               custom_fields: shownCustomFields,
               tags: tagRowsToRecord(tagRows),
               dns_zone_id: zoneParam,
-              extra_zone_ids: extraZoneIds.length ? extraZoneIds : undefined,
+              extra_zone_ids:
+                !noDnsZone && extraZoneIds.length ? extraZoneIds : undefined,
               aliases: cleanedAliases.length ? cleanedAliases : undefined,
               role: roleParam as IPRole | undefined,
               reserved_until: reservedIso,
@@ -4676,41 +4680,48 @@ export function AddAddressModal({
             available (otherwise there's nothing to fan out to). */}
         {splitHorizon && availableZones.length > 1 && (
           <Field label="Also publish in (extra zones)">
-            <div className="space-y-1 rounded border bg-muted/20 p-2">
-              {availableZones
-                .filter((z) => z.id !== dnsZoneId)
-                .map((z) => {
-                  const checked = extraZoneIds.includes(z.id);
-                  return (
-                    <label
-                      key={z.id}
-                      className="flex items-center gap-2 text-xs cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        className="h-3.5 w-3.5"
-                        checked={checked}
-                        onChange={(e) => {
-                          setExtraZoneIds((prev) =>
-                            e.target.checked
-                              ? [...prev, z.id]
-                              : prev.filter((id) => id !== z.id),
-                          );
-                        }}
-                      />
-                      <Globe2 className="h-3 w-3 text-muted-foreground" />
-                      <span className="font-mono">
-                        {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
-                      </span>
-                    </label>
-                  );
-                })}
-              <p className="pt-1 text-[11px] text-muted-foreground">
-                Each checked zone publishes its own A/AAAA record. Useful for
-                split-horizon deployments where the same hostname must resolve
-                through both internal and external resolvers.
+            {noDnsZone ? (
+              <p className="py-1 text-xs text-muted-foreground">
+                Not available with DNS Zone None: the address is published in no
+                zone.
               </p>
-            </div>
+            ) : (
+              <div className="space-y-1 rounded border bg-muted/20 p-2">
+                {availableZones
+                  .filter((z) => z.id !== dnsZoneId)
+                  .map((z) => {
+                    const checked = extraZoneIds.includes(z.id);
+                    return (
+                      <label
+                        key={z.id}
+                        className="flex items-center gap-2 text-xs cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          className="h-3.5 w-3.5"
+                          checked={checked}
+                          onChange={(e) => {
+                            setExtraZoneIds((prev) =>
+                              e.target.checked
+                                ? [...prev, z.id]
+                                : prev.filter((id) => id !== z.id),
+                            );
+                          }}
+                        />
+                        <Globe2 className="h-3 w-3 text-muted-foreground" />
+                        <span className="font-mono">
+                          {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
+                        </span>
+                      </label>
+                    );
+                  })}
+                <p className="pt-1 text-[11px] text-muted-foreground">
+                  Each checked zone publishes its own A/AAAA record. Useful for
+                  split-horizon deployments where the same hostname must resolve
+                  through both internal and external resolvers.
+                </p>
+              </div>
+            )}
           </Field>
         )}
         <div className="grid grid-cols-2 gap-2">
@@ -4858,7 +4869,9 @@ export function AddAddressModal({
                 back when it is restored; deleted when the IP is purged.
                 {!publishZoneId && !zonesPending && !effectiveDnsError && (
                   <span className="ml-1 text-amber-600">
-                    Requires a DNS zone on this subnet.
+                    {noDnsZone
+                      ? "Not with DNS Zone None: pick a zone, or add them later."
+                      : "Requires a DNS zone on this subnet."}
                   </span>
                 )}
                 {effectiveDnsError && (
@@ -11070,18 +11083,21 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
-    queryFn: () => ipamApi.listAliases(address.id),
+    queryFn: () => ipamApi.listAliases(address.id, true),
     enabled: !tenantRefusal,
   });
   const [newAliasName, setNewAliasName] = useState("");
   const [newAliasType, setNewAliasType] = useState<"CNAME" | "A">("CNAME");
+  // #6880 — an alias added while the address is out of DNS waits for a zone.
+  const [waitingAlias, setWaitingAlias] = useState<string | null>(null);
   const addAliasMut = useMutation({
     mutationFn: () =>
       ipamApi.addAlias(address.id, {
         name: newAliasName.trim(),
         record_type: newAliasType,
       }),
-    onSuccess: () => {
+    onSuccess: (alias) => {
+      setWaitingAlias(alias?.waiting ? alias.fqdn : null);
       setNewAliasName("");
       qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
@@ -11099,6 +11115,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
     // A new attempt clears the previous refusal; a success leaves none.
     onMutate: () => setError(null),
     onSuccess: () => {
+      // It may have been the one just added.
+      setWaitingAlias(null);
       qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
       qc.invalidateQueries({ queryKey: ["subnet-aliases", address.subnet_id] });
     },
@@ -11330,6 +11348,9 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      // #6880 — a zone change withdraws or publishes the aliases.
+      qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
+      qc.invalidateQueries({ queryKey: ["subnet-aliases", address.subnet_id] });
       // The server may have created / updated / removed the linked
       // reservation on any scope — invalidate every statics list.
       qc.invalidateQueries({ queryKey: ["dhcp-statics"] });
@@ -11487,17 +11508,12 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         {/* DNS zone — only shown when zones are available */}
         {pickerZones.length > 0 && (
           <Field label="DNS Zone">
-            {pickerZones.length === 1 ? (
+            {/* #6911 — one zone gets the select too: named as plain text, it
+                read as the address's zone when nothing was published there. */}
+            {pickerZones.length === 1 && !pickerZones[0].name ? (
               <p className="text-xs text-muted-foreground py-1">
                 <Globe2 className="inline h-3 w-3 mr-1" />
-                {pickerZones[0].name
-                  ? pickerZones[0].name.replace(/\.$/, "")
-                  : "Zone not visible to your role"}
-                {fqdnPreview && (
-                  <span className="ml-2 font-mono text-emerald-600 dark:text-emerald-400">
-                    → {fqdnPreview}
-                  </span>
-                )}
+                Zone not visible to your role
               </p>
             ) : (
               <div className="space-y-1">
@@ -11513,7 +11529,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                     zones={availableZones}
                     primaryId={effectiveDns?.dns_zone_id}
                     additionalIds={effectiveDns?.dns_additional_zone_ids ?? []}
-                    noneOption="None (remove DNS record)"
+                    noneOption={
+                      address.forward_zone_id
+                        ? "None (remove DNS record)"
+                        : "None (no DNS record)"
+                    }
                   />
                   {storedExtraZone && (
                     <option value={storedExtraZone.id}>
@@ -11706,9 +11726,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             <div className="space-y-1.5">
               <p className="text-[11px] text-muted-foreground -mt-0.5">
                 Extra records pointing to this IP. Added records are withdrawn
-                while the IP is an orphan and come back when it is restored;
-                they are deleted when the IP is purged.
+                while the IP is an orphan or its DNS Zone is None, and come back
+                when it is restored or has a zone again; they are deleted when
+                the IP is purged.
               </p>
+              {waitingAlias && (
+                <p role="status" className="text-[11px] text-amber-600">
+                  {waitingAlias} is saved, and is published once this address
+                  has a DNS zone.
+                </p>
+              )}
               {tenantRefusal ? (
                 <TenantRefusedNote what="DNS aliases are" />
               ) : existingAliases.length === 0 ? (
@@ -11737,9 +11764,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                       <span className="flex-1 truncate font-mono text-xs">
                         {a.fqdn}
                       </span>
-                      <span className="text-[11px] text-muted-foreground truncate">
-                        → {a.value}
-                      </span>
+                      {a.waiting ? (
+                        <span className="text-[11px] text-amber-600 truncate">
+                          waiting for a DNS zone
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground truncate">
+                          → {a.value}
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => delAliasMut.mutate(a.id)}
@@ -12986,6 +13019,7 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
+      qc.invalidateQueries({ queryKey: ["ip-aliases"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
       const skippedReasons = [
@@ -13229,7 +13263,8 @@ export function BulkEditAddressesModal({
                 <p className="text-[11px] text-muted-foreground">
                   Moves every selected IP's forward record to this zone (and
                   deletes the old record if present). Picking &ldquo;None&rdquo;
-                  removes the DNS record entirely.
+                  removes the DNS record entirely; aliases are withdrawn and
+                  come back when the address has a zone again.
                 </p>
               </div>
             )}

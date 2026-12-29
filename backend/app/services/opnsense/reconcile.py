@@ -42,6 +42,7 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.opnsense import OPNsenseRouter
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     addresses_in_space,
@@ -526,16 +527,17 @@ async def _apply_addresses(
         desired_map[d.address] = d
 
     # Phase 1 — claim pre-existing operator-owned rows at desired
-    # addresses. "Operator-owned" means no integration FK is set. We
-    # adopt by stamping ``opnsense_router_id`` + ``user_modified_at``
-    # (which locks soft fields from being clobbered later). Rows owned
-    # by another OPNsense firewall or another integration are skipped.
+    # addresses. "Operator-owned" means no integration FK is set.
+    # ``claim_address`` adopts the row and decides whether its soft fields
+    # are locked (#6908). Rows owned by another OPNsense firewall or another
+    # integration are skipped.
     # Addresses occupied by a row we couldn't claim (owned by another
     # firewall / integration). These are skipped in the create loop so
     # we don't hit the (subnet_id, address) unique constraint trying to
     # spawn a duplicate.
     unclaimable: set[str] = set()
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # Scope the existence lookup to THIS firewall's IPAM space. An IP
         # can legitimately exist in another space owned by a different
@@ -549,7 +551,10 @@ async def _apply_addresses(
         existing = await addresses_in_space(db, router.ipam_space_id, desired_addrs)
         for row in existing:
             if row.opnsense_router_id == router.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "opnsense_router_id", router.id, desired_map, summary.warnings
+                )
+                continue
             if row.opnsense_router_id is not None:
                 summary.warnings.append(
                     f"address {row.address} owned by another OPNsense firewall; not claiming"
@@ -562,9 +567,9 @@ async def _apply_addresses(
                 )
                 unclaimable.add(str(row.address))
                 continue
-            row.opnsense_router_id = router.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "opnsense_router_id", router.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -576,9 +581,11 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.opnsense_router_id == router.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.opnsense_router_id == router.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
+    vanished: list[IPAddress] = []
     for addr, row in current.items():
         if addr not in desired_map:
             # #1556 — a category whose backend REFUSED the API user
@@ -595,14 +602,9 @@ async def _apply_addresses(
                 continue
             if protect_reservations and row.status == "reserved" and not row.auto_from_lease:
                 continue
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Operator has invested edits — un-claim, leave the row
-                # as a "manually managed" entry rather than deleting it.
-                row.opnsense_router_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
+            vanished.append(row)
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "opnsense_router_id", summary, lease_mirror=True)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     # #6952 — a row a registry entry names is freed, not deleted.

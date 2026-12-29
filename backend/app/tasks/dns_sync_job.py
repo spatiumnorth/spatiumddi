@@ -39,9 +39,9 @@ from app.core.agent_wake import dns_group_channel, publish_wake
 from app.core.task_lock import single_flight
 from app.db import task_sessionmaker
 from app.models.audit import AuditLog
-from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup
 from app.services.dns import sync_job as sj
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -73,7 +73,7 @@ def _had_errors(result: Any) -> bool:
 
 
 async def _load_actor(db: AsyncSession, actor: dict[str, Any]) -> Any:
-    user = await db.get(User, uuid.UUID(actor["id"])) if actor.get("id") else None
+    user = await load_user_with_grants(db, uuid.UUID(actor["id"])) if actor.get("id") else None
     if user is not None:
         return user
     # The requester was deleted while the job ran; the audit rows still say who.
