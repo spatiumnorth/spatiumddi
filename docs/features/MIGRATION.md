@@ -1064,6 +1064,8 @@ to name the transport error when that is what happened); no target zone
 or not trustworthy; and `managed_scope_active`, which refuses a DHCP
 item whose managed scope is already active while Windows is still
 serving — the parallel run must be structurally unreachable to clients.
+With the Windows scope already inactive it is a warning instead (see
+Phase 3c).
 Warnings: parity differences, a missing reverse zone, nonsecure dynamic
 updates, an AD-integrated source zone, a view-scoped target zone, an
 already-inactive source scope, and a pending lease handover.
@@ -1181,6 +1183,31 @@ seconds. If activating the managed scope then fails, the Windows scope
 is put back (best-effort, logged); if that compensation also fails, the
 log says in so many words that the subnet may currently have no active
 DHCP server.
+
+The item's stage, its time and the timeline entry are stored with the
+switch. When Windows does not change its scope (access denied, service
+stopped, host not answering), the answer is **502** with what Windows
+said and which side serves now, the timeline and the audit log record
+the failed attempt, and the item keeps its stage. On the way back the
+item reads `rolled_back` only after Windows has activated its scope. One
+DHCP scope takes one switch or way back at a time: a second request gets
+**409** while the first runs.
+
+A way back that fails puts the SpatiumDDI scope on again unless Windows
+reads active. If Windows cannot be read at all and the SpatiumDDI scope
+was serving, it is activated all the same, and the answer says to make
+sure that the Windows scope is not active too: a change whose answer was
+lost may have applied, and then both are answering. If the SpatiumDDI
+scope was already off (after an interrupted way back) and Windows cannot
+be read, it stays off and the answer says that the subnet may have no
+active DHCP server.
+
+SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the
+stage. Such an item still reads `parity_checked` or `preflight_done`
+while SpatiumDDI serves. **Do not deactivate the SpatiumDDI scope.** Run
+the parity check again, then **Cut over** and acknowledge the warnings:
+with Windows already inactive this changes neither server and records
+the switch, with the time of this second press.
 
 **DNS is not switched here at all**, because there is no server-side
 flag SpatiumDDI owns: which server answers for a zone is decided by the

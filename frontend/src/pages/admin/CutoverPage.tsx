@@ -1696,6 +1696,7 @@ function SwitchControls({
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
     qc.invalidateQueries({ queryKey: ["cutover", "plans"] });
+    qc.invalidateQueries({ queryKey: ["cutover", "events", planId] });
   };
 
   const cutMut = useMutation({
@@ -1711,6 +1712,10 @@ function SwitchControls({
       setConfirmOpen(false);
       setError(extractError(err));
       setRefused(extractBlockers(err));
+      // The panel of an earlier switch and its steps no longer describe this.
+      setResult(null);
+      // A refusal or a failure is stored too: blockers, scope state, timeline.
+      invalidate();
     },
   });
 
@@ -1727,6 +1732,10 @@ function SwitchControls({
       setRollbackOpen(false);
       setError(extractError(err));
       setRefused(extractBlockers(err));
+      // The panel of an earlier switch and its steps no longer describe this.
+      setResult(null);
+      // A refusal or a failure is stored too: blockers, scope state, timeline.
+      invalidate();
     },
   });
 

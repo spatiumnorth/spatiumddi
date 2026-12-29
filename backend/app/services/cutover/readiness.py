@@ -410,7 +410,9 @@ async def evaluate_dhcp_item(
                 "could end up answering. Re-run Discover, or remove this item.",
             )
         )
-    elif not source_scope.get("is_active"):
+    elif not source_scope.get("is_active") and not (
+        scope is not None and scope.is_active and not cut_over
+    ):
         blockers.append(
             Blocker(
                 BLOCKER_SOURCE_SCOPE_INACTIVE,
@@ -450,7 +452,26 @@ async def evaluate_dhcp_item(
             )
         )
 
-    if scope.is_active and not cut_over:
+    if (
+        scope.is_active
+        and not cut_over
+        and source_scope is not None
+        and not source_scope.get("is_active")
+    ):
+        # Only one side serves, so no hazard: the switch was made and the plan
+        # does not say so (a switch on 1.1.0 / 1.1.1 was not stored, #6986).
+        # Refusing with "deactivate the SpatiumDDI scope" here would take the
+        # subnet's only DHCP server away.
+        blockers.append(
+            Blocker(
+                BLOCKER_MANAGED_SCOPE_ACTIVE,
+                "warn",
+                "The managed scope is already active and the Windows scope is inactive: "
+                "SpatiumDDI is serving this subnet. Leave the SpatiumDDI scope on. Cut over "
+                "records the switch in the plan and changes neither server.",
+            )
+        )
+    elif scope.is_active and not cut_over:
         blockers.append(
             Blocker(
                 BLOCKER_MANAGED_SCOPE_ACTIVE,
