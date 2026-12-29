@@ -24,6 +24,7 @@ to a clean ``last_poll_status`` without parsing pysnmp tracebacks.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass
@@ -125,15 +126,15 @@ class FdbData:
 class NeighbourData:
     """One LLDP neighbour seen on a local interface.
 
-    Both ``chassis_id`` and ``port_id`` carry the same opaque-binary
-    semantics as the wire — formatting depends on the corresponding
-    subtype enum (``chassis_id_subtype`` / ``port_id_subtype``) which
-    is preserved for the persistence layer + UI to render correctly.
+    ``chassis_id`` and ``port_id`` are opaque binary on the wire and are
+    already rendered to text here, according to the subtype enum
+    (``chassis_id_subtype`` / ``port_id_subtype``), which is preserved
+    for the persistence layer + UI.
     """
 
     if_index: int  # local-port-num from the lldpRem index, treated as ifIndex
     chassis_id_subtype: int  # 1..7 per LLDP-MIB LldpChassisIdSubtype
-    chassis_id: str  # decoded for the common subtypes (4=mac, 7=local), hex otherwise
+    chassis_id: str  # MAC, IP address or text by subtype; hex otherwise
     port_id_subtype: int  # 1..7 per LLDP-MIB LldpPortIdSubtype
     port_id: str
     port_desc: str | None
@@ -377,6 +378,40 @@ async def _build_target(device: NetworkDevice, hlapi: Any) -> Any:
     return hlapi.UdpTransportTarget(addr, timeout=timeout, retries=retries)
 
 
+def _octets(value: Any) -> bytes | None:
+    """The raw bytes of a wire value, or None when it is not an octet string."""
+    if hasattr(value, "asOctets"):
+        return bytes(value.asOctets())
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return None
+
+
+def _snmp_text(value: Any, limit: int | None = None) -> str | None:
+    """Every text that comes off the wire goes through here before it is stored.
+
+    PostgreSQL refuses a NUL in a text column, and switches and phones send
+    them: as padding, as a terminator, or as the whole of an empty alias
+    (#6988). Text is read as UTF-8, and as Latin-1 (what ``str()`` on a
+    pysnmp value does) where it is not. ``limit`` is the width of the
+    column. Returns None when nothing is left.
+    """
+    if value is None:
+        return None
+    raw = _octets(value)
+    if raw is None:
+        text = str(value)
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+    text = text.replace("\x00", "").strip()
+    if limit is not None:
+        text = text[:limit].rstrip()
+    return text or None
+
+
 def _format_mac(value: Any) -> str | None:
     """Coerce an OctetString / bytes / str MAC into ``aa:bb:cc:dd:ee:ff``.
 
@@ -422,8 +457,6 @@ def _format_ip(value: Any, address_type: str) -> str | None:
         return value.strip() or None
     else:
         return None
-
-    import ipaddress
 
     try:
         if address_type == "ipv4" and len(raw) == 4:
@@ -562,9 +595,9 @@ async def test_connection(device: NetworkDevice) -> SysInfo:
     if err is not None:
         raise err
 
-    sys_descr = str(varbinds[0][1]) if varbinds[0][1] is not None else None
-    sys_object_id = str(varbinds[1][1]) if varbinds[1][1] is not None else None
-    sys_name = str(varbinds[2][1]) if varbinds[2][1] is not None else None
+    sys_descr = _snmp_text(varbinds[0][1])
+    sys_object_id = _snmp_text(varbinds[1][1], 128)
+    sys_name = _snmp_text(varbinds[2][1], 255)
     raw_uptime = varbinds[3][1]
     # sysUpTime is in TimeTicks (1/100 s); convert to whole seconds.
     sys_uptime_seconds: int | None = None
@@ -657,20 +690,18 @@ async def walk_interfaces(device: NetworkDevice) -> list[InterfaceData]:
         last_change = _try_int(fields.get("last_change"))
 
         name = (
-            str(fields.get("name") or "").strip()
-            or str(fields.get("descr") or "").strip()
+            _snmp_text(fields.get("name"), 255)
+            or _snmp_text(fields.get("descr"), 255)
             or f"if{if_index}"
         )
-        alias = str(fields.get("alias")).strip() if fields.get("alias") is not None else None
-        if alias == "":
-            alias = None
+        alias = _snmp_text(fields.get("alias"), 255)
 
         out.append(
             InterfaceData(
                 if_index=if_index,
                 name=name,
                 alias=alias,
-                description=str(fields["descr"]).strip() if "descr" in fields else None,
+                description=_snmp_text(fields.get("descr")),
                 speed_bps=speed_bps,
                 mac_address=_format_mac(fields.get("mac")),
                 admin_status=_IF_STATUS_MAP.get(admin) if admin is not None else None,
@@ -710,8 +741,6 @@ def _parse_ip_ntp_index(suffix: str) -> tuple[int, str, list[int]] | None:
 
 def _bytes_to_ip(addr_bytes: list[int], address_type: str) -> str | None:
     """Format a packed-byte IP from the index segment."""
-    import ipaddress
-
     try:
         raw = bytes(addr_bytes)
         if address_type == "ipv4" and len(raw) == 4:
@@ -959,43 +988,50 @@ async def walk_fdb(device: NetworkDevice) -> list[FdbData]:
 # ── LLDP-MIB lldpRemTable ────────────────────────────────────────────
 
 
-def _format_lldp_id(value: Any, subtype: int) -> str:
+def _format_network_address(raw: bytes) -> str | None:
+    """Decode an LLDP ``networkAddress`` id: one byte naming the IANA address
+    family (1 = IPv4, 2 = IPv6), then the address."""
+    if (raw[:1], len(raw)) in ((b"\x01", 5), (b"\x02", 17)):
+        return str(ipaddress.ip_address(raw[1:]))
+    return None
+
+
+def _format_lldp_id(value: Any, subtype: int, *, is_port: bool = False) -> str:
     """Decode an LLDP chassis-id / port-id according to its subtype.
 
     LLDP IDs are opaque binary on the wire; the subtype enum tells us
-    how to render. We fall back to a hex string for subtypes whose
-    contents are vendor-defined or carry binary chassisComponent
-    identifiers — surfacing raw hex is honest, and the operator can
-    cross-reference against vendor docs if needed.
+    how to render. Chassis ids and port ids number their subtypes
+    differently. We fall back to a hex string for contents that are not
+    text, a MAC or an IP address — surfacing raw hex is honest, and the
+    operator can cross-reference against vendor docs if needed. Returns
+    "" only for an absent or empty id.
     """
     if value is None:
         return ""
-    # MAC address (subtype 4 for chassis, 3 for port) — most common.
-    if subtype in (3, 4):
-        try:
-            raw = bytes(value) if hasattr(value, "__iter__") else None
-            if raw is None and isinstance(value, str | bytes):
-                raw = value.encode("latin-1") if isinstance(value, str) else value
-            if raw is not None and len(raw) == 6:
-                return ":".join(f"{b:02x}" for b in raw)
-        except (TypeError, ValueError):
-            pass
-    # Interface name (chassis subtype 6, port subtype 5),
-    # interfaceAlias (chassis 2, port 1), local (chassis/port 7) —
-    # these are operator-readable text.
-    if subtype in (1, 2, 5, 6, 7):
-        try:
-            if isinstance(value, bytes):
-                return value.decode("utf-8", errors="replace").strip()
-            return str(value).strip()
-        except Exception:  # noqa: BLE001 — defensive
-            pass
+    raw = _octets(value)
+    if raw is None:
+        raw = str(value).encode("utf-8")
+    if not raw:
+        return ""
+    # MAC address (chassis subtype 4, port subtype 3) — most common.
+    # Chassis subtype 3 (portComponent) keeps its 6-byte-as-MAC reading.
+    if subtype in ((3,) if is_port else (3, 4)) and len(raw) == 6:
+        return ":".join(f"{b:02x}" for b in raw)
+    # networkAddress: chassis subtype 5, port subtype 4 (#6988).
+    if subtype == (4 if is_port else 5):
+        return _format_network_address(raw) or raw.hex()[:255]
+    # Operator-readable text: chassisComponent / interfaceAlias /
+    # interfaceName / local, and the port-id equivalents.
+    if subtype in ((1, 2, 5, 6, 7) if is_port else (1, 2, 6, 7)):
+        # A NUL at the end is padding. One in the middle means the id is
+        # binary, and dropping it would make two different ids the same.
+        trimmed = raw.rstrip(b"\x00")
+        if b"\x00" not in trimmed:
+            text = _snmp_text(trimmed, 255)
+            if text:
+                return text
     # Fall back to hex.
-    try:
-        raw = bytes(value) if hasattr(value, "__iter__") else value.encode("latin-1")  # type: ignore[union-attr]
-        return raw.hex()
-    except (TypeError, ValueError, AttributeError):
-        return str(value)
+    return raw.hex()[:255]
 
 
 async def walk_lldp_neighbours(device: NetworkDevice) -> list[NeighbourData]:
@@ -1064,29 +1100,12 @@ async def walk_lldp_neighbours(device: NetworkDevice) -> list[NeighbourData]:
         chassis_subtype = _try_int(fields.get("chassis_subtype")) or 0
         port_subtype = _try_int(fields.get("port_subtype")) or 0
         chassis_id = _format_lldp_id(fields.get("chassis_id"), chassis_subtype)
-        port_id = _format_lldp_id(fields.get("port_id"), port_subtype)
+        port_id = _format_lldp_id(fields.get("port_id"), port_subtype, is_port=True)
         # Drop rows whose mandatory IDs decoded to empty strings —
         # those are usually mid-update wire reads we caught at the
         # wrong tick.
         if not chassis_id or not port_id:
             continue
-        sys_name = fields.get("sys_name")
-        sys_desc = fields.get("sys_desc")
-        port_desc = fields.get("port_desc")
-
-        def _to_str(v: Any) -> str | None:
-            if v is None:
-                return None
-            try:
-                if isinstance(v, bytes):
-                    s = v.decode("utf-8", errors="replace")
-                else:
-                    s = str(v)
-                s = s.strip()
-                return s or None
-            except Exception:  # noqa: BLE001
-                return None
-
         out.append(
             NeighbourData(
                 if_index=fields["local_port"],
@@ -1094,9 +1113,9 @@ async def walk_lldp_neighbours(device: NetworkDevice) -> list[NeighbourData]:
                 chassis_id=chassis_id,
                 port_id_subtype=port_subtype,
                 port_id=port_id,
-                port_desc=_to_str(port_desc),
-                sys_name=_to_str(sys_name),
-                sys_desc=_to_str(sys_desc),
+                port_desc=_snmp_text(fields.get("port_desc"), 255),
+                sys_name=_snmp_text(fields.get("sys_name"), 255),
+                sys_desc=_snmp_text(fields.get("sys_desc")),
                 sys_cap_enabled=_try_int(fields.get("sys_cap_enabled")),
             )
         )

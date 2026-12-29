@@ -1696,11 +1696,13 @@ NetworkDevice
   poll_fdb: bool (default true)
   poll_interfaces: bool (default true)
   last_poll_at: timestamp
-  last_poll_status: enum(success, failed, timeout)
+  last_poll_status: enum(pending, success, partial, failed, timeout)
   -- VRF
   vrf_aware: bool (default false)
   vrfs: [str] (nullable)   -- if vrf_aware=true, poll only these VRF names; empty = poll all VRFs
 ```
+
+A poll stores each table (interfaces, ARP, FDB, LLDP neighbours) on its own. When one cannot be read or stored, the others are still saved, the status is `partial`, and the device page names the table and the error.
 
 ### VRF-Aware ARP Polling
 
