@@ -29,6 +29,7 @@ from sqlalchemy import (
     cast,
     event,
     func,
+    inspect,
     literal,
     literal_column,
     null,
@@ -42,7 +43,7 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import Session, aliased, object_session, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.util import await_only
 
@@ -98,6 +99,46 @@ RESET_BATCH = 2000
 # keys ride as three array parameters (#2289), so this no longer bounds a
 # bind-parameter count; it only bounds what one statement carries.
 RRSET_KEY_CHUNK = 3000
+
+
+#: ``Session.info`` key: what this transaction's record edits replaced, per
+#: ``(zone id, name, type)``. An agentless op carries it (``replaces``), so a
+#: change that has to wait still says which value it was to take away (#7083).
+_REPLACED_KEY = "spatium_replaced_values"
+_RR_FIELDS = ("value", "priority", "weight", "port")
+
+
+@event.listens_for(DNSRecord, "before_update")
+def _remember_replaced_value(_mapper: Any, _connection: Any, record: DNSRecord) -> None:
+    session = object_session(record)
+    if session is None:
+        return
+    attrs = inspect(record).attrs
+    before: dict[str, Any] = {}
+    changed = False
+    for name in ("name", "record_type", *_RR_FIELDS):
+        history = attrs[name].history
+        before[name] = history.deleted[0] if history.deleted else getattr(record, name)
+        changed = changed or bool(history.deleted)
+    if not changed:
+        return
+    key = (record.zone_id, (before["name"] or "@").lower(), str(before["record_type"]).upper())
+    session.info.setdefault(_REPLACED_KEY, {}).setdefault(key, []).append(
+        {f: before[f] for f in _RR_FIELDS}
+    )
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _forget_replaced_values(session: Any, transaction: Any) -> None:
+    if transaction.parent is None:
+        session.info.pop(_REPLACED_KEY, None)
+
+
+def _with_replaced(db: AsyncSession, zone: DNSZone, record: dict[str, Any]) -> dict[str, Any]:
+    """``record`` plus the values this transaction replaced at its name."""
+    key = record_rrset_key(record)
+    old = db.sync_session.info.get(_REPLACED_KEY, {}).get((zone.id, *key)) if key else None
+    return {**record, "replaces": list(old)} if old else record
 
 
 def retry_delay(attempts: int) -> timedelta:
@@ -852,6 +893,10 @@ AGENTLESS_DISPATCH_GRACE = timedelta(seconds=120)
 #: PowerShell round trip per few records.
 AGENTLESS_DISPATCH_LEASE = timedelta(minutes=10)
 AGENTLESS_DISPATCH_LEASE_PER_OP = timedelta(seconds=1)
+#: ``last_error`` of an op sent again because SpatiumDDI changed meanwhile.
+REQUEUED_CHANGED_MEANWHILE = (
+    "The name changed in SpatiumDDI while this was being sent; sending what it holds now."
+)
 # Ids per ``IN`` list when claiming: one bind parameter each, well under
 # asyncpg's 32767.
 _CLAIM_CHUNK = 5000
@@ -1020,89 +1065,111 @@ async def _dispatch_claimed(
     written in a fresh short session and only onto rows that still carry
     this dispatch's claim. Returns the updated rows by id.
     """
-    pairs: list[tuple[uuid.UUID, RecordChange]] = []
-    unreplayable: set[uuid.UUID] = set()
-    for r in rows:
-        change = _change_from_op_row(r)
-        if change is None:
-            unreplayable.add(r.id)
-        else:
-            pairs.append((r.id, change))
+    from app.services.dns import agentless_reconcile  # noqa: PLC0415 — it imports us
+
+    unreplayable = {r.id for r in rows if _change_from_op_row(r) is None}
+    # #7083 — what goes to the provider is decided now, from what SpatiumDDI
+    # holds now, not replayed from the queued rows.
+    plan = await agentless_reconcile.plan_dispatch(bind, server, rows)
+    jobs = plan.jobs
 
     errors: dict[uuid.UUID, str | None] = {}
-    if pairs:
+
+    def _record(job: agentless_reconcile.Job, error: str | None) -> None:
+        for oid in job.op_ids:
+            errors[oid] = error
+
+    if jobs:
         # #1932 — a zone SpatiumDDI auto-created and has not yet confirmed at
         # the provider is created before its ops are sent, by whichever path
         # sends them first. Ops whose zone still could not be created are held
         # back with that error instead of failing "no such zone".
-        blocked = await _ensure_pending_zones_for_ops(bind, server, {r.zone_name for r in rows})
-        if blocked:
-            by_id = {r.id: r for r in rows}
-            kept: list[tuple[uuid.UUID, RecordChange]] = []
-            for oid, change in pairs:
-                zone_error = blocked.get(by_id[oid].zone_name)
-                if zone_error is None:
-                    kept.append((oid, change))
-                else:
-                    errors[oid] = ps_error_text(
-                        f"zone {by_id[oid].zone_name} could not be created at the provider: "
-                        f"{zone_error}",
+        blocked = await _ensure_pending_zones_for_ops(bind, server, {j.zone_name for j in jobs})
+        for job in jobs:
+            if zone_error := blocked.get(job.zone_name):
+                _record(
+                    job,
+                    ps_error_text(
+                        f"zone {job.zone_name} could not be created at the provider: {zone_error}",
                         500,
-                    )
-            pairs = kept
-    if pairs:
+                    ),
+                )
+        jobs = [j for j in jobs if j.zone_name not in blocked]
+    if jobs:
         try:
             driver = get_driver(server.driver)
             if batched:
-                results = await driver.apply_record_changes(server, [c for _i, c in pairs])
-                for (oid, _c), res in zip(pairs, results, strict=True):
-                    errors[oid] = None if res.ok else ps_error_text(res.error or "unknown", 500)
+                flat = [(job, c) for job in jobs for c in job.changes]
+                results = (
+                    await driver.apply_record_changes(server, [c for _j, c in flat]) if flat else []
+                )
+                failed: dict[int, str] = {}
+                for (job, _c), res in zip(flat, results, strict=True):
+                    if not res.ok:
+                        failed.setdefault(id(job), ps_error_text(res.error or "unknown", 500))
+                for job in jobs:
+                    _record(job, failed.get(id(job)))
             else:
-                for oid, change in pairs:
+                for job in jobs:
+                    op_name = None
                     try:
-                        await driver.apply_record_change(server, change)
-                        errors[oid] = None
+                        for change in job.changes:
+                            op_name = change.op
+                            await driver.apply_record_change(server, change)
+                        _record(job, None)
                     except Exception as exc:  # noqa: BLE001 — per-op wire error
                         logger.warning(
                             "record_op_failed_agentless",
                             server=str(server.id),
                             driver=server.driver,
-                            zone=change.zone_name,
-                            op=change.op,
+                            zone=job.zone_name,
+                            op=op_name,
                             error=str(exc),
                         )
-                        errors[oid] = ps_error_text(str(exc), 500)
-        except Exception as exc:  # noqa: BLE001 — whole-batch wire/auth failure
+                        _record(job, ps_error_text(str(exc), 500))
+        except Exception as exc:  # noqa: BLE001 — whole-batch wire / auth failure
             logger.warning(
                 "record_op_batch_failed",
                 server=str(server.id),
                 driver=server.driver,
-                count=len(pairs),
+                count=len(jobs),
                 error=str(exc),
             )
-            for oid, _c in pairs:
-                errors.setdefault(oid, ps_error_text(str(exc), 500))
+            for job in jobs:
+                for oid in job.op_ids:
+                    errors.setdefault(oid, ps_error_text(str(exc), 500))
 
     now = datetime.now(UTC)
     ids = [r.id for r in rows]
+    covered_ids = {oid for k in plan.keys for oid in k.covered}
     async with AsyncSession(bind, expire_on_commit=False) as s:
-        current: list[DNSRecordOp] = []
-        for i in range(0, len(ids), _CLAIM_CHUNK):
-            current.extend(
+        # One ascending pass over the rows written here: the ones claimed, and
+        # the older ones this send covers.
+        lock_ids = sorted({*ids, *covered_ids})
+        locked: list[DNSRecordOp] = []
+        for i in range(0, len(lock_ids), _CLAIM_CHUNK):
+            locked.extend(
                 (
                     await s.execute(
                         select(DNSRecordOp)
-                        .where(
-                            DNSRecordOp.id.in_(ids[i : i + _CLAIM_CHUNK]),
-                            DNSRecordOp.state == "in_flight",
-                            DNSRecordOp.updated_at == claimed_at,
-                        )
+                        .where(DNSRecordOp.id.in_(lock_ids[i : i + _CLAIM_CHUNK]))
+                        .order_by(DNSRecordOp.id)
                         .with_for_update()
                     )
                 )
                 .scalars()
                 .all()
             )
+        claimed_ids = set(ids)
+        current = sorted(
+            (
+                r
+                for r in locked
+                if r.id in claimed_ids and r.state == "in_flight" and r.updated_at == claimed_at
+            ),
+            key=lambda r: (r.created_at, r.seq or 0),
+        )
+        again = await agentless_reconcile.changed_since(s, plan.keys)
         if len(current) < len(ids):
             # The lease ran out and the sweep took the row back (or it was
             # purged with its zone): its outcome is no longer ours to write.
@@ -1124,11 +1191,33 @@ async def _dispatch_claimed(
                 row.updated_at = now
                 continue
             error = errors.get(row.id, "dispatch produced no result")
-            if error is None:
+            if error is not None:
+                failures.append((row, error))
+            elif row.id in again:
+                # Changed while it was being sent (#7083): not done yet.
+                row.state = "pending"
+                row.last_error = REQUEUED_CHANGED_MEANWHILE
+                row.next_attempt_at = now
+                row.updated_at = now
+            else:
                 _mark_applied(row, now)
                 applied += 1
-            else:
-                failures.append((row, error))
+        # One send per name covered every older change of it, so none of them is
+        # sent after it (#7083).
+        by_id = {r.id: r for r in locked}
+        for key in plan.keys:
+            newest = by_id.get(key.claimed[-1])
+            if not key.merged or newest is None or newest.state != "applied":
+                continue
+            for oid in key.claimed[:-1]:
+                older = by_id.get(oid)
+                if older is not None and older.state == "applied":
+                    applied -= 1
+                    supersede(older, newest.id, now)
+            for oid in key.covered:
+                older = by_id.get(oid)
+                if older is not None and older.state == "pending":
+                    supersede(older, newest.id, now)
         if failures:
             await fail_attempts(s, failures, now=now)
             # The request's own audit row was committed before the provider
@@ -1937,7 +2026,7 @@ async def _apply_agentless(
         zone_id=zone.id,
         zone_name=zone.name,
         op=op,
-        record=record,
+        record=_with_replaced(db, zone, record),
         target_serial=target_serial,
         state="pending",
         next_attempt_at=datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE,
@@ -3069,7 +3158,7 @@ async def _apply_agentless_batch(
             zone_id=zone.id,
             zone_name=zone.name,
             op=o["op"],
-            record=o["record"],
+            record=_with_replaced(db, zone, o["record"]),
             target_serial=o.get("target_serial"),
             state="pending",
             next_attempt_at=due,
@@ -3205,6 +3294,8 @@ async def apply_pending_agentless_ops(
         for row in outcomes.values():
             if row.state == "applied":
                 counts["applied"] += 1
+            elif row.state == "superseded":
+                continue
             elif row.last_error and row.last_error.startswith("op carries no replayable"):
                 counts["skipped"] += 1
             else:
