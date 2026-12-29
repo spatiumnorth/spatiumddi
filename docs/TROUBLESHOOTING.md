@@ -1120,8 +1120,11 @@ kubectl -n spatium delete pod $N
 
 ## Redis has no master, or a copy stays in `Init`
 
-With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). No background
-job runs, and `/health/ready` names `redis`.
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`). No background job runs, and `/health/ready` names `redis`.
+
+The names in the commands are the appliance's. With the manifest the namespace is `spatiumddi`, the
+copies are `redis-0` to `redis-2`, and Redis has a password.
 
 A copy that starts asks the Sentinels which one is the master. Three kinds of copies wait then, in
 `Init:0/1`:
@@ -1191,8 +1194,14 @@ is away: the StatefulSet makes a copy again only when all copies before it run.
 
 ## Redis has two masters
 
-With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). Some background
-jobs never run, or run twice, and all Redis pods are `Running` and `Ready`.
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`). Some background jobs never run, or run twice, and all Redis pods are
+`Running` and `Ready`.
+
+With the manifest of a release before 1.1.2 it is like that for ten seconds and more whenever
+`redis-0` comes back after a failover, because it starts as the master every time (#6981). Apply the
+one of your release over it, see
+[`k8s/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/k8s/README.md#redis-ha--sentinel-k8s).
 
 A restart of all Redis pods could end like that before #6935, a `kubectl rollout restart` for
 instance, and a rollback to a release before it still can. The Sentinels had chosen another master
