@@ -268,6 +268,29 @@ async def test_the_sync_does_not_store_server_options(
     assert win.server_reads == 0
 
 
+@pytest.mark.asyncio
+async def test_a_server_option_kea_cannot_give_is_said_on_the_preview(
+    db_session: AsyncSession, client: AsyncClient, win: _Windows
+) -> None:
+    win.server_options = {"6": ["10.87.0.53"], "44": ["10.87.0.9"]}
+    world = await _world(db_session)
+    source_id = world["source"].id
+
+    preview = await _preview(client, world)
+    said = [w for w in preview["warnings"] if "opt-44 are not stored" in w]
+    assert len(said) == 1, preview["warnings"]
+
+    result = await _import(client, world)
+    assert any("dropped raw option(s) opt-44" in w for w in result["warnings"])
+    scope = await _scope(db_session)
+    assert scope.options == {"routers": ["10.87.0.1"], "dns-servers": ["10.87.0.53"]}
+    source = await db_session.get(DHCPServer, source_id)
+    assert source is not None
+    report = await _parity(db_session, source, scope.id)
+    assert list(_option_differences(report)) == ["opt-44"]
+    assert not report.is_parity
+
+
 # ── parity ─────────────────────────────────────────────────────────────
 
 

@@ -840,10 +840,13 @@ async def describe_client_classes(
 async def describe_raw_options(
     db: AsyncSession, preview: ImportPreview, *, target_group_id: uuid.UUID
 ) -> list[str]:
-    """Name, before the commit, each option of a Kea file that only its code
-    names and that the target group's servers cannot be given. The commit drops
-    them (``rekey_raw_options``). Read-only."""
-    if preview.source != "kea":
+    """Name, before the commit, each option of a Kea file or a Windows server
+    that only its code names and that the target group's servers cannot be
+    given. The commit drops them (``rekey_raw_options``). Read-only.
+
+    A Windows server's own options (#6987) often hold such codes (44 and 46,
+    WINS), and the preview shows them on each scope."""
+    if preview.source not in ("kea", "windows_dhcp"):
         return []
     owners: list[tuple[str, str, dict[str, Any]]] = []
     for scope in preview.scopes:
