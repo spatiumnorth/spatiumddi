@@ -1,5 +1,5 @@
 """A whole SNMP poll against a stand-in agent that answers what real switches
-answer, such as text with NUL bytes (#6988).
+answer: text with NUL bytes (#6988) and a neighbour listed twice (#7000).
 
 The stand-in is a UDP socket on 127.0.0.1 speaking SNMPv2c, so the answers go
 through pysnmp's own decoding before the poller sees them.
@@ -20,7 +20,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
-from app.models.ipam import IPSpace
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.network import (
     NetworkArpEntry,
     NetworkDevice,
@@ -243,6 +243,38 @@ async def test_nul_bytes_do_not_end_the_poll(
     assert len(await _rows(db_session, NetworkFdbEntry)) == 1
 
 
+async def test_a_neighbour_listed_twice_is_stored_once(
+    db_session: AsyncSession, agent: tuple[StandInAgent, int]
+) -> None:
+    stand_in, port = agent
+    stand_in.load(
+        _system()
+        | _ports()
+        | _tables()
+        # Under two time marks: the later mark wins.
+        | _neighbour((900, 1, 1), name=b"newer")
+        | _neighbour((100, 1, 1), name=b"older")
+        # Under two running numbers: the higher number wins.
+        | _neighbour((100, 2, 1), name=b"first")
+        | _neighbour((100, 2, 2), name=b"second")
+        # A port with no interface, where the constraint does not bite.
+        | _neighbour((100, 40, 1), name=b"gone")
+        | _neighbour((200, 40, 1), name=b"unmapped")
+        # The same device on another unmapped port is another neighbour.
+        | _neighbour((100, 41, 1), name=b"other-port")
+    )
+    device = await _device(db_session, port)
+    wanted = [(1, "newer"), (2, "second"), (40, "unmapped"), (41, "other-port")]
+
+    for _ in range(2):  # the second poll changes nothing
+        result = await _poll(db_session, device)
+        assert result["status"] == "success", result
+        rows = await _rows(db_session, NetworkNeighbour, NetworkNeighbour.local_port_num)
+        assert [(n.local_port_num, n.remote_sys_name) for n in rows] == wanted
+        assert device.last_poll_neighbour_count == len(wanted)
+        assert len(await _rows(db_session, NetworkInterface)) == 3
+
+
 @pytest.mark.parametrize(
     "broken,step",
     [
@@ -312,3 +344,29 @@ async def test_a_table_that_cannot_be_stored_costs_only_its_own_step(
     [fdb] = await _rows(db_session, NetworkFdbEntry)
     assert fdb.interface_id is not None
     assert len(await _rows(db_session, NetworkArpEntry)) == 1
+
+
+async def test_one_address_on_two_interfaces_is_discovered_once(
+    db_session: AsyncSession, agent: tuple[StandInAgent, int]
+) -> None:
+    stand_in, port = agent
+    stand_in.load(
+        _system()
+        | _ports()
+        | _tables()
+        | {f"{oids.OID_IP_NTP_PHYS_ADDRESS}.2.1.4.192.0.2.10": _s(_MAC_A)}
+    )
+    device = await _device(db_session, port, auto_create_discovered=True)
+    block = IPBlock(space_id=device.ip_space_id, network="192.0.2.0/24", name="b")
+    db_session.add(block)
+    await db_session.flush()
+    db_session.add(
+        Subnet(space_id=device.ip_space_id, block_id=block.id, network="192.0.2.0/24", name="s")
+    )
+    await db_session.commit()
+
+    result = await _poll(db_session, device)
+
+    assert result["status"] == "success", result
+    [address] = await _rows(db_session, IPAddress)
+    assert str(address.address) == "192.0.2.10"

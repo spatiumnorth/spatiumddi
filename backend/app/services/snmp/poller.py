@@ -130,6 +130,9 @@ class NeighbourData:
     already rendered to text here, according to the subtype enum
     (``chassis_id_subtype`` / ``port_id_subtype``), which is preserved
     for the persistence layer + UI.
+
+    The walk returns these oldest first, so where the same neighbour is
+    listed more than once the last one is the newest (#7000).
     """
 
     if_index: int  # local-port-num from the lldpRem index, treated as ifIndex
@@ -1096,7 +1099,9 @@ async def walk_lldp_neighbours(device: NetworkDevice) -> list[NeighbourData]:
         return []
 
     out: list[NeighbourData] = []
-    for fields in rows.values():
+    # Oldest first by (timeMark, localPortNum, lldpRemIndex), whatever order
+    # the agent answered in: the writer keeps the last of a repeated one.
+    for _, fields in sorted(rows.items()):
         chassis_subtype = _try_int(fields.get("chassis_subtype")) or 0
         port_subtype = _try_int(fields.get("port_subtype")) or 0
         chassis_id = _format_lldp_id(fields.get("chassis_id"), chassis_subtype)

@@ -261,16 +261,25 @@ async def _upsert_neighbours(
 ) -> int:
     """Replace LLDP neighbours for the device — absence-delete on poll.
 
+    A switch may list one neighbour of a port more than once (under several
+    time marks or running numbers). ``rows`` comes oldest first and the
+    newest of them is stored (#7000). Returns the number stored.
+
     Like FDB, neighbours that disappear from the wire's lldpRemTable
     should disappear from the DB. The wire is the source of truth;
     operators looking for forensic "what used to be plugged here"
     history should use the audit log + cycled poll snapshots.
     """
-    rows_list = list(rows)
+    # Keyed like the unique constraint. The local port number stands in
+    # where there is no interface, so that two ports stay two rows.
+    newest: dict[tuple[uuid.UUID | int, str, str], NeighbourData] = {}
+    for r in rows:
+        port = if_index_to_id.get(r.if_index, r.if_index)
+        newest[(port, r.chassis_id, r.port_id)] = r
 
     await db.execute(delete(NetworkNeighbour).where(NetworkNeighbour.device_id == device.id))
 
-    for r in rows_list:
+    for r in newest.values():
         # interface_id is nullable — when the local-port-num doesn't
         # map to a known ifIndex (rare; usually a poll race where LLDP
         # was walked before ifTable) we keep the row with the FK
@@ -291,7 +300,7 @@ async def _upsert_neighbours(
                 remote_sys_cap_enabled=r.sys_cap_enabled,
             )
         )
-    return len(rows_list)
+    return len(newest)
 
 
 # ── Single-device poll ──────────────────────────────────────────────
