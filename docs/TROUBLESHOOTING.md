@@ -1069,6 +1069,20 @@ one of these copies, it deletes the volume claim of the copy that waits
 starts on that node and fetches the data from the master. While no node is free it changes
 nothing.
 
+**When Redis has a password** (`redis.auth.enabled`), its Sentinels want it too. The
+supervisor takes it from the Secret that the copies take it from:
+`spatium-control-spatiumddi-redis`, or your own (`redis.auth.existingSecret`). When a Sentinel
+refuses to answer all the same, the volume stays, and the log has
+`supervisor.redis.sentinels_refuse` with what each Sentinel said. That says nothing about the
+master, Redis may well have one. The supervisor asks again every half minute and goes on by
+itself once this is mended:
+
+| The log says | What to do |
+|---|---|
+| `the supervisor may not read the Secret` | The right to read it comes with the control plane's chart (the role `spatium-control-spatiumddi-redis-supervisor`, from 1.1.2 on), and during an upgrade that can be some minutes behind the supervisor. If it stays away, that chart was refused: [HelmChart CRs](deployment/APPLIANCE.md#helmchart-crs) says how to see why |
+| `there is no Secret`, or `has no redis-password` | Put the Secret back, with the password under the key `redis-password`. Without it no copy can start again either |
+| `has another password` | It was changed while these copies ran. Put the old one back until all copies run |
+
 **When the copy that waits was the master itself,** the others first have to choose another
 one, which takes from some seconds to a few minutes. Until then its volume stays
 (`supervisor.redis.no_master_yet`): on a new one it would have nothing to give them, and
@@ -1083,6 +1097,14 @@ which copy is the master:
 ```bash
 kubectl -n spatium exec spatium-control-spatiumddi-redis-0 -c sentinel -- \
   redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+```
+
+With a password on Redis the answer is `NOAUTH`. Add `-a <password>` to `redis-cli` then. The
+Secret above has it:
+
+```bash
+kubectl -n spatium get secret spatium-control-spatiumddi-redis \
+  -o jsonpath='{.data.redis-password}' | base64 -d
 ```
 
 If that names a copy that runs, give the one that is `Pending` a new volume. Never do this for

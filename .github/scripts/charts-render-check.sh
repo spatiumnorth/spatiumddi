@@ -383,6 +383,7 @@ UMBRELLA_HA=(
 UMBRELLA_HA_AUTH=(
     "${UMBRELLA_HA[@]}"
     --set redis.auth.enabled=true
+    --set redis.auth.supervisorRBAC.enabled=true
 )
 UMBRELLA_EXTERNAL=(
     --set postgresql.enabled=false --set externalDatabase.host=pg.example
@@ -440,6 +441,50 @@ if missing:
     print("FAIL #2873: sentinel.conf.tmpl lacks", missing)
     sys.exit(1)
 print("ok #2873: sentinel.conf.tmpl requires the password")
+PYEOF
+# #6907 — with a password on Redis the appliance's supervisor reads it, to ask the
+# Sentinels: ``get`` on the Secret that the copies themselves take it from, also when
+# that is the operator's own. No role without a password, and none on other installs.
+render umbrella-ha-auth-own "$UMBRELLA" "${UMBRELLA_HA_AUTH[@]}" \
+    --set redis.auth.existingSecret=my-redis
+render umbrella-ha-auth-elsewhere "$UMBRELLA" "${UMBRELLA_HA[@]}" \
+    --set redis.auth.enabled=true
+render umbrella-ha-no-password "$UMBRELLA" "${UMBRELLA_HA[@]}" \
+    --set redis.auth.supervisorRBAC.enabled=true
+python3 - "$OUT" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+def docs(name):
+    return [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/{name}.yaml")) if d]
+def may(docs):
+    """Every rule of a role that is bound to the supervisor."""
+    roles = {d["metadata"]["name"]: d["rules"] for d in docs if d["kind"] == "Role"}
+    return [
+        rule for d in docs if d["kind"] in ("RoleBinding", "ClusterRoleBinding")
+        if any(s["name"] == "spatium-supervisor" for s in d["subjects"])
+        for rule in roles[d["roleRef"]["name"]]
+    ]
+def secret(docs):
+    """The Secret that the copies take their password from."""
+    sts = next(d for d in docs if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-redis"))
+    refs = {
+        env["valueFrom"]["secretKeyRef"]["name"]
+        for c in sts["spec"]["template"]["spec"]["initContainers"]
+        for env in c.get("env") or [] if env["name"] == "REDIS_PASSWORD"
+    }
+    return refs.pop() if len(refs) == 1 else refs
+bad = 0
+for name, own in (("umbrella-ha-auth", None), ("umbrella-ha-auth-own", "my-redis")):
+    found = docs(name)
+    of_the_copies = secret(found)
+    want = [{"apiGroups": [""], "resources": ["secrets"], "resourceNames": [of_the_copies], "verbs": ["get"]}]
+    if may(found) != want or (own or of_the_copies) != of_the_copies:
+        print(f"FAIL #6907: {name}: copies use {of_the_copies}, the supervisor may {may(found)}"); bad = 1
+for name in ("umbrella-ha-auth-elsewhere", "umbrella-ha-no-password", "umbrella-defaults"):
+    if may(docs(name)):
+        print(f"FAIL #6907: {name}: the supervisor may {may(docs(name))}"); bad = 1
+if not bad:
+    print("ok #6907: the supervisor may read the one Secret with the password of Redis")
+sys.exit(bad)
 PYEOF
 # #3852 — OpenShift. ``helm template`` has no cluster to detect the platform
 # from, so the render is told with --api-versions (the same answer a real
