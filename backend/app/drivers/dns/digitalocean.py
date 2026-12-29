@@ -25,6 +25,7 @@ Credential dict shape (decrypted from ``DNSServer.credentials_encrypted``)::
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import httpx
@@ -281,7 +282,13 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
                 )
             payload["flags"] = parsed[0]
             payload["tag"] = parsed[1]
-            payload["data"] = caa_unquoted_value(rec.value)
+            data = caa_unquoted_value(rec.value) or ""
+            # DigitalOcean wants the CA's domain name with a root dot and
+            # gives it back without one (#7089). A value that is not a bare
+            # domain (";", parameters) goes as typed.
+            if parsed[1].lower() in ("issue", "issuewild") and re.fullmatch(r"[^\s;]+", data):
+                data = data.rstrip(".") + "."
+            payload["data"] = data
         # Omit ttl when None so DigitalOcean applies its account default
         # (1800s), mirroring the auto-TTL round-trip on the read path.
         if rec.ttl is not None:

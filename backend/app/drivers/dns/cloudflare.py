@@ -33,7 +33,7 @@ from typing import Any
 import httpx
 import structlog
 
-from app.drivers.dns._caa import caa_presentation, caa_text
+from app.drivers.dns._caa import caa_text, caa_unquoted_value, parse_caa
 from app.drivers.dns._cloud_base import (
     CloudDNSError,
     CloudDNSZone,
@@ -312,6 +312,14 @@ class CloudflareDNSDriver(RowDNSDriverBase):
             port=port,
         )
 
+    @staticmethod
+    def record_value_refusal(record_type: str, value: str) -> str | None:
+        """Why Cloudflare cannot hold this record value, or None. A CAA record
+        is sent as ``flags`` / ``tag`` / ``value``, so it has to parse."""
+        if record_type.upper() == "CAA" and parse_caa(value) is None:
+            return f"Cloudflare: CAA value {value!r} is not '<flags> <tag> <value>'."
+        return None
+
     # ── Record writes ───────────────────────────────────────────────────
     @staticmethod
     def _absolute_name(label: str, zone_fqdn: str) -> str:
@@ -346,9 +354,21 @@ class CloudflareDNSDriver(RowDNSDriverBase):
                 "target": rec.value,
             }
             return payload
-        payload["content"] = (
-            caa_presentation(rec.value) if rec.record_type.upper() == "CAA" else rec.value
-        )
+        if rec.record_type.upper() == "CAA":
+            # ``content`` is read-only for a CAA; the parts go in ``data``
+            # (#7089).
+            parsed = parse_caa(rec.value)
+            if parsed is None:
+                raise CloudDNSError(
+                    self.record_value_refusal(rec.record_type, rec.value) or "bad CAA value"
+                )
+            payload["data"] = {
+                "flags": parsed[0],
+                "tag": parsed[1],
+                "value": caa_unquoted_value(rec.value),
+            }
+            return payload
+        payload["content"] = rec.value
         if rec.priority is not None:
             payload["priority"] = rec.priority
         return payload

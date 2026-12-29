@@ -43,9 +43,13 @@ async def test_digitalocean_split_and_round_trip(
     assert '"' not in payload["data"]
     flags, tag, data = stored.split(" ", 2)
     assert (payload["flags"], payload["tag"]) == (int(flags), tag)
-    assert payload["data"] == data.strip('"')
+    # A bare domain goes out with the root dot DigitalOcean wants (#7089).
+    plain = data.strip('"')
+    assert payload["data"] == (plain if ";" in plain else plain + ".")
 
+    # DigitalOcean gives the domain back without the dot.
     row = {"id": 1, "name": "@", "type": "CAA", "ttl": 300, **payload}
+    row["data"] = row["data"].removesuffix(".")
     fake = do._FakeClient({"get": [do._FakeResponse(200, do._records([row]))]})
     driver = do._patch_client(monkeypatch, fake)
     pulled = await driver._list_zone_records(do._Server(), do._CREDS, "example.com.")

@@ -269,10 +269,10 @@ def test_cloud_managed_candidates_include_the_quoted_form() -> None:
     assert '0 issue "ca.org; account=1"' in cands
 
 
-# ── Cloudflare sends the quoted form ─────────────────────────────────────
+# ── Cloudflare sends the parts ──────────────────────────────────────────
 
 
-def test_cloudflare_payload_content_is_quoted() -> None:
+def test_cloudflare_payload_sends_caa_parts() -> None:
     from app.drivers.dns.base import RecordChange
     from app.drivers.dns.cloudflare import CloudflareDNSDriver
 
@@ -280,4 +280,5 @@ def test_cloudflare_payload_content_is_quoted() -> None:
         op="create", zone_name="example.com.", record=_rec("0 issue ca.org"), target_serial=1
     )
     payload = CloudflareDNSDriver()._record_payload(change, "example.com.")
-    assert payload["content"] == '0 issue "ca.org"'
+    assert payload["data"] == {"flags": 0, "tag": "issue", "value": "ca.org"}
+    assert "content" not in payload

@@ -694,6 +694,8 @@ async def test_apply_record_create_srv_sends_weight_and_port(
     assert post["json"]["weight"] == 20
     assert post["json"]["port"] == 5060
     assert post["json"]["target"] == "sip.example.com"
+    assert (post["json"]["service"], post["json"]["protocol"]) == ("sip", "tcp")
+    assert "name" not in post["json"]
 
 
 async def test_list_zone_records_srv_weight_and_port(monkeypatch: pytest.MonkeyPatch) -> None:

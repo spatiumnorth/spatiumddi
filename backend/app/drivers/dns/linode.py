@@ -24,6 +24,8 @@ Key shape differences from Cloudflare:
   ``_unwrap`` helper joins ``errors[].reason``.
 * No server-side ``content`` filter on records, so every record of the type
   is listed and name and value are matched client-side (issue #331, #7078).
+* An SRV record has no ``name`` of its own: it takes ``service`` and
+  ``protocol`` and Linode builds ``_service._protocol`` under the zone.
 * Record names are stored **relative** to the zone apex with the apex as
   the empty string ``""`` (Cloudflare uses the absolute name). We map the
   empty/``"@"`` apex form on both read and write.
@@ -38,6 +40,7 @@ Credential dict shape (decrypted from ``DNSServer.credentials_encrypted``)::
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import httpx
@@ -60,6 +63,9 @@ from app.drivers.dns.base import RecordChange, RecordData
 # self-hosted Linode. The token in the Authorization header is the only
 # per-server input.
 _API_BASE = "https://api.linode.com/v4"
+
+# ``_service._protocol``, the only name an SRV can have at Linode.
+_SRV_NAME = re.compile(r"_([^.]+)\._([^.]+)")
 
 # The CAA property tags Linode's ``DomainRecord.tag`` enum accepts (#2959).
 _CAA_TAGS = frozenset({"issue", "issuewild", "iodef"})
@@ -351,6 +357,15 @@ class LinodeDNSDriver(RowDNSDriverBase):
                 payload["weight"] = rec.weight
             if rec.port is not None:
                 payload["port"] = rec.port
+            # Linode ignores an SRV's ``name`` and builds it from these two
+            # (#7089), so a name below a host has no place to go.
+            match = _SRV_NAME.fullmatch(str(payload.pop("name")))
+            if match is None:
+                raise CloudDNSError(
+                    f"Linode: an SRV record must be named _service._protocol at the zone "
+                    f"itself; {rec.name!r} cannot be stored."
+                )
+            payload["service"], payload["protocol"] = match.group(1), match.group(2).lower()
         return payload
 
     async def _list_rows(

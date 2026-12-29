@@ -1,5 +1,5 @@
 """Edits and deletes at the hosted providers that keep one row per value
-(#7075, #7078): Cloudflare, DigitalOcean, Linode, Vultr.
+(#7075, #7078, #7089): Cloudflare, DigitalOcean, Linode, Vultr.
 
 Each fake below holds its rows and gives them back in the PROVIDER's spelling,
 as the issues quote it (no root dot, SRV split into fields, a TXT in quotation
@@ -401,6 +401,8 @@ _DELETED = {
     "ptr": _rec("PTR", "host.example.com.", name="10"),
     "txt": _rec("TXT", "v=spf1 include:_spf.example.net ~all"),
     "txt-quoted": _rec("TXT", '"hello world"'),
+    "srv": _rec("SRV", "sip.example.net.", name="_sip._tcp", priority=10, weight=5, port=5060),
+    "caa": _rec("CAA", '0 issue "letsencrypt.org"', name="@"),
     "wildcard": _rec("A", "192.0.2.10", name="*"),
 }
 
@@ -555,3 +557,37 @@ async def test_rows_beyond_the_first_page_are_replaced_and_deleted(
     await _apply(drv, "delete", records[3])
     assert "192.0.2.4" not in [v for _, _, v in provider.held()]
     assert len(provider.rows) == 4
+
+
+# ── #7089: CAA and SRV reach the provider ───────────────────────────────
+
+
+@pytest.mark.parametrize("key", ["caa", "srv"])
+async def test_caa_and_srv_reach_the_provider_and_can_be_edited(
+    monkeypatch: pytest.MonkeyPatch, provider: _Provider, key: str
+) -> None:
+    drv = provider.driver(monkeypatch)
+    rec = _DELETED[key]
+    await _apply(drv, "create", rec)
+    changed = (
+        _rec("CAA", '0 issue "pki.example.net"', name="@")
+        if key == "caa"
+        else _rec("SRV", "sip2.example.net.", name="_sip._tcp", priority=10, weight=5, port=5061)
+    )
+    await _apply(drv, "update", changed)
+
+    [(name, rtype, value)] = await _pulled(drv)
+    assert (name, rtype) == (changed.name, changed.record_type)
+    assert ("pki.example.net" if key == "caa" else "sip2.example.net") in value
+
+
+async def test_linode_refuses_an_srv_below_a_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _Linode()
+    drv = provider.driver(monkeypatch)
+    rec = _rec("SRV", "sip.example.net", name="_sip._tcp.office", priority=1, weight=1, port=1)
+
+    with pytest.raises(CloudDNSError, match="_service._protocol"):
+        await _apply(drv, "create", rec)
+    assert provider.rows == []
+    # Nothing was published, so its delete is done.
+    await _apply(drv, "delete", rec)
