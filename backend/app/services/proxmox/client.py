@@ -45,7 +45,12 @@ class ProxmoxClientError(Exception):
 
     The message carries the HTTP status + path + first 200 bytes of
     response body so operator-facing error messages are useful.
+    ``status_code`` is None when there was no HTTP answer at all.
     """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
@@ -151,7 +156,18 @@ class _ProxmoxGuest:
     # Runtime IPs keyed by MAC (lowercase, colon-separated). Populated
     # for running guests where agent / interfaces endpoint is
     # reachable. Empty dict = fall back to ``static_cidr`` on each nic.
+    # Every interface with that MAC is in the list (#7011): VLAN
+    # interfaces and labelled addresses share the card's MAC.
     runtime_ips_by_mac: dict[str, list[str]] = field(default_factory=dict)
+    # #6989 — the agent / interfaces question was asked and not answered,
+    # so the runtime addresses are unknown, which is not the same as none.
+    runtime_unknown: bool = False
+
+    def add_runtime_ips(self, mac: str, ips: list[str]) -> None:
+        known = self.runtime_ips_by_mac.get(_normalise_mac(mac), [])
+        merged = list(dict.fromkeys([*known, *ips]))
+        if merged:
+            self.runtime_ips_by_mac[_normalise_mac(mac)] = merged
 
 
 def _parse_nic_string(slot: str, value: str) -> _ProxmoxNicDef:
@@ -267,6 +283,10 @@ def _cidr_from_sdn_id(raw_id: str) -> str | None:
     return f"{net[1]}/{prefix}"
 
 
+#: ``ProxmoxClient.unreadable_sdn``'s entry for a failed VNet list.
+SDN_VNET_LIST = "*"
+
+
 class ProxmoxClient:
     """Per-endpoint async client. One instance per reconcile pass.
 
@@ -298,6 +318,10 @@ class ProxmoxClient:
         # reads this list and skips its address absence-delete for the pass
         # rather than deleting the guest's mirrored rows over one hiccup.
         self.unreadable_guests: list[str] = []
+        # #7010 — SDN questions that got no usable answer: a VNet name for
+        # its subnets, ``SDN_VNET_LIST`` for the list of VNets itself.
+        self.unreadable_sdn: set[str] = set()
+        self._sdn_vnets: list[Any] | None = None
 
     async def __aenter__(self) -> ProxmoxClient:
         verify: Any
@@ -332,11 +356,13 @@ class ProxmoxClient:
         except httpx.HTTPError as exc:
             raise ProxmoxClientError(f"{path}: {describe_exc(exc)}") from exc
         if resp.status_code == 401:
-            raise ProxmoxClientError(f"{path}: HTTP 401 — token invalid / expired")
+            raise ProxmoxClientError(f"{path}: HTTP 401 — token invalid / expired", 401)
         if resp.status_code == 403:
-            raise ProxmoxClientError(f"{path}: HTTP 403 — token ACL denies this path")
+            raise ProxmoxClientError(f"{path}: HTTP 403 — token ACL denies this path", 403)
         if resp.status_code >= 400:
-            raise ProxmoxClientError(f"{path}: HTTP {resp.status_code} {resp.text[:200]}")
+            raise ProxmoxClientError(
+                f"{path}: HTTP {resp.status_code} {resp.text[:200]}", resp.status_code
+            )
         body = resp.json()
         if isinstance(body, dict) and "data" in body:
             return body["data"]
@@ -445,17 +471,39 @@ class ProxmoxClient:
             )
         return out
 
-    async def list_sdn_vnets(self) -> list[_ProxmoxSDNVnet]:
-        """Every VNet the cluster knows about, regardless of whether
-        it has declared subnets. Empty list on no-SDN / 404 / 403.
+    async def _sdn_list(self, path: str, unread_key: str) -> list[Any]:
+        """One SDN question. Only a 404 means "there is none" (#7010).
+
+        Any other failure, a 403 included, leaves the answer unknown: it is
+        noted on ``unreadable_sdn`` and the sync keeps what it mirrored
+        before. It does not fail the sync, so a role without ``SDN.Audit``
+        still mirrors the bridges and guests.
         """
         try:
-            items = await self._get("/cluster/sdn/vnets")
+            items = await self._get(path)
         except ProxmoxClientError as exc:
-            logger.debug("proxmox_sdn_vnets_unavailable", error=str(exc))
+            if exc.status_code != 404:
+                self.unreadable_sdn.add(unread_key)
+                logger.warning("proxmox_sdn_unreadable", path=path, error=str(exc))
             return []
         if not isinstance(items, list):
+            self.unreadable_sdn.add(unread_key)
+            logger.warning("proxmox_sdn_unreadable", path=path, error="answer is not a list")
             return []
+        return items
+
+    async def _sdn_vnet_list(self) -> list[Any]:
+        """``/cluster/sdn/vnets``, asked once per client (one client per sync)."""
+        if self._sdn_vnets is None:
+            self._sdn_vnets = await self._sdn_list("/cluster/sdn/vnets", SDN_VNET_LIST)
+        return self._sdn_vnets
+
+    async def list_sdn_vnets(self) -> list[_ProxmoxSDNVnet]:
+        """Every VNet the cluster knows about, regardless of whether
+        it has declared subnets. Empty on no-SDN, and on a failed read,
+        which ``unreadable_sdn`` then records.
+        """
+        items = await self._sdn_vnet_list()
         out: list[_ProxmoxSDNVnet] = []
         for v in items:
             if not isinstance(v, dict):
@@ -483,19 +531,12 @@ class ProxmoxClient:
     async def list_sdn_subnets(self) -> list[_ProxmoxSDNSubnet]:
         """Flatten every VNet's subnets into a single list.
 
-        Returns an empty list if the cluster has no SDN configured, if
-        the PVE version predates SDN, or if the token's role lacks
-        ``SDN.Audit``. We don't want SDN-not-installed to fail the
-        whole reconcile — bridges still populate the subnet list in
-        that case.
+        Empty if the cluster has no SDN configured (404). A question that
+        fails otherwise (no ``SDN.Audit``, 500, timeout) is recorded on
+        ``unreadable_sdn`` and does not fail the reconcile — bridges still
+        populate the subnet list in that case.
         """
-        try:
-            vnets = await self._get("/cluster/sdn/vnets")
-        except ProxmoxClientError as exc:
-            logger.debug("proxmox_sdn_vnets_unavailable", error=str(exc))
-            return []
-        if not isinstance(vnets, list):
-            return []
+        vnets = await self._sdn_vnet_list()
         out: list[_ProxmoxSDNSubnet] = []
         for v in vnets:
             if not isinstance(v, dict):
@@ -506,17 +547,7 @@ class ProxmoxClient:
             zone = str(v.get("zone") or "")
             alias_raw = v.get("alias")
             alias = str(alias_raw) if isinstance(alias_raw, str) and alias_raw else None
-            try:
-                subnets = await self._get(f"/cluster/sdn/vnets/{vnet_name}/subnets")
-            except ProxmoxClientError as exc:
-                logger.debug(
-                    "proxmox_sdn_subnets_unavailable",
-                    vnet=vnet_name,
-                    error=str(exc),
-                )
-                continue
-            if not isinstance(subnets, list):
-                continue
+            subnets = await self._sdn_list(f"/cluster/sdn/vnets/{vnet_name}/subnets", vnet_name)
             for s in subnets:
                 if not isinstance(s, dict):
                     continue
@@ -630,16 +661,18 @@ class ProxmoxClient:
     async def _hydrate_qemu_runtime_ips(self, guest: _ProxmoxGuest) -> None:
         """Query the QEMU guest-agent for live per-interface IPs.
 
-        Returns silently on failure — the reconciler can still fall
-        back to ``static_cidr`` on each NIC. Common failure modes:
-        agent not running inside the VM, agent package not installed,
-        agent channel not configured on the VM.
+        A failed question does not fail the sync: ``runtime_unknown`` is set,
+        so the reconciler keeps what the agent said last time (#6989) and
+        still has ``static_cidr`` on each NIC. Common failure modes: agent
+        not running inside the VM (a restart included), agent package not
+        installed, agent channel not configured on the VM.
         """
         try:
             data = await self._get(
                 f"/nodes/{guest.node}/qemu/{guest.vmid}/agent/network-get-interfaces"
             )
         except ProxmoxClientError as exc:
+            guest.runtime_unknown = True
             logger.debug(
                 "proxmox_qemu_agent_ips_failed",
                 node=guest.node,
@@ -649,6 +682,7 @@ class ProxmoxClient:
             return
         result = data.get("result") if isinstance(data, dict) else data
         if not isinstance(result, list):
+            guest.runtime_unknown = True
             return
         for iface in result:
             if not isinstance(iface, dict):
@@ -657,22 +691,7 @@ class ProxmoxClient:
             if not mac:
                 continue
             addrs = iface.get("ip-addresses") or iface.get("ip_addresses") or []
-            ips: list[str] = []
-            for a in addrs:
-                if not isinstance(a, dict):
-                    continue
-                ip = a.get("ip-address") or a.get("ip_address")
-                if not ip:
-                    continue
-                # Skip link-local + loopback so we don't pollute IPAM
-                # with fe80:: and 127.0.0.1.
-                if isinstance(ip, str) and (
-                    ip.startswith("fe80:") or ip == "127.0.0.1" or ip == "::1"
-                ):
-                    continue
-                ips.append(str(ip))
-            if ips:
-                guest.runtime_ips_by_mac[_normalise_mac(str(mac))] = ips
+            guest.add_runtime_ips(str(mac), _runtime_ips(addrs))
 
     async def _hydrate_lxc_runtime_ips(self, guest: _ProxmoxGuest) -> None:
         """LXC equivalent of the QEMU agent path — ``/interfaces`` returns
@@ -681,6 +700,7 @@ class ProxmoxClient:
         try:
             data = await self._get(f"/nodes/{guest.node}/lxc/{guest.vmid}/interfaces")
         except ProxmoxClientError as exc:
+            guest.runtime_unknown = True
             logger.debug(
                 "proxmox_lxc_interfaces_failed",
                 node=guest.node,
@@ -689,24 +709,41 @@ class ProxmoxClient:
             )
             return
         if not isinstance(data, list):
+            guest.runtime_unknown = True
             return
         for iface in data:
             if not isinstance(iface, dict):
                 continue
-            mac = iface.get("hwaddr")
+            mac = iface.get("hwaddr") or iface.get("hardware-address")
             if not mac:
                 continue
-            ips: list[str] = []
-            inet = iface.get("inet")
-            inet6 = iface.get("inet6")
-            if isinstance(inet, str) and inet and "/" in inet:
-                ips.append(inet.split("/", 1)[0])
-            if isinstance(inet6, str) and inet6 and "/" in inet6:
-                v6 = inet6.split("/", 1)[0]
-                if not v6.startswith("fe80"):
-                    ips.append(v6)
-            if ips:
-                guest.runtime_ips_by_mac[_normalise_mac(str(mac))] = ips
+            # ``inet`` / ``inet6`` carry one address each; ``ip-addresses``
+            # (where the PVE version has it) carries all of them.
+            listed = iface.get("ip-addresses")
+            entries: list[Any] = list(listed) if isinstance(listed, list) else []
+            for key in ("inet", "inet6"):
+                value = iface.get(key)
+                if isinstance(value, str) and "/" in value:
+                    entries.append({"ip-address": value.split("/", 1)[0]})
+            guest.add_runtime_ips(str(mac), _runtime_ips(entries))
+
+
+def _runtime_ips(entries: list[Any]) -> list[str]:
+    """The addresses of one interface's ``ip-addresses`` list.
+
+    Link-local and loopback are skipped so they do not pollute IPAM.
+    """
+    ips: list[str] = []
+    for a in entries:
+        if not isinstance(a, dict):
+            continue
+        ip = a.get("ip-address") or a.get("ip_address")
+        if not ip:
+            continue
+        if isinstance(ip, str) and (ip.startswith("fe80:") or ip in ("127.0.0.1", "::1")):
+            continue
+        ips.append(str(ip))
+    return ips
 
 
 def _agent_flag_from_config(value: Any) -> bool:
@@ -766,6 +803,7 @@ def _nics_from_lxc_config(cfg: dict[str, Any]) -> list[_ProxmoxNicDef]:
 __all__ = [
     "ProxmoxClient",
     "ProxmoxClientError",
+    "SDN_VNET_LIST",
     "_ProxmoxClusterInfo",
     "_ProxmoxGuest",
     "_ProxmoxNetworkIface",

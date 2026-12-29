@@ -20,6 +20,9 @@ Parallels the Docker reconciler. Notable specifics:
   running / not installed, we fall back to the config-time static
   IP (``ipconfigN`` on VMs, inline ``ip=`` on LXC). If nothing is
   set, the NIC contributes no IPAddress row.
+* **Unknown is not gone.** A guest that did not answer, a node that is
+  not online and an SDN question that failed keep what was mirrored
+  before; see :mod:`app.services.proxmox.held`.
 * **Mirror toggles default ON** — unlike Docker containers (ephemeral
   CI noise), PVE VMs + LXC are typically long-lived operator
   inventory. Toggling off ``mirror_vms`` / ``mirror_lxc`` skips the
@@ -62,12 +65,14 @@ from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.utilization import counts_toward_utilization
 from app.services.lock_order import claim_mirror_subnets
 from app.services.proxmox.client import (
+    SDN_VNET_LIST,
     ProxmoxClient,
     ProxmoxClientError,
     _normalise_mac,
     _ProxmoxSDNSubnet,
     _ProxmoxSDNVnet,
 )
+from app.services.proxmox.held import Held, hold_unread
 
 logger = structlog.get_logger(__name__)
 
@@ -131,12 +136,14 @@ class ReconcileSummary:
     addresses_updated: int = 0
     addresses_deleted: int = 0
     skipped_no_subnet: int = 0
-    # #1559 — per-pass counts of guests whose config fetch failed and
-    # PVE nodes skipped as not-online (with include_stopped armed).
-    # Non-zero means the guest read was incomplete, so the address
-    # absence-delete was skipped for the pass.
+    # #1559 — guests whose config fetch failed: while non-zero, the
+    # address pass is skipped. PVE nodes that are not online (#7009),
+    # running guests whose agent did not answer (#6989) and SDN questions
+    # that failed (#7010) only hold back what belongs to them.
     unreadable_guests: int = 0
     unreadable_nodes: int = 0
+    silent_guests: int = 0
+    unreadable_sdn: int = 0
     warnings: list[str] = field(default_factory=list)
     # #2577 — what this sync released outside the target's IP space
     # (``integration_ownership.release_outside_space``).
@@ -337,6 +344,7 @@ def _compute_desired(
     guests: list[Any],
     sdn_subnets: list[_ProxmoxSDNSubnet] | None = None,
     sdn_vnets: list[_ProxmoxSDNVnet] | None = None,
+    unreadable_sdn: set[str] | None = None,
 ) -> tuple[list[_DesiredSubnet], list[_DesiredAddress]]:
     subnets: list[_DesiredSubnet] = []
     seen_networks: set[str] = set()
@@ -411,9 +419,12 @@ def _compute_desired(
     # For each VNet without a declared SDN subnet, try to derive the
     # CIDR from the guests attached to it. See ``_infer_vnet_from_guests``
     # for the priority order (static_cidr > runtime-ip /24 guess).
-    if node.infer_vnet_subnets:
+    # A VNet whose declared subnets were not read is not one without any: a
+    # guess from its guests would be made beside the kept declaration (#7010).
+    unread = unreadable_sdn or set()
+    if node.infer_vnet_subnets and SDN_VNET_LIST not in unread:
         for vnet in sdn_vnets or []:
-            if vnet.vnet in vnets_with_subnet:
+            if vnet.vnet in vnets_with_subnet or vnet.vnet in unread:
                 continue
             inferred = _infer_vnet_from_guests(vnet, guests)
             if inferred is None:
@@ -448,7 +459,10 @@ def _compute_desired(
     # /interfaces takes priority; otherwise fall back to static_cidr;
     # otherwise skip the NIC.
     addresses: list[_DesiredAddress] = []
-    for g in guests:
+    # The first row at an address wins. A guest that reports it goes before one
+    # that only has it configured, then by id: the API's list order is not to
+    # decide whose a duplicated address is.
+    for g in sorted(guests, key=lambda g: (not g.runtime_ips_by_mac, g.vmid)):
         for nic in g.nics:
             ips: list[str] = []
             if nic.mac:
@@ -499,17 +513,19 @@ def _compute_desired(
         if key in seen_host_ips:
             continue
         seen_host_ips.add(key)
-        node_name = label.split("/", 1)[0] if "/" in label else label
-        addresses.append(
-            _DesiredAddress(
-                address=host_ip,
-                status="reserved",
-                hostname=node_name,
-                description=f"PVE host {label}",
-            )
-        )
+        addresses.append(_host_address(host_ip, label))
 
     return subnets, addresses
+
+
+def _host_address(address: str, label: str) -> _DesiredAddress:
+    """A PVE node's own address; ``label`` is ``node/iface``."""
+    return _DesiredAddress(
+        address=address,
+        status="reserved",
+        hostname=label.split("/", 1)[0],
+        description=f"PVE host {label}",
+    )
 
 
 # ── Apply: blocks + subnets ──────────────────────────────────────────
@@ -544,7 +560,9 @@ async def _apply_blocks_and_subnets(
     desired_subnets: list[_DesiredSubnet],
     summary: ReconcileSummary,
     sdn_vnets: list[_ProxmoxSDNVnet] | None = None,
+    held: Held | None = None,
 ) -> None:
+    held = held or Held()
     # #6830 — before anything is written: a network that changed its size is
     # resized or kept, never doubled. A sticky VNet subnet is not "gone".
     owned = await db.scalars(
@@ -558,7 +576,11 @@ async def _apply_blocks_and_subnets(
         node.id,
         node.ipam_space_id,
         [d.network for d in desired_subnets]
-        + [str(s.network) for s in owned if _vnet_sticky(s, desired_subnets, sdn_vnets)],
+        + [
+            str(s.network)
+            for s in owned
+            if str(s.network) in held.networks or _vnet_sticky(s, desired_subnets, sdn_vnets)
+        ],
         summary=summary,
         # A VNet range guessed from guest addresses, and, while a guest could
         # not be read, any range taken from the guests, is nothing to resize to.
@@ -566,7 +588,10 @@ async def _apply_blocks_and_subnets(
             d.network
             for d in desired_subnets
             if _GUESSED in d.description
-            or (summary.unreadable_guests and "CIDR inferred from" in d.description)
+            or (
+                (summary.unreadable_guests or summary.silent_guests or summary.unreadable_nodes)
+                and "CIDR inferred from" in d.description
+            )
         ],
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
@@ -631,7 +656,7 @@ async def _apply_blocks_and_subnets(
     for net_str, row in current_subnets.items():
         if net_str in desired_map:
             continue
-        if _vnet_sticky(row, desired_subnets, sdn_vnets):
+        if net_str in held.networks or _vnet_sticky(row, desired_subnets, sdn_vnets):
             used_wrapper_cidrs.add(net_str)
             continue
         if row.id in plan.hold:
@@ -706,10 +731,17 @@ async def _apply_blocks_and_subnets(
             if existing.block_id != parent_block.id:
                 existing.block_id = parent_block.id
                 changed = True
-            if existing.name != d.name:
+            # A bridge can carry the range of an SDN subnet that was not
+            # read this time; the row stays the VNet's (#7010).
+            unread_vnet = (
+                net_str in held.networks
+                and existing.name.startswith("vnet:")
+                and not d.name.startswith("vnet:")
+            )
+            if not unread_vnet and existing.name != d.name:
                 existing.name = d.name
                 changed = True
-            if existing.description != d.description:
+            if not unread_vnet and existing.description != d.description:
                 existing.description = d.description
                 changed = True
             # Only set gateway when the integration knows one (SDN
@@ -745,6 +777,7 @@ async def _apply_addresses(
     node: ProxmoxNode,
     desired: list[_DesiredAddress],
     summary: ReconcileSummary,
+    held: set[str] | None = None,
 ) -> None:
     subnet_rows = (
         (await db.execute(select(Subnet).where(Subnet.space_id == node.ipam_space_id)))
@@ -814,7 +847,12 @@ async def _apply_addresses(
         s.id for s in subnets if s.proxmox_node_id == node.id
     } | claimed_dirty
 
-    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    # ``held``: not reported because it was not read, so not gone.
+    vanished = [
+        row
+        for addr, row in current.items()
+        if addr not in desired_map and addr.split("/")[0] not in (held or ())
+    ]
     dirty_subnets.update(row.subnet_id for row in vanished)
     gone = await release_vanished(db, vanished, "proxmox_node_id", summary)
     summary.addresses_deleted += len(gone)
@@ -1149,7 +1187,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
 
     token_secret = ""
     unreadable_guests: list[str] = []
-    unreadable_nodes: list[str] = []
+    offline_nodes: list[str] = []
     if node.token_secret_encrypted:
         try:
             token_secret = decrypt_str(node.token_secret_encrypted)
@@ -1179,17 +1217,15 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
             # single call and the metadata is useful for future surfaces.
             sdn_vnets = await client.list_sdn_vnets()
 
+            unreadable_sdn = set(getattr(client, "unreadable_sdn", ()))
+
             all_networks: list[Any] = []
             all_guests: list[Any] = []
             for n in pve_nodes:
                 if n.status != "online":
-                    # #1559 — with include_stopped armed, a not-online
-                    # node's (stopped) guests are part of the desired
-                    # set; skipping the node silently would read as
-                    # "all its guests are gone" to the absence-delete.
-                    # Count it as an incomplete read instead.
-                    if node.include_stopped:
-                        unreadable_nodes.append(n.node)
+                    # #1559 / #7009 — not read is not gone; ``hold_unread``
+                    # keeps what belongs to this node.
+                    offline_nodes.append(n.node)
                     continue
                 all_networks.extend(await client.list_networks(n.node))
                 if node.mirror_vms:
@@ -1216,48 +1252,69 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     summary.lxc_count = sum(1 for g in all_guests if g.kind == "lxc")
 
     desired_subnets, desired_addresses = _compute_desired(
-        node, all_networks, all_guests, sdn_subnets, sdn_vnets
+        node, all_networks, all_guests, sdn_subnets, sdn_vnets, unreadable_sdn
+    )
+    held = await hold_unread(
+        db,
+        node,
+        offline_nodes=offline_nodes,
+        networks=all_networks,
+        guests=all_guests,
+        unreadable_guests=unreadable_guests,
+        unreadable_sdn=unreadable_sdn,
+        desired_subnets=desired_subnets,
+        desired_addresses=desired_addresses,
     )
 
-    summary.unreadable_guests = len(unreadable_guests)
-    summary.unreadable_nodes = len(unreadable_nodes)
+    # Last, so whatever was read at the same address comes first. Kept apart
+    # from ``desired_addresses``, which the Discovery counters describe.
+    offline_hosts = [_host_address(address, label) for address, label in held.hosts]
 
-    # #1559 — when a whole node was not read, its bridge networks are
-    # unknown too, so the subnet absence-delete (whose cascade would
-    # sweep the node's guest addresses with it) is unsafe as well.
-    if unreadable_nodes:
-        logger.warning(
-            "proxmox_reconcile_subnet_pass_skipped_incomplete_read",
-            node=str(node.id),
-            unreadable_nodes=unreadable_nodes,
+    summary.unreadable_guests = len(unreadable_guests)
+    summary.unreadable_nodes = len(offline_nodes)
+    summary.silent_guests = len(held.silent_guests)
+    summary.unreadable_sdn = len(unreadable_sdn)
+    if offline_nodes:
+        summary.warnings.append(
+            f"node(s) not online: {', '.join(offline_nodes)} — their own addresses "
+            "and bridge networks are kept as last read"
         )
-    else:
-        await _apply_blocks_and_subnets(db, node, desired_subnets, summary, sdn_vnets)
-    # #1559 — a guest (or, with include_stopped, a whole node) that could
-    # not be read this pass is indistinguishable from "guest gone" in the
-    # desired set, and its addresses cannot be identified individually —
-    # the config that carries them is exactly what failed. So when any
-    # read was incomplete, skip the address pass entirely (creates AND
-    # deletes) rather than absence-deleting rows for guests that never
+    if held.silent_guests:
+        summary.warnings.append(
+            "no answer from the guest agent / interfaces of "
+            f"{', '.join(held.silent_guests)} — their addresses are kept as last read"
+        )
+    if unreadable_sdn:
+        what = ", ".join(
+            "the VNet list" if v == SDN_VNET_LIST else f"the subnets of VNet {v}"
+            for v in sorted(unreadable_sdn)
+        )
+        summary.warnings.append(
+            f"SDN could not be read ({what}; the token needs SDN.Audit) — what was "
+            "mirrored from it before is kept"
+        )
+
+    await _apply_blocks_and_subnets(db, node, desired_subnets, summary, sdn_vnets, held)
+    # #1559 — a guest whose configuration could not be read this pass is
+    # indistinguishable from "guest gone" in the desired set, and its
+    # addresses cannot be identified individually — the config that carries
+    # them is exactly what failed. So skip the address pass entirely (creates
+    # AND deletes) rather than absence-deleting rows for guests that never
     # went anywhere. They converge again on the next healthy pass.
-    if unreadable_guests or unreadable_nodes:
+    if unreadable_guests:
         summary.warnings.append(
             "incomplete guest read "
             f"({len(unreadable_guests)} guest config(s) failed: "
-            f"{', '.join(unreadable_guests) or 'none'}; "
-            f"{len(unreadable_nodes)} node(s) not online: "
-            f"{', '.join(unreadable_nodes) or 'none'}) — address "
-            "absence-delete skipped for this pass so unreadable guests "
-            "keep their mirrored addresses"
+            f"{', '.join(unreadable_guests)}) — address absence-delete skipped "
+            "for this pass so unreadable guests keep their mirrored addresses"
         )
         logger.warning(
             "proxmox_reconcile_address_pass_skipped_incomplete_read",
             node=str(node.id),
             unreadable_guests=unreadable_guests,
-            unreadable_nodes=unreadable_nodes,
         )
     else:
-        await _apply_addresses(db, node, desired_addresses, summary)
+        await _apply_addresses(db, node, desired_addresses + offline_hosts, summary, held.addresses)
 
     node.last_synced_at = datetime.now(UTC)
     node.last_sync_error = None
@@ -1267,6 +1324,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     node.last_discovery = _build_discovery_payload(
         all_guests, desired_subnets, desired_addresses, sdn_vnets, sdn_subnets
     )
+    node.last_discovery["read"] = held.read
 
     db.add(
         AuditLog(
@@ -1296,7 +1354,9 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
                     "skipped_no_subnet": summary.skipped_no_subnet,
                     "unreadable_guests": summary.unreadable_guests,
                     "unreadable_nodes": summary.unreadable_nodes,
+                    "silent_guests": summary.silent_guests,
                 },
+                "warnings": summary.warnings,
             },
         )
     )
