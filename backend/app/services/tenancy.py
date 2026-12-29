@@ -331,6 +331,13 @@ def on_before_flush(session: Session, _ctx: Any, _instances: Any) -> None:
 
 def _guard_space(session: Session, space: Any, scope: frozenset[uuid.UUID]) -> None:
     if space in session.new:
+        if not scope:
+            # Only a token pin empties a scope (``tenant_scope_for``). There is
+            # no tenant to name, so do not ask for one (#6536).
+            raise _refuse(
+                "This token is pinned to a tenant its owner does not belong to, "
+                "so it cannot create an IP space"
+            )
         if space.tenant_id is None:
             if len(scope) != 1:
                 raise _refuse(

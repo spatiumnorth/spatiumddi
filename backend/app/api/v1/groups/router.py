@@ -147,6 +147,15 @@ async def _check_tenant_binding(
         )
 
 
+def _check_tenant_member_removal(current_user: User) -> None:
+    """Taking a member out of a tenant-bound group, or deleting the group, ends
+    that member's confinement to the tenant, as unbinding the group does, so it
+    is a superadmin's to do too."""
+    from app.api.deps import ensure_superadmin
+
+    ensure_superadmin(current_user)
+
+
 async def _load_group(db: DB, group_id: uuid.UUID) -> Group:
     stmt = (
         select(Group)
@@ -420,6 +429,12 @@ async def update_group(
     db: DB,
 ) -> GroupResponse:
     g = await _load_group(db, group_id)
+    if (
+        g.tenant_id is not None
+        and body.user_ids is not None
+        and {u.id for u in g.users} - set(body.user_ids)
+    ):
+        _check_tenant_member_removal(current_user)
 
     tenant_changes = "tenant_id" in body.model_fields_set and body.tenant_id != g.tenant_id
     final_tenant = body.tenant_id if "tenant_id" in body.model_fields_set else g.tenant_id
@@ -561,6 +576,8 @@ async def delete_group(
     group_id: uuid.UUID, request: Request, current_user: CurrentUser, db: DB
 ) -> None:
     g = await _load_group(db, group_id)
+    if g.tenant_id is not None:
+        _check_tenant_member_removal(current_user)
     name = g.name
     display = f"delete group {name}"
     # Deleting the group removes every member from every role it carries.

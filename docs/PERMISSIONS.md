@@ -270,6 +270,11 @@ on inactive.
    by this: it follows the provider group mappings, which only a superadmin
    configures.
 
+   A group bound to a [tenant](#tenant-users-4263) is narrower still: only a
+   superadmin may remove a member from it or delete it, because either ends
+   that member's confinement. A sign-in keeps the membership of a bound group
+   that no mapping of the provider names.
+
    Work done for somebody who is not signed in to the request at that moment (a
    scheduled record change, a wake schedule's timed run or its preview, a
    portal request's preview) reads the same two, as they are at that moment: a
@@ -428,7 +433,7 @@ role and nothing for the role to name when a subnet is added later.
 | How do tenant and role combine? | The role decides *what* the user may do, the tenant decides *where*. Both must allow: a refusal by either wins. |
 | What do they see? | Spaces whose `tenant_id` is theirs, and every block, subnet and address under them. Anything else is **absent**: a guessed id answers `404`, never `403`, so existence is not revealed. This holds for lists, detail, address search, free space, the planner, imports and exports, utilization history and the IPAM reports, global search (IPAM types only) and the Copilot / MCP tools that declare themselves tenant-aware. Populate from DNS is refused (`403`), and the NAT mapping count on an address reads 0, as the DNS and NAT pages are refused. |
 | What if the route is not tenant-aware? | It answers `403` ("This endpoint is not available to tenant users"). The default is closed, so a feature added later starts closed for tenants until someone decides how it behaves. DNS, DHCP, audit, alerts, dashboards, settings, integrations, users and groups are all in this state in phase 1. The refusal is audited ([below](#refusals-are-audited)). The console does not send the requests it knows will be refused, sends a tenant user who reaches the dashboard on to IPAM, and on the About page shows the version without the licence, NOTICE and library files. `GET /api/v1/version` answers a tenant user with the version alone. |
-| Can a tenant user write outside the tenant? | No. A new space lands in the user's own tenant (a user of several tenants must name one), moving a space to another tenant or assigning a DNS / DHCP server group to an IPAM row is refused, and a block or subnet under another tenant's space is not found. |
+| Can a tenant user write outside the tenant? | No. A new space lands in the user's own tenant (a user of several tenants must name one), moving a space to another tenant or assigning a DNS / DHCP server group to an IPAM row is refused, and a block or subnet under another tenant's space is not found. Neither can a tenant user name a template, VLAN, VRF, ASN, customer, site or owner in a request (`403`): those lists are shared by the whole install. A value a row already holds may be sent back or cleared. An aggregation suggestion can be snoozed, dismissed or cleared only on a block of the user's own tenant. |
 | API tokens | A token may be pinned to a tenant (`tenant_id` on create). A pin only narrows: for a tenant user it intersects with their own tenants, so a token pinned to a tenant its owner does not belong to sees nothing. The existing resource-bound tokens (#374) are unaffected, and combine with tenancy as an intersection. |
 | An install with no tenants | Behaves exactly as before: nothing is bound, nothing is filtered. |
 
