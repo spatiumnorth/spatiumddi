@@ -21,7 +21,7 @@ import {
   ipamApi,
   multicastApi,
   type IPSpace,
-  type MulticastBulkAllocateItem,
+  type MulticastBulkAllocatePreviewResponse,
   type MulticastBulkAllocateRequest,
   type MulticastGroupCreate,
   type MulticastGroupPortCreate,
@@ -34,6 +34,7 @@ import {
   type MulticastPortTransport,
   formatApiError,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { readWholeNumber } from "@/lib/wholeNumber";
 import { cascadeList } from "@/lib/delete-cascade";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
@@ -759,7 +760,7 @@ function MembershipRow({
 
 // ── Bulk allocate modal ─────────────────────────────────────────────
 
-function BulkAllocateModal({
+export function BulkAllocateModal({
   spaces,
   spacesError,
   onClose,
@@ -777,10 +778,6 @@ function BulkAllocateModal({
   const [application, setApplication] = useState("");
   const [customerId, setCustomerId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<MulticastBulkAllocateItem[] | null>(
-    null,
-  );
-  const [conflictCount, setConflictCount] = useState(0);
 
   const customersQ = useQuery({
     queryKey: ["customers", "all"],
@@ -789,32 +786,56 @@ function BulkAllocateModal({
   });
   const customers = customersQ.data?.items ?? [];
 
-  function buildBody(): MulticastBulkAllocateRequest {
+  // #6913 — the preview lasts only while every field stays as it was.
+  const settings = {
+    spaceId,
+    count,
+    nameTemplate,
+    startAddress: startAddress.trim(),
+    templateStart,
+    application,
+    customerId,
+  };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    MulticastBulkAllocatePreviewResponse
+  >(settings);
+  const conflictCount = preview?.value.conflict_count ?? 0;
+
+  function buildBody(s: typeof settings): MulticastBulkAllocateRequest {
     return {
-      space_id: spaceId,
-      count: Number(count),
-      name_template: nameTemplate,
-      start_address: startAddress.trim(),
-      template_start: readWholeNumber("Template start", templateStart, 0) ?? 0,
-      application,
-      customer_id: customerId,
+      space_id: s.spaceId,
+      count: Number(s.count),
+      name_template: s.nameTemplate,
+      start_address: s.startAddress,
+      template_start:
+        readWholeNumber("Template start", s.templateStart, 0) ?? 0,
+      application: s.application,
+      customer_id: s.customerId,
     };
   }
 
   const previewMut = useMutation({
-    mutationFn: () => multicastApi.bulkAllocatePreview(buildBody()),
-    onSuccess: (res) => {
-      setPreview(res.items);
-      setConflictCount(res.conflict_count);
-      setError(null);
+    // Async, so that a refused number is reported as a failed preview.
+    mutationFn: async (
+      req: PreviewRequest<
+        typeof settings,
+        MulticastBulkAllocatePreviewResponse
+      >,
+    ) => multicastApi.bulkAllocatePreview(buildBody(req.settings)),
+    onSuccess: (res, req) => {
+      if (req.accept(res)) setError(null);
     },
-    onError: (e: unknown) => {
-      setError(formatApiError(e, "Preview failed"));
+    onError: (e: unknown, req) => {
+      if (req.current()) setError(formatApiError(e, "Preview failed"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () => multicastApi.bulkAllocateCommit(buildBody()),
+    mutationFn: async () => {
+      if (!preview) throw new Error("Preview first");
+      return multicastApi.bulkAllocateCommit(buildBody(preview.settings));
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["multicast-groups"] });
       onClose();
@@ -856,7 +877,6 @@ function BulkAllocateModal({
               value={spaceId}
               onChange={(e) => {
                 setSpaceId(e.target.value);
-                setPreview(null);
               }}
             >
               <option value="">— select —</option>
@@ -906,7 +926,6 @@ function BulkAllocateModal({
               value={startAddress}
               onChange={(e) => {
                 setStartAddress(e.target.value);
-                setPreview(null);
               }}
               placeholder="239.10.0.0"
             />
@@ -924,7 +943,6 @@ function BulkAllocateModal({
               value={count}
               onChange={(e) => {
                 setCount(e.target.value);
-                setPreview(null);
               }}
               inputMode="numeric"
             />
@@ -942,7 +960,6 @@ function BulkAllocateModal({
               value={nameTemplate}
               onChange={(e) => {
                 setNameTemplate(e.target.value);
-                setPreview(null);
               }}
               placeholder="stream-{n:03d}"
             />
@@ -965,7 +982,6 @@ function BulkAllocateModal({
               value={templateStart}
               onChange={(e) => {
                 setTemplateStart(e.target.value);
-                setPreview(null);
               }}
               inputMode="numeric"
             />
@@ -994,7 +1010,7 @@ function BulkAllocateModal({
               className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs"
             >
               <span className="font-medium">
-                Preview — {preview.length} address(es)
+                Preview — {preview.value.items.length} address(es)
                 {conflictCount > 0 && (
                   <span className="ml-2 text-destructive">
                     ({conflictCount} conflict{conflictCount === 1 ? "" : "s"})
@@ -1016,7 +1032,7 @@ function BulkAllocateModal({
                   </tr>
                 </thead>
                 <tbody className={zebraBodyCls}>
-                  {preview.map((item, idx) => (
+                  {preview.value.items.map((item, idx) => (
                     <tr
                       key={item.address}
                       className={cn(
@@ -1061,7 +1077,7 @@ function BulkAllocateModal({
           <button
             type="button"
             disabled={previewMut.isPending || !spaceId || !startAddress}
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}

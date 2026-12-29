@@ -133,7 +133,8 @@ describe("every answer a press draws is announced (#5989)", () => {
       const blocks = answerBlocks(src, name);
       // Each state holding an answer has a block this scan can read, so one
       // drawn under another condition fails here instead of being skipped.
-      const states = src.split(`const [${name}, set`).length - 1;
+      // A `useState`, or the preview hook (`[preview, beginPreview]`).
+      const states = src.split(`const [${name}, `).length - 1;
       expect(states).toBeGreaterThan(0);
       expect(blocks.length).toBe(states);
       expect(

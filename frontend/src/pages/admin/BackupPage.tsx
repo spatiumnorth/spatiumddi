@@ -19,6 +19,7 @@ import {
   type BackupManifestPreviewResponse,
   type BackupRestoreResponse,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import {
   markRestoreInFlight,
   clearRestoreInFlight,
@@ -313,9 +314,6 @@ const CONFIRM_PHRASE = "RESTORE-FROM-BACKUP";
 
 function RestoreBackupCard() {
   const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<BackupManifestPreviewResponse | null>(
-    null,
-  );
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -326,15 +324,24 @@ function RestoreBackupCard() {
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
 
+  // #6913 — the manifest is about one picked file: a slow answer for an
+  // earlier pick is not shown, and does not arm the restore of this one.
+  const [previewed, beginPreview] = usePreviewResult<
+    { file: File | null },
+    BackupManifestPreviewResponse
+  >({ file });
+  const preview = previewed?.value ?? null;
+
   const previewMut = useMutation({
-    mutationFn: (f: File) => backupApi.previewManifest(f),
-    onSuccess: (data) => {
-      setPreview(data);
-      setPreviewError(null);
+    mutationFn: (
+      req: PreviewRequest<{ file: File | null }, BackupManifestPreviewResponse>,
+    ) => backupApi.previewManifest(req.settings.file!),
+    onSuccess: (data, req) => {
+      if (req.accept(data)) setPreviewError(null);
     },
-    onError: (err: unknown) => {
-      setPreviewError(formatApiError(err, "Manifest preview failed"));
-      setPreview(null);
+    onError: (err: unknown, req) => {
+      if (req.current())
+        setPreviewError(formatApiError(err, "Manifest preview failed"));
     },
   });
 
@@ -378,11 +385,10 @@ function RestoreBackupCard() {
 
   function onPickFile(f: File | null) {
     setFile(f);
-    setPreview(null);
     setPreviewError(null);
     setLockoutAck(false);
     setOutcome(null);
-    if (f) previewMut.mutate(f);
+    if (f) previewMut.mutate(beginPreview({ file: f }));
   }
 
   // The dump format decides whether a selective restore can run, and the

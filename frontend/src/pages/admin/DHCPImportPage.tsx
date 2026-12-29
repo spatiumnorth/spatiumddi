@@ -29,6 +29,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ListReadError } from "@/components/ui/list-read-error";
 import {
@@ -93,7 +94,6 @@ interface ImportState {
   groupId: string;
   spaceId: string;
   blockId: string;
-  preview: DHCPImportPreview | null;
   decisions: Record<string, DHCPImportConflictDecision>;
   result: DHCPImportCommitResult | null;
   /** The background run being followed (#6152). */
@@ -111,7 +111,6 @@ function emptyState(): ImportState {
     groupId: "",
     spaceId: "",
     blockId: "",
-    preview: null,
     decisions: {},
     result: null,
     runId: null,
@@ -216,26 +215,45 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
     enabled: source === "windows_dhcp",
   });
 
+  const settings = {
+    file: isFileSource ? state.file : null,
+    serverId: isFileSource ? "" : state.serverId,
+    groupId: state.groupId,
+    spaceId: state.spaceId,
+    blockId: state.blockId,
+  };
+  // #6913 — the preview lasts only while these stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    DHCPImportPreview
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.groupId)
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, DHCPImportPreview>) => {
+      if (!sent.groupId)
         throw new Error("Pick a target DHCP server group first");
       if (isFileSource) {
-        if (!state.file) throw new Error("Choose a config file first");
+        if (!sent.file) throw new Error("Choose a config file first");
         const fn =
           source === "kea"
             ? dhcpImportApi.keaPreview
             : dhcpImportApi.iscPreview;
-        return fn(state.file, state.groupId, state.spaceId || undefined);
+        return fn(sent.file, sent.groupId, sent.spaceId || undefined);
       }
-      if (!state.serverId) throw new Error("Pick a Windows DHCP server first");
+      if (!sent.serverId) throw new Error("Pick a Windows DHCP server first");
       return dhcpImportApi.windowsPreview({
-        server_id: state.serverId,
-        target_group_id: state.groupId,
-        ipam_space_id: state.spaceId || null,
+        server_id: sent.serverId,
+        target_group_id: sent.groupId,
+        ipam_space_id: sent.spaceId || null,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       const decisions: Record<string, DHCPImportConflictDecision> = {};
       for (const c of preview.conflicts) {
         if (c.existing_scope_id)
@@ -243,25 +261,26 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         enableScopes: null,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) =>
-      setState((s) => ({ ...s, phase: "select", error: extractError(err) })),
+    onError: (err: unknown, req) => {
+      const error = req.current() ? extractError(err) : null;
+      setState((s) => ({ ...s, phase: "select", error }));
+    },
   });
 
   const commitMut = useMutation({
     mutationFn: () => {
-      if (!state.preview) throw new Error("Preview first");
+      if (!preview) throw new Error("Preview first");
       return dhcpImportApi.commit(source, {
-        target_group_id: state.groupId,
-        ipam_space_id: state.spaceId || null,
-        ipam_block_id: state.blockId || null,
-        plan: state.preview,
+        target_group_id: preview.settings.groupId,
+        ipam_space_id: preview.settings.spaceId || null,
+        ipam_block_id: preview.settings.blockId || null,
+        plan: preview.value,
         conflict_actions: state.decisions,
         enable_scopes: enableScopes,
       });
@@ -280,9 +299,9 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
 
   const conflictByCidr = useMemo(() => {
     const m = new Map<string, DHCPImportScopeConflict>();
-    for (const c of state.preview?.conflicts ?? []) m.set(c.subnet_cidr, c);
+    for (const c of preview?.value.conflicts ?? []) m.set(c.subnet_cidr, c);
     return m;
-  }, [state.preview]);
+  }, [preview]);
 
   const reset = () => setState(emptyState());
 
@@ -304,26 +323,28 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
         <RunPanel runId={state.runId} onReset={reset} />
       ) : (
         <>
-          <ConfigureForm
-            source={source}
-            state={state}
-            setState={setState}
-            groups={groupsQ.data ?? []}
-            spaces={spacesQ.data ?? []}
-            blocks={blocksQ.data ?? []}
-            servers={serversQ.data ?? []}
-            serversLoading={serversQ.isLoading}
-            serversError={serversQ.error}
-            onPreview={() => {
-              setState((s) => ({ ...s, phase: "previewing", error: null }));
-              previewMut.mutate();
-            }}
-            previewing={previewMut.isPending}
-          />
+          <fieldset disabled={commitMut.isPending} className="min-w-0">
+            <ConfigureForm
+              source={source}
+              state={state}
+              setState={setState}
+              groups={groupsQ.data ?? []}
+              spaces={spacesQ.data ?? []}
+              blocks={blocksQ.data ?? []}
+              servers={serversQ.data ?? []}
+              serversLoading={serversQ.isLoading}
+              serversError={serversQ.error}
+              onPreview={() => {
+                setState((s) => ({ ...s, phase: "previewing", error: null }));
+                previewMut.mutate(beginPreview());
+              }}
+              previewing={previewMut.isPending}
+            />
+          </fieldset>
 
-          {state.preview && state.phase !== "previewing" && (
+          {preview && state.phase !== "previewing" && (
             <PreviewPanel
-              preview={state.preview}
+              preview={preview.value}
               decisions={state.decisions}
               setDecisions={(updater) =>
                 setState((s) => ({ ...s, decisions: updater(s.decisions) }))
@@ -597,7 +618,6 @@ function ConfigureForm({
                     setState((s) => ({
                       ...s,
                       file: e.target.files?.[0] ?? null,
-                      preview: null,
                       phase: "select",
                       error: null,
                     }))
@@ -624,7 +644,6 @@ function ConfigureForm({
                   setState((s) => ({
                     ...s,
                     serverId: e.target.value,
-                    preview: null,
                     error: null,
                   }))
                 }
