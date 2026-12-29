@@ -47,9 +47,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.util import await_only
 
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.core.dns_names import canonical_record_fields
+from app.core.permissions import user_has_permission
+from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
 from app.models.ipam import IPAddress, Subnet
 from app.services.dns import technitium_api_apex
@@ -1040,10 +1044,11 @@ async def _dispatch_claimed(
                 if zone_error is None:
                     kept.append((oid, change))
                 else:
-                    errors[oid] = (
+                    errors[oid] = ps_error_text(
                         f"zone {by_id[oid].zone_name} could not be created at the provider: "
-                        f"{zone_error}"
-                    )[:500]
+                        f"{zone_error}",
+                        500,
+                    )
             pairs = kept
     if pairs:
         try:
@@ -1051,7 +1056,7 @@ async def _dispatch_claimed(
             if batched:
                 results = await driver.apply_record_changes(server, [c for _i, c in pairs])
                 for (oid, _c), res in zip(pairs, results, strict=True):
-                    errors[oid] = None if res.ok else (res.error or "unknown")[:500]
+                    errors[oid] = None if res.ok else ps_error_text(res.error or "unknown", 500)
             else:
                 for oid, change in pairs:
                     try:
@@ -1066,7 +1071,7 @@ async def _dispatch_claimed(
                             op=change.op,
                             error=str(exc),
                         )
-                        errors[oid] = str(exc)[:500]
+                        errors[oid] = ps_error_text(str(exc), 500)
         except Exception as exc:  # noqa: BLE001 — whole-batch wire/auth failure
             logger.warning(
                 "record_op_batch_failed",
@@ -1076,7 +1081,7 @@ async def _dispatch_claimed(
                 error=str(exc),
             )
             for oid, _c in pairs:
-                errors.setdefault(oid, str(exc)[:500])
+                errors.setdefault(oid, ps_error_text(str(exc), 500))
 
     now = datetime.now(UTC)
     ids = [r.id for r in rows]
@@ -1395,7 +1400,7 @@ async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[st
             "dns.zone.provision_agentless_exists",
             server=str(server.id),
             zone=zone.name,
-            detail=str(exc)[:500],
+            detail=ps_error_text(str(exc), 500),
         )
         return None, False
     except Exception as exc:  # noqa: BLE001 — post-commit; retried
@@ -1403,9 +1408,9 @@ async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[st
             "dns.zone.provision_agentless_failed",
             server=str(server.id),
             zone=zone.name,
-            error=str(exc)[:500],
+            error=ps_error_text(str(exc), 500),
         )
-        return str(exc)[:500] or exc.__class__.__name__, False
+        return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
     # A driver that reports nothing (None) counts as having changed the
     # provider, as ``_push_zone_to_agentless_servers`` reads it (#1537).
     return None, changed is not False
@@ -1471,10 +1476,22 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                         "dns.zone.provision_agentless_apex_failed",
                         server=str(server.id),
                         zone=zone.name,
-                        error=str(exc)[:500],
+                        error=ps_error_text(str(exc), 500),
                     )
-                    outcomes[server.id] = str(exc)[:500] or exc.__class__.__name__
+                    outcomes[server.id] = ps_error_text(str(exc), 500) or exc.__class__.__name__
     done = len(outcomes) == len(servers) and all(e is None for e in outcomes.values())
+    names = {srv.id: srv.name for srv in servers}
+    failures = "; ".join(
+        f"{names[sid]}: {ps_error_text(' '.join(e.split()), 300)}"
+        for sid, e in outcomes.items()
+        if e is not None
+    )
+    # #6157 — NULL: not created yet. "": every enabled server holds the zone and
+    # only a paused one is still owed it, so there is nothing to report. With
+    # every server paused nothing was tried, so what is stored stays.
+    reported: dict[str, Any] = {}
+    if outcomes or done:
+        reported["agentless_create_error"] = failures or (None if done or not outcomes else "")
     async with AsyncSession(bind) as s:
         await s.execute(
             update(DNSZone)
@@ -1486,7 +1503,8 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             .values(
                 agentless_create_due_at=(
                     None if done else datetime.now(UTC) + AGENTLESS_ZONE_CREATE_RETRY
-                )
+                ),
+                **reported,
             )
             .execution_options(synchronize_session=False)
         )
@@ -1507,6 +1525,45 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                 )
         await s.commit()
     return outcomes
+
+
+async def note_zones_seen_at_provider(
+    db: AsyncSession,
+    server: DNSServer,
+    seen: Sequence[tuple[DNSZone, str | None, bool]],
+) -> None:
+    """Carry what Sync with Servers found on ``server`` onto the zones still
+    waiting for their provider create (#6157). Each entry is ``(zone, error,
+    created)``: the server's refusal, or None when it holds the zone now, and
+    ``created`` when the sync's own push made it (#1771).
+
+    Call it after the last provider call: it queries, and that flushes the
+    caller's pending audit rows, which takes the audit-chain lock.
+
+    The marker is cleared only when this server is the group's one agentless
+    server. With a second one, or on ``technitium_api`` (whose zone apex is
+    written after the create, #1774), the zone is left to the retry sweep,
+    made due now."""
+    pending = [entry for entry in seen if entry[0].agentless_create_due_at is not None]
+    if not pending:
+        return
+    targets = {s.id for s in await _agentless_zone_targets(db, server.group_id)}
+    clears = targets == {server.id} and server.driver != technitium_api_apex.DRIVER
+    for zone, error, created in pending:
+        if error is not None:
+            zone.agentless_create_error = (
+                f"{server.name}: {ps_error_text(' '.join(error.split()), 300)}"
+            )
+            continue
+        if created:
+            zone.agentless_created_server_ids = sorted(
+                set(zone.agentless_created_server_ids or []) | {str(server.id)}
+            )
+        if clears:
+            zone.agentless_create_due_at = None
+            zone.agentless_create_error = None
+        else:
+            zone.agentless_create_due_at = datetime.now(UTC)
 
 
 async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
@@ -1537,14 +1594,120 @@ async def provision_zone_at_agentless_servers(db: AsyncSession, zone: DNSZone) -
     that error rather than letting them fail "no such zone". Agent-managed
     groups are untouched: the bundle carries their zones.
     """
-    if not await _agentless_zone_targets(db, zone.group_id):
+    targets = await _agentless_zone_targets(db, zone.group_id)
+    if not targets:
+        return False
+    # #6159 — an import can bring a forward / stub / secondary zone. Windows is
+    # given primary zones only (the zone create refuses the rest), so nothing
+    # is owed to it: a marker would be retried, and reported, for good.
+    if zone.zone_type != "primary" and all(t.driver == "windows_dns" for t in targets):
         return False
     # The grace leaves the first attempt to the committing process, as for
     # its record ops; the sweep picks the zone up if that process dies.
     zone.agentless_create_due_at = datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE
     await db.flush()
+    note_zone_provision(db, zone.id)
     _defer_unit(db, _AgentlessUnit(server_id=None, op_rows=[], batched=False, zone_id=zone.id))
     return True
+
+
+# #6157 — the zones a request queued for, or found still waiting on, a
+# provider create. Read back after its commit so the answer can say which of
+# them are not on the server.
+_ZONE_PROVISIONS_KEY = "spatium_zone_provisions"
+_ZONE_WARNING_LIMIT = 5
+
+
+def note_zone_provision(db: AsyncSession, zone_id: uuid.UUID) -> None:
+    db.sync_session.info.setdefault(_ZONE_PROVISIONS_KEY, set()).add(zone_id)
+
+
+# A tenant user's write that left a subnet without a reverse zone for part of
+# its range: it creates none (``ensure_reverse_zones_for_subnet``).
+_REVERSE_ZONE_WITHHELD_KEY = "spatium_reverse_zone_withheld"
+REVERSE_ZONE_WITHHELD_WARNING = (
+    "Reverse DNS is not set up for all of this network, so some of its addresses "
+    "get no PTR record. A tenant user's subnet does not create reverse zones; ask "
+    "an administrator to set up reverse DNS for it."
+)
+
+
+def note_reverse_zone_withheld(db: AsyncSession) -> None:
+    db.sync_session.info[_REVERSE_ZONE_WITHHELD_KEY] = True
+
+
+def zone_not_on_server_message(zone: DNSZone, *, with_answer: bool) -> str | None:
+    """One sentence for a zone that is waiting for its provider create, or None
+    when there is nothing to say.
+
+    ``with_answer`` adds what the server answered. It names the server, its
+    host and whatever the provider put in it, so it is for a reader of the zone
+    or its group only."""
+    if zone.agentless_create_due_at is None or zone.agentless_create_error == "":
+        return None
+    label = "Reverse zone" if zone.kind == "reverse" else "Zone"
+    if zone.agentless_create_error:
+        detail = f" ({zone.agentless_create_error})" if with_answer else ""
+        return (
+            f"{label} {zone.name} could not be created on the DNS server{detail}. "
+            "SpatiumDDI keeps the zone and retries every few minutes; its records are "
+            "not published there until then."
+        )
+    return (
+        f"{label} {zone.name} is not on the DNS server yet. SpatiumDDI creates it in the "
+        "background; its records are not published there until then."
+    )
+
+
+def zone_not_on_server_messages(zones: Sequence[DNSZone], user: User | None) -> list[str]:
+    """``zone_not_on_server_message`` for each pending zone, bounded: a /17
+    waits on 128 of them. Failed ones first. The server's answer goes only to
+    a ``user`` who can read the zone or its group, as the public-facing warning
+    names only what the caller can read."""
+    messages = [
+        message
+        for z in sorted(zones, key=lambda z: (not z.agentless_create_error, z.name))
+        if (
+            message := zone_not_on_server_message(
+                z,
+                with_answer=user is not None
+                and (
+                    user_has_permission(user, "read", "dns_group", str(z.group_id))
+                    or user_has_permission(user, "read", "dns_zone", str(z.id))
+                ),
+            )
+        )
+        is not None
+    ]
+    out = messages[:_ZONE_WARNING_LIMIT]
+    if len(messages) > _ZONE_WARNING_LIMIT:
+        out.append(
+            f"{len(messages) - _ZONE_WARNING_LIMIT} more zones are not on the DNS server yet."
+        )
+    return out
+
+
+async def zone_provision_warnings(db: AsyncSession, user: User | None) -> list[str]:
+    """What the caller of this request has to be told about the zones it
+    needed: one it may not create, and those an agentless server does not have
+    yet. Call AFTER the commit: the create runs from it."""
+    withheld = db.sync_session.info.pop(_REVERSE_ZONE_WITHHELD_KEY, False)
+    notes = [REVERSE_ZONE_WITHHELD_WARNING] if withheld else []
+    ids = db.sync_session.info.get(_ZONE_PROVISIONS_KEY)
+    if not ids:
+        return notes
+    zones = (
+        (
+            await db.execute(
+                select(DNSZone)
+                .where(DNSZone.id.in_(sorted(ids)), DNSZone.agentless_create_due_at.is_not(None))
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return notes + zone_not_on_server_messages(zones, user)
 
 
 async def _ensure_pending_zones_for_ops(
@@ -2044,6 +2207,9 @@ async def enqueue_record_op(
                     DNSServer.is_enabled.is_(True),
                     # A server being deleted (#4173) takes no new ops.
                     DNSServer.removing_at.is_(None),
+                    # One waiting for approval is handed nothing; approving it
+                    # re-renders it from the database instead.
+                    DNSServer.pending_approval.is_(False),
                 )
                 .order_by(DNSServer.is_primary.desc(), DNSServer.created_at)
             )
@@ -2118,17 +2284,21 @@ def record_op_payload(record: DNSRecord) -> dict[str, Any]:
 
     ``record_id`` names the row, so a delete's RRset drops exactly that row
     and not an identical twin that stays live (#1230). Drivers ignore it."""
+    # #6749 — what is served, also for a row stored before it was normalised.
+    fields = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
     return {
         "record_id": str(record.id),
         "name": record.name,
         "type": record.record_type,
-        "value": record.value,
+        "value": fields.value,
         # #2073 — a TTL stored negative before the API bounded it is sent as
         # null (inherit the zone's), never as a value no server accepts.
         "ttl": servable_ttl(record.ttl),
-        "priority": record.priority,
-        "weight": record.weight,
-        "port": record.port,
+        "priority": fields.priority,
+        "weight": fields.weight,
+        "port": fields.port,
     }
 
 
@@ -2168,6 +2338,57 @@ async def push_records_restore(
         for r in records
     ]
     return await enqueue_record_ops_batch(db, zone, ops)
+
+
+def _absolute_owner(name: str, origin: str) -> str:
+    """``name`` as a lowercase absolute name under ``origin``."""
+    n = name.strip().lower()
+    if n in ("", "@"):
+        return origin
+    return n if n.endswith(".") else f"{n}.{origin}"
+
+
+def _bind9_queue_order(zone_name: str, ops: list[dict[str, Any]]) -> list[int]:
+    """The order to queue one zone's ``ops`` in for a BIND9 agent (#6388), as
+    indexes into ``ops``.
+
+    named refuses an update that leaves an apex NS with no address in the zone,
+    and the agent sends an apex NS in a message of its own. So an apex NS goes
+    behind the addresses the same change adds, and ahead of the addresses it
+    removes. A CNAME that takes a removed address's name stays behind that
+    removal (named silently ignores a CNAME added beside an address). Every
+    other op, and a change that touches no apex NS, keeps its place.
+
+    Ops carry their final RRset by now (``stamp_rrsets_for_ops``), so an
+    address removal is one that leaves no member.
+    """
+    origin = zone_name.lower().rstrip(".") + "."
+    keys = [
+        (
+            str(o["record"].get("type") or "").upper(),
+            _absolute_owner(str(o["record"].get("name") or "@"), origin),
+        )
+        for o in ops
+    ]
+    apex_ns = [i for i, key in enumerate(keys) if key == ("NS", origin)]
+    if not apex_ns:
+        return list(range(len(ops)))
+
+    def _empties(o: dict[str, Any]) -> bool:
+        members = (o["record"].get("rrset") or {}).get("members")
+        return o["op"] == "delete" if members is None else not members
+
+    removed = {
+        owner for o, (rtype, owner) in zip(ops, keys) if rtype in ("A", "AAAA") and _empties(o)
+    }
+    after = [
+        i
+        for i, (o, (rtype, owner)) in enumerate(zip(ops, keys))
+        if owner in removed
+        and ((rtype in ("A", "AAAA") and _empties(o)) or (rtype == "CNAME" and o["op"] != "delete"))
+    ]
+    moved = {*apex_ns, *after}
+    return [*(i for i in range(len(ops)) if i not in moved), *apex_ns, *after]
 
 
 async def _fanout_agent_ops(
@@ -2210,6 +2431,9 @@ async def _fanout_agent_ops(
                     DNSServer.is_enabled.is_(True),
                     # A server being deleted (#4173) takes no new ops.
                     DNSServer.removing_at.is_(None),
+                    # One waiting for approval is handed nothing; approving it
+                    # re-renders it from the database instead.
+                    DNSServer.pending_approval.is_(False),
                 )
                 .order_by(DNSServer.is_primary.desc(), DNSServer.created_at)
             )
@@ -2241,10 +2465,14 @@ async def _fanout_agent_ops(
     # The row we hand back per op: the primary's if enabled, else the first
     # enabled agent's (``agent_servers`` is ordered is_primary DESC).
     returned = next((s for s in agent_servers if s.id == primary.id), agent_servers[0])
-    result: list[DNSRecordOp | None] = []
+    by_index: dict[int, DNSRecordOp] = {}
     rows: list[DNSRecordOp] = []
+    # #6388 — the rows go in the order BIND takes them; ``result`` stays in
+    # the caller's order.
+    bind_order = _bind9_queue_order(zone.name, ops)
     for srv in agent_servers:
-        for o in ops:
+        for i in bind_order if srv.driver == "bind9" else range(len(ops)):
+            o = ops[i]
             row = DNSRecordOp(
                 server_id=srv.id,
                 zone_id=zone.id,
@@ -2256,7 +2484,8 @@ async def _fanout_agent_ops(
             )
             rows.append(row)
             if srv.id == returned.id:
-                result.append(row)
+                by_index[i] = row
+    result: list[DNSRecordOp | None] = [by_index[i] for i in range(len(ops))]
     db.add_all(rows)
     await db.flush()
     # #358 — wake every agent in the group so they drain the queued ops on the
@@ -2316,14 +2545,8 @@ async def _republish_refused_apex_ns(
     """
     origin = zone.name.lower() if zone.name.endswith(".") else zone.name.lower() + "."
 
-    def _absolute(name: str) -> str:
-        n = name.strip().lower()
-        if n in ("", "@"):
-            return origin
-        return n if n.endswith(".") else f"{n}.{origin}"
-
     added = {
-        _absolute(str(o["record"].get("name") or "@"))
+        _absolute_owner(str(o["record"].get("name") or "@"), origin)
         for o in ops
         if o["op"] in ("create", "update")
         and str(o["record"].get("type") or "").upper() in ("A", "AAAA")
@@ -2346,7 +2569,7 @@ async def _republish_refused_apex_ns(
         .scalars()
         .all()
     )
-    targets = {_absolute(r.value) for r in apex_ns}
+    targets = {_absolute_owner(r.value, origin) for r in apex_ns}
     if not any(
         t in added or any(a.startswith("*.") and t.endswith(a[1:]) for a in added) for t in targets
     ):
@@ -2432,7 +2655,8 @@ async def enqueue_record_ops_batch(
     the singular ``enqueue_record_op`` arg shape.
 
     Returns one ``DNSRecordOp`` (or None on drop) per input op, in the
-    same order as ``ops``.
+    same order as ``ops``. A BIND9 agent may be queued them in another order
+    (``_bind9_queue_order``).
     """
     if not ops:
         return []
@@ -2568,7 +2792,7 @@ async def purge_trashed_address_records(
     address_ids: Collection[uuid.UUID],
     *,
     host_records_only: bool = False,
-    keep_batch_id: uuid.UUID | None = None,
+    keep_batch_ids: Collection[uuid.UUID] = (),
     keep_record_deletes: bool = False,
 ) -> int:
     """Hard-delete the trashed auto-generated records bound to these addresses
@@ -2591,9 +2815,9 @@ async def purge_trashed_address_records(
     cannot see would otherwise come back with its zone's restore, for a host
     that no longer publishes one. ``host_records_only`` limits the purge to
     the A / AAAA / PTR the blank-hostname retraction withdraws (its aliases
-    stay), and ``keep_batch_id`` spares the aliases Mark as Orphan has just
-    withdrawn into the address's own batch, which the row's Restore brings
-    back (#2604).
+    stay), and ``keep_batch_ids`` spares the aliases withdrawn into the
+    address's own batches: by Mark as Orphan, which the row's Restore brings
+    back (#2604), and by DNS Zone "None" (#6880).
 
     ``keep_record_deletes`` (Mark as Orphan, #3189) also spares a record the
     operator put in the trash through the record API: one whose batch holds
@@ -2621,8 +2845,8 @@ async def purge_trashed_address_records(
                 DNSRecord.ip_alias.is_(False),
                 DNSRecord.record_type.in_(["A", "AAAA", "PTR"]),
             )
-        if keep_batch_id is not None:
-            stmt = stmt.where(DNSRecord.deletion_batch_id.is_distinct_from(keep_batch_id))
+        for keep in keep_batch_ids:
+            stmt = stmt.where(DNSRecord.deletion_batch_id.is_distinct_from(keep))
         if keep_record_deletes:
             batch_zone = aliased(DNSZone)
             batch_subnet = aliased(Subnet)

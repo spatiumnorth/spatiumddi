@@ -25,6 +25,10 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.settings import PlatformSettings
 
+# The step-up in front of host settings is covered by
+# test_host_settings_confirmation.py.
+pytestmark = pytest.mark.usefixtures("host_change_confirmed")
+
 
 def _make_ed25519_key(comment: str = "alice@host") -> str:
     name = b"ssh-ed25519"

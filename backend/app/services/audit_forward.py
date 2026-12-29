@@ -49,6 +49,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from email.message import EmailMessage
+from email.utils import make_msgid, parseaddr
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -908,6 +910,34 @@ def _certificate_problem(exc: ssl.SSLCertVerificationError, host: str, has_ca: b
     return f"The mail server's certificate could not be verified: {why}"
 
 
+def build_mail(
+    from_address: str,
+    to_addresses: list[str],
+    subject: str,
+    body: str,
+    reply_to: str | None = None,
+) -> EmailMessage:
+    """Every mail the product sends. ``smtplib`` adds neither ``Date`` nor
+    ``Message-ID``, and some providers refuse a mail without them (#6681)."""
+    msg = EmailMessage()
+    msg["From"] = from_address
+    msg["To"] = ", ".join(to_addresses)
+    msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    msg["Date"] = datetime.now(UTC)
+    # The sender's domain, which the mail already shows. ``make_msgid``
+    # would otherwise take this host's name.
+    _, at, domain = parseaddr(from_address)[1].rpartition("@")
+    try:
+        domain = domain.encode("idna").decode("ascii") if at else ""
+    except UnicodeError:
+        domain = ""
+    msg["Message-ID"] = make_msgid(domain=domain or "spatiumddi.invalid")
+    msg.set_content(body)
+    return msg
+
+
 async def _send_smtp(
     host: str,
     port: int,
@@ -938,16 +968,9 @@ async def _send_smtp(
         return
 
     import smtplib
-    from email.message import EmailMessage
 
     def _sync_send() -> None:
-        msg = EmailMessage()
-        msg["From"] = from_address
-        msg["To"] = ", ".join(to_addresses)
-        msg["Subject"] = subject
-        if reply_to:
-            msg["Reply-To"] = reply_to
-        msg.set_content(body)
+        msg = build_mail(from_address, to_addresses, subject, body, reply_to)
 
         context: ssl.SSLContext | None = None
         if security != "none":

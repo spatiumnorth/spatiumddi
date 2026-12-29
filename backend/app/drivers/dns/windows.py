@@ -3,28 +3,25 @@
 Two coexisting capability tiers, on the same driver class. Which one
 applies at runtime depends on whether the server has credentials set:
 
-**Path A — agentless, RFC 2136 (always available).**
-Record CRUD via ``dnspython``; AXFR for record pulls. Used when no WinRM
-credentials are configured. The Windows DNS admin is expected to create
-zones in DNS Manager, enable "Nonsecure and secure" dynamic updates (or
-front with a TSIG-aware forwarder), and allow zone transfers to the
-SpatiumDDI host.
+**Path A — agentless, RFC 2136 (no credentials).**
+Record CRUD via ``dnspython``; AXFR for record pulls. The Windows DNS admin
+is expected to create zones in DNS Manager, enable "Nonsecure and secure"
+dynamic updates (or front with a TSIG-aware forwarder), and allow zone
+transfers to the SpatiumDDI host.
 
 **Path B — agentless, WinRM + PowerShell (credentials required).**
-Zone CRUD and server-level reads via ``pypsrp``/``pywinrm`` against the
-``DnsServer`` PowerShell module. Enabled per-server by setting
+Everything goes through the ``DnsServer`` PowerShell module over
+``pypsrp``/``pywinrm``: record writes (``Add-`` / ``Remove-`` /
+``Set-DnsServerResourceRecord``, batched per zone), record pulls, zone
+listing and primary zone create / delete. Secure-only zones take these
+writes, since they are not dynamic updates. Enabled per server by setting
 ``credentials_encrypted`` (the same Fernet-encoded dict shape used by
-Windows DHCP). This unlocks ``pull_zones_from_server`` so zone topology
-reconciles both directions — record CRUD still rides RFC 2136 so we
-don't pay the PowerShell-per-record cost for hot writes.
+Windows DHCP).
 
 Not yet (follow-up work):
-  * GSS-TSIG (Kerberos-signed updates) — Windows' default for AD-integrated
-    zones' "Secure only" setting. Today Path B is the mitigation: create
-    / manage zones via WinRM while records use plain RFC 2136.
+  * GSS-TSIG (Kerberos-signed updates), which Path A would need for a
+    "Secure only" zone.
   * SIG(0) authentication.
-  * Zone writes via WinRM (``Add-DnsServerPrimaryZone`` / ``Remove-Dns...``).
-    Scaffolding is here; wire-up lives behind a future endpoint.
 """
 
 from __future__ import annotations
@@ -156,7 +153,9 @@ def _format_rdata(r: RecordData) -> str:
     """Render ``RecordData`` into the wire-format string dnspython expects."""
     rtype = r.record_type.upper()
     if rtype == "MX":
-        return f"{r.priority or 10} {r.value}"
+        # 0 is a priority, not a missing one (#6748).
+        prio = r.priority if r.priority is not None else 10
+        return f"{prio} {r.value}"
     if rtype == "SRV":
         return f"{r.priority or 0} {r.weight or 0} {r.port or 0} {r.value}"
     if rtype == "TXT":
@@ -276,7 +275,7 @@ def _pack_record_chunks(
 
 
 class WindowsDNSDriver(DNSDriver):
-    """Agentless RFC 2136 driver for Windows Server DNS.
+    """Agentless driver for Windows Server DNS (RFC 2136 or WinRM).
 
     The rendering methods return empty strings: SpatiumDDI does not write
     ``named.conf``-style config for Windows DNS. Only ``apply_record_change``
@@ -805,14 +804,19 @@ class WindowsDNSDriver(DNSDriver):
             "views": False,
             "rpz": False,
             "dnssec_inline_signing": False,
+            # Path A; with credentials records are written over WinRM.
             "incremental_updates": "rfc2136",
             "tsig": "optional",
             "zone_types": ["primary (external)", "secondary (external)"],
+            # #6159 — with credentials SpatiumDDI creates zones on the server,
+            # and only these types (#6170). Empty-handed groups (Path A) only
+            # record zones that already exist there.
+            "creatable_zone_types": ["primary"],
             "record_types": list(_SUPPORTED_RECORD_TYPES),
             "notes": (
-                "Agentless Windows DNS driver. Path A: record CRUD via RFC "
-                "2136 (always). Path B: zone topology reads via WinRM + "
-                "PowerShell when credentials are configured on the server."
+                "Agentless Windows DNS driver. Path A (no credentials): record "
+                "CRUD via RFC 2136. Path B (credentials): records, zone create / "
+                "delete and pulls via WinRM + PowerShell."
             ),
         }
 
@@ -933,7 +937,7 @@ _PS_LIST_ZONES = (
     "Get-DnsServerZone "
     "| Where-Object { -not $_.IsAutoCreated } "
     "| Select-Object ZoneName, ZoneType, IsDsIntegrated, IsReverseLookupZone, "
-    "DynamicUpdate, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
+    "DynamicUpdate, IsSigned, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
     "| ConvertTo-Json -Compress"
 )
 
@@ -1228,6 +1232,7 @@ def _parse_zones(raw: str) -> list[dict[str, Any]]:
                 "is_ad_integrated": bool(item.get("IsDsIntegrated")),
                 "is_reverse_lookup": bool(item.get("IsReverseLookupZone")),
                 "dynamic_update": item.get("DynamicUpdate"),
+                "is_signed": bool(item.get("IsSigned")),
                 # Space-joined: PowerShell 5 serialises an array property as
                 # ``{value, Count}``.
                 "masters": str(item.get("MasterServers") or "").split(),

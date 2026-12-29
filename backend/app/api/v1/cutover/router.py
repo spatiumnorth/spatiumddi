@@ -42,6 +42,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.core.dns_names import sanitize_hostname
+from app.drivers._winrm import ps_error_text
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.cutover import (
@@ -207,7 +208,10 @@ class LeaseHandoverCommitIn(BaseModel):
     # an unbounded body would hold that transaction open against every other
     # writer. 8192 is far above any real scope (a /19 of live leases) and far
     # below a body that could wedge the database.
-    entries: list[dict[str, Any]] = Field(default_factory=list, max_length=8192)
+    # Required, and may be empty: a scope with no live lease previews no entry,
+    # and committing that is how its handover gets recorded (#6193). A body
+    # without the key is still refused.
+    entries: list[dict[str, Any]] = Field(max_length=8192)
 
 
 class CutoverIn(BaseModel):
@@ -415,7 +419,7 @@ def _event(
             plan_id=plan.id,
             item_id=item.id if item is not None else None,
             kind=kind,
-            summary=summary[:512],
+            summary=ps_error_text(summary, 512),
             detail=detail,
             user_id=user.id,
             user_display_name=user.display_name,
@@ -983,7 +987,7 @@ async def commit_leases(
                 reason=str(raw.get("reason") or ""),
             )
         )
-    if not entries:
+    if body.entries and not entries:
         raise HTTPException(
             status_code=422,
             detail="No usable lease entries in the request body. Re-run the preview.",

@@ -37,6 +37,11 @@ from app.models.tailscale import TailscaleTenant
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import (
+    claim_address,
+    merged_custom_fields,
+    release_vanished,
+)
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -352,13 +357,17 @@ async def _apply_addresses(
 
     # Claim pre-existing operator rows at desired addresses.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, tenant.ipam_space_id, desired_addrs)
         for row in existing:
             if row.tailscale_tenant_id == tenant.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "tailscale_tenant_id", tenant.id, desired_map, summary.warnings
+                )
+                continue
             if row.tailscale_tenant_id is not None:
                 summary.warnings.append(
                     f"address {row.address} owned by another Tailscale tenant; not claiming"
@@ -369,9 +378,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.tailscale_tenant_id = tenant.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "tailscale_tenant_id", tenant.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -383,21 +392,14 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.tailscale_tenant_id == tenant.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.tailscale_tenant_id == tenant.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Operator has invested edits; un-claim, leave the
-                # row as a "manually managed" entry rather than
-                # silently deleting their data.
-                row.tailscale_tenant_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "tailscale_tenant_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:
@@ -451,8 +453,9 @@ async def _apply_addresses(
                 # edits to soft fields don't lock these, since the
                 # tailnet metadata (last_seen, version, tags) is
                 # most useful when fresh.
-                if (row.custom_fields or {}) != d.custom_fields:
-                    row.custom_fields = d.custom_fields
+                wanted = merged_custom_fields(row, d.custom_fields, "tailscale_tenant_id")
+                if (row.custom_fields or {}) != wanted:
+                    row.custom_fields = wanted
                     changed = True
             if changed:
                 dirty_subnets.add(subnet.id)

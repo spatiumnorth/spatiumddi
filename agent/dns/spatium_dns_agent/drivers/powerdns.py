@@ -47,6 +47,7 @@ import dns.rdatatype
 import httpx
 import structlog
 
+from ..dns_form import dns_form_target
 from ..secure_io import harden_mode, write_private
 from ._process import (
     find_running_daemon,
@@ -205,7 +206,8 @@ def _record_content(rec: dict[str, Any], zone: str | None = None) -> str:
     spelling — and a refused rrset refuses the whole PATCH carrying it.
     """
     rtype = rec["type"].upper()
-    value = rec.get("value") or ""
+    # #6749 — a target stored before the control plane normalised it.
+    value = dns_form_target(rtype, rec.get("value") or "")
     if rtype == "TXT":
         return _quote_txt(value)
     if rtype == "CAA":
@@ -796,8 +798,13 @@ def _pdns_masters(entries: Any) -> list[str]:
                 continue
             port = int(port_s)
         try:
+            if "%" in host:
+                # pdns takes no zone index, and ``ipaddress`` takes any text
+                # after the ``%``.
+                raise ValueError(host)
             addr = ipaddress.ip_address(host)
         except ValueError:
+            log.warning("powerdns_server_entry_dropped", entry=text[:80])
             continue
         if port is None:
             out.append(str(addr))
@@ -895,6 +902,8 @@ def _axfr_grants(
                 dropped.append(token)
             continue
         try:
+            if "%" in token:
+                raise ValueError(token)
             cidrs.append(str(ipaddress.ip_network(token, strict=False)))
         except ValueError:
             dropped.append(token)

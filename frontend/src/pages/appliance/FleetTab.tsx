@@ -47,13 +47,16 @@ import {
   type StorageActionResult,
   type SupervisorCapabilities,
   type UpgradeImage,
+  type ControlPlaneOutage,
   type SchemaRollbackCheck,
   formatApiError,
+  type StepUpFields,
 } from "@/lib/api";
 import {
   schemaRollbackAckLabel,
   schemaRollbackRefusal,
 } from "@/lib/schema-rollback";
+import { controlPlaneOutage } from "@/lib/control-plane-outage";
 import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
@@ -62,6 +65,8 @@ import { BlocklistCoverageWarning } from "@/components/dns/BlocklistCoverageWarn
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { ApprovalModal } from "./ApprovalModal";
+import { RebootUpgradeNotice } from "./RebootUpgradeNotice";
 import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
 import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
@@ -337,6 +342,13 @@ function canRevokeRow(row: ApplianceRow, rows: ApplianceRow[]): boolean {
     row.cluster_role !== "member" &&
     rows.some((r) => r.id !== row.id && r.cluster_role === "primary")
   );
+}
+
+// A refusal the password field itself should show: a wrong password (403),
+// the attempt limit (429, which names the wait) or the limiter being
+// unavailable (503).
+function isPasswordStepRefusal(status: number | undefined): boolean {
+  return status === 403 || status === 429 || status === 503;
 }
 
 // #590 — is this row pinned in a cluster transition that will never
@@ -964,10 +976,16 @@ export function FleetTab({
   const rememberCaKeyError = (err: unknown) => {
     if (caKeyUnreadable(err)) setCaKeyError(err);
   };
+  // Approve and Re-authorize both ask for the operator's password or code.
+  const [approvalTarget, setApprovalTarget] = useState<ApplianceRow | null>(
+    null,
+  );
   const approve = useMutation({
-    mutationFn: (id: string) => applianceApprovalApi.approve(id),
+    mutationFn: ({ id, stepUp }: { id: string; stepUp: StepUpFields }) =>
+      applianceApprovalApi.approve(id, stepUp),
     onError: rememberCaKeyError,
     onSuccess: (row) => {
+      setApprovalTarget(null);
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       // Refresh the open drilldown with the updated row so the
       // operator sees ``approved`` state + cert serial + role
@@ -1038,13 +1056,15 @@ export function FleetTab({
       const e = err as {
         response?: { status?: number; data?: { detail?: string } };
       };
-      if (e?.response?.status === 403) {
+      if (isPasswordStepRefusal(e?.response?.status)) {
         // The response alone, so a 403 without a detail still says why
         // instead of axios's "Request failed with status code 403".
         setDeletePwError(
           formatApiError(
             { response: e.response },
-            "Current password incorrect.",
+            e?.response?.status === 403
+              ? "Current password incorrect."
+              : "Delete failed. Try again.",
           ),
         );
       } else {
@@ -1063,18 +1083,24 @@ export function FleetTab({
       if (drilldown && drilldown.id === row.id) setDrilldown(row);
     },
   });
-  // Issue #170 Wave E follow-up — re-authorize a revoked appliance.
-  // No password gate (low-risk: just flipping back to approved); the
-  // supervisor's three-strike detector self-clears on the next 200.
-  // The operator may still need to re-fire role assignment to bring
-  // services back up since the revoke teardown ran a ``compose stop``.
+  // Issue #170 Wave E follow-up — re-authorize a revoked appliance. It
+  // approves the appliance again, so it goes through the same dialog as
+  // Approve; the supervisor leaves its revoked state on the next heartbeat the
+  // control plane accepts, and applies its role assignment again.
   const reauthorize = useMutation({
-    mutationFn: (id: string) => applianceApprovalApi.reauthorize(id),
+    mutationFn: ({ id, stepUp }: { id: string; stepUp: StepUpFields }) =>
+      applianceApprovalApi.reauthorize(id, stepUp),
     onSuccess: (row) => {
+      setApprovalTarget(null);
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       if (drilldown && drilldown.id === row.id) setDrilldown(row);
     },
   });
+  const openApproval = (row: ApplianceRow) => {
+    approve.reset();
+    reauthorize.reset();
+    setApprovalTarget(row);
+  };
   const [permanentDeleteTarget, setPermanentDeleteTarget] =
     useState<ApplianceRow | null>(null);
   const [permanentDeletePwError, setPermanentDeletePwError] = useState<
@@ -1093,11 +1119,13 @@ export function FleetTab({
       const e = err as {
         response?: { status?: number; data?: { detail?: string } };
       };
-      if (e?.response?.status === 403) {
+      if (isPasswordStepRefusal(e?.response?.status)) {
         setPermanentDeletePwError(
           formatApiError(
             { response: e.response },
-            "Current password incorrect.",
+            e?.response?.status === 403
+              ? "Current password incorrect."
+              : "Permanent delete failed. Try again.",
           ),
         );
       } else {
@@ -1674,17 +1702,17 @@ export function FleetTab({
                     emptyMessage="No control-plane appliances registered yet."
                     busyId={
                       approve.isPending
-                        ? approve.variables
+                        ? approve.variables.id
                         : rekey.isPending
                           ? rekey.variables
                           : null
                     }
                     onOpen={(row) => setDrilldown(row)}
-                    onApprove={(row) => approve.mutate(row.id)}
+                    onApprove={openApproval}
                     onReject={(row) => setRejectTarget(row)}
                     onRekey={(row) => setRekeyTarget(row)}
                     onDelete={(row) => setDeleteTarget(row)}
-                    onReauthorize={(row) => reauthorize.mutate(row.id)}
+                    onReauthorize={openApproval}
                     onPermanentDelete={(row) => setPermanentDeleteTarget(row)}
                     onReplace={(row) => setReplaceTarget(row)}
                     onClearClusterState={(row) => setClearStateTarget(row)}
@@ -1699,17 +1727,17 @@ export function FleetTab({
                     emptyMessage="No service-agent appliances registered yet."
                     busyId={
                       approve.isPending
-                        ? approve.variables
+                        ? approve.variables.id
                         : rekey.isPending
                           ? rekey.variables
                           : null
                     }
                     onOpen={(row) => setDrilldown(row)}
-                    onApprove={(row) => approve.mutate(row.id)}
+                    onApprove={openApproval}
                     onReject={(row) => setRejectTarget(row)}
                     onRekey={(row) => setRekeyTarget(row)}
                     onDelete={(row) => setDeleteTarget(row)}
-                    onReauthorize={(row) => reauthorize.mutate(row.id)}
+                    onReauthorize={openApproval}
                     onPermanentDelete={(row) => setPermanentDeleteTarget(row)}
                   />
                 </div>
@@ -1736,7 +1764,7 @@ export function FleetTab({
           row={data?.find((r) => r.id === drilldown.id) ?? drilldown}
           rows={rows}
           onClose={() => setDrilldown(null)}
-          onApprove={() => approve.mutate(drilldown.id)}
+          onApprove={() => openApproval(drilldown)}
           approving={approve.isPending}
           onReject={() => setRejectTarget(drilldown)}
           onRekey={() => setRekeyTarget(drilldown)}
@@ -1746,6 +1774,22 @@ export function FleetTab({
             setDrilldown(null);
             setView("upgrade-images");
           }}
+        />
+      )}
+
+      {approvalTarget && (
+        <ApprovalModal
+          key={approvalTarget.id}
+          hostname={approvalTarget.hostname}
+          reauthorize={approvalTarget.state === "revoked"}
+          pending={approve.isPending || reauthorize.isPending}
+          error={approve.error ?? reauthorize.error}
+          onConfirm={(stepUp) =>
+            (approvalTarget.state === "revoked" ? reauthorize : approve).mutate(
+              { id: approvalTarget.id, stepUp },
+            )
+          }
+          onClose={() => setApprovalTarget(null)}
         />
       )}
 
@@ -1795,9 +1839,10 @@ export function FleetTab({
                 <span className="rounded bg-amber-500/15 px-1 font-medium text-amber-700 dark:text-amber-400">
                   revoked
                 </span>{" "}
-                — heartbeats start returning 403, the supervisor's three-strike
-                detector tears down its DNS / DHCP service containers within ~3
-                min, and the chip on the appliance console flips to red.
+                — heartbeats start returning 403. After two refused heartbeats,
+                usually within a minute, the supervisor takes down its DNS /
+                DHCP service containers, and the appliance console shows a red
+                Pairing line.
               </p>
               <p className="mt-2 text-sm">
                 The row stays for <strong>30 days</strong> by default — long
@@ -1856,7 +1901,7 @@ export function FleetTab({
           confirmLabel="Revoke"
           tone="destructive"
           loading={remove.isPending}
-          requireCheckboxLabel={`I understand ${deleteTarget.hostname} will stop heartbeating successfully and its service containers will tear down within ~3 minutes.`}
+          requireCheckboxLabel={`I understand ${deleteTarget.hostname} will stop heartbeating successfully and its DNS / DHCP service containers will be taken down, usually within a minute.`}
           requirePassword
           passwordError={deletePwError}
           onConfirm={(password) =>
@@ -2134,7 +2179,7 @@ export function SupervisorCertChip({ iso }: { iso: string }) {
     cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
     label = `expired ${-days}d ago`;
     title +=
-      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance so it registers again.";
+      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance, delete it for good and pair it again.";
   } else if (remainingMs <= SUPERVISOR_CERT_RENEWAL_DAYS * 86_400_000) {
     cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
     label = `renewal due · ${days}d`;
@@ -6366,6 +6411,13 @@ function ApplianceOsUpgradeSection({
     check: SchemaRollbackCheck;
     proceed: () => void;
   } | null>(null);
+  // #6608 — the server asks before a reboot that takes the control plane
+  // away, and before the upgrade that needs one.
+  const [outage, setOutage] = useState<{
+    check: ControlPlaneOutage;
+    before: "reboot" | "upgrade";
+    proceed: () => void;
+  } | null>(null);
 
   const isApplianceHost =
     row.deployment_kind === "appliance" || row.deployment_kind === null;
@@ -6421,22 +6473,34 @@ function ApplianceOsUpgradeSection({
     );
   }
 
+  // The two questions can follow each other, so a retry carries every answer
+  // given so far.
+  type UpgradeAnswers = { schemaRollback?: boolean; outage?: boolean };
   const scheduleUpgrade = useMutation({
-    mutationFn: (acknowledge: boolean) =>
+    mutationFn: (answers: UpgradeAnswers) =>
       applianceApprovalApi.scheduleUpgrade(
         row.id,
         tag.trim(),
         sourceKind === "url"
           ? { kind: "url", url: imageUrl.trim() }
           : { kind: "uploaded", slot_image_id: slotImageId },
-        acknowledge,
+        answers.schemaRollback,
+        answers.outage,
       ),
-    onError: (err) => {
+    onError: (err, answers) => {
       const check = schemaRollbackRefusal(err);
       if (check)
         setSchemaRefusal({
           check,
-          proceed: () => scheduleUpgrade.mutate(true),
+          proceed: () =>
+            scheduleUpgrade.mutate({ ...answers, schemaRollback: true }),
+        });
+      const asked = controlPlaneOutage(err);
+      if (asked)
+        setOutage({
+          check: asked,
+          before: "upgrade",
+          proceed: () => scheduleUpgrade.mutate({ ...answers, outage: true }),
         });
     },
     onSuccess: () => {
@@ -6444,6 +6508,7 @@ function ApplianceOsUpgradeSection({
       setTag("");
       setImageUrl("");
       setSlotImageId("");
+      setOutage(null);
     },
   });
   // #1182 — which way the typed target moves this node. Never blocked: this
@@ -6493,12 +6558,26 @@ function ApplianceOsUpgradeSection({
     (e) => e && !schemaRollbackRefusal(e),
   );
   const reboot = useMutation({
-    mutationFn: () => applianceApprovalApi.scheduleReboot(row.id),
+    mutationFn: (acknowledge: boolean) =>
+      applianceApprovalApi.scheduleReboot(row.id, acknowledge),
+    onError: (err) => {
+      const asked = controlPlaneOutage(err);
+      if (asked) {
+        setRebootConfirm(false);
+        setOutage({
+          check: asked,
+          before: "reboot",
+          proceed: () => reboot.mutate(true),
+        });
+      }
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       setRebootConfirm(false);
+      setOutage(null);
     },
   });
+  const outageAnswer = outage?.before === "upgrade" ? scheduleUpgrade : reboot;
 
   return (
     <div>
@@ -6731,7 +6810,7 @@ function ApplianceOsUpgradeSection({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => scheduleUpgrade.mutate(false)}
+              onClick={() => scheduleUpgrade.mutate({})}
               disabled={
                 !tag.trim() ||
                 direction === "same" ||
@@ -6751,7 +6830,8 @@ function ApplianceOsUpgradeSection({
                 : "Schedule OS upgrade"}
             </button>
             {scheduleUpgrade.error &&
-              !schemaRollbackRefusal(scheduleUpgrade.error) && (
+              !schemaRollbackRefusal(scheduleUpgrade.error) &&
+              !controlPlaneOutage(scheduleUpgrade.error) && (
                 <span className="text-xs text-rose-700 dark:text-rose-300">
                   {formatApiError(scheduleUpgrade.error)}
                 </span>
@@ -6785,7 +6865,7 @@ function ApplianceOsUpgradeSection({
             <Power className="h-3.5 w-3.5" />
             Reboot host
           </button>
-          {reboot.error && (
+          {reboot.error && !controlPlaneOutage(reboot.error) && (
             <span
               role="alert"
               className="text-xs text-rose-700 dark:text-rose-300"
@@ -6807,12 +6887,11 @@ function ApplianceOsUpgradeSection({
                 this up on its next heartbeat (≤ 30 s) and the host will drop
                 offline for ~30–60 s while it restarts.
               </p>
-              {row.last_upgrade_state === "in-flight" && (
-                <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                  An OS upgrade is running on this node. Rebooting now stops it,
-                  and you will have to schedule it again.
-                </p>
-              )}
+              <RebootUpgradeNotice
+                state={
+                  row.last_upgrade_state === "in-flight" ? "running" : "idle"
+                }
+              />
               <p className="mt-2 text-xs text-muted-foreground">
                 Use sparingly. Service containers will be brought back up by the
                 supervisor on the next boot.
@@ -6825,12 +6904,41 @@ function ApplianceOsUpgradeSection({
           error={
             reboot.error ? formatApiError(reboot.error, "Reboot failed") : null
           }
-          onConfirm={() => reboot.mutate()}
+          onConfirm={() => reboot.mutate(false)}
           onClose={() => {
             setRebootConfirm(false);
             reboot.reset();
           }}
           requireCheckboxLabel={`I understand ${row.hostname} will go offline for ~30–60 s`}
+        />
+      )}
+
+      {outage && (
+        <ConfirmModal
+          open
+          title={`Rebooting ${row.hostname} takes the control plane away`}
+          message={
+            <>
+              <p className="text-sm">{outage.check.message}</p>
+              <p className="mt-2 text-sm">{outage.check.advice}</p>
+            </>
+          }
+          confirmLabel={
+            outage.before === "upgrade" ? "Schedule anyway" : "Reboot anyway"
+          }
+          tone="destructive"
+          loading={outageAnswer.isPending}
+          error={
+            outageAnswer.error && !controlPlaneOutage(outageAnswer.error)
+              ? formatApiError(outageAnswer.error)
+              : null
+          }
+          onConfirm={outage.proceed}
+          onClose={() => {
+            setOutage(null);
+            outageAnswer.reset();
+          }}
+          requireCheckboxLabel={`I understand that the control plane is away until ${row.hostname} is back`}
         />
       )}
 
@@ -6897,8 +7005,8 @@ export function SchemaRollbackWayBack({
           ), confirmed with the filename{" "}
           <code className="break-all">
             {check.pre_upgrade_snapshot.filename}
-          </code>
-          . Everything changed after{" "}
+          </code>{" "}
+          and your password. Everything changed after{" "}
           {check.pre_upgrade_snapshot.created_at ?? "the snapshot was taken"} is
           lost.
         </p>

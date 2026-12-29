@@ -75,7 +75,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces
+from app.services.lock_order import lock_ipam_restructure
 from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
@@ -178,11 +178,12 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     (``_purge_leases_for_scope_batch``), its lease mirrors on its subnet, and
     its reservations' mirrors whatever subnet they sit in, as
     ``remove_ipam_for_scope_statics`` finds them by the reservation alone; and
-    for a subnet its every lease mirror (``_revoke_subnet_lease_mirrors``).
-    Their records go with them, so the retraction never sees them, and neither
-    does the preview's count of it (spatiumddi#3536); nor does the stamp of a
-    reverse zone the delete trashes, so the preview's count of that zone's
-    records leaves them out too (spatiumddi#3511)."""
+    for a subnet every lease mirror nothing hangs on
+    (``_revoke_subnet_lease_mirrors``). Their records go with them, so the
+    retraction never sees them, and neither does the preview's count of it
+    (spatiumddi#3536); nor does the stamp of a reverse zone the delete trashes,
+    so the preview's count of that zone's records leaves them out too
+    (spatiumddi#3511)."""
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
@@ -190,6 +191,7 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     from app.models.ipam import IPAddress, Subnet  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
+    from app.services.ipam.hung_records import kept_through_trash_clause  # noqa: PLC0415
 
     # Uncorrelated, so Postgres builds each set once per statement and probes
     # it per address (a hashed SubPlan), and costs it that way. A correlated
@@ -248,7 +250,14 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         ),
     ]
     if isinstance(root, Subnet):
-        torn.insert(0, and_(IPAddress.subnet_id == root.id, IPAddress.auto_from_lease.is_(True)))
+        torn.insert(
+            0,
+            and_(
+                IPAddress.subnet_id == root.id,
+                IPAddress.auto_from_lease.is_(True),
+                not_(kept_through_trash_clause()),
+            ),
+        )
     return or_(*torn)
 
 
@@ -370,14 +379,26 @@ async def _purge_leases_for_scope_batch(
     rather than hold them through it, and one pass keeps the locks in id order.
     """
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
     from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics  # noqa: PLC0415
 
+    # #6488 — a subnet going with this delete publishes nothing again.
+    subnets_going = {row.obj.id for row in batch.rows if isinstance(row.obj, Subnet)}
+    # #6079 — every scope going with this delete: their reservations take no
+    # address over from one another.
+    going = _batch_scope_ids(batch)
     for row in batch.rows:
         if isinstance(row.obj, DHCPScope):
             # A reservation's address an E911 binding names stays while its
             # scope is in the Trash (#4286); the restore finds it where it was.
             await remove_ipam_for_scope_statics(
-                db, row.obj.id, touched_subnets=touched_subnets, keep_bound=True, user=user
+                db,
+                row.obj.id,
+                touched_subnets=touched_subnets,
+                keep_bound=True,
+                user=user,
+                removing_scopes=going,
+                give_back=row.obj.subnet_id not in subnets_going,
             )
 
 
@@ -463,7 +484,7 @@ async def _preview_delete_subnet(
     if subnet is None:
         return PreviewResult(ok=False, detail="Subnet not found")
     # Per-row API-token binding — mirrors the inline handler.
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if args.permanent:
         from app.services.e911.delete_guard import (  # noqa: PLC0415
@@ -532,10 +553,13 @@ async def _apply_delete_subnet(
     from app.services.dns.record_ops import retract_trashed_subnet_records
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
-    subnet = await db.get(Subnet, args.subnet_id)
-    if subnet is None:
+    # #6396, #6448 — before the subnet and what is under it are read. A DHCP
+    # import into the space, and address writes in it, finish first.
+    await lock_ipam_restructure(db, subnet_ids=[args.subnet_id])
+    subnet = await db.get(Subnet, args.subnet_id, populate_existing=True)
+    if subnet is None or subnet.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if not args.permanent:
         # #3744: no lease row, mirror or DDNS record of the scopes' leases is
@@ -878,15 +902,16 @@ async def _apply_delete_block(
     from app.models.ipam import IPBlock
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
-    block = await db.get(IPBlock, args.block_id)
-    if block is None:
+    # #6383, #6312 — a create or an import under the block holds the space's
+    # write lock to its commit: read the block and what is under it only once it
+    # has, or what it adds is left live under a block in the Trash.
+    await lock_ipam_restructure(db, block_ids=[args.block_id], write_lock=True)
+    block = await db.get(IPBlock, args.block_id, populate_existing=True)
+    if block is None or block.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
 
     if args.permanent:
         ensure_superadmin_step(user, "A permanent block delete")
-        # A create or an import still running has rows the check below cannot
-        # see yet, and the delete would take or deadlock with them (#6312).
-        await lock_ipam_spaces(db, [block.space_id])
         detail = await _block_not_empty_detail(db, args.block_id, block.network)
         if detail is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
@@ -1110,13 +1135,13 @@ async def _apply_delete_space(
     from app.models.ipam import IPSpace
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
-    space = await db.get(IPSpace, args.space_id)
-    if space is None:
+    await lock_ipam_restructure(db, space_ids=[args.space_id], write_lock=True)  # #6383
+    space = await db.get(IPSpace, args.space_id, populate_existing=True)
+    if space is None or space.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
 
     if args.permanent:
         ensure_superadmin_step(user, "A permanent space delete")
-        await lock_ipam_spaces(db, [args.space_id])  # as for a block
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
         if detail is None:
             # The RESTRICT foreign key would otherwise surface as a 500 (#5817).

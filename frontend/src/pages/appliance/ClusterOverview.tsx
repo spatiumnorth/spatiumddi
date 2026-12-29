@@ -77,6 +77,7 @@ import {
 } from "@/hooks/useApplianceAdmin";
 import { VarDiskWarning } from "./VarDiskWarning";
 import { FormError } from "@/components/ui/form-error";
+import { LocalRebootUpgradeNotice } from "./RebootUpgradeNotice";
 
 /**
  * Cluster → Overview (#402 / #416) — one cohesive, near-real-time dashboard
@@ -1066,6 +1067,12 @@ export function HeroChart({
 
 // ── workload health ───────────────────────────────────────────────────────────
 
+const FINDING_CHIPS: Record<string, string> = {
+  not_ready: "not ready",
+  no_node: "waits for a node",
+  second_copy: "kept aside",
+};
+
 export function WorkloadHealth({
   workloads,
 }: {
@@ -1128,9 +1135,8 @@ export function WorkloadHealth({
                   >
                     {w.findings!.length === 1
                       ? `${w.findings![0].instance} ${
-                          w.findings![0].kind === "not_ready"
-                            ? "not ready"
-                            : "not replicating"
+                          FINDING_CHIPS[w.findings![0].kind] ??
+                          "not replicating"
                         }`
                       : `${countNoun(w.findings!.length, "instance")} unhealthy`}
                   </span>
@@ -1160,6 +1166,20 @@ export function WorkloadHealth({
           ))}
         </div>
       )}
+      {/* #6609 — a copy that waits for somebody: in full, not only on hover. */}
+      {workloads
+        .flatMap((w) => w.findings ?? [])
+        .filter((f) => f.advice)
+        .map((f) => (
+          <p
+            key={f.instance}
+            data-testid="finding-advice"
+            className="mt-2 px-1 text-xs text-amber-600 dark:text-amber-400"
+          >
+            <span className="font-medium">{f.instance}</span>
+            {f.node ? ` (${f.node})` : ""} {f.detail}. {f.advice}
+          </p>
+        ))}
     </div>
   );
 }
@@ -1715,6 +1735,7 @@ export function ClusterOverview({
             The host will power-cycle in ~10 seconds. Existing DHCP leases keep
             their state (DB-backed); DNS zones reload from the served config;
             the web UI will be unreachable for ~1 minute.
+            <LocalRebootUpgradeNotice />
           </span>
         }
         error={rebootError}

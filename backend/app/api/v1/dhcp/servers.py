@@ -65,10 +65,15 @@ from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
+from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
-from app.services.dhcp.deny_filter import deny_state, other_entries_warning
+from app.services.dhcp.deny_filter import (
+    deny_state,
+    other_entries_warning,
+    try_lock_deny_sync,
+)
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.stats import (
@@ -258,7 +263,15 @@ class ServerResponse(BaseModel):
     config_pushed_at: datetime | None
     has_credentials: bool
     is_agentless: bool
-    is_read_only: bool
+    # The name predates per-object writes (#6201). Kept, with its value, for
+    # the clients that read it.
+    is_read_only: bool = Field(
+        description=(
+            "True when the server takes no whole-configuration push (`/sync` refuses it). "
+            "It does NOT mean SpatiumDDI leaves the server unchanged: for `windows_dhcp`, "
+            "saving or deleting a scope, pool or reservation writes to the server at once."
+        ),
+    )
     # Non-secret FortiGate VDOM, echoed back from the decrypted credential
     # dict for cloud drivers so the edit modal can show / change it without
     # re-entering the token. Null for non-cloud drivers.
@@ -864,6 +877,11 @@ async def update_server(
     )
     if not driver_switched:
         _require_secret_for_blob_change(s, body)
+    if target_group != s.server_group_id:
+        # A move queries after it changed the row, which writes the row before
+        # the audit row is staged. Every other DHCP change has the audit-chain
+        # lock before it asks for the server rows (#6717), so this one does too.
+        await lock_audit_chain(db)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -1068,7 +1086,8 @@ async def sync_server(
     Coalesces consecutive clicks: if an ``apply_config`` op is already
     pending for this server, reuse it instead of queueing another reload.
 
-    Rejects read-only drivers (windows_dhcp): there's no config to push.
+    Rejects windows_dhcp: it has no whole-config push. Scope, pool and
+    reservation edits are written to it as they are saved.
 
     ``adopt_existing`` (cloud/FortiGate only) opts in to overwriting a
     pre-existing provider DHCP object SpatiumDDI never created; without it a
@@ -1118,7 +1137,10 @@ async def sync_server(
     if is_read_only(s.driver):
         raise HTTPException(
             status_code=400,
-            detail=f"driver {s.driver!r} is read-only; use /sync-leases instead",
+            detail=(
+                f"driver {s.driver!r} takes no config push: scope, pool and reservation edits "
+                "are written to the server as they are saved. Use /sync-leases to read from it."
+            ),
         )
     bundle = await build_config_bundle(db, s)
     s.config_etag = bundle.etag
@@ -1201,7 +1223,10 @@ async def test_windows_credentials_endpoint(
                 ),
                 {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
                 destination=("host", "winrm_port"),
-                secrets={"password": existing.get("password")},
+                secrets={
+                    "password": existing.get("password"),
+                    "username": existing.get("username"),
+                },
             )
             existing.update(creds)
             creds = existing
@@ -1223,7 +1248,7 @@ async def test_windows_credentials_endpoint(
             s,
             {"host": body.host},
             destination=("host",),
-            secrets={"password": creds.get("password")},
+            secrets={"password": creds.get("password"), "username": creds.get("username")},
         )
         host = body.host or s.host
     else:
@@ -1479,7 +1504,17 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # job; mac-block reconciliation is a best-effort piggy-back.
     mac_added = 0
     mac_removed = 0
-    if s.server_group_id is not None:
+    # #6281 — one deny-list sync per server at a time, locked before the
+    # blocks are read. The lock lasts until this request commits.
+    sync_mac = s.server_group_id is not None
+    if sync_mac and not await try_lock_deny_sync(db, s.id):
+        result.warnings.append(
+            f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."
+        )
+        sync_mac = False
+    if sync_mac:
+        # The sync that held the lock may have written these since the row was read.
+        await db.refresh(s, ["mac_blocks_pushed", "deny_filter_state", "deny_legacy_blocks"])
         now = datetime.now(UTC)
         mb_rows = list(
             (
@@ -1858,7 +1893,7 @@ class DHCPRenderedConfigResponse(BaseModel):
     driver: str
     etag: str
     rendered_at: datetime
-    # Kea config as JSON text. Empty for read-only drivers (windows_dhcp)
+    # Kea config as JSON text. Empty for drivers with no config push (windows_dhcp)
     # which have no on-disk config we render.
     config: str
 
@@ -1880,7 +1915,7 @@ async def get_server_rendered_config(
     on its own. Useful for checking a setting took without SSHing into the
     agent; not for diffing against ``kea-dhcp4.conf``.
 
-    Read-only drivers (``windows_dhcp``) return an empty ``config``
+    Drivers with no config push (``windows_dhcp``) return an empty ``config``
     payload since there's no rendered config to show; the UI tab handles
     that case.
     """
@@ -1923,6 +1958,7 @@ async def list_leases(
     search: str | None = Query(None, description="substring over ip / mac / hostname"),
     state: str | None = Query(None, description="exact lease state filter"),
     device_class: str | None = None,
+    subnet_id: uuid.UUID | None = Query(None, description="leases of this subnet's scopes"),
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[LeaseResponse]:
@@ -1933,6 +1969,7 @@ async def list_leases(
     ``search`` matches ip / mac / hostname; ``state`` and ``device_class`` are
     exact filters (the latter joins the fingerprint table so the page lands on
     matching rows). When fingerprinting is off the device fields are blank.
+    ``subnet_id`` keeps the leases whose scope is on that subnet (#6553).
     """
     s = await db.get(DHCPServer, server_id)
     if s is None:
@@ -1943,6 +1980,10 @@ async def list_leases(
         state=state,
         device_class=device_class,
     ).order_by(DHCPLease.last_seen_at.desc())
+    if subnet_id:
+        q = q.where(
+            DHCPLease.scope_id.in_(select(DHCPScope.id).where(DHCPScope.subnet_id == subnet_id))
+        )
     rows, total = await paginate(db, q, page=page, page_size=page_size)
     await enrich_leases(db, rows)
     return Page[LeaseResponse](

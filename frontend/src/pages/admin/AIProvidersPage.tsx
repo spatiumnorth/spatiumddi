@@ -38,6 +38,7 @@ import {
 } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
+import { sameSettings } from "@/lib/testResult";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -46,8 +47,9 @@ interface ProviderForm {
   name: string;
   kind: AIProviderKind;
   base_url: string;
-  // null = leave existing key untouched on update; "" = explicitly clear;
-  // any other value = set / replace.
+  // null = nothing typed: no key on create, keep the stored one on update;
+  // "" = explicitly clear (update only, the field is greyed out then); any
+  // other value = set / replace.
   api_key: string | null;
   // Whether the stored provider has a key (always false on create).
   has_api_key: boolean;
@@ -66,7 +68,7 @@ const EMPTY: ProviderForm = {
   name: "",
   kind: "openai_compat",
   base_url: "http://host.docker.internal:11434/v1",
-  api_key: "",
+  api_key: null,
   has_api_key: false,
   default_model: "",
   is_enabled: true,
@@ -186,7 +188,8 @@ function ProviderEditor({
   onSave,
   saving,
   error,
-  testResult,
+  testResult: lastTestResult,
+  testedForm,
   testing,
   onTest,
 }: {
@@ -197,6 +200,7 @@ function ProviderEditor({
   saving: boolean;
   error?: string;
   testResult?: AITestConnectionResult | null;
+  testedForm?: ProviderForm;
   testing: boolean;
   onTest: (form: ProviderForm) => void;
 }) {
@@ -213,6 +217,19 @@ function ProviderEditor({
   function set<K extends keyof ProviderForm>(key: K, v: ProviderForm[K]) {
     setForm((p) => ({ ...p, [key]: v }));
   }
+
+  // The answer stands only while the form holds what was tested (#6390). The
+  // probe lists models, so the chosen default model is not part of it.
+  const probed = (f: ProviderForm) => [
+    f.kind,
+    f.base_url,
+    f.api_key,
+    f.optionsJson,
+  ];
+  const testResult =
+    testedForm && sameSettings(probed(form), probed(testedForm))
+      ? lastTestResult
+      : null;
 
   // #4135 — a moved base URL needs the stored key typed again (or removed).
   const reask = useCredentialReask(
@@ -1078,6 +1095,7 @@ export function AIProvidersPage() {
             }}
             onSave={handleSave}
             testResult={testResult}
+            testedForm={testEditorMut.variables}
             testing={testEditorMut.isPending}
             onTest={handleTest}
           />

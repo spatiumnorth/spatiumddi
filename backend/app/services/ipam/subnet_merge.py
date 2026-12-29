@@ -346,6 +346,8 @@ async def preview_subnet_merge(
     db: AsyncSession,
     target: Subnet,
     sibling_subnet_ids: list[uuid.UUID],
+    *,
+    name_wake_schedules: bool = False,
 ) -> SubnetMergePreview:
     """Pure read; surfaces every reason commit would fail.
 
@@ -584,7 +586,7 @@ async def preview_subnet_merge(
     dep = await load_dependents(db, [s.id for s in sources])
     for ctype, detail in merge_conflicts(dep):
         conflicts.append(MergeConflict(type=ctype, detail=detail))
-    warnings.extend(merge_warnings(dep))
+    warnings.extend(merge_warnings(dep, name_schedules=name_wake_schedules))
 
     return SubnetMergePreview(
         merged_cidr=str(merged) if merged is not None else None,

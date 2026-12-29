@@ -13,7 +13,6 @@ DNS data (#1861). The built-in "DNS Editor" role holds ``read`` on it.
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -25,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.dns_names import validate_record_owner
 from app.core.permissions import require_resource_permission
@@ -84,7 +84,7 @@ def _normalise_cidrs(raw: list[str] | None) -> list[str]:
         if not c:
             continue
         try:
-            out.append(str(ipaddress.ip_network(c, strict=False)))
+            out.append(str(parse_network(c)))
         except ValueError as exc:
             raise ValueError(f"invalid CIDR: {c}") from exc
     return out
@@ -104,7 +104,7 @@ class PoolMemberWrite(BaseModel):
     def _addr(cls, v: str) -> str:
         v = v.strip()
         try:
-            ipaddress.ip_address(v)
+            parse_address(v)
         except ValueError as exc:
             raise ValueError(f"invalid IP address: {v}") from exc
         return v
@@ -765,7 +765,7 @@ class PoolMemberUpdate(BaseModel):
             return None
         v = v.strip()
         try:
-            ipaddress.ip_address(v)
+            parse_address(v)
         except ValueError as exc:
             raise ValueError(f"invalid IP address: {v}") from exc
         return v

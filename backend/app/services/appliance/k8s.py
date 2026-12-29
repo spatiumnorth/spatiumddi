@@ -482,6 +482,7 @@ def get_pod_logs(
     tail: int = 200,
     since_seconds: int | None = None,
     container: str | None = None,
+    previous: bool = False,
 ) -> str:
     """Fetch tail of pod logs.
 
@@ -497,6 +498,8 @@ def get_pod_logs(
         qs.append(f"sinceSeconds={since_seconds}")
     if container:
         qs.append(f"container={quote(container)}")
+    if previous:
+        qs.append("previous=true")
     path = f"/api/v1/namespaces/{quote(ns)}/pods/{quote(name)}/log?{'&'.join(qs)}"
     status, body = _request("GET", path)
     if status == 404:
@@ -915,11 +918,14 @@ def get_node(name: str) -> tuple[int, dict[str, Any] | None]:
 
 def list_nodes(
     label_selector: str | None = None,
+    *,
+    timeout: float = 10.0,
 ) -> tuple[int, list[dict[str, Any]]]:
     """List Nodes, optionally filtered by label selector.
 
     Returns (status, items). On non-200 returns the status + empty list
-    so the caller can branch cleanly without a None check.
+    so the caller can branch cleanly without a None check. ``timeout`` is the
+    socket's, for a caller somebody is waiting on.
     """
     cfg = get_config()
     if cfg is None:
@@ -927,7 +933,7 @@ def list_nodes(
     path = "/api/v1/nodes"
     if label_selector:
         path += f"?labelSelector={quote(label_selector)}"
-    status, body = _request("GET", path)
+    status, body = _request("GET", path, timeout=timeout)
     if status != 200:
         return status, []
     try:
@@ -1268,7 +1274,13 @@ def upsert_helmchartconfig(
     """Create-or-update the HelmChartConfig so its ``spec.valuesContent``
     equals ``values_yaml``. Idempotent — returns ``(True, None)`` when
     already current. The caller owns the merge: ``values_yaml`` must be
-    the live document with its own key changed, never just its own key."""
+    the live document with its own key changed, never just its own key.
+
+    #6605 — a CR this call creates runs its release under ``failurePolicy:
+    retry``, as the supervisor's do (#2826). Without one it takes the CRD's
+    ``reinstall``, which overrides the HelmChart's, and a helm run refused in
+    the middle of a Rolling Upgrade (whose hold creates the bootstrap one)
+    would uninstall the supervisor on every node."""
     cfg = get_config()
     if cfg is None:
         return False, "ServiceAccount not mounted"
@@ -1302,7 +1314,7 @@ def upsert_helmchartconfig(
             "apiVersion": "helm.cattle.io/v1",
             "kind": "HelmChartConfig",
             "metadata": {"name": name, "namespace": namespace},
-            "spec": {"valuesContent": values_yaml},
+            "spec": {"failurePolicy": "retry", "valuesContent": values_yaml},
         }
     ).encode("utf-8")
     try:

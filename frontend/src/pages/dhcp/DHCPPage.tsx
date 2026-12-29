@@ -425,10 +425,10 @@ function GroupSidebar({
  * groups are single-vendor today (Kea OR Windows, not mixed), so the
  * `kea_member_count >= 1` test is sufficient.
  */
-/** A lease's client identity (#1141): the MAC for DHCPv4 (and for the
- * DHCPv6 leases Kea could derive one for), otherwise the DHCPv6 DUID. DUIDs
- * run to 40+ characters, so the cell truncates and the tooltip carries the
- * whole value and the IAID. */
+/** A lease's client identity (#1141): the MAC where there is one, otherwise
+ * the DUID (DHCPv6, and DHCPv4 clients that send one, #6194) or, for a DHCPv4
+ * client with neither, its client id. These run to 40+ characters, so the cell
+ * truncates and the tooltip carries the whole value and the IAID. */
 function LeaseClientId({
   mac,
   duid,
@@ -440,13 +440,15 @@ function LeaseClientId({
 }) {
   if (mac) return <>{mac}</>;
   if (!duid) return <span className="text-muted-foreground">—</span>;
-  const title = `DHCPv6 DUID ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
+  // A DUID comes with an IAID; a bare client id does not.
+  const label = iaid != null ? "DUID" : "Client ID";
+  const title = `${label} ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
   return (
     <span
       title={title}
       className="inline-block max-w-[16rem] truncate align-bottom"
     >
-      <span className="text-muted-foreground">DUID </span>
+      <span className="text-muted-foreground">{label} </span>
       {duid}
     </span>
   );
@@ -2692,23 +2694,25 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
     queryFn: () => ipamApi.listSubnets(),
   });
 
-  // Server-side pagination + search (#455). `search` (ip / mac / hostname) and
-  // `state` filter on the server so a busy server's older leases are reachable
-  // past page 1; subnet + device-class stay client-side refinements over the
-  // current page.
+  // Server-side pagination + search (#455). `search` (ip / mac / hostname),
+  // `state` and `subnet_id` (#6553) filter on the server so a busy server's
+  // older leases are reachable past page 1; device-class stays a client-side
+  // refinement over the current page.
   const params = useMemo(() => {
     const p: {
       page: number;
       page_size: number;
       search?: string;
       state?: string;
+      subnet_id?: string;
     } = { page, page_size: pageSize };
     if (search.trim()) p.search = search.trim();
     if (state) p.state = state;
+    if (subnetId) p.subnet_id = subnetId;
     return p;
-  }, [page, search, state]);
+  }, [page, search, state, subnetId]);
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-leases", server.id, params],
     queryFn: () => dhcpApi.getLeases(server.id, params),
   });
@@ -2717,16 +2721,18 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
   const total = data?.total ?? 0;
   // Distinct fingerbank device classes on the current page — drives the
   // device-class refinement (#373), client-side over the visible page.
+  // The chosen class stays listed, so it can be unchosen on a page (another
+  // subnet, say) that has no lease of it.
   const deviceClasses = Array.from(
     new Set(
-      allLeases.map((l) => l.device_class).filter((c): c is string => !!c),
+      [...allLeases.map((l) => l.device_class), deviceClass].filter(
+        (c): c is string => !!c,
+      ),
     ),
   ).sort();
-  const leases = allLeases.filter((l) => {
-    if (subnetId && l.scope_id !== subnetId) return false;
-    if (deviceClass && l.device_class !== deviceClass) return false;
-    return true;
-  });
+  const leases = allLeases.filter(
+    (l) => !deviceClass || l.device_class === deviceClass,
+  );
 
   return (
     <div className="space-y-3">
@@ -2757,7 +2763,10 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
         <select
           className="rounded-md border bg-background px-2 py-1 text-xs"
           value={subnetId}
-          onChange={(e) => setSubnetId(e.target.value)}
+          onChange={(e) => {
+            setSubnetId(e.target.value);
+            setPage(1);
+          }}
         >
           <option value="">All subnets</option>
           {subnets.map((s) => (
@@ -2785,6 +2794,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           <Pager
             page={page}
             total={total}
+            answered={data !== undefined && !isFetching}
             pageSize={pageSize}
             onChange={setPage}
           />
@@ -2825,7 +2835,17 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                   colSpan={isSuperadmin ? 8 : 7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No leases."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="leases"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No leases."
+                  )}
                 </td>
               </tr>
             )}
@@ -2984,13 +3004,14 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
       </div>
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>
-          {total.toLocaleString()} lease{total === 1 ? "" : "s"}
-          {(subnetId || deviceClass) && " (page filtered)"}
-          {isFetching && " · loading…"}
+          {data && `${total.toLocaleString()} lease${total === 1 ? "" : "s"}`}
+          {deviceClass && " (page filtered)"}
+          {isFetching && (data ? " · loading…" : "Loading…")}
         </span>
         <Pager
           page={page}
           total={total}
+          answered={data !== undefined && !isFetching}
           pageSize={pageSize}
           onChange={setPage}
         />
@@ -3030,7 +3051,7 @@ function defaultHistorySince(): string {
   return d.toISOString();
 }
 
-function LeaseHistoryTab({ server }: { server: DHCPServer }) {
+export function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   const [state, setState] = useState<string>("");
   const [mac, setMac] = useState<string>("");
   const [ip, setIp] = useState<string>("");
@@ -3052,7 +3073,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
     [state, mac, ip, hostname, since, page],
   );
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-lease-history", server.id, params],
     queryFn: () => dhcpLeaseHistoryApi.list(server.id, params),
     placeholderData: (prev) => prev,
@@ -3146,7 +3167,17 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
                   colSpan={6}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No history entries match."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="the lease history"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No history entries match."
+                  )}
                 </td>
               </tr>
             )}
@@ -3329,7 +3360,7 @@ export function ServerDetailView({
           );
         if (result.addresses_kept?.length)
           scopeBits.push(
-            `kept ${result.addresses_kept.join(", ")} (records attached)`,
+            `kept ${result.addresses_kept.join(", ")} (records attached, or reserved by another scope)`,
           );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)
@@ -3428,7 +3459,7 @@ export function ServerDetailView({
                   leaseSyncMut.mutate();
                 }}
                 disabled={leaseSyncMut.isPending}
-                title="Poll this server for active leases and mirror them into DHCP + IPAM"
+                title="Read this server's leases, scopes and reservations into SpatiumDDI, and write the group's MAC blocks to it"
                 {...superadminGate}
               >
                 Sync Leases
@@ -3459,9 +3490,10 @@ export function ServerDetailView({
         </div>
         {server.driver === "windows_dhcp" && (
           <div className="mt-3 rounded border border-sky-500/30 bg-sky-500/5 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-400">
-            Scope / pool / reservation edits on this server push to Windows DHCP
-            via WinRM as you save. Source of truth lives on the DC; SpatiumDDI
-            is a controller + mirror.
+            Saving or deleting a scope, pool or reservation in SpatiumDDI
+            changes this Windows DHCP server at once, over WinRM. A lease sync
+            reads its scopes and reservations back, so changes made on the
+            server itself are copied into SpatiumDDI.
           </div>
         )}
         {groupOwnsConfig && group && (
@@ -3624,8 +3656,8 @@ export function ServerDetailView({
           <div className="rounded-lg border p-6 text-sm text-muted-foreground">
             Server-level default options (global pool, renew times, reservation
             defaults) are managed via the driver.
-            {/* A read-only server has no Force Sync, and it takes a
-                superadmin (#5928). */}
+            {/* A server with no config push (``is_read_only``) has no Force
+                Sync, and Force Sync takes a superadmin (#5928). */}
             {!server.is_read_only &&
               (superadminGate.disabled
                 ? " A superadmin pushes changes with Force Sync."

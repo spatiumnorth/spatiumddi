@@ -12,6 +12,7 @@ import {
   type AuthProvider,
   type AuthProviderUpdate,
   type AuthProviderType,
+  type StepUp,
   type AuthGroupMapping,
   type AuthGroupMappingCreate,
   type AuthGroupMappingUpdate,
@@ -322,6 +323,14 @@ function emptyForm(): ProviderForm {
     radius_secret: "",
     tacacs_secret: "",
   };
+}
+
+// Why the server asks for a step-up. A password-type provider may be asked
+// about for another provider's superadmins: it is handed what they type.
+function stepUpReason(type: AuthProviderType): string {
+  return type === "oidc" || type === "saml"
+    ? "This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
+    : "Password providers are tried in order, and each one tried is handed what was typed at sign-in, which here can be a superadmin's password. This change affects who signs in as a superadmin or who is handed that password. Confirm it's you to save it.";
 }
 
 // The one secret each provider type has: the form field that holds it, the key
@@ -1864,17 +1873,21 @@ function ProviderModal({
   onSave,
   saving,
   error,
+  needsStepUp,
 }: {
   mode: ModalMode;
   initial: ProviderForm;
   initialProvider: AuthProvider | null;
   onClose: () => void;
-  onSave: (form: ProviderForm) => void;
+  onSave: (form: ProviderForm, stepUp?: StepUp) => void;
   saving: boolean;
   error?: string;
+  needsStepUp: boolean;
 }) {
   const [form, setForm] = useState<ProviderForm>(initial);
   const [jsonError, setJsonError] = useState<string>("");
+  const [stepPassword, setStepPassword] = useState("");
+  const [stepTotp, setStepTotp] = useState("");
 
   function set<K extends keyof ProviderForm>(key: K, value: ProviderForm[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -1997,6 +2010,15 @@ function ProviderModal({
     }));
   }
 
+  // A new provider that is off, or a redirect one, is handed no password, so a
+  // prompt the server raised before that no longer applies.
+  const askStepUp =
+    needsStepUp &&
+    !(
+      mode === "create" &&
+      (!form.is_enabled || form.type === "oidc" || form.type === "saml")
+    );
+
   function handleSubmit() {
     if (mustEnterSecret) {
       setJsonError(`Secrets: ${reask.hint}`);
@@ -2009,7 +2031,7 @@ function ProviderModal({
       return;
     }
     setJsonError("");
-    onSave(form);
+    onSave(form, askStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
   }
 
   const typeHint = null;
@@ -2347,6 +2369,16 @@ function ProviderModal({
             </div>
           )}
 
+          {askStepUp && (
+            <StepUpSection
+              reason={stepUpReason(form.type)}
+              password={stepPassword}
+              onPassword={setStepPassword}
+              totp={stepTotp}
+              onTotp={setStepTotp}
+            />
+          )}
+
           {(jsonError || error) && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
               {jsonError || error}
@@ -2363,7 +2395,12 @@ function ProviderModal({
           </button>
           <button
             onClick={handleSubmit}
-            disabled={saving || !form.name.trim() || mustEnterSecret}
+            disabled={
+              saving ||
+              !form.name.trim() ||
+              mustEnterSecret ||
+              (askStepUp && !stepPassword && !stepTotp)
+            }
             className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             {saving
@@ -2400,6 +2437,8 @@ export function AuthProvidersPage() {
   const [editing, setEditing] = useState<AuthProvider | null>(null);
   const [initialForm, setInitialForm] = useState<ProviderForm>(emptyForm());
   const [mutateError, setMutateError] = useState<string>("");
+  // Shown once the server says the edit changes who can be a superadmin.
+  const [needsStepUp, setNeedsStepUp] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<AuthProvider | null>(null);
 
   const createMut = useMutation({
@@ -2411,6 +2450,11 @@ export function AuthProvidersPage() {
       setMutateError("");
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
@@ -2429,6 +2473,11 @@ export function AuthProvidersPage() {
       setMutateError("");
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
@@ -2483,6 +2532,7 @@ export function AuthProvidersPage() {
     setEditing(null);
     setInitialForm(emptyForm());
     setMutateError("");
+    setNeedsStepUp(false);
     setModalMode("create");
   }
 
@@ -2503,11 +2553,12 @@ export function AuthProvidersPage() {
       return;
     }
     setEditing(p);
+    setNeedsStepUp(false);
     setInitialForm(initialFormFromProvider(p));
     setModalMode("edit");
   }
 
-  function handleSave(form: ProviderForm) {
+  function handleSave(form: ProviderForm, stepUp?: StepUp) {
     const config = JSON.parse(form.config_json || "{}");
     // A blank field leaves `secrets` out, which keeps the stored one; only the
     // "Clear stored secret" box sends the empty dict that removes it (#6083).
@@ -2526,6 +2577,7 @@ export function AuthProvidersPage() {
         auto_update_users: form.auto_update_users,
         config,
         secrets: secrets ?? null,
+        ...stepUp,
       });
     } else if (editing) {
       // Send only what the operator changed against what the dialog read
@@ -2558,7 +2610,7 @@ export function AuthProvidersPage() {
         setEditing(null);
         return;
       }
-      updateMut.mutate({ id: editing.id, body });
+      updateMut.mutate({ id: editing.id, body: { ...body, ...stepUp } });
     }
   }
 
@@ -2695,6 +2747,7 @@ export function AuthProvidersPage() {
           onSave={handleSave}
           saving={createMut.isPending || updateMut.isPending}
           error={mutateError}
+          needsStepUp={needsStepUp}
         />
       )}
       {mutateError && !modalMode && (

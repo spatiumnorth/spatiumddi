@@ -32,6 +32,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -635,6 +636,14 @@ def apply_helmchart(
     ``valuesContent`` (``spec.valuesSecrets``): what must not be readable from
     the CR itself goes there.
 
+    #6605 — this release carries the cluster's DNS and DHCP servers, so a run
+    helm refuses must not uninstall it (``failurePolicy``, see
+    ``_FAILURE_POLICY``), and a field of this chart that somebody set by hand
+    must not refuse the next change: ``forceConflicts`` lets helm take it back.
+    Helm applies only what the chart renders, so what else is written to these
+    objects stays (a restart's ``restartedAt`` annotation). The control release
+    does without the flag: the seed sizes the database Cluster by hand (#1313).
+
     Returns ``(success, error_string)``. Same idempotent shape as
     apply_role_assignment in the compose path: re-applying with the
     same content is a no-op for k3s's helm-controller (Helm tracks
@@ -645,6 +654,8 @@ def apply_helmchart(
         "chartContent": chart_content_b64,
         "targetNamespace": target_namespace,
         "createNamespace": True,
+        "failurePolicy": _FAILURE_POLICY,
+        "forceConflicts": True,
         "valuesContent": values_yaml,
     }
     if values_secret:
@@ -1275,6 +1286,11 @@ class PostgresReclaim:
     # (pvc-protection waits for the consumer pod) — reported as pending,
     # never counted as reclaimed again
     terminating: list[str] = field(default_factory=list)
+    # the instances' Jobs that went first (#6439), and what kept one of them;
+    # that alone is no ``error``: the claims of a copy that the database wants no
+    # more go all the same, and those of one it still wants say so themselves
+    jobs: list[str] = field(default_factory=list)
+    jobs_error: str = ""
 
     def __iter__(self):
         # ``reclaimed, deferred, err = ...`` keeps working for callers that
@@ -1284,15 +1300,49 @@ class PostgresReclaim:
         yield self.error
 
 
+def _delete_jobs_of_instances(
+    instances: Iterable[str], namespace: str, cluster_name: str
+) -> tuple[list[str], str]:
+    """Delete the Jobs of ``instances``, whose storage is about to be reclaimed:
+    ``(deleted, error)``. The operator does the same when it removes an instance
+    itself. The finished ones go first; one that cannot be deleted keeps no
+    other from going."""
+    wanted = set(instances)
+    deleted: list[str] = []
+    errors: list[str] = []
+    if not wanted:
+        return deleted, ""
+    base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
+    selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
+    try:
+        jobs = _get_items(f"{base}?labelSelector={selector}")
+    except (RuntimeError, OSError) as exc:
+        return deleted, str(exc)
+    for job in sorted(jobs, key=_job_finished, reverse=True):
+        meta = job.get("metadata") or {}
+        if (meta.get("labels") or {}).get(_CNPG_INSTANCE_LABEL) not in wanted:
+            continue
+        if meta.get("deletionTimestamp"):
+            continue
+        try:
+            # Its pod is being evicted right now, so its status moves; the
+            # storage goes in any case.
+            deleted.append(_delete_copy_job(base, job, whatever_state=True))
+        except (RuntimeError, OSError) as exc:
+            errors.append(str(exc))
+    return deleted, "; ".join(errors)
+
+
 def reclaim_stranded_postgres_storage(
     *,
     evicted_nodes: Iterable[str] = (),
     namespace: str = "spatium",
     cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    keep_place: Callable[[list[dict]], bool] | None = None,
 ) -> PostgresReclaim:
-    """Delete the CloudNativePG instance claims (and their Pending pods)
-    pinned to a node that no longer exists, so the operator re-creates the
-    instance on a live node — returns a :class:`PostgresReclaim`
+    """Delete the CloudNativePG instance claims (with the instance's Jobs and
+    its Pending pod) pinned to a node that no longer exists, so the operator
+    re-creates the instance on a live node — returns a :class:`PostgresReclaim`
     (``reclaimed`` claim names, ``deferred`` instance names, ``error``,
     and the affinity ``sources``).
 
@@ -1328,6 +1378,23 @@ def reclaim_stranded_postgres_storage(
     "Stranded" means every hostname the claim's PV is pinned to is absent
     from the Node list — a claim whose node is merely NotReady is left
     alone, because that node can come back and its data with it.
+
+    #6439: the instance's Jobs go before its claims. One that is still copying
+    would wait for the claim for good, and while a Job is unfinished the
+    operator builds no other replica. One that has finished would be taken for
+    the Job of the next copy: the operator finds that name in use, marks the
+    new, empty claim as filled, and starts the replica on nothing. So the claims
+    of a copy that the database still wants stay for as long as one of its Jobs
+    cannot be read or deleted (#6736): ``keep_place`` below raises then, and the
+    next sweep tries again. Those of a copy it wants no more go all the same. No
+    other copy takes that number before the next promote, and until then
+    :func:`delete_claimless_replica_job` finds the Job without its claim.
+
+    #6609: with the claim gone the operator asks for the next copy at once, and
+    after a Replace no node is free for it before the replacement is there: a live
+    node that rebooted got it. So the claims of a copy that the database still
+    wants are handed to ``keep_place``, which has them keep its place until there
+    is a node. Only those it wants no more, after a demote, are deleted here.
     """
     forced = {str(n) for n in evicted_nodes if n}
     cr_path = (
@@ -1400,12 +1467,17 @@ def reclaim_stranded_postgres_storage(
     sources: dict[str, str] = {}
     pinned_to: dict[str, set[str]] = {}
     already_terminating: set[str] = set()
+    counted: set[str] = set()  # as the operator does, whatever a claim's status is
+    objects: dict[str, dict] = {}
     for pvc in items:
         instance = _cnpg_instance_of(pvc, cluster_name)
         if instance is None:
             continue
         meta = pvc.get("metadata") or {}
         name = str(meta.get("name") or "")
+        objects[name] = pvc
+        if not meta.get("deletionTimestamp"):
+            counted.add(instance)
         pinned, source, pin_err = _pvc_pinned_hostnames(pvc)
         if pin_err:
             return PostgresReclaim(error=f"{name}: {pin_err}")
@@ -1417,10 +1489,16 @@ def reclaim_stranded_postgres_storage(
         if meta.get("deletionTimestamp"):
             already_terminating.add(name)
 
+    jobs, jobs_error = _delete_jobs_of_instances(
+        () if primary_unknown else stranded.keys() - primaries, namespace, cluster_name
+    )
+    answer = partial(PostgresReclaim, jobs=jobs, jobs_error=jobs_error)
+
     reclaimed: list[str] = []
     deferred: list[str] = []
     terminating: list[str] = []
     deferred_reason = ""
+    unwanted = len(counted) - want
     for instance, claims in sorted(stranded.items()):
         if primary_unknown:
             deferred.append(instance)
@@ -1430,6 +1508,19 @@ def reclaim_stranded_postgres_storage(
             deferred.append(instance)
             deferred_reason = "instance is the current or target primary; retrying next tick"
             continue
+        if keep_place and unwanted <= 0 and not already_terminating & set(claims):
+            try:
+                kept = keep_place([objects[name] for name in sorted(claims)])
+            except RuntimeError as exc:
+                return answer(reclaimed, deferred, str(exc), sources,
+                              deferred_reason, terminating=terminating)
+            if not kept:
+                deferred.append(instance)
+                deferred_reason = "a claim has changed since it was read; retrying next tick"
+                continue
+            claims = []  # they stay, and only the pod goes
+        elif instance in counted:
+            unwanted -= 1
         for name in sorted(claims):
             if name in already_terminating:
                 # Deleted on an earlier tick; pvc-protection is holding it
@@ -1443,12 +1534,12 @@ def reclaim_stranded_postgres_storage(
                     "DELETE", f"{base}/persistentvolumeclaims/{quote(name)}"
                 )
             except RuntimeError as exc:
-                return PostgresReclaim(reclaimed, deferred, str(exc), sources,
-                                       deferred_reason, terminating=terminating)
+                return answer(reclaimed, deferred, str(exc), sources,
+                              deferred_reason, terminating=terminating)
             if status not in (200, 202, 404):
-                return PostgresReclaim(reclaimed, deferred,
-                                       f"kubeapi status {status}: {resp[:200]!r}",
-                                       sources, deferred_reason, terminating=terminating)
+                return answer(reclaimed, deferred,
+                              f"kubeapi status {status}: {resp[:200]!r}",
+                              sources, deferred_reason, terminating=terminating)
             if status != 404:  # 404: vanished between the list and the delete — not ours
                 reclaimed.append(name)
         # The pod the operator re-created against the stranded claim is
@@ -1462,17 +1553,17 @@ def reclaim_stranded_postgres_storage(
         try:
             status, resp = _request("DELETE", pod_path)
         except RuntimeError as exc:
-            return PostgresReclaim(reclaimed, deferred, f"pod {instance}: {exc}", sources,
-                                   deferred_reason, terminating=terminating)
+            return answer(reclaimed, deferred, f"pod {instance}: {exc}", sources,
+                          deferred_reason, terminating=terminating)
         if status not in (200, 202, 404):
-            return PostgresReclaim(reclaimed, deferred,
-                                   f"pod {instance}: kubeapi status {status}: {resp[:200]!r}",
-                                   sources, deferred_reason, terminating=terminating)
+            return answer(reclaimed, deferred,
+                          f"pod {instance}: kubeapi status {status}: {resp[:200]!r}",
+                          sources, deferred_reason, terminating=terminating)
     pending = set()
     for instance in deferred:
         pending |= pinned_to.get(instance, set())
-    return PostgresReclaim(reclaimed, deferred, None, sources, deferred_reason, pending,
-                           terminating)
+    return answer(reclaimed, deferred, None, sources, deferred_reason, pending,
+                  terminating)
 
 
 # #2132 — re-clone a CloudNativePG instance stuck on WAL it can never get.
@@ -2212,6 +2303,28 @@ def _join_pod_state(pods: list[dict]) -> str:
     return "no pod"
 
 
+def _cluster_set_aside(cr: dict) -> str:
+    """Why no replica Job or claim of the Cluster may be touched now; "" when
+    it is an ordinary running one with one primary."""
+    meta = cr.get("metadata") or {}
+    status = cr.get("status") or {}
+    annotations = meta.get("annotations") or {}
+    current = str(status.get("currentPrimary") or "")
+    if meta.get("deletionTimestamp"):
+        return "the Cluster is being deleted"
+    if (
+        annotations.get("cnpg.io/hibernation") == "on"
+        or annotations.get("cnpg.io/reconciliationLoop") == "disabled"
+        or annotations.get("cnpg.io/fencedInstances") not in (None, "", "[]")
+    ):
+        return "the Cluster is hibernated, fenced or not being reconciled"
+    if not current:
+        return "the Cluster names no primary (being installed or restored)"
+    if current != str(status.get("targetPrimary") or ""):
+        return "a switchover or failover is under way"
+    return ""
+
+
 def _is_ready_instance(pod: dict) -> bool:
     labels = (pod.get("metadata") or {}).get("labels") or {}
     return not labels.get(_CNPG_JOB_ROLE_LABEL) and _pod_ready(pod)
@@ -2256,6 +2369,22 @@ def _delete_exact(path: str, meta: dict, **extra: Any) -> None:
     )
     if status not in (200, 202, 404):
         raise RuntimeError(f"kubeapi DELETE {path}: status {status}: {resp[:200]!r}")
+
+
+def _delete_copy_job(jobs_base: str, job: dict, *, whatever_state: bool = False) -> str:
+    """Delete a Job whose copy is lost; its name. A finished one is gone when
+    this returns. Another one goes only after its pod, as when the operator
+    removes an instance itself, so that this pod can never take the claim that
+    the next Job of the same name gets. Never a later Job of that name, and one
+    that has changed since it was read only with ``whatever_state``."""
+    meta = job["metadata"]
+    name = str(meta["name"])
+    _delete_exact(
+        f"{jobs_base}/{quote(name)}",
+        {"uid": meta.get("uid")} if whatever_state else meta,
+        propagationPolicy="Background" if _job_finished(job) else "Foreground",
+    )
+    return name
 
 
 def _claims_of_half_made_replicas(
@@ -2387,9 +2516,7 @@ def repair_join_blocked_primary(
         cr = json.loads(resp)
         pods = _get_items(f"{base}/pods?labelSelector={selector}")
 
-        cr_meta = cr.get("metadata") or {}
         cr_status = cr.get("status") or {}
-        annotations = cr_meta.get("annotations") or {}
         current = str(cr_status.get("currentPrimary") or "")
         target = str(cr_status.get("targetPrimary") or "")
         primaries = {current, target} - {"", _CNPG_PENDING_FAILOVER}
@@ -2421,18 +2548,9 @@ def repair_join_blocked_primary(
             out.held = why
             return out
 
-        if cr_meta.get("deletionTimestamp"):
-            return held("the Cluster is being deleted")
-        if (
-            annotations.get("cnpg.io/hibernation") == "on"
-            or annotations.get("cnpg.io/reconciliationLoop") == "disabled"
-            or annotations.get("cnpg.io/fencedInstances") not in (None, "", "[]")
-        ):
-            return held("the Cluster is hibernated, fenced or not being reconciled")
-        if not current:
-            return held("the Cluster names no primary (being installed or restored)")
-        if current != target:
-            return held("a switchover or failover is under way")
+        why = _cluster_set_aside(cr)
+        if why:
+            return held(why)
 
         def act_now(key: str) -> bool:
             """Whether the wait is over and this is the node that acts."""
@@ -2544,6 +2662,197 @@ def repair_join_blocked_primary(
         return out
 
 
+# #6439: a replica Job left behind without its volume claim.
+#
+# The gate above (while a Job is unfinished the operator makes no pod, no claim
+# and no other Job) also holds while the primary is well. A node that leaves the
+# cluster, or is replaced, while the database is being copied to it loses the
+# instance's claim to ``reclaim_stranded_postgres_storage``. If its Job stays, it
+# makes a new pod, which waits for that claim for good: the operator makes a
+# replica's claims only together with the Job (1.30.1, ``joinReplicaInstance``),
+# and removes an instance's Jobs itself only behind the same gate
+# (``ensureInstanceJobAreDeleted``). The database then works on with the
+# instances it had and never gets another replica.
+#
+# A FINISHED Job without its claim is a trap of its own. The operator removes
+# finished Jobs only once every instance is up (``cleanupCompletedJobs``). Until
+# then the next copy of that replica finds the name in use and takes the old Job
+# for its own ("Job already exists, adopting it"), marks the new, empty claim as
+# filled (``MarkPVCReadyForCompletedJobs``) and starts the replica on an empty
+# volume, where it fails for good.
+#
+# The reclaim therefore takes an instance's Jobs along with its claims. What
+# follows here finds the ones that are left all the same: from before an upgrade
+# to this version, or because a delete failed.
+#
+# For an unfinished Job a claim that is missing once proves nothing: the operator
+# makes the Job first and its claims right after, each with one request. An
+# apiserver ends a request after 60 s, so a claim still missing after twice that
+# is not on its way. A finished Job had its claim, so there is nothing to wait for.
+CLAIMLESS_JOB_AFTER_S = 120
+
+
+@dataclass
+class ClaimlessJobRepair:
+    """What one :func:`delete_claimless_replica_job` call saw and did: ``job``
+    is the unfinished replica Job, ``claim`` the volume claim it waits for that
+    does not exist, ``seconds`` how long that has been so, ``held`` why nothing
+    is being done about it, and ``deleted`` that the Job was removed.
+    ``finished`` names the finished Jobs without a claim that were removed."""
+
+    finished: list[str] = field(default_factory=list)
+    job: str = ""
+    claim: str = ""
+    seconds: int = 0
+    pod_state: str = ""
+    held: str = ""
+    deleted: bool = False
+    error: str | None = None
+
+
+def _replica_data_claim(job: dict) -> str:
+    """The data claim, named like its instance, that a replica Job mounts; ""
+    for a Job of another kind."""
+    labels = (job.get("metadata") or {}).get("labels") or {}
+    if labels.get(_CNPG_JOB_ROLE_LABEL) not in _CNPG_REPLICA_JOB_ROLES:
+        return ""
+    instance = str(labels.get(_CNPG_INSTANCE_LABEL) or "")
+    template = (job.get("spec") or {}).get("template") or {}
+    mounted = {
+        str((volume.get("persistentVolumeClaim") or {}).get("claimName"))
+        for volume in (template.get("spec") or {}).get("volumes") or []
+    }
+    return instance if instance in mounted else ""
+
+
+def delete_claimless_replica_job(
+    tracker: dict[str, BlockingJoinSighting],
+    *,
+    now: float,
+    node_name: str,
+    namespace: str = "spatium",
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+) -> ClaimlessJobRepair:
+    """Delete the replica Jobs whose volume claim does not exist, so that the
+    operator builds the replica anew. ``tracker`` is the caller's state across
+    calls, not the one of :func:`repair_join_blocked_primary`; ``now`` is
+    monotonic.
+
+    Only ``join`` / ``snapshot-recovery`` Jobs of the Cluster count, only while
+    the data claim they mount does not exist (one that is being deleted still
+    does: it waits for a pod that uses it), and never the primary's. Nothing is
+    done while the Cluster is being deleted, hibernated, fenced or set aside
+    from reconciliation, has a switchover or failover under way, or names no
+    primary.
+
+    **A finished one** goes when it is seen, and always before an unfinished
+    one: with that gone the operator starts on the missing replicas at once,
+    and would take the finished Job for a new copy. If it cannot be deleted,
+    the unfinished one stays until the next call.
+
+    **An unfinished one** goes when this has held on every call for
+    :data:`CLAIMLESS_JOB_AFTER_S`, no pod of it runs, and the primary is Ready.
+    With no primary pod the other repair decides, so the two never delete the
+    same Job.
+
+    Neither has any data, so nothing is lost with it; a wrong hit would cost
+    one copy that is started again. Failed reads and gaps count as in
+    :func:`repair_join_blocked_primary`, and one node acts.
+    """
+    base = f"/api/v1/namespaces/{quote(namespace)}"
+    jobs_base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
+    selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
+    out = ClaimlessJobRepair()
+    try:
+        # The Jobs first, then the claims: a claim made in between is seen.
+        claimless = [
+            (instance, job)
+            for job in _get_items(f"{jobs_base}?labelSelector={selector}")
+            if (instance := _replica_data_claim(job))
+        ]
+        if claimless:
+            claims = {
+                str((claim.get("metadata") or {}).get("name"))
+                for claim in _get_items(f"{base}/persistentvolumeclaims")
+            }
+            claimless = [found for found in claimless if found[0] not in claims]
+        if not claimless:
+            tracker.clear()
+            return out
+        cr_path = (
+            f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+            f"/clusters/{quote(cluster_name)}"
+        )
+        status, resp = _request("GET", cr_path)
+        if status == 404:
+            tracker.clear()
+            return out
+        if status != 200:
+            raise RuntimeError(
+                f"kubeapi GET {cr_path}: status {status}: {resp[:200]!r}"
+            )
+        cr = json.loads(resp)
+        why = _cluster_set_aside(cr)
+        primary = str((cr.get("status") or {}).get("currentPrimary") or "")
+        # Asked once: the node that may delete the unfinished one has seen the
+        # finished ones go.
+        acts = is_blocking_join_actor(node_name)
+        waiting: dict[str, dict] = {}
+        for instance, job in claimless:
+            if not _job_finished(job):
+                if not job["metadata"].get("deletionTimestamp"):
+                    waiting[instance] = job
+            elif acts and not why and instance != primary:
+                out.finished.append(_delete_copy_job(jobs_base, job))
+        if not waiting:
+            tracker.clear()
+            return out
+        pods = _get_items(f"{base}/pods?labelSelector={selector}")
+
+        instance = min(waiting)
+        meta = waiting[instance]["metadata"]
+        out.job, out.claim = str(meta["name"]), instance
+        staying = [
+            p for p in pods if not (p.get("metadata") or {}).get("deletionTimestamp")
+        ]
+        job_pods = [
+            p
+            for p in staying
+            if ((p["metadata"].get("labels") or {}).get(_CNPG_JOB_ROLE_LABEL))
+            and p["metadata"]["labels"].get(_CNPG_INSTANCE_LABEL) == instance
+        ]
+        out.pod_state = _join_pod_state(job_pods)
+        if not why and instance == primary:
+            why = "the unfinished Job builds the primary itself"
+        if not why and any(
+            (p.get("status") or {}).get("phase") == "Running" for p in job_pods
+        ):
+            why = "a pod of the Job is running"
+        if not why and not any(
+            p["metadata"].get("name") == primary and _is_ready_instance(p)
+            for p in staying
+        ):
+            why = "the primary is not Ready"
+        if why:
+            tracker.clear()
+            out.held = why
+            return out
+
+        out.seconds = _waited(tracker, str(meta.get("uid") or out.job), now)
+        if out.seconds < CLAIMLESS_JOB_AFTER_S:
+            return out
+        if not acts:
+            out.held = "another control-plane node does the repair"
+            return out
+        _delete_copy_job(jobs_base, waiting[instance])
+        out.deleted = True
+        tracker.clear()
+        return out
+    except (RuntimeError, OSError, ValueError, KeyError, AttributeError) as exc:
+        out.error = str(exc)
+        return out
+
+
 # #272 — durable control-plane state via k3s HelmChartConfig.
 #
 # The seed supervisor reflects cluster state (control-plane member count,
@@ -2567,7 +2876,6 @@ def _merge_owned_overrides(
     owned: dict[str, Any] | Callable[[dict], dict[str, Any]],
     *,
     namespace: str = "kube-system",
-    failure_policy_on_create: str | None = None,
 ) -> tuple[bool, str | None]:
     """Merge the supervisor's ``owned`` keys into the HelmChartConfig
     ``name`` and write it back only if that changes anything.
@@ -2617,9 +2925,8 @@ def _merge_owned_overrides(
     ``owned`` may be a callable taking the current document, for overrides
     that depend on it (the slot-image mirror latch, #787).
 
-    ``failure_policy_on_create`` is written as ``spec.failurePolicy`` when
-    this call CREATES the CR, and never on a PATCH (#2826, see
-    ``_CONTROL_FAILURE_POLICY``)."""
+    ``spec.failurePolicy`` is written when this call CREATES the CR, and never
+    on a PATCH (#2826, #6605, see ``_FAILURE_POLICY``)."""
     path = (
         f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}"
         f"/helmchartconfigs/{quote(name)}"
@@ -2697,9 +3004,7 @@ def _merge_owned_overrides(
             return False, "HelmChartConfig changed under us; retrying next heartbeat"
         return False, f"PATCH status {st}: {rb[:200]!r}"
     base = f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}/helmchartconfigs"
-    spec: dict[str, Any] = {"valuesContent": values_yaml}
-    if failure_policy_on_create:
-        spec["failurePolicy"] = failure_policy_on_create
+    spec = {"failurePolicy": _FAILURE_POLICY, "valuesContent": values_yaml}
     body = json.dumps(
         {
             "apiVersion": "helm.cattle.io/v1",
@@ -3059,15 +3364,26 @@ _API_CPU_MAX = 4
 # 1.6 GiB of private memory (~14 MiB each, most of it transparent huge
 # pages), 660 MiB of shared buffers and 150 MiB of page tables.
 #
+# #6381 — 14 MiB is a young backend. They grow with the work they have done,
+# and the api kept its connections for good: a long import on seven nodes
+# averaged 46 MB a backend and the primary was killed nine times. The api now
+# closes a pooled connection after 600 s (``app.db.REQUEST_POOL_RECYCLE_S``),
+# and ten minutes into the fastest stretch of that import the primary held 31
+# MB for each connection, which is the figure budgeted now — as far as the
+# node can give it. A limit above what is free beside the other pods would
+# only move the kill from Postgres to whatever the kernel picks, so the raise
+# stops at MemTotal less the reserve and the pods of this node
+# (``postgres_limit_mib``), and never goes below what 14 MiB a backend gave.
+#
 # Two halves, so the envelope is closed from both sides:
 #
 # * the api's pool per pod shrinks as pods are added, so the cluster's api
 #   connections stop at ~120 instead of growing 30 per node (``api_db_pool``):
 #   unchanged up to four nodes, 13 per pod at nine;
-# * the limit is never below shared_buffers + a fixed allowance + the
-#   connections that can then be open x what one backend costs
-#   (``postgres_connection_budget``). One backend is the issue's measured
-#   ~14 MiB of private memory (with THP) plus its page tables for mapping
+# * the limit holds shared_buffers + a fixed allowance + the connections that
+#   can then be open (``postgres_connection_budget``) x what one backend
+#   costs: always at 14 MiB, and at 32 MiB (#6381) as far as the node has the
+#   room. To either, a backend adds its page tables for mapping
 #   shared_buffers in 4 KiB pages (8 bytes per page, so shared_buffers / 512).
 #
 # #2782 — the after-commit event publisher and audit forwarder share one
@@ -3095,7 +3411,16 @@ _HOOK_DB_CONN_PER_PROCESS = 2
 # #2944 — the readiness probe's own engine, per api pod.
 _PROBE_DB_CONN_PER_API_POD = 1
 _PG_CONN_RESERVE = 10
-_PG_BACKEND_BASE_MIB = 14
+# One backend's private memory: a young one (#2156), which every node is given
+# whatever its size, and one that has worked for ten minutes (#6381), which it
+# is given as far as it fits.
+_PG_BACKEND_GRANTED_MIB = 14
+_PG_BACKEND_BASE_MIB = 32
+# The other memory limits on a control-plane node beside the api and worker
+# figures above: the frontend pod's and the api pod's TLS sidecar's
+# (charts/spatiumddi/values.yaml).
+_FRONTEND_MEM_MIB = 128
+_TLS_LISTENER_MEM_MIB = 128
 _PG_FIXED_MIB = 256
 # The appliance's floor: charts/spatiumddi/values.yaml's pre-#2955 200. The
 # chart now derives max_connections (and the memory limit) from its own pools
@@ -3141,11 +3466,37 @@ def postgres_connection_budget(cp_size: int, worker_concurrency: int) -> int:
     return cp * per_node + (cp - 1) + _PG_CONN_RESERVE + beat_hooks
 
 
-def postgres_backend_mib(shared_buffers_mb: int) -> int:
+def postgres_backend_mib(shared_buffers_mb: int, base_mib: int = _PG_BACKEND_BASE_MIB) -> int:
     """PURE (#2156): what one Postgres backend costs the instance's cgroup, in
-    MiB: the measured private memory plus the page tables mapping
-    shared_buffers (rounded up)."""
-    return _PG_BACKEND_BASE_MIB + (shared_buffers_mb + 511) // 512
+    MiB: its private memory (``base_mib``, by default that of one that has
+    worked for ten minutes, #6381) plus the page tables mapping shared_buffers
+    (rounded up)."""
+    return base_mib + (shared_buffers_mb + 511) // 512
+
+
+def postgres_limit_mib(
+    mem_total_mib: int,
+    cp_size: int,
+    share_mib: int,
+    api_mib: int,
+    worker_mib: int,
+    shared_buffers_mb: int,
+    connections: int,
+) -> int:
+    """PURE (#2156, #6381): the Postgres memory limit. ``granted`` is the share
+    of the node, raised to hold ``connections`` young backends. It is raised
+    further, to hold them at ten minutes old, only up to what the node has
+    left beside the platform reserve and its api and worker pods (with more
+    than one node, the frontend pod and the api's TLS sidecar as well).
+    Never below ``granted``. firstboot's ``_pg_limit_mib`` is the same rule."""
+    fixed = shared_buffers_mb + _PG_FIXED_MIB
+    young = postgres_backend_mib(shared_buffers_mb, _PG_BACKEND_GRANTED_MIB)
+    granted = max(share_mib, fixed + connections * young)
+    wanted = fixed + connections * postgres_backend_mib(shared_buffers_mb)
+    room = mem_total_mib - _PLATFORM_RESERVE_MIB - api_mib - worker_mib
+    if cp_size > 1:
+        room -= _FRONTEND_MEM_MIB + _TLS_LISTENER_MEM_MIB
+    return max(granted, min(wanted, room))
 
 
 def _clamp_mib(total_mib: int, fraction: float, lo: int, hi: int) -> int:
@@ -3190,11 +3541,16 @@ def control_plane_sizing(mem_total_mib: int, cp_size: int = 1) -> dict[str, int]
     # #2156 — the limit holds the connections the cluster can open. The share
     # still sets shared_buffers, the request and what the worker is left, so
     # this only ever RAISES the limit, and only where the share was too small
-    # for the connections (a node under ~6 GiB, or a multi-node cluster).
+    # for the connections.
     connections = postgres_connection_budget(cp_size, concurrency)
-    postgres_mib = max(
+    postgres_mib = postgres_limit_mib(
+        mem_total_mib,
+        cp_size,
         postgres_mib,
-        shared_buffers_mb + _PG_FIXED_MIB + connections * postgres_backend_mib(shared_buffers_mb),
+        api_mib,
+        worker_mib,
+        shared_buffers_mb,
+        connections,
     )
     return {
         "api": api_mib,
@@ -3458,8 +3814,8 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
     return mib, None
 
 
-# #2826: the failure policy the control release's HelmChartConfig is created
-# with.
+# #2826: the failure policy every HelmChartConfig is created with, and (#6605)
+# the role HelmChart's own.
 #
 # helm-controller hands klipper-helm the HelmChartConfig's failurePolicy in
 # place of the HelmChart's whenever the Config carries one, and the
@@ -3475,9 +3831,16 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
 # override writes 44 s apart left the release failed and it was uninstalled and
 # installed again, the seed's web ports refused for 34 s.
 #
-# Only the create carries it. An existing Config's policy is the pin's to set,
-# and every later write stays a merge-patch of valuesContent (#2024).
-_CONTROL_FAILURE_POLICY = "retry"
+# #6605: the releases of the DNS and DHCP servers and of MetalLB ran under
+# 'reinstall' on both objects, so one refused helm run stopped every DNS and
+# DHCP server of the cluster at once; where the install was refused as well (a
+# memory request above the limit in the operator's own values), they stayed
+# away until the value was corrected. Under 'retry' they run on as they are.
+#
+# Only the create carries it. An existing Config's policy is the pin's to set
+# (firstboot's pin_failure_policy), and every later write stays a merge-patch of
+# valuesContent (#2024).
+_FAILURE_POLICY = "retry"
 
 
 def postgres_synchronous_values(cfg: Any, instances: int) -> dict[str, Any]:
@@ -3725,10 +4088,8 @@ def apply_control_plane_overrides(
     # supervisor-owned HelmChartConfig (#2024).
     #
     # #2826: a Config this write CREATES runs the release under 'retry', not
-    # the CRD's 'reinstall' (``_CONTROL_FAILURE_POLICY``).
-    return _merge_owned_overrides(
-        "spatium-control", owned, failure_policy_on_create=_CONTROL_FAILURE_POLICY
-    )
+    # the CRD's 'reinstall' (``_FAILURE_POLICY``).
+    return _merge_owned_overrides("spatium-control", owned)
 
 
 def apply_metallb_overrides(
@@ -3856,6 +4217,11 @@ def apply_dataplane_vip_overrides(
     return _merge_owned_overrides("spatiumddi-appliance", owned)
 
 
+#: #6514: the annotation :func:`publish_cluster_peers` writes. Must stay
+#: byte-identical to PEERS_ANNOTATION in the appliance's spatium-etcd-evict.
+CLUSTER_PEERS_ANNOTATION = "spatium.io/cluster-peers"
+
+
 def patch_node_labels(
     node_name: str,
     set_labels: dict[str, str | None],
@@ -3878,11 +4244,30 @@ def patch_node_labels(
     """
     if not set_labels:
         return True, None
+    return _patch_node_metadata(node_name, "labels", set_labels)
+
+
+def publish_cluster_peers(node_name: str, cidrs: list[str]) -> tuple[bool, str | None]:
+    """#6514: write on this node's Node object which control-plane members the
+    control plane wants beside it (its ``cluster_peer_cidrs``).
+
+    A node that Replace removed reads it there before it joins again
+    (``spatium-etcd-evict --member-removed``), so an empty list is written too:
+    no annotation means a seed that does not say. A patch that changes nothing
+    is not stored, so the caller sends it on every heartbeat, and a Node object
+    that came back from a snapshot is put right as well."""
+    return _patch_node_metadata(
+        node_name, "annotations", {CLUSTER_PEERS_ANNOTATION: ",".join(cidrs)}
+    )
+
+
+def _patch_node_metadata(
+    node_name: str, field: str, values: dict[str, Any]
+) -> tuple[bool, str | None]:
     # JSON merge-patch on a Node resource: ``{"metadata":
     # {"labels": {"key": "value"}}}`` sets a label;
-    # ``{"key": null}`` removes it.
-    labels: dict[str, str | None] = dict(set_labels)
-    payload = json.dumps({"metadata": {"labels": labels}}).encode("utf-8")
+    # ``{"key": null}`` removes it. Annotations the same.
+    payload = json.dumps({"metadata": {field: values}}).encode("utf-8")
     path = f"/api/v1/nodes/{quote(node_name)}"
     try:
         status, resp = _request(
@@ -5144,5 +5529,6 @@ __all__ = [
     "rotated_token_after_401",
     "patch_cnpg_instances",
     "patch_node_labels",
+    "publish_cluster_peers",
     "list_pods",
 ]

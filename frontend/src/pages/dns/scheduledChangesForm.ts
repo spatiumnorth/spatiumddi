@@ -1,4 +1,4 @@
-import type { DNSRecord, DNSScheduledChangeCreate } from "@/lib/api";
+import type { DNSRecord, DNSScheduledChangeCreate, DNSZone } from "@/lib/api";
 
 export type ScheduleKind = "create" | "update" | "delete";
 
@@ -132,4 +132,27 @@ export function buildScheduleBody(
       ...structChanges(f, record),
     },
   };
+}
+
+/** Why no record change can be scheduled in ``zone``, or undefined when it can.
+ *  The server refuses these (#6558): the records are not kept here, or an
+ *  integration's reconciler owns them. */
+export function scheduleBlockedReason(
+  zone: Pick<
+    DNSZone,
+    "zone_type" | "tailscale_tenant_id" | "netbird_instance_id"
+  >,
+): string | undefined {
+  const owner = zone.tailscale_tenant_id
+    ? "Tailscale"
+    : zone.netbird_instance_id
+      ? "NetBird"
+      : null;
+  if (owner)
+    return `Records are managed by the ${owner} reconciler, so no change can be scheduled here.`;
+  if (zone.zone_type === "forward")
+    return "This is a forward zone: it holds no records, queries are sent to its forwarders.";
+  if (zone.zone_type === "secondary" || zone.zone_type === "stub")
+    return `This is a ${zone.zone_type} zone: its records come from its masters, so no change can be scheduled here.`;
+  return undefined;
 }

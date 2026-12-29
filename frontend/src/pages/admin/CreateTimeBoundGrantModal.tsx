@@ -158,7 +158,7 @@ export function CreateTimeBoundGrantModal({
 
         {needsStepUp && (
           <StepUpSection
-            reason="A * on * grant makes every member of this group a superadmin until it expires. Confirm it's you to grant it."
+            reason="A * on * grant makes every member of this group a superadmin until it expires, including directory accounts that a group mapping brings into it when they sign in. Confirm it's you to grant it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}

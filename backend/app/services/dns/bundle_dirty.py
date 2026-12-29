@@ -25,7 +25,9 @@ whole length, and two transactions marking overlapping server sets in
 different orders deadlock. Taken at commit, in server-id order
 (``SELECT … ORDER BY id FOR NO KEY UPDATE`` — the UPDATE's own lock strength,
 so the key-share locks of op and bundle FK checks never wait on it), the
-locks live for the COMMIT alone and every marker takes them in one order.
+locks live for the COMMIT alone and every marker takes them in one order. A
+transaction that marks and also writes a server's row has that row from its
+flush on, so it takes them all just before that flush (``_before_flush``).
 Three details keep that from ever under-marking: ``before_commit`` runs
 BEFORE commit's final autoflush, so the hook flushes first; it also runs at
 every SAVEPOINT release, where it does nothing (the outermost commit issues
@@ -83,7 +85,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
-from sqlalchemy import event, func, or_, select, true, update
+from sqlalchemy import UniqueConstraint, event, func, or_, select, true, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -146,6 +148,15 @@ _SERVER_SELF_COLUMNS: tuple[str, ...] = (
     "desired_slot_image_url",
     "reboot_requested",
 )
+# DNSServer columns of a unique key. An UPDATE that changes one takes the row
+# ``FOR UPDATE``, as a DELETE does, and that waits for every open transaction
+# that queued an op for the server (the op's foreign key).
+_SERVER_KEY_COLUMNS: frozenset[str] = frozenset(
+    column.key
+    for constraint in DNSServer.__table__.constraints
+    if isinstance(constraint, UniqueConstraint)
+    for column in constraint.columns
+)
 # Geo steering (``pool_geo._site_cidrs``) resolves a pool member's Site to
 # the CIDRs of the live subnets linked to it, so a subnet's link, prefix or
 # soft-delete state is a bundle input whenever it sits in a Site.
@@ -173,9 +184,16 @@ _NOT_RENDERED: dict[type, frozenset[str]] = {
     # The agents' /dnssec-state report stamps these after every structural
     # reload; the DS set is for the operator and the registrar, not BIND.
     # ``agentless_create_due_at`` is the #1932 provider-create marker, which
-    # only the agentless dispatch reads.
+    # only the agentless dispatch reads; ``agentless_create_error`` (#6157) is
+    # what that create answered, for the operator.
     DNSZone: frozenset(
-        {"dnssec_synced_at", "dnssec_ds_records", "last_pushed_at", "agentless_create_due_at"}
+        {
+            "dnssec_synced_at",
+            "dnssec_ds_records",
+            "last_pushed_at",
+            "agentless_create_due_at",
+            "agentless_create_error",
+        }
     ),
     # #1932 — read only by the reverse-zone auto-create, never rendered.
     DNSServerGroup: frozenset({"auto_reverse_zones_at_provider"}),
@@ -413,10 +431,9 @@ def _resolve(session: Any, aff: Affected) -> tuple[set[uuid.UUID], bool]:
     return set(ids), False
 
 
-def _bump(session: Any, server_ids: Iterable[uuid.UUID], everyone: bool) -> list[uuid.UUID]:
-    """Bump ``bundle_dirty_seq`` for ``server_ids`` (or every agent-based
-    server), taking the row locks in server-id order first. Returns the
-    bumped ids.
+def _lock_rows(session: Any, server_ids: Iterable[uuid.UUID], everyone: bool) -> list[uuid.UUID]:
+    """Lock the rows of ``server_ids`` (or of every agent-based server) in
+    server-id order. Returns the ids of the rows it locked.
 
     ``SELECT … ORDER BY id FOR NO KEY UPDATE`` locks row by row in the sorted
     order (Postgres applies ORDER BY before the locking clause), so any two
@@ -424,18 +441,14 @@ def _bump(session: Any, server_ids: Iterable[uuid.UUID], everyone: bool) -> list
     same order and cannot deadlock on them. NO KEY UPDATE is the lock the
     UPDATE itself takes, so the key-share locks of FK checks (a new op row,
     a stored bundle) never wait on it.
-
-    A Core UPDATE, so ``DNSServer`` instances already in the session keep
-    their loaded value until refreshed — the long-poll refreshes on every
-    wake and the render reads the row fresh, which is where it matters.
     """
     ids = sorted(set(server_ids))
     if not ids and not everyone:
         return []
-    conn = session.connection()
     scope = true() if everyone else DNSServer.id.in_(ids)
-    locked = list(
-        conn.execute(
+    return list(
+        session.connection()
+        .execute(
             select(DNSServer.id)
             .where(scope, DNSServer.driver.not_in(list(AGENTLESS_DRIVERS)))
             .order_by(DNSServer.id)
@@ -444,10 +457,24 @@ def _bump(session: Any, server_ids: Iterable[uuid.UUID], everyone: bool) -> list
         .scalars()
         .all()
     )
+
+
+def _bump(session: Any, server_ids: Iterable[uuid.UUID], everyone: bool) -> list[uuid.UUID]:
+    """Bump ``bundle_dirty_seq`` for ``server_ids`` (or every agent-based
+    server), taking the row locks in server-id order first (``_lock_rows``).
+    ``_before_flush`` keeps that order for a transaction that also writes one
+    of the rows itself. Returns the bumped ids.
+
+    A Core UPDATE, so ``DNSServer`` instances already in the session keep
+    their loaded value until refreshed — the long-poll refreshes on every
+    wake and the render reads the row fresh, which is where it matters.
+    """
+    locked = _lock_rows(session, server_ids, everyone)
     if not locked:
         return []
     bumped = list(
-        conn.execute(
+        session.connection()
+        .execute(
             update(DNSServer)
             .where(DNSServer.id.in_(locked))
             .values(
@@ -659,6 +686,48 @@ def schedule_renders(server_ids: Iterable[uuid.UUID | str]) -> None:
 # ── Listener wiring ────────────────────────────────────────────────────────
 
 
+def _written_agent_rows(session: Any) -> list[DNSServer]:
+    """The agent-based servers whose row the flush about to run writes."""
+    return [
+        obj
+        for obj in itertools.chain(session.dirty, session.deleted)
+        if isinstance(obj, DNSServer)
+        and sa_inspect(obj).dict.get("driver") not in AGENTLESS_DRIVERS
+        and (obj in session.deleted or session.is_modified(obj, include_collections=False))
+    ]
+
+
+def _before_flush(session: Any, flush_context: Any, instances: Any) -> None:  # noqa: ARG001
+    """Take ``_bump``'s locks before a marking transaction writes a server row
+    of its own (#6855).
+
+    ``_bump`` locks at commit, after the flush. A transaction that got there
+    with a row in hand asked for the lower ids while another committer, which
+    had those, waited for that row: a server's new host or primary flag beside
+    a lease report that publishes names. Postgres cancelled one of them, and a
+    report's names were lost without a word.
+
+    ``_resolve`` reads the rows as they are before the flush, so a server this
+    flush creates is not among them. Nobody else can see that row, let alone
+    hold it. A row that marks nothing (every other heartbeat) is written as
+    before.
+
+    Not for a flush that needs a row ``FOR UPDATE`` (a DELETE, a new name,
+    group or agent id). That lock waits for whoever has queued an op for the
+    server, and a lease report that has goes on to ask for the group's rows:
+    it must find them free (``row_locks`` has the order for such a writer).
+    """
+    rows = _written_agent_rows(session)
+    if not rows or any(
+        row in session.deleted or any(_changed(row, column)[0] for column in _SERVER_KEY_COLUMNS)
+        for row in rows
+    ):
+        return
+    marks = _marks(session)
+    ids, everyone = _resolve(session, collect_affected(session))
+    _lock_rows(session, ids | marks.servers, everyone or marks.everyone)
+
+
 def _after_flush(session: Any, flush_context: Any) -> None:  # noqa: ARG001
     aff = collect_affected(session)
     if aff.is_empty():
@@ -711,6 +780,7 @@ def _after_transaction_end(session: Any, transaction: Any) -> None:
 
 
 _LISTENERS = (
+    ("before_flush", _before_flush),
     ("after_flush", _after_flush),
     ("before_commit", _before_commit),
     ("after_commit", _after_commit),

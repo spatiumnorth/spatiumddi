@@ -37,6 +37,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 
@@ -492,19 +493,22 @@ function TargetModal({
   );
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
-  const [testResult, setTestResult] = useState<VSphereTestResult | null>(null);
+
+  const testBody = {
+    target_id: target?.id,
+    host: host || undefined,
+    port: Number(port) || undefined,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundle || undefined,
+    username: username || undefined,
+    password: password || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<VSphereTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      vsphereApi.testConnection({
-        target_id: target?.id,
-        host: host || undefined,
-        port: Number(port) || undefined,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundle || undefined,
-        username: username || undefined,
-        password: password || undefined,
-      }),
+    mutationFn: () => vsphereApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

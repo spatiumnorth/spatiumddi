@@ -11,6 +11,12 @@ from sqlalchemy import select
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
+from app.core.auth.name_fold import NAME_KEYED_TYPES
+from app.core.auth.user_sync import (
+    account_with_name,
+    lock_account_name,
+    name_keyed_accounts,
+)
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.permissions import refuse_and_audit
 from app.core.security import hash_password
@@ -44,6 +50,7 @@ from app.services.superadmin_grant import (
     holds_superadmin,
     leaves_no_active_superadmin,
     loaded_user_holds_superadmin,
+    lock_superadmin_changes,
 )
 
 logger = structlog.get_logger(__name__)
@@ -223,6 +230,10 @@ class LinkProviderRequest(BaseModel):
     # #1359 — opt in to revoking the account's API tokens with the link. Off
     # by default, as on a password reset: tokens are not sessions.
     revoke_api_tokens: bool = False
+    # The caller's step-up, needed only for an account that holds superadmin:
+    # the link hands the account to whoever the provider says it is.
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
 
 class TokenOutcome(BaseModel):
@@ -298,6 +309,43 @@ async def _refuse_last_superadmin(
     )
 
 
+async def _refuse_taken_name(db: DB, username: str) -> None:
+    """409 when an account already has ``username`` in any letter case. Holds
+    the name until commit, so no sign-in creates it meanwhile."""
+    await lock_account_name(db, username)
+    held = await account_with_name(db, username)
+    if held is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Username already in use: '{held.username}' exists, and names that differ "
+                "only in letter case count as the same."
+            ),
+        )
+
+
+async def _refuse_second_link(db: DB, provider: AuthProvider, target: User) -> None:
+    """409 when ``provider`` is RADIUS / TACACS+ and linking ``target`` to it
+    would give one person there a second account: the name is the person,
+    whatever its letter case."""
+    if provider.type not in NAME_KEYED_TYPES:
+        return
+    await lock_account_name(db, target.username)
+    accounts = await name_keyed_accounts(
+        db, provider, f"{provider.id}:{target.username}", target.username
+    )
+    for other in accounts:
+        if other.id != target.id and other.auth_provider_id == provider.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"'{other.username}' is already this person at {provider.name}: RADIUS "
+                    "and TACACS+ names are the same whatever their letter case. Delete one "
+                    "of the two accounts first."
+                ),
+            )
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 
@@ -360,6 +408,9 @@ async def create_user(body: CreateUserRequest, current_user: SuperAdmin, db: DB)
             resource_id=body.username,
             resource_display=f"superadmin {body.username}",
         )
+
+    # After the step-up above, which commits and would release the name lock.
+    await _refuse_taken_name(db, body.username)
 
     if provider is not None:
         # #1291 — a pending external account: bound to the provider, no
@@ -749,6 +800,24 @@ async def link_provider(
                 "the same username there would sign in as it."
             ),
         )
+    # As a password reset does: the next sign-in under this username at the
+    # chosen provider claims the account, superadmin and all. Regardless of
+    # ``is_active`` (#1412).
+    method: str | None = None
+    await lock_superadmin_changes(db)
+    if await holds_superadmin(db, user.id):
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="user.provider_linked",
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=f"link superadmin {user.username} to {provider.name}",
+        )
+    if user.auth_provider_id != provider.id:
+        await _refuse_second_link(db, provider, user)
     old = {
         "auth_source": user.auth_source,
         "auth_provider_id": str(user.auth_provider_id) if user.auth_provider_id else None,
@@ -781,6 +850,7 @@ async def link_provider(
                 "auth_provider_id": str(provider.id),
                 "auth_provider": provider.name,
                 **({"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else {}),
+                **({"stepup_method": method} if method else {}),
             },
         )
     )
@@ -821,7 +891,10 @@ async def delete_user(
     if await leaves_no_active_superadmin(db, _change):
         await _refuse_last_superadmin(db, current_user, request, user, "delete")
 
-    db.add(_audit(current_user, "delete", str(user.id), f"Deleted user {user.username}"))
+    # The user's row goes first: a sign-in counts its wrong answers on that row
+    # and audits afterwards, so taking the audit lock first here could deadlock.
     await db.delete(user)
+    await db.flush()
+    db.add(_audit(current_user, "delete", str(target_id), f"Deleted user {user.username}"))
     await db.commit()
     logger.info("user_deleted", username=user.username, by=current_user.username)

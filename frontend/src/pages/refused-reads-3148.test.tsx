@@ -82,6 +82,10 @@ async function show(ui: React.ReactElement) {
       <MemoryRouter>{ui}</MemoryRouter>
     </QueryClientProvider>,
   );
+  // The permissions answer first, then the reads it allows (#6365).
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 100));
   });

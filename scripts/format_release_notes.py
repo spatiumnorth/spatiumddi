@@ -23,7 +23,9 @@ release-body-friendly version on stdout that:
 4. Wraps the top prose paragraph (the release summary) in a new
    ``### 🚀 Highlights`` heading so it's visually distinct from the
    detail bullets below. A ``#`` / ``##`` banner above the summary
-   (a "don't roll back" warning) does not stop that.
+   (a "don't roll back" warning) does not stop that. A section with a
+   ``### Highlights`` list of its own keeps that one, and the summary
+   stays plain prose above it.
 5. Replaces a bullet's ``Screenshot: <id>`` marker (or its folded
    ``<!-- screenshot: <id> -->`` form, #5623) with an image, when ``--screenshots-tag``
    is given and the PNG exists in the tree; otherwise the marker is dropped.
@@ -60,6 +62,7 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Match only at the start of the line and only when the heading
 # isn't already emoji-prefixed (idempotency).
 _SECTION_EMOJI: dict[str, str] = {
+    "Highlights": "🚀",
     "Added": "✨",
     "Changed": "🔧",
     "Fixed": "🐛",
@@ -183,6 +186,7 @@ def transform(text: str, image=None) -> str:
     shot_ids: list[str] = []
     summary_emitted = False
     saw_section_heading = False
+    own_highlights = any(re.match(r"###\s+(🚀\s+)?Highlights\s*$", ln) for ln in lines)
 
     def _join(lines: list[str]) -> str:
         """Join hard-wrapped lines back into a single line. Soft-hyphen
@@ -223,7 +227,7 @@ def transform(text: str, image=None) -> str:
             # The first prose paragraph becomes the "Highlights"
             # section. Everything else is just prose between
             # bullet blocks.
-            if not summary_emitted and not saw_section_heading:
+            if not summary_emitted and not saw_section_heading and not own_highlights:
                 out.append("### 🚀 Highlights")
                 out.append("")
                 summary_emitted = True

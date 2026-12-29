@@ -43,6 +43,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dhcp_group_channel
+from app.drivers._winrm import ps_error_text
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
 from app.models.auth import User
 from app.models.cutover import CutoverEvent, CutoverItem, CutoverPlan
@@ -137,7 +138,7 @@ def _record_event(
         item_id=item.id,
         at=datetime.now(UTC),
         kind=kind,
-        summary=summary[:512],
+        summary=ps_error_text(summary, 512),
         detail=detail,
         user_id=current_user.id,
         user_display_name=current_user.display_name,

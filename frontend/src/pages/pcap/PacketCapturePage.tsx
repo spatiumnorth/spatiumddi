@@ -71,6 +71,7 @@ function isSettled(s: PcapCaptureRead): boolean {
   // wait out the grace window for the partial to land. Everything else
   // (completed, failed, cancelled-with-artifact) is fully settled.
   if (s.status === "cancelled" && !s.has_artifact) {
+    if (!s.started_at) return true; // stopped while queued: there is no file
     const fin = s.finished_at ? Date.parse(s.finished_at) : 0;
     return fin > 0 && Date.now() - fin > CANCEL_ARTIFACT_GRACE_MS;
   }
@@ -248,10 +249,11 @@ function CaptureForm({
   initialVantage?: string;
 }) {
   // #1341 — a read-only user is offered no write it would be refused:
-  // the router asks write on 'manage_packet_capture'.
+  // the router asks write on 'manage_packet_capture', by name (a wildcard
+  // resource type does not count).
   const perms = usePermissions();
   const writeGate = permissionGate(
-    perms.can("write", "manage_packet_capture"),
+    perms.canExplicit("write", "manage_packet_capture"),
     "Requires write permission on packet captures",
   );
   // vantage select value: "server" or an appliance UUID.
@@ -577,7 +579,7 @@ function StatusPill({ status }: { status: PcapCaptureRead["status"] }) {
   );
 }
 
-function LiveTab({
+export function LiveTab({
   captureId,
   onComplete,
 }: {
@@ -587,9 +589,12 @@ function LiveTab({
   const qc = useQueryClient();
   // Stop and delete take delete on 'manage_packet_capture' (pcap/router.py).
   // Start capture asks write (#4116): the empty-state "start one" hint follows it.
-  const canStart = usePermissions().can("write", "manage_packet_capture");
+  const canStart = usePermissions().canExplicit(
+    "write",
+    "manage_packet_capture",
+  );
   const deleteGate = permissionGate(
-    usePermissions().can("delete", "manage_packet_capture"),
+    usePermissions().canExplicit("delete", "manage_packet_capture"),
     "Requires delete permission on packet captures",
   );
   const { data } = useQuery({
@@ -605,9 +610,18 @@ function LiveTab({
   useEffect(() => {
     // Only hand off to the Result tab once settled, so we never switch to
     // a "no artifact" view a beat before the partial .pcap lands.
-    if (data && isSettled(data)) {
+    if (!data) return;
+    const handOff = () => {
       qc.invalidateQueries({ queryKey: ["pcap-captures"] });
       onComplete(data.id);
+    };
+    if (isSettled(data)) {
+      handOff();
+    } else if (isTerminal(data)) {
+      // The grace window ends by the clock, not by a change in the data, so
+      // nothing else would look again once the file never arrives.
+      const timer = setTimeout(handOff, CANCEL_ARTIFACT_GRACE_MS);
+      return () => clearTimeout(timer);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data?.status, data?.has_artifact]);
@@ -644,7 +658,7 @@ function LiveTab({
           filter: {data.bpf_filter}
         </p>
       )}
-      {data.status === "running" && (
+      {!isTerminal(data) && (
         <button
           type="button"
           onClick={() => cancel.mutate(data.id)}
@@ -683,7 +697,10 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export function ResultTab({ captureId }: { captureId: string | null }) {
-  const canCapture = usePermissions().can("write", "manage_packet_capture");
+  const canCapture = usePermissions().canExplicit(
+    "write",
+    "manage_packet_capture",
+  );
   const { data } = useQuery({
     enabled: !!captureId,
     queryKey: ["pcap-capture", captureId],
@@ -771,9 +788,12 @@ function HistoryTab({ onSelect }: { onSelect: (c: PcapCaptureRead) => void }) {
   const qc = useQueryClient();
   // Stop and delete take delete on 'manage_packet_capture' (pcap/router.py).
   // Start capture asks write (#4116): the empty-state "start one" hint follows it.
-  const canStart = usePermissions().can("write", "manage_packet_capture");
+  const canStart = usePermissions().canExplicit(
+    "write",
+    "manage_packet_capture",
+  );
   const deleteGate = permissionGate(
-    usePermissions().can("delete", "manage_packet_capture"),
+    usePermissions().canExplicit("delete", "manage_packet_capture"),
     "Requires delete permission on packet captures",
   );
   const [selected, setSelected] = useState<Set<string>>(new Set());

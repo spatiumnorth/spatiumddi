@@ -45,6 +45,7 @@ from .canonical import (
     ImportedZone,
     ImportPreview,
     settle_replica_zones,
+    signed_at_source_note,
 )
 
 
@@ -182,6 +183,8 @@ async def parse_windows_dns_server(server: Any) -> ImportPreview:
         per_zone_warnings: list[str] = [
             "SOA defaults applied; edit primary_ns / admin_email / serial via the zone editor post-import"
         ]
+        if meta.get("is_signed"):
+            per_zone_warnings.append(signed_at_source_note(fqdn, "on the Windows server"))
         if is_system:
             per_zone_warnings.append(
                 f"{raw_name!r} looks like a Windows-internal zone — pick 'skip' "
