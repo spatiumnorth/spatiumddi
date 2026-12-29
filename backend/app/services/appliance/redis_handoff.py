@@ -24,7 +24,9 @@ a pod has now, so the failover is asked for a moment after the priorities
 are set, and again if the master lands on another leaving node all the same
 or does not move at all (#6566).
 The demote goes ahead only once a Sentinel names that replica and it
-answers ``ROLE`` as master. If that cannot be done, the priorities are put
+answers ``ROLE`` as master. Writes wait until then, or the old master would
+confirm them and lose them (#7033, ``app/core/redis_hold.py``).
+If the master cannot be moved, the priorities are put
 back and the demote is refused, because going ahead would take the api
 down. The leaving pods keep priority 0 once the demote goes ahead: they
 are about to stop, and a pod restart renders its config afresh.
@@ -48,6 +50,7 @@ from redis.sentinel import Sentinel as SentinelSync
 
 from app.config import settings
 from app.core.redis_client import _parse_sentinel_url, _sentinel_kwargs, is_sentinel_url
+from app.core.redis_hold import WriteHold
 from app.services.appliance import k8s
 
 logger = structlog.get_logger(__name__)
@@ -263,6 +266,9 @@ def hand_off(
     deadline = clock() + timeout_s
     sleep(PRIORITY_READ_S)
     last = ""
+    # Nobody's write is lost from here on (#7033).
+    hold = WriteHold(settings.redis_url, name, sleep=sleep, clock=clock)
+    hold.hold(str(master_address))
     for client in sentinel.sentinels:
         try:
             client.sentinel_failover(name)
@@ -274,6 +280,7 @@ def hand_off(
                 # second one beside it; the loop below sees where this ends.
                 break
     else:
+        hold.release()
         _restore()
         raise RedisHandoffError(
             f"the Redis master ({where}) runs on a node this demote removes, and no "
@@ -283,6 +290,7 @@ def hand_off(
     asked_for, asked_at = master, clock()
     while True:
         try:
+            hold.finish(min(asked_at + ASK_AGAIN_S, deadline) - clock())
             address, _port = sentinel.discover_master(name)
             now_on = pod_for(str(address), pods)
             if now_on and now_on not in leaving:
@@ -312,7 +320,12 @@ def hand_off(
                     # ``INFO`` from a new master's replicas, and while it still
                     # runs a failover: then the next round asks again.
                     logger.warning("redis_handoff_asks_again", pod=now_on, asked_for=asked_for)
-                    sentinel.sentinels[0].sentinel_failover(name)
+                    hold.hold(str(address))
+                    try:
+                        sentinel.sentinels[0].sentinel_failover(name)
+                    except redis_sync.RedisError:
+                        hold.release()
+                        raise
                     asked_for, asked_at = now_on, clock()
         except (MasterNotFoundError, redis_sync.RedisError) as exc:
             last = f"{type(exc).__name__}: {exc}"

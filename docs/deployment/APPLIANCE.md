@@ -1146,7 +1146,8 @@ with a member powered off, that removal can cost the survivors their quorum.
 
 A demote also moves the Redis master first when it runs on a node that leaves
 (#1860): Sentinel hands it to a node that stays while every Sentinel is still up
-to agree. That takes about ten seconds. If the master is not on a node that stays
+to agree. That takes about five seconds. Writes to Redis wait meanwhile, and none
+that Redis has confirmed is lost (#7033). If the master is not on a node that stays
 after 30 seconds, the demote is refused (409) and nothing has changed.
 
 Once a multi-node control plane exists, the **Control plane** table
@@ -5022,7 +5023,8 @@ so a first-time operator never gets stuck looking for the upload.
 6. Clicks **Start**. Lease is claimed (`spatium-upgrade-lock` in
    `coordination.k8s.io/v1/Lease`); the orchestrator celery task
    begins walking nodes. Each node's primitive is:
-   cordon → CNPG switchover (if primary lands there) → drain →
+   cordon → CNPG switchover (if primary lands there) → Redis master
+   moved (if it is there; writes to Redis wait a few seconds, #7033) → drain →
    `spatium-upgrade-slot apply` → set-next-boot → reboot →
    health-gate → DaemonSet-ready gate → uncordon → settle pause.
 7. Live progress streams into the Plan banner (per-node state pills
