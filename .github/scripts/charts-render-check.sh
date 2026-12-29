@@ -442,6 +442,26 @@ if missing:
     sys.exit(1)
 print("ok #2873: sentinel.conf.tmpl requires the password")
 PYEOF
+# #7103 — Celery's two settings name each Sentinel that REDIS_URL names, with and
+# without a password, and the one of a single node.
+render umbrella-ha-one-redis "$UMBRELLA" "${UMBRELLA_HA[@]}" --set redis.sentinel.replicas=1
+echo "── Celery knows every Sentinel (#7103)"
+for name in umbrella-ha umbrella-ha-auth umbrella-ha-one-redis; do
+    python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" "$OUT/$name.yaml" \
+        || failures=$((failures + 1))
+done
+echo "── negative control: Celery behind the Sentinel Service must fail"
+sed -E '/name: CELERY_BROKER_URL/{n;s#sentinel://.*/1"#sentinel://redis-sentinel:26379/1"#;}' \
+    "$OUT/umbrella-ha.yaml" > "$OUT/neg-celery-sentinels.yaml"
+neg_out="$(python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" \
+    "$OUT/neg-celery-sentinels.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "worker: CELERY_BROKER_URL is"; then
+    echo "   ok: one address for all Sentinels refused by the #7103 guard"
+else
+    echo "   FAIL: expected the #7103 guard to refuse one address for all Sentinels (rc=$neg_rc)" >&2
+    printf '%s\n' "$neg_out" | tail -5 >&2
+    failures=$((failures + 1))
+fi
 # #6907 — with a password on Redis the appliance's supervisor reads it, to ask the
 # Sentinels: ``get`` on the Secret that the copies themselves take it from, also when
 # that is the operator's own. No role without a password, and none on other installs.
@@ -2659,6 +2679,8 @@ fi
 echo "── raw k8s/ manifests point at Services that exist (#1547)"
 python3 "$ROOT/.github/scripts/chart-raw-k8s-refs.py" "$ROOT/k8s" \
     || failures=$((failures + 1))
+python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" \
+    "$ROOT/k8s/base/api.yaml" "$ROOT/k8s/base/worker.yaml" || failures=$((failures + 1))
 
 echo "── negative control: a DATABASE_URL host CNPG never creates must fail"
 cp -r "$ROOT/k8s" "$OUT/neg-k8s"
