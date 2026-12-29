@@ -4037,6 +4037,10 @@ async def resume_server(
     server.maintenance_mode = False
     server.maintenance_started_at = None
     server.maintenance_reason = None
+    if is_agentless(server.driver):
+        # #7092 — the zones held for it are due now; the retry sweep sends
+        # them and the changes waiting in them.
+        await resync_after_reenable(db, server)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -11417,8 +11421,8 @@ def _record_identity(
 
 
 async def _queue_moved_zone_records(db: DB, zone: DNSZone) -> None:
-    """A zone moved to a group whose agentless server is turned off: its records
-    are queued for it, as a change of each would be (#7084)."""
+    """A zone moved to a group whose agentless server is turned off or paused: its
+    records are queued for it, as a change of each would be (#7084, #7092)."""
     primary = await resolve_primary_server(db, zone)
     if primary is None or agentless_held.held_reason(primary) is None:
         return
@@ -11478,6 +11482,7 @@ async def _push_moved_zone_records(
             DNSServer.group_id == group_id,
             DNSServer.credentials_encrypted.isnot(None),
             DNSServer.is_enabled.is_(True),
+            DNSServer.maintenance_mode.is_(False),
         )
     )
     servers = [s for s in res.scalars().all() if is_agentless(s.driver)]

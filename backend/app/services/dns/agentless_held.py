@@ -1,11 +1,11 @@
-"""What is owed to an agentless server that is turned off (#7084).
+"""What is owed to an agentless server that is turned off (#7084) or paused (#7092).
 
 A hosted provider, Windows DNS or Technitium API server has no agent that
 catches up by itself, so whatever it may not be sent is kept in the record-op
-queue and sent by the retry sweep once the server is on again:
+queue and sent by the retry sweep once the server is on again, or resumed:
 
-* a record change is an ordinary ``pending`` op with :data:`HELD_OFF` as its
-  reason; ``agentless_reconcile`` collapses the changes of one name into one;
+* a record change is an ordinary ``pending`` op with :data:`HELD_OFF` or
+  :data:`HELD_PAUSED` as its reason; ``agentless_reconcile`` collapses the changes of one name into one;
 * a zone made meanwhile is marked for creation
   (``DNSZone.agentless_create_due_at``), with a ``zone_create`` op that says so
   in the server's Sync list. The op is never claimed: the zone create pass
@@ -34,6 +34,8 @@ from app.services.dns import record_ops
 logger = structlog.get_logger(__name__)
 
 HELD_OFF = "Not sent: the server is turned off. It is sent when the server is turned on again."
+HELD_PAUSED = "Not sent: the server is paused. It is sent after Resume."
+HELD_MESSAGES = (HELD_OFF, HELD_PAUSED)
 ZONE_CREATE = "zone_create"
 ZONE_DELETE = "zone_delete"
 ZONE_OPS = (ZONE_CREATE, ZONE_DELETE)
@@ -43,11 +45,13 @@ _RECORD_FIELDS = ("name", "record_type", "value", "ttl", "priority", "weight", "
 
 def held_reason(server: DNSServer) -> str | None:
     """Why ``server`` may not be written to now, or None when it may."""
-    return None if server.is_enabled else HELD_OFF
+    if not server.is_enabled:
+        return HELD_OFF
+    return HELD_PAUSED if server.maintenance_mode else None
 
 
 def is_held_message(error: str | None) -> bool:
-    return error == HELD_OFF
+    return error in HELD_MESSAGES
 
 
 def _zone_op(
@@ -77,7 +81,9 @@ async def queue_zone_create(db: AsyncSession, zone: DNSZone, servers: Sequence[D
     for server in servers:
         db.add(_zone_op(server, zone, ZONE_CREATE, zone_id=zone.id))
     zone.agentless_create_due_at = datetime.now(UTC) + record_ops.AGENTLESS_DISPATCH_GRACE
-    zone.agentless_create_error = "; ".join(f"{s.name}: the server is turned off" for s in servers)
+    zone.agentless_create_error = "; ".join(
+        f"{s.name}: the server is {'paused' if s.is_enabled else 'turned off'}" for s in servers
+    )
     await db.flush()
     record_ops.note_zone_provision(db, zone.id)
 

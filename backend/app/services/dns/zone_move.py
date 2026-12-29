@@ -1585,7 +1585,7 @@ async def commit_move(
     if zone.agentless_create_due_at is not None:
         zone.agentless_create_error = None
         targets = await _agentless_zone_targets(db, target_group.id)
-        if all(s.is_enabled for s in targets):
+        if all(s.is_enabled and not s.maintenance_mode for s in targets):
             zone.agentless_create_due_at = None
 
     # A group created in the UI may never have been through agent

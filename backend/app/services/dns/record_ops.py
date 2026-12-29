@@ -1931,7 +1931,11 @@ async def _dispatch_agentless_units(bind: Any, units: list[_AgentlessUnit]) -> N
         claimed_at = datetime.now(UTC)
         async with AsyncSession(bind, expire_on_commit=False) as s:
             server = await s.get(DNSServer, unit.server_id)
-            if server is None or not server.is_enabled or not is_agentless(server.driver):
+            if (
+                server is None
+                or agentless_held.held_reason(server) is not None
+                or not is_agentless(server.driver)
+            ):
                 # Paused or gone meanwhile: the committed ``pending`` row is
                 # the sweep's to replay (or not) once the server is back.
                 continue
@@ -2632,8 +2636,9 @@ async def refused_zone_changes(
                 *where,
                 DNSRecordOp.state.in_(QUEUED_OP_STATES),
                 DNSRecordOp.last_error.is_not(None),
-                # Waiting for the server to be turned on: nothing refused it.
-                DNSRecordOp.last_error != agentless_held.HELD_OFF,
+                # Waiting for the server to be turned on or resumed: nothing
+                # refused it.
+                DNSRecordOp.last_error.not_in(agentless_held.HELD_MESSAGES),
             )
             .order_by(DNSRecordOp.created_at, DNSRecordOp.seq)
             .limit(20)
@@ -3278,6 +3283,7 @@ async def apply_pending_agentless_ops(
                 DNSRecordOp.state == "pending",
                 DNSServer.driver.in_(sorted(AGENTLESS_DRIVERS)),
                 DNSServer.is_enabled.is_(True),
+                DNSServer.maintenance_mode.is_(False),
                 # Settled by the zone create pass, never sent from here.
                 DNSRecordOp.op != agentless_held.ZONE_CREATE,
                 (DNSRecordOp.next_attempt_at.is_(None)) | (DNSRecordOp.next_attempt_at <= now),

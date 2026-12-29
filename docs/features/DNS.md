@@ -2508,14 +2508,16 @@ Manual drift checks from the subnet / block / space side use **Check DNS Sync** 
 
 ---
 
-### Turning off a server without an agent (#7084)
+### Turning off or pausing a server without an agent (#7084, #7092)
 
-A hosted provider, Windows DNS or Technitium API server has no agent that catches up by itself. While it is turned off (**Enabled** unticked) nothing is sent to it, and what it is owed is kept:
+A hosted provider, Windows DNS or Technitium API server has no agent that catches up by itself. While it is turned off (**Enabled** unticked) or paused (**Pause**) SpatiumDDI sends it no record or zone change, and what it is owed is kept:
 
 - Record changes wait in its queue. The answer to the change carries a `provider_warning`, and the server's **Sync** tab lists them as `pending` with the reason.
 - A zone made meanwhile is marked as not on the server (`zone_create` in the list). A zone deleted for good meanwhile, that SpatiumDDI had put there, waits as `zone_delete`. A zone in the Trash is left at the provider, as at a server that is on.
 
-Once the server is on again, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
+
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
 
 ---
 

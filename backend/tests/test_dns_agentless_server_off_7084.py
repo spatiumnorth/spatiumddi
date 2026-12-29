@@ -164,6 +164,45 @@ async def rig(
     return await _operator(client, db_session, monkeypatch, request.param)
 
 
+# ── Pause (#7092) ───────────────────────────────────────────────────────
+
+
+async def test_a_paused_server_is_written_to_only_after_resume(
+    rig: tuple[Operator, Zone],
+) -> None:
+    op, provider = rig
+    www = await op.add("www", "192.0.2.10")
+    await op.call("POST", f"/servers/{op.site.server.id}/pause", 200, json={"reason": "move"})
+    provider.writes = 0
+
+    edited = await op.edit(www, "192.0.2.20")
+    await op.add("test", "192.0.2.30")
+    await op.site.sweep()
+
+    assert provider.writes == 0
+    assert "paused" in edited["provider_warning"]
+
+    await op.call("POST", f"/servers/{op.site.server.id}/resume", 200)
+    await op.site.sweep()
+
+    assert provider.at("www") == ["192.0.2.20"]
+    assert provider.at("test") == ["192.0.2.30"]
+
+
+async def test_zones_are_held_while_paused(rig: tuple[Operator, Zone]) -> None:
+    op, provider = rig
+    await op.add("www", "192.0.2.10")
+    await op.call("POST", f"/servers/{op.site.server.id}/pause", 200, json={})
+    await op.delete_zone()
+    await op.site.sweep()
+    assert provider.exists and provider.at("www") == ["192.0.2.10"]
+
+    await op.call("POST", f"/servers/{op.site.server.id}/resume", 200)
+    await op.site.sweep()
+
+    assert not provider.exists
+
+
 # ── The issue's table ───────────────────────────────────────────────────
 
 
