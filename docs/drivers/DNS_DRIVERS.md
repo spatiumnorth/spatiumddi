@@ -338,14 +338,22 @@ PowerShell paths and as an RFC 2136 `replace` on its Path A path; Route 53,
 Azure DNS and Google Cloud DNS apply it on their `update` path, which
 previously replaced the whole RRset with the op's single value (their
 create/delete paths already read-merged and were never affected).
-Cloudflare stores one row per value and applies it on create and update as
-a set write (#1494): rows matching a member are kept, missing members are
-created, then the remaining rows at that name + type are deleted. That
-includes a row added in the Cloudflare dashboard, by design: SpatiumDDI
-owns the RRsets it manages, so a value it does not know is removed on the
-next create or update at that name + type, as with the other drivers that
-write whole RRsets. A delete stays a single-value delete. A driver that sees
-`rrset=None` keeps its previous per-value behaviour.
+Cloudflare, DigitalOcean, Linode and Vultr store one row per value and share
+one set of writes (`drivers/dns/_rows.py`, #1494, #7075, #7078). The rows at a
+name + type are read, all pages, and compared with the wanted values in one
+canonical form, because a provider does not spell a value as it was typed: host
+names with or without the root dot and in any case, SRV and MX parts, TXT with
+or without quotation marks, CAA values quoted or split. On create and update,
+rows matching a member are kept (TTL corrected in place), missing members are
+created, and then the remaining rows at that name + type are deleted, so the
+name is never left empty. A CNAME holds one value, so its row is rewritten in
+place. The deleted rows include one added at the provider's own console, by
+design: SpatiumDDI owns the RRsets it manages, so a value it does not know is
+removed on the next create or update at that name + type, as with the other
+drivers that write whole RRsets. The provider's own name servers at the apex
+are left in place. A delete removes only the rows that hold the deleted value,
+and logs any other rows it found there. Without a resolved set (`rrset=None`)
+a driver changes only the op's own value.
 
 ### TSIG Authentication
 

@@ -166,7 +166,12 @@ async def test_list_zone_records_relativizes_and_normalizes_ttl(
 
 # ── _apply_record create ────────────────────────────────────────────────
 async def test_apply_record_create_posts_relative_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = _FakeClient({"post": [_FakeResponse(201, {"domain_record": {"id": 99}})]})
+    fake = _FakeClient(
+        {
+            "get": [_FakeResponse(200, _records([]))],
+            "post": [_FakeResponse(201, {"domain_record": {"id": 99}})],
+        }
+    )
     driver = _patch_client(monkeypatch, fake)
     change = RecordChange(
         op="create",
@@ -184,7 +189,12 @@ async def test_apply_record_create_posts_relative_name(monkeypatch: pytest.Monke
 
 
 async def test_apply_record_create_apex_uses_at_sign(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = _FakeClient({"post": [_FakeResponse(201, {"domain_record": {"id": 1}})]})
+    fake = _FakeClient(
+        {
+            "get": [_FakeResponse(200, _records([]))],
+            "post": [_FakeResponse(201, {"domain_record": {"id": 1}})],
+        }
+    )
     driver = _patch_client(monkeypatch, fake)
     change = RecordChange(
         op="create",
@@ -195,7 +205,7 @@ async def test_apply_record_create_apex_uses_at_sign(monkeypatch: pytest.MonkeyP
 
     await driver._apply_record(_Server(), _CREDS, change)
 
-    post = fake.calls[0]
+    post = fake.calls[1]
     # Apex renders as "@" (DigitalOcean takes relative names), ttl threaded.
     assert post["json"] == {"type": "A", "name": "@", "data": "9.9.9.9", "ttl": 600}
 

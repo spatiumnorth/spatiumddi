@@ -22,10 +22,8 @@ Key shape differences from Cloudflare:
 * No ``{"success": bool}`` envelope — Linode signals failure purely with a
   non-2xx status and a ``{"errors": [{"reason", "field?"}]}`` body. The
   ``_unwrap`` helper joins ``errors[].reason``.
-* No server-side ``content`` filter on records, so the multi-value RRset
-  disambiguation (issue #331) lists every record of the matching
-  name+type and matches the desired ``target`` (and ``priority`` for
-  MX/SRV) client-side.
+* No server-side ``content`` filter on records, so every record of the type
+  is listed and name and value are matched client-side (issue #331, #7078).
 * Record names are stored **relative** to the zone apex with the apex as
   the empty string ``""`` (Cloudflare uses the absolute name). We map the
   empty/``"@"`` apex form on both read and write.
@@ -45,18 +43,17 @@ from typing import Any
 import httpx
 
 from app.drivers.dns._caa import (
-    caa_key,
     caa_text,
     caa_unquoted_value,
     caa_value_octets,
     parse_caa,
 )
 from app.drivers.dns._cloud_base import (
-    CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
     normalize_fqdn,
 )
+from app.drivers.dns._rows import HeldRow, RowDNSDriverBase
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Linode API v4 base. Pinned here (not configurable) — there is no
@@ -70,16 +67,13 @@ _CAA_TAGS = frozenset({"issue", "issuewild", "iodef"})
 # Linode's per-page maximum is 500; 100 (the API default) keeps responses
 # small while still rarely needing a second round trip for typical zones.
 _PER_PAGE = 100
+# The provider's maximum, for the lookup before every record write.
+_ROWS_PER_PAGE = 500
 
 # Linode encodes "use the zone default TTL" as ttl_sec == 0. We surface
 # that as ``ttl=None`` on the neutral RecordData so it round-trips as
 # "let the provider decide" rather than a literal 0-second TTL.
 _TTL_DEFAULT = 0
-
-# Record types carried as the neutral RecordData.priority that Linode also
-# disambiguates by priority within a name+type set (MX preference, SRV
-# priority). Used to decide whether priority participates in RRset matching.
-_PRIORITY_TYPES = frozenset({"MX", "SRV"})
 
 
 def _is_not_found(response: Any) -> bool:
@@ -103,10 +97,11 @@ class LinodeDomainNotFound(CloudDNSError):
     catch :class:`CloudDNSError` still see it)."""
 
 
-class LinodeDNSDriver(CloudDNSDriverBase):
+class LinodeDNSDriver(RowDNSDriverBase):
     """Agentless driver for Linode-hosted (DNS Manager) authoritative zones."""
 
     name = "linode"
+    provider_ns_suffix = ".linode.com"
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
 
@@ -267,27 +262,27 @@ class LinodeDNSDriver(CloudDNSDriverBase):
                 )
                 body = self._unwrap(resp)
                 for rec in body.get("data") or []:
-                    raw_ttl = rec.get("ttl_sec")
-                    ttl = None if raw_ttl in (None, _TTL_DEFAULT) else raw_ttl
-                    is_srv = str(rec["type"]).upper() == "SRV"
-                    records.append(
-                        RecordData(
-                            name=self._relativize(rec.get("name") or "", zone_fqdn),
-                            record_type=rec["type"],
-                            value=self._read_value(rec),
-                            ttl=ttl,
-                            priority=rec.get("priority"),
-                            # SRV weight/port are their own Linode fields
-                            # (#1526); other types don't carry them.
-                            weight=rec.get("weight") if is_srv else None,
-                            port=rec.get("port") if is_srv else None,
-                        )
-                    )
+                    records.append(self._row_record(rec, zone_fqdn))
                 total_pages = int(body.get("pages") or 1)
                 if page >= total_pages:
                     break
                 page += 1
         return records
+
+    def _row_record(self, row: dict[str, Any], zone_fqdn: str) -> RecordData:
+        raw_ttl = row.get("ttl_sec")
+        is_srv = str(row["type"]).upper() == "SRV"
+        return RecordData(
+            name=self._relativize(row.get("name") or "", zone_fqdn),
+            record_type=row["type"],
+            value=self._read_value(row),
+            ttl=None if raw_ttl in (None, _TTL_DEFAULT) else raw_ttl,
+            priority=row.get("priority"),
+            # SRV weight/port are their own Linode fields (#1526); other
+            # types don't carry them.
+            weight=row.get("weight") if is_srv else None,
+            port=row.get("port") if is_srv else None,
+        )
 
     @staticmethod
     def _read_value(rec: dict[str, Any]) -> str:
@@ -358,114 +353,58 @@ class LinodeDNSDriver(CloudDNSDriverBase):
                 payload["port"] = rec.port
         return payload
 
-    async def _find_record_id(
-        self,
-        client: httpx.AsyncClient,
-        domain_id: int,
-        name: str,
-        record_type: str,
-        target: str | None = None,
-        priority: int | None = None,
-    ) -> int | None:
-        """Return the Linode record id matching name+type+target, or ``None``.
-
-        SpatiumDDI keys DNS records per value and supports round-robin
-        (multiple A/AAAA at one hostname) and multiple MX/NS/TXT. So when
-        ``target`` is given we must match the *specific* value being changed
-        — matching on name+type alone returns the first row of a
-        multi-value RRset and would update/delete the wrong value
-        (issue #331).
-
-        Linode offers no server-side ``content`` filter, so we narrow with
-        ``X-Filter`` on name+type and then verify the match client-side over
-        the returned list (``priority`` too for MX/SRV).
-        """
-        x_filter: dict[str, Any] = {"type": record_type, "name": name}
-        results: list[dict[str, Any]] = []
+    async def _list_rows(
+        self, client: httpx.AsyncClient, zone_ref: int, name: str, rtype: str
+    ) -> list[dict[str, Any]]:
+        # Narrowed by type only: the name is compared here, in any case.
+        rows: list[dict[str, Any]] = []
         page = 1
         while True:
             resp = await client.get(
-                f"/domains/{domain_id}/records",
-                params={"page_size": _PER_PAGE, "page": page},
-                headers={"X-Filter": json.dumps(x_filter)},
+                f"/domains/{zone_ref}/records",
+                params={"page_size": _ROWS_PER_PAGE, "page": page},
+                headers={"X-Filter": json.dumps({"type": rtype})},
             )
             body = self._unwrap(resp)
-            results.extend(body.get("data") or [])
-            total_pages = int(body.get("pages") or 1)
-            if page >= total_pages:
-                break
+            rows.extend(body.get("data") or [])
+            if page >= int(body.get("pages") or 1):
+                return rows
             page += 1
-        if not results:
-            return None
-        # Name+type-only lookup (target unknown): keep legacy first-match.
-        if target is None:
-            return int(results[0]["id"])
-        # Value-keyed lookup: pick the row whose target (and priority for
-        # MX/SRV) actually matches.
-        match_priority = priority is not None and record_type in _PRIORITY_TYPES
-        is_caa = record_type.upper() == "CAA"
-        for rec in results:
-            if is_caa:
-                # One record however it is spelled: split tag/target, or a
-                # whole value in ``target`` from a release before #2959.
-                if caa_key(self._read_value(rec)) != caa_key(target):
-                    continue
-            elif rec.get("target") != target:
-                continue
-            if match_priority and rec.get("priority") != priority:
-                continue
-            return int(rec["id"])
-        return None
+
+    def _row_is_stale(self, row: HeldRow, want: RecordData, own: bool) -> bool:
+        if not own:
+            return False
+        if want.record_type.upper() == "CAA" and not row.raw.get("tag"):
+            return True
+        return row.raw.get("ttl_sec") != (_TTL_DEFAULT if want.ttl is None else want.ttl)
+
+    async def _create_row(
+        self,
+        client: httpx.AsyncClient,
+        zone_ref: int,
+        change: RecordChange,
+        held: list[HeldRow],
+    ) -> None:
+        payload = self._record_payload(change, normalize_fqdn(change.zone_name))
+        resp = await client.post(f"/domains/{zone_ref}/records", json=payload)
+        self._unwrap(resp)
+
+    async def _replace_row(
+        self, client: httpx.AsyncClient, zone_ref: int, change: RecordChange, row: HeldRow
+    ) -> None:
+        payload = self._record_payload(change, normalize_fqdn(change.zone_name))
+        resp = await client.put(f"/domains/{zone_ref}/records/{row.raw['id']}", json=payload)
+        self._unwrap(resp)
+
+    async def _delete_row(self, client: httpx.AsyncClient, zone_ref: int, row: HeldRow) -> None:
+        resp = await client.delete(f"/domains/{zone_ref}/records/{row.raw['id']}")
+        self._unwrap(resp)
 
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)
-        zone_fqdn = normalize_fqdn(change.zone_name)
-        payload = self._record_payload(change, zone_fqdn)
         async with self._client(token) as client:
-            domain_id = await self._resolve_domain_id(client, zone_fqdn)
-
-            if change.op == "create":
-                resp = await client.post(f"/domains/{domain_id}/records", json=payload)
-                self._unwrap(resp)
-                return
-
-            if change.op == "update":
-                rid = await self._find_record_id(
-                    client,
-                    domain_id,
-                    payload["name"],
-                    change.record.record_type,
-                    target=change.record.value,
-                    priority=change.record.priority,
-                )
-                if rid is None:
-                    # No existing row to update — treat as create so the
-                    # desired state still lands (mirrors the windows_dns +
-                    # _cloud_base "update is create on miss" contract).
-                    resp = await client.post(f"/domains/{domain_id}/records", json=payload)
-                    self._unwrap(resp)
-                    return
-                resp = await client.put(f"/domains/{domain_id}/records/{rid}", json=payload)
-                self._unwrap(resp)
-                return
-
-            if change.op == "delete":
-                rid = await self._find_record_id(
-                    client,
-                    domain_id,
-                    payload["name"],
-                    change.record.record_type,
-                    target=change.record.value,
-                    priority=change.record.priority,
-                )
-                if rid is None:
-                    # Idempotent delete — nothing to remove.
-                    return
-                resp = await client.delete(f"/domains/{domain_id}/records/{rid}")
-                self._unwrap(resp)
-                return
-
-            raise CloudDNSError(f"Linode: unsupported record op {change.op!r}")
+            domain_id = await self._resolve_domain_id(client, normalize_fqdn(change.zone_name))
+            await self._apply_rows(client, domain_id, change)
 
     # ── Zone writes ─────────────────────────────────────────────────────
     async def _apply_zone(
