@@ -120,8 +120,31 @@ def _nodes_unreadable(world: Cluster) -> None:  # noqa: F811
     world.fails = "GET /api/v1/nodes"
 
 
+def _a_node_joining(world: Cluster) -> None:  # noqa: F811
+    """A second node that is up, before the control plane counts it."""
+    world.arrives(GONE[0])
+
+
+def _primary_on_another_node(world: Cluster) -> None:  # noqa: F811
+    """The one Node left is not the one the primary's pod names."""
+    world.pods()[1]["spec"]["nodeName"] = GONE[0]
+
+
+def _no_primary_pod(world: Cluster) -> None:  # noqa: F811
+    del world.objects[f"{NS}/pods/{_name(1)}"]
+
+
 @pytest.mark.parametrize(
-    "change", [_a_second_node, _primary_not_ready, _switchover, _nodes_unreadable]
+    "change",
+    [
+        _a_second_node,
+        _a_node_joining,
+        _primary_not_ready,
+        _primary_on_another_node,
+        _no_primary_pod,
+        _switchover,
+        _nodes_unreadable,
+    ],
 )
 def test_nothing_is_dropped_on_a_doubt(
     world: Cluster, monkeypatch: pytest.MonkeyPatch, change: Any  # noqa: F811
@@ -147,3 +170,16 @@ def test_only_down_to_one_and_never_under_a_hold(
     _stuck(world, monkeypatch, instances=3)
     scale = _seed_tick(world, **kw)
     assert scale.deferred and world.objects[CLUSTER]["spec"]["instances"] == 3
+
+
+def test_a_required_standby_that_no_node_can_run_is_taken_off(
+    world: Cluster, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """CloudNativePG refuses one instance beside ``synchronous.number: 1``."""
+    _stuck(world, monkeypatch, instances=2)
+    world.objects[CLUSTER]["spec"]["postgresql"] = {
+        "synchronous": {"method": "any", "number": 1, "dataDurability": "required"}
+    }
+    assert _seed_tick(world).scaled
+    spec = world.objects[CLUSTER]["spec"]
+    assert spec["instances"] == 1 and spec["postgresql"]["synchronous"] is None

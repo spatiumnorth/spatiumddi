@@ -248,6 +248,55 @@ async def test_a_restore_on_the_same_cluster_changes_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_second_restore_keeps_an_eviction_the_seed_has_not_confirmed(
+    cluster: _Cluster, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dump = await _archive(cluster, tmp_path)
+    await _rebuild(cluster, "node1")
+    _nodes(monkeypatch, "node1")
+    await _restore(cluster, monkeypatch, dump)
+
+    await _restore(cluster, monkeypatch, dump)
+
+    assert await _roles(cluster) == {"node1": "primary", "node2": None, "node3": None}
+    answer = await _size(cluster, client, "node1")
+    assert sorted(answer["demote_evict_node_names"]) == ["node2", "node3"]
+    assert answer["replace_node_names"] == []
+    await _evicted(cluster, client, "node2", "node3")
+    assert {(r.hostname, r.cluster_join_state) for r in await _rows(cluster)} == {
+        ("node1", None),
+        ("node2", "left"),
+        ("node3", "left"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_onto_another_formed_cluster_nothing_is_evicted(
+    cluster: _Cluster, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Three new nodes that already are a control plane: its own rows are the
+    members, and the archive's are not handed to its seed."""
+    dump = await _archive(cluster, tmp_path)
+    await cluster.db.execute(delete(Appliance))
+    await cluster.db.commit()
+    await cluster.add("new1", cluster_role="primary")
+    for hostname in ("new2", "new3"):
+        await cluster.add(hostname, cluster_role="member", cluster_join_state="ready")
+    await cluster.db.commit()
+    _nodes(monkeypatch, "new1", "new2", "new3")
+
+    await _restore(cluster, monkeypatch, dump)
+
+    roles = await _roles(cluster)
+    assert {name: role for name, role in roles.items() if role} == {
+        "new1": "primary",
+        "new2": "member",
+        "new3": "member",
+    }
+    assert not [r for r in await _rows(cluster) if r.evict_requested]
+
+
+@pytest.mark.asyncio
 async def test_restoring_again_repairs_an_install_already_left_with_a_dead_seed(
     cluster: _Cluster, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
