@@ -713,3 +713,72 @@ async def test_an_old_waiting_op_behind_an_applied_one_is_not_replayed(
 
     assert provider.at("shop") == []
     await _settled(site)
+
+
+# ── An edit that still waits when its record is deleted ─────────────────
+
+
+@pytest.mark.parametrize("delete_while_down", [False, True])
+async def test_nothing_comes_back_after_a_delete(
+    rig: tuple[Site, Zone], delete_while_down: bool
+) -> None:
+    """The delete lands at once, or waits too and the edit falls due first."""
+    site, provider = rig
+    www = await site.add("www", "192.0.2.10")
+    provider.down = True
+    await site.edit(www, "192.0.2.20")
+    provider.down = delete_while_down
+    await site.delete(www)
+    if delete_while_down:
+        ops = await site.ops()
+        ops[-1].next_attempt_at = datetime.now(UTC) + timedelta(hours=2)
+        await site.db.commit()
+        provider.down = False
+        await apply_pending_agentless_ops(site.db, now=datetime.now(UTC) + timedelta(hours=1))
+        await site.db.commit()
+        assert provider.at("www") == []
+    else:
+        assert provider.at("www") == []
+    await apply_pending_agentless_ops(site.db, now=datetime.now(UTC) + timedelta(hours=3))
+    await site.db.commit()
+
+    assert provider.at("www") == []
+    await _settled(site)
+
+
+async def test_delete_made_while_the_edit_is_on_the_wire(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other order: the delete commits and lands after the retry has read
+    the zone and before its write arrives."""
+    provider = Zone()
+    _install(monkeypatch, "cloudflare", provider)
+    site = await _site(db_session, "cloudflare")
+    www = await site.add("www", "192.0.2.10")
+    provider.down = True
+    await site.edit(www, "192.0.2.20")
+    provider.down = False
+
+    original = CloudflareDNSDriver.apply_record_change
+    raced = False
+
+    async def racing(self: Any, server: Any, change: Any) -> None:
+        nonlocal raced
+        if not raced:
+            raced = True
+            async with AsyncSession(site.db.bind, expire_on_commit=False) as other:
+                record = await other.get(DNSRecord, www.id)
+                zone = await other.get(DNSZone, site.zone.id)
+                assert record is not None and zone is not None
+                await enqueue_record_op(other, zone, "delete", record_op_payload(record))
+                await other.delete(record)
+                await other.commit()
+            assert provider.at("www") == []
+        await original(self, server, change)
+
+    monkeypatch.setattr(CloudflareDNSDriver, "apply_record_change", racing)
+    await site.sweep(passes=1)
+    await site.sweep()
+
+    assert provider.at("www") == []
+    await _settled(site)
