@@ -274,7 +274,13 @@ async def _plan_with_item(
         stage=stage,
         blockers=[],
         last_parity=(
-            {"status": "ok", "difference_count": 0, "in_sync": 1, "is_parity": True}
+            {
+                "status": "ok",
+                "difference_count": 0,
+                "in_sync": 1,
+                "is_parity": True,
+                "server_options_compared": True,
+            }
             if parity_ok
             else None
         ),

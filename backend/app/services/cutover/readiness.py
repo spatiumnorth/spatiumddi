@@ -177,6 +177,22 @@ def _parity_blockers(item: CutoverItem) -> list[Blocker]:
             )
         ]
 
+    # #6987 — an "in parity" from a check that read the scope options only must
+    # not let the switch through. A switch already made is not held back by it.
+    if (
+        item.kind == "dhcp_scope"
+        and not last.get("server_options_compared")
+        and not _is_cut_over(item)
+    ):
+        return [
+            Blocker(
+                BLOCKER_PARITY_NOT_VERIFIED,
+                "block",
+                "The last parity check did not compare the options set for the whole "
+                "Windows server (Server Options), such as DNS servers. Run it again.",
+            )
+        ]
+
     count = int(last.get("difference_count") or 0)
     if count:
         return [

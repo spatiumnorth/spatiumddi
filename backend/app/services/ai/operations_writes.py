@@ -2406,6 +2406,7 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
     from app.services.dhcp_import import (  # noqa: PLC0415
         WindowsDHCPImportError,
         detect_conflicts,
+        leave_out_server_options,
         parse_windows_dhcp_server,
     )
 
@@ -2428,6 +2429,9 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
         target_group_id=args.target_group_id,
         ipam_space_id=args.ipam_space_id,
     )
+    preview.warnings.extend(
+        await leave_out_server_options(db, preview, target_group_id=args.target_group_id)
+    )
     return preview
 
 
@@ -2438,6 +2442,8 @@ def _dhcp_preview_text(preview: Any) -> str:
         # #6197 — this path never enables them: Windows is still serving.
         "New scopes are imported disabled; an operator enables each one once the "
         "source server has stopped answering for it, or uses the guided Windows cutover."
+        # #6987 — what the pull could not read or did not copy is said here too.
+        + "".join(f" {warning}" for warning in preview.warnings)
     )
 
 

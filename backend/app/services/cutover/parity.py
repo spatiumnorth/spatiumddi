@@ -55,7 +55,9 @@ from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPStaticAssignmen
 from app.models.dns import DNSRecord, DNSServer, DNSZone
 from app.models.ipam import Subnet
 from app.services.cutover.canonical import ParityDifference, ParityReport
-from app.services.dhcp.option_validation import canonical_domain_options
+from app.services.dhcp.config_bundle import _with_v4_domain_name
+from app.services.dhcp.option_spelling import group_drivers
+from app.services.dhcp.option_validation import canonical_domain_options, option_key_code
 from app.services.dhcp_import.options import normalise_mac
 from app.services.dns.pull_from_server import _key, targets_are_relative
 
@@ -632,8 +634,15 @@ def _diff_dhcp_options(
     source: dict[str, Any],
     scope: DHCPScope,
     windows_only_class: str,
+    from_server: frozenset[str] = frozenset(),
+    served: dict[str, Any] | None = None,
 ) -> None:
-    """Compare scope options by canonical name.
+    """Compare the options a client gets, by canonical name.
+
+    ``source["options"]`` holds the Windows scope's own options over the
+    server's; ``from_server`` names those only the server sets (#6987).
+    ``served`` is what our side hands out, where that is more than the scope's
+    own options.
 
     ``domain-name`` / ``domain-search`` are compared in their DNS form on both
     sides (#2924): the importer stores them that way, while Windows reports
@@ -641,8 +650,20 @@ def _diff_dhcp_options(
     same configuration rather than a ``value_mismatch``. The values shown stay
     as each side has them.
     """
-    wire_raw = source.get("options") or {}
-    ours_raw = scope.options or {}
+    wire_raw = dict(source.get("options") or {})
+    ours_raw = (scope.options or {}) if served is None else served
+    # A raw option is ``opt-NN`` as Windows reports it and ``code:NN`` once
+    # imported for Kea: the same option, so compare it under our spelling.
+    for key in list(wire_raw):
+        code = option_key_code(key) if key.startswith("opt-") else None
+        if code is not None and f"code:{code}" in ours_raw:
+            wire_raw[f"code:{code}"] = wire_raw.pop(key)
+            if key in from_server:
+                from_server = from_server | {f"code:{code}"}
+
+    def _kind(key: str) -> str:
+        return "server option" if key in from_server else "scope option"
+
     wire = {str(k): normalise_option_value(v) for k, v in wire_raw.items()}
     ours = {str(k): normalise_option_value(v) for k, v in ours_raw.items()}
     wire_cmp = {
@@ -660,7 +681,7 @@ def _diff_dhcp_options(
             ParityDifference(
                 classification="value_mismatch",
                 name=key,
-                detail=f"Scope option {key!r} differs between Windows and SpatiumDDI.",
+                detail=f"{_kind(key).capitalize()} {key!r} differs between Windows and SpatiumDDI.",
                 source_value=wire[key],
                 target_value=ours[key],
             )
@@ -671,7 +692,7 @@ def _diff_dhcp_options(
                 classification=windows_only_class,  # type: ignore[arg-type]
                 name=key,
                 detail=(
-                    f"Windows hands out scope option {key!r}; this scope does not. "
+                    f"Windows hands out {_kind(key)} {key!r}; this scope does not. "
                     "Clients stop receiving it at cutover."
                 ),
                 source_value=wire[key],
@@ -728,7 +749,8 @@ async def compute_dhcp_parity(
     """Diff ``scope`` against the live Windows scope it was imported from.
 
     Compares lease time, activation posture, the pool set, reservations, and
-    scope options. Like the DNS side, a source-side failure comes back as
+    the options of the scope, the Windows server's own ones included (#6987).
+    Like the DNS side, a source-side failure comes back as
     ``status="error"``; a scope the source server does not have comes back as
     ``status="unmatched"``.
     """
@@ -803,6 +825,35 @@ async def compute_dhcp_parity(
 
     windows_only_class = "drifted_since_import" if scope.import_source else "never_imported"
 
+    server_read: dict[str, Any] = {"ok": True, "error": None, "options": {}}
+    if hasattr(driver, "get_server_options"):
+        server_read = await driver.get_server_options(source_server)
+    if server_read["ok"]:
+        report.server_options_compared = True
+    else:
+        # Not "in parity" without them: the server may give every scope its DNS
+        # servers, and nothing below would show that they are missing here.
+        report.status = "unverified"
+        report.error = (
+            "The options set for the whole Windows server (Server Options) could not be "
+            f"read: {server_read['error']}"
+        )
+    own = source.get("options") or {}
+    from_server = frozenset(set(server_read["options"]) - set(own))
+    source = {**source, "options": {**server_read["options"], **own}}
+    report.warnings.append(
+        "Options set in Windows DHCP policies, on reservations, or for a vendor or user "
+        "class are not read, so they were not compared."
+    )
+
+    # What Kea serves beside the scope's own options: option 15 from the subnet's
+    # domain name (#5895). It counts when Windows hands one out.
+    ours = dict(scope.options or {})
+    if "domain-name" in source["options"] and await group_drivers(db, scope.group_id) != {
+        "windows_dhcp"
+    }:
+        ours = _with_v4_domain_name(ours, subnet, address_family="ipv4")
+
     source_lease = int(source.get("lease_time") or 0)
     if source_lease == int(scope.lease_time):
         report.in_sync += 1
@@ -827,7 +878,14 @@ async def compute_dhcp_parity(
     _diff_dhcp_reservations(
         report, source=source, statics=statics, windows_only_class=windows_only_class
     )
-    _diff_dhcp_options(report, source=source, scope=scope, windows_only_class=windows_only_class)
+    _diff_dhcp_options(
+        report,
+        source=source,
+        scope=scope,
+        windows_only_class=windows_only_class,
+        from_server=from_server,
+        served=ours,
+    )
 
     logger.info(
         "cutover.parity.dhcp",

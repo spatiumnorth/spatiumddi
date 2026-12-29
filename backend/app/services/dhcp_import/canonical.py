@@ -26,6 +26,10 @@ from typing import Any, Literal
 # sync with the values the migration writes into ``import_source``.
 ImportSource = Literal["kea", "windows_dhcp", "isc_dhcp"]
 
+# Starts a scope's preview line that names the options it gets from the source
+# server's own options (#6987).
+SERVER_OPTIONS_NOTE = "From the server's own options, not set on this scope: "
+
 # The longest lease a scope can hold (its columns are int4).
 MAX_LEASE_SECONDS = 2**31 - 1
 
@@ -149,6 +153,9 @@ class ImportedScope:
     skipped_options: dict[str, Any] = field(default_factory=dict)
     ha_info: str | None = None
     parse_warnings: list[str] = field(default_factory=list)
+    # The names in ``options`` that come from the source server's own options,
+    # not from the scope (Windows Server Options, #6987).
+    server_options: list[str] = field(default_factory=list)
 
 
 @dataclass
