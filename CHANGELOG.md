@@ -223,21 +223,16 @@ Appliance:
   not finish in that state. Ask us before you upgrade such an
   install (#6269, #6516).
 
-### Added
-
-- **Release notes carry a screenshot for each new UI feature
-  (#5623).** A changelog bullet cites a route from
-  `scripts/screenshots/routes.mjs` with an indented `Screenshot: <id>`
-  line (or `Screenshot: none — <why>`); `make release-screenshots
-  VERSION=X` captures the routes a release names from a seeded demo
-  stack into `docs/assets/screenshots/releases/X/`, the release body
-  shows each as an image, and CI asks for the line on any PR that
-  changes the UI and adds an `### Added` entry. A route can click
-  through tabs and dialogs and shows only the feature, cropped or
-  boxed in red; 1.1.0's set is captured from a seeded demo stack.
-  <!-- screenshot: none — tooling -->
-
 ### Changed
+
+- The Kubernetes guide has an "Upgrading to 1.1.0 on Helm" section:
+  the chart's new api / worker / frontend PodDisruptionBudgets can
+  carry the same names as ones an operator made by hand (delete those,
+  or set `<component>.podDisruptionBudget.enabled: false`), and the
+  first rollout to 1.1.0 still stops each old DNS agent at once, since
+  the `preStop` arrives with the new pod spec (hold the agent
+  StatefulSets with a `partition` and release them one at a time)
+  (#5945).
 
 - **Palo Alto: the API key and password are no longer part of a request address.** The key goes in the `X-PAN-KEY` header only (documented for the XML API from PAN-OS 9.1), and Test Connection sends the user name and password in the request body when it makes a key. An answer of the firewall that is quoted in an error is masked like other integration errors. The API, worker and beat log only warnings and errors of the HTTP client, at every `LOG_LEVEL`, and log views and bundles mask `key=` and `token=` values in request addresses.
 
