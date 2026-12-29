@@ -76,7 +76,7 @@ class KeyState:
     seen: Any
     #: Claimed ops, oldest first.
     claimed: list[uuid.UUID]
-    #: Older ``pending`` ops this send covers, not claimed by it.
+    #: ``pending`` ops this send covers, not claimed by it.
     covered: list[uuid.UUID] = field(default_factory=list)
     #: True when the claimed ops share one job (the name was brought up to date).
     merged: bool = False
@@ -309,12 +309,14 @@ async def plan_dispatch(bind: Any, server: DNSServer, rows: Sequence[DNSRecordOp
             wanted: dict[str, set[tuple[str, str]]] = {}
             for zone_name, name, rtype in usable:
                 wanted.setdefault(zone_name, set()).add((name, rtype))
+            # The queue before the zone: an op seen here is in what is read
+            # next, so a send of that covers it.
+            history = await _history(s, server.id, list(usable)) if usable else {}
             current: dict[tuple[str, str, str], dict[str, Any]] = {}
             for zone_name, keys in wanted.items():
                 zone = zones[zone_name]
                 for (name, rtype), members in (await resolve_rrsets(s, zone, keys)).items():
                     current[(zone_name, name, rtype)] = _rrset_payload(members, zone.ttl)
-            history = await _history(s, server.id, list(usable)) if usable else {}
 
         for key, ops in usable.items():
             zone = zones[key[0]]
@@ -331,7 +333,7 @@ async def plan_dispatch(bind: Any, server: DNSServer, rows: Sequence[DNSRecordOp
                 h
                 for h in past
                 if h.id in claimed
-                or h.state in ("pending", "in_flight")
+                or h.state in record_ops.QUEUED_OP_STATES
                 or (h.state in ("failed", "superseded") and (last is None or _after(h, last)))
             ]
             older = [h for h in open_ops if h.id not in claimed and _after(newest, h)]
@@ -342,6 +344,12 @@ async def plan_dispatch(bind: Any, server: DNSServer, rows: Sequence[DNSRecordOp
                 # Several waiting changes of one name are one write.
                 or (waited and len(ops) > 1)
                 or (last is not None and any(_after(last, op) for op in ops))
+                # A per-value write does not take away what an edit replaced.
+                or (
+                    waited
+                    and server.driver in _UPSERT_BY_VALUE
+                    and (newest.record or {}).get("replaces")
+                )
                 # Out of date: it had to wait, or a newer op exists.
                 or ((waited or newer) and _contradicts(newest, payload))
             ):
@@ -368,7 +376,9 @@ async def plan_dispatch(bind: Any, server: DNSServer, rows: Sequence[DNSRecordOp
                     taken.add(_loose(key[2], m))
                     stale.append(m)
 
-            state.covered = [h.id for h in older if h.state == "pending"]
+            # What is sent is what SpatiumDDI holds now, so it covers every op
+            # of the name still waiting, the ones beyond this pass included.
+            state.covered = [h.id for h in past if h.state == "pending" and h.id not in claimed]
             state.merged = True
             job = Job(
                 op_ids=claimed,

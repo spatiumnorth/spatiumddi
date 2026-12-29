@@ -54,6 +54,7 @@ class Zone:
     """The provider's records: ``(name, type, value)`` rows."""
 
     def __init__(self) -> None:
+        self.exists = True
         self.rows: list[dict[str, Any]] = []
         self.ids = itertools.count(1)
         self.down = False
@@ -63,6 +64,8 @@ class Zone:
     def check(self) -> None:
         if self.down:
             raise RuntimeError("provider unreachable")
+        if not self.exists:
+            raise RuntimeError("no such zone")
 
     def add(self, name: str, rtype: str, value: str, ttl: Any = 300) -> None:
         self.rows.append(

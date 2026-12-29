@@ -52,7 +52,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import is_agentless
@@ -98,8 +98,22 @@ def _dynamic_zones_query(group_id: uuid.UUID) -> Any:
 async def resync_after_reenable(db: AsyncSession, server: DNSServer) -> int:
     """The #2281 re-render for a server being enabled again; see the module
     docstring for why it may wait for the server's ingest reports. Returns
-    the number of queued record ops retired."""
+    the number of queued record ops retired.
+
+    An agentless server has no bundle: what it is owed is queued for it
+    (``agentless_held``) and the retry sweep sends it, so nothing is retired
+    and nothing is sent in this request. Its outstanding zones are made due
+    now, ahead of the changes waiting in them (#7084)."""
     if is_agentless(server.driver):
+        await db.execute(
+            update(DNSZone)
+            .where(
+                DNSZone.group_id == server.group_id,
+                DNSZone.agentless_create_due_at.is_not(None),
+            )
+            .values(agentless_create_due_at=datetime.now(UTC))
+            .execution_options(synchronize_session=False)
+        )
         return 0
     retired = await retire_queued_ops(db, server)
     has_dynamic = (

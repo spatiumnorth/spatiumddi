@@ -172,6 +172,7 @@ from app.services.appliance.tls import certificate_store_location
 from app.services.approvals.gate import gate_or_execute
 from app.services.audit_chain import lock_audit_chain
 from app.services.dns import (
+    agentless_held,
     dnssec_policy_support,
     dnssec_signers,
     option_support,
@@ -255,6 +256,7 @@ from app.services.dns.record_ops import (
     queued_op_counts,
     record_op_payload,
     refused_zone_changes,
+    resolve_primary_server,
     zone_not_on_server_message,
 )
 from app.services.dns.resolver_presets import (
@@ -2654,6 +2656,8 @@ def _agentless_op_warning(op: Any) -> str | None:
     error = getattr(op, "last_error", None)
     if not error:
         return None
+    if agentless_held.is_held_message(error):
+        return error
     if op.state == "failed":
         return f"DNS provider rejected this change and retries are exhausted: {error}"
     return f"DNS provider did not accept this change yet; it is scheduled for retry: {error}"
@@ -4434,6 +4438,9 @@ async def _sync_single_server(
 
     existing_res = await db.execute(select(DNSZone.name).where(DNSZone.group_id == group_id))
     existing_names = {str(n).rstrip(".") for n in existing_res.scalars().all()}
+    # #7084 — a zone deleted while the server was off, whose delete has not
+    # been sent yet, is not a new zone to import back.
+    existing_names |= await agentless_held.zones_owed_a_delete(db, server.id)
     new_zones = sorted({n for n in zones_on_server if n not in existing_names})
 
     # 2. Auto-import server→DB.
@@ -8077,7 +8084,9 @@ async def get_server_pending_ops(
             zone_name=op.zone_name,
             op=op.op,
             state=op.state,
-            record=dict(op.record or {}),
+            # A held zone delete carries the zone's records (#7084): the
+            # sender's input, far too long for a list row.
+            record={k: v for k, v in (op.record or {}).items() if k != "managed"},
             target_serial=op.target_serial,
             attempts=op.attempts,
             last_error=op.last_error,
@@ -11125,11 +11134,11 @@ async def _push_zone_to_agentless_servers(
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
     # create into the TARGET and a delete into the SOURCE, and the row can
     # only be in one of them at a time.
+    target_group_id = group_id if group_id is not None else zone.group_id
     servers_res = await db.execute(
         select(DNSServer).where(
-            DNSServer.group_id == (group_id if group_id is not None else zone.group_id),
+            DNSServer.group_id == target_group_id,
             DNSServer.credentials_encrypted.isnot(None),
-            DNSServer.is_enabled.is_(True),
         )
     )
     # ``skip_server_ids``: servers the caller has decided not to drive (the
@@ -11151,12 +11160,14 @@ async def _push_zone_to_agentless_servers(
             kept_notes.extend(shared.notes)
         for note in shared.notes:
             logger.warning("dns.zone.delete_kept_shared_provider_copy", zone=zone.name, note=note)
-    targets = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
-    if not targets:
+    reachable = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
+    if not reachable:
         return []
+    targets = [s for s in reachable if agentless_held.held_reason(s) is None]
+    held = [s for s in reachable if agentless_held.held_reason(s) is not None]
     # #6170 — refused here with a 422; the driver refuses it again for the
     # paths that do not come through this function.
-    if op == "create" and any(s.driver == "windows_dns" for s in targets):
+    if op == "create" and any(s.driver == "windows_dns" for s in reachable):
         refusal = zone_type_refusal(zone.zone_type)
         if refusal:
             raise HTTPException(status_code=422, detail=refusal)
@@ -11173,6 +11184,17 @@ async def _push_zone_to_agentless_servers(
     managed_records: list[RecordData] | None = None
     if op == "delete":
         managed_records = await _managed_zone_records(db, zone)
+
+    # #7084 — a server that is turned off is owed the change. Queued here, in
+    # the caller's transaction, so a push that fails below takes it back.
+    if held and op == "create":
+        await agentless_held.queue_zone_create(db, zone, held)
+    elif held and op == "delete":
+        await agentless_held.queue_zone_delete(
+            db, zone, target_group_id, held, managed_records or []
+        )
+    if not targets:
+        return []
 
     async def _apply(server: DNSServer, driver: Any, this_op: str) -> bool:
         """Apply ``this_op``; True when the server was changed.
@@ -11394,6 +11416,20 @@ def _record_identity(
     return (name, rtype.upper(), value, priority, weight, port)
 
 
+async def _queue_moved_zone_records(db: DB, zone: DNSZone) -> None:
+    """A zone moved to a group whose agentless server is turned off: its records
+    are queued for it, as a change of each would be (#7084)."""
+    primary = await resolve_primary_server(db, zone)
+    if primary is None or agentless_held.held_reason(primary) is None:
+        return
+    records = (
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
+    await enqueue_record_ops_batch(
+        db, zone, [{"op": "create", "record": record_op_payload(r)} for r in records]
+    )
+
+
 async def _push_moved_zone_records(
     db: DB,
     zone: DNSZone,
@@ -11447,6 +11483,7 @@ async def _push_moved_zone_records(
     servers = [s for s in res.scalars().all() if is_agentless(s.driver)]
     summary: dict[str, Any] = {"pushed": {}, "unsupported_types": {}}
     if not servers:
+        await _queue_moved_zone_records(db, zone)
         return summary
     live_types = {
         t.upper()

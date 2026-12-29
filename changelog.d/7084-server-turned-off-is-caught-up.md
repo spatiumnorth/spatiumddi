@@ -1,0 +1,15 @@
+### Fixed
+
+- **A DNS server without an agent is brought up to date when it is turned
+  on again (#7084).** A hosted provider, Windows DNS or Technitium API
+  server that was turned off (*Enabled* unticked) lost every record and
+  zone change made meanwhile, and each was answered as a success. They
+  are now kept, shown as waiting on the server's *Sync* tab and in the
+  answer's `provider_warning`, and sent by the retry pass once the server
+  is on. Several changes of one name are sent as one. A zone made
+  meanwhile is created with its records, unless the provider already
+  holds a zone of that name; a zone deleted for good meanwhile is deleted
+  there if SpatiumDDI had put it there. Changes dropped by an older
+  version before the upgrade cannot be recovered: compare them with the
+  zone's *Drift* tab. ACME DNS-01 requests against such a server now time
+  out instead of reporting success.

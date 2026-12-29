@@ -1,0 +1,286 @@
+"""What is owed to an agentless server that is turned off (#7084).
+
+A hosted provider, Windows DNS or Technitium API server has no agent that
+catches up by itself, so whatever it may not be sent is kept in the record-op
+queue and sent by the retry sweep once the server is on again:
+
+* a record change is an ordinary ``pending`` op with :data:`HELD_OFF` as its
+  reason; ``agentless_reconcile`` collapses the changes of one name into one;
+* a zone made meanwhile is marked for creation
+  (``DNSZone.agentless_create_due_at``), with a ``zone_create`` op that says so
+  in the server's Sync list. The op is never claimed: the zone create pass
+  settles it. While it stands, a zone of that name already at the provider is
+  NOT taken as SpatiumDDI's own, so nothing is written into it;
+* a zone deleted meanwhile, which the server holds, is a ``zone_delete`` op.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import structlog
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.drivers._winrm import ps_error_text
+from app.drivers.dns import get_driver
+from app.drivers.dns.base import RecordData
+from app.models.dns import DNSRecordOp, DNSServer, DNSZone
+from app.services.dns import record_ops
+
+logger = structlog.get_logger(__name__)
+
+HELD_OFF = "Not sent: the server is turned off. It is sent when the server is turned on again."
+ZONE_CREATE = "zone_create"
+ZONE_DELETE = "zone_delete"
+ZONE_OPS = (ZONE_CREATE, ZONE_DELETE)
+_UNSENT = ("pending", "in_flight", "failed")
+_RECORD_FIELDS = ("name", "record_type", "value", "ttl", "priority", "weight", "port")
+
+
+def held_reason(server: DNSServer) -> str | None:
+    """Why ``server`` may not be written to now, or None when it may."""
+    return None if server.is_enabled else HELD_OFF
+
+
+def is_held_message(error: str | None) -> bool:
+    return error == HELD_OFF
+
+
+def _zone_op(
+    server: DNSServer, zone: DNSZone, op: str, *, zone_id: uuid.UUID | None, **extra: Any
+) -> DNSRecordOp:
+    return DNSRecordOp(
+        server_id=server.id,
+        zone_id=zone_id,
+        zone_name=zone.name,
+        op=op,
+        record={"name": "@", "type": "ZONE", **extra},
+        state="pending",
+        next_attempt_at=None,
+        last_error=held_reason(server),
+    )
+
+
+async def queue_zone_create(db: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer]) -> None:
+    """``zone`` is to be created on ``servers`` once they may be written to."""
+    await db.flush()
+    delete_marker = delete(DNSRecordOp).where(
+        DNSRecordOp.op == ZONE_CREATE,
+        DNSRecordOp.zone_id == zone.id,
+        DNSRecordOp.server_id.in_([s.id for s in servers]),
+    )
+    await db.execute(delete_marker)
+    for server in servers:
+        db.add(_zone_op(server, zone, ZONE_CREATE, zone_id=zone.id))
+    zone.agentless_create_due_at = datetime.now(UTC) + record_ops.AGENTLESS_DISPATCH_GRACE
+    zone.agentless_create_error = "; ".join(f"{s.name}: the server is turned off" for s in servers)
+    await db.flush()
+    record_ops.note_zone_provision(db, zone.id)
+
+
+async def queue_zone_delete(
+    db: AsyncSession,
+    zone: DNSZone,
+    group_id: uuid.UUID,
+    servers: Sequence[DNSServer],
+    managed_records: Sequence[RecordData],
+) -> None:
+    """``zone`` was deleted while ``servers`` may not be written to. Queued only
+    for a server that holds it: one that was never given the zone is left
+    alone, whatever it has under that name."""
+    await db.flush()
+    created = set(zone.agentless_created_server_ids or [])
+    for server in servers:
+        marker = await db.execute(
+            delete(DNSRecordOp).where(*record_ops.zone_create_owed_where(server.id, zone.name))
+        )
+        # A move's source copy (``group_id`` is not the zone's own any more)
+        # is deleted as it is on a server that is on.
+        never_there = group_id == zone.group_id and (
+            zone.agentless_create_due_at is not None and str(server.id) not in created
+        )
+        if marker.rowcount or never_there:
+            logger.info("dns.zone.held_delete_not_needed", server=str(server.id), zone=zone.name)
+            continue
+        db.add(
+            _zone_op(
+                server,
+                zone,
+                ZONE_DELETE,
+                zone_id=None,
+                group_id=str(group_id),
+                managed=[{f: getattr(r, f) for f in _RECORD_FIELDS} for r in managed_records],
+            )
+        )
+    await db.flush()
+
+
+async def zones_owed_a_delete(db: AsyncSession, server_id: uuid.UUID) -> set[str]:
+    """Names (no trailing dot) of zones whose delete ``server_id`` is still owed."""
+    rows = await db.execute(
+        select(DNSRecordOp.zone_name).where(
+            DNSRecordOp.op == ZONE_DELETE,
+            DNSRecordOp.server_id == server_id,
+            DNSRecordOp.state.in_(_UNSENT),
+        )
+    )
+    return {name.rstrip(".") for name in rows.scalars().all()}
+
+
+async def creates_owed(s: AsyncSession, zone_id: uuid.UUID) -> set[uuid.UUID]:
+    """The servers whose create of the zone was held back and is not done."""
+    rows = await s.execute(
+        select(DNSRecordOp.server_id).where(
+            DNSRecordOp.op == ZONE_CREATE,
+            DNSRecordOp.zone_id == zone_id,
+            DNSRecordOp.state.in_(_UNSENT),
+        )
+    )
+    return set(rows.scalars().all())
+
+
+async def settle_zone_creates(
+    s: AsyncSession, zone_id: uuid.UUID, outcomes: dict[uuid.UUID, str | None]
+) -> None:
+    """Record on the ``zone_create`` ops what the create pass found."""
+    now = datetime.now(UTC)
+    for server_id, error in outcomes.items():
+        values: dict[str, Any] = {"last_error": error, "updated_at": now}
+        if error is None:
+            values.update(state="applied", applied_at=now)
+        await s.execute(
+            update(DNSRecordOp)
+            .where(
+                DNSRecordOp.op == ZONE_CREATE,
+                DNSRecordOp.zone_id == zone_id,
+                DNSRecordOp.server_id == server_id,
+                DNSRecordOp.state.in_(_UNSENT),
+            )
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+
+
+async def send_zone_delete(
+    bind: Any, op_id: uuid.UUID, *, replaced_by: uuid.UUID | None = None
+) -> str | None:
+    """Send one claimed ``zone_delete`` op and record the outcome. Returns the
+    error, or None when nothing is left to do.
+
+    A zone of the name in the group normally means the delete is not wanted any
+    more. ``replaced_by`` is the create pass asking for it on purpose, to empty
+    the name before that new zone is made."""
+    from app.services.dns.zone_move import shared_zone_copy_servers  # noqa: PLC0415
+
+    skip: str | None = None
+    wait = False
+    async with AsyncSession(bind, expire_on_commit=False) as s:
+        row = await s.get(DNSRecordOp, op_id)
+        if row is None:
+            return None
+        server = await s.get(DNSServer, row.server_id)
+        record = row.record or {}
+        group_id = uuid.UUID(record["group_id"])
+        same_name = (
+            (
+                await s.execute(
+                    select(DNSZone).where(
+                        DNSZone.group_id == group_id, DNSZone.name == row.zone_name
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        probe = DNSZone(id=replaced_by or uuid.uuid4(), group_id=group_id, name=row.zone_name)
+        if server is None or server.group_id != group_id:
+            skip = "the server left the zone's group"
+        elif replaced_by is None and any(z.agentless_create_due_at for z in same_name):
+            wait = True  # the create pass deletes the old zone first
+        elif replaced_by is None and same_name:
+            skip = "the group has a zone of this name again"
+        elif server.id in (await shared_zone_copy_servers(s, probe)).keep_ids:
+            skip = "another zone uses the server's copy"
+
+    error: str | None = None
+    if skip is None and not wait and server is not None:
+        try:
+            driver = get_driver(server.driver)
+            kwargs: dict[str, Any] = {}
+            if _takes_managed_records(driver):
+                kwargs["managed_records"] = [RecordData(**m) for m in record.get("managed") or []]
+            await driver.apply_zone_change(server, probe, "delete", **kwargs)
+        except Exception as exc:  # noqa: BLE001 — recorded on the op, retried
+            error = ps_error_text(str(exc), 500) or exc.__class__.__name__
+            logger.warning(
+                "dns.zone.held_delete_failed",
+                server=str(server.id),
+                zone=probe.name,
+                error=error,
+            )
+
+    now = datetime.now(UTC)
+    async with AsyncSession(bind) as s:
+        row = (
+            await s.execute(
+                select(DNSRecordOp)
+                .where(DNSRecordOp.id == op_id, DNSRecordOp.state == "in_flight")
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return error
+        if wait:
+            row.state = "pending"
+            row.next_attempt_at = now + timedelta(minutes=1)
+        elif skip is not None:
+            logger.info("dns.zone.held_delete_skipped", zone=row.zone_name, reason=skip)
+            row.state = "superseded"
+            row.next_attempt_at = None
+            row.last_error = f"Not sent: {skip}."
+        elif error is not None:
+            await record_ops.fail_attempts(s, [(row, error)], now=now)
+        else:
+            await record_ops.mark_ops_applied(s, [row.id], now)
+        await s.commit()
+    return error
+
+
+def _takes_managed_records(driver: Any) -> bool:
+    from app.drivers.dns._cloud_base import CloudDNSDriverBase  # noqa: PLC0415
+
+    return isinstance(driver, CloudDNSDriverBase)
+
+
+async def delete_old_zone_first(
+    bind: Any, server_id: uuid.UUID, zone_id: uuid.UUID, zone_name: str
+) -> str | None:
+    """Before a zone is created on a server: send the delete still owed for an
+    earlier zone of this name, so the new one does not inherit its records.
+    Returns why the create has to wait, or None."""
+    async with AsyncSession(bind, expire_on_commit=False) as s:
+        ids = list(
+            (
+                await s.execute(
+                    select(DNSRecordOp.id).where(
+                        DNSRecordOp.op == ZONE_DELETE,
+                        DNSRecordOp.server_id == server_id,
+                        DNSRecordOp.zone_name == zone_name,
+                        DNSRecordOp.state == "pending",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        claimed = await record_ops._claim(s, ids, now=datetime.now(UTC)) if ids else []
+        await s.commit()
+    for row in claimed:
+        error = await send_zone_delete(bind, row.id, replaced_by=zone_id)
+        if error is not None:
+            return f"the earlier zone of this name could not be deleted: {error}"
+    return None
