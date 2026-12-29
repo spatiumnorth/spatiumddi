@@ -25,6 +25,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core import agent_wake
 from app.core.crypto import encrypt_dict
 from app.core.security import create_access_token
 from app.db import get_db
@@ -1899,3 +1900,126 @@ async def test_dhcp_second_switch_of_a_scope_is_refused_while_one_runs(
     assert res.status_code == 409, res.text
     assert "still running" in res.json()["detail"]
     assert switch.windows.state_calls == []
+
+
+async def test_dhcp_way_back_wakes_the_agents_before_windows_is_asked(
+    switch: _Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kea must hear that its scope is off before Windows starts answering."""
+    assert (await switch.post("cutover", force=True)).status_code == 200
+    order: list[str] = []
+
+    async def _publish(*channels: str) -> None:
+        order.extend(c for c in channels if "dhcp" in c)
+
+    monkeypatch.setattr(agent_wake, "publish_wake", _publish)
+    real = switch.windows.set_scope_state
+
+    async def _asked(*args: Any, **kwargs: Any) -> None:
+        order.append("windows")
+        await real(*args, **kwargs)
+
+    monkeypatch.setattr(switch.windows, "set_scope_state", _asked)
+    assert (await switch.post("rollback")).status_code == 200
+    assert len(order) == 2 and order[1] == "windows", order
+
+
+@pytest.mark.parametrize(
+    ("windows_left_on", "says"),
+    [
+        (False, "the subnet may have no active DHCP server"),
+        (True, "only if it is inactive activate the scope in SpatiumDDI"),
+    ],
+)
+async def test_dhcp_way_back_with_both_off_and_windows_unreadable_says_so(
+    switch: _Switch, windows_left_on: bool, says: str
+) -> None:
+    """After an interrupted way back: SpatiumDDI is off and Windows unknown."""
+    assert (await switch.post("cutover", force=True)).status_code == 200
+    async with switch.sessions() as other:
+        scope = await other.get(DHCPScope, switch.scope_id)
+        assert scope is not None
+        scope.is_active = False
+        await other.commit()
+    switch.windows.active = windows_left_on
+    switch.windows.refuse = ConnectionError()
+    switch.windows.away = True
+
+    res = await switch.post("rollback")
+    assert res.status_code == 502, res.text
+    assert says in res.json()["detail"]
+    assert await switch.managed_active() is False
+
+
+async def test_dhcp_recording_refused_while_windows_is_on_again_says_both(
+    switch: _Switch,
+) -> None:
+    async with switch.sessions() as other:
+        scope = await other.get(DHCPScope, switch.scope_id)
+        assert scope is not None
+        scope.is_active = True
+        await other.commit()
+    switch.windows.active = False
+
+    async def _switched_on_then_refused(*_a: Any, **_kw: Any) -> None:
+        switch.windows.active = True
+        raise RuntimeError(_DENIED)
+
+    switch.windows.set_scope_state = _switched_on_then_refused  # type: ignore[method-assign]
+    res = await switch.post("cutover", force=True)
+    assert res.status_code == 502, res.text
+    assert "both may be answering" in res.json()["detail"]
+
+
+async def test_dhcp_stored_warning_does_not_let_a_reactivated_windows_scope_through(
+    switch: _Switch,
+) -> None:
+    """The warning is re-derived from a live read: Windows switched on by hand
+    since it was stored makes it a block that ``force`` cannot pass."""
+    async with switch.sessions() as other:
+        scope = await other.get(DHCPScope, switch.scope_id)
+        assert scope is not None
+        scope.is_active = True
+        await other.commit()
+    switch.windows.active = False
+    assert (await switch.post("cutover")).status_code == 409
+    switch.windows.active = True
+
+    res = await switch.post("cutover", force=True)
+    assert res.status_code == 409, res.text
+    codes = {b["code"]: b["severity"] for b in res.json()["detail"]["blockers"]}
+    assert codes["managed_scope_active"] == "block"
+    assert switch.windows.state_calls == []
+
+
+async def test_dhcp_way_back_records_a_failure_to_reactivate(switch: _Switch) -> None:
+    """A database error on the re-activation must not lose the attempt."""
+    assert (await switch.post("cutover", force=True)).status_code == 200
+    switch.windows.refuse = RuntimeError(_DENIED)
+    async with switch.sessions() as other:
+        await other.execute(
+            text(
+                "CREATE FUNCTION cutover_test_refuse() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN RAISE EXCEPTION 'refused by test'; END $$"
+            )
+        )
+        await other.execute(
+            text(
+                "CREATE TRIGGER cutover_test_refuse BEFORE UPDATE ON dhcp_scope "
+                "FOR EACH ROW WHEN (NEW.is_active) EXECUTE FUNCTION cutover_test_refuse()"
+            )
+        )
+        await other.commit()
+    try:
+        res = await switch.post("rollback")
+    finally:
+        async with switch.sessions() as other:
+            await other.execute(text("DROP TRIGGER cutover_test_refuse ON dhcp_scope"))
+            await other.execute(text("DROP FUNCTION cutover_test_refuse()"))
+            await other.commit()
+
+    assert res.status_code == 502, res.text
+    assert "could not be activated again" in res.json()["detail"]
+    last = (await switch.events())[-1]
+    assert last["kind"] == "rollback" and "could not be activated again" in last["summary"]
+    assert (await switch.audit())[-1] == ("rollback_cutover_item_failed", "error")

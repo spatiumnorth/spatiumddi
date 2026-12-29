@@ -405,6 +405,11 @@ async def _cutover_dhcp(
         windows_active = await _windows_reports_active(source_server, ref)
         if managed_was_active:
             state = "SpatiumDDI's scope was active already and still is."
+            if windows_active:
+                state += (
+                    " The Windows scope reads active too, so both may be answering: "
+                    "deactivate one of them."
+                )
         elif windows_active:
             state = (
                 "The Windows scope is still active and serving; SpatiumDDI's scope was "
@@ -696,6 +701,9 @@ async def _rollback_dhcp(
     # it says so only once Windows has answered (#7001).
     if finalize is not None:
         await finalize()
+        # Now, not at the end of the request: Kea would otherwise go on
+        # answering while Windows is switched back on.
+        await flush_collected_wakes()
 
     try:
         await driver.set_scope_state(source_server, ref, active=True)
@@ -713,7 +721,11 @@ async def _rollback_dhcp(
             managed_was_active or (cut_over and windows_active is False)
         )
         if reactivate:
-            state = "SpatiumDDI's scope is active and goes on serving the subnet."
+            state = (
+                "SpatiumDDI's scope is active and goes on serving the subnet."
+                if managed_was_active
+                else "SpatiumDDI's scope was activated again and serves the subnet."
+            )
             if windows_active is None:
                 state += " The Windows scope could not be read: make sure it is not active too."
             try:
@@ -735,6 +747,14 @@ async def _rollback_dhcp(
                     "SpatiumDDI's scope could not be activated again: the subnet may have no "
                     "active DHCP server."
                 )
+                # A failed flush or commit leaves the session unusable until it
+                # is rolled back, and the attempt is still to be recorded.
+                try:
+                    await db.rollback()
+                    for row in (plan, item, current_user):
+                        await db.refresh(row)
+                except Exception as record_exc:  # noqa: BLE001 — never mask the original
+                    logger.error("cutover_failure_not_recorded", error=str(record_exc), **ids)
                 logger.error(
                     "cutover_rollback_compensation_failed",
                     error=str(comp_exc),
@@ -749,9 +769,14 @@ async def _rollback_dhcp(
                     "Run Roll back again to record it."
                 )
             else:
-                state = (
-                    "SpatiumDDI's scope was not active before this request and was left off. "
-                    "Check which server serves the subnet."
+                state = "SpatiumDDI's scope was not active before this request and was left off."
+                state += (
+                    " The Windows scope could not be read, so the subnet may have no active "
+                    "DHCP server: check the scope on Windows, and only if it is inactive "
+                    "activate the scope in SpatiumDDI."
+                    if windows_active is None
+                    else " Windows reports its scope inactive, so neither server may be "
+                    "serving: activate one of the two scopes."
                 )
         await _report_failure(
             on_failure,

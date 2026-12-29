@@ -1193,6 +1193,15 @@ item reads `rolled_back` only after Windows has activated its scope. One
 DHCP scope takes one switch or way back at a time: a second request gets
 **409** while the first runs.
 
+A way back that fails puts the SpatiumDDI scope on again unless Windows
+reads active. If Windows cannot be read at all and the SpatiumDDI scope
+was serving, it is activated all the same, and the answer says to make
+sure that the Windows scope is not active too: a change whose answer was
+lost may have applied, and then both are answering. If the SpatiumDDI
+scope was already off (after an interrupted way back) and Windows cannot
+be read, it stays off and the answer says that the subnet may have no
+active DHCP server.
+
 SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the
 stage. Such an item still reads `parity_checked` or `preflight_done`
 while SpatiumDDI serves. **Do not deactivate the SpatiumDDI scope.** Run
