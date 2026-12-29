@@ -1375,7 +1375,7 @@ redis:
     replicas: 3         # quorum = floor(replicas/2)+1 = 2 at 3 replicas
     masterName: mymaster
     downAfterMs: 5000
-    failoverTimeoutMs: 60000
+    failoverTimeoutMs: 20000  # a failover that failed is tried again after twice this
     minReadySeconds: 30  # a rolling restart waits this long after each pod
 ```
 
@@ -1387,6 +1387,29 @@ the new pod by its name. When the pod of the master restarts, the sentinels prom
 one, which takes 7 to 8 seconds. The pod waits for that in `Init`, for 15 seconds
 at the most, and then follows the new master. It would be a second one otherwise,
 until the sentinels tell it to follow, and what was written to it would be lost.
+
+**A split vote (#6941).** When the node of the master is lost, two sentinels are
+left, and it takes both votes to make another pod the master. Redis has one after
+6 to 8 seconds as a rule. Now and then both begin at the same moment, each votes
+for itself, and nobody has a majority. They try again after twice their
+`failover-timeout`, so Redis has a master about 50 seconds after the loss then.
+That timeout is `redis.sentinel.failoverTimeoutMs`, and each pod adds a second
+more than the one before it, so that the next vote is not split as well.
+
+Before 1.1.2 it was 60000, and Redis had no master for two minutes or longer. An
+upgrade with `--reuse-values` keeps that number: add
+`--set redis.sentinel.failoverTimeoutMs=20000`, or use `--reset-then-reuse-values`.
+A number of your own is kept too, and the pods add their second to it. Do not go
+below 10000: a sentinel that gave its vote away begins a failover of its own after
+twice that time, and the one it voted for can need 15 seconds. The pods read the
+number when they start. The upgrade to 1.1.2 restarts them, but a change of this value
+alone does not: do a rolling restart after it.
+
+When only the pod of the master restarted, and the vote was split, it does not wait
+for the next one: it starts as the master again 15 seconds after the loss, or at once
+when it is back later than that. Only a pod that is back 25 to 55 seconds after the
+loss, so shortly before the next vote, waits for that in `Init`, for 30 seconds at
+the most, and follows the new master.
 
 **Hard-power-loss hardening (#590).** Redis here is cache + Celery
 broker; Postgres is the store of record. Three changes make a single

@@ -722,7 +722,7 @@ async def _step_move_redis_master(
     remaining_nodes: list[str] | None = None,
 ) -> StepResult:
     """Fail the Redis master over to another node before the drain evicts it,
-    so the broker never waits out a split Sentinel vote (~128 s) with the
+    so the broker never waits out a split Sentinel vote with the
     worker driving this upgrade cut off from it.
 
     Always ``ok``: a master that could not be moved is a ``warning`` in the

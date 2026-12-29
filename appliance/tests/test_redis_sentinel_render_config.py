@@ -129,6 +129,7 @@ def pod(tmp_path):
         "sentinel resolve-hostnames yes\nsentinel announce-ip __POD_FQDN__\n"
         "sentinel monitor mymaster __MASTER_HOST__ 6379 2\n"
         "sentinel down-after-milliseconds mymaster 5000\n"
+        "sentinel failover-timeout mymaster 20000\n"
         "sentinel auth-pass mymaster __PASSWORD__\n")
     (tmpl / "replicas").write_text("3")
     for name, text in {"redis-cli": FAKE_REDIS_CLI, "redis-check-rdb": FAKE_CHECK_RDB,
@@ -209,12 +210,14 @@ def pod(tmp_path):
         assert not password or not any(password in c for c in calls), calls
         redis, sentinel = ((data / f).read_text() for f in ("redis.conf", "sentinel.conf"))
         # Whatever the pod waited for: these two are the templates with the names filled in,
-        # and one line more in a replica. They were before #6861 and #6858 as well.
+        # and one line more in a replica. They were before #6861 and #6858 as well. Since
+        # #6941 the failover-timeout has a second more per pod.
         master, me = monitored(sentinel), fqdn(ordinal)
         for text, name in ((redis, "redis"), (sentinel, "sentinel")):
             was = (tmpl / f"{name}.conf.tmpl").read_text()
             for mark, value in {"__POD_FQDN__": me, "__MASTER_HOST__": master,
-                                "__PASSWORD__": password}.items():
+                                "__PASSWORD__": password,
+                                "timeout mymaster 20000": f"timeout mymaster 2{ordinal}000"}.items():
                 was = was.replace(mark, value)
             follows = name == "redis" and master != me
             assert text == was + (f"replicaof {master} 6379\n" if follows else "")

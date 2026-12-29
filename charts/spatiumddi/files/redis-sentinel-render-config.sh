@@ -36,8 +36,11 @@
 # follow the new one was lost (#6935). So when most of the set lost this pod a moment ago
 # and knows a copy, this pod waits until they have promoted one, and starts as its replica.
 # They need 7 to 8 seconds as a rule. If they have not 10 s after down-after, it starts as
-# the master: by then they give up a try that got no majority, and the next one comes after
-# two minutes.
+# the master: by then they give up a try that got no majority. Their next one comes two times
+# the failover timeout after that one (40 s with the values of the chart, #6941), and they can
+# need up to 20 s to find this pod again. So a pod that is back less than 20 s before the next
+# try, on a slow machine for instance, waits until 10 s after it: with the values of the chart
+# from 25 to 55 s after the loss. One that is back before that starts as the master at once.
 #
 # In two more cases this pod waits, with its Redis down. In every other one it starts as
 # it did before them: at the same time, with the same redis.conf and sentinel.conf.
@@ -52,7 +55,7 @@
 #
 # The sentinels that saw the master go choose another one within seconds, when they are a
 # majority. If they are not, they never do, and after a try that failed they wait for two
-# times the failover timeout (120 s). So this pod asks one of them to, once most of the set
+# times the failover timeout (40 s). So this pod asks one of them to, once most of the set
 # has been without the master for long enough:
 #   - for REDIS_FAILOVER_ASK_SECONDS (10 s) when this pod itself is the master;
 #   - for 30 s and two times down-after when it is another one, which is 40 s with the
@@ -146,10 +149,11 @@ discover() {
 }
 
 # This pod is the master: are the sentinels about to promote another one? They are when
-# most of the set names this pod, lost it less than that many seconds ago and knows a copy.
+# most of the set names this pod, knows a copy, and lost it at least $1 and less than $2
+# seconds ago.
 about_to_promote() {
-    n="$(echo "$SAID" | awk -v me="$POD_FQDN" -v s="$1" '
-        $2 == me && $3 < s && $4 > 0 { n++ }
+    n="$(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" '
+        $2 == me && $3 >= from && $3 < to && $4 > 0 { n++ }
         END { print n + 0 }')"
     [ "$n" -gt $((REPLICAS / 2)) ]
 }
@@ -250,6 +254,10 @@ if [ "$REPLICAS" -gt 1 ]; then
     # How long the master is away before a sentinel takes it for gone.
     down_after="$(awk '$2 == "down-after-milliseconds" { ms = $4 } END { print int(ms / 1000) }' \
         "$TMPL_DIR/sentinel.conf.tmpl")"
+    # And when they try for the second time, if the first one failed.
+    again="$(awk '$2 == "failover-timeout" { ms = $4 * 2 } END { print int(ms / 1000) }' \
+        "$TMPL_DIR/sentinel.conf.tmpl")"
+    again=$((down_after + again))
     OWN=empty
     if has_data; then OWN=data; fi
     while :; do
@@ -258,10 +266,22 @@ if [ "$REPLICAS" -gt 1 ]; then
         HOW="the sentinels name it"
         now="$(date +%s)"
         if [ "$MASTER" = "$POD_FQDN" ] && [ "$OWN" = data ]; then
-            if [ $((now - begun)) -ge $((down_after + 10)) ] ||
-                ! about_to_promote $((down_after + 10)); then break; fi
-            sleep 1
-            continue
+            # They are at their first try. That is over 10 s after down-after.
+            if [ $((now - begun)) -lt $((down_after + 10)) ] &&
+                about_to_promote 0 $((down_after + 10)); then
+                sleep 1
+                continue
+            fi
+            # It failed, and the next one is near.
+            if about_to_promote $((again - 20)) $((again + 10)); then
+                if [ "$told" = 0 ]; then
+                    told="$now"
+                    say "waits up to 30 s: the sentinels are about to choose another master"
+                fi
+                sleep 1
+                continue
+            fi
+            break
         fi
         if [ -n "$MASTER" ]; then
             heard="$now"
@@ -326,9 +346,14 @@ PW="${REDIS_PASSWORD:-}"
 ESC=$(printf '%s' "$PW" | sed -e 's/[\\/&]/\\&/g')
 sed -e "s/__PASSWORD__/${ESC}/g" -e "s/__POD_FQDN__/${POD_FQDN}/g" \
     "$TMPL_DIR/redis.conf.tmpl" > "$DATA_DIR/redis.conf"
+# Two sentinels that begin to choose at the same moment each vote for themselves, and nobody
+# has a majority. They try again after two times their failover timeout. With one number for all
+# that is the same moment again, and the vote can be split again (#6941). So each pod's sentinel
+# gets a second more than the one before it, and their next tries are two seconds apart.
 sed -e "s/__PASSWORD__/${ESC}/g" -e "s/__POD_FQDN__/${POD_FQDN}/g" \
-    -e "s/__MASTER_HOST__/${MASTER}/g" \
-    "$TMPL_DIR/sentinel.conf.tmpl" > "$DATA_DIR/sentinel.conf"
+    -e "s/__MASTER_HOST__/${MASTER}/g" "$TMPL_DIR/sentinel.conf.tmpl" |
+    awk -v pod="${HOSTNAME##*-}" '$2 == "failover-timeout" { $4 += pod * 1000 } { print }' \
+        > "$DATA_DIR/sentinel.conf"
 if [ -e "$DATA_DIR/sentinel.copies" ]; then rm "$DATA_DIR/sentinel.copies"; fi
 if [ "$SILENT" = yes ] && [ "$MASTER" != "$POD_FQDN" ]; then
     copies_to_choose_from > "$DATA_DIR/sentinel.copies"
