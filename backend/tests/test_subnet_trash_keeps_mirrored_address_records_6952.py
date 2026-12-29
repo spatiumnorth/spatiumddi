@@ -3,6 +3,7 @@ is registered on, so a Restore brings them back, as for an address typed in by h
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import pytest
@@ -10,6 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from app.models.bacnet import BACnetDevice
 from app.models.dicom import DICOMApplicationEntity
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
@@ -22,6 +24,8 @@ from app.services.dhcp.lease_cleanup import sweep_orphaned_lease_mirrors
 from app.services.e911.resolver import resolve_location
 from app.services.fortinet.client import _FortiLease
 from app.services.fortinet.reconcile import reconcile_firewall
+from app.services.ipam.mirror_rows import free_registered_rows
+from tests.conftest import _TestSessionLocal
 from tests.test_dhcp_static_readdress_live_lease import _group, _superadmin_token
 from tests.test_fortinet_reconcile import _FakeClient, _make_fw, _patch
 from tests.test_opnsense_reconcile import _FakeClient as _OpnClient
@@ -238,6 +242,14 @@ async def test_lease_gone_after_restore_keeps_the_records_and_says_so(
     summary = await _sync(db_session, fw)
     assert summary.addresses_deleted == 0
     assert [w for w in summary.warnings if ADDR in w and "kept as a free address" in w]
+    # On the sync's audit row too: a "Sync Now" shows nobody its summary.
+    audit = await db_session.scalar(
+        select(AuditLog)
+        .where(AuditLog.action == "fortinet.reconcile")
+        .order_by(AuditLog.seq.desc())
+        .limit(1)
+    )
+    assert [w for w in audit.new_value["warnings"] if ADDR in w]
     (row,) = await _at(db_session, ADDR)
     assert (row.id, row.status, row.auto_from_lease, row.mac_address) == (
         row_id,
@@ -249,8 +261,11 @@ async def test_lease_gone_after_restore_keeps_the_records_and_says_so(
     if kind == "e911":
         assert not (await _binding(db_session, row_id)).is_active
 
+    # An alias given to the free address since is not the sync's to retract.
+    await _hang(db_session, "alias", row)
     # Said once; and the lease that comes back is mirrored onto the same row.
     again = await _sync(db_session, fw)
+    assert await _present(db_session, "alias", row_id)
     assert not [w for w in again.warnings if ADDR in w]
     await _sync(db_session, fw, _lease(ADDR))
     (row,) = await _at(db_session, ADDR)
@@ -428,3 +443,42 @@ async def test_hourly_clean_up_keeps_the_records(kind: str, db_session: AsyncSes
 
     assert await db_session.scalar(select(func.count()).select_from(IPAddress)) == 1
     assert await _present(db_session, kind, row_id)
+
+
+@pytest.mark.asyncio
+async def test_vanished_rows_are_locked_by_id_before_any_is_freed(
+    db_session: AsyncSession,
+) -> None:
+    """A subnet delete locks the rows by id. A sync that wrote them in another
+    order deadlocked with it."""
+    _, _, subnet = await _subnet(db_session)
+    rows = [
+        IPAddress(
+            subnet_id=subnet.id, address=a, status="dhcp", mac_address=MAC, auto_from_lease=True
+        )
+        for a in (ADDR, BARE)
+    ]
+    db_session.add_all(rows)
+    await db_session.flush()
+    for row in rows:
+        db_session.add(OTDevice(ip_address_id=row.id, ot_protocol="profinet"))
+    await db_session.commit()
+    low, high = sorted(r.id for r in rows)
+
+    def _lock(row_id: uuid.UUID, **kw):
+        return select(IPAddress.id).where(IPAddress.id == row_id).with_for_update(**kw)
+
+    async with _TestSessionLocal() as sync, _TestSessionLocal() as delete:
+        await delete.execute(_lock(low))
+        found = {r.id: r for r in await sync.scalars(select(IPAddress))}
+        freeing = asyncio.create_task(free_registered_rows(sync, [found[high], found[low]], []))
+        try:
+            await asyncio.sleep(1)
+            assert not freeing.done()
+            # The sync holds nothing above the row it waits for.
+            await delete.execute(_lock(high, nowait=True))
+        finally:
+            await delete.rollback()
+            left = await asyncio.wait_for(freeing, 30)
+        assert left == []
+        await sync.rollback()

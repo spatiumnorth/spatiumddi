@@ -55,6 +55,7 @@ from app.services.ipam.mirror_rows import (
     free_registered_rows,
     release_bindings_of_replaced,
     takes_another_mac,
+    without_freed_rows,
 )
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -619,6 +620,7 @@ async def apply_addresses(
     vanished = [row for addr, row in current.items() if addr not in desired]
     dirty.update(row.subnet_id for row in vanished)
     gone = await release_vanished(db, vanished, owner.fk_attr, summary, lease_mirror=True)
+    gone = await without_freed_rows(db, gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in await free_registered_rows(db, gone, summary.warnings):

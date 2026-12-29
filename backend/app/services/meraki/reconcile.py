@@ -228,6 +228,8 @@ async def reconcile_org(db: AsyncSession, org: MerakiOrg) -> MirrorSummary:
                     "updated": summary.addresses_updated,
                     "deleted": summary.addresses_deleted,
                 },
+                # #6952 — the sync's warnings, to be read after it ran.
+                "warnings": summary.warnings,
             },
         )
     )

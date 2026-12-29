@@ -15,27 +15,53 @@ from app.services.ipam.hung_records import registered_clause
 _CHUNK = 5000  # asyncpg's bind-parameter limit is 32767
 
 
-async def free_registered_rows(
-    db: AsyncSession, rows: Sequence[IPAddress], warnings: list[str]
-) -> list[IPAddress]:
-    """The rows of ``rows`` (their source no longer reports them) to delete.
-
-    A row a registry entry names is kept as a free address instead, still the
-    mirror's, and named in ``warnings`` once, when it is freed."""
-    if not rows:
-        return []
-    ids = [row.id for row in rows]
-    registered: set[uuid.UUID] = set()
+async def _registered_ids(db: AsyncSession, ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+    found: set[uuid.UUID] = set()
     for start in range(0, len(ids), _CHUNK):
-        registered.update(
+        found.update(
             await db.scalars(
                 select(IPAddress.id).where(
                     IPAddress.id.in_(ids[start : start + _CHUNK]), registered_clause()
                 )
             )
         )
+    return found
+
+
+async def without_freed_rows(db: AsyncSession, rows: Sequence[IPAddress]) -> list[IPAddress]:
+    """``rows`` without those an earlier sync already freed for their registry
+    entry. They stay as they are: a DNS alias given to one since is not the
+    sync's to retract."""
+    free = [r.id for r in rows if r.status == "available" and not r.auto_from_lease]
+    held = await _registered_ids(db, free)
+    return [r for r in rows if r.id not in held]
+
+
+async def free_registered_rows(
+    db: AsyncSession, rows: Sequence[IPAddress], warnings: list[str]
+) -> list[IPAddress]:
+    """The rows of ``rows`` (their source no longer reports them, and
+    :func:`without_freed_rows` has been applied) to delete.
+
+    A row a registry entry names is kept as a free address instead, still the
+    mirror's, and named in ``warnings`` once, when it is freed."""
+    if not rows:
+        return []
+    ids = sorted(row.id for row in rows)
+    registered = await _registered_ids(db, ids)
+    if registered:
+        # A freed row is written on its own, in the order the sync read the
+        # rows. A subnet delete locks them by id, so take the whole set that
+        # way first, or a sync and a delete meeting here deadlock.
+        for start in range(0, len(ids), _CHUNK):
+            await db.execute(
+                select(IPAddress.id)
+                .where(IPAddress.id.in_(ids[start : start + _CHUNK]))
+                .order_by(IPAddress.id)
+                .with_for_update()
+            )
     for row in rows:
-        if row.id not in registered or (row.status == "available" and not row.auto_from_lease):
+        if row.id not in registered:
             continue
         await keep_row_if_registered(db, row)
         warnings.append(

@@ -60,6 +60,7 @@ from app.services.ipam.mirror_rows import (
     free_registered_rows,
     release_bindings_of_replaced,
     takes_another_mac,
+    without_freed_rows,
 )
 from app.services.ipam.utilization import counts_toward_utilization
 from app.services.lock_order import claim_mirror_subnets
@@ -605,6 +606,7 @@ async def _apply_addresses(
             vanished.append(row)
     dirty_subnets.update(row.subnet_id for row in vanished)
     gone = await release_vanished(db, vanished, "opnsense_router_id", summary, lease_mirror=True)
+    gone = await without_freed_rows(db, gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     # #6952 — a row a registry entry names is freed, not deleted.
