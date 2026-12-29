@@ -46,8 +46,9 @@ interface ProviderForm {
   name: string;
   kind: AIProviderKind;
   base_url: string;
-  // null = leave existing key untouched on update; "" = explicitly clear;
-  // any other value = set / replace.
+  // null = nothing typed: no key on create, keep the stored one on update;
+  // "" = explicitly clear (update only, the field is greyed out then); any
+  // other value = set / replace.
   api_key: string | null;
   // Whether the stored provider has a key (always false on create).
   has_api_key: boolean;
@@ -66,7 +67,7 @@ const EMPTY: ProviderForm = {
   name: "",
   kind: "openai_compat",
   base_url: "http://host.docker.internal:11434/v1",
-  api_key: "",
+  api_key: null,
   has_api_key: false,
   default_model: "",
   is_enabled: true,
