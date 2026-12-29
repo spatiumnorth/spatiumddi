@@ -342,20 +342,37 @@ timeout() { shift; "$@"; }
 clean_k3s_runtime() { did clean; }
 wait_ready() { did wait; }
 backup_and_wipe_identity() { did wipe; }
-clear_stale_pod_routes() { :; }
+ip() {
+    case "$*" in
+        *" del "*) did "ip $*" ;;
+        "-4 route show root 10.52.0.0/16") printf '%s' "$ROUTES" ;;
+    esac
+}
 rerender_bootstrap_manifests() { :; }
 restore_bootstrap_sentinel() { :; }
 """
 
 
+# Flannel's file and its routes on a member: one to each other node's pod subnet, without a
+# protocol. The last one names its protocol, so it is not flannel's.
+NETWORK = "FLANNEL_NETWORK=10.52.0.0/16\nFLANNEL_SUBNET=10.52.2.1/24\n"
+ROUTES = ("10.52.0.0/24 via 192.168.122.51 dev enp1s0 \n"
+          "10.52.1.0/24 via 192.168.122.163 dev enp1s0 \n"
+          "10.52.2.0/24 dev cni0 proto kernel scope link src 10.52.2.1 \n"
+          "10.52.7.0/24 via 192.168.122.1 dev enp1s0 proto static \n")
+ROUTES_GO = ["ip -4 route del 10.52.0.0/24 via 192.168.122.51",
+             "ip -4 route del 10.52.1.0/24 via 192.168.122.163"]
+
+
 def _start(node: Node, mode: str, *, evict: str = "", on_stop: str = ":", on_order: str = ":",
-           on_start: str = ":", k3s: str = "active") -> subprocess.Popen[str]:
+           on_start: str = ":", k3s: str = "active", routes: str = "") -> subprocess.Popen[str]:
     if shutil.which("flock") is None:
         pytest.skip("needs flock(1), of util-linux")
     calls = node.tmp / f"calls-{mode}"
     calls.write_text("")
     env = {**node.env(), "SPATIUM_CLUSTER_JOIN_LIB": "1", "RUNNER": str(JOIN), "CALLS": str(calls),
            "ON_STOP": on_stop, "ON_ORDER": on_order, "ON_START": on_start, "K3S": k3s,
+           "ROUTES": routes,
            "SPATIUM_FLANNEL_SUBNET_ENV": str(node.tmp / "subnet.env"),
            "SPATIUM_CNI_NETWORKS_DIR": str(node.tmp / "networks"),
            "SPATIUM_K3S_CONFIG": str(node.tmp / "config.yaml"),
@@ -371,7 +388,7 @@ def _did(node: Node, mode: str) -> list[str]:
 def _rejoin(node: Node, **how: str) -> tuple[list[str], str]:
     """Run do_rejoin with the host's tools stubbed: (what it did, its log)."""
     flannel, cni = node.tmp / "subnet.env", node.tmp / "networks"
-    flannel.write_text("FLANNEL_SUBNET=10.42.2.1/24\n")
+    flannel.write_text(NETWORK)
     cni.mkdir(exist_ok=True)
     run = _start(node, "rejoin", **how)
     _out, log = run.communicate(timeout=60)
@@ -403,6 +420,16 @@ def test_a_removed_member_gets_a_tombstone_and_one_more_start(node: Node,
     # aside itself.
     after = node.files()
     assert {k: after.get(k) for k in before} == before
+
+
+def test_a_rejoin_takes_flannels_old_routes_away(node: Node) -> None:
+    """#6859: a removed member does not hear that another node leaves after it, and its route
+    to that node's subnet stayed. When it got this subnet itself, the route stood before its
+    own, its pods had no network, and its row stayed ``joining``. The routes go before k3s
+    starts, and before the file goes that says which network they are in."""
+    done, log = _rejoin(node, routes=ROUTES)
+    assert done == [*RESTARTED[:2], *ROUTES_GO, *RESTARTED[2:]]
+    assert "kept the pod-network route 10.52.7.0/24" in log
 
 
 @pytest.mark.parametrize("tombstone", [True, False])
@@ -644,32 +671,48 @@ def test_the_timer_is_enabled_and_runs_the_rejoin() -> None:
     assert "\nWantedBy=timers.target\n" in timer
 
 
-# ---- the old pod subnet --------------------------------------------------------------
+# ---- the old pod network -------------------------------------------------------------
 
-STEP = ("ExecStartPre=-/bin/sh -c 'test ! -e /var/lib/rancher/k3s/server/db/etcd/tombstone "
-        "|| rm -f /run/flannel/subnet.env'")
+STEP = "ExecStartPre=-/usr/local/bin/spatium-cluster-join new-subnet"
 
 
 @pytest.mark.parametrize("tombstone", [True, False])
 @pytest.mark.parametrize("known", [True, False])
-def test_a_k3s_that_joins_again_forgets_the_old_pod_subnet(node: Node, known: bool,
-                                                           tombstone: bool) -> None:
+def test_a_k3s_that_joins_again_forgets_the_old_pod_network(node: Node, known: bool,
+                                                            tombstone: bool) -> None:
     """k3s also starts without a rejoin: when it ended by itself, when an operator restarts
     it, and when a join order finds it hanging (#6514). On a member there is no tombstone,
-    and its pods keep their network. After a boot there is no file."""
+    and its pods keep their network. After a boot there is no file and no route."""
     unit = (UNITS / "k3s.service").read_text().splitlines()
     assert unit.index(STEP) < unit.index("ExecStart=/usr/local/bin/k3s server")
     if not tombstone:
         node.tombstone.unlink()
-    flannel = node.tmp / "flannel" / "subnet.env"
+    flannel, calls = node.tmp / "flannel" / "subnet.env", node.tmp / "calls"
     if known:
         flannel.parent.mkdir()
-        flannel.write_text("FLANNEL_SUBNET=10.42.2.1/24\n")
+        flannel.write_text(NETWORK)
+    held = node.tmp / "networks" / "cbr0" / "10.52.2.7"
+    held.parent.mkdir(parents=True)
+    held.write_text("a pod of before, still running\n")
+    tool = node.tmp / "bin" / "ip"
+    tool.write_text('#!/bin/sh\ncase "$*" in\n'
+                    f'"-4 route show root 10.52.0.0/16") printf "%s" "{ROUTES}" ;;\n'
+                    f'*" del "*) echo "ip $*" >> "{calls}" ;;\nesac\n')
+    tool.chmod(0o755)
     left = node.files()
     if tombstone:
         left.pop("flannel/subnet.env", None)
-    step = STEP.replace("/run/flannel", str(flannel.parent))
-    step = step.replace("/var/lib/rancher/k3s/server", str(node.tmp / "server"))
-    run = subprocess.run(shlex.split(step.removeprefix("ExecStartPre=-")), timeout=60, check=False)
+    env = {**node.env(), "SPATIUM_FLANNEL_SUBNET_ENV": str(flannel),
+           "SPATIUM_CNI_NETWORKS_DIR": str(node.tmp / "networks"),
+           "SPATIUM_K3S_CONFIG": str(node.tmp / "config.yaml")}
+    run = subprocess.run(["bash", str(JOIN), *shlex.split(STEP)[1:]], env=env, text=True,
+                         capture_output=True, timeout=60, check=False)
     assert run.returncode == 0
-    assert node.files() == left
+    went = known and tombstone
+    assert (calls.read_text().splitlines() if calls.exists() else []) == (
+        ROUTES_GO if went else [])
+    assert ("removed the old cluster's pod route" in run.stderr) == went
+    now = node.files()
+    now.pop("log/cluster-join.log", None)
+    now.pop("calls", None)
+    assert now == left

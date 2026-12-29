@@ -123,9 +123,11 @@ ExecStartPre=-/usr/local/bin/spatium-etcd-peer-reset
 # has written the new one gets an address that reaches nothing. The supervisor's
 # pod can be one of them, and the node's row then stays `joining`. With no file
 # those pods wait for flannel, as they do in a join (#277, spatium-cluster-join).
-# The pods of before still run and hold their addresses, so /var/lib/cni/networks
-# stays. ``-``: never keeps k3s down.
-ExecStartPre=-/bin/sh -c 'test ! -e /var/lib/rancher/k3s/server/db/etcd/tombstone || rm -f /run/flannel/subnet.env'
+# #6859: flannel's routes to the other nodes are still there too. One of them can
+# name the new subnet, and then no pod here gets an answer. So with a tombstone there
+# this removes the file and those routes, and without one nothing. ``-``: never keeps
+# k3s down.
+ExecStartPre=-/usr/local/bin/spatium-cluster-join new-subnet
 # #1976 — kubelet graceful node shutdown. KillMode=process (above) is right
 # for a k3s restart: the pods keep running while the kubelet is away. A node
 # shutdown is different: systemd then stopped every container at once while

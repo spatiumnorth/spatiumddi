@@ -352,7 +352,24 @@ every run, so newly-tagged hosts are picked up automatically). Four modes:
 
 Resolution is **permission-scoped to the schedule's creator** (non-negotiable
 #3): a schedule can only wake hosts in subnets its owner may `read`, so a
-tag-match can't be used to reach across a tenancy boundary. Multicast subnets
+tag-match can't be used to reach across a tenancy boundary.
+
+Waking a host also takes **`write` on `subnet`** (type-wide, not a grant scoped
+to one subnet), on top of the right to use the scheduler: it is what the Wake
+button on an address asks. A scheduled run checks the **owner's** rights at
+that time; **Run now** checks the rights of **whoever presses it**. Without the
+grant nothing is sent, and each host that would have been woken is recorded as
+a `no_permission` skip (only hosts that principal may `read`), with the run
+ending `skipped` / `no_permission`. A schedule can still be saved and enabled
+without it, since the grant may be given before the first run; the dialog, the
+list and History say what is missing, and **Run now** is switched off for a
+user who lacks it. Such a run sends no packet, so the failed-wake alert does
+not fire for it. A right held through a live
+[time-bound grant](../PERMISSIONS.md) counts like one held through a role.
+A schedule whose owner is disabled or deleted wakes nothing on its timer,
+whatever rights the account held.
+
+Multicast subnets
 and soft-deleted subnets are excluded (they hold no host MACs); addresses with
 no resolvable MAC are recorded as a per-host `no_mac` skip rather than
 silently dropped. Use **Preview targets** on the schedule modal to see the
@@ -2017,6 +2034,37 @@ aliases go to the Trash and the A / AAAA aliases stay. While the address has no
 name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
 the name given up. Naming the address in Edit IP is the way back, and answers
 409 itself when another record has taken an alias's name meanwhile.
+
+### DNS Zone "None" (#6880, #6528, #6879)
+
+Choosing **None** as an address's DNS zone, in Edit IP or Bulk edit, takes its
+A / AAAA and PTR out of DNS, and the address keeps no DNS name: the list, search,
+exports and the Ansible inventory show the bare hostname, as for an address
+allocated with None. Its aliases are **withdrawn, as Mark as Orphan withdraws
+them**: audited, held under a batch of their own, not listed in Trash, and left
+alone by the retention purge. They are published again by themselves when the
+address is published again (a zone chosen in Edit IP or Bulk edit, or a sync
+that publishes its name, such as Sync DNS or auto-sync in a subnet that has a
+zone). Purging or permanently deleting the address deletes them for good, and
+deleting its DHCP reservation sends them to Trash as it does its other aliases.
+Restoring an orphan that stood at None leaves them waiting.
+
+An alias added while the address is out of DNS waits with them: the API answers
+201 with `waiting: true`, and it is not served until then. Edit IP lists the
+waiting aliases, marked as such, and can delete them; the API lists them with
+`GET /ipam/addresses/{id}/aliases?include_waiting=true` (without it, the list is
+what is served).
+
+If another record has taken an alias's name meanwhile, choosing the zone in Edit
+IP is a 409 naming it. A bulk edit or a sync publishes the address and the other
+aliases and leaves that one waiting; it then shows in Trash, where it can be
+deleted, or restored once the name is free. An alias whose zone is neither one
+the address is published to nor one of the subnet's comes back only if whoever
+publishes the address may write that zone.
+
+`dns_zone_id: ""` on an address create or Next available cannot be combined with
+`extra_zone_ids` or `aliases` (422), and an update cannot add an extra zone
+beside it.
 
 **An address cannot be named after a CNAME** (#1441, #6090), its own alias or
 anyone else's: a name that holds a CNAME holds nothing else. Creating an

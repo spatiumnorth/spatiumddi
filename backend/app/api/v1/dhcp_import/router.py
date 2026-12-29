@@ -74,6 +74,7 @@ from app.services.dhcp_import.canonical import (
 )
 from app.services.dns.record_ops import zone_provision_warnings
 from app.services.dns.sync_job import SyncJobStoreUnavailable
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 # Every body route here checks the login from the request headers before
@@ -528,7 +529,7 @@ async def _commit_in_background(
 ) -> None:
     try:
         async with collecting_wakes(), runs.session_factory() as db:
-            user = await db.get(User, user_id)
+            user = await load_user_with_grants(db, user_id)
             if user is None:
                 raise ValueError("the user who started this import no longer exists")
             out = await _commit(db, user, body, source=source, run=run)

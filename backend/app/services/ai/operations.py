@@ -78,6 +78,7 @@ from app.services.pcap import (
 )
 from app.services.refusal import HTTPRefusal, ValueRefusal
 from app.services.superadmin_grant import NewSuperadmins
+from app.services.time_bound_grants import load_user_with_grants
 
 # Per-proposal TTL. 30 minutes is a generous window for a thoughtful
 # review without keeping yesterday's proposals lying around — the
@@ -1713,22 +1714,6 @@ class SetWolScheduleEnabledArgs(BaseModel):
     enabled: bool = Field(description="True to enable (resume sweeping), False to pause.")
 
 
-async def _load_scoped_wol_user(db: AsyncSession, user_id: UUID) -> User | None:
-    """Load a user with groups → roles eager-loaded for the resolver's sync
-    RBAC walk (mirrors the REST router's ``_load_scoped_user``)."""
-    from sqlalchemy.orm import selectinload  # noqa: PLC0415
-
-    from app.models.auth import Group  # noqa: PLC0415
-
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
-
-
 def _normalise_blackouts(values: list[str] | None) -> list[str] | None:
     if values is None:
         return None
@@ -1752,22 +1737,29 @@ def _parse_iso_date(value: str | None, field_name: str) -> date | None:
 
 async def _resolve_wol_count(
     db: AsyncSession, user: User, selector: dict[str, Any]
-) -> tuple[int, int]:
-    """Best-effort (wake_count, mac_less_count) for a selector — scoped to the
-    caller's read permission. Raises ValueError on an invalid selector."""
+) -> tuple[int, int, str | None, int]:
+    """(wake_count, mac_less_count, missing grant, hosts held back for it) for
+    a selector, resolved with the caller's rights. Raises ValueError on an
+    invalid selector."""
     from app.services.wol_scheduler import (  # noqa: PLC0415
         SKIP_NO_MAC,
+        SKIP_NO_PERMISSION,
         InvalidSelector,
         resolve_wol_targets,
     )
 
-    principal = await _load_scoped_wol_user(db, user.id) or user
+    principal = await load_user_with_grants(db, user.id) or user
     try:
         resolved = await resolve_wol_targets(db, principal, selector)
     except InvalidSelector as exc:
         raise ValueError(str(exc)) from exc
     mac_less = sum(1 for s in resolved.skipped if s.reason == SKIP_NO_MAC)
-    return len(resolved.wakes), mac_less
+    held_back = sum(
+        1
+        for s in resolved.skipped
+        if s.reason == SKIP_NO_PERMISSION and s.ip_address_id is not None
+    )
+    return len(resolved.wakes), mac_less, resolved.missing_permission, held_back
 
 
 async def _preview_create_wol_schedule(
@@ -1807,7 +1799,9 @@ async def _preview_create_wol_schedule(
         )
 
     try:
-        wake_count, mac_less = await _resolve_wol_count(db, user, args.selector.to_jsonb())
+        wake_count, mac_less, missing, held_back = await _resolve_wol_count(
+            db, user, args.selector.to_jsonb()
+        )
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
 
@@ -1822,6 +1816,12 @@ async def _preview_create_wol_schedule(
         + ".",
         f"Vantage: {vantage_desc}; {args.repeat_count}× packet(s), port {args.port}.",
     ]
+    if missing:
+        lines.append(
+            f"**You lack '{missing}', which waking a host takes**: {held_back} host(s) "
+            "match, and the schedule's runs wake nothing until you hold it. It can "
+            "still be created."
+        )
     if blackouts:
         lines.append(f"Blackout dates: {', '.join(blackouts)}.")
     if active_from is not None or active_until is not None:
@@ -1947,10 +1947,22 @@ async def _preview_run_wol_schedule_now(
         return PreviewResult(ok=False, detail=f"schedule {args.schedule_id} not found")
 
     try:
-        wake_count, mac_less = await _resolve_wol_count(db, user, sched.target_selector or {})
+        wake_count, mac_less, missing, held_back = await _resolve_wol_count(
+            db, user, sched.target_selector or {}
+        )
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
 
+    if missing:
+        return PreviewResult(
+            ok=True,
+            detail="ready",
+            preview_text=(
+                f"Fire Wake-on-LAN schedule **{sched.name}** now — **nothing would be "
+                f"sent**. A manual run wakes with your rights, and you lack '{missing}', "
+                f"which waking a host takes. {held_back} host(s) match."
+            ),
+        )
     vantage_kind = (sched.vantage or {}).get("kind", "server")
     return PreviewResult(
         ok=True,
@@ -1976,7 +1988,7 @@ async def _apply_run_wol_schedule_now(
 
     # Scope the manual run against the caller's read permission (matches the
     # REST run-now); the shared runner writes its own wol_run + audit + commit.
-    principal = await _load_scoped_wol_user(db, user.id) or user
+    principal = await load_user_with_grants(db, user.id) or user
     from app.tasks.wol_scheduler import run_schedule_now  # noqa: PLC0415
 
     try:
@@ -2021,6 +2033,16 @@ async def _preview_set_wol_schedule_enabled(
         if args.enabled and sched.schedule_cron
         else " It will no longer be swept by the scheduler." if not args.enabled else ""
     )
+    if args.enabled and sched.schedule_cron and sched.created_by_user_id:
+        from app.services.wol_scheduler import missing_wake_permission  # noqa: PLC0415
+
+        owner = await load_user_with_grants(db, sched.created_by_user_id)
+        missing = missing_wake_permission(owner) if owner is not None else None
+        if missing:
+            tail += (
+                f" Its owner lacks '{missing}', which waking a host takes, so its "
+                "scheduled runs wake nothing."
+            )
     return PreviewResult(
         ok=True,
         detail="ready",

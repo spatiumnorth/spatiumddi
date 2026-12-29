@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -23,6 +24,8 @@ import sys
 import threading
 import time
 import types
+from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -95,10 +98,12 @@ def serve() -> None:
             s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         s.bind(("", port))
         s.listen(64)
+        # The last ones stay open, for a client that holds its connection.
+        open_ones: deque[socket.socket] = deque(maxlen=32)
         while True:
             conn, _ = s.accept()
             conn.sendall(b"ok")
-            conn.close()
+            open_ones.append(conn)
 
     def udp(family: int, address: str, port: int) -> None:
         s = socket.socket(family, socket.SOCK_DGRAM)
@@ -312,6 +317,7 @@ def iptables_rules(node: str) -> None:
             (svc_ip(11, v6), 80, target(pod_ip("b", 5, v6), 8080)),  # pod on b
             (svc_ip(1, v6), 443, target(node_ip("a", v6), 6443)),  # host process on a
             (svc_ip(12, v6), 443, target(node_ip("b", v6), 6443)),  # host process on b
+            (svc_ip(13, v6), 443, target(node_ip("c", v6), 6443)),  # host process on c
         ]
         if node == "a":
             for local in (node_ip("a", v6), net2(10, v6)):
@@ -403,14 +409,31 @@ def scope_env(node: str, work: Path) -> dict[str, str]:
         f"cluster-cidr: {','.join(POD)}\nservice-cidr: {','.join(SVC)}\n"
     )
     (root / "subnet.env").write_text(f"FLANNEL_NETWORK={POD[0]}\nFLANNEL_IPV6_NETWORK={POD[1]}\n")
+    cluster_has(root / "cluster", nodes="abc", listed="abc")
+    (root / "k3s").write_text(
+        f"#!/bin/sh\ncase $* in *endpointslices*) cat {root}/cluster;; esac\n"
+    )
+    (root / "k3s").chmod(0o755)
+    (root / "kubeconfig").touch()
     return {
         **os.environ,
+        "SPATIUM_K3S_BIN": str(root / "k3s"),
         "SPATIUM_K3S_CONFIG": str(root / "config.yaml"),
         "SPATIUM_K3S_DROPIN_DIR": str(root / "config.yaml.d"),
         "SPATIUM_FLANNEL_SUBNET_ENV": str(root / "subnet.env"),
-        "SPATIUM_KUBECONFIG": str(root / "no-kubeconfig"),
+        "SPATIUM_KUBECONFIG": str(root / "kubeconfig"),
         "SPATIUM_CLUSTER_SCOPE_STATE": str(root / "state.json"),
+        "SPATIUM_CLUSTER_SCOPE_NODES": str(root / "nodes.json"),
     }
+
+
+def cluster_has(answer: Path, nodes: str, listed: str) -> None:
+    """What a node's own apiserver says: who is a node of the cluster, and whose apiserver is
+    behind the apiserver's Service."""
+    parts = (
+        " ".join(node_ip(n, v6) for n in who for v6 in (False, True)) for who in (nodes, listed)
+    )
+    answer.write_text(" / ".join(parts))
 
 
 def svc_ip(n: int, v6: bool) -> str:
@@ -544,6 +567,122 @@ def hold(host: str, port: int) -> None:
                 print("no", flush=True)
 
 
+def listen(host: str, port: int) -> None:
+    """One TCP connection, held like a watch: it asks nothing more, its keepalives go on.
+    Prints "open", and how it ended if it does."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect((host, port))
+        for option, value in ((socket.TCP_KEEPIDLE, 1), (socket.TCP_KEEPINTVL, 1)):
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        print("open" if sock.recv(2) == b"ok" else "no answer", flush=True)
+        sock.settimeout(None)
+        try:
+            print("ended" if sock.recv(2) == b"" else "heard", flush=True)
+        except ConnectionResetError:
+            print("reset", flush=True)
+
+
+class Watch:
+    """A ``listen`` in one of the namespaces."""
+
+    def __init__(self, ns: str, host: str, port: int) -> None:
+        self.process = subprocess.Popen(
+            ["ip", "netns", "exec", ns, sys.executable, str(Path(__file__))]
+            + ["listen", host, str(port)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.said = [self._line()]
+
+    def _line(self) -> str:
+        assert self.process.stdout is not None
+        return self.process.stdout.readline().strip()
+
+    def end(self, limit: float) -> str:
+        """How the connection ended, within ``limit`` seconds, or "" when it stands."""
+        if len(self.said) == 1 and select.select([self.process.stdout], [], [], limit)[0]:
+            self.said.append(self._line())
+        return self.said[1] if len(self.said) > 1 else ""
+
+
+def apiserver_leaves(
+    results: dict[str, bool], answer: Path, restart_watcher: Callable[[], None]
+) -> None:
+    """ "c" leaves the cluster with its apiserver running, as a node does that Replace took
+    out (#6860). "a" holds connections to it. ``answer`` is what the apiserver of "a" says.
+    The route to "c" stays, as on a node whose k3s was restarting when "c" left: flannel
+    removes a route only when it sees the node go."""
+    families = (("v4", False), ("v6", True))
+    for tag, v6 in families:
+        flag = "-6" if v6 else "-4"
+        sh("ip", flag, "route", "replace", pod_net("c", v6), "via", node_ip("c", v6), ns="a")
+        sh("ip", flag, "route", "replace", pod_net("a", v6), "via", node_ip("a", v6), ns="c")
+    new = {
+        f"{tag} {who}": (ns, "tcp", svc_ip(13, v6), 443)
+        for tag, v6 in families
+        for who, ns in (("pod", "a5"), ("node", "a"))
+    }
+    for name, check in new.items():
+        results[f"apiserver listed: {name}"] = wait_for(check, True, 8) is not None
+    through = {name: Watch(ns, host, port) for name, (ns, _, host, port) in new.items()}
+    others = {
+        f"{tag} {who}": Watch(ns, host, port)
+        for tag, v6 in families
+        for who, ns, host, port in (
+            ("pod to a member", "a5", svc_ip(12, v6), 443),
+            ("node to a member", "a", svc_ip(12, v6), 443),
+            ("node to its own address, as k3s joins", "a", node_ip("c", v6), 6443),
+        )
+    }
+    held = {**through, **others}
+
+    def look(limit: float, until: Callable[[], bool] = lambda: False) -> None:
+        """Any change of a route makes it ask, 10 s after the last time at the earliest."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end and not until():
+            for change in ("add", "del"):
+                sh("ip", "route", change, "blackhole", "198.51.100.0/24", ns="a")
+            time.sleep(1)
+
+    def resets() -> bool:
+        table = sh("nft", "list", "table", "inet", "spatium_cluster_scope", ns="a").stdout
+        return "reject" in table
+
+    try:
+        for state, nodes, listed in (
+            ("listed", "abc", "abc"),
+            ("slow", "abc", "ab"),
+            ("leaving", "ab", "abc"),
+        ):
+            cluster_has(answer, nodes, listed)
+            look(12)
+            for name, watch in held.items():
+                stands = watch.said == ["open"] and not watch.end(0)
+                results[f"apiserver {state}: {name} stands"] = stands
+        # It has left by the time the watcher is started anew.
+        cluster_has(answer, "ab", "ab")
+        restart_watcher()
+        look(25, until=lambda: all(watch.end(0) for watch in through.values()))
+        for name, watch in through.items():
+            results[f"apiserver leaves: {name} is told"] = watch.end(0) == "reset"
+        for name, watch in others.items():
+            results[f"apiserver leaves: {name} stands"] = not watch.end(0)
+        # The kernel has closed them in its table too, so they are not ended time and again.
+        look(15, until=lambda: not resets())
+        results["apiserver left: nothing more to end"] = not resets()
+        # It is back, and kube-proxy knows it before anybody has asked the cluster again.
+        for name, check in new.items():
+            results[f"apiserver left: a new one of {name} is not refused"] = reaches(check)
+    finally:
+        for watch in held.values():
+            watch.process.kill()
+    for tag, v6 in families:
+        sh("ip", "-6" if v6 else "-4", "route", "del", pod_net("c", v6), ns="a")
+
+
 def ask(held: subprocess.Popen) -> bool:
     assert held.stdin is not None and held.stdout is not None
     held.stdin.write("\n")
@@ -568,7 +707,19 @@ def main(work: Path) -> None:
         )
         for ns in ("lan", "lan2", "a", "b", "c", "a5", "a6", "b5", "b6", "c5")
     ]
-    watcher = None
+    watchers: list[subprocess.Popen] = []
+
+    def start_watcher() -> None:
+        for watcher in watchers:
+            watcher.kill()
+        watchers.append(
+            subprocess.Popen(
+                ["ip", "netns", "exec", "a", sys.executable, str(SCRIPT), "watch"],
+                env=envs["a"],
+                stderr=subprocess.DEVNULL,
+            )
+        )
+
     results: dict[str, bool] = {}
     try:
         for server in servers:
@@ -603,11 +754,7 @@ def main(work: Path) -> None:
             ("b", "tcp", pod_ip("a", 5, True), 8080, "fd00:50::1:11")
         )
 
-        watcher = subprocess.Popen(
-            ["ip", "netns", "exec", "a", sys.executable, str(SCRIPT), "watch"],
-            env=envs["a"],
-            stderr=subprocess.DEVNULL,
-        )
+        start_watcher()
         time.sleep(1.5)
         # "c" joins: it has a route to "a" first, "a" learns its own last.
         sh("ip", "route", "add", pod_net("a"), "via", node_ip("a"), ns="c")
@@ -621,6 +768,7 @@ def main(work: Path) -> None:
         sh("ip", "route", "del", pod_net("c"), ns="a")
         host = ("c", "tcp", pod_ip("a", 5), 8080)
         results["removed node: dropped within 8s"] = wait_for(host, False, 8) is not None
+        apiserver_leaves(results, work / "a" / "cluster", start_watcher)
 
         off = Path(envs["a"]["SPATIUM_CLUSTER_SCOPE_STATE"]).parent / "disabled"
         lan_check = ("lan", "tcp", "10.63.0.1", 443)
@@ -654,7 +802,7 @@ def main(work: Path) -> None:
             wait_for(("lan", "tcp", "10.63.0.1", 443), False, 15) is not None
         )
     finally:
-        if watcher:
+        for watcher in watchers:
             watcher.kill()
         for server in servers:
             server.kill()
@@ -666,6 +814,8 @@ if __name__ == "__main__":
         serve()
     elif sys.argv[1] == "hold":
         hold(sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[1] == "listen":
+        listen(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1] == "probe":
         probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), *sys.argv[5:])
     else:

@@ -407,6 +407,79 @@ async def test_a_source_that_goes_while_reserved_leaves_no_ghost_on_release(
 
 
 @pytest.mark.asyncio
+async def test_a_text_typed_while_reserved_does_not_bring_back_a_gone_host(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#6908: the edit moves the lock's time, but the source has gone all the same."""
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    static_id = await _reserve(client, r, scope_id)
+    await _sync(db_session, r, [])
+    ip_id = str((await _row(db_session, r, ADDRS[0])).id)
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers, json={"description": "my own text"}
+    )
+    assert resp.status_code == 200, resp.text
+    await _release(client, r, static_id)
+    assert _values(await _row(db_session, r, ADDRS[0])) == ("available", "", "my own text")
+
+
+@pytest.mark.parametrize("release_first", [True, False])
+@pytest.mark.asyncio
+async def test_a_written_free_row_is_free_again_after_a_reservation_in_between(
+    client: AsyncClient, db_session: AsyncSession, release_first: bool
+) -> None:
+    """#6908: a reservation's takeover and release are no choice of a status."""
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    await _sync(db_session, r, [])
+    db_session.add(
+        IPAddress(subnet_id=r.subnet_id, address=ADDRS[0], status="available", description="spare")
+    )
+    await db_session.commit()
+    await _sync(db_session, r)
+    assert (await _row(db_session, r, ADDRS[0])).status == "docker-container"
+    static_id = await _reserve(client, r, scope_id)
+    if release_first:
+        await _release(client, r, static_id)
+        assert (await _row(db_session, r, ADDRS[0])).status == "docker-container"
+        await _sync(db_session, r, [])
+    else:
+        await _sync(db_session, r, [])
+        await _release(client, r, static_id)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None and row.docker_host_id is None
+    assert (row.status, row.description) == ("available", "spare")
+
+
+@pytest.mark.parametrize("source_stays", [True, False])
+@pytest.mark.asyncio
+async def test_a_host_that_comes_to_a_reserved_address_gets_the_row_on_release(
+    client: AsyncClient, db_session: AsyncSession, source_stays: bool
+) -> None:
+    """#6908: the reservation first, its host after it."""
+    r = await _rig(db_session)
+    scope_id = await _scope(db_session, r)
+    await _sync(db_session, r, [])
+    static_id = await _reserve(client, r, scope_id)
+    await _sync(db_session, r)
+    row = await _row(db_session, r, ADDRS[0])
+    assert _values(row)[:2] == ("static_dhcp", "printer") and row.user_modified_at is not None
+    if not source_stays:
+        await _sync(db_session, r, [])
+    await _release(client, r, static_id)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row.user_modified_at is None
+    assert (row.status == "available") is not source_stays
+
+    await _sync(db_session, r)
+    row = await _row(db_session, r, ADDRS[0])
+    assert _values(row)[:2] == SOURCE
+    await _sync(db_session, r, [])
+    assert await _row(db_session, r, ADDRS[0]) is None
+
+
+@pytest.mark.asyncio
 async def test_a_release_keeps_the_lock_an_edit_set_before_the_reservation(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -564,12 +637,20 @@ _NOT_AN_OPERATOR_EDIT = {
     "services/dhcp/static_ipam.py": {
         "upsert_ipam_for_static",
         "_give_back",
+        "_take_row_back",
         "_keep_vacated_row",
         "_mirror_lease_onto",
         "_restore_operator_fields",
         "settle_planned_rows",
         "settle_moved_reservation",
         "settle_refused_reservation",
+    },
+    # A mirror claiming and releasing its rows (#6908).
+    "services/integration_claim.py": {
+        "claim_address",
+        "_drop_released_identity",
+        "_free_again",
+        "release_vanished",
     },
     # The system's own rows and housekeeping.
     "services/e911/address_bindings.py": {"keep_row_if_bound"},
@@ -654,3 +735,52 @@ def test_every_operator_writer_of_an_address_stamps_it() -> None:
         "stamp_operator_edit, so an integration's sync would take an operator's "
         f"write back (#6870): {missing}"
     )
+
+
+@pytest.mark.parametrize("saved_first", [True, False])
+@pytest.mark.asyncio
+async def test_a_reservation_from_an_earlier_build_leaves_nothing_behind(
+    client: AsyncClient, db_session: AsyncSession, saved_first: bool
+) -> None:
+    """#6908: a sync wrote the container's name and status under the reservation,
+    and left its DNS name and MAC on the row."""
+    r = await _rig(db_session)
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    st = await db_session.get(DHCPStaticAssignment, uuid.UUID(static_id))
+    row = await _row(db_session, r, ADDRS[0])
+    assert st is not None and row is not None
+    st.ipam_metadata_snapshot = None
+    row.status, row.hostname, row.user_modified_at = "docker-container", SOURCE[1], None
+    row.fqdn = "printer.example.test"
+    await db_session.commit()
+
+    if saved_first:
+        resp = await client.put(
+            f"/api/v1/dhcp/statics/{static_id}", headers=r.headers, json={"description": "floor 2"}
+        )
+        assert resp.status_code == 200, resp.text
+    await _release(client, r, static_id)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None and _values(row)[:2] == SOURCE
+    assert (row.fqdn, row.mac_address, row.user_modified_at) == (None, None, None)
+
+
+@pytest.mark.parametrize("mirrored", ["unifi-client", "reserved"])
+@pytest.mark.asyncio
+async def test_no_gone_host_comes_back_whatever_status_its_mirror_wrote(
+    client: AsyncClient, db_session: AsyncSession, mirrored: str
+) -> None:
+    """#6908: a mirror also writes statuses that are in no list of its own."""
+    r = await _rig(db_session)
+    row = await _row(db_session, r, ADDRS[0])
+    assert row is not None
+    row.status, ip_id = mirrored, str(row.id)
+    await db_session.commit()
+    static_id = await _reserve(client, r, await _scope(db_session, r))
+    await _sync(db_session, r, [])
+    resp = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=r.headers, json={"description": "my own text"}
+    )
+    assert resp.status_code == 200, resp.text
+    await _release(client, r, static_id)
+    assert _values(await _row(db_session, r, ADDRS[0])) == ("available", "", "my own text")
