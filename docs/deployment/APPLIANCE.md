@@ -4442,12 +4442,11 @@ replacement told the seed to evict it.
   backup restored onto one rebuilt node asks for one database instance, whether
   or not the node has the old seed's hostname, and saved synchronous
   replication stays off until there is a second instance to replicate to.
-  Rebuild the other nodes by installing, pairing and promoting them, and revoke
-  the old rows.
+  The seed also removes what its cluster still holds of each such node, as
+  after a demote, and its row reads **left**. Rebuild the other nodes by
+  installing, pairing and promoting them, and revoke the old rows.
 - If the nodes cannot be read, the archive's roles are kept and the warnings say
-  so: restore the same backup again once the Kubernetes API answers. Restoring
-  again also repairs an install that an earlier release left counting nodes
-  that no longer exist, or with a seed that no longer exists.
+  so: restore the same backup again once the Kubernetes API answers.
 - **Replace** on a member that is silent and has no Kubernetes node also brings
   the database's instance count down, since no replacement is filling that slot.
 - While a restore runs, supervisor heartbeats are answered 503 and retried, so
@@ -4470,6 +4469,31 @@ install that is not an appliance), `booted_release_mismatch`, and
 the console are different releases, and it is allowed only there. The
 audit row `pre_upgrade_put_back` is written after the put-back into the
 restored database; the same facts are logged as `pre_upgrade_put_back_applied`.
+
+<a id="install-stuck-on-missing-nodes"></a>
+**An install already stuck this way (#6269).** An earlier release could leave
+one node asking the database for two or three copies, with database, api and
+web UI pods `Pending`. First upgrade the node from its own row in **Fleet**
+([rollouts while a member is lost](#rollouts-while-a-member-is-lost)), then
+restore the same backup again. The restore takes the missing nodes out, the
+database goes down to one instance, and the supervisor removes the waiting
+copy and its empty volume claim, with nothing to do on the node. It also
+repairs a seed that no longer exists. If the missing members were replaced
+before the upgrade, so that no row counts them any more, nothing needs
+restoring: a control plane of one member, on a cluster of one node with its
+primary database pod Ready, goes down to one instance by itself.
+
+If synchronous replication with durability `required` was saved, a stuck
+install cannot commit, so nobody can sign in to upgrade or restore. Take the
+setting off the database on the node first, then sign in and turn synchronous
+replication off under **Appliance → Cluster → Database** before you go on, or
+it is written back:
+
+```bash
+sudo k3s kubectl -n spatium patch cluster.postgresql.cnpg.io \
+  spatium-control-spatiumddi-postgresql --type merge \
+  -p '{"spec":{"postgresql":{"synchronous":null}}}'
+```
 
 **Coming from 2026.09.04-1 or earlier: do not go back to it.** Take a
 backup before the upgrade. 2026.10.02-1 adds 22 migrations that
@@ -5116,6 +5140,7 @@ run on the seed either, no node has a working supervisor. Before #6607 the
 rollout stopped at the first member. For releases without this, see
 [Troubleshooting](../TROUBLESHOOTING.md#a-node-without-a-supervisor-after-an-upgrade).
 
+<a id="rollouts-while-a-member-is-lost"></a>
 **Rollouts while a member is lost (#6516).** The api, the worker and the web
 UI run one copy per control-plane node, and a rollout replaces one copy at a
 time. A copy whose node is gone is missing already. It used to count as the

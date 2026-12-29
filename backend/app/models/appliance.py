@@ -1041,8 +1041,9 @@ class Appliance(Base):
     # #1059's CloudNativePG size hold until the replacement is promoted, and
     # a demote must never arm it — the slot is given up on purpose, so the
     # control plane scales down to the committed count. Also True for a
-    # Replace of a member this cluster has no Node for (#6269): nothing is
-    # coming to fill that slot either. Cleared with ``evict_requested``.
+    # Replace of a member this cluster has no Node for, and for a row a
+    # restore takes out for the same reason (#6269): nothing is coming to fill
+    # that slot either. Cleared with ``evict_requested``.
     evict_after_demote: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.text("false")
     )

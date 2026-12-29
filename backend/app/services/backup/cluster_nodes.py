@@ -14,6 +14,13 @@ carry, a row that holds a ``cluster_role`` and has no Node loses the role. The
 row itself stays in Fleet, and the restore names it. When no row is then the
 seed, the control-plane appliance that is a Node here is recorded as it.
 
+A row that loses its role is also handed to the seed's eviction, flagged as a
+demote's cleanup is, which is what Replace does for such a member. An install
+an earlier release left stuck already asks the database for those copies, and
+the seed's supervisor puts that scale-down off for as long as one is not ready,
+until it is told the node is gone for good. A Node that is only rebooting or cut
+off is still a Node, so its row is never touched.
+
 Nothing is changed unless at least one appliance row is a Node of this cluster,
 so a Node list that cannot be matched to the registry settles nothing. Docker
 Compose and Helm have no rows with a role and are never asked.
@@ -57,6 +64,14 @@ _SET_ASIDE = (
     "evict_requested = DEFAULT",
     "evict_after_demote = DEFAULT",
 )
+
+# The same, with the eviction asked of the seed (see the module docstring).
+_EVICT = {
+    "cluster_join_state": "cluster_join_state = 'evicting'",
+    "cluster_join_state_at": "cluster_join_state_at = now()",
+    "evict_requested": "evict_requested = true",
+    "evict_after_demote": "evict_after_demote = true",
+}
 
 
 @dataclass
@@ -133,8 +148,23 @@ async def settle(db_url: str) -> ClusterOutcome:
                         )
                     )
                 }
-                assignments = ", ".join(a for a in _SET_ASIDE if a.split(" ")[0] in have)
+                # The seed removes etcd members by hostname, so a name another
+                # row is joining under is left alone, as after a demote (#6399).
+                joining = {
+                    k8s_node_name(r.get("hostname"))
+                    for r in rows
+                    if r.get("cluster_role") not in _ROLES
+                    and r.get("desired_cluster_role") == "member"
+                }
                 for r in gone:
+                    # Only with both flags: without ``evict_after_demote`` the
+                    # seed reads a Replace and holds the database's size.
+                    evict = set(_EVICT) <= have and k8s_node_name(r.get("hostname")) not in joining
+                    assignments = ", ".join(
+                        _EVICT.get(column, a) if evict else a
+                        for a in _SET_ASIDE
+                        if (column := a.split(" ")[0]) in have
+                    )
                     await conn.execute(
                         text(
                             f"UPDATE appliance SET {assignments} "  # noqa: S608 — fixed columns
@@ -171,7 +201,9 @@ async def settle(db_url: str) -> ClusterOutcome:
         out.warnings.append(
             "Taken out of the control plane, because this cluster has no node of that name: "
             f"{names}. Their rows are still in Fleet and no longer count towards the "
-            "control-plane size. Revoke a row once you know its appliance is gone. A node you "
+            "control-plane size, and the control plane removes what is left of those nodes "
+            "from this cluster, as after Replace, so the database stops waiting for their "
+            "copies. Revoke a row once you know its appliance is gone. A node you "
             "install again pairs as a new appliance, which you then promote."
         )
     if out.seed:

@@ -1030,7 +1030,8 @@ may be missing while a rollout replaces the others.
 - **The backup of a larger control plane on one node.** Upgrade the node from its
   own row in **Fleet** to a release with the fix. It counts the nodes when the
   upgrade starts and does without the copies that have none, so the control plane
-  comes free by itself.
+  comes free by itself. The database may still ask for the missing copies; see
+  [an install already stuck this way](deployment/APPLIANCE.md#install-stuck-on-missing-nodes).
 
 A release with the fix finishes the rollout in both cases, without the lost
 member too, once its node has been `NotReady` for five minutes.

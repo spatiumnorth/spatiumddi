@@ -5338,6 +5338,28 @@ class CnpgScale:
         return None if self.error else requested
 
 
+def _one_node_runs_the_primary(primary: str, namespace: str) -> bool:
+    """#6269 — True when this cluster is a single node and ``primary`` is Ready
+    on it. With one instance per node, no other instance can then run at all.
+    False whenever that cannot be read."""
+    try:
+        nodes = _get_items("/api/v1/nodes")
+        if len(nodes) != 1:
+            return False
+        status, resp = _request(
+            "GET", f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(primary)}"
+        )
+        if status != 200:
+            return False
+        pod = json.loads(resp)
+        return (
+            _is_ready_instance(pod)
+            and (pod.get("spec") or {}).get("nodeName") == nodes[0]["metadata"]["name"]
+        )
+    except (RuntimeError, OSError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def patch_cnpg_instances(
     instances: int,
     *,
@@ -5411,6 +5433,13 @@ def patch_cnpg_instances(
     reporting), and then the smaller spec is what stops it re-creating them
     on the nodes that are left.
 
+    #6269 — the same is lifted, with nobody saying so, for a scale-down to ONE
+    instance on a cluster that is ONE node with the primary Ready on it. That
+    needs no memory of who left: a restore of a larger control plane's backup,
+    or a Replace on an earlier release, leaves a Cluster asking for copies that
+    have no node, and no eviction is left to announce them. A node that only
+    reboots or is cut off is still a node, so this never applies then.
+
     Note the affinity patch can strand an instance whose PVC is already
     bound to a node that now hosts another instance — it goes Pending until
     the operator deletes that REPLICA's PVC (never the primary's) and lets
@@ -5441,6 +5470,7 @@ def patch_cnpg_instances(
     if status != 200:
         return CnpgScale(error=f"kubeapi GET status {status}: {resp[:200]!r}")
     ready = reported = None
+    primary = target_primary = ""
     try:
         doc = json.loads(resp)
         spec = doc.get("spec", {}) or {}
@@ -5454,6 +5484,8 @@ def patch_cnpg_instances(
         reported_raw = cr_status.get("instances")
         ready = int(ready_raw) if ready_raw is not None else None
         reported = int(reported_raw) if reported_raw is not None else None
+        primary = str(cr_status.get("currentPrimary") or "")
+        target_primary = str(cr_status.get("targetPrimary") or "")
     except (ValueError, TypeError, AttributeError):
         current = current_aa = current_enabled = current_sync = None
     size_change = current != instances
@@ -5464,7 +5496,15 @@ def patch_cnpg_instances(
             deferred = hold_reason or "scale-down held by the caller"
         elif ready is None or reported is None:
             deferred = "the Cluster reports no readiness yet"
-        elif ready < reported and not (shrink_past_unready and instances >= ready):
+        elif ready < reported and not (
+            (shrink_past_unready and instances >= ready)
+            or (
+                instances == ready == 1
+                and primary
+                and primary == target_primary
+                and _one_node_runs_the_primary(primary, namespace)
+            )
+        ):
             deferred = f"readyInstances {ready} < instances {reported}"
     result = CnpgScale(current=current if isinstance(current, int) else None,
                        ready=ready, reported=reported, deferred=deferred)
