@@ -141,6 +141,17 @@ rules:
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+    # #7044 — two copies can each take the same new timeline number at
+    # different points, and the only proof of that is in their
+    # ``pg_wal/<timeline>.history`` files, which no status endpoint serves.
+    # The stuck-instance check reads them with an exec (``get`` for the
+    # WebSocket upgrade, ``create`` as newer apiservers also ask for). RBAC
+    # cannot narrow an exec, so the ValidatingAdmissionPolicy below does: this
+    # ServiceAccount may run ``ls`` of pg_wal and ``cat`` of one history file
+    # in the postgres container of a ``<cluster>-<n>`` pod, and nothing else.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
     # #2190/#2403 — the role-label gate reads each role DaemonSet's pod
     # template (k8s_api.daemonset_template_env) to hold a node's role label
     # until the template carries the node's assigned group. Without this a
@@ -193,6 +204,50 @@ subjects:
   - kind: ServiceAccount
     name: spatium-supervisor
     namespace: spatium
+---
+{{- /* #7044 — narrows the ``pods/exec`` of the Role above to exactly what
+       k8s_api._history_fork runs; the paths are k8s_api._PG_WAL_DIR's. It
+       matches only the supervisor's own requests, so kubectl exec and the
+       CNPG operator are not touched. */}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: spatium-supervisor-exec
+  labels:
+    {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec"]
+  matchConditions:
+    - name: from-the-supervisor
+      expression: request.userInfo.username == 'system:serviceaccount:spatium:spatium-supervisor'
+  validations:
+    - message: the supervisor may only read the timeline history files of a database instance
+      expression: >-
+        request.name.matches('^.+-postgresql-[0-9]+$') &&
+        has(object.container) && object.container == 'postgres' &&
+        !(has(object.stdin) && object.stdin) &&
+        !(has(object.tty) && object.tty) &&
+        has(object.command) && object.command.size() == 2 &&
+        ((object.command[0] == 'ls' &&
+        object.command[1] == '/var/lib/postgresql/data/pgdata/pg_wal') ||
+        (object.command[0] == 'cat' &&
+        object.command[1].matches('^/var/lib/postgresql/data/pgdata/pg_wal/[0-9A-F]{8}[.]history$')))
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: spatium-supervisor-exec
+  labels:
+    {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
+spec:
+  policyName: spatium-supervisor-exec
+  validationActions: ["Deny"]
 ---
 {{- /* #272 — the supervisor scales the CNPG Postgres Cluster directly
        (``k8s_api.patch_cnpg_instances`` from the heartbeat): a promote once

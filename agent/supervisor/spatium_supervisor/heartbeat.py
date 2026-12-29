@@ -823,14 +823,15 @@ def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.Postg
     says what is wrong. A replica that logs a line or two while it joins, or
     a follower that logs a burst across a switchover, logs neither (#2765).
     ``postgres_instance_reclone_held`` (info) is logged once per reason when a
-    due loop is NOT re-cloned because nothing proves its WAL is gone.
+    due loop is NOT re-cloned because nothing proves it cannot recover.
     ``postgres_instance_stuck_clock_reset`` (info) is logged when a reported
     loop's clock restarts under a new primary. ``postgres_slot_state_unknown``
     (warning) is logged once per reason the primary's slot state could not
     be read or its TLS did not verify against the cluster CA (every loop is
     then held), and ``postgres_slot_state_read`` (info) once when a verified
     read succeeds again. ``postgres_instance_reclone``
-    is logged when CNPG is asked to rebuild one."""
+    is logged when CNPG is asked to rebuild one; with ``history_fork`` (both
+    switch points) when the proof was its timeline history (#7044)."""
     from . import k8s_api  # noqa: PLC0415
 
     result = k8s_api.reclone_stuck_postgres_instances(
@@ -913,10 +914,12 @@ def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.Postg
                 reason=reason,
             )
     for instance in result.marked:
+        fork = result.history_forks.get(instance)
         log.warning(
             "supervisor.heartbeat.postgres_instance_reclone",
             instance=instance,
             annotation="alpha.cnpg.io/unrecoverable",
+            **({"history_fork": fork} if fork else {}),
         )
     if result.deferred_reason and any(
         s.get("confirmed") and s["seconds"] >= k8s_api.STUCK_INSTANCE_AFTER_S

@@ -645,7 +645,25 @@ lost`) and can never catch up by streaming. A former primary whose `pg_rewind`
 needs WAL that is gone loops the same way. CNPG retries both for ever, and the
 cluster-health database row reads `degraded` (`readyInstances` below `instances`).
 
-Rebuild that one instance from the primary. Never the primary itself:
+A copy can also be stuck while its slot reads `reserved` and its pod is Ready:
+after all nodes were down, two copies may each have been promoted to the same
+timeline number at different points (#7044). The cluster-health row then names
+the copy as `not streaming`, and its log repeats `invalid resource manager ID`
+or `invalid record length` at one position. To confirm it, compare the history
+file of the highest number in that copy's `pg_wal` with the primary's file of
+the same name; different switch points mean the copy can never follow:
+
+```bash
+kubectl -n spatium exec <cluster>-<n> -c postgres -- ls /var/lib/postgresql/data/pgdata/pg_wal
+kubectl -n spatium exec <cluster>-<n> -c postgres -- cat /var/lib/postgresql/data/pgdata/pg_wal/<timeline>.history
+kubectl -n spatium get cluster <cluster> -o jsonpath='{.status.currentPrimary}'
+# then the same cat on that pod
+```
+
+On the appliance the seed supervisor re-clones such a copy by itself once it has
+looped for 10 minutes (see APPLIANCE.md, "WAL retention and stuck instances").
+If it has not, or elsewhere, rebuild that one instance from the primary. Only the
+copy that is named, never the primary:
 
 ```bash
 # k3s appliance; <n> is the stuck instance's number, not the primary's.
