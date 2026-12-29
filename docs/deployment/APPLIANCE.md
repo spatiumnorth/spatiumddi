@@ -671,8 +671,9 @@ the reference topologies are in
     the instance's pod and PVCs and join a fresh copy from the primary
     (`supervisor.heartbeat.postgres_instance_reclone`). One instance at a
     time, never the primary, never during a failover or switchover, and
-    only while the primary is Ready. And only with proof the WAL the
-    instance needs is gone, because a re-clone copies the whole database:
+    only while the primary is Ready. And only with proof the instance cannot
+    recover, because a re-clone deletes that copy's data and copies the whole
+    database. For WAL that is gone,
     the supervisor reads the primary's replication slots from CNPG's
     instance status (`/pg/status` on port 8000 of the primary pod), with
     the endpoint's TLS verified against the cluster CA under the name
@@ -686,13 +687,37 @@ the reference topologies are in
     keeps failing. A standby that only cannot reach the primary logs the
     future-timeline refusal too, but its slot still reads `reserved`: it is
     held (`supervisor.heartbeat.postgres_instance_reclone_held`, with the
-    reason) and catches up once it reconnects. If the primary's status
+    reason) and catches up once it reconnects, unless it is on another
+    history (next paragraph). If the primary's status
     cannot be read, or its certificate does not verify, or the CA ConfigMap
     is missing, nothing is re-cloned
     (`supervisor.heartbeat.postgres_slot_state_unknown`, once per reason). While it runs, the database row on the
     cluster-health page reads `degraded` (`readyInstances` below
-    `instances`). The manual equivalent is `kubectl cnpg destroy <cluster>
-    <n>`, or deleting the instance's PVC and then its pod.
+    `instances`, or the copy named as not streaming). The manual equivalent
+    is `kubectl cnpg destroy <cluster> <n>`, or deleting the instance's PVC
+    (`--wait=false`) and then its pod; only for the copy that is named, never
+    the primary.
+  - **Two copies on the same timeline number (#7044).** When all nodes are
+    shut down and started minutes apart, two copies can each be promoted to
+    the same new timeline, at different points. The former primary's
+    `pg_rewind` compares the numbers only ("no rewind required"), so it runs
+    as a standby on its own history and loops for ever, with its slot
+    `reserved`. The proof is in the files: before it holds such a loop, the
+    supervisor compares the latest `pg_wal/<timeline>.history` of the copy
+    with the primary's file of the same number. A different switch point in
+    any line is two histories that never meet again, and the copy is
+    re-cloned (`supervisor.heartbeat.postgres_instance_reclone`, with
+    `history_fork` naming both switch points). A file that is missing, empty,
+    cut short or unreadable is not a difference, nor is one list being the
+    start of the other, a copy on a higher timeline than the primary, or a
+    primary that changed between the two reads. The files are read with an
+    exec into the database pods. A ValidatingAdmissionPolicy
+    (`spatium-supervisor-exec`) narrows the supervisor's `pods/exec` to `ls`
+    of `pg_wal` and `cat` of one history file in the postgres container of an
+    instance pod. A copy that streams without a loop is not compared. Two
+    copies that were promoted from the very same position hold identical files
+    although they cannot follow each other; that case is not detected, and the
+    copy is rebuilt by hand.
   - **A node that reboots while another one is lost (#6562).** CloudNativePG
     makes no pod while one of the database's pods is Pending or on its way
     out, and the pod on a lost node is that for as long as the node is away.
