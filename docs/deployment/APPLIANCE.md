@@ -749,6 +749,41 @@ the reference topologies are in
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
+  - **A password (#6907).** Redis has none unless you set one. Add `auth` to
+    the `redis` block that is already in the `spatium-control`
+    HelmChartConfig (`kubectl -n kube-system edit helmchartconfig
+    spatium-control`):
+
+    ```yaml
+        redis:
+          auth:
+            enabled: true
+            # existingSecret: my-redis    # your own: make it first, in the
+            #                             # namespace spatium, key redis-password
+    ```
+
+    Redis, the api, the worker and beat restart with it, one pod after the
+    other, and keep their data. That takes about four minutes on three nodes.
+    For two of them some api pods cannot use Redis yet, and `/health/ready`
+    names it.
+
+    Then look at the copies. One of them can be left behind (#7110): it
+    follows the other copy instead of the master, and no Sentinel knows it.
+
+    ```bash
+    for i in 0 1 2; do
+      kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c redis -- \
+        redis-cli -a <password> info replication |
+        grep -E '^(role|master_host|connected_slaves):'
+    done
+    ```
+
+    All is well when the master has `connected_slaves:2`. If not, delete the
+    pod of the copy whose `master_host` is not the master. The new one asks
+    for the master and follows it.
+
+    The supervisor may read the Secret that has it, because the Sentinels
+    want the password too when it asks them for the master (below).
   - **Two copies on one node (#6719).** A node runs one copy, and a copy's
     volume stays on its node. After a **Replace** the lost member's copy
     waits for a node without one. A live member that reboots before the
@@ -776,6 +811,11 @@ the reference topologies are in
     come back, the other two have a master after about two minutes. When it
     takes longer:
     [Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
+  - **A lost node can split the vote (#6941).** The two Sentinels that are
+    left both have to agree on a new master, which takes 6 to 8 seconds. Now
+    and then both begin at the same moment, and each votes for itself. They
+    try again 40 seconds later, one after the other, so Redis has a master in
+    less than a minute. No background job starts until then.
 - **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
   speaker, `frrk8s.external=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
@@ -5644,6 +5684,13 @@ without the header — is logged as `supervisor.heartbeat.refused_not_revocation
 and nothing is torn down: the node keeps serving its last applied roles.
 For a control plane that predates the header, the supervisor also accepts
 the two 403 details it answered for the same refusals.
+
+**What happens to its servers (#197).** The appliance's DNS and DHCP servers
+go with it: the DHCP servers at once, the DNS servers in the background, listed
+as **Removing…** until their query log has been taken off them (#6943; see
+[DNS.md](../features/DNS.md#designating-the-group-primary-934)). After
+Re-authorize the agents register again as new servers, a DNS agent as soon as its
+old server is gone.
 
 **Bringing a revoked appliance back (#6738).** Registration and
 `/supervisor/poll` refuse a revoked row with the same 403, before anything

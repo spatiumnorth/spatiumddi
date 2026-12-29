@@ -1069,6 +1069,20 @@ one of these copies, it deletes the volume claim of the copy that waits
 starts on that node and fetches the data from the master. While no node is free it changes
 nothing.
 
+**When Redis has a password** (`redis.auth.enabled`), its Sentinels want it too. The
+supervisor takes it from the Secret that the copies take it from:
+`spatium-control-spatiumddi-redis`, or your own (`redis.auth.existingSecret`). When a Sentinel
+refuses to answer all the same, the volume stays, and the log has
+`supervisor.redis.sentinels_refuse` with what each Sentinel said. That says nothing about the
+master, Redis may well have one. The supervisor asks again every half minute and goes on by
+itself once this is mended:
+
+| The log says | What to do |
+|---|---|
+| `the supervisor may not read the Secret` | The right to read it comes with the control plane's chart (the role `spatium-control-spatiumddi-redis-supervisor`, from 1.1.2 on), and during an upgrade that can be some minutes behind the supervisor. If it stays away, that chart was refused: [HelmChart CRs](deployment/APPLIANCE.md#helmchart-crs) says how to see why |
+| `there is no Secret`, or `has no redis-password` | Put the Secret back, with the password under the key `redis-password`. Without it no copy can start again either |
+| `has another password` | It was changed while these copies ran. Put the old one back until all copies run |
+
 **When the copy that waits was the master itself,** the others first have to choose another
 one, which takes from some seconds to a few minutes. Until then its volume stays
 (`supervisor.redis.no_master_yet`): on a new one it would have nothing to give them, and
@@ -1083,6 +1097,14 @@ which copy is the master:
 ```bash
 kubectl -n spatium exec spatium-control-spatiumddi-redis-0 -c sentinel -- \
   redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+```
+
+With a password on Redis the answer is `NOAUTH`. Add `-a <password>` to `redis-cli` then. The
+Secret above has it:
+
+```bash
+kubectl -n spatium get secret spatium-control-spatiumddi-redis \
+  -o jsonpath='{.data.redis-password}' | base64 -d
 ```
 
 If that names a copy that runs, give the one that is `Pending` a new volume. Never do this for
@@ -1101,19 +1123,37 @@ kubectl -n spatium delete pod $N
 With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). No background
 job runs, and `/health/ready` names `redis`.
 
-A copy that starts asks the Sentinels which one is the master. Two kinds of copies wait then, in
+A copy that starts asks the Sentinels which one is the master. Three kinds of copies wait then, in
 `Init:0/1`:
 
 - One that the Sentinels name as the master, on an empty volume (#6861). It never starts as the
   master while a copy with data answers, because the others would copy its nothing.
 - One that finds the master silent (#6858). With data it waits for a minute at most, and with an
   empty volume as long as a copy with data answers.
+- One that the Sentinels name as the master, with its data, while they are about to choose another
+  one (#6935, #6941). That takes 30 seconds at most. It would be a second master otherwise.
 
 Most of the time the Sentinels choose another master within seconds. When they do not, the copy
-that waits asks them to: after ten seconds if it is the one that they name, and after 40 if it is
-another one. After a power cut from which the node of `redis-0` does not come back, the other two
-have a master about two minutes after they started. The log of a copy that waits says what for,
-and what the others have:
+that waits asks them to: the first kind after ten seconds, the second after 40. The third kind does
+not ask, and starts as the master when its time is up. After a power cut from which the node of
+`redis-0` does not come back, the other two have a master about two minutes after they started.
+
+**When a node is lost, it can take almost a minute (#6941).** Two Sentinels are left then, and both
+have to agree. Now and then they begin at the same moment, and each votes for itself. The log of
+their pods has `-failover-abort-not-elected`, and when they try again
+(`Next failover delay: I will not start a failover before ...`). That is 40 seconds after the first
+try, and there is nothing to do. Before 1.1.2 it was two minutes, or a multiple of that. You need
+not wait for it. Take one of the two copies that still run, not the one on the lost node. When you
+ask its Sentinel to, it makes another copy the master at once, and answers `OK`. With a Redis
+password, add `-a <password>`:
+
+```bash
+COPY=spatium-control-spatiumddi-redis-0     # one that still runs
+kubectl -n spatium logs $COPY -c sentinel --tail=20
+kubectl -n spatium exec $COPY -c sentinel -- redis-cli -p 26379 sentinel failover mymaster
+```
+
+The log of a copy that waits in `Init` says what for, and what the others have:
 
 ```bash
 kubectl -n spatium logs spatium-control-spatiumddi-redis-2 -c render-config

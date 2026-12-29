@@ -1353,6 +1353,12 @@ redis:
     enabled: false               # internal cluster traffic; flip to true if shared
     password: ""                 # empty → generated on first install when auth.enabled=true
     existingSecret: ""           # external secret with key `redis-password`
+    # #6907 — lets the appliance's supervisor read that one Secret (generated or
+    # yours). It asks the Sentinels which copy is the master, and with a password on
+    # Redis they want it too. The appliance's firstboot sets this; elsewhere there is
+    # no supervisor.
+    supervisorRBAC:
+      enabled: false
   persistence:
     enabled: true
     size: 2Gi
@@ -1385,9 +1391,23 @@ redis:
     # ``redis_sentinel_master`` setting (default ``mymaster``); the
     # chart wires the env var to this value.
     masterName: mymaster
-    # down-after / failover tuning (ms).
+    # How long the master may be silent before a Sentinel counts it as gone.
     downAfterMs: 5000
-    failoverTimeoutMs: 60000
+    # A Sentinel whose failover did not go through tries again after two
+    # times this. When the node with the master is lost, two Sentinels are
+    # left to choose another one, and now and then both begin in the same
+    # moment, each votes for itself, and nobody has a majority. With 20 s
+    # Redis has a master about 50 s after the loss then. Until 1.1.2 this
+    # was 60000, and it took two minutes or a multiple of that (#6941).
+    # Every pod adds a second per its number (redis-1 one, redis-2 two), so
+    # that the next vote is not split as well.
+    # A number of your own is kept by an upgrade, and the pods add their
+    # second to it: with 60000 they try again after 120, 122 and 124 s.
+    # Not lower than 10000: a Sentinel that gave its vote away begins a
+    # failover of its own after two times this, and the one it voted for
+    # can need 15 s. The copy that was chosen has to be the master within
+    # this time as well (one to two seconds).
+    failoverTimeoutMs: 20000
     # How long a rolling restart waits after each new copy before it takes
     # the next one (#6935). The Sentinel in a new copy starts 5 s after
     # Redis, and hears within two more which copy is the master. The others

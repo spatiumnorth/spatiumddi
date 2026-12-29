@@ -52,7 +52,9 @@ data:
     requirepass __PASSWORD__
     sentinel sentinel-pass __PASSWORD__
     sentinel down-after-milliseconds mymaster 5000
-    sentinel failover-timeout mymaster 60000
+    # #6941 — a Sentinel tries again after two times this when a vote for a
+    # new master was split. init-redis adds a second per pod.
+    sentinel failover-timeout mymaster 20000
     sentinel parallel-syncs mymaster 1
 ---
 apiVersion: apps/v1
@@ -122,7 +124,13 @@ spec:
               if [ "${HOSTNAME}" != "redis-0" ]; then
                 echo "replicaof redis-0.redis-headless.spatiumddi.svc.cluster.local 6379" >> /data/redis.conf
               fi
-              sed -e "s/__PASSWORD__/${ESC}/g" /config/sentinel.conf > /data/sentinel.conf
+              # #6941 — each pod's Sentinel gets a second more than the one before
+              # it. With the same number in all of them the next vote after a
+              # split one begins at the same moment again, and can be split too.
+              sed -e "s/__PASSWORD__/${ESC}/g" /config/sentinel.conf |
+                awk -v pod="${HOSTNAME##*-}" \
+                  '$2 == "failover-timeout" { $4 += pod * 1000 } { print }' \
+                  > /data/sentinel.conf
               # #590 — announce this pod by its STABLE StatefulSet FQDN rather
               # than its ephemeral pod IP. A rescheduled pod otherwise returns
               # with a new IP + a new runid, so peers add a SECOND entry while

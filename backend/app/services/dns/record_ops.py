@@ -689,26 +689,27 @@ async def sweep_zone_ops(db: AsyncSession, zone: DNSZone, group_id: uuid.UUID) -
 
 
 async def primary_candidate(
-    db: AsyncSession, group_id: uuid.UUID, *, exclude_id: uuid.UUID | None = None
+    db: AsyncSession, group_id: uuid.UUID, *, exclude_ids: Collection[uuid.UUID] = ()
 ) -> DNSServer | None:
     """The server a group that has no primary should treat as one (#2276).
 
     Read-only: picks, never writes. The one ordering every election uses —
-    :func:`app.services.dns.server_move.elect_primary` (a move or a delete
-    taking the primary out), the beat self-heal, and the write path below
-    when a group has no primary at all — so all three name the same server.
+    :func:`app.services.dns.server_move.elect_primary` (a move taking the
+    primary out), :func:`app.services.dns.server_removal.mark_removing` (a
+    delete doing so), the beat self-heal, and the write path below when a group
+    has no primary at all — so all of them name the same server.
 
     Prefers a server that can actually accept writes: enabled, not paused,
     oldest first so the choice is deterministic. Falls back to any member when
     every one is disabled or paused, because a paused primary still beats none:
     a disabled one is visible in the UI, a missing one is not.
-    ``exclude_id`` names a server still in the group in this session that is
-    on its way out (see ``elect_primary``).
+    ``exclude_ids`` names servers still in the group in this session that are
+    on their way out (see ``elect_primary``).
     """
     # A server being deleted (#4173) is never the stand-in or the new primary.
     conditions = [DNSServer.group_id == group_id, DNSServer.removing_at.is_(None)]
-    if exclude_id is not None:
-        conditions.append(DNSServer.id != exclude_id)
+    if exclude_ids:
+        conditions.append(DNSServer.id.not_in(list(exclude_ids)))
     base = select(DNSServer).where(*conditions).order_by(DNSServer.created_at, DNSServer.id)
     candidate = (
         await db.execute(

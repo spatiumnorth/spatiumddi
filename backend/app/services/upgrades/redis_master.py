@@ -5,7 +5,8 @@ the master is whichever pod Sentinel last promoted. Draining the node that
 holds it used to leave the failover to Sentinel's own election, and on a
 three-node cluster that election can split: the two surviving Sentinels each
 vote for themselves, the attempt aborts with ``-failover-abort-not-elected``,
-and Sentinel waits twice ``failover-timeout`` (2 x 60 s) before trying again.
+and Sentinel waits twice ``failover-timeout`` before trying again. That was
+2 x 60 s then, and is 2 x 20 s since #6941.
 The broker had no master for ~128 s on the walk that found it, and the worker
 driving the upgrade failed its broker-round-trip liveness probe and was
 restarted with the drive inside it.

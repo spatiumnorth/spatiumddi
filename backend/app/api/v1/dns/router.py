@@ -280,7 +280,6 @@ from app.services.dns.server_move import (
     ServerMoveResult,
     catalog_unsupported_message,
     classless_zone_refusal,
-    elect_primary,
     ensure_group_catalog_compatible,
     ensure_group_classless_compatible,
     ensure_group_dnssec_policy_compatible,
@@ -295,6 +294,7 @@ from app.services.dns.server_move import (
     views_refusal,
     views_unsupported_message,
 )
+from app.services.dns.server_removal import mark_removing, start_removals
 from app.services.dns.server_resync import resync_after_reenable
 from app.services.dns.technitium_options import (
     allow_query_problem as technitium_query_problem,
@@ -3844,23 +3844,16 @@ async def delete_server(
     ``removing`` (its agent is refused, the UI shows "Removing…"), and the
     ``dns_server_removal`` task deletes the rest in batches and the row last.
     Answers 202, not 204; a client that treats any 2xx as success is unaffected.
-    Calling it again on a server already being removed re-enqueues the task,
-    which is the recovery if the first enqueue was lost.
+    If the enqueue is lost, a sweep starts the task some minutes later (#6943),
+    and so does calling this again on a server already being removed.
     """
     server = await _require_server(group_id, server_id, db)
-    already = server.removing_at is not None
-    if not already:
+    if server.removing_at is None:
         # #2276 — deleting the primary elects a successor in the same
         # transaction, the way the #934 move does. A group left without one
         # used to drop every later record write before the agent fan-out,
         # behind a 200.
-        successor = None
-        if server.is_primary:
-            successor = await elect_primary(db, server.group_id, exclude_id=server.id)
-            # The row outlives this request now; two primaries in a group
-            # 500s the agent long-poll, so it stops being one here.
-            server.is_primary = False
-        server.removing_at = datetime.now(UTC)
+        elected = await mark_removing(db, [server])
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -3871,23 +3864,16 @@ async def delete_server(
                 resource_id=str(server.id),
                 resource_display=server.name,
                 new_value=(
-                    {"primary_elected": str(successor.id), "primary_elected_name": successor.name}
-                    if successor is not None
+                    {"primary_elected": str(elected[0].id), "primary_elected_name": elected[0].name}
+                    if elected
                     else None
                 ),
                 result="success",
             )
         )
-        collect_wake(dns_server_channel(server.id), dns_group_channel(server.group_id))
         await db.commit()
         await db.refresh(server)
-    try:
-        from app.tasks.dns_server_removal import remove_dns_server  # noqa: PLC0415
-
-        await dispatch(remove_dns_server, str(server.id))
-    except Exception:
-        # The row stays "removing"; DELETE again re-enqueues (idempotent).
-        logger.exception("dns_server_removal_enqueue_failed", server_id=str(server.id))
+    await start_removals([server.id])
     return ServerResponse.from_model(server)
 
 

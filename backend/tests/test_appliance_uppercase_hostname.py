@@ -27,6 +27,7 @@ from app.models.appliance import (
 from app.models.dhcp import DHCPServer
 from app.models.dns import DNSServer, DNSServerGroup
 from tests.test_appliance_control_plane_promote import _admin, _appliance, _hdr, _seed
+from tests.test_appliance_delete_dependents import finish_removals
 from tests.test_appliance_demote_quorum import DEMOTE, _fake_kubeapi
 from tests.test_appliance_evict_etcd import _beat, _row
 
@@ -219,6 +220,7 @@ async def test_two_appliances_differing_only_in_case_never_claim_each_others_ser
         json={"password": "password123"},
     )
     assert resp.status_code == 200, resp.text
+    await finish_removals(db_session)
     db_session.expire_all()
     assert await db_session.get(DNSServer, ids["live_dns"]) is not None
     assert await db_session.get(DHCPServer, ids["live_dhcp"]) is not None

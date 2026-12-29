@@ -1584,6 +1584,11 @@ ${POSTGRES_PARAMETERS_YAML}
     # after promote (the seed supervisor patches it alongside CNPG).
     redis:
       kind: sentinel
+      # #6907 — with a password on Redis (``redis.auth.enabled``) the supervisor may
+      # read the one Secret that has it. Without one there is no such role.
+      auth:
+        supervisorRBAC:
+          enabled: true
       sentinel:
         replicas: 1  # spatium:cp-size
     # #1005 — likewise stated rather than defaulted. #787 turns this on from

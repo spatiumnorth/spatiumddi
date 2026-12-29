@@ -36,7 +36,7 @@ from app.api.v1.dns import agents as dns_agents
 from app.db import get_db
 from app.main import app
 from app.models.appliance import Appliance
-from app.models.dhcp import DHCPLease
+from app.models.dhcp import DHCPLease, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
 from app.services.audit_chain import lock_audit_chain
 from app.services.dns.tsig import ensure_group_tsig_key
@@ -68,8 +68,9 @@ async def api() -> AsyncGenerator[AsyncClient, None]:
 class Estate:
     """A group of four BIND servers whose ids rise in this order: ``low``,
     ``held`` (by the slow commit), ``mid`` (the oldest, elected when the primary
-    goes) and ``high`` (the primary, on an appliance of its own). A DHCP agent
-    reports the leases of a subnet that publishes into the group's zone."""
+    goes) and ``high`` (the primary, on an appliance of its own, which has a DHCP
+    server too). A DHCP agent reports the leases of a subnet that publishes into
+    the group's zone."""
 
     def __init__(self, api: AsyncClient) -> None:
         self.api = api
@@ -108,7 +109,18 @@ class Estate:
         # As a registration wrote it before agents sent their host (#3757).
         servers[-1].host = servers[-1].name
         servers[-1].appliance_id = appliance.id
-        db.add_all([other, *servers])
+        dhcp_group = DHCPServerGroup(name=f"dhcp-{uuid.uuid4().hex[:6]}")
+        db.add_all([other, dhcp_group, *servers])
+        await db.flush()
+        db.add(
+            DHCPServer(
+                name=servers[-1].name,
+                driver="kea",
+                host=servers[-1].name,
+                server_group_id=dhcp_group.id,
+                appliance_id=appliance.id,
+            )
+        )
         _, token = await _make_superadmin(db, password=_PASSWORD)
         await db.commit()
         self.other_id, self.appliance_id = other.id, appliance.id
@@ -264,7 +276,9 @@ async def _side_by_side(held: uuid.UUID, *requests: Request) -> list[int]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["host", "primary", "delete", "register", "first register"])
+@pytest.mark.parametrize(
+    "change", ["host", "primary", "delete", "delete_appliance", "register", "first register"]
+)
 async def test_a_lease_gets_its_name_beside_a_change_of_a_dns_server(
     estate: Estate, monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession, change: str
 ) -> None:
@@ -284,6 +298,7 @@ async def test_a_lease_gets_its_name_beside_a_change_of_a_dns_server(
         "host": estate.edit(estate.high, host="10.68.0.99"),
         "primary": estate.edit(estate.mid, is_primary=True),
         "delete": estate.delete(estate.high),
+        "delete_appliance": estate.delete_appliance(),
         "register": estate.register(monkeypatch),
         "first register": estate.register(monkeypatch, host=None),
     }[change]
@@ -298,7 +313,7 @@ async def test_a_lease_gets_its_name_beside_a_change_of_a_dns_server(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["primary", "host and primary", "register"])
+@pytest.mark.parametrize("change", ["primary", "host and primary", "delete_appliance", "register"])
 async def test_a_record_is_created_beside_a_change_of_a_dns_server(
     estate: Estate, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -309,6 +324,7 @@ async def test_a_record_is_created_beside_a_change_of_a_dns_server(
     write = {
         "primary": estate.edit(estate.mid, is_primary=True),
         "host and primary": estate.edit(estate.mid, host="10.68.0.99", is_primary=True),
+        "delete_appliance": estate.delete_appliance(),
         "register": estate.register(monkeypatch, host=None),
     }[change]
     assert await _side_by_side(estate.low, estate.add_record(), write) == [201, 200]
@@ -337,7 +353,7 @@ async def test_a_registration_that_changes_the_agent_id_waits_with_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["rename", "move", "delete_appliance"])
+@pytest.mark.parametrize("change", ["rename", "move"])
 async def test_a_change_that_waits_for_a_report_has_no_other_server(
     estate: Estate, change: str
 ) -> None:
@@ -347,7 +363,6 @@ async def test_a_change_that_waits_for_a_report_has_no_other_server(
     write = {
         "rename": estate.edit(estate.high, name="renamed", host="10.68.0.99"),
         "move": estate.edit(estate.high, group_id=str(estate.other_id)),
-        "delete_appliance": estate.delete_appliance(),
     }[change]
     async with _TestSessionLocal() as report:
         await report.execute(_op_for(estate.high))
@@ -391,6 +406,31 @@ async def test_a_move_has_the_audit_chain_when_it_waits_for_another_server(
         "register": estate.register(monkeypatch, host=None),
     }[change]
     assert await _side_by_side(estate.mid, move, write) == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_an_appliance_is_deleted_beside_a_change_that_queues_no_op(estate: Estate) -> None:
+    """The new host of another server marks the group, and the delete finds no op
+    to wait for. Only the order of their locks keeps the two apart."""
+    change = estate.edit(estate.mid, host="10.68.0.99")
+    assert await _side_by_side(estate.low, change, estate.delete_appliance()) == [200, 200]
+
+
+@pytest.mark.asyncio
+async def test_the_delete_of_an_appliance_waits_for_the_audit_chain_with_nothing(
+    estate: Estate,
+) -> None:
+    """Whoever has the audit-chain lock goes on to ask for every row of the group.
+    The delete reads the leases of the appliance's DHCP server, and that must not
+    write its DNS server's row before the audit row."""
+    async with _TestSessionLocal() as change:
+        await lock_audit_chain(change)
+        task = asyncio.ensure_future(estate.delete_appliance()())
+        await _until_waiting(1, [task])
+        assert await _free(change, estate.ids) == estate.ids
+        await change.rollback()
+        answer = await asyncio.wait_for(task, _STEP)
+    assert answer.status_code == 200, answer.text
 
 
 @pytest.mark.asyncio

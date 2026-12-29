@@ -118,7 +118,8 @@ def restarted(tmp_path):
     (data / "appendonlydir/appendonly.aof.1.incr.aof").write_text("*1")
     (tmpl / "redis.conf.tmpl").write_text("appendonly yes\n")
 
-    def run(*said: tuple, replicas: int = 3, down_after: int = 5000) -> tuple[str, int]:
+    def run(*said: tuple, replicas: int = 3, down_after: int = 5000,
+            failover_timeout: int = 20000) -> tuple[str, int]:
         """The master it goes by, and the seconds it waited."""
         (fake / "clock").write_text("1000")
         (fake / "said").write_text("".join(
@@ -127,7 +128,8 @@ def restarted(tmp_path):
         (tmpl / "replicas").write_text(str(replicas))
         (tmpl / "sentinel.conf.tmpl").write_text(
             "sentinel monitor mymaster __MASTER_HOST__ 6379 2\n"
-            f"sentinel down-after-milliseconds mymaster {down_after}\n")
+            f"sentinel down-after-milliseconds mymaster {down_after}\n"
+            f"sentinel failover-timeout mymaster {failover_timeout}\n")
         env = {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "FAKE": str(fake),
                "HOSTNAME": f"{SET}-2", "REDIS_STS": SET, "REDIS_HEADLESS": "rel-headless",
                "REDIS_NAMESPACE": "ns", "REDIS_MASTER_SET": "mymaster",
@@ -136,6 +138,7 @@ def restarted(tmp_path):
                              env=env, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0 and not out.stderr, out.stderr
         assert not (fake / "asked").exists()  # nothing but questions
+        run.log = out.stdout
         master = (data / "sentinel.conf").read_text().split()[3].split(".")[0]
         follows = "" if master == f"{SET}-2" else (
             f"replicaof {master}.rel-headless.ns.svc.cluster.local 6379\n")
@@ -163,9 +166,37 @@ def test_a_pod_that_is_not_the_master_does_not_wait(restarted):
     (99, 5000, 15),  # they reach something by its name: since this pod asks
 ])
 def test_the_old_master_does_not_wait_for_ever(restarted, heard, down_after, waited):
-    # No copy was fit, for instance: a failover that failed is tried again after two minutes.
+    # No copy was fit, for instance: a failover that failed is tried again after 40 s.
     assert restarted((0, 0, 2, 4, heard, 2), (0, 1, 2, 4, heard, 2),
                      down_after=down_after) == ("2", waited)
+
+
+@pytest.mark.parametrize(("lost", "failover_timeout", "waited"), [
+    (24, 20000, 0),  # they can find it before they try again
+    (25, 20000, 30), (40, 20000, 15), (54, 20000, 1),  # until that try is over
+    (55, 20000, 0),
+    (40, 60000, 0), (110, 60000, 25),  # an operator's own number
+])
+def test_the_old_master_waits_for_their_next_try_when_that_is_near(
+        restarted, lost, failover_timeout, waited):
+    """#6941: the vote was split when they lost it, and it comes back only now. They can need 20
+    seconds to find it, and would replace it while it runs."""
+    assert restarted((0, 0, 2, 4, -lost, 2), (0, 1, 2, 4, -lost, 2),
+                     failover_timeout=failover_timeout) == ("2", waited)
+    # Its log says so once, for whoever finds it in Init.
+    assert restarted.log.count("waits up to 30 s: the sentinels are about to") == (waited > 0)
+
+
+@pytest.mark.parametrize("promoted", [1, 13])
+def test_the_old_master_follows_the_one_that_their_next_try_has_made(restarted, promoted):
+    assert restarted((0, 0, 2, 4, -36, 2), (0, 1, 2, 4, -36, 2),
+                     (promoted, 0, 0, 6, promoted, 2)) == ("0", promoted)
+
+
+def test_nobody_waits_for_a_next_try_that_will_not_come(restarted):
+    # They know no copy, or only one of them has lost it.
+    assert restarted((0, 0, 2, 4, -36, 0), (0, 1, 2, 4, -36, 0)) == ("2", 0)
+    assert restarted((0, 0, 2, 4, -36, 2)) == ("2", 0)
 
 
 @pytest.mark.parametrize(("said", "replicas"), [
