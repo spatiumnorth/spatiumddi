@@ -138,12 +138,22 @@ Per-endpoint config (`ProxmoxNode` rows):
 
 ### Mirror semantics
 
-- **SDN VNets** (`/cluster/sdn/vnets/{vnet}/subnets`) → `Subnet` named `vnet:<vnet>`, gateway from the VNet subnet declaration. Operator-declared intent, authoritative over bridges that happen to carry the same CIDR. PVE without SDN installed returns 404 — the reconciler treats that as "no SDN" and keeps going; no error on the endpoint row.
+- **SDN VNets** (`/cluster/sdn/vnets/{vnet}/subnets`) → `Subnet` named `vnet:<vnet>`, gateway from the VNet subnet declaration. Operator-declared intent, authoritative over bridges that happen to carry the same CIDR. PVE without SDN installed returns 501 or 404 — the reconciler treats that as "no SDN" and keeps going; no error on the endpoint row. Any other failure of an SDN question (403, 500, timeout), or a VNet that is hidden from the token, leaves it unknown: the subnets mirrored from it and their gateway rows are kept (see [What could not be read](#what-could-not-be-read-is-kept)).
 - **VNet subnet inference** (opt-in via `infer_vnet_subnets`) — for VNets that exist but have no declared subnet, derive the CIDR from guests attached to the VNet. Priority: (1) exact `static_cidr` from `ipconfigN` / LXC `ip=`, gateway from `gw=`; (2) /24 guess around guest-agent runtime IPs, no gateway. The /24 path is speculative and logs a `proxmox_vnet_cidr_guessed` warning — declare subnets properly with `pvesh create /cluster/sdn/vnets/<vnet>/subnets --subnet <cidr> --gateway <ip> --type subnet` to replace guesses with exact values.
 - **Bridges + VLAN interfaces with a CIDR** → `Subnet` under the enclosing operator block (or the auto-created RFC 1918 / CGNAT supernet). Bridges without a CIDR (common L2-only VM bridges, *and* every VLAN the PVE host doesn't terminate) are skipped to avoid empty-subnet noise — use SDN for those, or add the subnet in IPAM manually.
 - **Bridge gateway IP** → one `reserved` `IPAddress` per subnet.
-- **VM NICs** → `IPAddress` with `status="proxmox-vm"`, MAC from `netN` config. Runtime IP from the QEMU guest-agent (`/nodes/{n}/qemu/{vmid}/agent/network-get-interfaces`) when the agent is enabled + running; falls back to `ipconfigN`; NIC dropped when nothing resolves. Link-local + loopback filtered.
-- **LXC NICs** → `IPAddress` with `status="proxmox-lxc"`, hostname = container hostname, MAC from `netN`. Runtime IP from `/nodes/{n}/lxc/{vmid}/interfaces`; falls back to the inline `ip=` on `netN`.
+- **VM NICs** → `IPAddress` with `status="proxmox-vm"`, MAC from `netN` config. Runtime IP from the QEMU guest-agent (`/nodes/{n}/qemu/{vmid}/agent/network-get-interfaces`) when the agent is enabled + running; falls back to `ipconfigN`; NIC dropped when nothing resolves. Every address the agent reports for the card is mirrored, those of VLAN interfaces and labelled addresses on it included, each with the machine's name and the card's MAC. Link-local + loopback filtered.
+- **LXC NICs** → `IPAddress` with `status="proxmox-lxc"`, hostname = container hostname, MAC from `netN`. Runtime IP from `/nodes/{n}/lxc/{vmid}/interfaces`; falls back to the inline `ip=` on `netN`. As for VMs, every address of the card is mirrored.
+
+### What could not be read is kept
+
+A sync that could not read part of the cluster still succeeds and syncs the rest. What it could not read is unknown, not gone:
+
+- **A running guest whose agent (VM) or `/interfaces` question (container) does not answer** keeps the addresses it reported last, with their DNS records, for as long as its network card stays in its configuration. A stopped or deleted guest, one whose **QEMU Guest Agent** option is turned off, or an agent that answers with other addresses, loses them as usual. An agent that is uninstalled while the option stays on never answers, so turn the option off to let the addresses go. An address that another guest reports is that guest's. A static `ipconfigN` address follows the configuration.
+- **A node that is not online** keeps its own addresses and the networks of its own bridges, whatever **Include stopped** says. Its guests' addresses follow **Include stopped**. The other nodes are synced in full. A node that is removed from the cluster is no longer listed, so its rows go.
+- **An SDN question that fails** (anything but 404 or 501) keeps the VNet subnets and their gateway rows. Proxmox does not refuse a token without `SDN.Audit` the VNet list, it leaves out the VNets the token may not see. So when a VNet mirrored before is not listed, the sync asks for the token's own permissions on it (`/access/permissions`), and removes it only if the token may still see it. If the token loses `SDN.Audit` for good, the rows stay until the role is restored or you delete them.
+
+The sync's `proxmox.reconcile` audit entry lists what was not read under `warnings`.
 
 ### Setup — minimum-privilege token
 
