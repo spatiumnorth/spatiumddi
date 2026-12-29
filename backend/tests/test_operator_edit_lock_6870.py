@@ -653,7 +653,7 @@ _NOT_AN_OPERATOR_EDIT = {
         "release_vanished",
     },
     # The system's own rows and housekeeping.
-    "services/e911/address_bindings.py": {"keep_row_if_bound"},
+    "services/e911/address_bindings.py": {"_free_row"},
     "services/ipam/address_create_rules.py": {"reclaim_available_row", "take_address_row"},
     "services/ipam/reverse_dns.py": {"populate_reverse_dns"},
     "services/ipam/subnet_placeholders.py": {"add_gateway_row"},

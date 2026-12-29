@@ -178,11 +178,12 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     (``_purge_leases_for_scope_batch``), its lease mirrors on its subnet, and
     its reservations' mirrors whatever subnet they sit in, as
     ``remove_ipam_for_scope_statics`` finds them by the reservation alone; and
-    for a subnet its every lease mirror (``_revoke_subnet_lease_mirrors``).
-    Their records go with them, so the retraction never sees them, and neither
-    does the preview's count of it (spatiumddi#3536); nor does the stamp of a
-    reverse zone the delete trashes, so the preview's count of that zone's
-    records leaves them out too (spatiumddi#3511)."""
+    for a subnet every lease mirror nothing hangs on
+    (``_revoke_subnet_lease_mirrors``). Their records go with them, so the
+    retraction never sees them, and neither does the preview's count of it
+    (spatiumddi#3536); nor does the stamp of a reverse zone the delete trashes,
+    so the preview's count of that zone's records leaves them out too
+    (spatiumddi#3511)."""
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
@@ -190,6 +191,7 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     from app.models.ipam import IPAddress, Subnet  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
+    from app.services.ipam.hung_records import kept_through_trash_clause  # noqa: PLC0415
 
     # Uncorrelated, so Postgres builds each set once per statement and probes
     # it per address (a hashed SubPlan), and costs it that way. A correlated
@@ -248,7 +250,14 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         ),
     ]
     if isinstance(root, Subnet):
-        torn.insert(0, and_(IPAddress.subnet_id == root.id, IPAddress.auto_from_lease.is_(True)))
+        torn.insert(
+            0,
+            and_(
+                IPAddress.subnet_id == root.id,
+                IPAddress.auto_from_lease.is_(True),
+                not_(kept_through_trash_clause()),
+            ),
+        )
     return or_(*torn)
 
 

@@ -53,6 +53,7 @@ from app.services.integration_ownership import (
     address_registry_ref,
     defer_audit,
 )
+from app.services.ipam.hung_records import registered_clause
 from app.services.ipam.operator_edit import FREED_WHILE_MIRRORED
 
 # Custom-field keys a mirror writes itself (``row.custom_fields``), so they are
@@ -390,24 +391,36 @@ def _content(own_fk: str) -> Any:
     )
 
 
-def kept_content(own_fk: str) -> Any:
+def kept_content(own_fk: str, *, lease_mirror: bool = False) -> Any:
     """SQL: a row claimed with content on it (:func:`_note_content`) that still
     carries some. It outlives its source.
 
     So does a row with content and no audit row at all. No mirror writes such
     content, and a person's edit is audited, so its history is lost (a restore
     without the audit log) and nothing says any more whose row it was.
+
+    A ``lease_mirror`` audits no row of its own, so there one that a registry
+    entry names is the mirror's unless it was claimed. It is not kept here but
+    by ``mirror_rows.free_registered_rows``, which leaves it to the mirror (#6952).
     """
     history = (
         AuditLog.resource_type == "ip_address",
         AuditLog.resource_id == cast(IPAddress.id, String),
     )
     adopted = exists().where(*history, AuditLog.new_value.has_key(_ADOPTED))
-    return and_(_content(own_fk), or_(adopted, ~exists().where(*history)))
+    unknown = ~exists().where(*history)
+    if lease_mirror:
+        unknown = and_(unknown, ~registered_clause())
+    return and_(_content(own_fk), or_(adopted, unknown))
 
 
 async def release_vanished(
-    db: AsyncSession, rows: Sequence[IPAddress], own_fk: str, summary: Any
+    db: AsyncSession,
+    rows: Sequence[IPAddress],
+    own_fk: str,
+    summary: Any,
+    *,
+    lease_mirror: bool = False,
 ) -> list[IPAddress]:
     """Settle the target's rows whose address its source no longer reports.
 
@@ -423,7 +436,9 @@ async def release_vanished(
     if unlocked:
         kept = set(
             await db.scalars(
-                select(IPAddress.id).where(IPAddress.id.in_(unlocked), kept_content(own_fk))
+                select(IPAddress.id).where(
+                    IPAddress.id.in_(unlocked), kept_content(own_fk, lease_mirror=lease_mirror)
+                )
             )
         )
     gone: list[IPAddress] = []

@@ -123,7 +123,7 @@ from app.services.dhcp.normalize import (
     norm_mac,
 )
 from app.services.dns.record_ops import purge_trashed_address_records
-from app.services.e911.address_bindings import keep_row_if_bound
+from app.services.e911.address_bindings import keep_row_if_registered
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import (
     claim_mirror_inserts,
@@ -2732,8 +2732,8 @@ async def _ingest_lease_events(
                 if declined:
                     _hold_declined_row(ipam_row, lease)
                     continue
-                # An address an E911 binding names stays (#3899), as a free row.
-                if not await keep_row_if_bound(db, ipam_row):
+                # An address a binding or a device names stays (#3899, #6952), free.
+                if not await keep_row_if_registered(db, ipam_row):
                     await db.delete(ipam_row)
                 recount_ids.add(subnet.id)
                 ipam_by_key.pop((subnet.id, norm_ip(ev.ip_address)), None)

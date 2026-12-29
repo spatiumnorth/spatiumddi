@@ -25,7 +25,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import String, and_, asc, desc, func, or_, select, text, tuple_
+from sqlalchemy import String, and_, asc, desc, func, not_, or_, select, text, tuple_
 from sqlalchemy import cast as sa_cast
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
@@ -165,6 +165,7 @@ from app.services.ipam.custom_field_rules import (
 )
 from app.services.ipam.gateway_rules import gateway_problem
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
+from app.services.ipam.hung_records import kept_through_trash_clause
 from app.services.ipam.hygiene import (
     DEFAULT_FREE_RESPONDING_DAYS,
     DEFAULT_SQUAT_DAYS,
@@ -9991,7 +9992,9 @@ async def _revoke_subnet_lease_mirrors(db: DB, subnet: Subnet) -> int:
     """#428 — on subnet delete, revoke the DDNS records published for the
     subnet's DHCP-lease mirrors and drop the transient mirror rows. Returns
     the count revoked. Best-effort per row: a DNS-revoke hiccup must not
-    block the delete (the backstop / next reconcile cleans residue).
+    block the delete (the backstop / next reconcile cleans residue). A mirror
+    a person has hung something on stays with the subnet, as a typed address
+    does, for the restore to bring back (#6952).
 
     #3617: the mirror rows are locked by id, then every zone the delete may
     write, in id order, before any revoke: one revoke per row took the zones
@@ -10007,6 +10010,7 @@ async def _revoke_subnet_lease_mirrors(db: DB, subnet: Subnet) -> int:
                 .where(
                     IPAddress.subnet_id == subnet.id,
                     IPAddress.auto_from_lease.is_(True),
+                    not_(kept_through_trash_clause()),
                 )
                 .order_by(IPAddress.id)
                 .with_for_update()
