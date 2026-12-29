@@ -460,13 +460,26 @@ async def sync_external_user(
             if display_name and user.display_name != display_name:
                 user.display_name = display_name
 
-    # 5) Replace group membership with the mapped set.
+    # 5) Replace group membership with the mapped set. A tenant-bound group
+    # confines its members, so one that no mapping of this provider names was
+    # added by hand and is kept: a sign-in must not lift it. One a mapping does
+    # name follows the directory.
     # SQLAlchemy's collection setter computes a diff against the currently
     # loaded collection, which triggers a lazy-load if we haven't touched
     # `user.groups` yet. Under an AsyncSession that lazy-load raises
     # MissingGreenlet. `awaitable_attrs` is the async-safe way to force the
     # load in an await-context; after this, the plain assignment is safe.
     await user.awaitable_attrs.groups
-    user.groups = groups
+    bound = [g for g in user.groups if g.tenant_id is not None]
+    if bound:
+        mapped = set(
+            await db.scalars(
+                select(AuthGroupMapping.internal_group_id).where(
+                    AuthGroupMapping.provider_id == provider.id
+                )
+            )
+        )
+        bound = [g for g in bound if g.id not in mapped]
+    user.groups = groups + bound
 
     return user

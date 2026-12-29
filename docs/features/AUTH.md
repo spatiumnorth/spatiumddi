@@ -16,7 +16,8 @@ SpatiumDDI's auth stack has three layers:
    any mix of enabled external providers. All external providers funnel
    through a unified `sync_external_user()` that creates / updates the
    local `User` and replaces their group membership from the provider's
-   group mappings. A login with **no** group mapping match is rejected.
+   group mappings (a [tenant-bound group](#tenants-and-tenant-users-4263) added
+   by hand is kept). A login with **no** group mapping match is rejected.
 2. **Session** — the login handler issues a short-lived JWT access token
    (15 min default) and a longer-lived rotating refresh token stored as a
    hashed row in `user_session`.
@@ -1194,7 +1195,11 @@ work only in their own.
 2. **Bind a group.** In Administration → Groups, pick the group's tenant (superadmin
    only). Its members become tenant users, and the roles the group carries apply *inside*
    the tenant: an `IPAM Editor` edits that tenant's IPAM and sees nothing else. A group
-   with a `*` / `*` role cannot be bound.
+   with a `*` / `*` role cannot be bound. Only a superadmin may remove a member from a
+   bound group or delete it. A sign-in through a directory or SSO keeps the membership of a
+   bound group that no mapping of that provider names; one that a mapping does name follows
+   the directory. Removing a group's last mapping therefore removes nobody from it: a
+   superadmin removes the members.
 3. **Pin a token** (optional): an API token created with a `tenant_id` sees that tenant
    only; for a tenant user it can only narrow, never widen.
 
@@ -1215,6 +1220,9 @@ either off or slowing it is allowed. Every route that has not been made tenant-a
 combine and what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes
 and leases, audit history, alerts, dashboards and reports per tenant, a Tenant Admin role,
 per-tenant quotas and webhooks, and rules for server groups shared between tenants.
+
+Give each tenant its own DNS zone: on a zone two tenants share, a tenant user is refused a
+host name the other tenant holds there.
 
 ## Open items
 

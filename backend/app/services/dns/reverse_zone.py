@@ -311,6 +311,25 @@ async def _covering_reverse_zones(
     return out
 
 
+async def _zones_of_other_spaces(
+    db: AsyncSession, subnet: Subnet, zones: list[DNSZone]
+) -> set[uuid.UUID]:
+    """The ids of ``zones`` linked to a subnet of another IP space than
+    ``subnet``'s. Every tenant's subnets are read, and the trashed ones, as the
+    link outlives both; a tenant user is not told such a zone exists."""
+    linked = {z.linked_subnet_id for z in zones if z.linked_subnet_id}
+    if not linked:
+        return set()
+    query = (
+        select(Subnet.id)
+        .where(Subnet.id.in_(linked), Subnet.space_id != subnet.space_id)
+        .execution_options(include_deleted=True)
+    )
+    with every_tenant(db):
+        others = set(await db.scalars(query))
+    return {z.id for z in zones if z.linked_subnet_id in others}
+
+
 async def plan_reverse_zones(
     db: AsyncSession,
     subnet: Subnet,
@@ -322,7 +341,9 @@ async def plan_reverse_zones(
     in ``names`` (the zone set of the CIDR the subnet will have): the
     ``(existing, will_create)`` lists the commit will produce (#4987). Same
     opt-out, group resolution, view pin, authored-zone and cloud opt-out rules;
-    a subnet with no DNS group, or opted out, gets ``([], [])``. Writes nothing.
+    a subnet with no DNS group, or opted out, gets ``([], [])``. A tenant
+    user's ``existing`` leaves out a zone linked to another space's subnet.
+    Writes nothing.
     """
     if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
         return [], []
@@ -333,6 +354,9 @@ async def plan_reverse_zones(
     by_name = {z.name: z for z in await _live_reverse_zones(db, group, names, view_id)}
     covered = await _covering_reverse_zones(db, group, subnet, names, view_id)
     existing = [n for n in names if n in by_name and ipam_authors_zone(by_name[n])]
+    if existing and session_scope(db) is not None:
+        other_space = await _zones_of_other_spaces(db, subnet, [by_name[n] for n in existing])
+        existing = [n for n in existing if by_name[n].id not in other_space]
     missing = [n for n in names if n not in by_name and n not in covered]
     if missing and (
         session_scope(db) is not None  # a tenant user's write creates none
