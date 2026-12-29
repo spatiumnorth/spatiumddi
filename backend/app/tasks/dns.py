@@ -609,7 +609,8 @@ AGENT_STALE_AFTER_SECONDS = 90  # 3× heartbeat interval per DNS_AGENT.md §4
 
 async def _dns_agent_stale_sweep_async() -> dict[str, int]:
     """Mark agents stale when no heartbeat seen for AGENT_STALE_AFTER_SECONDS,
-    and re-elect a primary in any group left without one (#2276).
+    re-elect a primary in any group left without one (#2276), and start the
+    removal of a server again that has not come to its end (#6943).
 
     Idempotent — only flips status for servers whose status is currently
     'active' but whose last_seen_at is beyond the threshold.
@@ -677,6 +678,14 @@ async def _dns_agent_stale_sweep_async() -> dict[str, int]:
 
             resynced = await force_overdue_resyncs(db)
             await db.commit()
+            # #6943: a server marked for removal whose task was never started
+            # (the broker was away) or failed would stay "Removing…" for good.
+            from app.services.dns.server_removal import overdue_removals, start_removals
+
+            overdue = await overdue_removals(db)
+            if overdue:
+                logger.warning("dns_server_removal_overdue", servers=[str(sid) for sid in overdue])
+                await start_removals(overdue)
             if resynced:
                 logger.info(
                     "dns_zone_resync_ingest_wait_expired",

@@ -5680,6 +5680,13 @@ and nothing is torn down: the node keeps serving its last applied roles.
 For a control plane that predates the header, the supervisor also accepts
 the two 403 details it answered for the same refusals.
 
+**What happens to its servers (#197).** The appliance's DNS and DHCP servers
+go with it: the DHCP servers at once, the DNS servers in the background, listed
+as **Removing…** until their query log has been taken off them (#6943; see
+[DNS.md](../features/DNS.md#designating-the-group-primary-934)). After
+Re-authorize the agents register again as new servers, a DNS agent as soon as its
+old server is gone.
+
 **Bringing a revoked appliance back (#6738).** Registration and
 `/supervisor/poll` refuse a revoked row with the same 403, before anything
 is written: a fresh pairing code does not bring it back, and is not used up.

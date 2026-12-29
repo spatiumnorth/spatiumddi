@@ -224,6 +224,7 @@ from app.services.appliance.var_disk import (
     var_disk_reading,
 )
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
+from app.services.dns.server_removal import mark_removing, start_removals
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import control_plane_outage
 from app.services.upgrades import shared_tags as upgrade_shared_tags
@@ -5463,10 +5464,10 @@ class ApplianceDependents(BaseModel):
     dhcp: list[ApplianceDependentServer]
 
 
-async def _find_appliance_dependents(
+async def _appliance_server_rows(
     db: DB,
     appliance: Appliance,
-) -> ApplianceDependents:
+) -> tuple[Sequence[Any], Sequence[Any]]:
     """Return the dns_server + dhcp_server rows that belong to this
     appliance, by the shared ownership rule (#1715 / #1749): the
     ``appliance_id`` FK, or an agent-based row with no FK whose host equals
@@ -5510,7 +5511,14 @@ async def _find_appliance_dependents(
         .scalars()
         .all()
     )
+    return dns_rows, dhcp_rows
 
+
+async def _find_appliance_dependents(
+    db: DB,
+    appliance: Appliance,
+) -> ApplianceDependents:
+    dns_rows, dhcp_rows = await _appliance_server_rows(db, appliance)
     return ApplianceDependents(
         dns=[
             ApplianceDependentServer(kind="dns", id=r.id, name=r.name, host=r.host, status=r.status)
@@ -5650,51 +5658,30 @@ async def delete_appliance(
 
     # Ownership is judged on the state the appliance is deleted FROM (#1810):
     # only an approved appliance may claim a row by hostname.
-    dependents = await _find_appliance_dependents(db, row)
-    state_at_delete = row.state
-    row.state = APPLIANCE_STATE_REVOKED
-    row.revoked_at = datetime.now(UTC)
+    dns_servers, dhcp_servers = await _appliance_server_rows(db, row)
 
-    # Issue #197 — drop the dependent dns_server / dhcp_server rows
-    # in the same transaction as the appliance revoke. Operator
-    # expectation is "Delete = gone"; leaving ghost server rows in the
+    # Issue #197 — the appliance's dns_server / dhcp_server rows go with it.
+    # Operator expectation is "Delete = gone"; leaving ghost server rows in the
     # DNS / DHCP server-groups view is the exact bug this issue fixes.
     # Reauthorize (the soft-delete recovery flow) doesn't lose data —
     # the supervisor's next heartbeat post-reauthorize re-runs role
     # assignment and the agent containers re-register, recreating the
     # rows automatically. Eventual consistency, but operator-invisible.
-    dependent_dns_names = [d.name for d in dependents.dns]
-    dependent_dhcp_names = [d.name for d in dependents.dhcp]
-    if dependents.dns or dependents.dhcp:
-        from app.models.dhcp import DHCPServer  # noqa: PLC0415
-        from app.models.dns import DNSServer  # noqa: PLC0415
-        from app.services.dns.server_move import elect_primary  # noqa: PLC0415
-
-        lost_primary: set[uuid.UUID] = set()
-        for d in dependents.dns:
-            dns_server = await db.get(DNSServer, d.id)
-            if dns_server is not None:
-                if dns_server.is_primary:
-                    lost_primary.add(dns_server.group_id)
-                await db.delete(dns_server)
-        if lost_primary:
-            # #2276 — a group whose primary went with the appliance elects a
-            # successor among its remaining servers, or every later record
-            # write to its zones resolves against no primary. Flushed first so
-            # the election cannot pick a server being deleted here.
-            await db.flush()
-            for group_id in lost_primary:
-                await elect_primary(db, group_id, exclude_id=None)
-        for d in dependents.dhcp:
-            dhcp_server = await db.get(DHCPServer, d.id)
-            if dhcp_server is not None:
-                await db.delete(dhcp_server)
-        logger.info(
-            "appliance_dependents_cleaned",
-            appliance_id=str(appliance_id),
-            dns_dropped=len(dependent_dns_names),
-            dhcp_dropped=len(dependent_dhcp_names),
-        )
+    #
+    # The DNS servers are marked here and taken out by a worker (#6943): the
+    # DELETE of one updates every logged query of it, and this request then held
+    # up all sign-ins and changes, or ran into the 30 s limit and undid it all.
+    # An agent that registers again meanwhile is refused until its old row is gone.
+    #
+    # Deleting a DHCP server reads its leases. That must not flush the marks: this
+    # request would have the DNS group's rows before the audit-chain lock (#6855).
+    with db.no_autoflush:
+        elected = await mark_removing(db, dns_servers)
+        for dhcp_server in dhcp_servers:
+            await db.delete(dhcp_server)
+    state_at_delete = row.state
+    row.state = APPLIANCE_STATE_REVOKED
+    row.revoked_at = datetime.now(UTC)
 
     db.add(
         AuditLog(
@@ -5712,17 +5699,22 @@ async def delete_appliance(
                 # #197 — recorded for audit so an operator chasing
                 # "what disappeared on 2026-05-25 14:22" can match the
                 # appliance delete to the missing server rows.
-                "cascaded_dns_servers": dependent_dns_names,
-                "cascaded_dhcp_servers": dependent_dhcp_names,
+                "cascaded_dns_servers": [s.name for s in dns_servers],
+                "cascaded_dhcp_servers": [s.name for s in dhcp_servers],
+                # #2276: the server that is its group's primary now.
+                "dns_primary_elected": [s.name for s in elected],
             },
         )
     )
     await db.commit()
+    await start_removals([s.id for s in dns_servers])
     await db.refresh(row)
     logger.info(
         "appliance_soft_deleted",
         appliance_id=str(appliance_id),
         hostname=row.hostname,
+        dns_removing=len(dns_servers),
+        dhcp_dropped=len(dhcp_servers),
         user=current_user.username,
     )
     return _row_to_schema(row)

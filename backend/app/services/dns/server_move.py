@@ -527,10 +527,10 @@ async def ensure_group_single_driver(
 
 
 async def elect_primary(
-    db: AsyncSession, group_id: uuid.UUID, *, exclude_id: uuid.UUID | None
+    db: AsyncSession, group_id: uuid.UUID, *, exclude_id: uuid.UUID
 ) -> DNSServer | None:
-    """Pick a replacement primary for a group that has just lost one — by a
-    move out of it, or by its primary being deleted (#2276).
+    """Pick a replacement primary for a group that has just lost one by a move
+    out of it. (A delete does so in ``server_removal.mark_removing``.)
 
     Prefers a server that can actually accept writes: enabled, not paused
     for maintenance (``record_ops`` excludes paused servers from
@@ -544,14 +544,12 @@ async def elect_primary(
     query re-elects the very server being demoted. The move then silently
     does nothing: the old group's flag sits on a member that has left, and
     the target group ends up with two primaries, which is the shape that
-    500s the agent long-poll rather than merely picking wrong. ``None`` is
-    for a caller that has already flushed the departing rows away (the
-    appliance revoke, which can delete several of one group's servers).
+    500s the agent long-poll rather than merely picking wrong.
     """
     # The ordering (enabled + unpaused, oldest first, else any member) lives
     # in ``primary_candidate`` so the write path's stand-in and the beat
     # self-heal pick the same server this does (#2276).
-    candidate = await primary_candidate(db, group_id, exclude_id=exclude_id)
+    candidate = await primary_candidate(db, group_id, exclude_ids=[exclude_id])
     if candidate is not None:
         candidate.is_primary = True
     return candidate

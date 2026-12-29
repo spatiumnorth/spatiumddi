@@ -313,14 +313,26 @@ demotes the incumbent as a side effect.
 
 **Deleting the primary elects a successor (#2276)** in the same transaction:
 the oldest enabled, unpaused survivor, or any survivor if every one is disabled
-or paused. Revoking an appliance that owned the primary does the same. The
-delete's audit row names the server elected. A group that is still left with
+or paused. Revoking an appliance that owned the primary does the same, and never
+elects another server of that appliance. The delete's audit row names the server
+elected. A group that is still left with
 no primary (one that lost it on an older build) keeps receiving record writes:
 agent-based groups fan out to every enabled server regardless, an agentless
 group writes through the server the election would pick, and a 60 s beat
 sweep marks that server primary. Only a group with no servers at all queues
 nothing, and nothing is lost there: a server added later receives the zone's
 records in its bundle.
+
+**A worker finishes the delete of a server (#4173).** The request marks the
+server and is answered at once. The server stays listed as **Removing…** until
+the worker has taken its logged queries and RPZ hits off it, which takes minutes
+when there are millions. They are kept, with the server's name. Meanwhile the
+server's agent is refused, no record change is queued for it, and an agent that
+registers under the same name in the group is told to try again. Revoking an
+appliance removes its DNS servers in the same way (#6943). When a removal has not
+come to its end after five minutes, because the worker or Redis was away or an
+error stopped it, a sweep starts it again every minute, and it resumes where it
+stopped. After an hour the "server unreachable" alert names the server.
 
 ### Catalog zones (RFC 9432) — published for external secondaries (#3764)
 

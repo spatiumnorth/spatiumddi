@@ -3196,6 +3196,12 @@ class _DDNSChunk:
     unreached: list[tuple[Any, str]]
 
 
+def _another_run_cures(exc: Exception) -> bool:
+    """A deadlock, or a DNS server that was deleted while the chunk waited to
+    queue an op for it (the foreign key of ``dns_record_op``)."""
+    return getattr(getattr(exc, "orig", None), "sqlstate", None) in ("40P01", "23503")
+
+
 async def _publish_ddns_chunk(
     db: AsyncSession,
     chunk: list[tuple[Any, str]],
@@ -3204,15 +3210,18 @@ async def _publish_ddns_chunk(
     server_id: str,
     clients: dict[tuple[Any, str], tuple[str | None, str | None]] | None = None,
     *,
-    again: bool = True,
+    runs: int = 3,
 ) -> _DDNSChunk | None:
     """One chunk's transaction. Returns what it did, timed from the zone locks
     to the commit (the wait for them is the other member's hold, not ours), or
     ``None`` when it published nothing.
 
-    A chunk that a deadlock cancelled runs once more (``again``, #6855). It was
-    rolled back whole, and the second run reads every address again under its
-    locks, so a lease that ended meanwhile publishes nothing.
+    A chunk that met an error another run cures (:func:`_another_run_cures`) is
+    rolled back whole and starts over (#6855, #6938), ``runs`` times in all:
+    the delete that won a deadlock may still be on its way to its commit when
+    the second run reads the group's servers. Every run reads each address
+    again under its locks, so a lease that ended meanwhile publishes nothing.
+    Any other error costs the name it belongs to, and no other.
 
     Every zone the chunk writes has its serial bumped once for the chunk
     (``coalesced_zone_serials``), not once per name: still a higher serial
@@ -3256,10 +3265,15 @@ async def _publish_ddns_chunk(
                         )
                 except Exception as exc:  # noqa: BLE001
                     _reraise_if_database_gone(exc)
+                    if runs > 1 and _another_run_cures(exc):
+                        raise
+                    # Not ``row.address``: the savepoint's rollback expired the
+                    # row, and loading it here ended the whole chunk (#6938).
                     logger.warning(
                         "dhcp_agent_lease_ddns_failed",
                         server=server_id,
-                        ip=str(row.address),
+                        ip=key[1],
+                        hostname=client_hostname,
                         error=str(exc),
                     )
         await db.commit()
@@ -3271,13 +3285,17 @@ async def _publish_ddns_chunk(
         # The batch is committed but its publishes are not: the 503 has
         # the agent resend it, and the replay finishes them.
         _reraise_if_database_gone(exc)
-        deadlock = getattr(getattr(exc, "orig", None), "sqlstate", None) == "40P01"
-        if again and deadlock:
+        if runs > 1 and _another_run_cures(exc):
             logger.info("dhcp_agent_lease_ddns_chunk_again", server=server_id, error=str(exc))
             return await _publish_ddns_chunk(
-                db, chunk, deferred, grants, server_id, clients, again=False
+                db, chunk, deferred, grants, server_id, clients, runs=runs - 1
             )
-        logger.warning("dhcp_agent_lease_ddns_chunk_failed", server=server_id, error=str(exc))
+        logger.warning(
+            "dhcp_agent_lease_ddns_chunk_failed",
+            server=server_id,
+            ips=[ip for _subnet_id, ip in chunk],
+            error=str(exc),
+        )
         return None
 
 
