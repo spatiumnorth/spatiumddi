@@ -55,6 +55,10 @@ to a password-change form (`backend/app/main.py` → `_seed_default_admin`).
 To run the DNS and/or DHCP service containers alongside the control
 plane, enable the matching Compose profiles:
 
+Set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` in `.env` first (`openssl rand -hex 32`
+for each); while a key is empty the API refuses that agent's registration with a
+503.
+
 ```bash
 COMPOSE_PROFILES=dns,dhcp make up
 ```
@@ -249,7 +253,7 @@ entirely normal and scans as nothing.
 `make test` runs `python -m pytest -n auto` (pytest-xdist), one worker
 per CPU. Each worker **carves its own throwaway database** off the same
 Postgres instance — `spatiumddi_test_gw0`, `spatiumddi_test_gw1`, … — so
-the session-scoped schema reset and per-test `TRUNCATE` can't step on
+the session-scoped schema reset and per-test reset (`tests/_db_reset.py`) can't step on
 another worker's data. The non-xdist case (`pytest` with no `-n`) falls
 back to the unsuffixed base database name.
 
@@ -412,6 +416,16 @@ runs the suite. Anything that does not qualify falls through to the PR path
 above. Such a push run uploads
 `backend-skipped-tested-in-merge-queue-attempt-<n>`, and the release gate
 accepts the `merge_group` run itself as the full run of the tagged commit.
+
+A **release branch** has a merge queue of its own, so a push to
+`release/X.Y.Z` skips the shards in the same way, on a run from
+`gh-readonly-queue/release/X.Y.Z/` only. The PR-head path is for `main` only,
+and the release gate still accepts only the queue of `main`.
+
+In a merge group the `changes` job also runs `ruff check` before the shards
+start. Two PRs that each pass can break each other, for example when one
+removes a name that the other starts to use; the group then fails in a minute
+instead of after the whole suite.
 
 ### What a new endpoint needs
 
@@ -914,6 +928,105 @@ goes on long-lived `release/X.Y.Z` branches (#3948), for example
 - **Changelog fragments** come along with the merge; release prep folds them
   as usual.
 
+### Forward merges
+
+`release-forward-merge.yml` cascades the release branches into each other so
+nobody has to remember to. The order lives in one file,
+[`.github/release-chain.json`](https://github.com/spatiumnorth/spatiumddi/blob/main/.github/release-chain.json)
+(today `release/1.0.1`, `release/1.0.2`, `release/1.1.0`, `release/1.2.0`);
+add a new release branch there. `main` into the first branch is not part of
+it, that sync stays a manual `syncrel` step.
+
+Twice a day (11:00 and 23:00 UTC), or on *Run workflow* with an optional
+`from` branch, each branch in the chain that the next one does not yet contain
+gets a PR from `forward/<source>-to-<target>` into the next branch, labelled
+`forward-merge`, carrying the source merged in with a signed-off **merge
+commit**. An open forward PR is reused and its branch updated, never
+duplicated. Once every status check the target's ruleset requires has passed,
+the workflow merges it with a merge commit (never a squash, so the target keeps
+the source's history), and then plans again for the branch it just merged
+into, so the next hop opens straight away rather than at the next scheduled
+run. It does not run on every push on purpose: each run that moves a source
+restarts the full CI on its forward PR. Only a bot-authored `forward/*` PR with
+the `forward-merge` label is ever merged, and no release branch is
+force-pushed.
+
+A human steps in only when a stop label appears; fix it on the
+`forward/...` branch (check it out, push to it), then remove the label and the
+workflow carries on:
+
+- `forward-merge:conflict` — the merge conflicted. The conflicted tree is
+  committed on the forward branch and the comment lists the files. Resolve
+  them, commit, push.
+- `forward-merge:alembic-heads` — the merged tree has two Alembic heads.
+  Re-point the `down_revision` of the first migration the incoming side added
+  at the other side's head (see *Alembic heads* above), push.
+- A failed required check is not labelled; the PR just waits. Fix the cause on
+  the branch (or on the source branch) and the checks re-run.
+
+One-time setup (until it is done, PRs are opened but an admin merges them, and
+CI does not start on them by itself, because a push made with the default
+`GITHUB_TOKEN` starts no workflow):
+
+1. Create a GitHub App with repository permissions **Contents: read & write**
+   and **Pull requests: read & write** (plus Metadata: read, which is implied).
+2. Install it on this repository only.
+3. Store its App ID and a generated private key as the repository secrets
+   `FORWARD_MERGE_APP_ID` and `FORWARD_MERGE_APP_KEY`.
+4. Add the App to the bypass list of the `release-merge-queue` and
+   `protect-release` rulesets, **for pull requests only**. The queue squashes
+   everything, and only a bypass actor can merge a PR with a merge commit.
+5. Merge the workflow into `main`, then sync it into `release/1.0.1` (the
+   cascade carries it from there); the schedule, which runs from `main`,
+   covers the branches that do not have it yet.
+
+### Forward merges
+
+`release-forward-merge.yml` cascades the release branches into each other so
+nobody has to remember to. The order lives in one file,
+[`.github/release-chain.json`](https://github.com/spatiumnorth/spatiumddi/blob/main/.github/release-chain.json)
+(today `release/1.0.1`, `release/1.0.2`, `release/1.1.0`, `release/1.2.0`);
+add a new release branch there. `main` into the first branch is not part of
+it, that sync stays a manual `syncrel` step.
+
+A push to a branch in the chain (or the 15-minute schedule, or *Run workflow*
+with a `from` branch) opens a PR from `forward/<source>-to-<target>` into the
+next branch, labelled `forward-merge`, carrying the source merged in with a
+signed-off **merge commit**. Once every status check the target's ruleset
+requires has passed, the workflow merges it with a merge commit (never a
+squash, so the target keeps the source's history). That merge pushes the
+target, which starts the next hop. Only a bot-authored `forward/*` PR with the
+`forward-merge` label is ever merged, and no release branch is force-pushed.
+
+A human steps in only when a stop label appears; fix it on the
+`forward/...` branch (check it out, push to it), then remove the label and the
+workflow carries on:
+
+- `forward-merge:conflict` — the merge conflicted. The conflicted tree is
+  committed on the forward branch and the comment lists the files. Resolve
+  them, commit, push.
+- `forward-merge:alembic-heads` — the merged tree has two Alembic heads.
+  Re-point the `down_revision` of the first migration the incoming side added
+  at the other side's head (see *Alembic heads* above), push.
+- A failed required check is not labelled; the PR just waits. Fix the cause on
+  the branch (or on the source branch) and the checks re-run.
+
+One-time setup (until it is done, PRs are opened but an admin merges them, and
+CI does not start on them by itself, because a push made with the default
+`GITHUB_TOKEN` starts no workflow):
+
+1. Create a GitHub App with repository permissions **Contents: read & write**
+   and **Pull requests: read & write** (plus Metadata: read, which is implied).
+2. Install it on this repository only.
+3. Store its App ID and a generated private key as the repository secrets
+   `FORWARD_MERGE_APP_ID` and `FORWARD_MERGE_APP_KEY`.
+4. Add the App to the bypass list of the `release-merge-queue` and
+   `protect-release` rulesets, **for pull requests only**. The queue squashes
+   everything, and only a bypass actor can merge a PR with a merge commit.
+5. Merge the workflow into `main`, then sync it into `release/1.0.1` (the
+   cascade carries it from there); the schedule, which runs from `main`,
+   covers the branches that do not have it yet.
+
 ### Changelog fragments
 
 Every PR used to add its entry at the top of `### Fixed` under
@@ -932,7 +1045,7 @@ entry would read under `## Unreleased` and starting with a section heading:
 - `abcdef012345` — #1234, what the migration does.
 ```
 
-Sections are `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+Sections are `Highlights`, `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
 `Security`, `Migrations` and `Breaking`; one fragment may use several. The
 issue number leads the name so fragments fold in issue order, and the slug
 keeps two PRs for one issue apart. A line starting with `#` in column 0 is
@@ -944,6 +1057,14 @@ release gate, because the fold would otherwise skip it. CI's Backend Lint
 job validates the directory (`make changelog-check`, also part of
 `make ci`), and the `changes` job warns on a PR that edits `CHANGELOG.md`
 directly.
+
+**Highlights.** Every release section opens with `### Highlights`, three to
+eight changes a reader should not miss. A PR that makes such a change adds
+the section to its own fragment; release prep reads the whole list of
+changes for more, then picks, orders and trims. Figures must be measured,
+and say on what. `release.yml` refuses a final release whose section does
+not open with it (`scripts/changelog_assemble.py --require-highlights X`);
+a pre-release is not asked.
 
 **Screenshots for the release notes (#5623).** Every new UI feature in the
 notes carries a screenshot. Each `### Added` bullet that shows up in the UI

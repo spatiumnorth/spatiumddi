@@ -56,7 +56,7 @@ rows="$(jq -r --arg sha "$SHA" --arg repo "$REPO" "$CI_MERGE_QUEUE_RUN_JQ"'
     .workflow_runs[]
     | select(.head_sha == $sha
              and (.event == "push" or .event == "schedule" or .event == "workflow_dispatch"
-                  or merge_queue_run($repo)))
+                  or merge_queue_run($repo; "main")))
     | [.id, .event, .status, (.conclusion // "none"), .run_attempt, .created_at, .html_url] | @tsv' \
     "$tmp/runs.json" 2>/dev/null)" || { say "unexpected reply listing ci.yml runs"; exit 1; }
 

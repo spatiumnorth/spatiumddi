@@ -66,7 +66,9 @@ config locally — non-negotiable #5 in `CLAUDE.md`.
 Everything in one Docker Compose stack, and what most homelab installs
 run. `make up` alone starts only the control plane; the DNS and DHCP
 services are behind Compose profiles, so bring this whole picture up
-with `COMPOSE_PROFILES=dns,dhcp make up`.
+with `COMPOSE_PROFILES=dns,dhcp make up`, after setting `DNS_AGENT_KEY` and
+`DHCP_AGENT_KEY` in `.env` (`openssl rand -hex 32` for each): without them the
+DNS and DHCP servers cannot register.
 
 <p align="center">
   <img src="../assets/topologies/topology-1-single-vm.svg" alt="Topology 1 — Single VM" width="900"/>
@@ -130,9 +132,9 @@ its PSK for a rotating JWT, then long-polls forever. See
 > and onboard them with an **8-digit pairing code** from `/appliance →
 > Fleet → Pairing codes` — no hex key to copy. The agent's supervisor registers, the
 > operator approves it on `/appliance → Fleet`, and roles are assigned
-> from the UI. See the README's
-> ["Joining DNS / DHCP agents"](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#joining-dns--dhcp-agents)
-> section + [`APPLIANCE.md`](APPLIANCE.md).
+> from the UI. See
+> [Add DNS / DHCP nodes](APPLIANCE_INSTALL.md#5-add-dns--dhcp-nodes)
+> + [`APPLIANCE.md`](APPLIANCE.md).
 
 ---
 

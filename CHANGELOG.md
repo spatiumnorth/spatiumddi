@@ -767,6 +767,24 @@ database migrations.
   fixed addresses still count as live when their subnet is in the
   Trash (#5802), and renaming a target to an empty name gives a 500
   error (#5803).
+- **Sync DNS can publish a view's record in every view after
+  Populate IPAM from DNS (#5826).** When Populate links an address
+  to a record that is scoped to one DNS view, in a zone that has no
+  view of its own, the subnet's Sync DNS then lists that record as
+  missing, and applying it adds a copy with no view, which every
+  view serving the zone then answers with. An AAAA record written in
+  a different spelling is listed as missing the same way. Until the
+  fix, do not apply Sync DNS's missing records for addresses Populate
+  linked to view-scoped records. Fix planned for 1.1.1.
+
+- **Three paths can create a subnet inside a range held for a future
+  project (#5831).** New Subnet refuses a CIDR that overlaps an active
+  hold, but the Subnet planner's Apply, Import subnets and a block
+  template's child subnets do not check holds, so they can create a
+  subnet inside a held range without a warning; the hold then fails
+  only when it is converted. Until the fix, check a block's Holds
+  panel before applying a plan, importing subnets or carving a
+  template into it. Fix planned for 1.1.1.
 
 ### Added
 
@@ -950,6 +968,18 @@ database migrations.
 
 - Capacity forecasting: each subnet's utilization history now projects when it will be full. A "full in N d" caption sits beside the utilization bar in the subnet tables, the Trend tab states the projected date, `GET /api/v1/ipam/subnets/capacity-forecast` returns the forecasts, a new `subnet_capacity_forecast` alert rule fires when a subnet will fill within a set number of days, and the Copilot gets a `find_subnet_forecasts` tool. No forecast is shown for a flat or falling trend, under 14 days of history, or a prefix excluded from utilization. (#43)
   <!-- screenshot: ipam-capacity-forecast -->
+
+- **Release notes carry a screenshot for each new UI feature
+  (#5623).** A changelog bullet cites a route from
+  `scripts/screenshots/routes.mjs` with an indented `Screenshot: <id>`
+  line (or `Screenshot: none — <why>`); `make release-screenshots
+  VERSION=X` captures the routes a release names from a seeded demo
+  stack into `docs/assets/screenshots/releases/X/`, the release body
+  shows each as an image, and CI asks for the line on any PR that
+  changes the UI and adds an `### Added` entry. A route can click
+  through tabs and dialogs and shows only the feature, cropped or
+  boxed in red; 1.1.0's set is captured from a seeded demo stack.
+  Screenshot: none — tooling
 
 ### Changed
 
@@ -1317,6 +1347,8 @@ database migrations.
 
 - The IPAM confirm warning for a private address published into a public-facing DNS server group (#25), on address create, edit and Allocate next IP, now names the zone only to a user who can read that zone and the server group only to a user who can read that group; otherwise it says the address's DNS zone is served by a public-facing server group, and the `zone` / `group` fields are left out of the warning.
 
+- **Docs: six more passages now match what 1.0.3 does.** APPLIANCE.md and the 1.0.3 release notes name the real places (BGP peers are under Network & Host → MetalLB; Features & Integrations is the sidebar page, not a Settings section), API.md and AUTH.md give each way in as it is (appliance: the installer's web UI password, no forced change; Compose and Helm: `admin` / `admin` with a forced change), and TOPOLOGIES.md, DEVELOPMENT.md and GETTING_STARTED.md say to set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` before turning on the DNS and DHCP Compose profiles (#5674).
+
 ### Security
 
 - The looking-glass image's GoBGP is built with Go 1.27.5 and `golang.org/x/net` 0.64.0. Both fix HIGH findings published since the last build (CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049 and CVE-2026-97053). Go links its standard library into `gobgpd`, so only a rebuild with the newer toolchain clears them (#5746).
@@ -1359,7 +1391,7 @@ carries the fixes listed below, and has no database migration.
 
 - Base images refreshed: the frontend runtime moves to nginx 1.31.10-alpine, and the Red Hat UBI 9.9 images (`ubi9/ubi` and `ubi9/ubi-minimal`) move to their latest digests in the backend, frontend, BIND9 and Kea UBI variants. (#5085)
 
-- The Integrations tab of Settings → Features & Integrations, and the Dashboard's Integrations tab, now list integrations alphabetically, as the sidebar already does ([#5076](https://github.com/spatiumnorth/spatiumddi/issues/5076)).
+- The Integrations tab of Features & Integrations (the sidebar page), and the Dashboard's Integrations tab, now list integrations alphabetically, as the sidebar already does ([#5076](https://github.com/spatiumnorth/spatiumddi/issues/5076)).
 
 - The TLS certificate store is now a top-level **Certificates** page in the left menu (Administration → Identity, next to Auth Providers), the same on Docker Compose, Kubernetes and the appliance. The DNS server group's certificate picker links to it, Appliance → Fleet keeps a Web UI certificate card, and the old Fleet link redirects.
 - Messages that pointed at the old place now name Administration → Certificates: the refusal when DoT / DoH / DoQ is enabled without a certificate, the Let's Encrypt expiry alert, the Certificates (ACME) feature description and the copilot's certificate tool. Opening the page without read access to the store says so instead of showing an empty list.
