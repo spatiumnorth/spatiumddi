@@ -15,30 +15,29 @@ than the bucket width — the alternative, a trailing rolling window,
 would produce overlapping rows that nothing could sensibly key on.
 
 Rows are streamed (server-side cursor, ``yield_per`` batches) ordered by
-client so grouping never holds more than one client's queries in
-memory: a busy resolver can put six figures of
-lines into a single hour, and this runs on the worker alongside
-everything else.
+client, and for one client by name, so the scan never holds more than one
+batch and one name: a busy resolver can put seven figures of lines into a
+single hour, one client can have sent them all, and this runs on the
+worker alongside everything else.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns_threat import DNSClientWindow
 from app.models.logs import DNSQueryLogEntry
-from app.services.dns_threat.beaconing import score_beaconing
-from app.services.dns_threat.dga import score_dga
+from app.services.dns_threat.beaconing import BeaconScan
+from app.services.dns_threat.dga import DGACrop, score_crop
 from app.services.dns_threat.scoring import (
     DEFAULT_BENIGN_PARENTS,
-    extract_features,
+    FeatureScan,
     score_tunneling,
 )
 
@@ -84,7 +83,8 @@ DGA_ALERTING_SCORE = 80.0
 RAW_LOG_RETENTION_HOURS = 24
 
 # Rows fetched per round trip from the server-side cursor in
-# ``aggregate_window``. Memory is one batch plus one client's rows.
+# ``aggregate_window``. They are all the rows it holds: what it keeps of a
+# client does not grow with the client's queries (#6978).
 STREAM_BATCH_ROWS = 2000
 
 # Set after the first backfill sweep of this process. See run_aggregation.
@@ -120,10 +120,18 @@ async def aggregate_window(
             DNSQueryLogEntry.ts < window_end,
             DNSQueryLogEntry.client_ip.is_not(None),
         )
-        # Ordering by client is what lets the grouping below stream:
-        # one client's rows arrive together, so only that client's
-        # queries are ever held in memory.
-        .order_by(DNSQueryLogEntry.client_ip)
+        # One client after the other; of one client one name after the
+        # other, in the order of ``scoring.name_order``; of one name the
+        # queries in the order of time. The database sorts on its disk, and
+        # the scans below hold no more than the name they are at.
+        .order_by(
+            DNSQueryLogEntry.client_ip,
+            func.translate(
+                func.reverse(func.rtrim(func.lower(DNSQueryLogEntry.qname), ".")), ".", "\x01"
+            ).collate("C"),
+            DNSQueryLogEntry.qname.endswith("."),
+            DNSQueryLogEntry.ts,
+        )
         # Without ``yield_per`` an ORM-column select drains the whole
         # cursor into a list (``orm/loading.py`` ``_raw_all_rows``) even
         # under ``db.stream`` — the hour's rows all sat in worker memory
@@ -133,50 +141,46 @@ async def aggregate_window(
     )
 
     written = 0
-    current_ip: str | None = None
-    batch: list[tuple[str | None, str | None, Any]] = []
-    # Arrival times per name, for the beaconing measure. Reset with the
-    # batch so only one client's timings are ever held.
-    timings: dict[str, list[datetime]] = defaultdict(list)
+    current_ip: Any = None
+    crop = DGACrop()
+    beacon = BeaconScan()
+    features = FeatureScan(allowlist=allowlist, on_parent=crop.add)
 
     async def _flush() -> None:
-        nonlocal written, batch, timings
-        if current_ip is None or not batch:
+        nonlocal written, crop, beacon, features
+        if current_ip is None:
             return
-        feats = extract_features(batch, allowlist=allowlist)
+        feats = features.finish()
         verdict = score_tunneling(feats)
-        beacon = score_beaconing(timings)
-        # Scores off the parent map ``extract_features`` already built,
-        # so no second walk over the client's rows.
-        dga = score_dga(feats.parent_labels)
         await _upsert(
             db,
-            client_ip=current_ip,
+            client_ip=str(current_ip),
             window_start=window_start,
             window_end=window_end,
             feats=feats,
             score=verdict.score,
             signals=verdict.signals_json(),
-            beacon=beacon,
-            dga=dga,
+            beacon=beacon.verdict(),
+            dga=score_crop(crop),
         )
         written += 1
-        batch = []
-        timings = defaultdict(list)
+        crop = DGACrop()
+        beacon = BeaconScan()
+        features = FeatureScan(allowlist=allowlist, on_parent=crop.add)
 
     result = await db.stream(stmt)
-    async for client_ip, qname, qtype, server_id, ts in result:
-        ip = str(client_ip)
-        if ip != current_ip:
-            await _flush()
-            current_ip = ip
-        batch.append((qname, qtype, server_id))
-        if qname and ts is not None:
-            # Allowlisted names are deliberately INCLUDED here, unlike
-            # the tunneling ratios: a beacon to a CDN-hosted callback is
-            # still a beacon, and the qname in the evidence is what lets
-            # an operator judge it.
-            timings[qname.lower()].append(ts)
+    async for rows in result.partitions():
+        for client_ip, qname, qtype, server_id, ts in rows:
+            if client_ip != current_ip:
+                await _flush()
+                current_ip = client_ip
+            features.add(qname, qtype, server_id)
+            if qname:
+                # Allowlisted names are deliberately INCLUDED here, unlike
+                # the tunneling ratios: a beacon to a CDN-hosted callback is
+                # still a beacon, and the qname in the evidence is what lets
+                # an operator judge it.
+                beacon.add(qname.lower(), ts)
     await _flush()
 
     await db.commit()
