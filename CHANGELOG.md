@@ -188,6 +188,19 @@ DNS and DHCP servers:
   for the whole server) are not read by the import, the parity check
   or the sync, and nothing says so. Add them to the scopes in
   SpatiumDDI before you switch (#6987).
+- **Hosted DNS providers (Cloudflare, Route 53, Azure DNS, Google
+  Cloud DNS and the others): check what is live after a change.** An
+  edited or deleted record can stay at the provider and go on
+  answering, and a change that had to wait for the provider can undo a
+  newer one. After an edit, a delete or an outage open the zone's
+  Drift: what it lists as extra on the server is still live (at some
+  providers it always lists their own SOA record). Bring a domain that
+  is already live in with Import, never with Add Zone: Add Zone can
+  take over the live zone at Azure DNS and Cloudflare. If you then
+  delete it, the live zone goes too once the Trash is emptied, which
+  happens by itself after 30 days. SPF, DKIM and DMARC records at
+  Route 53, Google and Azure can be refused or published wrong. All of
+  this is in 1.1.0 too (#7074 to #7084).
 - **Windows DNS servers without WinRM credentials** get an MX
   priority of 0 as 10 (#6748).
 - **Type the target of a CNAME or DNAME with letters outside ASCII
