@@ -32,9 +32,10 @@ that does not run.
   lost its volume for nothing.
 * Only while one of the copies that run is the master, for most of their Sentinels.
   The copy that waits may have been it until its node restarted. As long as they have
-  chosen no other one it starts as the master, and with a new volume as an empty one,
-  which the others copy. That can take minutes: a Sentinel that started while the
-  master was away knows no other copy, and gives up when it is the one to choose.
+  chosen no other one it is to be the master, and on a new volume it would only wait
+  for another one (#6861). That can take minutes: Sentinels that try at the same time
+  try again after two, and one leaves out a copy that has been without a master for
+  much longer than the Sentinel has been running.
 * Only while the copies before it are Ready. Else the StatefulSet would not make it
   again. So one at a time, and never the first copy, which the step above looks after.
 

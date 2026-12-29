@@ -1,0 +1,181 @@
+"""#6935: a restart of the Redis pods does not leave two masters.
+
+A rolling restart waits for the Sentinel of each new pod.
+
+The set has no readiness probe, so Kubernetes took the next pod as soon as the containers
+of the last one ran, and all three were new in about 20 seconds. The Sentinel in a pod
+starts some seconds after its Redis, and hears from the others only then. When the
+Sentinels had made another copy the master in that time, no one was left that knew it:
+two masters, or Sentinels that name different ones, and nothing that ends it.
+
+``minReadySeconds`` holds the restart on each new pod until its Sentinel has heard, and the
+others have found the new pod. It is in the set's own spec, not in the pods', so a change of
+it alone restarts nothing, and the upgrade that brings it is held by it already.
+
+The pod of the master waits until the Sentinels have promoted another one. They do that also
+when it is back within the five seconds after which they take it for gone, because they find
+its new address only later. It came back as the master, then, and was a second one for ten
+seconds and more. These tests run the real init script under ``sh``, with a fake ``redis-cli``
+on PATH playing the two other pods.
+
+HOW TO RUN (from the repo root):
+    python3 -m pytest appliance/tests/test_chart_redis_roll.py -v
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+CHART = Path(__file__).resolve().parents[2] / "charts" / "spatiumddi"
+
+# From sentinel.c of Redis 8.10.2. On three nodes the others found a new pod 3 to 19 seconds
+# after its Redis ran.
+HEARS_S = 2  # a Sentinel tells the others every two seconds which copy is the master
+LOOKS_AGAIN_S = 15  # it tries a pod's last address for so long before it looks the name up
+
+needs_helm = pytest.mark.skipif(
+    shutil.which("helm") is None and not os.environ.get("CI"), reason="helm not installed"
+)
+
+
+def _redis_set(*args: str) -> dict:
+    out = subprocess.run(
+        ["helm", "template", "rel", str(CHART), "--set", "redis.kind=sentinel",
+         "-s", "templates/redis-sentinel.yaml", *args],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    (found,) = [d for d in yaml.safe_load_all(out) if d and d["kind"] == "StatefulSet"]
+    return found["spec"]
+
+
+@needs_helm
+def test_a_rolling_restart_waits_until_redis_is_whole_again():
+    spec = _redis_set()
+    (sentinel,) = [c for c in spec["template"]["spec"]["containers"] if c["name"] == "sentinel"]
+    starts_after = int(re.search(r"\bsleep (\d+)", sentinel["command"][-1])[1])
+    assert spec.get("minReadySeconds", 0) >= starts_after + LOOKS_AGAIN_S + HEARS_S
+
+
+@needs_helm
+@pytest.mark.parametrize(("value", "waits"), [("null", 30), ("0", 0), ("45", 45)])
+def test_the_wait_can_be_set_and_an_older_charts_values_have_it_too(value, waits):
+    """``helm upgrade --reuse-values`` keeps the values of the chart before: no such key."""
+    spec = _redis_set("--set", f"redis.sentinel.minReadySeconds={value}")
+    assert spec["minReadySeconds"] == waits
+
+
+@needs_helm
+def test_a_change_of_the_wait_restarts_nothing():
+    a, b = _redis_set(), _redis_set("--set", "redis.sentinel.minReadySeconds=45")
+    assert a["template"] == b["template"]
+
+
+SET = "rel-redis"
+# What the two other pods say. $FAKE/said has "<from which second> <pod> <the master its
+# sentinel names> <epoch> <when it last heard from that one> <the copies it knows>" lines, of
+# which the last one of a pod that has begun counts. A pod without a line does not answer.
+# The clock is a file that only the fake ``sleep`` moves on.
+FAKES = {
+    "redis-cli": r"""
+now="$(cat "$FAKE/clock")"
+said="$(awk -v now="$now" -v pod="${2%%.*}" '$1 <= now && $2 == pod' "$FAKE/said" | tail -n 1)"
+[ -n "$said" ] || exit 1
+echo "$said" | {
+    read -r _ _ master epoch heard copies
+    ago=$((now - heard)); [ "$ago" -ge 0 ] || ago=0
+    case "$4 $6" in
+        "26379 get-master-addr-by-name") printf '%s\n6379\n' "$master.rel-headless.ns.svc.cluster.local" ;;
+        "26379 MASTER") printf '%s\n' name mymaster flags master num-slaves "$copies" \
+            last-ok-ping-reply "${ago}400" config-epoch "$epoch" ;;
+        "6379 ") printf 'role:slave\r\nmaster_link_status:up\r\ndb1:keys=7,expires=0\r\n' ;;
+        *) echo "$*" >> "$FAKE/asked" ;;
+    esac
+}
+""",
+    "sleep": 'echo $(($(cat "$FAKE/clock") + $1)) > "$FAKE/clock"\n',
+    "date": 'cat "$FAKE/clock"\n',
+}
+
+
+@pytest.fixture
+def restarted(tmp_path):
+    """The init script of redis-2, which has its data and was the master until its restart."""
+    tmpl, data, fake = (tmp_path / d for d in ("tmpl", "data", "bin"))
+    for d in (tmpl, data / "appendonlydir", fake):
+        d.mkdir(parents=True)
+    for name, text in FAKES.items():
+        (fake / name).write_text(f"#!/bin/sh\n{text}")
+        (fake / name).chmod(0o755)
+    (data / "appendonlydir/appendonly.aof.manifest").write_text(
+        "file appendonly.aof.1.incr.aof seq 1 type i\n")
+    (data / "appendonlydir/appendonly.aof.1.incr.aof").write_text("*1")
+    (tmpl / "redis.conf.tmpl").write_text("appendonly yes\n")
+
+    def run(*said: tuple, replicas: int = 3, down_after: int = 5000) -> tuple[str, int]:
+        """The master it goes by, and the seconds it waited."""
+        (fake / "clock").write_text("1000")
+        (fake / "said").write_text("".join(
+            f"{1000 + since} {SET}-{pod} {SET}-{master} {epoch} {1000 + heard} {copies}\n"
+            for since, pod, master, epoch, heard, copies in said))
+        (tmpl / "replicas").write_text(str(replicas))
+        (tmpl / "sentinel.conf.tmpl").write_text(
+            "sentinel monitor mymaster __MASTER_HOST__ 6379 2\n"
+            f"sentinel down-after-milliseconds mymaster {down_after}\n")
+        env = {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "FAKE": str(fake),
+               "HOSTNAME": f"{SET}-2", "REDIS_STS": SET, "REDIS_HEADLESS": "rel-headless",
+               "REDIS_NAMESPACE": "ns", "REDIS_MASTER_SET": "mymaster",
+               "TMPL_DIR": str(tmpl), "DATA_DIR": str(data)}
+        out = subprocess.run(["sh", str(CHART / "files/redis-sentinel-render-config.sh")],
+                             env=env, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0 and not out.stderr, out.stderr
+        assert not (fake / "asked").exists()  # nothing but questions
+        master = (data / "sentinel.conf").read_text().split()[3].split(".")[0]
+        follows = "" if master == f"{SET}-2" else (
+            f"replicaof {master}.rel-headless.ns.svc.cluster.local 6379\n")
+        assert (data / "redis.conf").read_text() == "appendonly yes\n" + follows
+        return master.removeprefix(f"{SET}-"), int((fake / "clock").read_text()) - 1000
+
+    return run
+
+
+@pytest.mark.parametrize("promoted", [1, 6, 11])
+def test_the_old_master_waits_for_the_new_one_and_follows_it(restarted, promoted):
+    # The one that hears of it last still names the old master.
+    assert restarted((0, 0, 2, 4, -3, 2), (0, 1, 2, 4, -3, 2),
+                     (promoted, 0, 0, 5, promoted, 2)) == ("0", promoted)
+
+
+def test_a_pod_that_is_not_the_master_does_not_wait(restarted):
+    # In a set of five, three have not heard yet that the fourth one is the master now.
+    assert restarted((0, 0, 2, 4, -3, 2), (0, 1, 2, 4, -3, 2), (0, 3, 2, 4, -3, 2),
+                     (0, 4, 0, 5, 0, 2), replicas=5) == ("0", 0)
+
+
+@pytest.mark.parametrize(("heard", "down_after", "waited"), [
+    (-3, 5000, 12), (-14, 5000, 1), (-3, 10000, 17),  # down-after and 10 s since they lost it
+    (99, 5000, 15),  # they reach something by its name: since this pod asks
+])
+def test_the_old_master_does_not_wait_for_ever(restarted, heard, down_after, waited):
+    # No copy was fit, for instance: a failover that failed is tried again after two minutes.
+    assert restarted((0, 0, 2, 4, heard, 2), (0, 1, 2, 4, heard, 2),
+                     down_after=down_after) == ("2", waited)
+
+
+@pytest.mark.parametrize(("said", "replicas"), [
+    ([(0, 0, 2, 4, -3, 2)], 3),  # one sentinel is no majority
+    ([(0, 0, 2, 4, -3, 2)], 2),
+    ([(0, 0, 2, 4, -3, 2), (0, 1, 2, 4, -3, 2)], 5),
+    ([(0, 0, 2, 0, 0, 0), (0, 1, 2, 0, 0, 0)], 3),  # after a power cut they know no copy yet
+    ([(0, 0, 2, 4, -3, 2), (0, 1, 2, 4, 0, 0)], 3),
+    ([(0, 0, 2, 4, -15, 2), (0, 1, 2, 4, -15, 2)], 3),  # they would have by now
+    ([(0, 0, 2, 4, -3, 2), (0, 1, 0, 3, 0, 2)], 3),  # one is behind, and names an older master
+], ids=["one", "two-pods", "two-of-five", "new", "one-new", "long-ago", "behind"])
+def test_the_old_master_is_the_master_at_once_when_they_will_not_promote(restarted, said, replicas):
+    assert restarted(*said, replicas=replicas) == ("2", 0)

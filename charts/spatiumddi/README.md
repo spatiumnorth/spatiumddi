@@ -624,6 +624,14 @@ kubectl -n spatiumddi delete pvc data-<release>-redis-<ordinal>
 kubectl -n spatiumddi delete pod <release>-redis-<ordinal>
 ```
 
+The new pod starts with an empty volume. While the sentinels still name it as
+the master, it stays in `Init` until another copy is the master, and then
+fetches the data from there; the log of its `render-config` container says what
+it waits for. Chart versions before the #6861 fix started it as an empty
+master, and the others could copy that. There, first ask one of the `sentinel`
+containers which copy is the master (`redis-cli -p 26379 sentinel
+get-master-addr-by-name mymaster`), and leave that one's volume alone.
+
 Clusters whose replicas were already spread one-per-node upgrade with no
 action. This does not apply to `redis.kind: standalone`. On the SpatiumDDI
 appliance the supervisor does it by itself once a node is free (#6719).

@@ -1388,6 +1388,16 @@ redis:
     # down-after / failover tuning (ms).
     downAfterMs: 5000
     failoverTimeoutMs: 60000
+    # How long a rolling restart waits after each new copy before it takes
+    # the next one (#6935). The Sentinel in a new copy starts 5 s after
+    # Redis, and hears within two more which copy is the master. The others
+    # can try the last address of a copy for 15 s before they look its name
+    # up again and find the new one.
+    # Without a wait all three copies are new in about 20 s. When another
+    # one was made the master in that time, no Sentinel is left that knows
+    # it, and Redis can end up with two masters.
+    # 0 turns the wait off.
+    minReadySeconds: 30
 
 # Used when redis.enabled=false.
 externalRedis:
