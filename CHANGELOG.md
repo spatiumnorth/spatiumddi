@@ -80,6 +80,12 @@ upgrade a cluster or import data.
   [steps for two copies on one node](https://github.com/spatiumnorth/spatiumddi/issues/6609#issuecomment-8083381909).
   They include a decision that needs a look at the audit log: ask us
   if you are not sure (#6609).
+- **Clusters: no database copy may be stuck.** The row can read 3 of 3
+  while one copy no longer follows the others. If the Cluster page
+  names a database copy as not streaming, rebuild that copy before you
+  upgrade, with these
+  [steps](https://github.com/spatiumnorth/spatiumddi/issues/7044#issuecomment-8192957417).
+  Otherwise the upgrade stops half way (#7044, #7069).
 - **Clusters: replace a lost node first.** If Fleet shows a dead,
   NotReady or failed control-plane node, use Replace on it, let the
   new one join, and wait until the database row reads 3 of 3 again.
