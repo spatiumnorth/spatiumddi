@@ -144,6 +144,7 @@ Docker Compose and Helm:
   replaced, its DHCP server waits for an approval** and hands out no
   address, although approval is switched off. Open the server under
   DHCP and press Approve. The appliance is not affected (#7184).
+- **While one server of a DHCP failover pair is off, the next saved DHCP change or a restart stops the other one too,** and nobody gets an address. This happens when the HA Peer URLs hold names, as on Docker Compose and Kubernetes; the addresses an appliance fills in are not affected. Do not change or restart anything in DHCP while a partner is off. If it has happened, set the absent partner's HA Peer URL to an address nobody uses, such as `http://192.0.2.1:8000/`: the other server answers again after about a minute. On Docker Compose, if that server was restarted too, also run `docker compose up -d --force-recreate dhcp-kea` (the service of the server that is left). Put the name back once the partner's container runs, not before. 1.1.0 has the same fault (#7209).
 - **`helm rollback` to 1.1.0 does not work:** it reports success, but
   the 1.1.0 pods wait for a database they cannot use, and no
   scheduled task runs. Go forward again with `helm rollback` to the
