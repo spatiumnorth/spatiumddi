@@ -28,7 +28,7 @@ from sqlalchemy.orm import selectinload
 
 from app.db import AsyncSessionLocal
 from app.models.acme import ACMEAccount
-from app.models.dns import DNSAgentBundle, DNSRecord, DNSRecordOp, DNSServer, DNSZone
+from app.models.dns import DNSAgentBundle, DNSRecord, DNSRecordOp, DNSZone
 from app.services.integration_ownership import ACME_RECORD_TAG
 
 log = structlog.get_logger(__name__)
@@ -213,38 +213,35 @@ async def _existing_txt_records(db: AsyncSession, zone_id: uuid.UUID, name: str)
 async def _unapplied_txt_op(
     db: AsyncSession, zone: DNSZone, name: str, txt: str
 ) -> DNSRecordOp | None:
-    """The change that still has to bring ``txt`` to a server of the zone's
-    group, or None when it is live there: applied, or no change left (#7152).
+    """The change that still has to bring ``txt`` to the zone's primary server,
+    or None when it is live there: applied, or no change left (#7152).
 
-    Why it has not arrived makes no difference. Per server the newest change of
-    this value is the one that counts, and a superseded one is followed to the
-    change that carries it (#1232)."""
-    ops = (
-        await db.scalars(
-            select(DNSRecordOp)
-            .where(
-                DNSRecordOp.zone_id == zone.id,
-                DNSRecordOp.server_id.in_(
-                    select(DNSServer.id).where(DNSServer.group_id == zone.group_id)
-                ),
-                DNSRecordOp.op != "delete",
-                DNSRecordOp.record["name"].astext == name,
-                DNSRecordOp.record["type"].astext == "TXT",
-                DNSRecordOp.record["value"].astext == txt,
-            )
-            .distinct(DNSRecordOp.server_id)
-            .order_by(
-                DNSRecordOp.server_id,
-                DNSRecordOp.created_at.desc(),
-                DNSRecordOp.seq.desc().nulls_last(),
-            )
+    Why it has not arrived makes no difference. The primary alone is asked
+    because the first call waits for that one too: a secondary that is away
+    must not turn its 200 into a 504. The newest change of this value counts,
+    and a superseded one is followed to the change that carries it (#1232)."""
+    from app.services.dns.record_ops import resolve_primary_server
+
+    primary = await resolve_primary_server(db, zone)
+    if primary is None:
+        return None
+    op = await db.scalar(
+        select(DNSRecordOp)
+        .where(
+            DNSRecordOp.zone_id == zone.id,
+            DNSRecordOp.server_id == primary.id,
+            DNSRecordOp.op != "delete",
+            DNSRecordOp.record["name"].astext == name,
+            DNSRecordOp.record["type"].astext == "TXT",
+            DNSRecordOp.record["value"].astext == txt,
         )
-    ).all()
-    for op in ops:
-        # "superseded" is left over only where nothing took the change over.
-        if await _effective_op_state(db, op) not in ("applied", "superseded"):
-            return op
-    return None
+        .order_by(DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc().nulls_last())
+        .limit(1)
+    )
+    # "superseded" is left over only where nothing took the change over.
+    if op is None or await _effective_op_state(db, op) in ("applied", "superseded"):
+        return None
+    return op
 
 
 async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> DNSRecordOp | None:

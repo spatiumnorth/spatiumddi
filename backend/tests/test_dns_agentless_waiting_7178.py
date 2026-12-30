@@ -14,11 +14,11 @@ from typing import Any
 import httpx
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns.base import DNSDriver, RecordChange, RecordData
-from app.models.dns import DNSZone
+from app.models.dns import DNSRecordOp, DNSServer, DNSZone
 from app.services import acme as acme_svc
 from tests.test_dns_agentless_delayed_change_7083 import ZONE, Zone
 from tests.test_dns_agentless_server_off_7084 import (
@@ -281,3 +281,30 @@ async def test_an_acme_retry_of_a_change_that_was_given_up_is_not_a_success(
 
     assert await acme.update(txt) == 502
     assert acme.served() == []
+
+
+async def test_an_acme_retry_does_not_wait_for_a_secondary_that_is_away(acme: Acme) -> None:
+    """The first call waits for the primary alone, so its 200 stays a 200."""
+    txt, db = "t" * 43, acme.op.site.db
+    assert await acme.update(txt) == 200
+    done = (
+        await db.scalars(select(DNSRecordOp).where(DNSRecordOp.record["value"].astext == txt))
+    ).one()
+    away = DNSServer(
+        group_id=acme.op.site.server.group_id, name="ns-away", driver="bind9", host="192.0.2.99"
+    )
+    db.add(away)
+    await db.flush()
+    db.add(
+        DNSRecordOp(
+            server_id=away.id,
+            zone_id=done.zone_id,
+            zone_name=done.zone_name,
+            op=done.op,
+            record=done.record,
+            state="pending",
+        )
+    )
+    await db.commit()
+
+    assert await acme.update(txt) == 200
