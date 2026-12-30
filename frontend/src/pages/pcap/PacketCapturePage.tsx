@@ -91,6 +91,18 @@ export function PacketCapturePage() {
       ? (params.get("appliance") as string)
       : "server";
 
+  // The dot at Live says that this capture runs. It can end without the Live
+  // tab being open, so the page looks too; a capture deleted in History is let
+  // go of there (#6947).
+  const { data: active } = useQuery({
+    enabled: !!activeId,
+    queryKey: ["pcap-capture", activeId],
+    queryFn: () => pcapApi.getCapture(activeId!),
+    refetchInterval: (q) =>
+      q.state.data && isTerminal(q.state.data) ? false : 5000,
+  });
+  const live = !!activeId && !(active && isTerminal(active));
+
   const onStarted = (c: PcapCaptureRead) => {
     setActiveId(c.id);
     setTab("live");
@@ -159,7 +171,7 @@ export function PacketCapturePage() {
                 <TabButton
                   active={tab === "live"}
                   onClick={() => setTab("live")}
-                  live={!!activeId}
+                  live={live}
                 >
                   Live
                 </TabButton>
@@ -190,6 +202,9 @@ export function PacketCapturePage() {
                 )}
                 {tab === "history" && (
                   <HistoryTab
+                    onDeleted={(ids) =>
+                      setActiveId((id) => (id && ids.includes(id) ? null : id))
+                    }
                     onSelect={(c) => {
                       setDisplayId(c.id);
                       setTab("result");
@@ -784,7 +799,13 @@ export function ResultTab({ captureId }: { captureId: string | null }) {
   );
 }
 
-function HistoryTab({ onSelect }: { onSelect: (c: PcapCaptureRead) => void }) {
+function HistoryTab({
+  onSelect,
+  onDeleted,
+}: {
+  onSelect: (c: PcapCaptureRead) => void;
+  onDeleted: (ids: string[]) => void;
+}) {
   const qc = useQueryClient();
   // Stop and delete take delete on 'manage_packet_capture' (pcap/router.py).
   // Start capture asks write (#4116): the empty-state "start one" hint follows it.
@@ -825,7 +846,8 @@ function HistoryTab({ onSelect }: { onSelect: (c: PcapCaptureRead) => void }) {
   });
   const bulkDelete = useMutation({
     mutationFn: (ids: string[]) => pcapApi.bulkDeleteCaptures(ids),
-    onSuccess: () => {
+    onSuccess: (_result, ids) => {
+      onDeleted(ids);
       qc.invalidateQueries({ queryKey: ["pcap-captures"] });
       setSelected(new Set());
       setPendingBulk(null);

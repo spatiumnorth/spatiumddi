@@ -31,6 +31,7 @@ import {
   type IPBlock,
   type IPSpace,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { FormError } from "@/components/ui/form-error";
 import {
   spaceOptionLabel,
@@ -56,7 +57,6 @@ export function MoveBlockModal({
   const [targetSpaceId, setTargetSpaceId] = useState<string>("");
   const [targetParentId, setTargetParentId] = useState<string | "">("");
   const [confirmCidr, setConfirmCidr] = useState("");
-  const [previewError, setPreviewError] = useState<string | null>(null);
   const [commitError, setCommitError] = useState<string | null>(null);
 
   const tenantNames = useTenantNames();
@@ -83,16 +83,26 @@ export function MoveBlockModal({
     [targetBlocks, block.id],
   );
 
-  const previewMut = useMutation({
-    mutationFn: () =>
-      ipamApi.moveBlockPreview(block.id, {
-        target_space_id: targetSpaceId,
-        target_parent_id: targetParentId || null,
-      }),
-    onSuccess: () => setPreviewError(null),
-    onError: (err: unknown) => setPreviewError(formatApiError(err)),
+  // The preview, or its refusal, is shown only while the target it was asked
+  // for is still picked, however late it answers (#6975).
+  type Target = { targetSpaceId: string; targetParentId: string };
+  type Outcome = { data?: BlockMovePreviewResponse; error?: string };
+  const [held, beginPreview] = usePreviewResult<Target, Outcome>({
+    targetSpaceId,
+    targetParentId,
   });
-  const preview = previewMut.data as BlockMovePreviewResponse | undefined;
+  const previewMut = useMutation({
+    mutationFn: ({ settings }: PreviewRequest<Target, Outcome>) =>
+      ipamApi.moveBlockPreview(block.id, {
+        target_space_id: settings.targetSpaceId,
+        target_parent_id: settings.targetParentId || null,
+      }),
+    onSuccess: (data, request) => request.accept({ data }),
+    onError: (err: unknown, request) =>
+      request.accept({ error: formatApiError(err) }),
+  });
+  const preview = held?.value.data;
+  const previewError = held?.value.error;
 
   const commitMut = useMutation({
     mutationFn: () =>
@@ -123,7 +133,6 @@ export function MoveBlockModal({
     setTargetParentId("");
     setConfirmCidr("");
     previewMut.reset();
-    setPreviewError(null);
     setCommitError(null);
   }
 
@@ -172,6 +181,7 @@ export function MoveBlockModal({
             <select
               value={targetSpaceId}
               onChange={(e) => onTargetChange(e.target.value)}
+              disabled={commitMut.isPending}
               className={INPUT_CLS}
             >
               <option value="">—</option>
@@ -195,7 +205,9 @@ export function MoveBlockModal({
                   setTargetParentId(e.target.value);
                   previewMut.reset();
                   setConfirmCidr("");
+                  setCommitError(null);
                 }}
+                disabled={commitMut.isPending}
                 className={INPUT_CLS}
               >
                 <option value="">— top level —</option>
@@ -214,7 +226,7 @@ export function MoveBlockModal({
             <button
               type="button"
               onClick={() => {
-                previewMut.mutate();
+                previewMut.mutate(beginPreview());
                 setConfirmCidr("");
               }}
               disabled={!targetSpaceId || previewMut.isPending}

@@ -3344,13 +3344,19 @@ export function ServerDetailView({
   // 409 from a FortiGate sync: an operator-managed DHCP object already exists
   // on the interface. Holds the detail so we can offer an adopt-and-retry.
   const [adoptConflict, setAdoptConflict] = useState<string | null>(null);
+  // This page draws the server from ["dhcp-server", id], not from the list, so
+  // what changes the server has to refresh both (#7214).
+  const refreshServer = () => {
+    qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+    qc.invalidateQueries({ queryKey: ["dhcp-server", server.id] });
+  };
   const syncMut = useMutation({
     mutationFn: (adoptExisting: boolean = false) =>
       dhcpApi.syncServer(server.id, adoptExisting),
     onSuccess: () => {
       setSyncBanner(null);
       setAdoptConflict(null);
-      qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+      refreshServer();
     },
     onError: (e) => {
       const response = (e as { response?: { status?: number } })?.response;
@@ -3371,7 +3377,7 @@ export function ServerDetailView({
   const leaseSyncMut = useMutation({
     mutationFn: () => dhcpApi.syncLeasesNow(server.id),
     onSuccess: (result) => {
-      qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+      refreshServer();
       qc.invalidateQueries({ queryKey: ["dhcp-leases", server.id] });
       // Lease sync mirrors leases into IPAM as status=dhcp rows; broad
       // invalidation refreshes any ["addresses", subnetId] subquery.
@@ -3453,7 +3459,7 @@ export function ServerDetailView({
   });
   const approveMut = useMutation({
     mutationFn: () => dhcpApi.approveServer(server.id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["dhcp-servers"] }),
+    onSuccess: refreshServer,
   });
 
   return (

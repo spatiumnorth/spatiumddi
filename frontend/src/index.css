@@ -43,6 +43,10 @@
   }
 
   .dark {
+    /* Tells the browser to draw its own parts for a dark page: the calendar
+       icon of a date box above all (#6932), and also scroll bars, open
+       lists and pickers, and autofill. */
+    color-scheme: dark;
     --background: 222.2 84% 4.9%;
     --foreground: 210 40% 98%;
     --card: 222.2 84% 4.9%;
