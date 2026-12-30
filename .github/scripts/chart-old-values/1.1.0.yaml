@@ -1,0 +1,438 @@
+# values.yaml of chart 1.1.0 without its comments (#7181); see charts-render-check.sh.
+api:
+  affinity: {}
+  applianceHostMounts:
+    backupsDir: /var/lib/spatiumddi/backups
+    bootEfiDir: /boot/efi
+    enabled: false
+    hostEtcDir: /etc/spatiumddi
+    hostGroupGid: 2770
+    hostLogDir: /var/log/spatiumddi
+    pcapsDir: /var/lib/spatiumddi/pcaps
+    releaseStateDir: /var/lib/spatiumddi/release-state
+    removableDir: /var/lib/spatiumddi/removable
+    runUdevDir: /run/udev
+    slotImagesDir: /var/lib/spatiumddi/slot-images
+  autoscaling:
+    enabled: true
+    maxReplicas: 10
+    minReplicas: 2
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: null
+  databasePool:
+    maxOverflow: null
+    size: null
+  env: []
+  hostUsers: null
+  kubeletCA:
+    enabled: false
+    hostPath: /var/lib/rancher/k3s/server/tls/server-ca.crt
+    mountPath: /etc/spatiumddi/kubelet-ca.crt
+  nodeSelector: {}
+  podAnnotations: {}
+  podAntiAffinity: soft
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  priorityClassName: null
+  probes:
+    liveness:
+      failureThreshold: 4
+      initialDelaySeconds: 10
+      periodSeconds: 30
+      timeoutSeconds: 30
+    readiness:
+      failureThreshold: 3
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 15
+  replicas: 2
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 200m
+      memory: 512Mi
+  service:
+    nodeLocal: false
+    port: 8000
+    trafficDistribution: ''
+    type: ClusterIP
+  serviceAccount:
+    enabled: false
+  serviceControl:
+    enabled: false
+  serviceControlRBAC:
+    enabled: false
+  tlsListener:
+    enabled: false
+    port: 8443
+    resources:
+      limits:
+        cpu: 500m
+        memory: 128Mi
+      requests:
+        cpu: 20m
+        memory: 32Mi
+    secretName: spatium-appliance-tls
+  tolerations: []
+  topologySpreadConstraints: []
+  upgradeOrchestratorRBAC:
+    enabled: false
+    kubeletProxyFallback: true
+applianceVersion: ''
+auth:
+  credentialEncryptionKey: ''
+  credentialKeySince: ''
+  existingSecret: ''
+  metricsToken: ''
+  secretKey: ''
+beat:
+  affinity: {}
+  fastRescheduleSeconds: 30
+  hostUsers: null
+  nodeSelector: {}
+  podAnnotations: {}
+  priorityClassName: null
+  resources:
+    limits:
+      cpu: 200m
+      memory: 256Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi
+  tolerations: []
+dhcpAgents:
+  agentKey:
+    existingSecret: ''
+    value: ''
+  enabled: false
+  image:
+    pullPolicy: IfNotPresent
+    repository: ghcr.io/spatiumnorth/dhcp-kea
+    tag: ''
+  prefixWithFullname: false
+  priorityClassName: null
+  servers: []
+  storageClass: ''
+  upgradeUnstickPods: true
+dnsAgents:
+  agentKey:
+    existingSecret: ''
+    value: ''
+  enabled: false
+  flavors:
+    powerdns:
+      repository: ghcr.io/spatiumnorth/dns-powerdns
+      tag: ''
+    technitium:
+      repository: ghcr.io/spatiumnorth/dns-technitium
+      tag: ''
+  image:
+    pullPolicy: IfNotPresent
+    repository: ghcr.io/spatiumnorth/dns-bind9
+    tag: ''
+  livenessProbe:
+    failureThreshold: 3
+    initialDelaySeconds: 30
+    periodSeconds: 30
+    timeoutSeconds: 1
+  minReadySeconds: 15
+  preStopSleepSeconds: 25
+  prefixWithFullname: false
+  priorityClassName: null
+  readinessProbe:
+    failureThreshold: 3
+    periodSeconds: 10
+    timeoutSeconds: 5
+  servers: []
+  startupProbe:
+    failureThreshold: 360
+    periodSeconds: 10
+    timeoutSeconds: 5
+  storageClass: ''
+  terminationGracePeriodSeconds: 60
+externalDatabase:
+  database: spatiumddi
+  existingSecret: ''
+  existingSecretPasswordKey: password
+  host: ''
+  password: ''
+  port: 5432
+  username: spatiumddi
+externalRedis:
+  existingSecret: ''
+  existingSecretPasswordKey: password
+  host: ''
+  password: ''
+  port: 6379
+  url: ''
+frontend:
+  affinity: {}
+  apiUpstream:
+    host: ''
+    port: 0
+  controlPlaneVIP: ''
+  controlPlaneVIPPool: spatium-control-plane
+  hostNetwork: false
+  loadBalancerSourceRanges: []
+  nginxLocalResolvers: ''
+  nodeSelector: {}
+  podAnnotations: {}
+  podAntiAffinity: soft
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  priorityClassName: null
+  replicas: 2
+  resources:
+    limits:
+      cpu: 200m
+      memory: 128Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
+  service:
+    port: 80
+    type: ClusterIP
+  tls:
+    enabled: false
+    secretName: spatium-appliance-tls
+  tolerations: []
+  trustedProxyCidrs: ''
+fullnameOverride: ''
+global:
+  controlPlaneNodeSelector: {}
+  platform: auto
+  priorityClassName: ''
+  seccompProfile: RuntimeDefault
+  servicePriorityClassName: ''
+grafanaDashboards:
+  annotations: {}
+  enabled: false
+  label: grafana_dashboard
+  labelValue: '1'
+  namespace: ''
+image:
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+  registry: ghcr.io
+  repository: spatiumnorth
+  tag: ''
+  tagSuffix: ''
+ingress:
+  annotations: {}
+  className: nginx
+  enabled: false
+  hosts:
+  - host: spatiumddi.example.com
+    paths:
+    - path: /
+      pathType: Prefix
+  tls: []
+initContainers:
+  resources:
+    limits:
+      memory: 256Mi
+    requests:
+      cpu: 10m
+      memory: 32Mi
+migrate:
+  affinity: null
+  annotations: {}
+  backoffLimit: 3
+  enabled: true
+  nodeSelector: null
+  priorityClassName: null
+  resources:
+    limits:
+      cpu: 200m
+      memory: 256Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi
+  tolerations: null
+  ttlSecondsAfterFinished: 600
+nameOverride: ''
+openshift:
+  route:
+    annotations:
+      haproxy.router.openshift.io/timeout: 1h
+    enabled: true
+    host: ''
+    insecureEdgeTerminationPolicy: Redirect
+    termination: edge
+  scc:
+    create: true
+  workerNetRaw: false
+postgresql:
+  affinity: {}
+  auth:
+    database: spatiumddi
+    existingSecret: ''
+    password: ''
+    username: spatiumddi
+  cnpg:
+    appRoleCreateDb: true
+    appRoleMonitor: true
+    backup:
+      enabled: false
+      retentionPolicy: 30d
+    caPublisher:
+      enabled: false
+      nodeSelector: {}
+      priorityClassName: null
+      resources:
+        limits:
+          cpu: 200m
+          memory: 96Mi
+        requests:
+          cpu: 10m
+          memory: 32Mi
+      schedule: '*/10 * * * *'
+    enablePDB: null
+    enablePodAntiAffinity: true
+    imageName: ghcr.io/cloudnative-pg/postgresql:16
+    instances: 3
+    monitoring:
+      enablePodMonitor: false
+    nodeLocalApiServer:
+      enabled: false
+      port: 6443
+    parameters:
+      idle_in_transaction_session_timeout: 1h
+      max_connections: ''
+      max_slot_wal_keep_size: 3GB
+      shared_buffers: 256MB
+      tcp_keepalives_count: '6'
+      tcp_keepalives_idle: '60'
+      tcp_keepalives_interval: '10'
+      wal_keep_size: 2GB
+      work_mem: 16MB
+    podAntiAffinityType: preferred
+    primaryUpdateMethod: switchover
+    smartShutdownTimeout: 15
+    synchronous:
+      dataDurability: required
+      enabled: false
+      method: any
+      number: 1
+    topologyKey: kubernetes.io/hostname
+  enabled: true
+  idleInTransactionSessionTimeout: 1h
+  image:
+    flavor: docker
+    pullPolicy: IfNotPresent
+    repository: postgres
+    tag: 16-alpine
+  kind: standalone
+  maxConnections: ''
+  nodeSelector: {}
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ''
+  priorityClassName: null
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 20
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 20
+redis:
+  affinity: {}
+  aofLoadCorruptTailMaxBytes: 16777216
+  auth:
+    enabled: false
+    existingSecret: ''
+    password: ''
+  enabled: true
+  hostUsers: null
+  image:
+    flavor: docker
+    pullPolicy: IfNotPresent
+    repository: redis
+    tag: 8.10.2-alpine
+  kind: standalone
+  maxmemory: 256mb
+  nodeSelector: {}
+  persistence:
+    enabled: true
+    size: 2Gi
+    storageClass: ''
+  priorityClassName: null
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
+  sentinel:
+    downAfterMs: 5000
+    failoverTimeoutMs: 60000
+    masterName: mymaster
+    replicas: 3
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 20
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 20
+sharedEnv: []
+slotImageMirror:
+  auth:
+    secret: ''
+  enabled: false
+  nodeSelector: {}
+  priorityClassName: null
+  probes: {}
+  resources: {}
+  storage:
+    size: 32Gi
+    storageClass: ''
+  tolerations: []
+supervisorRegistration:
+  initiallyEnabled: false
+worker:
+  affinity: {}
+  concurrency: 4
+  hostUsers: null
+  maxMemoryPerChildKiB: 409600
+  maxTasksPerChild: 1000
+  netRawCapability: false
+  nodeSelector: {}
+  podAnnotations: {}
+  podAntiAffinity: soft
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  priorityClassName: null
+  queues: ipam,dns,dhcp,default,bundles
+  replicas: 2
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+    requests:
+      cpu: 200m
+      memory: 256Mi
+  serviceAccount:
+    enabled: false
+  terminationGracePeriodSeconds: 90
+  tolerations: []
+  topologySpreadConstraints: []
