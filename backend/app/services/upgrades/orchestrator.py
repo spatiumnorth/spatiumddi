@@ -161,8 +161,19 @@ _LEASE_RELEASE_ATTEMPTS = 5
 # answers 503 "apiserver not ready" while its apiserver is not up, as after
 # a restart, and the kubernetes Service keeps routing to it until its
 # endpoint lapses. Every re-assert and the flip follow a node's reboot.
+# A 403 is tried again as well, but only ``kubeapi_retry.FORBIDDEN_RETRIES``
+# times (#7149).
 _SHARED_TAG_RETRY_S = 15.0
 _SHARED_TAG_RETRY_FOR_S = 300.0
+
+
+@dataclass
+class _Failing:
+    """A shared-tag step that has not landed yet."""
+
+    since: float
+    # How many of its tries were answered 403 (#7149).
+    forbidden: int = 0
 
 
 class OrchestratorError(RuntimeError):
@@ -1211,8 +1222,8 @@ async def _drive_loop(
     # Deployments in; the per-node control-plane gate reads the same one.
     release_namespace: str = run.plan.get("release_namespace") or chart_bump.DEFAULT_RELEASE_NS
     paused = False
-    # When the shared-tag step now being tried first failed (None: it has not).
-    shared_tag_failing_since: float | None = None
+    # The shared-tag step now being tried has failed (None: it has not).
+    shared_tag_failing: _Failing | None = None
 
     while True:
         if stop_event.is_set():
@@ -1262,7 +1273,7 @@ async def _drive_loop(
         if paused:
             paused = False
             # A step's time to keep failing counts only while it is tried.
-            shared_tag_failing_since = None
+            shared_tag_failing = None
             logger.info("upgrade_drive_resumed_lease_confirmed", run_id=str(run.id))
 
         per_node_progress = dict(run.progress.get("per_node") or {})
@@ -1315,18 +1326,19 @@ async def _drive_loop(
             if untaken is None:
                 return
             # The kubeapi did not take the flip: pause, then try it again.
-            shared_tag_failing_since = await _retry_shared_tag_step(
+            shared_tag_failing = await _retry_shared_tag_step(
                 db,
                 run,
                 holder,
                 stop_event,
-                failing_since=shared_tag_failing_since,
+                failing=shared_tag_failing,
+                forbidden=untaken.forbidden,
                 step="shared_tag_flip",
                 error=f"shared tag flip to {run.target_version} failed: {untaken.error}",
                 event="chart_bump_failed",
                 failed_at_step="chart_bump",
             )
-            if shared_tag_failing_since is None:
+            if shared_tag_failing is None:
                 return
             continue
         if next_node is None:
@@ -1503,18 +1515,19 @@ async def _drive_loop(
             # The kubeapi did not take the hold: pause, then try it again from
             # the loop top, after Halt, Abort and the Lease. No node starts
             # with the shared tags free to move.
-            shared_tag_failing_since = await _retry_shared_tag_step(
+            shared_tag_failing = await _retry_shared_tag_step(
                 db,
                 run,
                 holder,
                 stop_event,
-                failing_since=shared_tag_failing_since,
+                failing=shared_tag_failing,
+                forbidden=hold.forbidden,
                 step="shared_tag_hold",
                 error=f"could not hold the shared charts' image tag: {hold.error}",
                 event="shared_tag_hold_failed",
                 failed_at_step="shared_tag_hold",
             )
-            if shared_tag_failing_since is None:
+            if shared_tag_failing is None:
                 return
             continue
         if not hold.ok:
@@ -1527,7 +1540,7 @@ async def _drive_loop(
                 error=f"could not hold the shared charts' image tag: {hold.error}",
             )
             return
-        shared_tag_failing_since = None
+        shared_tag_failing = None
         # The hold went to the kubeapi: re-read before writing it and the
         # node's start, so a Halt or Abort that landed meanwhile is neither
         # overwritten nor followed by a node it was meant to stop (#1702).
@@ -1746,37 +1759,45 @@ async def _retry_shared_tag_step(
     holder: str | None,
     stop_event: asyncio.Event,
     *,
-    failing_since: float | None,
+    failing: _Failing | None,
+    forbidden: bool,
     step: str,
     error: str,
     event: str,
     failed_at_step: str,
-) -> float | None:
+) -> _Failing | None:
     """A shared-tag step the kubeapi did not take: wait, so the drive tries
     it again from its loop top, where Halt, Abort and the Lease (#1713) are
     read first; or, once it has kept failing for ``_SHARED_TAG_RETRY_FOR_S``,
-    fail the run on it with ``event``, as before.
+    fail the run on it with ``event``, as before. A 403 (``forbidden``) that
+    stays fails it sooner, however long the step has been tried (#7149).
 
-    Returns when the step's failures began, for the next try, or None when
+    Returns the step's failures so far, for the next try, or None when
     the drive must stop (the run failed, or it is no longer this drive's).
     The hold's record is committed before the wait: its pins may be half on,
     and whoever ends the hold finds them by it."""
     now = _monotonic()
-    if failing_since is not None and now - failing_since >= _SHARED_TAG_RETRY_FOR_S:
+    first = failing is None
+    failing = failing or _Failing(since=now)
+    failing.forbidden += forbidden
+    lasting = forbidden and failing.forbidden > kubeapi_retry.FORBIDDEN_RETRIES
+    if lasting or now - failing.since >= _SHARED_TAG_RETRY_FOR_S:
+        if not lasting:
+            error = f"{error} (still failing after {int(now - failing.since)} s)"
         await _fail_at_shared_tags(
             db,
             run,
             holder,
             event=event,
             failed_at_step=failed_at_step,
-            error=f"{error} (still failing after {int(now - failing_since)} s)",
+            error=error,
         )
         return None
     why = await _fence(db, run, holder, carry=(shared_tags.PROGRESS_KEY,))
     if why is not None:
         await _bail(db, run, holder, why)
         return None
-    if failing_since is None:
+    if first:
         await _record_event(db, run, "shared_tag_step_retrying", step=step, error=error)
     await db.commit()
     logger.warning(
@@ -1790,7 +1811,7 @@ async def _retry_shared_tag_step(
         await asyncio.wait_for(stop_event.wait(), timeout=_SHARED_TAG_RETRY_S)
     except TimeoutError:
         pass  # the loop top reads Halt / Abort and the Lease, then tries again
-    return now if failing_since is None else failing_since
+    return failing
 
 
 async def _finish_with_flip(

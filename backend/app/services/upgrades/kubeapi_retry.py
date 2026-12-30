@@ -30,6 +30,9 @@ from app.services.appliance import k8s
 
 logger = structlog.get_logger(__name__)
 
+# Statuses the kubeapi answers a request it may take on a later try with:
+# timeout, conflict (a write that raced another one), throttling. Every 5xx
+# is one too: k3s answers 503 "apiserver not ready" while it restarts.
 _KUBEAPI_TRANSIENT_STATUSES = frozenset({408, 409, 429})
 _KUBEAPI_STATUS_RE = re.compile(r"\bkubeapi status (\d{3})\b")
 
@@ -55,10 +58,10 @@ SOCKET_TIMEOUT_S = 10.0
 # #7149 — an API server begins to serve before its access rules are in its cache,
 # and it looks for them nowhere else. Until then it answers 403 to every service
 # account: for 0.1 s and 0.4 s in two drills. A 403 that stays is a broken
-# installation, and that has to be said soon. So a whole request, or a step, tries
-# a 403 again this often and no more, whatever time it has left. The first try
-# outlasts the start of one server. The second is for a new connection that lands
-# on another one, which may be starting too.
+# installation, and that has to be said soon. So a whole request, or a step of a
+# run, tries a 403 again this often and no more, whatever time it has left. The
+# first try outlasts the start of one server. The second is for a new connection
+# that lands on another one, which may be starting too.
 FORBIDDEN_RETRIES = 2
 
 
@@ -118,6 +121,7 @@ def _kubeapi_transient(error: str | None) -> bool:
 
 
 def _status_transient(status: int) -> bool:
+    """The rule for a status, here and in ``shared_tags._transient``."""
     return status >= 500 or status in _KUBEAPI_TRANSIENT_STATUSES
 
 
