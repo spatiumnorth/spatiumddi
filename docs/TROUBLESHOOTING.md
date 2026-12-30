@@ -300,25 +300,109 @@ on the wrong network.
 
 ## Resetting the admin password
 
-Documented inline in `CLAUDE.md` under *Development Commands → Reset
-admin password*. Reproduced here so operators don't need to open
-`CLAUDE.md`:
+Use this when no superadmin can sign in: a forgotten password, a lost
+authenticator, or a lock-out. If another superadmin can sign in, use the Users
+page instead: **Reset password**, **Clear lockout** and, from 1.1.2,
+**Reset second factor**.
+
+The script below sets a temporary password for one **local** account, removes
+its second factor, clears its lock-out, ends its sessions and records that in
+the audit log. It prints the temporary password; you choose a new one at the
+next sign-in.
+
+**Step 1.** On the host, write the script to a file. This is the same for every
+kind of install. Paste the whole block:
 
 ```bash
-docker compose exec -T api python - <<'EOF'
+cat > ~/reset-login.py <<'EOF'
 import asyncio
-from sqlalchemy import update
+import secrets
+import sys
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+
 from app.core.security import hash_password
+from app.core.session_rotation import revoke_live_sessions
 from app.db import AsyncSessionLocal
-from app.models.auth import User
-async def reset():
+from app.models.audit import AuditLog
+from app.models.auth import User, UserSession
+
+
+async def reset(username: str) -> None:
     async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
+        user = (
+            await db.execute(select(User).where(User.username == username))
+        ).scalar_one_or_none()
+        if user is None:
+            sys.exit(f"No account named {username!r}. Nothing changed.")
+        if user.auth_source != "local":
+            sys.exit(f"{username!r} signs in through {user.auth_source}. Nothing changed.")
+        password = secrets.token_urlsafe(18)
+        user.hashed_password = hash_password(password)
+        user.force_password_change = True
+        user.password_changed_at = datetime.now(UTC)
+        user.totp_enabled = False
+        user.totp_secret_encrypted = None
+        user.recovery_codes_encrypted = None
+        user.mfa_failed_count = 0
+        user.mfa_last_failed_at = None
+        user.failed_login_count = 0
+        user.failed_login_locked_until = None
+        user.last_failed_login_at = None
+        await revoke_live_sessions(db, UserSession.user_id == user.id)
+        db.add(
+            AuditLog(
+                user_display_name="host console",
+                auth_source="local",
+                action="user.host_recovery",
+                resource_type="user",
+                resource_id=str(user.id),
+                resource_display=user.username,
+                result="success",
+            )
+        )
         await db.commit()
-asyncio.run(reset())
+        print(f"Temporary password for {username}: {password}")
+        if not user.is_active:
+            print("Note: this account is disabled and still cannot sign in.")
+
+
+asyncio.run(reset(sys.argv[1]))
 EOF
 ```
+
+**Step 2.** Run it in the API container, with the form for your install.
+Replace `admin` if your account has another name.
+
+Docker Compose, from the directory with `docker-compose.yml`:
+
+```bash
+docker compose exec -T api python - admin < ~/reset-login.py
+```
+
+Kubernetes (replace `<namespace>` and `<release>`; `kubectl get deploy -A` shows them):
+
+```bash
+kubectl -n <namespace> exec -i deploy/<release>-spatiumddi-api -c api -- python - admin < ~/reset-login.py
+```
+
+Appliance, in a shell on a control-plane node. Run `sudo -v` on its own first,
+so that a password prompt does not take the next line:
+
+```bash
+sudo -v
+```
+
+```bash
+sudo k3s kubectl -n spatium exec -i deploy/spatium-control-spatiumddi-api -c api -- python - admin < ~/reset-login.py
+```
+
+**Step 3.** Remove the file (`rm ~/reset-login.py`), sign in with the temporary
+password, choose a new one, and set up the authenticator again under **Account**.
+
+If sign-in still answers "too many attempts", the sign-in throttle is counting
+earlier wrong passwords; it ends by itself within 15 minutes.
 
 ---
 
