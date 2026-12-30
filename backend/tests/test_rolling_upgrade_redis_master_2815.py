@@ -51,7 +51,7 @@ class FakeSentinels:
     async def healthy(self, _url: str, _name: str) -> int:
         return self.replicas
 
-    async def failover(self, _url: str, _name: str) -> str | None:
+    async def failover(self, *_a: Any) -> str | None:
         self.failovers += 1
         return self.failover_error
 
@@ -63,6 +63,7 @@ def sentinels(monkeypatch: pytest.MonkeyPatch) -> FakeSentinels:
     monkeypatch.setattr(redis_master, "_sentinel_masters", fake.masters)
     monkeypatch.setattr(redis_master, "_sentinel_healthy_replicas", fake.healthy)
     monkeypatch.setattr(redis_master, "_sentinel_failover", fake.failover)
+    monkeypatch.setattr(redis_master, "WriteHold", MagicMock())  # test_redis_hold_7033.py
     monkeypatch.setattr(redis_master, "redis_host_node", lambda host, _ns: NODES.get(host))
     monkeypatch.setattr(redis_master, "_POLL_INTERVAL_S", 0.0)
     return fake
