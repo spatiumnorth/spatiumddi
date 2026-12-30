@@ -151,6 +151,12 @@
 
 set -euo pipefail
 
+# ``… | grep -q`` stops reading at the first match, so a producer that is still
+# writing dies of SIGPIPE, and under pipefail a match reads as "no match". That
+# fails a good render now and then, and lets a bad one through where the match
+# is the error. This reads to the end.
+grepq() { grep "$@" >/dev/null; }
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${OUT:-$(mktemp -d)}"
 K8S_VERSION="${K8S_VERSION:-1.36.0}"
@@ -455,7 +461,7 @@ sed -E '/name: CELERY_BROKER_URL/{n;s#sentinel://.*/1"#sentinel://redis-sentinel
     "$OUT/umbrella-ha.yaml" > "$OUT/neg-celery-sentinels.yaml"
 neg_out="$(python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" \
     "$OUT/neg-celery-sentinels.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "worker: CELERY_BROKER_URL is"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "worker: CELERY_BROKER_URL is"; then
     echo "   ok: one address for all Sentinels refused by the #7103 guard"
 else
     echo "   FAIL: expected the #7103 guard to refuse one address for all Sentinels (rc=$neg_rc)" >&2
@@ -579,7 +585,7 @@ for img in spatiumddi-api spatiumddi-frontend dns-bind9 dhcp-kea; do
     fi
 done
 if grep -E "image: \"?ghcr\.io/[a-z]+/(spatiumddi-api|spatiumddi-frontend|dns-bind9|dhcp-kea):" "$CERT" \
-        | grep -qv -- '-ubi'; then
+        | grepq -v -- '-ubi'; then
     echo "   FAIL #3913: the certified profile renders a non-UBI image of the four" >&2
     failures=$((failures + 1))
 fi
@@ -589,7 +595,7 @@ for ref in registry.redhat.io/rhel9/postgresql-16 registry.redhat.io/rhel9/redis
         failures=$((failures + 1))
     fi
 done
-if ! grep -q 'name: POSTGRESQL_PASSWORD' "$CERT" || grep -q 'name: PGDATA$' "$CERT"; then
+if ! grep -q 'name: POSTGRESQL_PASSWORD' "$CERT" || grepq 'name: PGDATA$' "$CERT"; then
     echo "   FAIL #3913: the rhel PostgreSQL flavor must set POSTGRESQL_* and not the official image's PGDATA" >&2
     failures=$((failures + 1))
 fi
@@ -654,7 +660,7 @@ neg3852() { # label expected-substring [helm --set args...]
     local label="$1" want="$2"; shift 2
     local out rc
     out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" 2>&1)" && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "$want"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "$want"; then
         echo "   ok: $label refused"
     else
         echo "   FAIL: expected $label to be refused with '$want' (rc=$rc)" >&2
@@ -1142,7 +1148,7 @@ neg1805() { # label manifest [chart-api-node-local.py flags...]
     local out rc
     out="$(python3 "$ROOT/.github/scripts/chart-api-node-local.py" "$@" "$file" 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#1805"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#1805"; then
         echo "   ok: $label refused by the #1805 guard"
     else
         echo "   FAIL: expected the #1805 guard to refuse $label (rc=$rc)" >&2
@@ -1192,7 +1198,7 @@ neg3111() { # label manifest [chart-hpa-replicas.py flags...]
     local out rc
     out="$(python3 "$ROOT/.github/scripts/chart-hpa-replicas.py" "$@" "$file" 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#3111"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#3111"; then
         echo "   ok: $label refused by the #3111 guard"
     else
         echo "   FAIL: expected the #3111 guard to refuse $label (rc=$rc)" >&2
@@ -1233,7 +1239,7 @@ neg3110() { # label expected-message [helm --set args...]
     out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" \
         | python3 "$ROOT/.github/scripts/chart-control-plane-footprint.py" --require - 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qF "$expect"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq -F "$expect"; then
         echo "   ok: $label refused by the #3110 guard"
     else
         echo "   FAIL: expected the #3110 guard to refuse $label (rc=$rc)" >&2
@@ -1280,7 +1286,7 @@ neg3021() { # label manifest [chart-cnpg-node-local-api.py flags...]
     local out rc
     out="$(python3 "$ROOT/.github/scripts/chart-cnpg-node-local-api.py" "$@" "$file" 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#3021"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#3021"; then
         echo "   ok: $label refused by the #3021 guard"
     else
         echo "   FAIL: expected the #3021 guard to refuse $label (rc=$rc)" >&2
@@ -1457,7 +1463,7 @@ echo "── negative control: a pinned max_connections below the pools must fai
 # crashed would exit non-zero too, and read as a refusal.
 pgc_out=$(helm template pgc "$UMBRELLA" --kube-version "$K8S_VERSION" --set postgresql.maxConnections=100 \
     | python3 "$ROOT/.github/scripts/chart-postgres-connections.py" --require - 2>&1 || true)
-if printf '%s' "$pgc_out" | grep -q "but max_connections is 100 (#2955)"; then
+if printf '%s' "$pgc_out" | grepq "but max_connections is 100 (#2955)"; then
     echo "   ok: max_connections=100 refused"
 else
     echo "   FAIL: chart-postgres-connections.py did not refuse max_connections=100: $pgc_out" >&2
@@ -1467,7 +1473,7 @@ echo "── negative control: a max_connections the memory limit cannot hold mu
 # A pinned max_connections leaves the limit at the chart's 1Gi.
 pgc_out=$(helm template pgc "$UMBRELLA" --kube-version "$K8S_VERSION" --set postgresql.maxConnections=369 \
     | python3 "$ROOT/.github/scripts/chart-postgres-connections.py" --require --check-memory - 2>&1 || true)
-if printf '%s' "$pgc_out" | grep -q "the Postgres memory limit is 1024Mi"; then
+if printf '%s' "$pgc_out" | grepq "the Postgres memory limit is 1024Mi"; then
     echo "   ok: 369 connections in 1Gi refused"
 else
     echo "   FAIL: chart-postgres-connections.py did not refuse 369 connections in 1Gi: $pgc_out" >&2
@@ -1487,7 +1493,7 @@ python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster \
 # #4610: the app role is in pg_monitor by default, so the rolling-upgrade
 # preflight can read each standby's streaming state and lag.
 echo "── CNPG app role is granted pg_monitor by default (#4610)"
-if ! grep -A3 'inRoles:' "$OUT/umbrella-ha.yaml" | grep -q -- '- pg_monitor'; then
+if ! grep -A3 'inRoles:' "$OUT/umbrella-ha.yaml" | grepq -- '- pg_monitor'; then
     echo "   FAIL: the default HA render's CNPG managed role carries no pg_monitor" >&2
     failures=$((failures + 1))
 fi
@@ -1521,7 +1527,7 @@ neg2317() { # label [helm --set args...]
         "${UMBRELLA_HA[@]}" "$@" \
         | python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster - 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#2317"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#2317"; then
         echo "   ok: $label refused by the #2317 guard"
     else
         echo "   FAIL: expected the #2317 guard to refuse $label (rc=$rc)" >&2
@@ -1540,7 +1546,7 @@ out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_H
     --set postgresql.cnpg.primaryUpdateMethod=restart \
     | python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster - 2>&1)" \
     && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#2831"; then
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#2831"; then
     echo "   ok: primaryUpdateMethod restart on three instances refused by the #2831 guard"
 else
     echo "   FAIL: expected the #2831 guard to refuse primaryUpdateMethod restart (rc=$rc)" >&2
@@ -1551,7 +1557,7 @@ fi
 # out there, so a single node keeps CNPG's in-place restart exactly as before.
 echo "── one CNPG instance renders no primaryUpdateMethod (#2831)"
 if helm template one "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
-    --set postgresql.cnpg.instances=1 | grep -q 'primaryUpdateMethod'; then
+    --set postgresql.cnpg.instances=1 | grepq 'primaryUpdateMethod'; then
     echo "   FAIL: a one-instance Cluster rendered primaryUpdateMethod" >&2
     failures=$((failures + 1))
 else
@@ -1567,7 +1573,7 @@ out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_H
     --set postgresql.cnpg.instances=1 --set postgresql.cnpg.smartShutdownTimeout=180 \
     | python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster - 2>&1)" \
     && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#2878"; then
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#2878"; then
     echo "   ok: smartShutdownTimeout 180 on one instance refused by the #2878 guard"
 else
     echo "   FAIL: expected the #2878 guard to refuse smartShutdownTimeout 180 (rc=$rc)" >&2
@@ -1576,7 +1582,7 @@ else
 fi
 echo "── one CNPG instance renders the chart's smart shutdown bound (#2878)"
 if helm template one "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
-    --set postgresql.cnpg.instances=1 | grep -q '^  smartShutdownTimeout: 15$'; then
+    --set postgresql.cnpg.instances=1 | grepq '^  smartShutdownTimeout: 15$'; then
     echo "   ok: a one-instance Cluster renders smartShutdownTimeout: 15"
 else
     echo "   FAIL: a one-instance Cluster did not render smartShutdownTimeout: 15" >&2
@@ -1587,7 +1593,7 @@ fi
 # instances cannot satisfy, the render is refused.
 echo "── CNPG synchronous replication is off by default (#1261)"
 if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
-    | grep -q '^    synchronous:'; then
+    | grepq '^    synchronous:'; then
     echo "   FAIL: the default render carries a synchronous block" >&2
     failures=$((failures + 1))
 else
@@ -1596,7 +1602,7 @@ fi
 echo "── CNPG synchronous replication renders when enabled (#1261)"
 if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
     --set postgresql.cnpg.synchronous.enabled=true --set postgresql.cnpg.synchronous.dataDurability=preferred \
-    | grep -A4 '^    synchronous:' | grep -q 'dataDurability: preferred'; then
+    | grep -A4 '^    synchronous:' | grepq 'dataDurability: preferred'; then
     echo "   ok: synchronous block rendered"
 else
     echo "   FAIL: enabled synchronous replication did not render" >&2
@@ -1629,7 +1635,7 @@ neg1553() { # label expected-message [helm --set args...]
     local out rc
     out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" \
         --set dnsAgents.enabled=true "$@" 2>&1)" && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "$expect"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "$expect"; then
         echo "   ok: $label refused by the dns-agent flavor guard"
     else
         echo "   FAIL: $label — expected the dns-agent flavor guard to refuse this render (rc=$rc)" >&2
@@ -1747,7 +1753,7 @@ neg4175() { # label expected-message [helm args...]
     local out
     if out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" 2>&1)"; then
         echo "   FAIL: #4175 $label rendered" >&2; failures=$((failures + 1))
-    elif printf '%s' "$out" | grep -q "$msg"; then
+    elif printf '%s' "$out" | grepq "$msg"; then
         echo "   ok: #4175 $label refused"
     else
         echo "   FAIL: #4175 $label failed for another reason:" >&2
@@ -2232,7 +2238,7 @@ neg_out="$(helm template neg "$APPLIANCE" --kube-version "$K8S_VERSION" \
 # exit-code-only check would keep passing after the guard was deleted — the
 # control would then be asserting that the chart is broken, which it would
 # be, for a different reason.
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "priorityClasses.create is false"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "priorityClasses.create is false"; then
     echo "   ok: render refused by the priorityClasses guard"
 else
     echo "   FAIL: expected the priorityClasses guard to refuse this render (rc=$neg_rc)" >&2
@@ -2380,7 +2386,7 @@ spec:
 EOF
 neg_out="$(python3 "$ROOT/.github/scripts/chart-dhcp-readiness.py" \
     --require-kea-socket "$OUT/neg-dhcp-readiness.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "HA peer listener"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "HA peer listener"; then
     echo "   ok: tcpSocket readiness on port 8000 refused by the #1589 guard"
 else
     echo "   FAIL: expected the #1589 readiness guard to refuse a tcpSocket probe on port 8000 (rc=$neg_rc)" >&2
@@ -2410,7 +2416,7 @@ spec:
           image: busybox
 YAML
 neg_out="$(python3 "$ROOT/.github/scripts/chart-pod-posture.py" "$OUT/neg-init-resources.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "init container wait-for-thing has no resources"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "init container wait-for-thing has no resources"; then
     echo "   ok: resource-less init container refused by the #3208 guard"
 else
     echo "   FAIL: expected the pod-posture gate to refuse an init container without resources (rc=$neg_rc)" >&2
@@ -2570,7 +2576,7 @@ neg3209() { # label expected-message [helm args...]
     if out="$(helm template "$rel" "$UMBRELLA" --kube-version "$K8S_VERSION" \
             --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x "$@" 2>&1)"; then
         echo "   FAIL: #3209 $label rendered" >&2; failures=$((failures + 1))
-    elif printf '%s' "$out" | grep -q "$msg"; then
+    elif printf '%s' "$out" | grepq "$msg"; then
         echo "   ok: #3209 $label refused"
     else
         echo "   FAIL: #3209 $label failed for another reason:" >&2
@@ -2605,10 +2611,10 @@ if ! helm template sc "$UMBRELLA" --kube-version "$K8S_VERSION" --set dnsAgents.
     echo "   FAIL: #3206 storageClass set did not render without a cluster:" >&2
     tail -3 /tmp/sc-render.err >&2; failures=$((failures + 1))
 elif ! sc_out="$(sc_notes --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x --set dnsAgents.storageClass=slow)" \
-        || ! printf '%s' "$sc_out" | grep -q "Adopting storageClass on an existing install"; then
+        || ! printf '%s' "$sc_out" | grepq "Adopting storageClass on an existing install"; then
     echo "   FAIL: #3206 NOTES lacks the storageClass pointer when one is set" >&2; failures=$((failures + 1))
 elif sc_out="$(sc_notes --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x)" \
-        && printf '%s' "$sc_out" | grep -q "Adopting storageClass"; then
+        && printf '%s' "$sc_out" | grepq "Adopting storageClass"; then
     echo "   FAIL: #3206 NOTES shows the storageClass pointer with none set" >&2; failures=$((failures + 1))
 else
     echo "   ok: #3206 storageClass renders offline; NOTES pointer only when set"
@@ -2619,15 +2625,15 @@ fi
 echo "── NOTES names the configured Postgres kind (#4663)"
 pn_ok=1
 pn_out="$(sc_notes --set postgresql.kind=cnpg)"
-printf '%s' "$pn_out" | grep -q "CloudNativePG" || pn_ok=0
-printf '%s' "$pn_out" | grep -qi "bitnami" && pn_ok=0
+printf '%s' "$pn_out" | grepq "CloudNativePG" || pn_ok=0
+printf '%s' "$pn_out" | grepq -i "bitnami" && pn_ok=0
 pn_out="$(sc_notes)"
-printf '%s' "$pn_out" | grep -q "in-chart StatefulSet" || pn_ok=0
-printf '%s' "$pn_out" | grep -qi "bitnami" && pn_ok=0
+printf '%s' "$pn_out" | grepq "in-chart StatefulSet" || pn_ok=0
+printf '%s' "$pn_out" | grepq -i "bitnami" && pn_ok=0
 pn_out="$(sc_notes --set postgresql.enabled=false --set externalDatabase.host=db.example \
     --set externalDatabase.existingSecret=extdb)"
-printf '%s' "$pn_out" | grep -q "external database db.example" || pn_ok=0
-printf '%s' "$pn_out" | grep -q "secret extdb " || pn_ok=0
+printf '%s' "$pn_out" | grepq "external database db.example" || pn_ok=0
+printf '%s' "$pn_out" | grepq "secret extdb " || pn_ok=0
 if [ "$pn_ok" = 1 ]; then
     echo "   ok: #4663 NOTES matches cnpg / standalone / external"
 else
@@ -2665,7 +2671,7 @@ spec:
 EOF
 neg_out="$(python3 "$ROOT/.github/scripts/chart-vip-nodeports.py" \
     "$OUT/neg-vip-nodeports.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "allocateLoadBalancerNodePorts"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "allocateLoadBalancerNodePorts"; then
     echo "   ok: VIP LoadBalancer without allocateLoadBalancerNodePorts: false refused by the #1550 guard"
 else
     echo "   FAIL: expected the #1550 guard to refuse a VIP LoadBalancer allocating NodePorts (rc=$neg_rc)" >&2
@@ -2687,7 +2693,7 @@ cp -r "$ROOT/k8s" "$OUT/neg-k8s"
 sed -i 's/@postgres-rw:/@postgres-primary:/' "$OUT/neg-k8s/base/configmap.yaml"
 neg_out="$(python3 "$ROOT/.github/scripts/chart-raw-k8s-refs.py" \
     "$OUT/neg-k8s" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "postgres-primary"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "postgres-primary"; then
     echo "   ok: DATABASE_URL at postgres-primary refused by the #1547 guard"
 else
     echo "   FAIL: expected the #1547 guard to refuse a postgres-primary DATABASE_URL (rc=$neg_rc)" >&2
