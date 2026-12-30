@@ -670,12 +670,12 @@ spec:
     - name: redis
       port: 6379
 ---
-# #1547 — Sentinel Service: Celery/kombu reaches the Sentinels
-# through this ClusterIP (the CELERY_* sentinel:// URLs in the
-# api / worker env in k8s/base/), load-balancing across all three
-# pods; redis-py instead lists every Sentinel by its per-pod headless
-# DNS name in REDIS_URL. Mirrors the umbrella chart's redis-sentinel
-# Service. Without it there was no Service exposing port 26379 at all.
+# #1547 — Sentinel Service: any one of the Sentinels. The api, the
+# worker and beat in k8s/base/ name each Sentinel instead: a client
+# that gets one by chance has no other to ask when that one does not
+# answer (#7103). It stays for Deployments applied from a k8s/base/ of
+# before 1.1.2, whose CELERY_* URLs have this name, and for a look by
+# hand. Mirrors the umbrella chart's redis-sentinel Service.
 apiVersion: v1
 kind: Service
 metadata:

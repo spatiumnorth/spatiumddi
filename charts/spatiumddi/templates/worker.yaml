@@ -46,7 +46,8 @@ spec:
       # #1754 — bound the resolver. Socket timeouts do not cover getaddrinfo,
       # and while a dead node's CoreDNS pod is still behind the cluster DNS
       # Service each lookup stalled ~20 s (glibc default timeout:5 attempts:2,
-      # x2 search-list candidates). timeout:2 attempts:2 makes that ~8 s.
+      # x2 search-list candidates). timeout:2 attempts:2 makes that ~8 s, and
+      # ~4 s for Celery's sentinels, whose names end with a dot (#7103).
       # ndots is deliberately NOT set here: leaving it out keeps Kubernetes'
       # default of 5. The cost (a cold external lookup over 4 s fails once)
       # and the arithmetic are in app/celery_app.py next to DNS_LOOKUP_STALL_S.

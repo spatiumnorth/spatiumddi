@@ -261,10 +261,11 @@ The pods read their ConfigMap when they start. So after a change of your own in
 it, do a rolling restart: `kubectl -n spatiumddi rollout restart statefulset/redis`.
 
 The control plane finds the current master through Sentinel (#1547):
-the api / worker / beat env in `k8s/base/` builds `sentinel://` URLs —
-`REDIS_URL` lists every Sentinel by its per-pod headless DNS name, the
-Celery URLs go through the `redis-sentinel` Service the manifest
-creates, and the password in the URLs is interpolated from the
+the api / worker / beat env in `k8s/base/` builds `sentinel://` URLs
+that list every Sentinel by its per-pod headless DNS name, so another
+one is asked when one does not answer. `REDIS_URL` has them in one URL,
+with commas. Celery wants a whole URL for each, joined with `;` (#7103).
+The password in the URLs is interpolated from the
 `redis-password` key of the `spatiumddi-secrets` Secret — the same
 key the manifest's init container renders into `redis.conf` as the
 `requirepass`, so there is exactly one place to rotate. A plain

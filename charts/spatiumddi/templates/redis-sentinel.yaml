@@ -336,9 +336,11 @@ spec:
       port: 26379
       targetPort: sentinel
 ---
-# Sentinel Service — the app's ``sentinel://`` URL points here. Load-
-# balances across all sentinel pods; redis-py / kombu try each in turn
-# to find the current master.
+# Sentinel Service — any one of the sentinels. The api, the worker and beat
+# name each sentinel instead (spatiumddi.commonEnv): a client that gets one
+# by chance has no other to ask when that one does not answer (#7103). It
+# stays for the pods of a release before 1.1.2, which have this name for
+# Celery until an upgrade has replaced them, and for a look by hand.
 apiVersion: v1
 kind: Service
 metadata:
