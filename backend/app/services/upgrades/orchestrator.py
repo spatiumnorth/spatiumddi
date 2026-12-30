@@ -112,8 +112,11 @@ def detect_cnpg_cluster_name(
         if raise_unavailable:
             raise
         return ""
-    if raise_unavailable and kubeapi_retry._status_transient(status):  # noqa: SLF001
+    if raise_unavailable and (
+        status == 403 or kubeapi_retry._status_transient(status)  # noqa: SLF001
+    ):
         # #2767 — a 5xx is the API server not ready, not "no such cluster".
+        # #7149 — nor is a 403, which one that has just started gives.
         raise k8s.KubeapiUnavailableError(f"kubeapi status {status}: CNPG Cluster read")
     return candidate if status == 200 else ""
 
