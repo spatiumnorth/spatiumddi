@@ -15,10 +15,10 @@
 # Compose stops at a file that does not exist. Do not name the files with -f
 # instead: that counts for one command only, and leaves the override file out.
 #
-# Use dns-technitium or dns-powerdns-with-dnsdist for the other two paths
-# (keep any other profiles you already list). Only the service belonging to
-# the profile you start is affected; Compose ignores port entries for
-# services that never come up.
+# Use dns-technitium, or dns-powerdns,dns-powerdns-with-dnsdist (both names),
+# for the other two paths (keep any other profiles you already list). Only
+# the service belonging to the profile you start is affected; Compose ignores
+# port entries for services that never come up.
 #
 # Why an overlay rather than ports in the base file: Compose cannot publish
 # a port conditionally, so binding 853 / 443 unconditionally would break
