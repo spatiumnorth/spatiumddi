@@ -11,10 +11,13 @@
   holds a zone of that name, which is then left alone, also when the new
   zone is deleted again (*Sync with Servers* takes it over instead); a
   zone deleted for good meanwhile is deleted at
-  the server once it is on. Changes dropped by an older
-  version before the upgrade cannot be recovered: compare them with the
-  zone's *Drift* tab. ACME DNS-01 requests against such a server now time
-  out instead of reporting success, the retries included.
+  the server once it is on. Two servers of a group that share one
+  provider account are recognised by the provider's own ids, so the
+  second one neither deletes nor refuses the zone of the first. Changes
+  dropped by an older version before the upgrade cannot be recovered:
+  compare them with the zone's *Drift* tab. ACME DNS-01 requests against
+  such a server now time out instead of reporting success, the retries
+  included.
 - **Moving a zone no longer deletes the live copy when a server is off
   (#7084).** Between two server groups that use the same provider account
   or Technitium server, a move with one of the servers turned off deleted

@@ -57,6 +57,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
 
     name: str = "route53"
     zone_create_tells_ours = True
+    zone_id_is_opaque = True
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         key = str(creds.get("access_key_id") or "").strip()

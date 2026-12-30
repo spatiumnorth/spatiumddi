@@ -11210,7 +11210,13 @@ async def _push_zone_to_agentless_servers(
         )
     elif held and op == "delete":
         await agentless_held.queue_zone_delete(
-            db, zone, target_group_id, held, managed_records or [], in_place_on=in_place
+            db,
+            zone,
+            target_group_id,
+            held,
+            managed_records or [],
+            in_place_on=in_place,
+            deleted_on=targets,
         )
     if not targets:
         return []

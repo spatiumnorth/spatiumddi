@@ -193,6 +193,7 @@ class CloudflareDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Cloudflare-hosted authoritative zones."""
 
     name = "cloudflare"
+    zone_id_is_opaque = True
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         # An explicit account id names the account whatever token reaches it;

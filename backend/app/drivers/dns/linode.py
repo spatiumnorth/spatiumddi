@@ -107,6 +107,7 @@ class LinodeDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Linode-hosted (DNS Manager) authoritative zones."""
 
     name = "linode"
+    zone_id_is_opaque = True
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
 

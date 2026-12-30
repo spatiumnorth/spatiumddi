@@ -259,6 +259,17 @@ class VultrDNSDriver(CloudDNSDriverBase):
                     break
         return records
 
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        """The ids of the zone's records: the zone itself has none. One page is
+        enough, as two servers of one account are given the same page."""
+        path = f"/domains/{self._zone_label(zone_name)}/records"
+        async with self._client(self._token(self._load_credentials(server))) as client:
+            resp = await client.get(path, params={"per_page": _PER_PAGE})
+            if getattr(resp, "status_code", 0) == 404:
+                return frozenset()
+            rows = self._unwrap(resp).get("records") or []
+        return frozenset(str(r["id"]) for r in rows if r.get("id"))
+
     # ── Record writes ───────────────────────────────────────────────────
     @staticmethod
     def _data(rec: RecordData) -> str:

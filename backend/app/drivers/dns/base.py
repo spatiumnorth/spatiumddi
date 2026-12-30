@@ -508,6 +508,15 @@ class DNSDriver(ABC):
     #: it is not set, ``False`` says no more than "it was there already".
     zone_create_tells_ours: bool = False
 
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        """The ids the provider gave the copy of ``zone_name`` that ``server``
+        reaches, empty when there is none (#7084).
+
+        Two servers whose ids overlap reach one copy, whatever their credentials
+        look like: two tokens of one account differ. ``None`` means the provider
+        gives no such ids, and ``provider_identity`` is all there is."""
+        return None
+
     def provider_identity(self, server: Any) -> str | None:
         """Identify the external system an AGENTLESS server drives (#3805).
 

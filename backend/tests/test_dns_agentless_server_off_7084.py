@@ -14,11 +14,12 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
 from app.drivers.dns._cloud_base import CloudDNSConflictError, CloudDNSError
+from app.drivers.dns.base import DNSDriver
 from app.drivers.dns.cloudflare import CloudflareDNSDriver
 from app.drivers.dns.digitalocean import DigitalOceanDNSDriver
 from app.drivers.dns.route53 import Route53DNSDriver
@@ -29,6 +30,8 @@ from app.models.dns import DNSRecordOp, DNSServer, DNSServerGroup, DNSZone
 from app.services import acme as acme_svc
 from app.services.dns import agentless_held
 from app.services.dns.agentless_held import zones_owed_a_delete
+from app.services.dns.record_ops import note_zones_seen_at_provider
+from app.tasks.prune_logs import _sweep_with_session
 from tests.test_dns_agentless_delayed_change_7083 import (
     DRIVERS,
     ZONE,
@@ -45,6 +48,9 @@ _CLASSES = {
     "technitium_api": TechnitiumAPIDriver,
     "windows_dns": WindowsDNSDriver,
 }
+
+#: Drivers whose provider gives a zone (or its records) an id of its own.
+_TELL_IDS = ("digitalocean", "cloudflare", "route53")
 
 
 def _zone_writes(monkeypatch: pytest.MonkeyPatch, driver: str, provider: Zone) -> None:
@@ -73,7 +79,14 @@ def _zone_writes(monkeypatch: pytest.MonkeyPatch, driver: str, provider: Zone) -
     async def apply_zone_apex(_self: Any, *_a: Any, **_kw: Any) -> None:
         return None
 
+    async def zone_copy_ids(_self: Any, _server: Any, _name: str) -> frozenset[str]:
+        if provider.down:
+            raise RuntimeError("provider unreachable")
+        return frozenset({"copy 1"}) if provider.exists else frozenset()
+
     monkeypatch.setattr(_CLASSES[driver], "apply_zone_change", apply_zone_change)
+    if driver in _TELL_IDS:
+        monkeypatch.setattr(_CLASSES[driver], "zone_copy_ids", zone_copy_ids)
     if driver == "technitium_api":
         monkeypatch.setattr(TechnitiumAPIDriver, "apply_zone_apex", apply_zone_apex)
 
@@ -548,9 +561,9 @@ async def test_a_server_that_is_on_gets_a_new_zones_records_while_another_is_off
     assert "192.0.2.20" in provider.at("mail")
     zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
     assert zone is not None
-    if one_account:
+    if one_account or driver in _TELL_IDS:
         assert not zone.agentless_create_error
-    else:  # the second server finds a zone in its account that is not known to be ours
+    else:  # the second server finds a zone there that is not known to be ours
         assert (zone.agentless_create_error or "").startswith(f"{waiting.name}: ")
 
 
@@ -572,6 +585,185 @@ async def test_a_zone_is_deleted_where_it_is_while_another_server_never_got_it(
     await op.site.sweep()
 
     assert not provider.exists
+
+
+async def _second_server_off(op: Operator) -> DNSServer:
+    away = _twin(op.site.server, op.site.server.group_id)
+    away.is_enabled = False
+    op.site.db.add(away)
+    await op.site.db.commit()
+    return away
+
+
+@pytest.mark.parametrize("in_the_trash", [False, True])
+@pytest.mark.parametrize("identity", ["one", "two", None])
+@pytest.mark.parametrize("driver", DRIVERS)
+async def test_a_waiting_delete_leaves_the_new_zone_of_another_server(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+    identity: str | None,
+    in_the_trash: bool,
+) -> None:
+    """Both servers use one account, which not every provider tells: two tokens
+    of one account look like two."""
+    if identity == "two" and driver not in _TELL_IDS:
+        pytest.skip("two identities are two servers here")
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(
+        _CLASSES[driver],
+        "provider_identity",
+        lambda _self, srv: f"account {srv.id}" if identity == "two" else identity,
+    )
+    away = await _second_server_off(op)
+    await op.delete_zone()
+    assert not provider.exists
+    await op.make_zone()
+    await op.add("www", "192.0.2.20")
+    if in_the_trash:
+        await op.call("DELETE", f"/zones/{op.zone_id}", 204)
+    live = list(provider.rows)
+    assert provider.exists
+
+    provider.down = True  # nothing can be compared yet
+    await op.call("PUT", f"/servers/{away.id}", 200, json={"is_enabled": True})
+    await op.site.sweep()
+    provider.down = False
+    await op.site.sweep()
+
+    assert provider.exists and provider.rows == live
+    if driver in _TELL_IDS and not in_the_trash:
+        zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+        assert zone is not None and not zone.agentless_create_error
+
+
+@pytest.mark.parametrize("driver", DRIVERS)
+async def test_a_waiting_delete_is_sent_to_another_account(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    """The old zone in the second account is not left there with its records."""
+    op, first = await _operator(client, db_session, monkeypatch, driver)
+    away = await _second_server_off(op)
+    second = Zone()
+    second.add("old", "A", "192.0.2.10")
+    accounts = {op.site.server.id: first, away.id: second}
+    cls = _CLASSES[driver]
+
+    async def apply_zone_change(_self: Any, server: Any, _zone: Any, what: str, **_kw: Any) -> bool:
+        account = accounts[server.id]
+        assert account.exists is (what == "delete")
+        account.exists, account.rows = what == "create", []
+        return True
+
+    async def zone_copy_ids(_self: Any, server: Any, _name: str) -> frozenset[str]:
+        return frozenset({str(server.id)}) if accounts[server.id].exists else frozenset()
+
+    monkeypatch.setattr(cls, "apply_zone_change", apply_zone_change)
+    monkeypatch.setattr(cls, "provider_identity", lambda _self, srv: f"account {srv.id}")
+    if driver in _TELL_IDS:
+        monkeypatch.setattr(cls, "zone_copy_ids", zone_copy_ids)
+    await op.delete_zone()
+    await op.make_zone()
+    await op.add("www", "192.0.2.20")
+    await op.call("PUT", f"/servers/{away.id}", 200, json={"is_enabled": True})
+    await op.site.sweep()
+
+    assert first.exists and first.at("www") == ["192.0.2.20"]
+    assert second.exists and second.at("old") == []
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None
+    assert zone.agentless_create_due_at is None and not zone.agentless_create_error
+
+
+async def test_a_sync_that_sees_the_zone_ends_the_refusal_for_both_servers(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "digitalocean")
+    monkeypatch.setattr(DigitalOceanDNSDriver, "zone_copy_ids", DNSDriver.zone_copy_ids)
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    away = await _second_server_off(op)
+    await op.make_zone()
+    away.is_enabled = True
+    await db_session.commit()
+    await op.site.sweep()
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None and (zone.agentless_create_error or "").startswith(away.name)
+
+    await note_zones_seen_at_provider(db_session, away, [(zone, None, False)])
+    await db_session.commit()
+    await op.site.sweep()
+    added = await op.add("www", "192.0.2.10")
+
+    await db_session.refresh(zone)
+    assert not zone.agentless_create_error, zone.agentless_create_error
+    assert provider.at("www") == ["192.0.2.10"], added["provider_warning"]
+
+
+async def test_a_delete_done_through_the_same_account_is_not_queued(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zone made by hand afterwards would be what it finds."""
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    monkeypatch.setattr(CloudflareDNSDriver, "provider_identity", lambda _self, _srv: "one")
+    away = await _second_server_off(op)
+    await op.delete_zone()
+    provider.exists = True
+    provider.add("handmade", "A", "192.0.2.99")
+    await op.call("PUT", f"/servers/{away.id}", 200, json={"is_enabled": True})
+    await op.site.sweep()
+
+    assert provider.exists and provider.at("handmade") == ["192.0.2.99"]
+
+
+@pytest.mark.parametrize("how", ["removed", "moved"])
+async def test_a_zone_goes_on_after_the_server_waited_for_is_gone(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "digitalocean")
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    away = await _second_server_off(op)
+    await op.make_zone()
+    if how == "removed":
+        await db_session.delete(away)
+    else:
+        away.group_id = (await _group(db_session)).id
+        for row in await db_session.scalars(
+            select(DNSRecordOp).where(DNSRecordOp.server_id == away.id)
+        ):
+            await db_session.delete(row)
+    await db_session.commit()
+
+    added = await op.add("www", "192.0.2.10")
+    await op.site.sweep()
+
+    assert provider.at("www") == ["192.0.2.10"], added["provider_warning"]
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None
+    assert zone.agentless_create_due_at is None and not zone.agentless_create_error
+
+
+async def test_the_note_that_a_server_has_the_zone_is_kept_while_another_waits(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "digitalocean")
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    await _second_server_off(op)
+    await op.make_zone()
+    long_ago = datetime.now(UTC) - timedelta(days=400)
+    await db_session.execute(update(DNSRecordOp).values(created_at=long_ago, updated_at=long_ago))
+    await db_session.commit()
+
+    await _sweep_with_session(db_session)
+    assert await _zone_ops(op.site) == [("zone_create", "applied")]
+
+    await db_session.execute(update(DNSZone).values(agentless_create_due_at=None))
+    await db_session.commit()
+    await _sweep_with_session(db_session)
+    assert await _zone_ops(op.site) == []
 
 
 @pytest.mark.parametrize("identity", ["one account", None])

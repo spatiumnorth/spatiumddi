@@ -258,6 +258,17 @@ class CloudDNSDriverBase(DNSDriver):
         # informational. Accept anything so upstream validators don't block.
         return (True, [])
 
+    #: Whether ``CloudDNSZone.zone_id`` is an id of the provider's own, not the
+    #: zone's name again.
+    zone_id_is_opaque: bool = False
+
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        if not self.zone_id_is_opaque:
+            return None
+        apex = normalize_fqdn(zone_name)
+        zones = await self._list_zones(server, self._load_credentials(server))
+        return frozenset(z.zone_id for z in zones if z.name == apex and z.zone_id)
+
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         """The provider account these credentials reach; None when unknown."""
         return None

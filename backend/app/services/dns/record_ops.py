@@ -1606,10 +1606,10 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
         group_id = zone.group_id
         servers = await _agentless_zone_targets(s, group_id)
         held_back = await agentless_held.creates_owed(s, zone_id)
-        in_place = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])} - held_back
+        moved, noted = await agentless_held.known_copies(s, zone_id)
+        created_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+        in_place = (created_on | noted) - held_back
         if held_back:
-            moved, given = await agentless_held.known_copies(s, zone_id)
-            in_place |= given - held_back
             # Not asked to create it: a provider that has the zone may refuse.
             in_place |= held_back & (
                 moved | await _servers_sharing_our_copy(s, zone, servers, in_place)
@@ -1624,17 +1624,32 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             if server.id in in_place:
                 outcomes[server.id] = None
             else:
+                have_it = [
+                    o
+                    for o in servers
+                    if o.id != server.id
+                    and o.driver == server.driver
+                    and (o.id in in_place or outcomes.get(o.id, "not there") is None)
+                ]
+                try:
+                    same_copy = await agentless_held.reaches_the_copy_of(server, have_it, zone.name)
+                except Exception as exc:  # noqa: BLE001 — post-commit; retried
+                    outcomes[server.id] = ps_error_text(str(exc), 500) or exc.__class__.__name__
+                    continue
                 blocked = await agentless_held.delete_old_zone_first(
-                    bind, server.id, zone.id, zone.name
+                    bind, server.id, zone.id, zone.name, new_zone_near=same_copy is not False
                 )
                 if blocked is not None:
                     outcomes[server.id] = blocked
                     continue
-                outcomes[server.id], made = await _create_zone_at_provider(
-                    server, zone, only_ours=server.id in held_back
-                )
-                if made:
-                    created.append(str(server.id))
+                if same_copy:
+                    outcomes[server.id] = None
+                else:
+                    outcomes[server.id], made = await _create_zone_at_provider(
+                        server, zone, only_ours=server.id in held_back
+                    )
+                    if made:
+                        created.append(str(server.id))
             write_apex = (
                 getattr(get_driver(server.driver), "apply_zone_apex", None)
                 if server.driver == technitium_api_apex.DRIVER
@@ -1702,6 +1717,10 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                 )
         # After the zone row: a zone delete locks that before the zone's ops.
         await agentless_held.settle_zone_creates(s, zone_id, outcomes)
+        if not done and await s.scalar(select(DNSZone.id).where(DNSZone.id == zone_id)):
+            await agentless_held.note_in_place(
+                s, zone, [sid for sid, error in outcomes.items() if error is None]
+            )
         await s.commit()
     return outcomes
 
@@ -1746,6 +1765,7 @@ async def note_zones_seen_at_provider(
             zone.agentless_create_error = None
         else:
             zone.agentless_create_due_at = datetime.now(UTC)
+            await agentless_held.note_in_place(db, zone, [server.id])
 
 
 async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:

@@ -38,19 +38,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import Delete, and_, delete, or_, select
+from sqlalchemy import Delete, and_, delete, exists, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
 from app.models.dhcp import DHCPConfigOp
-from app.models.dns import DNSRecordOp
+from app.models.dns import DNSRecordOp, DNSZone
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.event_subscription import EventOutbox
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.models.settings import PlatformSettings
 from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS, prune_receipts
+from app.services.dns.agentless_held import ZONE_CREATE
 
 logger = structlog.get_logger(__name__)
 
@@ -201,6 +202,17 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
                     and_(
                         DNSRecordOp.state.in_(("applied", "superseded")),
                         DNSRecordOp.updated_at < ok_cutoff,
+                        # The note of which servers have a zone that another
+                        # one is still owed (#7084).
+                        not_(
+                            and_(
+                                DNSRecordOp.op == ZONE_CREATE,
+                                exists().where(
+                                    DNSZone.id == DNSRecordOp.zone_id,
+                                    DNSZone.agentless_create_due_at.is_not(None),
+                                ),
+                            )
+                        ),
                     ),
                     and_(DNSRecordOp.state == "failed", DNSRecordOp.updated_at < failed_cutoff),
                 ),
