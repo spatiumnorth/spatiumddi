@@ -146,6 +146,8 @@ async def reaches_the_copy_of(
     ``others`` (servers of the same driver) have. None when nothing tells.
 
     Raises when the provider cannot be asked."""
+    if not others:
+        return False
     driver = get_driver(server.driver)
     mine = driver.provider_identity(server)
     verdict: bool | None = False
