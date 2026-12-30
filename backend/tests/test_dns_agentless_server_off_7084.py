@@ -790,6 +790,8 @@ async def test_a_zone_deleted_while_it_is_being_created_is_not_left_there(
 async def _leaves(op: Operator, how: str) -> None:
     """The server that has the zone is removed, or moved to another group."""
     server = op.site.server
+    if how == "stays":
+        return
     if how == "removed":
         await op.site.db.delete(server)
     else:
@@ -799,7 +801,7 @@ async def _leaves(op: Operator, how: str) -> None:
 
 
 @pytest.mark.parametrize("state", ["read", "not read", "in the trash"])
-@pytest.mark.parametrize("how", ["removed", "moved"])
+@pytest.mark.parametrize("how", ["removed", "moved", "stays"])
 @pytest.mark.parametrize("driver", _TELL_IDS)
 async def test_the_live_zone_stays_when_the_server_that_has_it_left_the_group(
     client: AsyncClient,
@@ -824,7 +826,7 @@ async def test_the_live_zone_stays_when_the_server_that_has_it_left_the_group(
     if state == "in the trash":
         await op.call("DELETE", f"/zones/{op.zone_id}", 204)
     await _leaves(op, how)
-    away.is_primary = away.is_enabled = True
+    away.is_primary, away.is_enabled = how != "stays", True
     await db_session.commit()
     await op.site.sweep()
 
@@ -834,6 +836,32 @@ async def test_the_live_zone_stays_when_the_server_that_has_it_left_the_group(
         assert provider.at("mail") == ["192.0.2.30"], added["provider_warning"]
         zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
         assert zone is not None and not zone.agentless_create_error
+
+
+async def test_the_old_zone_goes_while_a_newer_one_is_in_the_trash(
+    rig: tuple[Operator, Zone],
+) -> None:
+    """The newer one never reached the server; restored, it is made there."""
+    op, provider = rig
+    await op.add("www", "192.0.2.10")
+    await op.enabled(False)
+    await op.delete_zone()
+    await op.make_zone()
+    await op.add("www", "192.0.2.20")
+    await op.call("DELETE", f"/zones/{op.zone_id}", 204)
+    await op.enabled(True)
+    await op.site.sweep()
+    assert not provider.exists
+
+    answer = await op.client.post(
+        f"/api/v1/admin/trash/dns_zone/{op.zone_id}/restore", headers=op.headers
+    )
+    assert answer.status_code == 200, answer.text
+    await op.site.sweep()
+    assert provider.exists
+    await op.add("mail", "192.0.2.30")
+    assert provider.at("mail") == ["192.0.2.30"]
+    assert "192.0.2.10" not in provider.at("www")  # nothing of the old zone
 
 
 async def test_the_old_zone_in_another_account_goes_when_the_other_server_left(

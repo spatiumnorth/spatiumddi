@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -599,10 +599,16 @@ async def test_two_sweep_workers_send_each_name_once(
         await site.edit(r, "192.0.2.20")
     provider.down = False
     provider.writes = 0
+    # Due now: with a later ``now`` one worker takes the claim the other has
+    # just made for an expired one.
+    await site.db.execute(
+        update(DNSRecordOp).where(DNSRecordOp.state == "pending").values(next_attempt_at=None)
+    )
+    await site.db.commit()
 
     async def worker() -> None:
         async with AsyncSession(site.db.bind, expire_on_commit=False) as s:
-            await apply_pending_agentless_ops(s, now=datetime.now(UTC) + timedelta(hours=1))
+            await apply_pending_agentless_ops(s)
             await s.commit()
 
     await asyncio.gather(worker(), worker())

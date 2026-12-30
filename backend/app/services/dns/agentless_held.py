@@ -397,6 +397,27 @@ async def known_copies(
     return moved, in_place
 
 
+async def _copies_near(
+    s: AsyncSession, zone: DNSZone, server: DNSServer
+) -> tuple[Sequence[DNSServer], dict[str, dict[str, Any]], bool]:
+    """For ``reaches_the_copy_of``: the other servers of ``server``'s driver
+    that have ``zone`` and what is remembered of its copies; and whether
+    ``server`` is known to have it itself."""
+    owed = await creates_owed(s, zone.id)
+    moved, noted = await known_copies(s, zone.id)
+    created_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    have_it = ((created_on | noted) - owed) | (owed & moved)
+    others = await s.scalars(
+        select(DNSServer).where(
+            DNSServer.id.in_(have_it - {server.id}),
+            DNSServer.group_id == zone.group_id,
+            DNSServer.driver == server.driver,
+        )
+    )
+    remembered = (await remembered_copies(s, zone)).get(server.id, {})
+    return others.all(), remembered, server.id in have_it
+
+
 async def settle_zone_creates(
     s: AsyncSession, zone_id: uuid.UUID, outcomes: dict[uuid.UUID, str | None]
 ) -> None:
@@ -455,6 +476,7 @@ async def send_zone_delete(
 
     skip: str | None = None
     wait = False
+    in_trash: list[tuple[DNSZone, Sequence[DNSServer], dict[str, dict[str, Any]], bool]] = []
     async with AsyncSession(bind, expire_on_commit=False) as s:
         row = await s.get(DNSRecordOp, op_id)
         if row is None:
@@ -474,20 +496,40 @@ async def send_zone_delete(
             .scalars()
             .all()
         )
+        # In the Trash, and not on every server of the group. No create pass runs
+        # for such a zone, so whether this server has it is looked up here.
+        trashed = [
+            z
+            for z in same_name
+            if z.deleted_at is not None and z.agentless_create_due_at is not None
+        ]
+        others_here = [z for z in same_name if z not in trashed]
         probe = DNSZone(id=replaced_by or uuid.uuid4(), group_id=group_id, name=row.zone_name)
         if server is None or server.group_id != group_id:
             skip = "the server left the zone's group"
         elif new_zone_near:
             skip = "it would delete the new zone of this name that another server has"
-        elif replaced_by is None and any(z.agentless_create_due_at for z in same_name):
+        elif replaced_by is None and any(z.agentless_create_due_at for z in others_here):
             wait = True  # the create pass deletes the old zone first
-        elif replaced_by is None and same_name:
+        elif replaced_by is None and others_here:
             skip = "the group has a zone of this name again"
-        elif server.id in (await shared_zone_copy_servers(s, probe)).keep_ids:
-            skip = "another zone uses the server's copy"
+        else:
+            shared = await shared_zone_copy_servers(s, probe, ignore=[z.id for z in trashed])
+            if server.id in shared.keep_ids:
+                skip = "another zone uses the server's copy"
+            else:
+                in_trash = [(z, *await _copies_near(s, z, server)) for z in trashed]
 
     error: str | None = None
     if skip is None and not wait and server is not None:
+        try:
+            for zone, others, remembered, here in in_trash:
+                near = here or await reaches_the_copy_of(server, others, zone.name, remembered)
+                if near is not False:
+                    skip = "it would delete the zone of this name that is in the Trash"
+        except Exception as exc:  # noqa: BLE001 — recorded on the op, retried
+            error = ps_error_text(str(exc), 500) or exc.__class__.__name__
+    if skip is None and error is None and not wait and server is not None:
         try:
             driver = get_driver(server.driver)
             kwargs: dict[str, Any] = {}

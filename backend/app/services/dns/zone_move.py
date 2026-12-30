@@ -545,7 +545,10 @@ def provider_copies_kept_header(notes: Collection[str]) -> str:
 
 
 async def shared_zone_copy_servers(
-    db: AsyncSession, zone: DNSZone, group_id: uuid.UUID | None = None
+    db: AsyncSession,
+    zone: DNSZone,
+    group_id: uuid.UUID | None = None,
+    ignore: Collection[uuid.UUID] = (),
 ) -> SharedProviderResult:
     """Servers of ``zone``'s group whose provider copy another zone still uses (#3812).
 
@@ -565,6 +568,7 @@ async def shared_zone_copy_servers(
     Names compare without case or the trailing dot, as the provider compares
     them. Erring towards keeping is deliberate: a kept copy is named in the
     caller's audit row; a wrong delete removes a zone another group serves.
+    ``ignore`` are zones whose copy the caller looks for itself.
     """
     from app.drivers.dns import get_driver, is_agentless  # noqa: PLC0415
 
@@ -580,7 +584,7 @@ async def shared_zone_copy_servers(
                 select(DNSZone.group_id)
                 .where(
                     func.lower(func.rtrim(DNSZone.name, ".")) == bare,
-                    DNSZone.id != zone.id,
+                    DNSZone.id.not_in([zone.id, *ignore]),
                 )
                 .execution_options(include_deleted=True)
             )
