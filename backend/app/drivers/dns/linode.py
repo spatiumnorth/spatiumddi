@@ -107,6 +107,7 @@ class LinodeDNSDriver(RowDNSDriverBase):
     """Agentless driver for Linode-hosted (DNS Manager) authoritative zones."""
 
     name = "linode"
+    zone_id_is_opaque = True
     collapses_zone_suffix = True
     provider_ns_suffix = ".linode.com"
     # The Add-DNS-server modal renders + the probe requires only the token.

@@ -100,6 +100,7 @@ class HetznerDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Hetzner-hosted authoritative zones."""
 
     name = "hetzner"
+    zone_id_is_opaque = True
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
 

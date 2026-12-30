@@ -324,18 +324,28 @@ class SharedProviderResult:
 
 
 async def same_provider_target_ids(
-    db: AsyncSession, source_group_id: uuid.UUID, target_group_id: uuid.UUID
+    db: AsyncSession,
+    source_group_id: uuid.UUID,
+    target_group_id: uuid.UUID,
+    never_made_on: Collection[uuid.UUID] = (),
 ) -> set[uuid.UUID]:
     """Target agentless servers whose provider identity KNOWN-equals a source server's.
 
     Such a target's create finds the zone the source group already holds,
     through the same provider, with SpatiumDDI's own records in it. The driver
     may then adopt it without the foreign-records refusal (#3805). An unknown
-    identity on either side never qualifies: the refusal then still runs.
+    identity on either side never qualifies: the refusal then still runs. Nor
+    does a source server in ``never_made_on``, where the zone's create is still
+    owed (#7084): a zone of the name there is somebody else's.
     """
     from app.drivers.dns import get_driver  # noqa: PLC0415
 
-    sources = await _agentless_servers(db, source_group_id)
+    # One that is turned off is no evidence either (#3805).
+    sources = [
+        s
+        for s in await _agentless_servers(db, source_group_id)
+        if s.is_enabled and s.id not in never_made_on
+    ]
     targets = await _agentless_servers(db, target_group_id)
     known: set[tuple[str, str]] = set()
     for src in sources:
@@ -419,6 +429,8 @@ async def _unread_source_refusal(
 
 
 async def _agentless_servers(db: AsyncSession, group_id: uuid.UUID) -> list[DNSServer]:
+    """The group's agentless servers with credentials. One that is turned off
+    counts: it is sent what it is owed once it is on (#7084), a delete included."""
     from app.drivers.dns import is_agentless  # noqa: PLC0415
 
     rows = (
@@ -427,7 +439,6 @@ async def _agentless_servers(db: AsyncSession, group_id: uuid.UUID) -> list[DNSS
                 select(DNSServer).where(
                     DNSServer.group_id == group_id,
                     DNSServer.credentials_encrypted.isnot(None),
-                    DNSServer.is_enabled.is_(True),
                 )
             )
         )
@@ -534,7 +545,10 @@ def provider_copies_kept_header(notes: Collection[str]) -> str:
 
 
 async def shared_zone_copy_servers(
-    db: AsyncSession, zone: DNSZone, group_id: uuid.UUID | None = None
+    db: AsyncSession,
+    zone: DNSZone,
+    group_id: uuid.UUID | None = None,
+    ignore: Collection[uuid.UUID] = (),
 ) -> SharedProviderResult:
     """Servers of ``zone``'s group whose provider copy another zone still uses (#3812).
 
@@ -554,6 +568,7 @@ async def shared_zone_copy_servers(
     Names compare without case or the trailing dot, as the provider compares
     them. Erring towards keeping is deliberate: a kept copy is named in the
     caller's audit row; a wrong delete removes a zone another group serves.
+    ``ignore`` are zones whose copy the caller looks for itself.
     """
     from app.drivers.dns import get_driver, is_agentless  # noqa: PLC0415
 
@@ -569,7 +584,7 @@ async def shared_zone_copy_servers(
                 select(DNSZone.group_id)
                 .where(
                     func.lower(func.rtrim(DNSZone.name, ".")) == bare,
-                    DNSZone.id != zone.id,
+                    DNSZone.id.not_in([zone.id, *ignore]),
                 )
                 .execution_options(include_deleted=True)
             )
@@ -1585,7 +1600,7 @@ async def commit_move(
     if zone.agentless_create_due_at is not None:
         zone.agentless_create_error = None
         targets = await _agentless_zone_targets(db, target_group.id)
-        if all(s.is_enabled for s in targets):
+        if all(s.is_enabled and not s.maintenance_mode for s in targets):
             zone.agentless_create_due_at = None
 
     # A group created in the UI may never have been through agent

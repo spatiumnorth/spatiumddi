@@ -2522,6 +2522,21 @@ Manual drift checks from the subnet / block / space side use **Check DNS Sync** 
 
 ---
 
+### Turning off or pausing a server without an agent (#7084, #7092)
+
+A hosted provider, Windows DNS or Technitium API server has no agent that catches up by itself. While it is turned off (**Enabled** unticked) or paused (**Pause**) SpatiumDDI sends it no record or zone change, and what it is owed is kept:
+
+- Record changes wait in its queue. The answer to the change carries a `provider_warning`, and the server's **Sync** tab lists them as `pending` with the reason.
+- A zone made meanwhile is marked as not on the server (`zone_create` in the list). A zone deleted for good meanwhile, that SpatiumDDI had put there, waits as `zone_delete`. A zone in the Trash is left at the provider, as at a server that is on.
+
+A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
+
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+
+Two servers of one group can use the same provider account. When one of them has the zone already, the other is checked against it before anything is created or deleted there: at Cloudflare, Linode, Hetzner and Route 53 by the zone's id, at DigitalOcean by the ids of its records, at Vultr by those and the date the zone was made, elsewhere by the account, domain or address of the server. The same copy is accepted as it is, and a delete still waiting for an earlier zone of the name is dropped. That also holds when the server that has the zone was removed from the group in the meantime, and for a zone moved from another group: the ids are kept with what is waiting. A copy in another account is a zone of its own: the waiting delete is sent and the zone is created there. Where nothing tells the two apart, the delete is dropped, so an old zone can stay behind at that server.
+
+---
+
 ## 13. Windows DNS — Path A & B
 
 SpatiumDDI supports Windows Server DNS as an **agentless** backend in two tiers that coexist on the same driver class. Which one applies at runtime depends on whether the server has WinRM credentials configured.

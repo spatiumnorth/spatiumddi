@@ -98,6 +98,7 @@ class CloudflareDNSDriver(RowDNSDriverBase):
     """Agentless driver for Cloudflare-hosted authoritative zones."""
 
     name = "cloudflare"
+    zone_id_is_opaque = True
     collapses_zone_suffix = True
     provider_ns_suffix = ".ns.cloudflare.com"
 
