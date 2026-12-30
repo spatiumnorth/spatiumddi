@@ -6223,6 +6223,9 @@ export interface DNSPoolMember {
    *  address on an A pool, or IPv4 on AAAA): a row saved before #5333. It is
    *  never served; fix the address or remove the member. */
   family_mismatch?: boolean;
+  /** The DNS provider did not take this address, so it is not served whatever
+   *  its check says: "<server>: <the provider's words>" (#7074). */
+  publish_error?: string | null;
   consecutive_failures: number;
   consecutive_successes: number;
   created_at: string;
@@ -6260,6 +6263,8 @@ export interface DNSPool {
   next_check_at: string | null;
   last_checked_at: string | null;
   members: DNSPoolMember[];
+  /** A server of the group refuses, or may refuse, the pool's TTL (#7074). */
+  ttl_warning?: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -6285,6 +6290,7 @@ export interface DNSPoolListEntry {
   healthy_count: number;
   enabled_count: number;
   live_count: number;
+  ttl_warning?: string | null;
   created_at: string;
   modified_at: string;
 }
