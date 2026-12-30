@@ -9,7 +9,14 @@ import globals from "globals";
 
 export default tseslint.config(
   {
-    ignores: ["dist", "build", "node_modules", "coverage", "*.config.js", "*.config.ts"],
+    ignores: [
+      "dist",
+      "build",
+      "node_modules",
+      "coverage",
+      "*.config.js",
+      "*.config.ts",
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -43,13 +50,23 @@ export default tseslint.config(
       // `let x = default; try { x = parse() } catch {}` idiom — intentional
       // defaults, not bugs. Off rather than churn 10 files.
       "no-useless-assignment": "off",
-      "react-refresh/only-export-components": ["warn", { allowConstantExport: true }],
+      "react-refresh/only-export-components": [
+        "warn",
+        { allowConstantExport: true },
+      ],
       // Off project-wide: these are sessionStorage-sync effects and stable
       // setter functions we deliberately omit from deps. Toggling them on
       // would force code restructuring without any real safety win.
       "react-hooks/exhaustive-deps": "off",
-      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
+      "@typescript-eslint/no-unused-vars": [
+        "error",
+        { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
+      ],
       "@typescript-eslint/no-explicit-any": "off",
+      // No browser confirm() / alert() / prompt(), tests included (#7225):
+      // use ConfirmModal with useConfirmAction, Modal, or an inline error.
+      // Sees the bare name, window. and globalThis.; not an alias or self.
+      "no-alert": "error",
     },
   },
   {

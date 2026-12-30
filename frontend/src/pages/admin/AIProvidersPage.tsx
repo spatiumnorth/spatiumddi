@@ -1,7 +1,4 @@
-import {
-  armRemovalFocus,
-  handOffFocusOnRemove,
-} from "@/components/ui/focus-return";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
@@ -29,6 +26,8 @@ import {
   type AITestConnectionResult,
   formatApiError,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import {
@@ -754,26 +753,24 @@ export function AIProvidersPage() {
     },
   });
 
-  const [deleteErr, setDeleteErr] = useState<string>("");
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
   const deleteMut = useMutation({
     mutationFn: ({ id }: { id: string; name: string }) =>
       aiApi.deleteProvider(id),
-    onMutate: () => setDeleteErr(""),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai-providers"] }),
-    // A refused delete says why where the operator is (#5407), and the list
-    // is read again so a row that is already gone goes too.
-    onError: (err: unknown, { name }) => {
-      const status = (err as { response?: { status?: number } })?.response
-        ?.status;
-      setDeleteErr(
-        `Couldn't delete ${name}: ` +
-          (status === 404
-            ? "it was not found, and may have been deleted"
-            : formatApiError(err, "the request failed")),
-      );
-      qc.invalidateQueries({ queryKey: ["ai-providers"] });
-    },
+    // The list is read again so a row that is already gone goes too.
+    onError: () => qc.invalidateQueries({ queryKey: ["ai-providers"] }),
   });
+  // A refused delete says why in the dialog that asked (#5407).
+  const deleteStatus = (
+    confirmDelete.error as { response?: { status?: number } } | null
+  )?.response?.status;
+  const deleteErr = confirmDelete.error
+    ? `Couldn't delete ${confirmDelete.target?.name}: ` +
+      (deleteStatus === 404
+        ? "it was not found, and may have been deleted"
+        : formatApiError(confirmDelete.error, "the request failed"))
+    : null;
 
   const testEditorMut = useMutation({
     mutationFn: async (form: ProviderForm) => {
@@ -1012,10 +1009,7 @@ export function AIProvidersPage() {
                       aria-label="Delete provider"
                       title="Delete provider"
                       onClick={() => {
-                        if (confirm(`Delete provider "${p.name}"?`)) {
-                          armRemovalFocus();
-                          deleteMut.mutate({ id: p.id, name: p.name });
-                        }
+                        confirmDelete.ask({ id: p.id, name: p.name });
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-destructive"
                     >
@@ -1027,12 +1021,6 @@ export function AIProvidersPage() {
             </tbody>
           </table>
         </div>
-
-        {deleteErr && (
-          <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {deleteErr}
-          </FormError>
-        )}
 
         {editorErr && !editor && (
           <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -1114,6 +1102,18 @@ export function AIProvidersPage() {
             }}
           />
         )}
+        <ConfirmModal
+          open={confirmDelete.open}
+          title="Delete AI provider"
+          message={`Delete provider "${confirmDelete.target?.name}"?`}
+          confirmLabel="Delete provider"
+          tone="destructive"
+          autoFocusCancel
+          loading={confirmDelete.loading}
+          error={deleteErr}
+          onConfirm={() => confirmDelete.run((p) => deleteMut.mutateAsync(p))}
+          onClose={confirmDelete.close}
+        />
       </div>
     </div>
   );

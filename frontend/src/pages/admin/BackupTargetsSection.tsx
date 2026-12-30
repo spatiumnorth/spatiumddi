@@ -27,6 +27,7 @@ import {
   type BackupTargetKind,
   type BackupTargetUpdate,
 } from "@/lib/api";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
@@ -269,6 +270,7 @@ function TargetRow({
   const testMut = useMutation({
     mutationFn: () => backupTargetsApi.test(target.id),
   });
+  const confirmDelete = useConfirmAction<BackupTarget>();
   const deleteMut = useMutation({
     mutationFn: () => backupTargetsApi.remove(target.id),
     onSuccess: onAfterChange,
@@ -395,16 +397,7 @@ function TargetRow({
           <IconButton
             title="Delete"
             icon={<Trash2 className="h-3.5 w-3.5 text-destructive" />}
-            onClick={() => {
-              if (
-                confirm(
-                  `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
-                )
-              ) {
-                armRemovalFocus();
-                deleteMut.mutate();
-              }
-            }}
+            onClick={() => confirmDelete.ask(target)}
           />
         </div>
       </div>
@@ -414,7 +407,6 @@ function TargetRow({
         [
           [runMut, "run failed"],
           [testMut, "test failed"],
-          [deleteMut, "delete failed"],
         ] as const
       ).map(([m, fallback]) =>
         m.isError ? (
@@ -516,6 +508,22 @@ function TargetRow({
           onAfterChange={onAfterChange}
         />
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete backup target"
+        message={`Delete target "${confirmDelete.target?.name}"? Archives stored at the destination are NOT deleted.`}
+        confirmLabel={"Delete target"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "delete failed")
+            : null
+        }
+        onConfirm={() => confirmDelete.run(() => deleteMut.mutateAsync())}
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }
@@ -543,6 +551,7 @@ function ArchiveList({
   const cannotList =
     (q.error as { response?: { status?: number } } | null)?.response?.status ===
     409;
+  const confirmDelete = useConfirmAction<string>();
   const deleteMut = useMutation({
     mutationFn: (filename: string) =>
       backupTargetsApi.deleteArchive(targetId, filename),
@@ -683,12 +692,7 @@ function ArchiveList({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (confirm(`Delete archive ${a.filename}?`)) {
-                        armRemovalFocus();
-                        deleteMut.mutate(a.filename);
-                      }
-                    }}
+                    onClick={() => confirmDelete.ask(a.filename)}
                     title="Delete"
                     className="rounded p-1 hover:bg-destructive/10"
                   >
@@ -700,11 +704,26 @@ function ArchiveList({
           )}
         </>
       )}
-      {deleteMut.isError && (
-        <FormError className="mt-1 break-words text-destructive">
-          {formatApiError(deleteMut.error, "delete failed")}
-        </FormError>
-      )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete archive"
+        message={
+          <span className="break-all">{`Delete archive ${confirmDelete.target}?`}</span>
+        }
+        confirmLabel={"Delete archive"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((name) => deleteMut.mutateAsync(name))
+        }
+        onClose={confirmDelete.close}
+      />
       {downloading && (
         <DownloadArchiveModal
           targetId={targetId}

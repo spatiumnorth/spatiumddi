@@ -1,5 +1,4 @@
 import { mergeMapsIntoDiff, StaleKeysError } from "@/lib/keyedMerge";
-import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -15,6 +14,8 @@ import {
 } from "@/lib/api";
 import { breakLongWords } from "@/lib/longWords";
 import { cn } from "@/lib/utils";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { Modal } from "@/components/ui/modal";
 import { parseTtlInput } from "@/lib/dnsNames";
 import {
@@ -842,6 +843,7 @@ export function IPAMTemplatesPage() {
     },
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
   const deleteMut = useMutation({
     mutationFn: (id: string) => ipamApi.deleteTemplate(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ipam-templates"] }),
@@ -953,12 +955,6 @@ export function IPAMTemplatesPage() {
             className={`${inputCls} max-w-md`}
           />
         </div>
-
-        <FormError className="text-sm">
-          {deleteMut.error
-            ? formatApiError(deleteMut.error, "Delete failed")
-            : null}
-        </FormError>
 
         <div className="overflow-x-auto rounded-lg border">
           <table className="w-full text-sm">
@@ -1081,15 +1077,7 @@ export function IPAMTemplatesPage() {
                     </button>
                     <button
                       onClick={() => {
-                        deleteMut.reset();
-                        if (
-                          confirm(
-                            `Delete template "${t.name}"? Applied instances are not removed; their applied_template_id is cleared.`,
-                          )
-                        ) {
-                          armRemovalFocus();
-                          deleteMut.mutate(t.id);
-                        }
+                        confirmDelete.ask(t);
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:text-destructive hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={`Delete template ${t.name}`}
@@ -1148,6 +1136,24 @@ export function IPAMTemplatesPage() {
             }
           />
         )}
+        <ConfirmModal
+          open={confirmDelete.open}
+          title="Delete IPAM template"
+          message={`Delete template "${confirmDelete.target?.name}"? Applied instances are not removed; their applied_template_id is cleared.`}
+          confirmLabel={"Delete template"}
+          tone="destructive"
+          autoFocusCancel
+          loading={confirmDelete.loading}
+          error={
+            confirmDelete.error
+              ? formatApiError(confirmDelete.error, "Delete failed")
+              : null
+          }
+          onConfirm={() =>
+            confirmDelete.run((t) => deleteMut.mutateAsync(t.id))
+          }
+          onClose={confirmDelete.close}
+        />
       </div>
     </div>
   );

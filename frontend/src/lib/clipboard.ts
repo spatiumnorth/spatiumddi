@@ -84,6 +84,19 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+type CopyFailedListener = (text: string) => void;
+
+const copyFailedListeners = new Set<CopyFailedListener>();
+
+/** Subscribe to `copyOrAlert` failures; returns the unsubscribe function. The
+ *  app's one `CopyFailedDialog` is the subscriber. */
+export function onCopyFailed(listener: CopyFailedListener): () => void {
+  copyFailedListeners.add(listener);
+  return () => {
+    copyFailedListeners.delete(listener);
+  };
+}
+
 /**
  * `copyToClipboard`, plus a visible message when neither path worked, so
  * a Copy button never fails silently. Returns the same boolean; callers
@@ -91,10 +104,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
  */
 export async function copyOrAlert(text: string): Promise<boolean> {
   const ok = await copyToClipboard(text);
-  if (!ok && typeof window !== "undefined") {
-    window.alert(
-      "Copy to clipboard failed. Select the text and copy it manually.",
-    );
-  }
+  if (!ok) copyFailedListeners.forEach((listener) => listener(text));
   return ok;
 }
