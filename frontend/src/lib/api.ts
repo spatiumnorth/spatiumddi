@@ -2887,6 +2887,8 @@ export interface AppUser {
   /** #1355 — the flag OR a wildcard role; resetting such an account's
    *  password needs the caller's step-up. */
   is_effective_superadmin?: boolean;
+  /** Whether the account has an authenticator on (#7260). */
+  totp_enabled?: boolean;
   /** Live API tokens the account holds (#1359); absent when unknown. */
   api_token_count?: number | null;
 }
@@ -2951,6 +2953,10 @@ export const usersApi = {
     api
       .post<ApiTokenOutcome>(`/users/${id}/revoke-api-tokens`)
       .then((r) => r.data),
+  /** Remove another user's second factor and end their sessions (#7260).
+   *  Superadmin, with the caller's own step-up. */
+  resetMfa: (id: string, stepUp: StepUp) =>
+    api.post(`/users/${id}/reset-mfa`, stepUp),
   /** Clear lockout state on a user account (issue #71). */
   unlock: (id: string) => api.post(`/users/${id}/unlock`),
   /** Link an external account to its provider (#1235). Clears the stored
