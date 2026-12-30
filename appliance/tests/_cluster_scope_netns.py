@@ -19,6 +19,7 @@ import os
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -144,6 +145,52 @@ def probe(proto: str, host: str, port: int, source: str = "") -> None:
         sys.exit(0 if s.recv(2) == b"ok" else 1)
     except OSError:
         sys.exit(1)
+
+
+def pose(pod: str) -> None:
+    """Talk to a pod's UDP 53 by way of "a", with one packet in the pod's name first.
+
+    The packet goes from the pod's address to this host. A node that forwards it
+    tracks a connection the pod seems to have opened, and lets the answers in.
+    """
+    v6 = ":" in pod
+    family = socket.AF_INET6 if v6 else socket.AF_INET
+    me = "fd00:50::100" if v6 else "192.168.50.100"
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.settimeout(2.0)
+    s.bind((me, 0))
+    source, dest = socket.inet_pton(family, pod), socket.inet_pton(family, me)
+    data = b"x"
+    udp = struct.pack("!HHHH", 53, s.getsockname()[1], 8 + len(data), 0) + data
+    pseudo = source + dest + struct.pack("!II", len(udp), 17)
+    udp = udp[:6] + struct.pack("!H", checksum(pseudo + udp) or 0xFFFF) + udp[8:]
+    if v6:
+        head = struct.pack("!IHBB", 6 << 28, len(udp), 17, 64) + source + dest
+    else:
+        head = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0) + source + dest
+        head = head[:10] + struct.pack("!H", checksum(head)) + head[12:]
+
+    raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+    raw.bind(("eth0", 0))
+    ends = bytes.fromhex(os.environ["NODE_MAC"]) + raw.getsockname()[4]
+    kind = struct.pack("!H", 0x86DD if v6 else 0x0800)
+    try:
+        raw.send(ends + kind + head + udp)
+        got, opened = s.recvfrom(10)
+        if got != data:
+            sys.exit(1)
+        s.sendto(b"hi", opened)
+        sys.exit(0 if s.recv(2) == b"ok" else 1)
+    except OSError:
+        sys.exit(1)
+
+
+def checksum(data: bytes) -> int:
+    data += b"\0" * (len(data) % 2)
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
 
 
 def reaches(check: tuple) -> bool:
@@ -282,6 +329,7 @@ def build_network() -> None:
         sh("ip", "-6", "route", "add", "default", "via", "fd00:50::100", ns=node)
     # MetalLB: one address answered for on the LAN (L2), one routed (BGP).
     mac = json.loads(sh("ip", "-j", "link", "show", "eth0", ns="a").stdout)[0]["address"]
+    os.environ["NODE_MAC"] = mac.replace(":", "")
     sh("ip", "neigh", "add", "192.168.50.200", "lladdr", mac, "dev", "eth0", ns="lan")
     sh("ip", "route", "add", "198.51.100.10/32", "via", node_ip("a"), ns="lan")
 
@@ -446,6 +494,13 @@ def outside_checks() -> dict[str, tuple]:
         out |= {
             f"{tag} pod address": ("lan", "tcp", pod_ip("a", 5, v6), 8080),
             f"{tag} pod address on the other node": ("lan", "tcp", pod_ip("b", 5, v6), 8080),
+            f"{tag} in the name of a pod": ("lan", "pose", pod_ip("a", 5, v6), 53),
+            f"{tag} in the name of a pod on the other node": (
+                "lan",
+                "pose",
+                pod_ip("b", 5, v6),
+                53,
+            ),
             f"{tag} ClusterIP to a pod": ("lan", "tcp", svc_ip(10, v6), 80),
             f"{tag} ClusterIP to a pod on the other node": ("lan", "tcp", svc_ip(11, v6), 80),
             f"{tag} ClusterIP to a host process": ("lan", "tcp", svc_ip(1, v6), 443),
@@ -812,10 +867,15 @@ def main(work: Path) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         serve()
+<<<<<<< HEAD
     elif sys.argv[1] == "hold":
         hold(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1] == "listen":
         listen(sys.argv[2], int(sys.argv[3]))
+=======
+    elif sys.argv[1:3] == ["probe", "pose"]:
+        pose(sys.argv[3])
+>>>>>>> origin/release/1.1.1
     elif sys.argv[1] == "probe":
         probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), *sys.argv[5:])
     else:

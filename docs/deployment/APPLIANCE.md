@@ -2113,7 +2113,8 @@ route them by way of this node.
 The appliance forwards packets for the cluster's internal networks (the pod
 and Service CIDRs chosen at install) only between its own nodes and pods. A
 machine elsewhere that routes those CIDRs by way of an appliance gets no
-answer: its packets are dropped on arrival.
+answer: its packets are dropped on arrival. The same goes for a packet that
+arrives from outside with a pod or Service address as its source.
 
 **If you routed to pod or Service addresses on purpose** (a static route on a
 router or a monitoring host pointing a pod or Service CIDR at an appliance
@@ -2123,15 +2124,22 @@ LoadBalancer address. Those paths are unchanged, as are the Web UI, DNS,
 DHCP and relays, and node joins.
 
 **How it works.** `spatium-cluster-scope` loads its own nftables table,
+<<<<<<< HEAD
 `inet spatium_cluster_scope`. Its `forward` chain (policy drop, after `filter`
 priority so that a REJECT from kube-proxy is still sent) holds the list under
 [What the appliance forwards](#what-the-appliance-forwards). Its `prerouting`
 chain runs at priority `mangle`: after connection tracking and ahead of
 kube-proxy's DNAT. It therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
+=======
+`inet spatium_cluster_scope`. Its `prerouting` chain runs at priority
+`mangle`: after connection tracking and ahead of kube-proxy's DNAT. It
+therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
+>>>>>>> origin/release/1.1.1
 arrives in `input`, not `forward`) are treated alike. A packet for one of the
 CIDRs is accepted only from this node (`lo`), its pods (`cni0`) or another
 node of the cluster, or when it answers a connection one of those opened
 (k3s does not masquerade IPv6 by default, so such answers are addressed to the
+<<<<<<< HEAD
 pod). The node's own addresses are never matched, with one exception: the
 apiserver and kubelet ports (6443, 10250) refuse a connection from outside the
 node with a pod or Service source address unless that address is another
@@ -2141,6 +2149,11 @@ masqueraded, so on a multi-node cluster its rule names no interface and this
 table is what bounds it. Strict reverse-path filtering (`rp_filter`) is not
 used: an appliance with several interfaces can receive a client on one and
 answer by another. It is a
+=======
+pod). The node's own addresses are never matched. A second chain, `forward`,
+drops a packet that leaves the CIDRs for another machine but did not come from
+a pod on this node: a pod's packets leave from the node the pod runs on. It is a
+>>>>>>> origin/release/1.1.1
 separate table so that a reload of `/etc/nftables.conf` (every firewall, SSH,
 SNMP or NTP apply) leaves it in place, and it does not depend on the
 supervisor or the control plane. The Firewall tab shows the role drop-in,
