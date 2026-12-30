@@ -4199,7 +4199,8 @@ Upgrade. That button opens a wide modal with the same release
 picker plus a pre-filled copy-paste command:
 
   ```
-  # Docker:
+  # Docker (set SPATIUMDDI_VERSION in .env to the same release as well, or the
+  # next plain `docker compose up -d` puts the old one back):
   SPATIUMDDI_VERSION=2026.05.12-2 docker compose pull && \
   SPATIUMDDI_VERSION=2026.05.12-2 docker compose up -d
 

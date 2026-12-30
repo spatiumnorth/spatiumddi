@@ -69,9 +69,17 @@ upgrade a cluster or import data.
 
 - **Take a Full backup before upgrading** and copy the archive off
   the appliance, as for every release.
-- **This release adds two Alembic migrations over 1.1.0.** A
-  rollback to 1.1.0 needs the pre-upgrade snapshot put-back
-  described in "Rolling back" in `docs/deployment/APPLIANCE.md`.
+- **This release adds two Alembic migrations over 1.1.0.** On the
+  appliance, a rollback to 1.1.0 needs the pre-upgrade snapshot
+  put-back described in "Rolling back" in
+  `docs/deployment/APPLIANCE.md`. On Docker Compose, follow "Going
+  back to the release before" in `docs/deployment/DOCKER.md` (#7186).
+- **Docker Compose: write the new version into `.env`** if you
+  upgrade with the command of the console's "Manual upgrade" dialog.
+  The dialog sets it for that one command only. The next plain
+  `docker compose up -d` would put 1.1.0 back over the newer
+  database, and the API, DNS and DHCP would stay down until `.env`
+  names 1.1.1 (#7185).
 - **Clusters: check the database first.** Before any upgrade, the
   database row on Cluster → Overview has to read 3 of 3. If it reads
   2 of 3 while every node is Ready, one node may have two copies of
@@ -124,6 +132,17 @@ upgrade a cluster or import data.
 ### Known issues
 
 Unless it says otherwise, the fix is planned for 1.1.2.
+
+Docker Compose and Helm:
+
+- **After a restore on another host, or when a DHCP machine is
+  replaced, its DHCP server waits for an approval** and hands out no
+  address, although approval is switched off. Open the server under
+  DHCP and press Approve. The appliance is not affected (#7184).
+- **`helm rollback` to 1.1.0 does not work:** it reports success, but
+  the 1.1.0 pods wait for a database they cannot use, and no
+  scheduled task runs. Go forward again with `helm rollback` to the
+  revision of 1.1.1 (#7186).
 
 Addresses and subnets:
 
