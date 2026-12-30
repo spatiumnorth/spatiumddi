@@ -138,7 +138,7 @@ def test_unreadable_routes_keep_the_table_or_load_it_without_peers(
 
 def test_the_rules_and_their_order(scope) -> None:
     """The namespace test below needs user namespaces, which GitHub's runners
-    refuse, so the whole chain is pinned here."""
+    refuse, so both chains are pinned here."""
     text = scope.render(
         ["10.62.0.0/16", "fd00:62::/56"],
         ["10.62.1.0/24", "fd00:62:0:1::/64"],
@@ -158,6 +158,15 @@ def test_the_rules_and_their_order(scope) -> None:
         "ether saddr @peer_macs accept",
         "ip daddr @cluster4 fib daddr type != { local, broadcast, multicast } counter drop",
         "ip6 daddr @cluster6 fib daddr type != { local, multicast } counter drop",
+        "}",
+        "chain forward {",
+        "type filter hook forward priority filter + 10; policy accept;",
+        'iifname "cni0" accept',
+        'iifname "flannel*" accept',
+        "ct direction reply accept",
+        "ct status dnat accept",
+        "ip saddr @cluster4 ip daddr != @cluster4 counter drop",
+        "ip6 saddr @cluster6 ip6 daddr != @cluster6 counter drop",
         "}",
         "}",
     ]
