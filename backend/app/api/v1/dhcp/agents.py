@@ -978,7 +978,14 @@ async def agent_register(
         db.add(server)
         await db.flush()
     else:
-        if server.agent_fingerprint and server.agent_fingerprint != body.fingerprint:
+        # A new fingerprint waits for approval only when the operator switched
+        # approval on, as on the DNS side: an agent that lost its state volume
+        # has a new one, and the pre-shared key already proves it (#7184).
+        if (
+            require_approval
+            and server.agent_fingerprint
+            and server.agent_fingerprint != body.fingerprint
+        ):
             server.agent_approved = False
             pending_approval = True
             logger.warning("dhcp_agent_fingerprint_mismatch", server_id=str(server.id))
