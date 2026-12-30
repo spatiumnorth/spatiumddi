@@ -18,6 +18,9 @@ records (``a_records``, ``mx_records``, …). We expand each record set into
 one neutral :class:`RecordData` per contained record so the import + drift
 machinery sees a flat record list like every other driver.
 
+A TXT record is a list of strings of at most 255 bytes each, sent without
+quotation marks (#7076).
+
 The ``azure.*`` SDKs are lazy-imported inside :meth:`_client` so importing
 this module never fails when the optional dependency is absent, and tests
 can monkeypatch the client factory. Blocking SDK calls run in
@@ -39,6 +42,7 @@ from app.drivers.dns._cloud_base import (
     CloudDNSZone,
     normalize_fqdn,
 )
+from app.drivers.dns._txt import txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Azure record-set ``type`` is the full ARM resource type. Map the suffix
@@ -104,6 +108,20 @@ def _alias_refusal(zone_label: str, relative: str, rtype: str) -> CloudDNSError:
     )
 
 
+_TXT_NOT_TEXT = (
+    "Azure DNS: a TXT value must be text. One of its strings holds bytes that are not UTF-8, "
+    "which Azure DNS cannot store."
+)
+
+
+def _txt_list(value: str) -> list[str]:
+    """A stored TXT value as the list of strings Azure takes."""
+    try:
+        return [s.decode("utf-8") for s in txt_strings(value)]
+    except UnicodeDecodeError as exc:
+        raise CloudDNSError(_TXT_NOT_TEXT) from exc
+
+
 def _relative_name(name: str) -> str:
     """Azure uses ``"@"`` for the apex, same as us — pass through."""
     n = (name or "").strip()
@@ -115,6 +133,22 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
     name = "azure_dns"
     honours_adopt_existing = True
+    joined_txt_on_read = True
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        # The value went as one string, quotation marks and all.
+        return [[value.strip().encode("utf-8")]]
+
+    @staticmethod
+    def record_value_refusal(record_type: str, value: str) -> str | None:
+        """Why Azure DNS cannot hold this record value, or None (#7076)."""
+        if record_type.upper() != "TXT":
+            return None
+        try:
+            _txt_list(value)
+        except CloudDNSError as exc:
+            return str(exc)
+        return None
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         sub_id = str(creds.get("subscription_id") or "").strip().lower()
@@ -335,7 +369,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
                 )
         elif rtype == "TXT":
             for r in getattr(rs, "txt_records", None) or []:
-                add("".join(r.value))
+                add(txt_value([s.encode("utf-8") for s in r.value]))
         elif rtype == "NS":
             for r in getattr(rs, "ns_records", None) or []:
                 add(r.nsdname)
@@ -368,12 +402,18 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative = _relative_name(change.record.name)
         rtype = change.record.record_type.upper()
 
+        members = change.rrset.as_records(change.record) if change.rrset else []
+
         if change.op == "delete":
-            await self._apply_delete(client, rg, zone_label, relative, rtype, change.record)
+            await self._apply_delete(
+                client, rg, zone_label, relative, rtype, change.record, members
+            )
             return
 
         if change.op == "create":
-            await self._apply_create(client, rg, zone_label, relative, rtype, change.record)
+            await self._apply_create(
+                client, rg, zone_label, relative, rtype, change.record, members
+            )
             return
 
         # update — replace the RRset. #783: with a resolved RRset the
@@ -433,6 +473,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative: str,
         rtype: str,
         record: RecordData,
+        members: list[RecordData],
     ) -> None:
         """Create one record value, read-merging into the live RRset.
 
@@ -458,6 +499,9 @@ class AzureDNSDriver(CloudDNSDriverBase):
             if _alias_target(existing):
                 raise _alias_refusal(zone_label, relative, rtype)
             entries = [] if existing is None else self._existing_entries(existing, rtype)
+            # A TXT an older release wrote wrong for this value gives way.
+            legacy = self._legacy_entry_keys(record, members)
+            entries = [e for e in entries if self._entry_key(rtype, e) not in legacy]
             # Dedupe: if this value is already in the set, it's a no-op.
             new_key = self._entry_key(rtype, new_entry)
             if rtype == "CAA":
@@ -493,6 +537,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative: str,
         rtype: str,
         record: RecordData,
+        members: list[RecordData],
     ) -> None:
         """Delete one record value, reducing the live RRset.
 
@@ -518,7 +563,8 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
             target_key = self._entry_key(rtype, self._build_record_entry(record))
             entries = self._existing_entries(existing, rtype)
-            remaining = [e for e in entries if self._entry_key(rtype, e) != target_key]
+            doomed = self._legacy_entry_keys(record, members) | {target_key}
+            remaining = [e for e in entries if self._entry_key(rtype, e) not in doomed]
             if len(remaining) == len(entries):
                 # Value isn't present — idempotent no-op.
                 return
@@ -618,6 +664,17 @@ class AzureDNSDriver(CloudDNSDriverBase):
         entry: dict[str, Any] = params[attr][0]
         return entry
 
+    def _legacy_entry_keys(
+        self, record: RecordData, members: list[RecordData]
+    ) -> set[tuple[Any, ...]]:
+        """``_entry_key`` of ``record`` as an older release wrote it, unless
+        that is another record at the name (``members``)."""
+        if record.record_type.upper() != "TXT":
+            return set()
+        old = {("TXT", record.value.strip())}
+        held = [record, *members]
+        return old - {("TXT", "".join(_txt_list(m.value))) for m in held}
+
     def _entry_key(self, rtype: str, entry: dict[str, Any]) -> tuple[Any, ...]:
         """A hashable, comparison-stable identity for one record entry.
 
@@ -665,7 +722,8 @@ class AzureDNSDriver(CloudDNSDriverBase):
             pref = record.priority if record.priority is not None else 10
             params["mx_records"] = [{"preference": pref, "exchange": value}]
         elif rtype == "TXT":
-            params["txt_records"] = [{"value": [value]}]
+            # Not the stripped ``value``: blanks at either end are text.
+            params["txt_records"] = [{"value": _txt_list(record.value)}]
         elif rtype == "NS":
             params["ns_records"] = [{"nsdname": value}]
         elif rtype == "SRV":

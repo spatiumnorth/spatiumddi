@@ -83,6 +83,8 @@ Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](
 
 The modal renders a per-driver **in-modal setup guide** for the required credential fields and a **Test** button that does a cheap auth + list-zones probe before save. No cloud driver advertises *online* DNSSEC sign/unsign — cloud DNSSEC is a provider-level zone toggle, not the per-record online signing SpatiumDDI's `dnssec_sign`/`unsign` ops model, so those operations stay gated to BIND9 / PowerDNS (#29 follow-up). Full per-driver internals (credential shapes, capability matrix, per-provider wrinkles) are in [DNS_DRIVERS.md §4A](../drivers/DNS_DRIVERS.md).
 
+**TXT values** are typed as on any other server: without quotation marks for one string (SPF, DMARC, a DKIM key of any length), or as several quoted strings where the record needs them. SpatiumDDI quotes, escapes and cuts them as each provider expects ([DNS_DRIVERS.md §4A.4](../drivers/DNS_DRIVERS.md)).
+
 **Bringing existing zones in.** A cloud account that already hosts zones imports through the DNS importer's cloud source (preview → commit; see [MIGRATION.md](MIGRATION.md)). After that, ongoing drift is reconciled the same way as any other server — the **sync-from-server** path pulls the provider's live zone/record state via the driver's `pull_zones_from_server` / `pull_zone_records` reads.
 
 A **token-only tier** (DigitalOcean / Hetzner / Linode / Vultr, issue #327) ships alongside the four headline providers as agentless first-class drivers with the same import-existing-zones flow.

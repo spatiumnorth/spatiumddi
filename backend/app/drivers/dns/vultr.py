@@ -34,6 +34,7 @@ from app.drivers.dns._cloud_base import (
     normalize_fqdn,
 )
 from app.drivers.dns._rows import HeldRow, RowDNSDriverBase
+from app.drivers.dns._txt import txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Vultr API v2 base. Pinned here (not configurable) — there is no self-hosted
@@ -284,6 +285,9 @@ class VultrDNSDriver(RowDNSDriverBase):
     def _data(rec: RecordData) -> str:
         if rec.record_type.upper() == "SRV":
             return VultrDNSDriver._srv_data(rec)
+        if rec.record_type.upper() == "TXT":
+            # Sent without quotation marks: Vultr puts its own round it (#7076).
+            return txt_value(txt_strings(rec.value))
         if rec.record_type.upper() == "CAA":
             # Vultr keeps the CAA record in its one ``data`` field in zone-file
             # form, ``<flags> <tag> "<value>"`` (#2959). Sources: Vultr's own
