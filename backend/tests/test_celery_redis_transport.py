@@ -344,6 +344,71 @@ def test_task_that_outlives_a_broker_outage_is_settled_afterwards(settle):
         store.close()
 
 
+class _CuttingProxy(_Proxy):
+    """Drops the connection on which a client declares a queue, once. Redis does
+    not get to see that command."""
+
+    cuts = 1
+
+    def _pipe(self, src: socket.socket, dst: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := src.recv(65536):
+                if self.cuts and b"SADD" in data:
+                    self.cuts -= 1
+                    src.shutdown(socket.SHUT_RDWR)
+                    return
+                dst.sendall(data)
+
+
+def _by_a_request(connection: Connection, queue: str) -> None:
+    celery_app.send_task("test.nothing", queue=queue, ignore_result=True, connection=connection)
+
+
+def _by_beat(connection: Connection, queue: str) -> None:
+    from celery.beat import ScheduleEntry, Scheduler
+
+    scheduler = Scheduler(app=celery_app, lazy=True)
+    scheduler.connection = connection
+    options = {"queue": queue}
+    entry = ScheduleEntry("x", "test.nothing", schedule=60, options=options, app=celery_app)
+    scheduler.apply_async(entry, producer=scheduler.producer, advance=False)
+
+
+def _by_a_task_that_retries(connection: Connection, queue: str) -> None:
+    from celery.exceptions import Retry
+
+    import app.tasks.event_outbox  # noqa: F401 — registers the task
+
+    task = celery_app.tasks["app.tasks.event_outbox.process_event_outbox"]
+    task.push_request(id=uuid.uuid4().hex, args=(), kwargs={}, called_directly=False)
+    try:
+        with pytest.raises(Retry):
+            task.retry(countdown=0, queue=queue, connection=connection)
+    finally:
+        task.pop_request()
+
+
+@pytest.mark.parametrize("send", [_by_a_request, _by_beat, _by_a_task_that_retries])
+def test_a_job_is_sent_once_when_redis_drops_the_connection_that_declares_its_queue_7146(send):
+    """kombu connected again for the declaration alone and published on the
+    channel that this had closed: the job was not sent."""
+    url = urlsplit(settings.celery_broker_url)
+    if url.scheme != "redis":
+        pytest.skip("needs a plain Redis broker")
+    queue = f"test-7146-{uuid.uuid4().hex}"
+    store = redis.Redis.from_url(settings.celery_broker_url)
+    proxy = _CuttingProxy(url.hostname, url.port or 6379)
+    try:
+        with celery_app.connection_for_write(f"redis://127.0.0.1:{proxy.port}{url.path}") as c:
+            send(c, queue)
+        assert proxy.cuts == 0
+        assert store.llen(queue) == 1
+    finally:
+        proxy.down()
+        store.delete(queue, f"_kombu.binding.{queue}", f"_kombu.binding_permanent.{queue}")
+        store.close()
+
+
 def _raise_from(filename: str) -> AttributeError:
     code = compile("def f():\n    None.client\n", filename, "exec")
     ns: dict = {}
