@@ -22,6 +22,7 @@ What matters, in order of how badly it breaks trust if it regresses:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import uuid
@@ -30,7 +31,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSServer, DNSServerGroup
@@ -692,6 +693,195 @@ async def test_copilot_does_not_take_a_stopped_scoring_for_an_all_clear(
         assert answer["scored_until"] == new.isoformat()
         assert answer["up_to_date"] is True
         assert "NOT an all-clear" not in answer.get("note", "")
+
+
+# ── hours that were not scored whole (#7148) ──────────────────────────
+#
+# An hour is scored while it runs. When the scoring stops in the middle of
+# one and comes back more than an hour later, the row of that hour holds its
+# first minutes only, and looks like the row of any other hour.
+
+_HOUR = datetime(2026, 12, 29, 10, tzinfo=UTC)
+_CLIENT = "10.0.0.9"
+
+
+async def _rollup(db: AsyncSession, *, at: datetime) -> dict[str, int]:
+    from app.services.dns_threat.aggregate import run_aggregation
+
+    return await run_aggregation(db, now=at)
+
+
+async def _scored(db: AsyncSession, hour: datetime) -> tuple[int, float] | None:
+    """Queries counted and tunnel score of the client's row of one hour."""
+    row = (
+        await db.execute(
+            select(DNSClientWindow.query_count, DNSClientWindow.tunnel_score).where(
+                DNSClientWindow.client_ip == _CLIENT, DNSClientWindow.window_start == hour
+            )
+        )
+    ).one_or_none()
+    return None if row is None else (row[0], row[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("away", [timedelta(minutes=75), timedelta(hours=3), timedelta(hours=20)])
+async def test_the_hour_in_which_the_scoring_stopped_is_scored_whole(
+    db_session: AsyncSession, away: timedelta
+) -> None:
+    from app.services.dns_threat.aggregate import ALERTING_SCORE
+
+    server = (await _make_dns_server(db_session)).id
+    nxt = _HOUR + timedelta(hours=1)
+    stopped = _HOUR + timedelta(minutes=50)
+
+    async def seed(rows: list[tuple], ts: datetime) -> None:
+        await _seed_queries(db_session, server, rows, ts=ts, client=_CLIENT)
+
+    # Ordinary queries, scored. Then nobody scores, and a tunnel begins.
+    await seed(_ordinary_rows(30), _HOUR + timedelta(minutes=5))
+    await _rollup(db_session, at=stopped)
+    assert await _scored(db_session, _HOUR) == (30, 0.0)
+    await seed(_tunnel_rows(300), _HOUR + timedelta(minutes=55))
+    await seed(_tunnel_rows(300), nxt + timedelta(minutes=5))
+
+    await _rollup(db_session, at=stopped + away)
+
+    for hour, queries in ((_HOUR, 330), (nxt, 300)):
+        count, score = await _scored(db_session, hour) or (0, 0.0)
+        assert count == queries, f"{hour:%H:%M} was scored on {count} of its {queries} queries"
+        assert score >= ALERTING_SCORE
+
+
+@pytest.mark.asyncio
+async def test_queries_that_arrive_hours_later_are_scored(db_session: AsyncSession) -> None:
+    """An agent that could not reach the control plane keeps its lines and
+    sends them later, with the times they had."""
+    server = (await _make_dns_server(db_session)).id
+    await _seed_queries(db_session, server, _ordinary_rows(30), ts=_HOUR, client=_CLIENT)
+    for k in range(4):
+        await _rollup(db_session, at=_HOUR + timedelta(hours=k, minutes=15))
+    await _seed_queries(db_session, server, _tunnel_rows(300), ts=_HOUR, client=_CLIENT)
+
+    await _rollup(db_session, at=_HOUR + timedelta(hours=4))
+
+    count, score = await _scored(db_session, _HOUR) or (0, 0.0)
+    assert count == 330
+    assert score > 0
+
+
+@pytest.mark.asyncio
+async def test_a_shorter_log_does_not_take_a_score_away(db_session: AsyncSession) -> None:
+    """The rows outlive the log. An hour that was scored whole stays as it is
+    when the log has only a part of it left."""
+    server = (await _make_dns_server(db_session)).id
+    await _seed_queries(db_session, server, _tunnel_rows(300), ts=_HOUR, client=_CLIENT)
+    await _seed_queries(
+        db_session, server, _ordinary_rows(30), ts=_HOUR + timedelta(minutes=50), client=_CLIENT
+    )
+    await _rollup(db_session, at=_HOUR + timedelta(minutes=55))
+    whole = await _scored(db_session, _HOUR)
+    assert whole is not None and whole[0] == 330 and whole[1] > 0
+
+    await db_session.execute(
+        delete(DNSQueryLogEntry).where(DNSQueryLogEntry.ts < _HOUR + timedelta(minutes=50))
+    )
+    await _rollup(db_session, at=_HOUR + timedelta(hours=5))
+
+    assert await _scored(db_session, _HOUR) == whole
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_network_scores_no_hour_again(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a query in the running hour every run looks back. It must not
+    read an hour again that is scored whole."""
+    from app.services.dns_threat import aggregate
+
+    server = (await _make_dns_server(db_session)).id
+    await _seed_queries(db_session, server, _ordinary_rows(30), ts=_HOUR, client=_CLIENT)
+    await _rollup(db_session, at=_HOUR + timedelta(minutes=15))
+    read: list[datetime] = []
+
+    async def spy(db: AsyncSession, *, window_start: datetime, **kw: Any) -> int:
+        read.append(window_start)
+        return await aggregate_window(db, window_start=window_start, **kw)
+
+    monkeypatch.setattr(aggregate, "aggregate_window", spy)
+    for minutes in (0, 15, 30, 45):
+        await _rollup(db_session, at=_HOUR + timedelta(hours=8, minutes=minutes))
+
+    assert set(read) == {_HOUR + timedelta(hours=7), _HOUR + timedelta(hours=8)}
+    assert len(read) == 8
+
+
+@pytest.mark.asyncio
+async def test_one_hour_that_fails_does_not_hold_up_the_others(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.dns_threat import aggregate
+
+    server = (await _make_dns_server(db_session)).id
+    hours = [_HOUR + timedelta(hours=k) for k in range(5)]
+    for hour in hours:
+        await _seed_queries(db_session, server, _ordinary_rows(30), ts=hour, client=_CLIENT)
+    await db_session.commit()
+    broken = hours[1]
+
+    async def fails(db: AsyncSession, *, window_start: datetime, **kw: Any) -> int:
+        if window_start == broken:
+            raise RuntimeError("made up")
+        return await aggregate_window(db, window_start=window_start, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(aggregate, "aggregate_window", fails)
+        # The task still fails, as it does when any other hour cannot be scored.
+        with pytest.raises(RuntimeError, match="made up"):
+            await _rollup(db_session, at=hours[-1] + timedelta(minutes=5))
+    assert [await _scored(db_session, hour) for hour in hours] == [
+        (30, 0.0),
+        None,
+        (30, 0.0),
+        (30, 0.0),
+        (30, 0.0),
+    ]
+
+    # The first run of the next hour tries it again.
+    await _rollup(db_session, at=hours[-1] + timedelta(hours=1, minutes=5))
+    assert await _scored(db_session, broken) == (30, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_was_cut_short_is_finished_by_the_next(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The running hour is scored last. Until it is, the scores must not look
+    up to date, and the next run has to look back again."""
+    from app.services.dns_threat import aggregate
+
+    server = (await _make_dns_server(db_session)).id
+    hours = [_HOUR + timedelta(hours=k) for k in range(6)]
+    for hour in hours:
+        await _seed_queries(db_session, server, _ordinary_rows(30), ts=hour, client=_CLIENT)
+    await db_session.commit()
+    back = hours[-1] + timedelta(minutes=5)
+
+    async def killed(db: AsyncSession, *, window_start: datetime, **kw: Any) -> int:
+        if window_start == hours[2]:
+            raise asyncio.CancelledError
+        return await aggregate_window(db, window_start=window_start, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(aggregate, "aggregate_window", killed)
+        with pytest.raises(asyncio.CancelledError):
+            await _rollup(db_session, at=back)
+    await db_session.rollback()
+    newest = await aggregate.newest_scored_hour(db_session)
+    assert newest == hours[1]
+    assert not aggregate.is_up_to_date(newest, now=back)
+
+    await _rollup(db_session, at=back + timedelta(minutes=15))
+    assert [await _scored(db_session, hour) for hour in hours] == [(30, 0.0)] * 6
 
 
 # ── DGA detection (issue #699) ────────────────────────────────────────
