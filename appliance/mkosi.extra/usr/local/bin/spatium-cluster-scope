@@ -5,8 +5,10 @@ The appliance forwards packets for the cluster's internal networks (the pod
 and Service CIDRs) only between its own nodes and pods. A packet addressed to
 one of them is dropped unless it comes from this node, from its pods, or from
 another node of the same cluster, or answers a connection one of those opened.
+Nor does it forward a packet out of those networks that did not come from a pod
+here: a pod's address as the source is not enough.
 
-The rule runs in a ``prerouting`` hook at priority ``mangle``: after connection
+The first rule runs in a ``prerouting`` hook at priority ``mangle``: after connection
 tracking, so that a reply is known as one, and ahead of kube-proxy's DNAT, so
 it judges the destination the sender wrote. A Service address whose backend is
 a pod and one whose backend is a host process (which lands in ``input``, not
@@ -14,6 +16,11 @@ a pod and one whose backend is a host process (which lands in ``input``, not
 sends is masqueraded (k3s leaves IPv6 alone by default): the answer then
 arrives addressed to the pod. Addresses of the node itself, its published ports
 and MetalLB addresses are not in those CIDRs and are never matched.
+
+The second runs in ``forward``, after the DNAT, so that a published address is
+known as one. A pod's packet to a machine outside the cluster leaves from the
+node the pod runs on (``cni0``). One that arrives from the network with such a
+source would be masqueraded like a pod's own, and its answers let in to the pod.
 
 It lives in its own table, ``inet spatium_cluster_scope``. /etc/nftables.conf
 replaces only ``inet filter``, so a reload of the appliance firewall leaves
@@ -317,6 +324,18 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
         "    ip daddr @cluster4 fib daddr type != { local, broadcast, multicast } "
         "counter drop\n",
         "    ip6 daddr @cluster6 fib daddr type != { local, multicast } counter drop\n",
+        "  }\n",
+        "  chain forward {\n",
+        "    type filter hook forward priority filter + 10; policy accept;\n",
+    ]
+    out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES if name != "lo"]
+    out += [
+        "    ct direction reply accept\n",
+        "    ct status dnat accept\n",
+        # Also with the address of another node's pod: that node sends its
+        # pods' packets out itself, never by way of this one.
+        "    ip saddr @cluster4 ip daddr != @cluster4 counter drop\n",
+        "    ip6 saddr @cluster6 ip6 daddr != @cluster6 counter drop\n",
         "  }\n",
         "}\n",
     ]

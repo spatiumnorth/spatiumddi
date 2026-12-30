@@ -273,7 +273,9 @@ Appliance:
 
 - **The appliance forwards packets for the cluster's internal networks only
   between its own nodes and pods.** A machine elsewhere that routes the pod
-  or Service CIDRs by way of an appliance no longer reaches them. Published
+  or Service CIDRs by way of an appliance no longer reaches them, and a packet
+  that arrives from outside with one of their addresses as its source is not
+  forwarded. Published
   addresses and ports (the Web UI, DNS, DHCP, NodePorts, hostPorts and
   MetalLB addresses) work as before. If you added such a route on purpose,
   use one of those instead; see "Pod and Service networks" in the appliance
