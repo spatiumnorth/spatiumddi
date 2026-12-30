@@ -621,7 +621,7 @@ Key config fields:
 | `port` | 636 (SSL) / 389 | |
 | `backup_hosts` | `[]` | List of `"host"` or `"host:port"` entries. Bracketed IPv6 (`[::1]:389`) allowed. |
 | `use_ssl` | `true` | `ldaps://` on port 636. |
-| `start_tls` | `false` | Upgrade a plain connection after bind. |
+| `start_tls` | `false` | Upgrade a plain connection to TLS before the bind; no password is sent unless that succeeds. Ignored with `use_ssl`. |
 | `bind_dn` | — | Service account DN. |
 | `user_base_dn` | — | Search base for user lookups. |
 | `user_filter` | `(&(objectClass=user)(sAMAccountName={username}))` | Must contain `{username}`. |
