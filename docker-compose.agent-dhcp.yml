@@ -19,6 +19,9 @@ name: spatiumddi-agent-dhcp
 #   # Use the frontend URL (e.g. http://host:8077) or your reverse proxy,
 #   # never :8000: the Compose API listens on 127.0.0.1 only.
 #   export SPATIUM_AGENT_KEY=$(openssl rand -hex 32)
+#   # This agent's server name. Every DHCP machine needs its own: a second
+#   # one under a name in use is refused while the first one runs.
+#   export DHCP_HOSTNAME=dhcp-kea-edge1
 #
 #   # Register the key on the control plane first (Settings → Agent
 #   # Keys) so the agent can bootstrap.

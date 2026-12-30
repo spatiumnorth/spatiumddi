@@ -2082,7 +2082,20 @@ registration, and the control plane applies the DNS agent's rules
    default-on `dhcp_agent_duplicate_instance` alert ("Two DHCP agents on one
    server"). All clear 10 minutes after the extra agent stops.
 
-Kea HA pairs are not affected: each peer has its own `agent_id`. An agent
+**A second machine under a name already in use
+([#7220](https://github.com/spatiumnorth/spatiumddi/issues/7220)).** It has
+its own `agent_id` and reaches the server by name. While the server's own
+agent was heard from (heartbeat or config poll) within the last minute, the
+registration is answered with the same `409`: nothing on the server changes,
+no token is issued, and the same chip and alert follow. A replaced machine, a
+lost state directory or a re-made container has a new identity too, and is let
+in by itself once the old agent has been silent for a minute (its next retry,
+so up to about 90 seconds). With `DHCP_REQUIRE_AGENT_APPROVAL=true` a new
+identity waits for approval instead, as before. Give every machine its own
+server name (`DHCP_HOSTNAME` in `docker-compose.agent-dhcp.yml`).
+
+Kea HA pairs are not affected: each peer has its own `agent_id` and its own
+server name. An agent
 older than #3143 sends no process id and registers and polls exactly as
 before. To fix a duplicate, stop the extra agent, or clear its state
 directory so it registers as a server of its own.
