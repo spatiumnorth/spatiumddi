@@ -118,6 +118,7 @@ import {
   formatApiError,
   formatDialogError,
 } from "@/lib/api";
+import { breakLongWords } from "@/lib/longWords";
 import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   NEEDS_SUPERADMIN,
@@ -7948,7 +7949,12 @@ export function SubnetDetail({
                                   <CopyButton text={addr.address} />
                                 </span>
                               </td>
-                              <td className="px-4 py-2">
+                              <td
+                                className={cn(
+                                  "px-4 py-2",
+                                  breakLongWords(addr.fqdn ?? addr.hostname),
+                                )}
+                              >
                                 <span className="inline-flex items-center gap-1.5">
                                   <InlineEditableText
                                     value={addr.hostname ?? ""}
@@ -8037,7 +8043,12 @@ export function SubnetDetail({
                                   </span>
                                 )}
                               </td>
-                              <td className="px-4 py-2 text-muted-foreground">
+                              <td
+                                className={cn(
+                                  "px-4 py-2 text-muted-foreground",
+                                  breakLongWords(addr.description),
+                                )}
+                              >
                                 <InlineEditableText
                                   value={addr.description ?? ""}
                                   placeholder="description"
@@ -8050,7 +8061,20 @@ export function SubnetDetail({
                                   }
                                   display={
                                     addr.description ? (
-                                      <>{addr.description}</>
+                                      // On the text, not the editing
+                                      // wrapper: a reader gets it bare.
+                                      <span
+                                        className={
+                                          breakLongWords(addr.description) &&
+                                          "line-clamp-2"
+                                        }
+                                        title={
+                                          breakLongWords(addr.description) &&
+                                          addr.description
+                                        }
+                                      >
+                                        {addr.description}
+                                      </span>
                                     ) : (
                                       <span className="text-muted-foreground/40">
                                         —
@@ -10210,7 +10234,9 @@ function EditSubnetModalForm({
             onChange={setVlanRefId}
             current={subnet.vlan}
           />
-          {subnet.vlan_id != null && !vlanRefId && (
+          {/* Only a tag that never came from a VLAN outlives the save:
+              clearing a stored VLAN takes its tag along (#6763). */}
+          {subnet.vlan_id != null && !subnet.vlan_ref_id && !vlanRefId && (
             <p className="text-[11px] text-muted-foreground italic">
               Current VLAN tag: {subnet.vlan_id} (unassigned — create a Router /
               VLAN to manage).
@@ -12442,9 +12468,18 @@ export function AddressSetsSubnetPanel({ subnet }: { subnet: Subnet }) {
                     className="border-b last:border-0 hover:bg-muted/20"
                   >
                     <td className="px-4 py-2">
-                      <div className="font-medium">{s.name}</div>
+                      <div
+                        className={cn("font-medium", breakLongWords(s.name))}
+                      >
+                        {s.name}
+                      </div>
                       {s.description && (
-                        <div className="text-xs text-muted-foreground">
+                        <div
+                          className={cn(
+                            "text-xs text-muted-foreground",
+                            breakLongWords(s.description),
+                          )}
+                        >
                           {s.description}
                         </div>
                       )}
@@ -13107,6 +13142,7 @@ export function BulkEditAddressesModal({
           {editStatus && (
             <select
               className={inputCls}
+              aria-label="New status"
               value={status}
               onChange={(e) => setStatus(e.target.value)}
             >
@@ -13143,6 +13179,7 @@ export function BulkEditAddressesModal({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Replace description with…"
+              aria-label="New description"
             />
           )}
         </div>
@@ -13159,6 +13196,7 @@ export function BulkEditAddressesModal({
           {editRole && (
             <select
               className={inputCls}
+              aria-label="New role"
               value={role}
               onChange={(e) => setRole(e.target.value)}
             >
@@ -13206,6 +13244,7 @@ export function BulkEditAddressesModal({
               <input
                 type="datetime-local"
                 className={inputCls}
+                aria-label="New reserved until"
                 value={reservedUntil}
                 onChange={(e) => setReservedUntil(e.target.value)}
               />
@@ -13233,6 +13272,7 @@ export function BulkEditAddressesModal({
               <div className="space-y-1">
                 <select
                   className={inputCls}
+                  aria-label="New DNS zone"
                   value={dnsZoneId}
                   // Not choosable until the re-read answers: a pick made
                   // from the cached list could name a zone it drops (#3368).

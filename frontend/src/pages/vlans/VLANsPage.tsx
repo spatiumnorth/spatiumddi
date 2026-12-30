@@ -26,6 +26,7 @@ import {
 } from "@/lib/api";
 import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import { copyToClipboard } from "@/lib/clipboard";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 
 /** Small pill rendering for ``Subnet.subnet_role`` (issue #112 phase
@@ -622,8 +623,15 @@ function VLANRow({ vlan, onClick }: { vlan: VLAN; onClick: () => void }) {
           className="border-t cursor-pointer hover:bg-muted/40"
         >
           <td className="px-3 py-1.5 font-mono">{vlan.vlan_id}</td>
-          <td className="px-3 py-1.5">{vlan.name}</td>
-          <td className="px-3 py-1.5 text-muted-foreground">
+          <td className={cn("px-3 py-1.5", breakLongWords(vlan.name))}>
+            {vlan.name}
+          </td>
+          <td
+            className={cn(
+              "px-3 py-1.5 text-muted-foreground",
+              breakLongWords(vlan.description),
+            )}
+          >
             {vlan.description || "—"}
           </td>
           <td className="px-3 py-1.5 text-right">{subnets.length}</td>
@@ -768,7 +776,9 @@ function VLANDetail({
               {subnets.map((s: Subnet) => (
                 <tr key={s.id} className="border-t">
                   <td className="px-3 py-1.5 font-mono">{s.network}</td>
-                  <td className="px-3 py-1.5">{s.name || "—"}</td>
+                  <td className={cn("px-3 py-1.5", breakLongWords(s.name))}>
+                    {s.name || "—"}
+                  </td>
                   <td className="px-3 py-1.5">
                     <SubnetRoleChip role={s.subnet_role ?? null} />
                   </td>

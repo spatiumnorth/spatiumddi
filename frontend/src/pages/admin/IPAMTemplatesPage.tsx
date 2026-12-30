@@ -13,6 +13,8 @@ import {
   type IPAMTemplateUpdate,
   formatApiError,
 } from "@/lib/api";
+import { breakLongWords } from "@/lib/longWords";
+import { cn } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { parseTtlInput } from "@/lib/dnsNames";
 import {
@@ -1005,9 +1007,21 @@ export function IPAMTemplatesPage() {
               {visible.map((t) => (
                 <tr key={t.id} className="border-b last:border-b-0">
                   <td className="px-3 py-2 align-top">
-                    <div className="font-medium break-words">{t.name}</div>
+                    <div
+                      className={cn(
+                        "font-medium break-words",
+                        breakLongWords(t.name),
+                      )}
+                    >
+                      {t.name}
+                    </div>
                     {t.description && (
-                      <div className="text-xs text-muted-foreground break-words">
+                      <div
+                        className={cn(
+                          "text-xs text-muted-foreground break-words",
+                          breakLongWords(t.description),
+                        )}
+                      >
                         {t.description}
                       </div>
                     )}
@@ -1016,12 +1030,22 @@ export function IPAMTemplatesPage() {
                     {APPLIES_TO_LABEL[t.applies_to]}
                   </td>
                   {dnsOn && (
-                    <td className="px-3 py-2 text-xs break-words">
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-xs break-words",
+                        breakLongWords(groupName(t.dns_group_id, dnsGroupsQ)),
+                      )}
+                    >
                       {groupName(t.dns_group_id, dnsGroupsQ)}
                     </td>
                   )}
                   {dhcpOn && (
-                    <td className="px-3 py-2 text-xs break-words">
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-xs break-words",
+                        breakLongWords(groupName(t.dhcp_group_id, dhcpGroupsQ)),
+                      )}
+                    >
                       {groupName(t.dhcp_group_id, dhcpGroupsQ)}
                     </td>
                   )}
