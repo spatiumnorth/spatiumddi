@@ -826,6 +826,12 @@ Access-Request — a `Reject` for the bogus credentials still proves the
 server is reachable and the shared secret is correct (the MAC would not
 validate otherwise).
 
+A SAML provider with no IdP metadata URL is checked from the fields, and the
+answer names the ACS URL and entity ID that sign-in will use: built on the
+**External URL**, or on the address of the request when that is blank, as the
+SP metadata is. A provider that is not saved yet has no id, so no ACS URL is
+named for it, and an entity ID only when one was typed.
+
 ## Provider priority
 
 When a password-grant login arrives at `/auth/login`:

@@ -16,13 +16,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
+from app.api.v1.auth.router import _app_base_url
 from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
 from app.core.auth.number_config import number_field_errors
@@ -42,7 +43,6 @@ from app.models.auth_provider import (
     AuthGroupMapping,
     AuthProvider,
 )
-from app.models.settings import PlatformSettings
 from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.provider_sign_in import (
     SIGN_IN_ORDER,
@@ -675,6 +675,7 @@ async def _run_probe(
     body_username: str | None,
     body_password: str | None,
     db: DB,
+    request: Request,
 ) -> dict[str, Any]:
     """Dispatch a test probe for an in-memory or persisted provider. Returns
     the raw ``{ok, message, details}`` dict from the per-type probe."""
@@ -692,11 +693,11 @@ async def _run_probe(
         except TimeoutError:
             return {"ok": False, "message": "OIDC discovery probe timed out", "details": {}}
     if provider.type == "saml":
-        settings_row = await db.get(PlatformSettings, 1)
-        base_url = (settings_row.app_base_url if settings_row else "").rstrip("/")
+        # The address sign-in and /metadata use (#6772).
+        base_url = await _app_base_url(db, request)
         try:
             return await asyncio.wait_for(
-                saml_probe_metadata(provider, base_url or "http://localhost"),
+                saml_probe_metadata(provider, base_url),
                 timeout=15,
             )
         except TimeoutError:
@@ -726,6 +727,7 @@ async def _run_probe(
 @router.post("/test", response_model=TestConnectionResponse)
 async def test_unsaved_provider(
     body: TestUnsavedRequest,
+    request: Request,
     db: DB,
     user: SuperAdmin,
 ) -> TestConnectionResponse:
@@ -744,7 +746,7 @@ async def test_unsaved_provider(
         auto_create_users=False,
         auto_update_users=False,
     )
-    report = await _run_probe(transient, body.username, body.password, db)
+    report = await _run_probe(transient, body.username, body.password, db, request)
     return TestConnectionResponse(
         ok=bool(report.get("ok", False)),
         message=str(report.get("message", "")),
@@ -756,11 +758,12 @@ async def test_unsaved_provider(
 async def test_provider(
     provider_id: uuid.UUID,
     body: TestConnectionRequest,
+    request: Request,
     db: DB,
     user: SuperAdmin,
 ) -> TestConnectionResponse:
     provider = await _get_provider_or_404(db, provider_id)
-    report = await _run_probe(provider, body.username, body.password, db)
+    report = await _run_probe(provider, body.username, body.password, db, request)
 
     db.add(
         AuditLog(
