@@ -40,6 +40,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
@@ -53,6 +54,24 @@ router = APIRouter(
 )
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_api_server_url(v: str) -> str:
+    v = v.strip().rstrip("/")
+    if not (v.startswith("https://") or v.startswith("http://")):
+        raise ValueError("api_server_url must start with http(s)://")
+    return v
+
+
+def _clean_cidr_or_empty(v: str) -> str:
+    v = v.strip()
+    if not v:
+        return v
+    try:
+        ipaddress.ip_network(v, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"invalid CIDR: {exc}") from exc
+    return v
 
 
 class ClusterBase(BaseModel):
@@ -71,22 +90,12 @@ class ClusterBase(BaseModel):
     @field_validator("api_server_url")
     @classmethod
     def _must_be_https(cls, v: str) -> str:
-        v = v.strip().rstrip("/")
-        if not (v.startswith("https://") or v.startswith("http://")):
-            raise ValueError("api_server_url must start with http(s)://")
-        return v
+        return _clean_api_server_url(v)
 
     @field_validator("pod_cidr", "service_cidr")
     @classmethod
     def _valid_cidr_or_empty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            return v
-        try:
-            ipaddress.ip_network(v, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"invalid CIDR: {exc}") from exc
-        return v
+        return _clean_cidr_or_empty(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -123,6 +132,18 @@ class ClusterUpdate(BaseModel):
     service_cidr: str | None = None
     sync_interval_seconds: int | None = None
     mirror_pods: bool | None = None
+
+    _no_null = no_null_required(KubernetesCluster)
+
+    @field_validator("api_server_url")
+    @classmethod
+    def _must_be_https_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_api_server_url(v)
+
+    @field_validator("pod_cidr", "service_cidr")
+    @classmethod
+    def _valid_cidr_or_empty_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_cidr_or_empty(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -736,7 +757,11 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )
@@ -802,7 +827,11 @@ async def detect_cidrs(body: DetectCIDRsRequest, db: DB, _: SuperAdmin) -> Detec
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )

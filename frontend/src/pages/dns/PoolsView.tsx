@@ -523,7 +523,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
   const [hcMethod, setHcMethod] = useState(pool?.hc_method ?? "GET");
   const [hcVerifyTls, setHcVerifyTls] = useState(pool?.hc_verify_tls ?? false);
   const [hcCodes, setHcCodes] = useState<string>(
-    (pool?.hc_expected_status_codes ?? [200]).join(","),
+    (pool?.hc_expected_status_codes ?? DEFAULT_HC_STATUS_CODES).join(","),
   );
   const [hcInterval, setHcInterval] = useState(
     String(pool?.hc_interval_seconds ?? 30),
@@ -575,7 +575,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
         hc_method: hcMethod,
         ...poolHealthCheckFields({ hcType, hcPort, hcVerifyTls }, editing),
         hc_expected_status_codes:
-          codes.length > 0 ? codes : [200, 201, 202, 204, 301, 302, 304],
+          codes.length > 0 ? codes : DEFAULT_HC_STATUS_CODES,
         hc_interval_seconds: Number(hcInterval.trim()),
         hc_timeout_seconds: Number(hcTimeout.trim()),
         hc_unhealthy_threshold: hcUnhealthy,
@@ -1234,6 +1234,11 @@ export function ConfirmDelete({
 }
 
 // ── Local UI helpers (kept inline to avoid expanding the shared bundle) ──
+
+// The API's own default for a pool that names no codes (PoolWrite /
+// DNSPool.hc_expected_status_codes). A new pool's box opens holding it, so what
+// the dialog shows is what Save stores (#5951).
+const DEFAULT_HC_STATUS_CODES = [200, 201, 202, 204, 301, 302, 304];
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";

@@ -1106,9 +1106,11 @@ async def scope_drift_refusal(
     The queue's per-row ``can_approve`` asks only who the approver is, so a row
     whose preview no longer matches what was queued read as approvable on every
     reload and for every other approver until a press was refused. This re-runs
-    the preview and applies step 5b's rule (gate rows only, an idempotent or
-    unsuccessful preview is not drift), so the list can say so. Read-only; any
-    failure of the preview answers ``None`` and leaves the press to decide.
+    the preview and applies step 5b's rule (gate rows only, an idempotent
+    preview is not drift), so the list can say so. A preview that refuses (the
+    target is gone, #5657) answers its own detail, as the press would end the
+    request ``failed`` with it. Read-only; a preview that raises answers
+    ``None`` and leaves the press to decide.
     """
     from app.services.ai import operations  # noqa: PLC0415
 
@@ -1122,7 +1124,15 @@ async def scope_drift_refusal(
         preview = await op.preview(db, approver, args)
     except Exception:  # noqa: BLE001 — the press answers a failing preview itself
         return None
-    if not preview.ok or preview.idempotent or preview.preview_text == cr.preview_text:
+    if not preview.ok:
+        # The target is gone (or the op can no longer be done as queued): the
+        # press would end the request ``failed`` (step 5), so say so up front
+        # (#5657). A preview forbidden only for THIS approver is not about the
+        # row, and stays the press's to answer.
+        if preview.forbidden_detail is not None:
+            return None
+        return DecisionConflict(preview.detail or "The operation can no longer be applied.")
+    if preview.idempotent or preview.preview_text == cr.preview_text:
         return None
     return DecisionConflict(SCOPE_CHANGED_MESSAGE)
 

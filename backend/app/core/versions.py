@@ -206,3 +206,22 @@ def is_installed_target(installed: str | None, target: str | None) -> bool:
         return True
     night = nightly_build_date(installed)
     return night is not None and night == _nightly_day_target(target)
+
+
+def update_offered(latest: str | None, running: str | None) -> bool:
+    """True when ``latest`` is a release strictly newer than ``running``.
+
+    ``latest`` must name a release, or there is nothing to offer. A
+    ``running`` build that is not a release is treated as outdated unless it
+    is a nightly known to include ``latest``: the local-build fallback should
+    surface the update pill so the operator knows a tagged release is out.
+    A leading ``v`` on either side is ignored.
+    """
+    latest_release = parse_release((latest or "").strip().lstrip("v"))
+    if latest_release is None:
+        return False
+    run = (running or "").strip().lstrip("v")
+    running_release = parse_release(run)
+    if running_release is not None:
+        return latest_release > running_release
+    return includes_release(run, (latest or "").strip().lstrip("v")) is not True

@@ -1,6 +1,7 @@
 """DISCOVER-rate readings from the DHCP agent's DISCOVER watch (#4737).
 
-The agent (opt-in, ``DHCP_DISCOVER_WATCH_ENABLED=1``) counts DHCPDISCOVERs per
+The agent (started by the control plane while an enabled ``dhcp_discover_flood``
+rule exists, #5704; ``DHCP_DISCOVER_WATCH_ENABLED`` overrides) counts DHCPDISCOVERs per
 client MAC and per relay in a fixed window and posts the sources above a floor
 to ``POST /dhcp/agents/discover-rates``. This module stores the latest reading
 per source (:func:`record_rates`), resolves each to the scope it would drain
@@ -25,9 +26,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.alerts import AlertRule
 from app.models.dhcp import DHCPDiscoverRate, DHCPPool, DHCPScope, DHCPServer
 from app.models.ipam import Subnet
 from app.services.dhcp.normalize import norm_mac
+
+#: The rule type whose existence turns the agents' DISCOVER watch on.
+FLOOD_RULE_TYPE = "dhcp_discover_flood"
 
 KIND_MAC = "mac"
 KIND_RELAY = "relay"
@@ -157,8 +162,19 @@ class Reading:
         return self.rate.discovers * 60.0 / max(1, self.rate.window_seconds)
 
 
+def _same_addr(raw: object, addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    try:
+        return ipaddress.ip_address(str(raw).strip()) == addr
+    except ValueError:
+        return False
+
+
 async def resolve_scope(db: AsyncSession, server: DHCPServer, giaddr: str | None) -> ScopeMatch:
-    """The scope of ``server``'s group whose subnet holds ``giaddr``.
+    """The scope of ``server``'s group that serves ``giaddr``.
+
+    A scope that lists the address in its relay agents (``relay_addresses``,
+    which Kea serves by) wins over one whose subnet merely holds it; that
+    list is how a relay outside the subnet's network reaches the scope.
 
     Trashed rows are looked at on purpose (``include_deleted``): a relay that
     falls only inside a scope in the Trash must come back ``inert``, not
@@ -183,16 +199,21 @@ async def resolve_scope(db: AsyncSession, server: DHCPServer, giaddr: str | None
     ).all()
     best: tuple[int, DHCPScope, Subnet] | None = None
     for scope, subnet in rows:
-        try:
-            net = ipaddress.ip_network(str(subnet.network), strict=False)
-        except ValueError:
-            continue
-        if addr.version != net.version or addr not in net:
-            continue
-        # A live scope beats a trashed one over the same range; then the more
+        listed = any(_same_addr(r, addr) for r in scope.relay_addresses or [])
+        prefixlen = 0
+        if not listed:
+            try:
+                net = ipaddress.ip_network(str(subnet.network), strict=False)
+            except ValueError:
+                continue
+            if addr.version != net.version or addr not in net:
+                continue
+            prefixlen = net.prefixlen
+        # A live scope beats a trashed one over the same range; a scope that
+        # lists the relay beats one that only contains it; then the more
         # specific network wins.
         live = scope.deleted_at is None and subnet.deleted_at is None
-        key = (1 if live else 0) * 1000 + net.prefixlen
+        key = ((1 if live else 0) * 2 + (1 if listed else 0)) * 1000 + prefixlen
         if best is None or key > best[0]:
             best = (key, scope, subnet)
     if best is None:
@@ -261,4 +282,59 @@ def source_dict(reading: Reading) -> dict[str, Any]:
         "window_end": rate.window_end,
         "subnet": str(reading.match.subnet.network) if reading.match.subnet else None,
         "scope_name": reading.match.scope.name if reading.match.scope else None,
+    }
+
+
+async def watch_wanted(db: AsyncSession) -> bool:
+    """True while an enabled ``dhcp_discover_flood`` rule exists (#5704).
+
+    The rule has no server or group scope, so it applies to every Kea agent;
+    the ConfigBundle carries this to each one as ``discover_watch``.
+    """
+    return bool(
+        await db.scalar(
+            select(AlertRule.id)
+            .where(AlertRule.rule_type == FLOOD_RULE_TYPE, AlertRule.enabled.is_(True))
+            .limit(1)
+        )
+    )
+
+
+async def watch_status(db: AsyncSession) -> dict[str, Any]:
+    """Is any Kea agent counting DISCOVERs? For the rule's row and the MCP tool.
+
+    ``warning`` is set only when nothing is: the rule is then enabled (or about
+    to be) with no data source behind it. An agent that never reported
+    (``discover_watch_state`` NULL) is not counted as running.
+    """
+    servers = (await db.execute(select(DHCPServer))).scalars().all()
+    kea = [s for s in servers if s.driver == "kea"]
+    agentless = [s for s in servers if s.driver != "kea"]
+    running = [s.name for s in kea if s.discover_watch_state == "running"]
+    failed = [s.name for s in kea if s.discover_watch_state == "failed"]
+    warning: str | None = None
+    if not running:
+        if not kea:
+            warning = (
+                "No Kea DHCP agent is registered, so nothing counts DISCOVERs. "
+                "Windows DHCP servers cannot be watched."
+            )
+        else:
+            warning = (
+                "No Kea DHCP agent reports its DISCOVER watch running, so this rule "
+                "has nothing to fire on. The control plane starts the watch while the "
+                "rule is enabled; check that the agent is up to date and sees the "
+                "DHCP traffic (CAP_NET_RAW), and that DHCP_DISCOVER_WATCH_ENABLED is "
+                "not set to 0 on it."
+            )
+            if failed:
+                warning += " Could not start on: " + ", ".join(sorted(failed)) + "."
+        if agentless:
+            warning += " Windows DHCP servers cannot be watched."
+    return {
+        "running_servers": sorted(running),
+        "failed_servers": sorted(failed),
+        "kea_servers": len(kea),
+        "agentless_servers": len(agentless),
+        "warning": warning,
     }

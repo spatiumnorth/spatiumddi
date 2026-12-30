@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
@@ -107,6 +107,19 @@ class TargetCreate(TargetBase):
     password: str = Field(min_length=1)
 
 
+_NOT_NULLABLE = (
+    "name",
+    "vendor",
+    "base_url",
+    "api_version",
+    "username",
+    "enabled",
+    "verify_tls",
+    "sync_interval_seconds",
+    "page_size",
+)
+
+
 class TargetUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = None
@@ -123,6 +136,17 @@ class TargetUpdate(BaseModel):
     dns_view: str | None = None
     sync_interval_seconds: int | None = None
     page_size: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_null_required(cls, data: Any) -> Any:
+        # Omit a field to keep it; an explicit null on one that cannot be
+        # cleared is a 422, not a 500 in the handler (#5803).
+        if isinstance(data, dict):
+            bad = sorted(k for k in _NOT_NULLABLE if k in data and data[k] is None)
+            if bad:
+                raise ValueError(f"{', '.join(bad)} cannot be null; omit the field to keep it")
+        return data
 
     @field_validator("base_url")
     @classmethod
@@ -390,7 +414,12 @@ async def update_target(
         raise HTTPException(status_code=409, detail="A mirror target with that name exists")
     require_secret_with_destination_change(
         t,
-        changes,
+        # An explicit null clears the CA bundle (below).
+        (
+            {**changes, "ca_bundle_pem": changes["ca_bundle_pem"] or ""}
+            if "ca_bundle_pem" in changes
+            else changes
+        ),
         destination=["base_url", "username"],
         secrets={"password": t.password_encrypted},
         blank_keeps=("password",),
@@ -467,7 +496,13 @@ async def test_connection(
         stored = await _get(db, body.target_id)
         require_secret_for_changed_connection(
             stored,
-            {"base_url": body.base_url, "username": body.username, "password": body.password},
+            {
+                "base_url": body.base_url,
+                "username": body.username,
+                "password": body.password,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("base_url", "username"),
             secrets={"password": stored.password_encrypted},
         )

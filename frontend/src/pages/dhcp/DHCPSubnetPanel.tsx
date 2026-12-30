@@ -65,10 +65,16 @@ function SuggestRangeModal({
       <CreatePoolModal
         pool={extend ? pool : undefined}
         scope={scope}
-        prefill={{
-          start_ip: extend ? picked.resulting_start! : picked.start_ip,
-          end_ip: extend ? picked.resulting_end! : picked.end_ip,
-        }}
+        // Extending moves one end only (#5689): the other end is left to the
+        // pool Edit Pool reads at open, since the suggestion's copy of it is
+        // as old as the suggestion.
+        prefill={
+          !extend
+            ? { start_ip: picked.start_ip, end_ip: picked.end_ip }
+            : picked.kind === "extends_after"
+              ? { end_ip: picked.resulting_end! }
+              : { start_ip: picked.resulting_start! }
+        }
         onClose={onClose}
       />
     );
@@ -154,6 +160,10 @@ function PoolRow({ pool, scope }: { pool: DHCPPool; scope: DHCPScope }) {
             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
             title="Suggest a range to extend or add to this pool"
             aria-label="Suggest a range"
+            {...permissionGate(
+              perms.can("write", "dhcp_pool"),
+              NEEDS_POOL_WRITE,
+            )}
           >
             <Lightbulb className="h-3.5 w-3.5" />
           </button>

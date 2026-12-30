@@ -28,7 +28,7 @@ from pydantic import BaseModel
 from app.api.deps import DB, OptionalUser
 from app.config import settings
 from app.core.exc_text import check_error_kind
-from app.core.versions import canonical_version
+from app.core.versions import canonical_version, update_offered
 from app.models.settings import PlatformSettings
 
 router = APIRouter(tags=["version"])
@@ -157,7 +157,10 @@ async def get_version(db: DB, current_user: OptionalUser) -> VersionResponse:
         restricted=False,
         version=running,
         latest_version=ps.latest_version,
-        update_available=ps.update_available,
+        # Worked out now, against the version this process runs (#5719): the
+        # stored column is whatever the worker that ran the check was running,
+        # which after a slot upgrade or rollback can be the other version.
+        update_available=update_offered(ps.latest_version, running),
         latest_release_url=ps.latest_release_url,
         latest_checked_at=ps.latest_checked_at,
         release_check_enabled=ps.github_release_check_enabled,

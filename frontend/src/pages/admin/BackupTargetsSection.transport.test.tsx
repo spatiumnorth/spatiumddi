@@ -51,15 +51,26 @@ const KINDS: BackupTargetKind[] = [
       f("verify_tls", "Verify TLS certificate"),
     ],
   },
+  {
+    kind: "scp",
+    label: "SCP",
+    inherently_write_only: false,
+    config_fields: [
+      f("host", "Host"),
+      f("password", "Password", true),
+      f("host_key_check", "Host key checking"),
+      f("known_hosts", "Known hosts"),
+    ],
+  },
 ];
 
-async function openEdit(config: Record<string, unknown>) {
+async function openEdit(config: Record<string, unknown>, kind = "ftp") {
   list.mockResolvedValue([
     {
       id: "t-1",
       name: "ftp1",
       description: "",
-      kind: "ftp",
+      kind,
       enabled: true,
       config: { host: "h", password: "<set>", ...config },
       passphrase_set: true,
@@ -78,7 +89,7 @@ async function openEdit(config: Record<string, unknown>) {
     </QueryClientProvider>,
   );
   fireEvent.click(await screen.findByTitle("Edit"));
-  await screen.findByText("Transport mode");
+  await screen.findByText(kind === "ftp" ? "Transport mode" : "Known hosts");
   return container;
 }
 
@@ -122,5 +133,38 @@ describe("Edit asks for the stored credential on a weaker transport", () => {
     });
     expect(input(c, "Password").placeholder).not.toMatch(/re-enter/);
     expect(save()).toHaveProperty("disabled", false);
+  });
+
+  it("replaced host keys alone are named as such, not as a weaker transport", async () => {
+    const c = await openEdit(
+      { host_key_check: "known_hosts", known_hosts: "h ssh-ed25519 AAAA" },
+      "scp",
+    );
+    fireEvent.change(input(c, "Known hosts"), {
+      target: { value: "h ssh-ed25519 BBBB" },
+    });
+    expect(input(c, "Password").placeholder).toBe(
+      "re-enter for the changed host keys",
+    );
+    expect(screen.getByText(/trusted host keys/)).toBeTruthy();
+    expect(screen.queryByText(/less protected transport/)).toBeNull();
+    expect(save()).toHaveProperty("disabled", true);
+  });
+
+  it("host keys changed together with a weaker transport keep the weaker wording", async () => {
+    const c = await openEdit(
+      { host_key_check: "known_hosts", known_hosts: "h ssh-ed25519 AAAA" },
+      "scp",
+    );
+    fireEvent.change(input(c, "Known hosts"), {
+      target: { value: "h ssh-ed25519 BBBB" },
+    });
+    fireEvent.change(input(c, "Host key checking"), {
+      target: { value: "insecure_skip" },
+    });
+    expect(input(c, "Password").placeholder).toBe(
+      "re-enter for the changed transport",
+    );
+    expect(screen.getByText(/less protected transport/)).toBeTruthy();
   });
 });

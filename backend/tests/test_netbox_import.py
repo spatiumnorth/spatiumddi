@@ -36,8 +36,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.ipam import IPAddress, IPSpace, Subnet
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ownership import Customer, Site
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.netbox_import import commit as nb_commit
@@ -756,3 +757,66 @@ async def test_commit_does_not_attach_to_trashed_customer_3192(
     vrf_a = (await db_session.execute(select(VRF).where(VRF.name == "cust-a"))).scalar_one()
     assert vrf_a.customer_id is not None
     assert vrf_a.customer_id != trashed.id
+
+
+# =========================================================================== #
+# A tenant's space is never picked by its name (#4263).
+# =========================================================================== #
+
+
+async def _tenant_space(db: AsyncSession, name: str) -> IPSpace:
+    tenant = Tenant(name="Customer North")
+    db.add(tenant)
+    await db.flush()
+    space = IPSpace(name=name, tenant_id=tenant.id)
+    db.add(space)
+    await db.flush()
+    return space
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_install_space", [False, True])
+async def test_import_by_name_leaves_a_tenant_space_alone(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, has_install_space: bool
+) -> None:
+    _patch_client(monkeypatch, _FIXTURE)
+    actor = await _make_admin(db_session)
+    theirs = await _tenant_space(db_session, "cust-a")
+    ours: IPSpace | None = None
+    if has_install_space:
+        ours = IPSpace(name="cust-a")
+        db_session.add(ours)
+    await db_session.commit()
+
+    preview = await _run_preview(db_session, space_strategy="per_vrf")
+    flagged = {c.existing_id for c in preview.conflicts if c.kind == "ip_space"}
+    assert flagged == ({str(ours.id)} if ours else set())
+    # The preview says the tenant's space of that name is not the one used.
+    assert any("'Customer North'" in w and "'cust-a'" in w for w in preview.warnings)
+
+    result = await _preview_then_commit(db_session, actor)
+    assert result.total_failed == 0, [e.error for e in result.entities if e.error]
+
+    spaces = (
+        (await db_session.execute(select(IPSpace).where(IPSpace.name == "cust-a"))).scalars().all()
+    )
+    target = next(s for s in spaces if s.tenant_id is None)
+    assert len(spaces) == 2
+    assert ours is None or target.id == ours.id
+    for model in (Subnet, IPBlock):
+        rows = (await db_session.execute(select(model.space_id))).scalars().all()
+        assert theirs.id not in rows
+        assert target.id in rows
+
+
+@pytest.mark.asyncio
+async def test_preview_names_the_tenant_of_a_single_target_space(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_client(monkeypatch, _FIXTURE)
+    theirs = await _tenant_space(db_session, "cust-a")
+    await db_session.commit()
+
+    preview = await _run_preview(db_session, space_strategy="single", target_space_id=theirs.id)
+
+    assert any("'Customer North'" in w for w in preview.warnings)

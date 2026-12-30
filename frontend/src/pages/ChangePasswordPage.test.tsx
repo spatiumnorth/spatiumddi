@@ -241,3 +241,16 @@ describe("a refused change is announced (#4970)", () => {
     expect(alert.textContent).toContain("Password was used recently");
   });
 });
+
+describe("the token step does not leave focus on the page body (#5811)", () => {
+  it("says the tokens are still active in a status and focuses the heading", async () => {
+    changePassword.mockResolvedValue({ api_token_count: 2 });
+    const { submit, type } = setup();
+    fill(type, "old", "Abcdefghij12");
+    fireEvent.click(submit);
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("2 API tokens are still active");
+    const heading = screen.getByRole("heading", { name: "Password changed" });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+  });
+});

@@ -10,7 +10,7 @@ import re
 import secrets
 import string
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal, NamedTuple, cast
 
@@ -95,6 +95,7 @@ from app.services.dns.ddns import (
     resolve_effective_ddns_for_block,
 )
 from app.services.dns.record_ops import purge_trashed_address_records
+from app.services.dns.signed_zone_ttl import capped_ttl
 from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
@@ -114,6 +115,7 @@ from app.services.ipam.address_create_rules import (
     assert_static_dhcp_has_mac,
     assert_subnet_takes_addresses,
     holds_address,
+    reserved_addresses,
     take_address_row,
 )
 from app.services.ipam.address_set_gate import (
@@ -1545,10 +1547,15 @@ _BLOCK_NULL_IS_NOOP = frozenset(
 )
 
 
+def _sent_fields(body: BaseModel) -> dict[str, Any]:
+    """The fields a request body set, with their values."""
+    return {name: getattr(body, name) for name in body.model_fields_set}
+
+
 def _assert_scoped_item_bindings(
     user: Any,
     rtype: str,
-    body: BaseModel,
+    changes: Mapping[str, Any],
     row: Any,
     fields: tuple[str, ...],
     null_is_noop: frozenset[str] = frozenset(),
@@ -1556,13 +1563,14 @@ def _assert_scoped_item_bindings(
     """403 when a holder of a grant scoped to one ``rtype`` row changes a field
     that points it at another resource, or that its descendants inherit
     (#3039). Re-sending the current value passes, and so does a caller holding
-    the type-level write."""
+    the type-level write. ``changes`` is what the write would set: a request's
+    sent fields, or the columns a template apply would stamp."""
     if user_has_permission(user, "write", rtype):
         return
     for field in fields:
-        if field not in body.model_fields_set:
+        if field not in changes:
             continue
-        value = getattr(body, field)
+        value = changes[field]
         if value is None and field in null_is_noop:
             continue
         if _binding_value(value) != _binding_value(getattr(row, field, None)):
@@ -1635,6 +1643,49 @@ async def _assert_scoped_zones(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission denied: need 'write' on 'dns_zone' {zid}",
             )
+
+
+async def _assert_scoped_subnet_changes(
+    db: AsyncSession, user: Any, subnet: Subnet, changes: Mapping[str, Any]
+) -> None:
+    """403 when a caller without type-level subnet write (#2438) makes a change
+    to ``subnet`` that a grant scoped to it does not reach. ``changes`` is what
+    the write would set: a request's sent fields, or the columns a template
+    apply would stamp. ``subnet`` still holds the stored values."""
+    if not _subnet_write_is_scoped(user):
+        return
+    for field in _SUBNET_BINDING_FIELDS:
+        if field not in changes or (field == "block_id" and changes[field] is None):
+            continue  # a null block_id leaves the parent alone
+        if _binding_value(changes[field]) != _binding_value(getattr(subnet, field)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=scoped_grant_refusal(field, "subnet"),
+            )
+    # The switches are judged on the value the write will STORE, not only on
+    # what it names: ``ddns_enabled: true`` and a primary ``dns_zone_id`` clear
+    # DDNS / DNS inheritance in ``update_subnet``, whatever the request says
+    # about the switch itself.
+    for field, flips in (
+        ("dns_inherit_settings", bool(changes.get("dns_zone_id"))),
+        ("ddns_inherit_settings", changes.get("ddns_enabled") is True),
+    ):
+        stored = getattr(subnet, field)
+        if changes.get(field) is not None:
+            stored = changes[field]
+        if flips:
+            stored = False
+        if stored != getattr(subnet, field):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=scoped_grant_refusal(field, "subnet"),
+            )
+    await _assert_scoped_zones(
+        db,
+        user,
+        subnet,
+        [changes.get("dns_zone_id"), *(changes.get("dns_additional_zone_ids") or [])],
+    )
 
 
 async def _redact_foreign_collisions(
@@ -1728,8 +1779,19 @@ async def _linked_statics_by_ip(
     conds: list[Any] = [DHCPStaticAssignment.ip_address_id.in_([ip.id for ip in rows])]
     if back_ids:
         conds.append(DHCPStaticAssignment.id.in_(list(back_ids.values())))
+    # A reservation in the Trash counts (#5651): a scope's delete keeps an
+    # address something hangs off, and the scope's Restore would otherwise
+    # re-create the address the operator deleted.
     statics = list(
-        (await db.execute(select(DHCPStaticAssignment).where(or_(*conds)))).scalars().all()
+        (
+            await db.execute(
+                select(DHCPStaticAssignment)
+                .where(or_(*conds))
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
     )
     out: dict[uuid.UUID, list[DHCPStaticAssignment]] = {}
     for ip in rows:
@@ -1746,7 +1808,9 @@ async def _remove_linked_statics(
     """Remove reservations an IPAM delete takes with it: push the removal to
     the servers first (batched per server; a refusal raises 502 before
     anything commits), then audit and delete the rows."""
-    await push_statics_bulk_delete(db, statics)
+    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
+    # its scope's delete already retracted it.
+    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
@@ -2066,6 +2130,8 @@ async def _pick_next_available_ip(
         )
     )
     used: set[str] = {str(row[0]) for row in used_result}
+    # A live reservation holds its address with no IPAM row too (#6078).
+    used.update(str(ip) for ip in await db.scalars(reserved_addresses(subnet.id)))
 
     dynamic_ranges = await _load_dynamic_pool_ranges(db, subnet.id)
 
@@ -3005,6 +3071,29 @@ async def _operator_record_twin(
     return None
 
 
+async def _linked_operator_record(
+    db: AsyncSession, ip: IPAddress, zone_id: uuid.UUID, *, name: str, rtype: str
+) -> DNSRecord | None:
+    """The operator record ``ip`` is already linked to, when it is the one IPAM
+    would write (#5826). Populate from DNS links an address to a record that may
+    be scoped to a DNS view or spell its AAAA another way, which the exact,
+    view-less match of ``_operator_record_twin`` misses; the sync would then
+    write a record of no view beside it and move the link. A record in the Trash
+    does not count (the lookup skips it)."""
+    from app.services.dns.record_identity import linked_record_represents  # noqa: PLC0415
+
+    if ip.dns_record_id is None:
+        return None
+    rec = (
+        await db.execute(select(DNSRecord).where(DNSRecord.id == ip.dns_record_id))
+    ).scalar_one_or_none()
+    if rec is not None and linked_record_represents(
+        rec, zone_id=zone_id, name=name, rtype=rtype, value=str(ip.address)
+    ):
+        return rec
+    return None
+
+
 async def _operator_ptr_twin(
     db: AsyncSession, zone_id: uuid.UUID, *, name: str, value: str
 ) -> DNSRecord | None:
@@ -3656,6 +3745,10 @@ async def _sync_dns_record(
             target_zone_domain = target_zone.name.rstrip(".")
             target_fqdn = f"{owner}.{target_zone_domain}"
 
+            # #6541 — a signed zone takes the subnet's ddns_ttl only up to
+            # what named loads.
+            zone_ttl = await capped_ttl(db, target_zone, ttl)
+
             existing = existing_by_zone.get(desired_zone_id)
             if existing is not None and existing.id in skip_existing:
                 forward_published = True
@@ -3667,7 +3760,9 @@ async def _sync_dns_record(
                 if await _cname_at(db, target_zone, ip, forward_rtype):
                     primary_cname_skip = primary_cname_skip or is_primary_zone
                     continue
-                twin = await _operator_record_twin(
+                twin = await _linked_operator_record(
+                    db, ip, desired_zone_id, name=owner, rtype=forward_rtype
+                ) or await _operator_record_twin(
                     db,
                     desired_zone_id,
                     name=owner,
@@ -3676,7 +3771,9 @@ async def _sync_dns_record(
                 )
                 if twin is not None:
                     # #1867 — the operator already wrote this record: link
-                    # it, write no twin.
+                    # it, write no twin. #5826 — and when the address is
+                    # already linked to it (Populate from DNS), whatever view
+                    # it is scoped to or however its address is spelled.
                     if is_primary_zone:
                         ip.dns_record_id = twin.id
                         ip.forward_zone_id = effective_zone_id
@@ -3690,7 +3787,7 @@ async def _sync_dns_record(
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
-                    ttl=ttl,
+                    ttl=zone_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
@@ -3708,7 +3805,7 @@ async def _sync_dns_record(
                     owner,
                     forward_rtype,
                     str(ip.address),
-                    ttl,
+                    zone_ttl,
                     ip=ip,
                     stamped_record_id=new_rec.id,
                 )
@@ -3756,7 +3853,7 @@ async def _sync_dns_record(
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
-                    ttl=ttl,
+                    ttl=zone_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
@@ -3773,7 +3870,7 @@ async def _sync_dns_record(
                     owner,
                     forward_rtype,
                     str(ip.address),
-                    ttl,
+                    zone_ttl,
                     ip=ip,
                     stamped_record_id=new_rec.id,
                 )
@@ -3855,9 +3952,9 @@ async def _sync_dns_record(
                     )
                 # #3776 — the DDNS path owns the TTL of its records: a
                 # changed effective ddns_ttl reaches an existing record too.
-                ttl_changed = enforce_ttl and existing.ttl != ttl
+                ttl_changed = enforce_ttl and existing.ttl != zone_ttl
                 if ttl_changed:
-                    existing.ttl = ttl
+                    existing.ttl = zone_ttl
                 if name_changed:
                     existing.name = owner
                     existing.fqdn = target_fqdn
@@ -4014,6 +4111,8 @@ async def _sync_dns_record(
         ptr_name = rev_pointer_full[: -(len(rev_zone_name) + 1)]
     ptr_value = fqdn + "."
 
+    ptr_ttl = await capped_ttl(db, rev_zone, ttl)  # #6541, as on the forward side
+
     result = await db.execute(
         select(DNSRecord).where(
             DNSRecord.ip_address_id == ip.id,
@@ -4067,14 +4166,14 @@ async def _sync_dns_record(
             fqdn=rev_pointer_full,
             record_type="PTR",
             value=ptr_value,
-            ttl=ttl,
+            ttl=ptr_ttl,
             auto_generated=True,
             ip_address_id=ip.id,
             created_by_user_id=ip.created_by_user_id,
         )
         db.add(ptr_rec)
         ip.reverse_zone_id = rev_zone.id
-        await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ttl)
+        await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ptr_ttl)
     else:
         for record in existing_ptr:
             if record.id in skip_existing:
@@ -4104,14 +4203,14 @@ async def _sync_dns_record(
                     fqdn=rev_pointer_full,
                     record_type="PTR",
                     value=ptr_value,
-                    ttl=ttl,
+                    ttl=ptr_ttl,
                     auto_generated=True,
                     ip_address_id=ip.id,
                     created_by_user_id=ip.created_by_user_id,
                 )
                 db.add(new_ptr)
                 ip.reverse_zone_id = rev_zone.id
-                await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ttl)
+                await _enqueue_dns_op(db, rev_zone, "create", ptr_name, "PTR", ptr_value, ptr_ttl)
             else:
                 old_ptr_name, old_ptr_value = record.name, record.value
                 name_changed = old_ptr_name != ptr_name
@@ -4136,9 +4235,9 @@ async def _sync_dns_record(
                     )
                     await db.delete(record)
                     continue
-                ttl_changed = enforce_ttl and record.ttl != ttl  # #3776
+                ttl_changed = enforce_ttl and record.ttl != ptr_ttl  # #3776
                 if ttl_changed:
-                    record.ttl = ttl
+                    record.ttl = ptr_ttl
                 record.name = ptr_name
                 record.fqdn = rev_pointer_full
                 if value_changed:
@@ -4799,8 +4898,9 @@ class SubnetCreate(BaseModel):
     @field_validator("domain_name")
     @classmethod
     def _domain_name(cls, v: str | None) -> str | None:
-        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2) and Kea's domain-name; a
-        # delegated subnet writer must not be able to smuggle config syntax.
+        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2), the DHCPv6 domain search
+        # and DHCPv4 option 15; a delegated subnet writer must not be able to
+        # smuggle config syntax.
         if v is None or not v.strip():
             return v
         return validate_fqdn(v, field="domain_name")
@@ -4948,8 +5048,9 @@ class SubnetUpdate(BaseModel):
     @field_validator("domain_name")
     @classmethod
     def _domain_name(cls, v: str | None) -> str | None:
-        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2) and Kea's domain-name; a
-        # delegated subnet writer must not be able to smuggle config syntax.
+        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2), the DHCPv6 domain search
+        # and DHCPv4 option 15; a delegated subnet writer must not be able to
+        # smuggle config syntax.
         if v is None or not v.strip():
             return v
         return validate_fqdn(v, field="domain_name")
@@ -5771,7 +5872,12 @@ async def update_space(
     if space is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
     _assert_scoped_item_bindings(
-        current_user, "ip_space", body, space, _SPACE_BINDING_FIELDS, _SPACE_NULL_IS_NOOP
+        current_user,
+        "ip_space",
+        _sent_fields(body),
+        space,
+        _SPACE_BINDING_FIELDS,
+        _SPACE_NULL_IS_NOOP,
     )
     await _enforce_zone_token_scope(
         db,
@@ -6263,7 +6369,12 @@ async def update_block(
     if block is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
     _assert_scoped_item_bindings(
-        current_user, "ip_block", body, block, _BLOCK_BINDING_FIELDS, _BLOCK_NULL_IS_NOOP
+        current_user,
+        "ip_block",
+        _sent_fields(body),
+        block,
+        _BLOCK_BINDING_FIELDS,
+        _BLOCK_NULL_IS_NOOP,
     )
     await _enforce_zone_token_scope(
         db,
@@ -6511,6 +6622,13 @@ async def get_available_subnets(
         select(IPBlock.network).where(IPBlock.parent_block_id == block.id)
     )
     existing += [ipaddress.ip_network(str(n), strict=False) for (n,) in child_blocks.all()]
+    # A CIDR held for a future project (#4492) is not offered either (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    existing += [
+        ipaddress.ip_network(n, strict=False)
+        for n in await active_hold_networks(db, block.space_id, str(block.network))
+    ]
 
     # Walk the block's FREE ranges (maximal CIDRs, few) rather than every
     # candidate of this size, which for an IPv6 /48 at /64 is 65,536 and for a
@@ -6557,8 +6675,8 @@ async def get_block_free_space(
 ) -> list[FreeCidrRange]:
     """Return free CIDR ranges inside this block.
 
-    Free space is computed by subtracting all direct-child blocks and direct-child
-    subnets from the block's CIDR. (Nested blocks' own children are accounted for
+    Free space is computed by subtracting all direct-child blocks, direct-child
+    subnets and the space's active holds (#4492) from the block's CIDR. (Nested blocks' own children are accounted for
     inside those nested blocks, not here.)
     """
     _refuse_container_scan_for_bound_token(current_user)
@@ -6571,6 +6689,11 @@ async def get_block_free_space(
     )
     child_subnets = await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     occupied = [str(n) for (n,) in child_blocks.all()] + [str(n) for (n,) in child_subnets.all()]
+    # A held CIDR is not free: the band turns a free range into a pre-filled
+    # Create Subnet, which create_subnet would refuse (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     all_free = _free_networks(str(block.network), occupied)
     out = [
         FreeCidrRange(
@@ -6669,6 +6792,10 @@ async def plan_block_allocation(
     occupied_strs = [str(n) for (n,) in child_blocks.all()] + [
         str(n) for (n,) in child_subnets.all()
     ]
+    # A CIDR held for a future project (#4492) is not free (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied_strs += await active_hold_networks(db, block.space_id, str(block.network))
 
     # Working free list as live ipaddress networks.
     working: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [block_net]
@@ -7157,11 +7284,6 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             detail="API token is bound to a specific subnet and cannot create new subnets",
         )
     _require_type_write(current_user, "subnet")
-    # GHSA-875w — a zone the new subnet is bound to must be one the token may
-    # write (zones it inherits from its block are not named here).
-    await _enforce_zone_token_scope(
-        db, current_user, None, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
-    )
     await assert_zones_exist(db, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])])
     if await db.get(IPSpace, body.space_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
@@ -7204,6 +7326,13 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
             apply_template_on_create_subnet(template, body)
         except TemplateError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    # A zone the new subnet is bound to (including one a template
+    # filled in) must be one the token may write (zones it inherits from its
+    # block are not named here).
+    await _enforce_zone_token_scope(
+        db, current_user, None, [body.dns_zone_id, *(body.dns_additional_zone_ids or [])]
+    )
 
     net = _parse_network(body.network)
     canonical = str(net)  # normalise e.g. "10.0.0.1/24" → "10.0.0.0/24"
@@ -8482,41 +8611,7 @@ async def update_subnet(
     # (block, customer, site, VLAN, DHCP / DNS servers) nor at a DNS zone it
     # does not already publish into: the grant names this subnet only.
     _require_type_write(current_user, "subnet", resource_id=subnet_id)
-    if _subnet_write_is_scoped(current_user):
-        for field in _SUBNET_BINDING_FIELDS:
-            if field not in body.model_fields_set or (
-                field == "block_id" and body.block_id is None
-            ):
-                continue  # a null block_id leaves the parent alone, as below
-            if _binding_value(getattr(body, field)) != _binding_value(getattr(subnet, field)):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=scoped_grant_refusal(field, "subnet"),
-                )
-        # The switches are judged on the value the update will STORE, not only
-        # on the body: ``ddns_enabled: true`` and a primary ``dns_zone_id``
-        # clear DDNS / DNS inheritance further down, whatever the body says
-        # about the switch itself.
-        for field, flips in (
-            ("dns_inherit_settings", bool(body.dns_zone_id)),
-            ("ddns_inherit_settings", body.ddns_enabled is True),
-        ):
-            stored = getattr(subnet, field)
-            if field in body.model_fields_set and getattr(body, field) is not None:
-                stored = getattr(body, field)
-            if flips:
-                stored = False
-            if stored != getattr(subnet, field):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=scoped_grant_refusal(field, "subnet"),
-                )
-        await _assert_scoped_zones(
-            db,
-            current_user,
-            subnet,
-            [body.dns_zone_id, *(body.dns_additional_zone_ids or [])],
-        )
+    await _assert_scoped_subnet_changes(db, current_user, subnet, _sent_fields(body))
     await _assert_dns_groups_exist(db, body.dns_group_ids, already=subnet.dns_group_ids)
 
     old_block_id = subnet.block_id
@@ -8743,7 +8838,9 @@ async def update_subnet(
     # Handle add/remove of auto-created network/broadcast/gateway records.
     # Kubernetes-semantics subnets (pod / service CIDRs) are routed
     # overlays without LAN broadcasts — skip the add path so the
-    # operator can't accidentally stamp placeholder rows on them.
+    # operator can't accidentally stamp placeholder rows on them. A multicast
+    # subnet holds stream identities, not endpoints, so it takes none either
+    # (``has_boundary_rows``, #5833); removing stray ones is still allowed.
     if body.manage_auto_addresses is not None and not subnet.kubernetes_semantics:
         net = _parse_network(str(subnet.network))
         # Version-aware threshold (see create_subnet, #506): v4 /31+/32 and v6
@@ -8761,6 +8858,11 @@ async def update_subnet(
 
             if body.manage_auto_addresses is False:
                 # Add: create records that are missing
+                if not has_boundary_rows(net, subnet.kind):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="A multicast subnet has no network / broadcast records.",
+                    )
                 existing_addrs = {str(a.address) for a in existing_auto}
                 if str(net.network_address) not in existing_addrs:
                     db.add(
@@ -8811,7 +8913,7 @@ async def update_subnet(
         await _update_block_utilization(db, subnet.block_id)
 
     # #2040 — the DHCP bundle reads this row (DNS servers + domain name for
-    # RA and the DHCPv6 domain search, VLAN + site for the E911 options), so
+    # RA, the DHCPv6 domain search and DHCPv4 option 15, VLAN + site for the E911 options), so
     # wake every group serving a scope here. Stashed now, published by the
     # router's ``wake_publishing`` after the commit below.
     collect_wake(*await dhcp_group_channels_for_subnets(db, [subnet.id]))
@@ -9311,7 +9413,13 @@ async def move_block_preview(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
     await _require_move_target_write(current_user, db, block, body.target_parent_id)
     try:
-        plan = await preview_move(db, block, body.target_space_id, body.target_parent_id)
+        plan = await preview_move(
+            db,
+            block,
+            body.target_space_id,
+            body.target_parent_id,
+            name_tenants=is_effective_superadmin(current_user),
+        )
     except BlockMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     # The Trash is left out of the count (#3922), as Resize's preview does
@@ -9866,6 +9974,9 @@ class DnsSyncPreviewResponse(BaseModel):
     # #1932 — why the subnet has no reverse zone when its DNS group runs a
     # cloud driver that has not opted in: its PTRs are skipped. Else null.
     reverse_zone_skipped_reason: str | None = None
+    # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+    # whose forward zone is served in every view: the other views get none.
+    reverse_view_gap: str | None = None
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
@@ -9967,6 +10078,7 @@ async def dns_sync_preview(
         reverse_zone_name=report.reverse_zone_name,
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
+        reverse_view_gap=report.reverse_view_gap,
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
@@ -11165,7 +11277,9 @@ async def create_address(
 
     # Check address not already in use
     assert_not_boundary_address(subnet, body.address)
-    await assert_address_unallocated(db, subnet_id, body.address)
+    await assert_address_unallocated(
+        db, subnet_id, body.address, mac_address=body.mac_address, duid=body.duid
+    )
 
     # GHSA-875w — a zone named in the body must be one the token may write.
     await _enforce_zone_token_scope(
@@ -12687,6 +12801,7 @@ async def _build_bulk_allocate_candidates(
         select(IPAddress.address).where(IPAddress.subnet_id == subnet.id, holds_address())
     )
     existing_ips = {str(addr) for (addr,) in existing_rows.all()}
+    reserved_ips = {str(ip) for ip in await db.scalars(reserved_addresses(subnet.id))}
     if isinstance(net, ipaddress.IPv4Network):
         # A subnet made with skip_auto_addresses holds no network / broadcast
         # rows, but its total leaves both out (#3321): refuse them, as a single
@@ -12716,7 +12831,8 @@ async def _build_bulk_allocate_candidates(
                 address=ip_str,
                 hostname=hostname,
                 fqdn=None,
-                in_use=ip_str in existing_ips,
+                # A reservation with no IPAM row holds its address (#6078).
+                in_use=ip_str in existing_ips or ip_str in reserved_ips,
                 in_dynamic_pool=_ip_int_in_dynamic_pool(ip_int, dynamic_ranges),
                 fqdn_collision=False,
             )

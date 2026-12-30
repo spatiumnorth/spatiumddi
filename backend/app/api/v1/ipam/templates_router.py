@@ -13,16 +13,18 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
+from app.core.dns_names import validate_fqdn
 from app.core.permissions import require_resource_permission, user_has_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.ipam.templates import (
@@ -32,6 +34,7 @@ from app.services.ipam.templates import (
     carve_children,
     find_block_instances,
     find_subnet_instances,
+    planned_changes,
 )
 from app.services.ipam.zone_binding import (
     assert_zones_exist,
@@ -98,6 +101,18 @@ def _validate_child_layout(layout: dict[str, Any] | None) -> dict[str, Any] | No
     return {"children": cleaned_children}
 
 
+def _validate_ddns_domain(v: Any) -> Any:
+    """Same rule the subnet / block / space schemas apply (#597): the
+    template stamps this onto them, so refuse here what their own update
+    would refuse. ``None`` / empty pass through (the field is clearable)."""
+    if v is None or (isinstance(v, str) and v.strip() == ""):
+        return v
+    return validate_fqdn(str(v), field="ddns_domain_override")
+
+
+TemplateDDNSDomain = Annotated[str | None, BeforeValidator(_validate_ddns_domain)]
+
+
 class IPAMTemplateBase(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: str = ""
@@ -110,7 +125,7 @@ class IPAMTemplateBase(BaseModel):
     dhcp_group_id: uuid.UUID | None = None
     ddns_enabled: bool = False
     ddns_hostname_policy: str = "client_or_generated"
-    ddns_domain_override: str | None = None
+    ddns_domain_override: TemplateDDNSDomain = None
     ddns_ttl: int | None = Field(None, ge=0, le=DNS_TTL_MAX)  # #2073
     child_layout: dict[str, Any] | None = None
 
@@ -171,7 +186,7 @@ class IPAMTemplateUpdate(BaseModel):
     dhcp_group_id: uuid.UUID | None = None
     ddns_enabled: bool | None = None
     ddns_hostname_policy: str | None = None
-    ddns_domain_override: str | None = None
+    ddns_domain_override: TemplateDDNSDomain = None
     ddns_ttl: int | None = Field(None, ge=0, le=DNS_TTL_MAX)  # #2073
     child_layout: dict[str, Any] | None = None
     # Disambiguates "set to null" (clear_*=True) from "field not
@@ -389,7 +404,28 @@ async def update_template(
     row = await db.get(IPAMTemplate, template_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body,
+        # Nullable columns keep the old behaviour (a null on one clears it);
+        # the ``clear_*`` flags are the documented way and are bools.
+        clearable={
+            "dns_group_id",
+            "dns_zone_id",
+            "dns_additional_zone_ids",
+            "dhcp_group_id",
+            "ddns_domain_override",
+            "ddns_ttl",
+            "child_layout",
+        },
+        non_nullable={
+            "name",
+            "description",
+            "tags",
+            "custom_fields",
+            "ddns_enabled",
+            "ddns_hostname_policy",
+        },
+    )
     clear_flags = {k: v for k, v in changes.items() if k.startswith("clear_") and v}
     direct_changes = {k: v for k, v in changes.items() if not k.startswith("clear_")}
     await assert_zones_exist(
@@ -435,6 +471,10 @@ async def update_template(
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        if str(getattr(exc.orig, "sqlstate", "") or "") != "23505":
+            # Only a unique violation is a name conflict; anything else is a
+            # bug and keeps the 500 main.py logs for it.
+            raise
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template name conflict.",
@@ -486,6 +526,37 @@ def _require_target_write(
         )
 
 
+async def _require_apply_rules(
+    db: DB, user: Any, template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool
+) -> None:
+    """403 when stamping ``template`` onto ``target`` would make a change the
+    caller could not make by editing the block or subnet: the checks are the
+    ones ``update_block`` / ``update_subnet`` run, on the columns the apply
+    would change."""
+    from app.api.v1.ipam.router import (  # noqa: PLC0415 — router includes this module
+        _BLOCK_BINDING_FIELDS,
+        _assert_scoped_item_bindings,
+        _assert_scoped_subnet_changes,
+        _enforce_zone_token_scope,
+    )
+
+    changes = planned_changes(template, target, force=force)
+    zones = [changes.get("dns_zone_id"), *(changes.get("dns_additional_zone_ids") or [])]
+    if isinstance(target, Subnet):
+        await _enforce_zone_token_scope(db, user, target, zones)
+        await _assert_scoped_subnet_changes(db, user, target, changes)
+    else:
+        # No null-is-noop set: a null the apply stamps clears the column.
+        _assert_scoped_item_bindings(user, "ip_block", changes, target, _BLOCK_BINDING_FIELDS)
+        await _enforce_zone_token_scope(
+            db,
+            user,
+            None,
+            zones,
+            already=[target.dns_zone_id, *(target.dns_additional_zone_ids or [])],
+        )
+
+
 @router.post("/{template_id}/apply", response_model=TemplateApplyResponse)
 async def apply_template(
     template_id: uuid.UUID,
@@ -509,6 +580,7 @@ async def apply_template(
         _require_target_write(current_user, "ip_block", block.id)
         if body.carve_children and template.child_layout is not None:
             _require_target_write(current_user, "subnet")
+        await _require_apply_rules(db, current_user, template, block, force=body.force)
         try:
             written = apply_template_to_block(template, block, force=body.force)
         except TemplateError as exc:
@@ -555,6 +627,7 @@ async def apply_template(
     if subnet is None or subnet.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
     _require_target_write(current_user, "subnet", subnet.id)
+    await _require_apply_rules(db, current_user, template, subnet, force=body.force)
     try:
         written = apply_template_to_subnet(template, subnet, force=body.force)
     except TemplateError as exc:
@@ -616,6 +689,7 @@ async def reapply_all(
 
     async def _stamp_one(target: IPBlock | Subnet) -> bool:
         """Stamp one instance; True when that changed anything."""
+        await _require_apply_rules(db, current_user, template, target, force=True)
         if isinstance(target, IPBlock):
             written = apply_template_to_block(template, target, force=True)
             if template.child_layout is not None:
@@ -646,13 +720,13 @@ async def reapply_all(
             processed += 1
             if did_change:
                 changed += 1
-        except TemplateError as exc:
+        except (TemplateError, HTTPException) as exc:
             await db.refresh(target)
             skipped_rows.append(
                 TemplateReapplySkip(
                     target_id=target.id,
                     network=str(target.network),
-                    reason=str(exc),
+                    reason=str(exc.detail if isinstance(exc, HTTPException) else exc),
                 )
             )
     write_audit(

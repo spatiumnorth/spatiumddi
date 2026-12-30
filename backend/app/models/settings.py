@@ -272,7 +272,9 @@ class PlatformSettings(Base):
     )
     # Result columns written by the task. Null until the first successful
     # check; retained through disabled periods so the UI can still show
-    # "last seen X" when the toggle is off.
+    # "last seen X" when the toggle is off. ``update_available`` is only a
+    # cache of what the writing worker's version computed: readers compare
+    # ``latest_version`` with their own version instead (#5719).
     latest_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     update_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     latest_release_url: Mapped[str | None] = mapped_column(String(500), nullable=True)

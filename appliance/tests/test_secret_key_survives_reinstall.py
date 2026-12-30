@@ -108,6 +108,12 @@ def test_the_app_secret_is_one_of_them() -> None:
 # ── the appliance half ───────────────────────────────────────────────────────
 
 
+def _helmchart_doc(text: str) -> dict:
+    """The HelmChart in a render: the control manifest also carries the Secret
+    that holds the agents' keys, so it is no longer one document."""
+    return next(d for d in yaml.safe_load_all(text) if d and d["kind"] == "HelmChart")
+
+
 def _render_control_helmchart() -> dict:
     """Execute firstboot's own renderer and parse the manifest it emits."""
     src = FIRSTBOOT.read_text(encoding="utf-8")
@@ -131,7 +137,7 @@ def _render_control_helmchart() -> dict:
     out = subprocess.run(
         ["bash", "-c", script], capture_output=True, text=True, check=True
     ).stdout
-    return yaml.safe_load(out)
+    return _helmchart_doc(out)
 
 
 def test_the_control_helmchart_does_not_set_abort() -> None:

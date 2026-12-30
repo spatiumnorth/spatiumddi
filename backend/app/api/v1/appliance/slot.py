@@ -70,6 +70,10 @@ class SlotStatusResponse(BaseModel):
     # written it).
     slot_a_version: str | None
     slot_b_version: str | None
+    # The rollback runner's last verdict: "in-flight" / "done" / "failed"
+    # (#5713). A 202 from POST /rollback only means the trigger was written.
+    rollback_state: str | None = None
+    rollback_state_at: str | None = None
 
 
 class ApplyRequest(BaseModel):
@@ -115,6 +119,8 @@ def _serialise(s: SlotStatus) -> SlotStatusResponse:
         log_tail=s.log_tail,
         slot_a_version=s.slot_a_version,
         slot_b_version=s.slot_b_version,
+        rollback_state=s.rollback_state,
+        rollback_state_at=s.rollback_state_at,
     )
 
 
@@ -254,7 +260,8 @@ async def rollback(
     if not can_rollback():
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            "rollback isn't available — appliance_mode off, or active slot couldn't be detected",
+            "rollback isn't available — appliance_mode off, the active slot couldn't be "
+            "detected, or grubenv can't be read (the ESP is not mounted at /boot/efi)",
         )
 
     # #1227 — the database stays on /var across the swap. Judge the release

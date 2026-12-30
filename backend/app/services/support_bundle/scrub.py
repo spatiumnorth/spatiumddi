@@ -198,6 +198,20 @@ _SECRET_VALUE_PATTERNS: tuple[
         re.compile(r"(?<=\.webhook\.office\.com/)webhookb2/[^\s\"'<>]+"),
         f"{_REDACTED}:chat-webhook-url",
     ),
+    # A credential as a URL query parameter whose name the keyword rule below
+    # does not end in: ``?token=``, ``&session_token=``, ``&key=``. A bare
+    # ``key`` needs a long value, so ``?key=env`` (a tag name in an access
+    # line) is left alone.
+    (
+        "url-token",
+        re.compile(r"(?i)([?&](?:[\w.-]*[_-])?token=)[^&#\s\"'<>\\\[\]]+"),
+        rf"\1{_REDACTED}",
+    ),
+    (
+        "url-key",
+        re.compile(r"(?i)([?&]key=)[A-Za-z0-9%_+/=.~-]{16,}"),
+        rf"\1{_REDACTED}",
+    ),
     # A Shared Access Signature in a query string: a Teams Workflows
     # (Power Automate / Logic Apps) webhook, or any Azure SAS URL.
     ("sas-signature", re.compile(r"(?<=[?&]sig=)[A-Za-z0-9%_+/=-]+"), _REDACTED),

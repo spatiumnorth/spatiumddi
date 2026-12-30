@@ -306,7 +306,10 @@ export function ResizeSubnetModal({
           </button>
         }
       >
-        <div className="rounded border border-green-300 bg-green-50 p-3 dark:border-green-900 dark:bg-green-900/20">
+        <div
+          role="status"
+          className="rounded border border-green-300 bg-green-50 p-3 dark:border-green-900 dark:bg-green-900/20"
+        >
           <div className="flex items-center gap-2 text-sm font-medium text-green-900 dark:text-green-200">
             <CheckCircle2 className="h-4 w-4" />
             {committed.old_cidr} → {committed.new_cidr}
@@ -661,7 +664,10 @@ export function ResizeBlockModal({
           </button>
         }
       >
-        <div className="rounded border border-green-300 bg-green-50 p-3 dark:border-green-900 dark:bg-green-900/20">
+        <div
+          role="status"
+          className="rounded border border-green-300 bg-green-50 p-3 dark:border-green-900 dark:bg-green-900/20"
+        >
           <div className="flex items-center gap-2 text-sm font-medium text-green-900 dark:text-green-200">
             <CheckCircle2 className="h-4 w-4" />
             {committed.old_cidr} → {committed.new_cidr}

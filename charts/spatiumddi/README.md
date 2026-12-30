@@ -349,6 +349,7 @@ them:
 | `api.autoscaling.targetCPUUtilizationPercentage` | `70` | #3110 — of the api's CPU request (200m), so 140m a pod. Each of two api pods used about 100m under light load |
 | `api.autoscaling.targetMemoryUtilizationPercentage` | unset | #3110 — memory is opt-in. An api process holds about 300 MiB from the moment it starts, and that does not fall as replicas are added, so a target below it holds the HPA at `maxReplicas`. If you set one, use 73 or more with the default 512Mi request |
 | `api.resources` | requests `200m` / `512Mi`, limits `1000m` / `1Gi` | #3110 — the api's measured use, see `values.yaml`. The appliance sets its own limits from the node's RAM |
+| `api.probes.startup.{enabled,initialDelaySeconds,periodSeconds,timeoutSeconds,failureThreshold}` | `true` / `0` / `5` / `5` / `120` | #6289 — `/health/live` until it has passed once: 10 minutes for a start slowed by a busy node; liveness and readiness begin after it. `enabled: false` leaves it out. The slot-image mirror takes it too |
 | `api.probes.liveness.{initialDelaySeconds,periodSeconds,timeoutSeconds,failureThreshold}` | `10` / `30` / `30` / `4` | #1051 — `/health/live` budgets, sized for a busy single-worker loop: four 30 s misses restart a process that has said nothing for two minutes |
 | `api.probes.readiness.{initialDelaySeconds,periodSeconds,timeoutSeconds,failureThreshold}` | `5` / `10` / `15` / `3` | #1051 — `/health/ready` budgets; the timeout exceeds the handler's own bounded worst case (4 s db + 4 s schema + 2 s redis) so the kubelet sees the 503 naming the failing check instead of a bare deadline |
 | `api.serviceControl.enabled` | `false` | Sets `SERVICE_CONTROL_ENABLED` on the api — what the Services screen's capability probe reports |
@@ -399,6 +400,7 @@ subcharts verbatim — any option those charts accept works here. See:
 | `dhcpAgents.enabled` | `false` |  |
 | `dhcpAgents.image.repository` | `ghcr.io/spatiumnorth/dhcp-kea` |  |
 | `dhcpAgents.agentKey.existingSecret` | `""` | Carries `SPATIUM_AGENT_KEY`; unset = chart-generated, as for `dnsAgents.agentKey.existingSecret` (#4648) |
+| `lookingGlass.agentKey.existingSecret` / `.value` | `""` | The looking-glass collector key (`LG_AGENT_KEY`), read by the api from a Secret: an operator Secret carrying key `LG_AGENT_KEY`, or the `<fullname>-lg-agent-key` Secret the chart renders from `value`. Unset renders nothing; an `LG_AGENT_KEY` already in `api.env` still works |
 | `dhcpAgents.prefixWithFullname` | `false` | #3209 — as `dnsAgents.prefixWithFullname`, for the DHCP StatefulSet and Services |
 | `dhcpAgents.upgradeUnstickPods` | `true` | #3907 — a `pre-upgrade` hook deletes a DHCP agent StatefulSet (PVCs kept) holding a pod that is Running but not Ready for 2+ minutes, so Helm recreates it from the new template (needed coming from `2026.10.02-1` or older). Ready pods are never touched; `false` turns the hook off |
 | `dhcpAgents.storageClass` | `""` | #3206 — StorageClass of both claims; per server: `servers[].storageClass`. Setting it on an existing install needs a one-off step: [see below](#adopting-storageclass-on-an-existing-install) |
@@ -518,6 +520,12 @@ helm upgrade ddi oci://ghcr.io/spatiumnorth/charts/spatiumddi \
   --version <NEW_CHART_VERSION> \
   --namespace spatiumddi --reset-then-reuse-values
 ```
+
+If you have ever set `image.tag` (the command of the console's "Manual upgrade"
+dialog does), both forms keep it: Helm reports the new chart as deployed while
+the old release goes on running. `helm get values ddi -n spatiumddi` shows it.
+Add `--set image.tag=` (empty) to the command, and the images follow the chart
+again.
 
 ### The api's replica count under the autoscaler (#3111)
 

@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
@@ -33,13 +33,14 @@ from app.core.crypto import decrypt_dict, encrypt_dict
 from app.core.session_rotation import revoke_live_sessions
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
-from app.models.auth import Group, User, UserSession
+from app.models.auth import APIToken, Group, User, UserSession
 from app.models.auth_provider import (
     PROVIDER_TYPES,
     AuthGroupMapping,
     AuthProvider,
 )
 from app.models.settings import PlatformSettings
+from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.superadmin_grant import load_model
 
 logger = structlog.get_logger(__name__)
@@ -93,6 +94,9 @@ class ProviderResponse(BaseModel):
     auto_create_users: bool
     auto_update_users: bool
     mapping_count: int
+    # Live API tokens held by the accounts linked to this provider; filled on
+    # the list only, for the delete confirmation (#5809).
+    api_token_count: int | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -189,7 +193,25 @@ async def list_providers(db: DB, _: SuperAdmin) -> list[ProviderResponse]:
         .order_by(AuthProvider.priority, AuthProvider.name)
     )
     providers = res.unique().scalars().all()
-    return [_to_response(p, len(p.mappings)) for p in providers]
+    now = datetime.now(UTC)
+    token_rows = await db.execute(
+        select(User.auth_provider_id, func.count())
+        .select_from(APIToken)
+        .join(User, User.id == APIToken.user_id)
+        .where(
+            User.auth_provider_id.is_not(None),
+            APIToken.is_active.is_(True),
+            or_(APIToken.expires_at.is_(None), APIToken.expires_at > now),
+        )
+        .group_by(User.auth_provider_id)
+    )
+    tokens = {pid: n for pid, n in token_rows.all()}
+    out = []
+    for p in providers:
+        r = _to_response(p, len(p.mappings))
+        r.api_token_count = tokens.get(p.id, 0)
+        out.append(r)
+    return out
 
 
 @router.post("", response_model=ProviderResponse, status_code=status.HTTP_201_CREATED)
@@ -252,6 +274,23 @@ _SECRET_DESTINATION_KEYS = (
 )
 
 
+#: The LDAP config keys behind each TLS setting, for the refusal text.
+_LDAP_TLS_KEYS = {
+    "use_tls": "use_ssl / start_tls",
+    "verify_tls": "tls_insecure",
+    "ca_bundle_pem": "tls_ca_cert_file",
+}
+
+
+def _ldap_tls(config: dict[str, Any]) -> dict[str, Any]:
+    """An LDAP config's TLS settings under the names the guard reads."""
+    return {
+        "use_tls": bool(config.get("use_ssl", True) or config.get("start_tls", False)),
+        "verify_tls": not config.get("tls_insecure", False),
+        "ca_bundle_pem": str(config.get("tls_ca_cert_file") or ""),
+    }
+
+
 @router.put("/{provider_id}", response_model=ProviderResponse)
 async def update_provider(
     provider_id: uuid.UUID, body: ProviderUpdate, db: DB, user: SuperAdmin
@@ -271,6 +310,14 @@ async def update_provider(
             destination=_SECRET_DESTINATION_KEYS,
             secrets={"secrets": provider.secrets_encrypted},
         )
+        if provider.type == "ldap":
+            require_secret_with_destination_change(
+                SimpleNamespace(**_ldap_tls(old_cfg)),
+                {**_ldap_tls(body.config), "secrets": body.secrets},
+                destination=(),
+                secrets={"secrets": provider.secrets_encrypted},
+                labels=_LDAP_TLS_KEYS,
+            )
 
     changes: dict[str, Any] = {}
     if body.name is not None and body.name != provider.name:
@@ -325,7 +372,19 @@ async def update_provider(
 
 
 @router.delete("/{provider_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_provider(provider_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
+async def delete_provider(
+    provider_id: uuid.UUID,
+    db: DB,
+    user: SuperAdmin,
+    response: Response,
+    revoke_api_tokens: bool = False,
+) -> None:
+    """Delete a provider; its accounts are unlinked and their sessions revoked.
+
+    API tokens are not sessions and survive unless ``revoke_api_tokens`` is
+    set (#5809, as for #1359's paths); the audit row counts them either way, and
+    the 204's ``X-API-Tokens-Revoked`` / ``X-API-Tokens-Live`` headers report them.
+    """
     provider = await _get_provider_or_404(db, provider_id)
     if user.auth_provider_id == provider.id:
         # The caller's own account would be unlinked, and refused at its next
@@ -359,6 +418,18 @@ async def delete_provider(provider_id: uuid.UUID, db: DB, user: SuperAdmin) -> N
         db,
         UserSession.user_id.in_(select(User.id).where(User.auth_provider_id == provider.id)),
     )
+    account_ids = (
+        (await db.execute(select(User.id).where(User.auth_provider_id == provider.id)))
+        .scalars()
+        .all()
+    )
+    tokens_revoked = 0
+    tokens_live = 0
+    for uid in account_ids:
+        if revoke_api_tokens:
+            tokens_revoked += await revoke_user_api_tokens(db, user, uid, "provider_deleted")
+        else:
+            tokens_live += await count_live_api_tokens(db, uid)
     db.add(
         AuditLog(
             user_id=user.id,
@@ -369,11 +440,18 @@ async def delete_provider(provider_id: uuid.UUID, db: DB, user: SuperAdmin) -> N
             resource_id=str(provider.id),
             resource_display=provider.name,
             result="success",
-            new_value={"accounts_unlinked": orphaned, "sessions_revoked": sessions_revoked},
+            new_value={
+                "accounts_unlinked": orphaned,
+                "sessions_revoked": sessions_revoked,
+                "api_tokens_revoked": tokens_revoked,
+                "api_tokens_left_live": tokens_live,
+            },
         )
     )
     await db.delete(provider)
     await db.commit()
+    response.headers["X-API-Tokens-Revoked"] = str(tokens_revoked)
+    response.headers["X-API-Tokens-Live"] = str(tokens_live)
     if provider.type == "oidc":
         oidc_invalidate_caches(str(provider_id))
     logger.info("auth_provider_deleted", id=str(provider_id))

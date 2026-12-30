@@ -3801,7 +3801,10 @@ function CollisionWarningBanner({
   warnings: CollisionWarning[];
 }) {
   return (
-    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs">
+    <div
+      role="alert"
+      className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
+    >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
         Heads up — this assignment conflicts with existing IPs:
       </p>
@@ -5086,6 +5089,8 @@ function ReconciliationModal({
 const NEEDS_SPACE_WRITE = "Requires write permission on IP spaces";
 const NEEDS_BLOCK_WRITE = "Requires write permission on IP blocks";
 const NEEDS_SUBNET_WRITE = "Requires write permission on subnets";
+const NEEDS_ADDRESS_READ_TO_EDIT =
+  "Opening an address's edit form needs read permission on IP addresses";
 const NEEDS_ADDRESS_WRITE =
   "Requires write permission on this subnet or on an address set in it";
 // A scan is started with write and watched with read: a role holding only
@@ -5660,6 +5665,19 @@ export function SubnetDetail({
   const permitsWriteIp = (address: string): boolean =>
     subnetWritable || ipInWritableSet(address);
 
+  // The Edit dialog starts with a read of the address by id, which the server
+  // answers to a type-level ``ip_address`` read, or to a read scoped to this
+  // one subnet when the caller has no type-level subnet read (#5206, #3058).
+  // A type-level subnet read alone lists the rows but cannot open one (#5700),
+  // so the controls that open the dialog say which grant is missing instead.
+  const canReadAddressById =
+    perms.can("read", "ip_address") ||
+    (!perms.can("read", "subnet") && perms.can("read", "subnet", subnet.id));
+  const editFormGate = permissionGate(
+    canReadAddressById,
+    NEEDS_ADDRESS_READ_TO_EDIT,
+  );
+
   // The same for removing the row: delete on this subnet (type-level or
   // scoped to it, #5338), or a delete grant on an address set that contains
   // the address (the server asks the same).
@@ -5734,7 +5752,9 @@ export function SubnetDetail({
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
   // #1287 — re-provision a lease-mirror row onto a static address.
-  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
+  const [reprovisionAddr, setReprovisionAddr] = useState<IPAddress | null>(
+    null,
+  );
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -7851,6 +7871,7 @@ export function SubnetDetail({
                                         className="rounded p-1 text-muted-foreground hover:text-foreground"
                                         title={`Edit ${addr.address}`}
                                         aria-label={`Edit ${addr.address}`}
+                                        {...editFormGate}
                                       >
                                         <Pencil className="h-3.5 w-3.5" />
                                       </button>
@@ -7905,6 +7926,7 @@ export function SubnetDetail({
                                 <ContextMenuSeparator />
                                 <ContextMenuItem
                                   onSelect={() => setEditingAddress(addr)}
+                                  {...editFormGate}
                                 >
                                   Edit…
                                 </ContextMenuItem>
@@ -7953,9 +7975,7 @@ export function SubnetDetail({
                                 </ContextMenuItem>
                                 {perms.isSuperadmin && (
                                   <ContextMenuItem
-                                    onSelect={() =>
-                                      setReprovisionIp(addr.address)
-                                    }
+                                    onSelect={() => setReprovisionAddr(addr)}
                                   >
                                     Re-provision to static…
                                   </ContextMenuItem>
@@ -8109,10 +8129,12 @@ export function SubnetDetail({
           onClose={() => setEditingAddress(null)}
         />
       )}
-      {reprovisionIp && (
+      {reprovisionAddr && (
         <ReprovisionAddressModal
-          ip={reprovisionIp}
-          onClose={() => setReprovisionIp(null)}
+          ip={reprovisionAddr.address}
+          mac={reprovisionAddr.mac_address}
+          leaseId={reprovisionAddr.dhcp_lease_id}
+          onClose={() => setReprovisionAddr(null)}
         />
       )}
       {viewingAddress && (
@@ -8130,6 +8152,7 @@ export function SubnetDetail({
               isReadOnly(viewingAddress.status)
             ) && permitsWriteIp(viewingAddress.address)
           }
+          editFormGate={editFormGate}
           onClose={() => setViewingAddress(null)}
           onEdit={() => {
             const a = viewingAddress;
@@ -8458,7 +8481,10 @@ export function DnsSyncModal({
 
         <div className="flex-1 overflow-auto px-5 py-4 space-y-5">
           {backfillResult && backfillResult.created.length > 0 && (
-            <div className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs">
+            <div
+              role="status"
+              className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+            >
               Backfill created {backfillResult.created.length} reverse zone
               {backfillResult.created.length === 1 ? "" : "s"}:{" "}
               <span className="font-mono">
@@ -8524,6 +8550,11 @@ export function DnsSyncModal({
                   {data.reverse_zone_skipped_reason && (
                     <p className="mt-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-700 dark:text-amber-400">
                       {data.reverse_zone_skipped_reason}
+                    </p>
+                  )}
+                  {data.reverse_view_gap && (
+                    <p className="mt-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-700 dark:text-amber-400">
+                      {data.reverse_view_gap}
                     </p>
                   )}
                 </div>
@@ -8808,6 +8839,7 @@ export function OrphansModal({
             <div className="flex items-center gap-3 border-b px-3 py-2 bg-muted/30 text-xs">
               <input
                 type="checkbox"
+                aria-label="Select all orphans"
                 checked={selected.size === orphans.length}
                 onChange={toggleAll}
               />
@@ -9165,6 +9197,9 @@ function EditSubnetModalForm({
     },
   });
   const hasAutoAddresses = autoAddressProbe ?? true;
+  // A multicast subnet takes no network / broadcast rows (#5833); the box
+  // stays usable only to remove stray ones.
+  const noBoundaryRows = subnet.kind === "multicast" && !hasAutoAddresses;
   const [autoAddresses, setAutoAddresses] = useState<boolean | null>(null);
   // Use detected value as the default; allow override
   const effectiveAutoAddresses =
@@ -9607,6 +9642,7 @@ function EditSubnetModalForm({
               type="checkbox"
               className="mt-0.5 h-4 w-4 rounded"
               checked={effectiveAutoAddresses}
+              disabled={noBoundaryRows}
               onChange={(e) => setAutoAddresses(e.target.checked)}
             />
             <div>
@@ -9614,9 +9650,11 @@ function EditSubnetModalForm({
                 Network / Broadcast records
               </span>
               <p className="text-xs text-muted-foreground">
-                {effectiveAutoAddresses
-                  ? "Network and broadcast addresses are present. Uncheck to remove them (e.g. for loopbacks or P2P links)."
-                  : "Network and broadcast addresses are not present. Check to add them."}
+                {noBoundaryRows
+                  ? "A multicast subnet holds group addresses, not endpoints, so it has no network or broadcast records."
+                  : effectiveAutoAddresses
+                    ? "Network and broadcast addresses are present. Uncheck to remove them (e.g. for loopbacks or P2P links)."
+                    : "Network and broadcast addresses are not present. Check to add them."}
               </p>
             </div>
           </label>

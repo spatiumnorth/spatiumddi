@@ -680,3 +680,21 @@ async def test_import_reads_json_text_back_only_for_multi_select(
     assert cf["labels"] == ["a", "b"]  # multi_select: back to a list
     assert cf["note"] == "[1,2]"  # text-typed: stays the string
     assert cf["free"] == "[3]"  # no definition: stays text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["not-a-uuid", 123, ["x"]])
+async def test_preview_json_malformed_space_id_is_422(
+    client: AsyncClient, db_session: AsyncSession, bad: object
+) -> None:
+    """A malformed ``space_id`` is a 422 naming the field, not a 500 (#5648)."""
+    user = await _seed_user(db_session)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    resp = await client.post(
+        "/api/v1/ipam/import/preview-json",
+        headers=headers,
+        json={"payload": {}, "space_id": bad},
+    )
+    assert resp.status_code == 422, resp.text
+    assert "space_id" in resp.json()["detail"]

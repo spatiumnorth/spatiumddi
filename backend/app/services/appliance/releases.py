@@ -39,6 +39,7 @@ import httpx
 import structlog
 
 from app.config import settings
+from app.core.versions import parse_release
 
 logger = structlog.get_logger(__name__)
 
@@ -139,13 +140,19 @@ def _failure_kind(exc: Exception) -> str:
 def release_channel(tag: str, is_prerelease: bool = False) -> str:
     """``nightly`` / ``prerelease`` / ``stable`` for a release tag (#2410).
 
-    Display-only: derived from the tag and GitHub's own prerelease flag,
+    Display-only: derived from the tag (any SemVer pre-release suffix) and
+    GitHub's own prerelease flag,
     not a subscription setting (that is #149).
     """
     t = tag.lower()
     if t.startswith("nightly"):
         return "nightly"
     if is_prerelease or "-rc" in t or "-beta" in t or "-alpha" in t:
+        return "prerelease"
+    # Any other SemVer pre-release suffix (``1.0.1-soak.2``), so the label
+    # holds offline too, when GitHub's own prerelease flag is unavailable (#5706).
+    parsed = parse_release(t.removeprefix("v"))
+    if parsed is not None and parsed.key[0] == 1 and parsed.key[4] != (1,):
         return "prerelease"
     return "stable"
 

@@ -1178,6 +1178,7 @@ function CheckList({
   selected,
   onChange,
   loaded = true,
+  error,
 }: {
   label: string;
   options: { id: string; name: string }[];
@@ -1185,12 +1186,26 @@ function CheckList({
   onChange: (next: string[]) => void;
   /** True once `options` is the complete current list (#5219). */
   loaded?: boolean;
+  /** The read's error: a list that failed to load is said, not left out (#5654). */
+  error?: unknown;
 }) {
   // A stored id naming a group / server that no longer exists would have no
   // box, so it could never be unticked while the forwarder still applied it.
   const known = new Set(options.map((o) => o.id));
   const stale = loaded ? selected.filter((id) => !known.has(id)) : [];
-  if (options.length === 0 && stale.length === 0) return null;
+  if (options.length === 0 && stale.length === 0) {
+    if (!error) return null;
+    return (
+      <div className="block">
+        <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+          {label}
+        </div>
+        <p role="alert" className="text-xs">
+          <ListReadError error={error} what="the options" />
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="block">
       <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -1314,6 +1329,7 @@ function LogStreamsSection({
             label="DNS server groups (none = all)"
             options={dnsGroups.data ?? []}
             loaded={dnsGroups.isSuccess}
+            error={dnsGroups.error}
             selected={get("dns_server_group_ids")}
             onChange={(v) => setFilter("dns_server_group_ids", v)}
           />
@@ -1321,6 +1337,9 @@ function LogStreamsSection({
             label="DNS servers (none = all)"
             options={dnsServers.flatMap((q) => q.data ?? [])}
             loaded={dnsGroups.isSuccess && dnsServers.every((q) => q.isSuccess)}
+            error={
+              dnsGroups.error ?? dnsServers.find((q) => q.error)?.error ?? null
+            }
             selected={get("dns_server_ids")}
             onChange={(v) => setFilter("dns_server_ids", v)}
           />
@@ -1395,6 +1414,7 @@ function LogStreamsSection({
             label="DHCP server groups (none = all)"
             options={dhcpGroups.data ?? []}
             loaded={dhcpGroups.isSuccess}
+            error={dhcpGroups.error}
             selected={get("dhcp_server_group_ids")}
             onChange={(v) => setFilter("dhcp_server_group_ids", v)}
           />
@@ -1402,6 +1422,7 @@ function LogStreamsSection({
             label="DHCP servers (none = all)"
             options={dhcpServers.data ?? []}
             loaded={dhcpServers.isSuccess}
+            error={dhcpServers.error}
             selected={get("dhcp_server_ids")}
             onChange={(v) => setFilter("dhcp_server_ids", v)}
           />

@@ -49,6 +49,7 @@ from app.services.dns.record_ops import (
 )
 from app.services.dns.rrset import stamp_rrsets_for_ops
 from app.services.dns.serial import bump_zone_serial
+from app.services.dns.signed_zone_ttl import mirror_ttl_cap
 from app.services.dns.tsig import (
     pull_zone_records_signed,
     resolve_group_transfer_key,
@@ -623,6 +624,7 @@ def _additive_import(
     importable_types: frozenset[str] | None = None,
     not_importable: set[RecordKey] | None = None,
     in_flight: Callable[[str, str], bool] | None = None,
+    ttl_cap: int | None = None,
 ) -> PullResult:
     """Create DNSRecord rows for on-wire entries that are missing from DB.
 
@@ -634,6 +636,10 @@ def _additive_import(
     to the server read (#2654). Such a record is not imported: a record whose
     delete has not reached the server yet would otherwise come straight back
     as a new row and be re-sent to the servers that already dropped it.
+
+    ``ttl_cap`` is the longest TTL a row may be stored with (#6541): a zone
+    that is meant to be signed, but is served unsigned for now, can answer
+    with a longer one.
     """
     if importable_types is None:
         importable_types = frozenset(_IMPORTABLE_TYPES)
@@ -662,13 +668,16 @@ def _additive_import(
             continue
 
         fqdn = zone_name_no_dot if rec.name == "@" else f"{rec.name}.{zone_name_no_dot}"
+        ttl = rec.ttl
+        if ttl_cap is not None and ttl is not None:
+            ttl = min(ttl, ttl_cap)
         row = DNSRecord(
             zone_id=zone.id,
             name=rec.name,
             fqdn=fqdn,
             record_type=rtype,
             value=rec.value,
-            ttl=rec.ttl,
+            ttl=ttl,
             priority=rec.priority,
             weight=rec.weight,
             port=rec.port,
@@ -686,7 +695,7 @@ def _additive_import(
                 "fqdn": fqdn,
                 "record_type": rtype,
                 "value": rec.value,
-                "ttl": rec.ttl,
+                "ttl": ttl,
             }
         )
 
@@ -777,6 +786,7 @@ async def pull_zone_from_server(
         importable_types=_syncable_types(driver, _IMPORTABLE_TYPES),
         not_importable=_not_importable(primary, db_rows, zone.name),
         in_flight=(await server_ops_touching(db, zone, primary, None)).queued_at,
+        ttl_cap=await mirror_ttl_cap(db, zone),
     )
     if apply and result.imported:
         await db.flush()
@@ -1267,6 +1277,7 @@ async def sync_zone_with_server(
         importable_types=_syncable_types(driver, _IMPORTABLE_TYPES),
         not_importable=_not_importable(primary, db_rows, zone.name),
         in_flight=(await server_ops_touching(db, zone, primary, None)).queued_at,
+        ttl_cap=await mirror_ttl_cap(db, zone),
     )
     if apply and pull_result.imported:
         await db.flush()

@@ -207,6 +207,8 @@ and DHCP roles on every node you expect to keep serving during a failover.
 
 The installer's **hard disk floor is 32 GiB** for every role (raised from 24 GiB — issue #312: a 24 GiB disk left `/var` only ~7 GiB, and the Control plane's first boot tipped the kubelet DiskPressure threshold into an eviction storm). RAM has a hard floor as well, and the installer does not enforce it: the kubelet sets aside 2 GiB on every node (`kube-reserved` 1 GiB, `system-reserved` 512 MiB and the 512 MiB `memory.available` eviction threshold — #1124) and schedules pods only into what is left. A single-node control plane requests about 1.6 GiB, so it needs **at least 4 GiB of RAM** to start at all, and a DNS / DHCP appliance **at least 3 GiB**; below that the pods stay `Pending` on `Insufficient memory`. The serving roles add their own requests on top of that: BIND and Technitium 256Mi (BIND's is an eighth of its RAM-sized memory limit, so 256Mi up to a ~10 GB node and more above, #2223), Kea, PowerDNS and the looking-glass collector 128Mi each. They are sized above the pods' idle working sets because the kubelet evicts a pod running over its memory request before any pod within its request, whatever the PriorityClasses say (#1828). A single node with the control plane plus the DNS and DHCP roles therefore requests about 2 GiB, which uses up all the allocatable memory a 4 GiB node has. That includes an existing install: a slot upgrade to a release carrying #1124 on a smaller box comes back with nothing schedulable. 8 GiB remains the comfortable recommendation for a control plane. When the operator picks the **Control plane** role on a box below the recommended 40 GiB disk / 8 GiB RAM, `spatium-install` shows a soft sizing warning before proceeding (the lighter Appliance/agent role is fine at the 32 GiB floor and gets no warning). A headless preseed install skips that screen, so the same shortfall is a `WARN:` line in the install log instead of a refusal (#4661). Each control-plane **HA member** sizes the same as a standalone control plane (4 vCPU / 8 GiB) — every member runs a full api / worker / Postgres replica / Redis. SSD is strongly preferred for the etcd + Postgres write path; the installer's disk floor assumes the baked image set lands on the slots, not RAM.
 
+**DHCP DISCOVER flood alert needs no node-side setting (#5704).** Enabling the *DHCP DISCOVER flood* rule on **Admin → Alerts** is the whole switch: the control plane sends it to the `dhcp-kea` pod in its config bundle, and the pod starts counting DISCOVERs without a restart. Do not add `DHCP_DISCOVER_WATCH_ENABLED` to `global.extraEnv`, which goes to every service container and replaces the BIND9 pod as well. The pod already carries the `NET_RAW` capability the watch needs. If the rule is enabled and no agent reports the watch running, the rule's row says so; a Windows DHCP server cannot be watched.
+
 ### Appliance management surfaces (k3s-aware)
 
 The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api pod's mounted ServiceAccount:
@@ -940,6 +942,12 @@ a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
 costs a brief api outage.
 
+A member whose leave was refused keeps everything a member has (#5632): its
+`spatium.io/role-control-plane` label, so control-plane pods and its own
+Postgres instance can still be placed on it, the node-local api, and the right
+to write the shared role chart. Its row reads `failed` with the reason until
+the next demote, which can be tried at once.
+
 A promote stamps a fresh transition id and time on the row, and the heartbeat
 hands the node the id and the promote's age (#1903). The node's join sidecar can
 still say `ready <seed>` from an earlier membership, as on a box Replace evicted
@@ -953,6 +961,23 @@ provably older than the promote; anything ambiguous, such as a node whose join a
 older supervisor fired before being upgraded, is reported and not re-fired. On a
 box that still holds the seed's join drop-in, the fired join re-drives without
 wiping k3s (#1052) and settles once the node is Ready.
+
+The join does not start until the node's own firewall opens the etcd ports to
+its peers (#6252). One heartbeat carries both the join order and the peer list,
+and the join stops k3s with the supervisor's pod inside it, so the supervisor
+hands the ruleset to the host first and writes the join trigger only once
+`firewall-applied-hash` and `firewall-applied-status` say it is loaded. It waits
+a few seconds in the same heartbeat, then looks again on each later one. It
+never joins over a ruleset that is not loaded: after 5 minutes the row reads
+`failed` with the reason and the last firewall status, nothing on the node has
+changed, and the join still starts if the ruleset loads while the control plane
+is retrying.
+
+The host starts each runner from a `.path` unit watching its trigger file. A
+file written while systemd is in a `daemon-reload` is missed by that watch, so
+`spatiumddi-trigger-rearm.timer` looks every 20 s for a trigger at least 30 s old
+whose runner has not been started since it was written, and starts it (#6253). A
+trigger left by an earlier boot is not started.
 
 A demote is refused (409) while any control-plane member is unhealthy — no
 heartbeat for 90 s, or a k8s Node that is NotReady or missing — and the
@@ -1791,6 +1816,86 @@ lockout is a rebuild, which is why the escalation says so in as many words
 rather than describing the console as a recovery path.
 
 ---
+
+## Pod and Service networks: nodes and pods only
+
+The appliance forwards packets for the cluster's internal networks (the pod
+and Service CIDRs chosen at install) only between its own nodes and pods. A
+machine elsewhere that routes those CIDRs by way of an appliance gets no
+answer: its packets are dropped on arrival. The same goes for a packet that
+arrives from outside with a pod or Service address as its source.
+
+**If you routed to pod or Service addresses on purpose** (a static route on a
+router or a monitoring host pointing a pod or Service CIDR at an appliance
+node), that stops working. Use an address the appliance publishes instead: a
+node address with its published port or a NodePort, or a MetalLB
+LoadBalancer address. Those paths are unchanged, as are the Web UI, DNS,
+DHCP and relays, and node joins.
+
+**How it works.** `spatium-cluster-scope` loads its own nftables table,
+`inet spatium_cluster_scope`. Its `prerouting` chain runs at priority
+`mangle`: after connection tracking and ahead of kube-proxy's DNAT. It
+therefore judges the destination the sender wrote, so a Service backed by a pod and one backed by a host process (which
+arrives in `input`, not `forward`) are treated alike. A packet for one of the
+CIDRs is accepted only from this node (`lo`), its pods (`cni0`) or another
+node of the cluster, or when it answers a connection one of those opened
+(k3s does not masquerade IPv6 by default, so such answers are addressed to the
+pod). The node's own addresses are never matched. A second chain, `forward`,
+drops a packet that leaves the CIDRs for another machine but did not come from
+a pod on this node: a pod's packets leave from the node the pod runs on. It is a
+separate table so that a reload of `/etc/nftables.conf` (every firewall, SSH,
+SNMP or NTP apply) leaves it in place, and it does not depend on the
+supervisor or the control plane. The Firewall tab shows the role drop-in,
+not this table, and an `/etc/nftables.d/` drop-in cannot override it (a drop
+is final, whatever another table accepts).
+
+* **CIDRs** come from the node: k3s's `config.yaml` and `config.yaml.d/`,
+  flannel's `/run/flannel/subnet.env` and the cluster's `ServiceCIDR`
+  objects (a node that joined a cluster pins none and runs with the
+  cluster's). What the cluster said last is kept in
+  `/var/lib/spatium-cluster-scope/` for the next boot.
+* **Other nodes** are the ones flannel (`host-gw`) has a route to,
+  `<peer's pod subnet> via <peer's address>`, matched by address and by
+  hardware address. `spatium-cluster-scope-watch.service` follows route
+  changes, so a node that joins is accepted within about a second of its
+  route appearing (10 s at worst), and a removed node stops being accepted
+  as soon as flannel removes its route. A node with no route to a peer
+  cannot answer that peer's pods anyway. A node that was down while another
+  was removed may keep the old route, and accept that address, until it
+  reboots.
+* **A node joining** reaches the seed on its node address (6443, etcd), which
+  this never matches. On the joiner, a Service CIDR that differs from k3s's
+  default is picked up within a minute of its apiserver answering.
+
+Peers are recognised by their addresses, so this assumes what the rest of
+the cluster firewall assumes: no other machine on the node network is using a
+node's address.
+
+**Upgrades.** It ships in the slot image, so a node gets it when it boots the
+new slot, whatever version its supervisor or the control plane runs. During a
+rolling cluster upgrade each node applies it as it is upgraded; a node still
+on the older release keeps forwarding for the LAN, and what it forwards
+reaches the upgraded nodes as traffic from a peer, so the change is complete
+when the last node is upgraded. Rolling a slot back removes it on that node.
+
+**Turning it off on one node**, to rule it out while troubleshooting:
+
+```bash
+sudo mkdir -p /var/lib/spatium-cluster-scope
+sudo touch /var/lib/spatium-cluster-scope/disabled   # table removed within 10 s
+sudo rm /var/lib/spatium-cluster-scope/disabled      # loaded again within 10 s
+```
+
+The file is on `/var`, so it stays across reboots and slot upgrades until you
+remove it.
+
+To see what is loaded and how many packets were dropped (the counters restart
+whenever the table is reloaded, for example when a node joins):
+
+```bash
+sudo nft list table inet spatium_cluster_scope
+sudo spatium-cluster-scope print     # what it would load now
+```
 
 ## Post-#170 architecture (2026-05-14, superseded by #183)
 
@@ -3631,6 +3736,10 @@ installer excludes both paths from the live-root copy.
      then renamed into place, so the running k3s never imports a
      half-written tarball (#1630).
    - The active slot is never touched.
+   - Before the download, if `saved_entry` names the slot about to be
+     overwritten (an unrebooted "Set as default" / rollback onto it),
+     the runner sets the default back to the running slot, so step 5's
+     fallback is the release that works (#5721).
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
@@ -3835,15 +3944,16 @@ it is up. The manual way round, which also works on a build
 without this hold: turn BGP mode off in Settings while still on 1.1.0, let
 MetalLB settle, switch and reboot, then turn BGP mode on again.
 
-Two other ways back to 1.0.3 have no such hold in 1.1.0 (#5708): Fleet's
-"Schedule OS upgrade" with an older image, and an upgrade trial that is not
-committed and reverts on the next reboot. With BGP mode on, either can boot
-1.0.3 into the dead-VIP state above. Use the manual way round before
-scheduling an older image. After an unplanned revert, booting 1.1.0 again
-brings the VIP back. That boot is a trial boot too, so if whatever kept the
-first trial from committing is still there, the next reboot goes back to
-1.0.3 again: once 1.1.0 is up and healthy, **Approve trial** in Fleet keeps
-the slot.
+Two other ways back to 1.0.3 are held the same way (#5708): Fleet's
+"Schedule OS upgrade" with an older image (held from the moment it is
+scheduled, so the VIP rides on MetalLB's own speaker through the download
+too), and an upgrade trial that is not committed and reverts on the next
+reboot (held until the slot is committed). The same IPv4 / IPv6 caveat
+applies: while the trial runs, an IPv4 VIP rides MetalLB's own speaker and an
+IPv6 VIP is not announced, until the slot is committed and `external: true`
+is written. If a trial keeps failing to commit, the next reboot goes back to
+1.0.3 and 1.1.0 is a trial boot again: once it is up and healthy,
+**Approve trial** in Fleet keeps the slot and lets BGP mode take over.
 
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry
@@ -4089,7 +4199,8 @@ Upgrade. That button opens a wide modal with the same release
 picker plus a pre-filled copy-paste command:
 
   ```
-  # Docker:
+  # Docker (set SPATIUMDDI_VERSION in .env to the same release as well, or the
+  # next plain `docker compose up -d` puts the old one back):
   SPATIUMDDI_VERSION=2026.05.12-2 docker compose pull && \
   SPATIUMDDI_VERSION=2026.05.12-2 docker compose up -d
 
@@ -4377,8 +4488,9 @@ ran without swap.
 2. **URL** (connected install). Operator pastes the GitHub release
    asset URL — same `https://github.com/.../spatiumddi-appliance-
    slot-amd64.raw.xz` shape the per-box flow uses. Each node fetches
-   independently. The URL must start with `https://` (or `file://`, for an
-   image already placed on every node): the supervisor refuses any other
+   independently. The URL must start with `https://` (or `file:///absolute/path`,
+   for an image already placed on every node; a `file://` address with a host
+   part or `%`-encoding is refused): the supervisor refuses any other
    scheme, cleartext `http://` included, so Plan — and the per-box
    schedule — answer 422 for one rather than letting each node's stage step
    wait out its timeout for a download that never starts (#1752).

@@ -143,7 +143,7 @@ python3 scripts/seed_demo.py http://localhost:8000 admin <your-password>
 If the admin password is lost, reset it directly against the database inside the API container:
 
 ```bash
-docker compose exec api python - <<'EOF'
+docker compose exec -T api python - <<'EOF'
 from app.core.security import hash_password
 import asyncio
 from sqlalchemy import update
@@ -285,7 +285,7 @@ The default single Redis container uses `maxmemory-policy allkeys-lru` for Celer
 
 > **A dead client cannot block the migration (#3932).** The bundled Postgres starts with TCP keepalives of 60 s / 10 s / 6 (a vanished peer's session is dropped in about two minutes) and `idle_in_transaction_session_timeout=1h` as a backstop for a stuck live client. `migrate` sets a `MIGRATION_LOCK_TIMEOUT_SECONDS` (30) `lock_timeout`; after each timed-out wait it logs `migration waiting on lock held by pid N`, ends `idle in transaction` sessions of the app's role that it is waiting on (`pg_blocking_pids`) and that have been idle over `MIGRATION_STALE_IDLE_TXN_SECONDS` (default 300), and retries, without limit unless `MIGRATION_LOCK_RETRIES` is set, so a migration behind a running backup still waits it out. Changing the `command` recreates the `postgres` container once on the first `docker compose up` after upgrading; an external database needs the same settings applied by its operator.
 
-> **Take a backup before upgrading.** Sign in as a superadmin → **System Admin → Backup → Manual → Build + download**, supply a passphrase you'll remember (or pick a configured destination's **Run now** button). The archive is the single rollback artifact if the upgrade goes sideways. See §9 below for the full backup / restore surface.
+> **Take a backup before upgrading.** Sign in as a superadmin → **System Admin → Backup → Manual → Build + download**, supply a passphrase you'll remember (or pick a configured destination's **Run now** button). The archive is what brings you back if the upgrade goes wrong: see [Going back to the release before](#going-back-to-the-release-before), and §9 for the full backup / restore surface.
 
 ```bash
 # Refresh docker-compose.yml and .env.example for any new fields
@@ -310,7 +310,7 @@ them with `--profile` on the command line instead, pass the same `--profile`
 flags to both `pull` and `up -d`, or those containers keep running the old
 images against the newly migrated control plane.
 
-If you skipped the backup and need to roll back: every restore takes a `pre-restore-{ts}.zip` safety dump under `/var/lib/spatiumddi/backups/` automatically (passphrase is the literal string `pre-restore-safety`). That gets you back to wherever the last restore landed — but it does **not** cover an upgrade you ran without a restore in between, so the build-and-download nudge above is the durable hedge.
+If you skipped the backup and need to roll back: every restore takes a `pre-restore-{ts}.zip` safety dump under `/var/lib/spatiumddi/backups/` automatically (passphrase is the literal string `pre-restore-safety`). That gets you back to wherever the last restore landed — but it does **not** cover an upgrade you ran without a restore in between, so take the backup above. Since 1.0.2 the migrate step also writes a snapshot before it changes the database; [Going back to the release before](#going-back-to-the-release-before) uses it.
 
 ### Versions: track latest, or pin a release
 
@@ -332,7 +332,7 @@ docker compose run --rm migrate
 docker compose up -d
 ```
 
-Bump the pinned version when you are ready to upgrade and re-run the same three commands.
+Bump the pinned version when you are ready to upgrade and re-run the same three commands. Always change it in `.env`: a version written only in front of the command (`SPATIUMDDI_VERSION=... docker compose up -d`) is forgotten, and the next plain `docker compose up -d` puts the old release back over the newer database. The API, the console, DNS and DHCP then stay down until `.env` names the newer release and you run `docker compose up -d` again.
 
 > Pin with the current `docker-compose.yml`: it pulls from `ghcr.io/spatiumnorth/`, where every release tag is published. A copy taken from a release tag up to and including `2026.09.04-1`, or from a checkout older than the organization move (#1100), names `ghcr.io/spatiumddi/` instead, which now answers `denied`. `git pull` first, or change `ghcr.io/spatiumddi/` to `ghcr.io/spatiumnorth/` in your copy.
 
@@ -340,10 +340,39 @@ Bump the pinned version when you are ready to upgrade and re-run the same three 
 
 - **Backups.** Besides the Build + download button above, you can pick a configured remote destination's **Run now**. Ten destination kinds ship (local volume, S3, SCP, Azure Blob, SMB, FTP, GCS, WebDAV, NFS, HTTPS PUT), plus selective per-section restore, cross-install secret rewrap and an alembic upgrade on restore. See §9 and [SYSTEM_ADMIN.md](../features/SYSTEM_ADMIN.md).
 - **`docker compose run --rm migrate`** runs alembic against your current schema and is safe to run on every upgrade: it exits as a no-op when there are no new migrations.
-- **Downgrades are not supported.** Database migrations are forward-only. If a release introduces a schema change, you cannot roll back to a tag that predates it without restoring a database backup. Snapshot Postgres before a major-version upgrade you are not sure about.
+- **Migrations only go forward.** Setting an older version alone does not work once a release has changed the database: the migrate step refuses, and the API, DNS and DHCP containers are not started. See [Going back to the release before](#going-back-to-the-release-before).
 - **Read the CHANGELOG.** The entry for your target version carries any release-specific upgrade notes (for example, operators on Kea HA must read theirs before upgrading).
 - **The sidebar shows the running version** in the bottom-left corner and an `update available` badge when a newer GitHub release exists. The version probe runs hourly.
 
+
+### Going back to the release before
+
+This puts back the database as it was before the upgrade, on the same host with the same `.env`. **Every change made since then is lost.** The "put the snapshot back" call that the migrate step's message names works on the appliance only.
+
+```bash
+# 1. The snapshot that the migrate step wrote before the upgrade. Or use the
+#    archive you downloaded; it holds the same file, database.dump.
+docker compose cp api:/var/lib/spatiumddi/backups/pre-upgrade ./pre-upgrade
+ls -l ./pre-upgrade            # stop here if the archive you need is not listed
+
+# 2. Stop everything. Then set SPATIUMDDI_VERSION in .env to the release you
+#    came from (a number such as 1.1.0, not "latest").
+docker compose stop
+
+# 3. Replace the database with an empty one and load the snapshot into it.
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -U spatiumddi -d postgres -v ON_ERROR_STOP=1 \
+  -c 'DROP DATABASE spatiumddi WITH (FORCE)' \
+  -c 'CREATE DATABASE spatiumddi TEMPLATE template0'
+unzip -p ./pre-upgrade/<ARCHIVE>.zip database.dump \
+  | docker compose exec -T postgres pg_restore --exit-on-error --no-owner --no-acl \
+      -U spatiumddi -d spatiumddi
+
+# 4. Start the old release. Add your --profile flags if you use them.
+docker compose up -d
+```
+
+If you have only set the version back and everything is down, nothing is lost: name the newer release in `.env` again and run `docker compose up -d`.
 
 ### Moving stored credentials onto a dedicated key
 
@@ -439,14 +468,26 @@ Upgrading from a compose file that had this volume commented out (every release 
 
 ### Out-of-band PostgreSQL dump (fallback only)
 
-The in-app backup is the supported path — it captures the encrypted master key, the alembic head, and every Fernet-encrypted column in a single zip. A bare `pg_dump` of the postgres container does **not** capture the master key (which lives in the api container's env), so cross-install restores from a raw dump need the operator to manually copy `SECRET_KEY` to the destination. Use the in-app backup unless you specifically need a SQL dump for a migration script.
+The in-app backup is the supported path — it captures the encrypted master key, the alembic head, and every Fernet-encrypted column in a single zip. A bare `pg_dump` of the postgres container does **not** capture the master key (which lives in the api container's env), so cross-install restores from a raw dump need the operator to manually copy `SECRET_KEY` (and `CREDENTIAL_ENCRYPTION_KEY`, if it is set) to the destination. Use the in-app backup unless you specifically need a SQL dump for a migration script.
 
 ```bash
 # Out-of-band dump — diagnostic / migration-script use only
 docker compose exec -T postgres pg_dump -U spatiumddi spatiumddi | gzip > postgres-only-$(date +%Y%m%d).sql.gz
+```
 
-# Restore the SQL dump
-gunzip -c postgres-only-YYYYMMDD.sql.gz | docker compose exec -T postgres psql -U spatiumddi spatiumddi
+The dump can only be loaded into an **empty** database. Loaded into the running one it brings no changed or deleted row back, and sign-ins fail afterwards. So these commands replace the database; every change made since the dump is lost:
+
+```bash
+docker compose stop
+# Only if you upgraded since the dump: set SPATIUMDDI_VERSION in .env back to
+# the release the dump was made on.
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -U spatiumddi -d postgres -v ON_ERROR_STOP=1 \
+  -c 'DROP DATABASE spatiumddi WITH (FORCE)' \
+  -c 'CREATE DATABASE spatiumddi TEMPLATE template0'
+gunzip -c postgres-only-YYYYMMDD.sql.gz \
+  | docker compose exec -T postgres psql -q -U spatiumddi -v ON_ERROR_STOP=1 spatiumddi
+docker compose up -d       # add your --profile flags if you use them
 ```
 
 ### Redis backup

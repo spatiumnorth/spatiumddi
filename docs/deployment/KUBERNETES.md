@@ -101,7 +101,7 @@ Helm catalog or with Helm:
 
 ```bash
 helm repo add openshift-helm-charts https://charts.openshift.io/
-helm install spatiumddi openshift-helm-charts/spatiumnorth-spatiumddi \
+helm install spatiumddi openshift-helm-charts/spatiumddi \
   --version 1.1.0 -n spatiumddi --create-namespace \
   -f values-openshift-certified.yaml
 ```
@@ -1175,6 +1175,27 @@ without one it holds the api at `minReplicas`. Install
 workload defines an HPA — `frontend` / `worker` are fixed-replica Deployments
 (scale by editing `*.replicas`) and `beat` is a hard singleton.
 
+### Worker liveness probe and restarts
+
+The worker has no HTTP listener. Its liveness probe runs
+`python -m app.worker_liveness`, which pings that one worker through Redis,
+every 60 s with 60 s to answer, and restarts the container after three
+failures in a row. The same probe is in the Helm chart (and so on the
+appliance) and in `k8s/base/`.
+
+| What happens | When the container is restarted |
+|---|---|
+| The worker's main process hangs, or it stops taking messages | 2.5 to 3.5 minutes later, plus up to 90 s (`terminationGracePeriodSeconds`) if it does not act on the stop |
+| Redis cannot be reached | not for 300 s; then after three more failures, about 7 to 9 minutes into the outage |
+| The node or the container is short of CPU | not, as long as one probe in three answers: it has 50 s, of which the worker's answer may take 20 s |
+| All pool children are stuck, the main process is fine | not: the ping is answered by the main process |
+
+A restart from the probe can look like an ordinary stop: exit code 0, reason
+`Completed`, `Warm shutdown` in the log. A main process that is really hung
+cannot act on the stop and is killed after the 90 s: exit code 137, reason
+`Error`. Either way the pod's events say `failed liveness probe`. A task that
+is running gets those 90 s to finish.
+
 ### Worker `NET_RAW`
 
 `nmap`'s SYN scans and `-O` OS detection (the device-profiling auto-nmap path)
@@ -1321,7 +1342,7 @@ kubectl apply --server-side -f \
 
 > **Match the operator line to your cluster, not to this page.** CNPG
 > publishes a support matrix per minor: 1.30.x covers Kubernetes
-> 1.34-1.36, which is what the appliance ships (k3s v1.36.5+k3s1). On an
+> 1.34-1.36, which is what the appliance ships (k3s v1.36.7+k3s1). On an
 > older cluster, apply the CNPG line whose matrix includes your version
 > instead — a newer operator against an untested Kubernetes is the one
 > combination CNPG will not support.
@@ -1605,6 +1626,12 @@ defaults, such as the #3110 api sizing
 At the first upgrade to a chart with #3111 the api's replica count changes
 hands; the [chart README](https://github.com/spatiumnorth/spatiumddi/blob/main/charts/spatiumddi/README.md#the-apis-replica-count-under-the-autoscaler-3111)
 says what each kind of release sees.
+
+If you have ever set `image.tag` (the command of the console's "Manual upgrade"
+dialog does), both forms keep it: Helm reports the new chart as deployed while
+the old release goes on running. `helm get values ddi -n spatiumddi` shows it.
+Add `--set image.tag=` (empty) to the command, and the images follow the chart
+again.
 
 Each upgrade renders a fresh per-revision migrate Job; the api / worker / beat
 pods' `wait-for-migrate` init containers hold their rollout until the new

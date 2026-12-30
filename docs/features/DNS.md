@@ -658,7 +658,7 @@ DNSServerOptions.forward_policy: enum(
 )
 ```
 
-- **BIND9:** `forwarders { 1.1.1.1; 8.8.8.8; }; forward first|only;` in `options {}` (group-level; per-view forwarders are not implemented, see #3523)
+- **BIND9:** `forwarders { 1.1.1.1; 8.8.8.8; }; forward first|only;` in `options {}` (group-level; a view can override them with its own forwarders, BIND9 only, see #3523)
 - Per-zone forward overrides (stub/forward zone type) take precedence over global forwarders
 
 ### 3.2 Recursion
@@ -720,8 +720,23 @@ stores only the *public* state it reports back (DS rrset + per-key status),
 so there is no private-key custody.
 
 - **Policies** are managed at **DNS → DNSSEC Policies** (`/dns/dnssec-policies`).
-  A built-in `default` policy (ECDSAP256SHA256, NSEC, unlimited KSK +
-  90-day auto-rolled ZSK) is seeded and read-only.
+  A built-in `default` policy is seeded and read-only. It is BIND's own
+  `default`: ECDSAP256SHA256, NSEC, one combined signing key (CSK) with an
+  unlimited lifetime — no separate KSK / ZSK and no rollover. (The stored
+  0 / 90-day lifetime columns on that row are never sent to BIND; the page
+  draws it as "CSK, unlimited".)
+- **A signed zone on BIND9 may hold no TTL over 86400 seconds (one day)**
+  ([#6541](https://github.com/spatiumnorth/spatiumddi/issues/6541)). named
+  does not load a signed zone holding a longer one (`max-zone-ttl`), the
+  zone's default TTL and every record included; the SOA refresh, retry,
+  expire and minimum timers do not count. Signing such a zone is refused and
+  names a record, and so is giving a signed zone a longer TTL. Records that
+  IPAM, DHCP, DDNS and Sync with Servers write themselves are written with
+  86400 instead. PowerDNS and Technitium have no such limit. A zone that
+  breaks it all the same (signed before this check existed) is served
+  unsigned, with a message on the server, until its TTLs are lowered; a
+  served signed zone that gains a longer TTL keeps its last good copy. The
+  other zones of the group keep applying.
 - **Sign a zone** from its DNSSEC card (`POST .../dnssec/sign` with an
   optional `policy_id` — null ⇒ `default`). Signing is **config-driven**:
   flipping `dnssec_enabled` (+ policy) reshapes the agent ConfigBundle, the
@@ -927,7 +942,7 @@ View override  (per-view recursion, allow-query, allow-query-cache)
 Server default (DNSServerOptions — applies to all views/zones on that server)
 ```
 
-Forwarders are **group-level only**: a view has no forwarder fields and the only view-level options the agent renders are `match-clients`, `match-destinations`, recursion, `allow-query` and `allow-query-cache`, so every view inherits the group's `forwarders`. Per-view forwarders are tracked in [#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523).
+Forwarders are set on the group and, optionally, per view: a view takes its own `forwarders`, `forward_policy`, `forward_transport` and `forward_tls_hostname`, and the BIND9 agent renders them inside that view's `view {}` block. A view that sets none inherits the group's `forwarders`. See "A view can have its own default forwarders" ([#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523)).
 
 The driver is responsible for generating the correct BIND9 config that reflects this layered precedence. Service-layer code must not hard-code driver specifics.
 
@@ -1035,7 +1050,9 @@ fields to change.
 - **API**: `POST/GET /dns/groups/{g}/zones/{z}/scheduled-changes`, `GET`/`PUT`
   `…/{id}`, `POST …/{id}/cancel`. `scheduled_at` needs a UTC offset (`Z` is
   fine) and is stored and returned in UTC; a time in the past, or more than 366
-  days ahead, is a 422. The list filters on `state`, `action` and `record_id`.
+  days ahead, is a 422. The list filters on `state`, `action` and `record_id`. It is soonest-first, ties
+  broken by id; `newest_first=true` reverses both. The panel reads every pending
+  change (paged) and then the finished ones latest first.
   The record's content is validated when it is scheduled (type, value, driver
   rules), so a bad payload fails now and not at 02:00.
 - **Execution**: a beat task (every 30 s, gated on `core.dns`) claims each due
@@ -1064,6 +1081,12 @@ fields to change.
   A scheduled deactivation (a delete) moves the record to the Trash, which
   cancels the changes queued behind it. A change whose earlier one is still
   running waits for the next sweep.
+- **Changes due at one instant** (#5921): the Apply at time takes whole minutes,
+  so a cutover's two changes usually share it. They run removals first (deactivate
+  before edit before activate), whichever was made first, so "activate the new A,
+  deactivate the old CNAME" swaps cleanly. The order ranks across records; one
+  record's changes at that instant stay in the order they were made. The panel
+  lists them in the order they run.
 - **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
   (the reason is on the row), and a restore does **not** re-arm them; schedule
   again. A trashed zone's changes are hidden from the API and the Copilot with
@@ -1767,6 +1790,7 @@ carry a startup probe on the same :53 check with a 60-minute budget (10 s x
 listens is still restarted, after the budget. Raise it for a larger group:
 `dns.startupProbe.failureThreshold` on the appliance role chart,
 `dnsAgents.startupProbe` (or `servers[].startupProbe`) on the umbrella chart.
+The probe script (`spatium-dns-ready`) prints one line saying why it failed (marker missing, the status a query got, or no reply), so the `Startup probe failed:` event on a starting pod carries a reason (#5944); the startup probe also waits 5 s (`initialDelaySeconds`) before its first try.
 
 **Resolver cache.** BIND's `max-cache-size` sizes one cache, every view with
 recursion has its own, and the default is 90 % of physical memory for each:
@@ -3535,7 +3559,7 @@ falls back to plain transfers rather than to none. **Read before enabling:**
 BIND applies the list to the TLS transport only, so transfers over plain TCP
 stop matching it, including the control plane's own drift and ingest reads.
 Enable it when every consumer of the group's zones speaks XoT. Default off;
-Settings → DNS → group options → Encrypted transports.
+On the DNS page, in the server group's Options tab, in the Encrypted transports (DoT / DoH) card (shown while DNS over TLS is on).
 
 ### 20.5 Verifying
 

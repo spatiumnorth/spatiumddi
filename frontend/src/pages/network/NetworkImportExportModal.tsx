@@ -408,7 +408,10 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
                                 <CheckCircle2 className="h-3 w-3" /> created
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 text-red-600">
+                              <span
+                                role="alert"
+                                className="inline-flex items-center gap-1 text-red-600"
+                              >
                                 <AlertCircle className="h-3 w-3" />{" "}
                                 {result.error}
                               </span>

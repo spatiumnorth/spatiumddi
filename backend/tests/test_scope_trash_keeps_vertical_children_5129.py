@@ -81,6 +81,13 @@ async def test_trash_round_trip_keeps_vertical_child(
         trash = "ip_block" if via == "block" else "ip_space"
         path = "blocks" if via == "block" else "spaces"
         r = await client.delete(f"/api/v1/ipam/{path}/{rid}", headers=h)
+        if kind == "multicast" and via == "space":
+            # #5817: a multicast group holds its space, so the space is not sent to
+            # the Trash at all (it could never be purged); nothing to round-trip.
+            assert r.status_code == 409, r.text
+            assert "multicast group" in r.json()["detail"]
+            assert await _child_present(db_session, kind, row_id)
+            return
         assert r.status_code == 204, r.text
     db_session.expire_all()
     # The delete kept the row, and the child on it.

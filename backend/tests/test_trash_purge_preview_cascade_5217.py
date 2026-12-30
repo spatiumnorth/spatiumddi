@@ -137,7 +137,12 @@ async def test_trash_purge_request_for_a_scope_counts_pools_and_reservations(
 
     r = await client.delete(f"/api/v1/admin/trash/dhcp_scope/{scope.id}", headers=h)
     assert r.status_code == 202, r.text
-    assert "cascades 1 DHCP pool(s) + 1 reservation(s)" in r.json()["preview_text"]
+    text = r.json()["preview_text"]
+    assert "cascades 1 DHCP pool(s) + 1 reservation(s)" in text
+    # #5653 — and the addresses the reservations kept through the Trash.
+    assert "addresses those reservations kept through the Trash" in text
+    assert "DNS aliases" in text
+    assert "E911 location binding" in text
 
 
 @pytest.mark.asyncio

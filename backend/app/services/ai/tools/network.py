@@ -193,6 +193,15 @@ async def list_alert_rules(
         stmt = stmt.where(AlertRule.enabled.is_(True))
     stmt = stmt.order_by(AlertRule.name.asc())
     rows = (await db.execute(stmt)).scalars().all()
+    from app.services.dhcp import discover_rates  # noqa: PLC0415
+
+    # #5704 — the DISCOVER-flood rule reads only what a Kea agent's DISCOVER
+    # watch ships; say whether any agent is running it.
+    watch = (
+        await discover_rates.watch_status(db)
+        if any(r.rule_type == discover_rates.FLOOD_RULE_TYPE for r in rows)
+        else None
+    )
     return [
         {
             "id": str(r.id),
@@ -200,6 +209,11 @@ async def list_alert_rules(
             "rule_type": r.rule_type,
             "enabled": r.enabled,
             "severity": r.severity,
+            **(
+                {"discover_watch": watch}
+                if watch is not None and r.rule_type == discover_rates.FLOOD_RULE_TYPE
+                else {}
+            ),
         }
         for r in rows
     ]

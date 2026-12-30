@@ -81,7 +81,7 @@ const WORDS: Record<string, FieldWords> = {
   },
   status: {
     label: "Status",
-    hint: "Defaults to allocated. A static DHCP address needs a MAC address.",
+    hint: "Defaults to allocated. A static DHCP address needs a MAC address, or a DUID on an IPv6 address.",
     options: IP_STATUSES,
     optionLabels: IP_STATUS_LABELS,
   },
@@ -90,6 +90,10 @@ const WORDS: Record<string, FieldWords> = {
     hint: "For example web01.prod.example.com.",
   },
   mac_address: { label: "MAC address", hint: "In any standard format." },
+  duid: {
+    label: "DUID",
+    hint: "DHCPv6 DUID, as hex octets separated by colons. For a static DHCP IPv6 address or an IPv6 reservation, in place of a MAC address.",
+  },
   zone_id: { label: "Zone", hint: "The zone the record is created in." },
   scope_id: { label: "Scope", hint: "The DHCP scope the reservation is in." },
   record_type: { label: "Record type", options: DNS_RECORD_TYPES },
@@ -118,6 +122,12 @@ const KIND_WORDS: Record<string, Record<string, FieldWords>> = {
     },
   },
   subnet: { name: { label: "Name", hint: "Optional." } },
+  dhcp_reservation: {
+    mac_address: {
+      label: "MAC address",
+      hint: "Required on an IPv4 scope, in any standard format. On an IPv6 scope give this or a DUID.",
+    },
+  },
 };
 
 function cleanText(s: string): string {

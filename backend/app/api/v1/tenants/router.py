@@ -228,6 +228,27 @@ async def update_tenant(
     return (await _to_response(db, [row]))[0]
 
 
+async def _trashed_note(db: DB, tenant_id: uuid.UUID) -> str:
+    """Name the tenant's spaces in the Trash for the delete refusal, or "".
+    A trashed space still pins the tenant until it is purged or removed."""
+    names = (
+        (
+            await db.execute(
+                select(IPSpace.name)
+                .where(IPSpace.tenant_id == tenant_id, IPSpace.deleted_at.is_not(None))
+                .order_by(IPSpace.name)
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not names:
+        return ""
+    listed = ", ".join(names)
+    return f" ({len(names)} in the Trash: {listed}; purge them or remove them from the tenant)"
+
+
 @router.delete("/{tenant_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_tenant(tenant_id: uuid.UUID, user: SuperAdmin, db: DB) -> None:
     """Refused (409) while a space (trashed ones included), a group or an API
@@ -241,7 +262,8 @@ async def delete_tenant(tenant_id: uuid.UUID, user: SuperAdmin, db: DB) -> None:
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "Tenant still has "
-                f"{held['space']} IP space(s), {held['group']} group(s) and "
+                f"{held['space']} IP space(s){await _trashed_note(db, row.id)}, "
+                f"{held['group']} group(s) and "
                 f"{held['token']} API token(s); move or delete them first"
             ),
         )
@@ -263,12 +285,14 @@ async def list_tenant_spaces(tenant_id: uuid.UUID, _: SuperAdmin, db: DB) -> lis
     await _get(db, tenant_id)
     rows = (
         await db.execute(
-            select(IPSpace.id, IPSpace.name)
+            select(IPSpace.id, IPSpace.name, IPSpace.deleted_at)
             .where(IPSpace.tenant_id == tenant_id)
             .order_by(IPSpace.name)
+            # a trashed space still pins the tenant and is counted (#5816)
+            .execution_options(include_deleted=True)
         )
     ).all()
-    return [{"id": str(r.id), "name": r.name} for r in rows]
+    return [{"id": str(r.id), "name": r.name, "in_trash": r.deleted_at is not None} for r in rows]
 
 
 @router.post("/{tenant_id}/spaces", response_model=TenantResponse)
@@ -327,6 +351,8 @@ async def unassign_space(
     space = (
         await db.execute(
             select(IPSpace).where(IPSpace.id == space_id, IPSpace.tenant_id == tenant_id)
+            # a trashed space can be taken out too (#5816)
+            .execution_options(include_deleted=True)
         )
     ).scalar_one_or_none()
     if space is None:

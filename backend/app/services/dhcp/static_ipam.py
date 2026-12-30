@@ -22,6 +22,9 @@ Wired in as of #618:
 * DHCP server-group delete (``ai.operations_risky._apply_delete_group``)
 * DHCP-import ``overwrite`` (``services.dhcp_import.commit``)
 
+The DHCP import also calls ``upsert_ipam_for_static`` for each reservation it
+stores (#6078).
+
 ``services.dhcp.pull_leases._upsert_scope`` — the Windows scope reconciler —
 used to be the one path that destroyed reservations without coming through
 here: it Core-DELETEd every reservation under a scope and re-inserted them from
@@ -38,6 +41,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -403,7 +407,9 @@ async def upsert_ipam_for_static(
     action: str = "create",
     user: User | None = None,
     warnings: list[str] | None = None,
-) -> None:
+    audits: list[AuditLog] | None = None,
+    guard: Callable[[IPAddress], str | None] | None = None,
+) -> str | None:
     """Create or update the IPAM row mirroring a static DHCP assignment.
 
     Audited as ``ip_address`` (create when the address row is new, update when
@@ -412,6 +418,14 @@ async def upsert_ipam_for_static(
     The static is the source of truth for hostname/MAC; IPAM reflects it with
     ``status='static_dhcp'`` and a back-link via ``static_assignment_id`` so the
     subnet view shows the reservation alongside regular addresses.
+
+    ``audits``, when given, collects the audit rows for the caller to add
+    later: adding one takes the platform-wide audit-chain lock until commit,
+    which a caller looping over many reservations must not hold meanwhile.
+
+    ``guard``, when given, is asked about a row that is already at the address,
+    on a fresh read: a reason from it leaves the row untouched and is returned
+    (#6078). Otherwise the return value is ``None``.
     """
     ip_str = str(st.ip_address)
     # Release any previous IPAM row this static was pointing at (its address
@@ -428,12 +442,16 @@ async def upsert_ipam_for_static(
     # When a live lease still holds the address left behind, the address
     # becomes that lease's row instead of free (#1302, ``_release_moved_row``).
     handovers: list[LeaseHandover] = []
-    audits: list[AuditLog] = []
+    new_audits: list[AuditLog] = []
     # Find or create the IPAM row for this IP within the scope's subnet. First,
     # so a binding on a row left behind can be carried onto it (#3964).
-    res = await db.execute(
-        select(IPAddress).where(IPAddress.subnet_id == scope.subnet_id, IPAddress.address == ip_str)
+    stmt = select(IPAddress).where(
+        IPAddress.subnet_id == scope.subnet_id, IPAddress.address == ip_str
     )
+    if guard is not None:
+        # The guard judges what the row says now, not what this session read earlier.
+        stmt = stmt.execution_options(populate_existing=True)
+    res = await db.execute(stmt)
     row = res.scalar_one_or_none()
     if row is None:
         # #564 — a concurrent Kea agent lease-event / Sync-DHCP writer
@@ -446,6 +464,10 @@ async def upsert_ipam_for_static(
         row, created = await insert_ipam_mirror_row(db, candidate)
     else:
         created = False
+    if guard is not None and not created:
+        refusal = guard(row)
+        if refusal is not None:
+            return refusal
     audit_before = None if created else _mirror_audit_view(row)
 
     # Locked: a row released here asks the lease table whether a live lease
@@ -458,7 +480,7 @@ async def upsert_ipam_for_static(
             # The reservation's E911 location binding moves to its new
             # address (#3964); left on the old row it would be lost with it.
             await carry_ip_bindings(db, old.id, row.id)
-            handover = await _release_moved_row(db, old, st, user=user, audits=audits)
+            handover = await _release_moved_row(db, old, st, user=user, audits=new_audits)
             if handover is not None:
                 handovers.append(handover)
         else:
@@ -508,9 +530,9 @@ async def upsert_ipam_for_static(
     st.ip_address_id = row.id
     audit_after = _mirror_audit_view(row)
     if created:
-        audits.append(_audit_mirror(user, "create", row, new=audit_after))
+        new_audits.append(_audit_mirror(user, "create", row, new=audit_after))
     elif audit_before != audit_after:
-        audits.append(_audit_mirror(user, "update", row, old=audit_before, new=audit_after))
+        new_audits.append(_audit_mirror(user, "update", row, old=audit_before, new=audit_after))
     # Fire DNS sync so forward/reverse records follow the static.
     from app.api.v1.ipam.router import _sync_dns_record  # noqa: PLC0415
     from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
@@ -534,7 +556,11 @@ async def upsert_ipam_for_static(
     # Last, with the reservation already at its new address: DDNS lets a
     # reservation's hostname win, and none sits at the address handed over.
     await publish_handover_ddns(db, handovers)
-    db.add_all(audits)
+    if audits is None:
+        db.add_all(new_audits)
+    else:
+        audits.extend(new_audits)
+    return None
 
 
 async def lock_static_rows(db: AsyncSession, st: DHCPStaticAssignment) -> list[IPAddress]:
@@ -917,6 +943,7 @@ async def remove_ipam_for_static(
     touched_subnets: set[uuid.UUID] | None = None,
     user: User | None = None,
     keep_bound: bool = False,
+    audits: list[AuditLog] | None = None,
 ) -> int:
     """DELETE the IPAM mirror row(s) for a reservation (not just free them).
 
@@ -943,15 +970,18 @@ async def remove_ipam_for_static(
     """
     res = await db.execute(select(IPAddress).where(IPAddress.static_assignment_id == str(st.id)))
     removed = 0
-    audits: list[AuditLog] = []
+    new_audits: list[AuditLog] = []
     for row in res.scalars().all():
         if keep_bound and await _row_kept_through_trash(db, row.id):
             continue
         if touched_subnets is not None:
             touched_subnets.add(row.subnet_id)
-        await _delete_mirror_row(db, row, st, user=user, audits=audits)
+        await _delete_mirror_row(db, row, st, user=user, audits=new_audits)
         removed += 1
-    db.add_all(audits)
+    if audits is None:
+        db.add_all(new_audits)
+    else:
+        audits.extend(new_audits)
     return removed
 
 
@@ -1184,6 +1214,8 @@ async def remove_ipam_for_scope_statics(
     touched_subnets: set[uuid.UUID] | None = None,
     keep_bound: bool = False,
     user: User | None = None,
+    audits: list[AuditLog] | None = None,
+    keep: Collection[uuid.UUID] = (),
 ) -> int:
     """DELETE the IPAM mirror of every reservation under ``scope_id``.
 
@@ -1200,7 +1232,9 @@ async def remove_ipam_for_scope_statics(
     this recounts what it freed before returning. ``keep_bound`` is passed through
     (see ``remove_ipam_for_static``): the soft delete keeps a bound address row.
     ``user`` attributes the ``ip_address`` delete audit rows (#4447); ``None`` is
-    ``system``.
+    ``system``. ``audits`` collects them for the caller (see
+    ``upsert_ipam_for_static``). The rows of the reservations in ``keep`` are
+    left alone, for a caller that hands them to another reservation.
     """
     res = await db.execute(
         select(DHCPStaticAssignment)
@@ -1210,8 +1244,10 @@ async def remove_ipam_for_scope_statics(
     touched: set[uuid.UUID] = set() if touched_subnets is None else touched_subnets
     removed = 0
     for st in res.scalars().all():
+        if st.id in keep:
+            continue
         removed += await remove_ipam_for_static(
-            db, st, touched_subnets=touched, keep_bound=keep_bound, user=user
+            db, st, touched_subnets=touched, keep_bound=keep_bound, user=user, audits=audits
         )
     if touched_subnets is None:
         await recount_subnets_and_blocks(db, touched)
@@ -1295,14 +1331,26 @@ async def candidate_scopes_for_ipam_row(db: AsyncSession, row: IPAddress) -> lis
     return list(res.scalars().all())
 
 
-async def _linked_static_for_row(db: AsyncSession, row: IPAddress) -> DHCPStaticAssignment | None:
-    """The live reservation linked to ``row``, by either back-link direction."""
+async def _linked_static_for_row(
+    db: AsyncSession, row: IPAddress, *, include_deleted: bool = False
+) -> DHCPStaticAssignment | None:
+    """The reservation linked to ``row``, by either back-link direction.
+
+    Live only, unless ``include_deleted``: a scope's delete keeps an address
+    something hangs off (#4870), so the address can outlive its reservation's
+    stay in the Trash and be edited while the reservation sits there (#5651).
+    """
     conds = [DHCPStaticAssignment.ip_address_id == row.id]
     linked_id = _parse_uuid(row.static_assignment_id)
     if linked_id is not None:
         conds.append(DHCPStaticAssignment.id == linked_id)
-    res = await db.execute(select(DHCPStaticAssignment).where(or_(*conds)))
-    return res.scalars().first()
+    stmt = select(DHCPStaticAssignment).where(or_(*conds))
+    if include_deleted:
+        stmt = stmt.execution_options(include_deleted=True)
+    res = await db.execute(stmt)
+    # A live reservation wins over a trashed one.
+    found = res.scalars().all()
+    return next((st for st in found if st.deleted_at is None), found[0] if found else None)
 
 
 def _identity_label(st: DHCPStaticAssignment) -> str:
@@ -1513,6 +1561,92 @@ async def new_reservation_refusal(
     return None
 
 
+async def _sync_trashed_static(
+    db: AsyncSession,
+    row: IPAddress,
+    linked: DHCPStaticAssignment,
+    is_reservation: bool,
+    acting_user: User | None,
+) -> IPAMStaticSync:
+    """Carry an IPAM edit to the reservation of ``row`` that sits in the Trash (#5651).
+
+    A scope's delete keeps an address something hangs off, so the row stays live
+    and linked to a reservation that went to the Trash with the scope. The scope's
+    Restore copies the reservation back over the row, so an edit that did not reach
+    it was undone, unannounced. Nothing is rendered or pushed for a trashed
+    reservation: only its stored values (or its existence) change.
+    """
+    scope = (
+        await db.execute(
+            select(DHCPScope)
+            .where(DHCPScope.id == linked.scope_id)
+            .execution_options(include_deleted=True)
+        )
+    ).scalar_one_or_none()
+    if not is_reservation:
+        perm_warning = _dhcp_permission_warning(acting_user, "delete", row, verb="removed")
+        if perm_warning is not None:
+            return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
+        row.static_assignment_id = None
+        deleted_id, deleted_mac, deleted_ip = (
+            linked.id,
+            _identity_label(linked),
+            str(linked.ip_address),
+        )
+        await db.delete(linked)
+        await db.flush()
+        _audit_static_change(
+            db, acting_user, "delete", static_id=deleted_id, mac=deleted_mac, ip=deleted_ip
+        )
+        return IPAMStaticSync(static=None, scope=scope, action="delete")
+    try:
+        mac, duid = _row_identity(row)
+    except ValueError:
+        return IPAMStaticSync(
+            warning=f"Invalid MAC address {row.mac_address!r} or DUID {row.duid!r}"
+        )
+    if scope is not None:
+        try:
+            mac, duid = resolve_static_identity(scope, mac, duid)
+        except HTTPException as exc:
+            return IPAMStaticSync(static=linked, scope=scope, warning=str(exc.detail))
+        # The scope's Restore refuses a MAC a live reservation of the group now
+        # holds (#617); say so here, as the live path does, rather than there.
+        clash = await _static_mac_clash(db, scope, mac, exclude_id=linked.id) if mac else None
+        if clash is not None:
+            return IPAMStaticSync(
+                static=linked,
+                scope=scope,
+                warning=f"MAC {mac} is already reserved in this DHCP group (scope {clash.scope_id})",
+            )
+    hostname = (row.hostname or "").strip()
+    description = row.description or linked.description or ""
+    old = (linked.mac_address, linked.duid, linked.hostname or "", linked.description or "")
+    if old == (mac, duid, hostname, description):
+        return IPAMStaticSync(static=linked, scope=scope)
+    perm_warning = _dhcp_permission_warning(acting_user, "write", row, verb="updated")
+    if perm_warning is not None:
+        return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
+    prev_mac = str(linked.mac_address) if linked.mac_address else None
+    prev_hostname = linked.hostname or ""
+    linked.mac_address = mac
+    linked.duid = duid
+    linked.hostname = hostname
+    linked.description = description
+    await db.flush()
+    _audit_static_change(
+        db,
+        acting_user,
+        "update",
+        static_id=linked.id,
+        mac=_identity_label(linked),
+        ip=str(linked.ip_address),
+        changed_fields=["mac_address", "duid", "hostname", "description"],
+        old_value={"mac_address": prev_mac, "hostname": prev_hostname, "in_trash": True},
+    )
+    return IPAMStaticSync(static=linked, scope=scope, action="update")
+
+
 async def sync_static_for_ipam_row(
     db: AsyncSession,
     row: IPAddress,
@@ -1556,8 +1690,11 @@ async def sync_static_for_ipam_row(
     elif acting_user is not None and created_by_user_id is None:
         created_by_user_id = acting_user.id
 
-    linked = await _linked_static_for_row(db, row)
+    linked = await _linked_static_for_row(db, row, include_deleted=True)
     is_reservation = row.status == "static_dhcp" and bool(row.mac_address or row.duid)
+
+    if linked is not None and linked.deleted_at is not None:
+        return await _sync_trashed_static(db, row, linked, is_reservation, acting_user)
 
     if not is_reservation:
         if linked is None:

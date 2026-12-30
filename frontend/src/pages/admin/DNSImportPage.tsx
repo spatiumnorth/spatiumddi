@@ -128,6 +128,20 @@ function useImportGate(): { disabled?: boolean; title?: string } {
   return permissionGate(usePermissions().isSuperadmin, NEEDS_SUPERADMIN);
 }
 
+/** Server-picker hint for servers without credentials. Worded by reader:
+ *  only a superadmin can open the DNS server modal and add them (#5611). */
+export function NoCredentialsHint() {
+  const { isSuperadmin } = usePermissions();
+  return (
+    <>
+      Servers without credentials are greyed out
+      {isSuperadmin
+        ? " — open the DNS server modal to add them."
+        : "; a superadmin adds the credentials."}
+    </>
+  );
+}
+
 function emptyState(): BindUploadState {
   return {
     file: null,
@@ -557,8 +571,7 @@ function WindowsDNSPullForm({
           <p className="mb-2 text-[11px] text-muted-foreground">
             Pick a registered windows_dns server with WinRM credentials already
             configured. The pull walks Get-DnsServerZone +
-            Get-DnsServerResourceRecord. Servers without credentials are greyed
-            out — open the DNS server modal to add them.
+            Get-DnsServerResourceRecord. <NoCredentialsHint />
           </p>
           <select
             id="dnsimport-windows-dns-server"
@@ -918,9 +931,8 @@ function CloudDNSPullForm({
           <p className="mb-2 text-[11px] text-muted-foreground">
             Pick a registered cloud-driver DNS server (Cloudflare / Route 53 /
             Azure DNS / Google Cloud DNS) with provider credentials configured.
-            The pull walks the provider's hosted-zone + record APIs. Servers
-            without credentials are greyed out — open the DNS server modal to
-            add them.
+            The pull walks the provider's hosted-zone + record APIs.{" "}
+            <NoCredentialsHint />
           </p>
           <select
             id="dnsimport-cloud-dns-server"
@@ -1351,7 +1363,10 @@ function PowerDNSPullForm({
               {testing ? "Testing…" : "Test connection"}
             </HeaderButton>
             {state.testInfo && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
+              >
                 <CheckCircle2 className="h-3 w-3" />
                 {state.testInfo.daemon_type || "PowerDNS"}{" "}
                 {state.testInfo.version || ""}
@@ -1704,7 +1719,7 @@ function TechnitiumPullForm({
               {testing ? "Testing…" : "Test connection"}
             </HeaderButton>
             {state.testInfo && (
-              <p className="text-xs text-emerald-600">
+              <p role="status" className="text-xs text-emerald-600">
                 Connected — {state.testInfo.zone_count} zone
                 {state.testInfo.zone_count === 1 ? "" : "s"} found,{" "}
                 {state.testInfo.importable_zone_count} importable. Only Primary

@@ -37,6 +37,7 @@ from app.core.agent_wake import (
     publish_wake,
     wake_subscription,
 )
+from app.core.denial_audit import AgentAuthRefused
 from app.core.dns_names import validate_hostname
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
@@ -122,6 +123,7 @@ from app.services.dns.row_locks import (
 from app.services.dns.secondary_health import SECONDARY_ZONE_TYPES
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
+    group_record_types_refusal,
     group_view_names,
     views_unsupported_drivers,
 )
@@ -372,7 +374,9 @@ def _require_bootstrap_key(
         x_dns_agent_key.encode("utf-8", "surrogateescape"),
         expected.encode("utf-8", "surrogateescape"),
     ):
-        raise HTTPException(status_code=401, detail="Invalid bootstrap key")
+        raise AgentAuthRefused(
+            401, "Invalid bootstrap key", agent="dns", reason="bad_bootstrap_key"
+        )
     return x_dns_agent_key
 
 
@@ -394,24 +398,40 @@ async def _agent_from_authorization(
     db: AsyncSession, authorization: str | None
 ) -> tuple[DNSServer, dict[str, Any]]:
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
+        raise AgentAuthRefused(401, "Missing Bearer token", agent="dns", reason="missing_token")
     token = authorization.split(None, 1)[1].strip()
     try:
         payload = verify_agent_token(token)
     except JWTError as e:
-        raise HTTPException(status_code=401, detail=f"Invalid token: {e}") from e
+        raise AgentAuthRefused(
+            401, f"Invalid token: {e}", agent="dns", reason="invalid_token"
+        ) from e
     server_id = payload.get("sub")
     if not server_id:
-        raise HTTPException(status_code=401, detail="Token missing subject")
+        raise AgentAuthRefused(401, "Token missing subject", agent="dns", reason="no_subject")
     server = await db.get(DNSServer, uuid.UUID(server_id))
     if server is None or server.removing_at is not None:
         # A server being deleted (#4173) answers like a gone one: 404 is what
         # makes an agent discard its token, and its re-register is refused (409).
-        raise HTTPException(status_code=404, detail="Server not found")
+        raise AgentAuthRefused(
+            404,
+            "Server not found",
+            agent="dns",
+            reason="server_gone",
+            subject_id=server_id,
+            proven=True,
+        )
     # Defence-in-depth: verify hash match if we have one stored
     if server.agent_jwt_hash and server.agent_jwt_hash != hash_token(token):
         # Token rotated out — reject stale one
-        raise HTTPException(status_code=401, detail="Stale token")
+        raise AgentAuthRefused(
+            401,
+            "Stale token",
+            agent="dns",
+            reason="stale_token",
+            subject_id=server.id,
+            proven=True,
+        )
     return server, payload
 
 
@@ -642,6 +662,7 @@ async def agent_register(
 
     pending_approval = False
     reported_host = _agent_reported_host(body)
+    prev_driver = server.driver if server is not None else None
     if server is None:
         agent_id = uuid.UUID(body.agent_id) if body.agent_id else uuid.uuid4()
         server = DNSServer(
@@ -750,6 +771,42 @@ async def agent_register(
                 driver=body.driver,
                 views=stranded_views[:5],
                 issue="#4565",
+            )
+
+    # #5904 — and for ALIAS / LUA (#5827): the engine an agent reports can
+    # differ from the one the row had (a Fleet engine switch, a re-imaged
+    # node), and registration must not refuse. Warn and leave an audit row so
+    # the operator sees records that are listed but never served.
+    record_type_problem = await group_record_types_refusal(db, group, body.driver)
+    if record_type_problem:
+        logger.warning(
+            "dns_agent_record_types_unsupported_driver",
+            server_id=str(server.id),
+            group=group.name,
+            driver=body.driver,
+            detail=record_type_problem,
+            issue="#5904",
+        )
+        # The log repeats on every re-register; the audit row only when the
+        # engine is new or changed, so an agent restart doesn't add one.
+        if prev_driver != body.driver:
+            db.add(
+                AuditLog(
+                    user_display_name="system:dns-agent",
+                    auth_source="system",
+                    action="dns.agent.register_unservable_records",
+                    resource_type="dns_server",
+                    resource_id=str(server.id),
+                    resource_display=body.hostname,
+                    new_value={
+                        "driver": body.driver,
+                        "group": group.name,
+                        "warning": record_type_problem,
+                    },
+                    # Not a new result value: the audit filter, UI and
+                    # forwarding severity know only the existing ones.
+                    result="success",
+                )
             )
 
     # #1858 — same posture for a key Technitium cannot use (hmac-sha224): the

@@ -377,6 +377,12 @@ class BackupDestination(ABC):
     #: removes. Keep in step with ``unused_secret_fields``.
     unused_secrets_when: tuple[tuple[str, str, str, tuple[str, ...]], ...] = ()
 
+    #: Same idea for a kind whose unused secret follows the URL's kind
+    #: (#5830): ``(url_kind, secrets)`` meaning "when ``url`` is of this kind
+    #: (``https`` or ``ssh``) the save drops ``secrets``". Keep in step with
+    #: ``unused_secret_fields``.
+    unused_secrets_by_url_kind: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
     def unused_secret_fields(self, config: dict[str, Any]) -> frozenset[str]:
         """Secret fields the merged ``config`` no longer uses (#3289), to
         be dropped from storage. Default: none.
@@ -485,6 +491,11 @@ def list_destination_kinds() -> list[dict[str, Any]]:
                 "unused_secrets_when": [
                     {"field": f, "default": dflt, "value": v, "secrets": list(sec)}
                     for f, dflt, v, sec in d.unused_secrets_when
+                ],
+                # Secrets the save drops for a URL of a given kind (git:
+                # the token under SSH, the deploy key under HTTPS, #5830).
+                "unused_secrets_by_url_kind": [
+                    {"url_kind": k, "secrets": list(sec)} for k, sec in d.unused_secrets_by_url_kind
                 ],
                 "config_fields": [
                     {

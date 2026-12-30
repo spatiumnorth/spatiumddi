@@ -467,13 +467,13 @@ def test_the_exit_waits_for_an_apply_in_progress_and_not_for_a_long_poll(
 # ── spatium-dns-ready ─────────────────────────────────────────────────────
 
 
-def _probe(
+def _probe_run(
     tmp_path: Path,
     driver: str,
     dig_status: str | None,
     ready: bool = True,
     mode: str = "startup",
-) -> int:
+) -> "subprocess.CompletedProcess[bytes]":
     tmp_path.mkdir(parents=True, exist_ok=True)
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
@@ -495,7 +495,11 @@ def _probe(
         "AGENT_DRIVER": driver,
         "AGENT_STATE_DIR": str(state),
     }
-    return subprocess.run(["/bin/sh", str(SCRIPT), mode], env=env, capture_output=True).returncode
+    return subprocess.run(["/bin/sh", str(SCRIPT), mode], env=env, capture_output=True)
+
+
+def _probe(*a: Any, **k: Any) -> int:
+    return _probe_run(*a, **k).returncode
 
 
 def test_probe_needs_the_marker(tmp_path: Path) -> None:
@@ -722,3 +726,48 @@ def test_ready_probe_asks_only_the_first_view_leniently(tmp_path: Path) -> None:
     assert rc == 0 and asked == ["1"]
     rc, asked = _keyed_probe(tmp_path / "b", "ready", {"1": "SERVFAIL", "2": "NOERROR"})
     assert rc != 0 and asked == ["1"]
+
+
+# ── every failure path says why (#5944) ───────────────────────────────────
+
+
+def test_marker_missing_prints_its_path(tmp_path: Path) -> None:
+    r = _probe_run(tmp_path, "bind9", "NOERROR", ready=False)
+    assert r.returncode == 1
+    assert r.stdout.decode().strip() == (
+        f"not ready: {tmp_path / 'state'}/.ready missing (first apply not done)"
+    )
+
+
+def test_bad_status_and_no_reply_print_why(tmp_path: Path) -> None:
+    for mode in ("startup", "ready"):
+        r = _probe_run(tmp_path / mode / "a", "bind9", "SERVFAIL", mode=mode)
+        assert r.returncode == 1
+        assert r.stdout.decode().strip() == "not ready: bind9 query -> SERVFAIL"
+        r = _probe_run(tmp_path / mode / "b", "bind9", None, mode=mode)
+        assert r.returncode == 1
+        assert r.stdout.decode().strip() == "not ready: no reply from 127.0.0.1:53"
+
+
+def test_failing_view_is_named_by_key_file_not_contents(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    (state / "rendered").mkdir(parents=True)
+    (state / ".ready").touch()
+    kf = state / "view2.key"
+    kf.write_text("TOPSECRETMATERIAL\n")
+    (state / "rendered" / "health-keys.index").write_text(f"{kf}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    dig = bindir / "dig"
+    dig.write_text("#!/bin/sh\necho ';; ->>HEADER<<- status: SERVFAIL, id: 1'\n")
+    dig.chmod(0o755)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "AGENT_DRIVER": "bind9",
+        "AGENT_STATE_DIR": str(state),
+    }
+    r = subprocess.run(["/bin/sh", str(SCRIPT), "startup"], env=env, capture_output=True)
+    out = r.stdout.decode()
+    assert r.returncode == 1
+    assert out.strip() == "not ready: bind9 query -> SERVFAIL (view key view2.key)"
+    assert "TOPSECRET" not in out

@@ -138,6 +138,9 @@ export interface IPDetailModalProps {
    *  "gateway" host has a forward record to skip (#2101). */
   hasForwardZone?: boolean;
   canEdit: boolean;
+  /** Props that disable the header's Edit, with the missing grant as its
+   *  tooltip, when the edit form's read by id would be refused (#5700). */
+  editFormGate?: { disabled?: boolean; title?: string };
   onClose: () => void;
   onEdit: () => void;
   onScan: () => void;
@@ -163,6 +166,7 @@ export function IPDetailModal({
   zoneNameById,
   hasForwardZone,
   canEdit,
+  editFormGate,
   onClose,
   onEdit,
   onScan,
@@ -382,7 +386,8 @@ export function IPDetailModal({
               <button
                 type="button"
                 onClick={onEdit}
-                className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs hover:bg-accent"
+                className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                {...editFormGate}
               >
                 <Pencil className="h-3.5 w-3.5" /> Edit
               </button>

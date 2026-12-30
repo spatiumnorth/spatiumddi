@@ -444,7 +444,8 @@ async def record_mac_observation(
     classification (``new`` / ``known``), the ``source`` path, and an
     ``is_randomized`` flag. Subsequent sightings only bump ``last_seen`` + the
     ``source`` and never downgrade an operator-set ``acknowledged`` / ``known``
-    classification. Returns a :class:`MacObservationResult` describing the
+    classification; ``is_randomized`` is refreshed, since it derives from the
+    MAC alone (#5957). Returns a :class:`MacObservationResult` describing the
     outcome (so the caller can fire a ``device.first_seen`` event), or ``None``
     on a missing MAC.
 
@@ -467,7 +468,8 @@ async def record_mac_observation(
                 VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(), now(),
                         :classification, :source, :is_randomized)
                 ON CONFLICT (ip_address_id, mac_address)
-                DO UPDATE SET last_seen = now(), source = :source
+                DO UPDATE SET last_seen = now(), source = :source,
+                              is_randomized = EXCLUDED.is_randomized
                 RETURNING (xmax = 0) AS inserted, classification
                 """),
             {

@@ -212,6 +212,9 @@ clean_k3s_runtime() {
 # State sidecar the supervisor reads (state<TAB>reason). Keep the
 # vocabulary in lock-step with the supervisor's appliance_state.py:
 #   joining | ready | leaving | left | failed
+# A ``failed`` whose reason starts ``leave refused: `` is a node that is still
+# a member (#5632, _CLUSTER_LEAVE_REFUSED_PREFIX there): only do_leave's
+# refusal may write that start.
 write_state() { printf '%s\t%s\n' "$1" "${2:-}" | state_write "$STATE"; }
 
 require_appliance() {
@@ -972,9 +975,9 @@ do_leave() {
         0) log "left etcd: this node's member was removed (etcd-evict.log says whether a survivor confirmed it)" ;;
         2) log "no join drop-in: not a joined member, nothing to remove from etcd" ;;
         *)
-            log "LEAVE refused — this node's etcd member removal was not confirmed (rc=$rc); not wiping"
+            log "LEAVE refused — nothing shows that this node's etcd member was removed (rc=$rc); not wiping"
             systemctl start k3s || true
-            write_state failed "leave refused: this node's etcd member removal was not confirmed by the cluster, so the node was not reset (see etcd-evict.log)"
+            write_state failed "leave refused: nothing shows that this node's etcd member was removed, so the node was not reset (see etcd-evict.log)"
             mv -fT "$LEAVE_TRIGGER" "${LEAVE_TRIGGER}.failed.$(date +%s)" || true
             exit 1
             ;;

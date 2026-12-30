@@ -36,6 +36,7 @@ from app.services.ipam.custom_field_rules import (
     missing_required_custom_fields,
 )
 from app.services.ipam.gateway_rules import gateway_problem
+from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.subnet_placeholders import create_placeholder_rows, has_boundary_rows
 from app.services.ipam.zone_binding import stored_zone_uuid
 
@@ -494,6 +495,24 @@ async def _validate_tree(
                         message=(f"{n.network} overlaps existing {ex_kind} {ex_net} (id={rid})"),
                     )
                 )
+
+    # 4b. An active hold keeps its CIDR for a future project: a planned subnet
+    #     inside one is refused as New Subnet refuses it (#5831). Blocks are
+    #     not checked, as New Block is not.
+    for n in nodes_to_check:
+        if n.kind != "subnet":
+            continue
+        try:
+            ipaddress.ip_network(n.network, strict=False)
+        except ValueError:
+            continue
+        hold_detail = await hold_overlap_detail(db, space_id, n.network)
+        if hold_detail is not None:
+            conflicts.append(
+                ValidationConflict(
+                    node_id=n.id, network=n.network, kind="subnet_hold", message=hold_detail
+                )
+            )
 
     # 5. Rules apply would otherwise refuse mid-transaction (#2984, #2986):
     #    the gateway of a planned subnet, and Required custom fields. Both

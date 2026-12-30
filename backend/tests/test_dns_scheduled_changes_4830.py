@@ -236,6 +236,180 @@ async def test_bad_input_is_a_422_and_unknown_ids_a_404(
     assert (await _audit_actions(db_session, "dns_scheduled_change")) == []
 
 
+async def test_a_scheduled_edit_of_priority_weight_port_is_checked_now(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5762 — the per-type rules of an immediate edit apply at schedule time."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    a_rec = await _rec(db_session, zone)
+    srv = DNSRecord(
+        zone_id=zone.id,
+        name="_sip._tcp",
+        fqdn=f"_sip._tcp.{zone.name}",
+        record_type="SRV",
+        value="sip.example.com.",
+        ttl=300,
+        priority=10,
+        weight=5,
+        port=5060,
+    )
+    mx = DNSRecord(
+        zone_id=zone.id,
+        name="@",
+        fqdn=zone.name,
+        record_type="MX",
+        value="mail.example.com.",
+        ttl=300,
+        priority=10,
+    )
+    db_session.add_all([srv, mx])
+    await db_session.commit()
+
+    for rec, changes in (
+        (mx, {"priority": 70000}),
+        (mx, {"priority": -1}),
+        (mx, {"port": 25}),
+        (srv, {"port": 70000}),
+        (srv, {"priority": -1}),
+        (srv, {"weight": None}),
+        (a_rec, {"priority": 5}),
+    ):
+        resp = await _schedule(
+            client, zone, user, action="update", record_id=str(rec.id), changes=changes
+        )
+        assert resp.status_code == 422, (changes, resp.text)
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(srv.id), changes={"port": 5061}
+    )
+    assert resp.status_code == 201, resp.text
+    # Changing a pending edit goes through the same check.
+    url = f"{_base(zone)}/{resp.json()['id']}"
+    bad = await client.put(url, headers=_hdr(user), json={"changes": {"port": 70000}})
+    assert bad.status_code == 422, bad.text
+    ok = await client.put(url, headers=_hdr(user), json={"changes": {"port": 5062}})
+    assert ok.status_code == 200 and ok.json()["payload"] == {"port": 5062}, ok.text
+
+
+async def test_a_scheduled_edit_is_checked_against_bind_check_names(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5762 — a scheduled edit gets BIND's check-names an immediate edit gets (#1378)."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    a_rec = await _rec(db_session, zone)
+    mx = DNSRecord(
+        zone_id=zone.id,
+        name="@",
+        fqdn=zone.name,
+        record_type="MX",
+        value=f"mail.{zone.name}",
+        ttl=300,
+        priority=10,
+    )
+    txt = DNSRecord(
+        zone_id=zone.id,
+        name="t",
+        fqdn=f"t.{zone.name}",
+        record_type="TXT",
+        value="hello",
+        ttl=300,
+    )
+    db_session.add_all([mx, txt])
+    await db_session.commit()
+
+    bad_target = {"value": f"mail_x.{zone.name}"}
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(mx.id), changes=bad_target
+    )
+    assert resp.status_code == 422, resp.text
+    mx_detail = resp.json()["detail"]
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(a_rec.id), changes={"name": "web_1"}
+    )
+    assert resp.status_code == 422 and "not a host name" in resp.text, resp.text
+    # Same words as the immediate edit (run last: it mutates the shared session's row).
+    live = await client.put(
+        f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}/records/{mx.id}",
+        headers=_hdr(user),
+        json=bad_target,
+    )
+    assert live.status_code == 422 and "not a host name" in live.text
+    assert live.json()["detail"] == mx_detail
+    await db_session.refresh(mx)
+
+    # Controls: a host name, and an underscore on a record type that allows one.
+    resp = await _schedule(
+        client,
+        zone,
+        user,
+        action="update",
+        record_id=str(mx.id),
+        changes={"value": f"mail2.{zone.name}"},
+    )
+    assert resp.status_code == 201, resp.text
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(txt.id), changes={"name": "_dmarc"}
+    )
+    assert resp.status_code == 201, resp.text
+    # A TTL-only edit does not re-judge a row whose own name predates the rule.
+    legacy = await _rec(db_session, zone, name="old_1")
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(legacy.id), changes={"ttl": 600}
+    )
+    assert resp.status_code == 201, resp.text
+
+    # Changing a pending edit goes through the same check.
+    url = f"{_base(zone)}/{resp.json()['id']}"
+    ok = await client.put(url, headers=_hdr(user), json={"changes": {"ttl": 900}})
+    assert ok.status_code == 200, ok.text
+    pending = await _schedule(
+        client,
+        zone,
+        user,
+        action="update",
+        record_id=str(mx.id),
+        changes={"value": f"mail3.{zone.name}"},
+    )
+    url = f"{_base(zone)}/{pending.json()['id']}"
+    bad = await client.put(url, headers=_hdr(user), json={"changes": bad_target})
+    assert bad.status_code == 422, bad.text
+
+
+async def test_a_scheduled_srv_target_underscore_is_refused_and_owner_is_free(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    srv = DNSRecord(
+        zone_id=zone.id,
+        name="_sip._tcp",
+        fqdn=f"_sip._tcp.{zone.name}",
+        record_type="SRV",
+        value=f"sip.{zone.name}",
+        ttl=300,
+        priority=10,
+        weight=5,
+        port=5060,
+    )
+    db_session.add(srv)
+    await db_session.commit()
+    # The underscore owner of an SRV is fine; only its target is a host name.
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(srv.id), changes={"port": 5061}
+    )
+    assert resp.status_code == 201, resp.text
+    resp = await _schedule(
+        client,
+        zone,
+        user,
+        action="update",
+        record_id=str(srv.id),
+        changes={"value": f"s_ip.{zone.name}"},
+    )
+    assert resp.status_code == 422, resp.text
+
+
 async def test_permissions_are_refused_not_500(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -352,6 +526,62 @@ async def test_list_paginates_and_filters(client: AsyncClient, db_session: Async
     assert (
         await client.get(_base(zone), headers=_hdr(user), params={"page_size": 0})
     ).status_code == 422
+
+
+async def test_list_newest_first(client: AsyncClient, db_session: AsyncSession) -> None:
+    """``newest_first`` reverses the order, so a panel can read the latest finished ones (#5699)."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    await db_session.commit()
+    for i in range(3):
+        r = await _schedule(
+            client,
+            zone,
+            user,
+            action="create",
+            record={**CREATE, "name": f"n{i}"},
+            scheduled_at=_when(10 + i),
+        )
+        assert r.status_code == 201
+    asc = (await client.get(_base(zone), headers=_hdr(user))).json()["items"]
+    desc = (
+        await client.get(_base(zone), headers=_hdr(user), params={"newest_first": "true"})
+    ).json()["items"]
+    assert [c["id"] for c in desc] == [c["id"] for c in reversed(asc)]
+
+
+async def test_list_orders_ties_by_id(client: AsyncClient, db_session: AsyncSession) -> None:
+    """Changes at the same instant keep a stable order, so paging never repeats a row (#5699)."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    await db_session.commit()
+    when = _when(10)
+    for i in range(4):
+        r = await _schedule(
+            client,
+            zone,
+            user,
+            action="create",
+            record={**CREATE, "name": f"t{i}"},
+            scheduled_at=when,
+        )
+        assert r.status_code == 201
+    orders: dict[str, list[str]] = {}
+    for flag in ("false", "true"):
+        seen: list[str] = []
+        for page in range(1, 5):
+            body = (
+                await client.get(
+                    _base(zone),
+                    headers=_hdr(user),
+                    params={"newest_first": flag, "page_size": 1, "page": page},
+                )
+            ).json()
+            seen += [c["id"] for c in body["items"]]
+        assert len(set(seen)) == 4
+        orders[flag] = seen
+    # Ties follow the run order (#5921), and newest-first is its exact reverse.
+    assert orders["true"] == list(reversed(orders["false"]))
 
 
 # ── execution ───────────────────────────────────────────────────────────────
@@ -835,3 +1065,154 @@ async def test_a_deactivation_cancels_the_pending_changes_behind_it(
     assert counts["executed"] == 1 and counts["failed"] == 0, counts
     row = await _state(db_session, upd.json()["id"])
     assert row.state == "cancelled" and "Trash" in (row.result_message or "")
+
+
+# ── same-instant ordering (#5921) ───────────────────────────────────────────
+
+
+async def _same_instant(db: AsyncSession, ids: list[str]) -> None:
+    at = datetime.now(UTC) - timedelta(seconds=30)
+    for cid in ids:
+        await db.execute(
+            update(DNSScheduledChange)
+            .where(DNSScheduledChange.id == uuid.UUID(cid))
+            .values(scheduled_at=at)
+        )
+    await db.commit()
+
+
+async def test_same_instant_activate_then_deactivate_swaps_cleanly(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    cname = DNSRecord(
+        zone_id=zone.id,
+        name="www",
+        fqdn=f"www.{zone.name}",
+        record_type="CNAME",
+        value="old.example.com.",
+        ttl=300,
+    )
+    db_session.add(cname)
+    await db_session.commit()
+    zone_id = zone.id
+    # The activation is scheduled FIRST, the deactivation second.
+    new_a = {"name": "www", "record_type": "A", "value": "192.0.2.77", "ttl": 300}
+    create_id = (await _schedule(client, zone, user, action="create", record=new_a)).json()["id"]
+    delete_id = (
+        await _schedule(client, zone, user, action="delete", record_id=str(cname.id))
+    ).json()["id"]
+    await _same_instant(db_session, [create_id, delete_id])
+
+    counts = await scheduled_changes.run_due(db_session)
+    assert counts["executed"] == 2 and counts["failed"] == 0, counts
+    recs = await _records(db_session, zone_id)
+    assert [(r.record_type, r.value) for r in recs] == [("A", "192.0.2.77")]
+
+
+async def test_list_shows_same_instant_changes_in_run_order(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    rec_a = await _rec(db_session, zone, "a")
+    rec_b = await _rec(db_session, zone, "b", "192.0.2.2")
+    await db_session.commit()
+    ids = []
+    ids.append((await _schedule(client, zone, user, action="create", record=CREATE)).json()["id"])
+    ids.append(
+        (
+            await _schedule(
+                client, zone, user, action="update", record_id=str(rec_a.id), changes={"ttl": 60}
+            )
+        ).json()["id"]
+    )
+    ids.append(
+        (await _schedule(client, zone, user, action="delete", record_id=str(rec_b.id))).json()["id"]
+    )
+    # a later one stays after the same-instant group
+    later = (
+        await _schedule(
+            client, zone, user, action="delete", record_id=str(rec_b.id), scheduled_at=_when(600)
+        )
+    ).json()["id"]
+    await _same_instant(db_session, ids)
+    got = (await client.get(_base(zone), headers=_hdr(user))).json()["items"]
+    assert [c["action"] for c in got] == ["delete", "update", "create", "delete"]
+    assert got[0]["id"] == ids[2] and got[-1]["id"] == later
+
+
+async def test_same_record_changes_at_one_instant_keep_creation_order(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The rank orders across records; one record's changes stay in creation
+    order (#5680's fingerprint chain): an update made before a delete of the
+    same record runs first, and the list says so."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    rec = await _rec(db_session, zone)
+    await db_session.commit()
+    zone_id = zone.id
+    upd = (
+        await _schedule(
+            client, zone, user, action="update", record_id=str(rec.id), changes={"ttl": 60}
+        )
+    ).json()["id"]
+    dele = (await _schedule(client, zone, user, action="delete", record_id=str(rec.id))).json()[
+        "id"
+    ]
+    await _same_instant(db_session, [upd, dele])
+    got = (await client.get(_base(zone), headers=_hdr(user))).json()["items"]
+    assert [c["id"] for c in got] == [upd, dele]
+    counts = await scheduled_changes.run_due(db_session)
+    assert counts["executed"] == 2 and counts["failed"] == 0 and counts["skipped"] == 0, counts
+    assert (await _state(db_session, upd)).state == "executed"
+    assert (await _state(db_session, dele)).state == "executed"
+    assert await _records(db_session, zone_id) == []
+
+
+async def test_swap_with_an_edit_of_the_old_record_at_one_instant(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Activate the new A, edit the CNAME, deactivate the CNAME, all at one
+    instant: the CNAME's edit and removal run first (in that order), then the A."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    cname = DNSRecord(
+        zone_id=zone.id,
+        name="www",
+        fqdn=f"www.{zone.name}",
+        record_type="CNAME",
+        value="old.example.com.",
+        ttl=300,
+    )
+    db_session.add(cname)
+    await db_session.commit()
+    zone_id = zone.id
+    new_a = {"name": "www", "record_type": "A", "value": "192.0.2.77", "ttl": 300}
+    c = (await _schedule(client, zone, user, action="create", record=new_a)).json()["id"]
+    u = (
+        await _schedule(
+            client, zone, user, action="update", record_id=str(cname.id), changes={"ttl": 60}
+        )
+    ).json()["id"]
+    d = (await _schedule(client, zone, user, action="delete", record_id=str(cname.id))).json()["id"]
+    await _same_instant(db_session, [c, u, d])
+    counts = await scheduled_changes.run_due(db_session)
+    assert counts["executed"] == 3 and counts["failed"] == 0, counts
+    recs = await _records(db_session, zone_id)
+    assert [(r.record_type, r.value) for r in recs] == [("A", "192.0.2.77")]
+
+
+async def test_a_lone_change_is_unaffected_by_the_ordering(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    await db_session.commit()
+    zone_id = zone.id
+    cid = (await _schedule(client, zone, user, action="create", record=CREATE)).json()["id"]
+    await _make_due(db_session, cid)
+    assert (await scheduled_changes.run_due(db_session))["executed"] == 1
+    assert len(await _records(db_session, zone_id)) == 1

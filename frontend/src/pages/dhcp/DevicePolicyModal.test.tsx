@@ -148,6 +148,16 @@ describe("DevicePolicyModal", () => {
     expect(calls[0][1].lease_time).toBeNull();
   });
 
+  it("says where passive fingerprinting is turned on (#5656)", async () => {
+    open();
+    await screen.findByText(/No fingerprints collected yet/);
+    expect(screen.getByText(/DHCP_FINGERPRINT_ENABLED=1/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/Manual match expression/), {
+      target: { value: "option[60].hex == 'test'" },
+    });
+    expect(screen.getByText(/DHCP_FINGERPRINT_ENABLED=1/)).toBeTruthy();
+  });
+
   it("does not say a manual-match policy matches nothing", async () => {
     open();
     await screen.findByText(/No fingerprints collected yet/);

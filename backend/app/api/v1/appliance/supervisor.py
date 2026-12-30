@@ -69,6 +69,7 @@ from cryptography.hazmat.primitives.serialization import (
     load_der_public_key,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import func as sa_func
 from sqlalchemy import or_, select, update
@@ -97,7 +98,7 @@ from app.core.auth_throttle import (
     refund_pairing_attempt,
 )
 from app.core.db_transient import is_transient_db_error
-from app.core.denial_audit import note_denial_audited
+from app.core.denial_audit import AgentAuthRefused, note_denial_audited
 from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.responses import PlainTextStreamResponse
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
@@ -784,7 +785,9 @@ REVOCATION_REVOKED = "revoked"
 REVOCATION_UNKNOWN = "unknown"
 
 
-def _heartbeat_refusal(row: Appliance | None) -> HTTPException | None:
+def _heartbeat_refusal(
+    row: Appliance | None, claimed_id: uuid.UUID | None = None
+) -> HTTPException | None:
     """The revocation refusal a heartbeat for ``row`` answers, or None.
 
     ``None`` row (no row the credential opens: deleted, or a token that is
@@ -793,16 +796,23 @@ def _heartbeat_refusal(row: Appliance | None) -> HTTPException | None:
     whose row was revoked or deleted while it was held answers exactly what
     a fresh heartbeat would, instead of 500ing on the response model."""
     if row is None:
-        return HTTPException(
+        return AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             "Invalid appliance or session.",
             headers={REVOCATION_HEADER: REVOCATION_UNKNOWN},
+            agent="supervisor",
+            reason="unknown_appliance_or_session",
+            subject_id=claimed_id,
         )
     if row.state == APPLIANCE_STATE_REVOKED:
-        return HTTPException(
+        return AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             "Appliance has been revoked. Re-authorize on the Fleet page to restore.",
             headers={REVOCATION_HEADER: REVOCATION_REVOKED},
+            agent="supervisor",
+            reason="revoked",
+            subject_id=row.id,
+            proven=True,
         )
     return None
 
@@ -929,9 +939,11 @@ async def self_register_bootstrap(
             token_presented=bool(body.bootstrap_token),
             source_ip=_client_ip(request),
         )
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
-            detail="Self-bootstrap unavailable on this host",
+            "Self-bootstrap unavailable on this host",
+            agent="supervisor",
+            reason="bad_bootstrap_token",
         )
 
     # Host role-config gate — read /etc/spatiumddi-host/role-config
@@ -1196,13 +1208,15 @@ async def supervisor_register(
             # keeps its pairing code and retries (#4433). Nothing here depends
             # on the code, so there is no oracle to protect.
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-            raise HTTPException(
+            raise AgentAuthRefused(
                 status.HTTP_403_FORBIDDEN,
                 {
                     "reason": exc.reason,
                     "message": _REGISTER_PROOF_MESSAGES.get(exc.reason, "Registration refused."),
                 },
                 headers={REGISTER_REFUSAL_HEADER: exc.reason},
+                agent="supervisor",
+                reason="registration_proof_refused",
             ) from None
         except RegisterProofUnavailable:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
@@ -1244,9 +1258,12 @@ async def supervisor_register(
                     last_reported_version=existing.supervisor_version,
                 )
                 await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-                raise HTTPException(
+                raise AgentAuthRefused(
                     status.HTTP_403_FORBIDDEN,
                     _UNSIGNED_REGISTER_REFUSED,
+                    agent="supervisor",
+                    reason="unsigned_registration",
+                    subject_id=existing.id,
                 )
             try:
                 allowed, _ip_failures, _global_failures = await claim_pairing_attempt(client_ip)
@@ -1774,7 +1791,13 @@ async def supervisor_poll(
     valid = row is not None and verify_session_token(body.session_token, row.session_token_hash)
     if not valid:
         await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid appliance or session.")
+        raise AgentAuthRefused(
+            status.HTTP_403_FORBIDDEN,
+            "Invalid appliance or session.",
+            agent="supervisor",
+            reason="unknown_appliance_or_session",
+            subject_id=body.appliance_id,
+        )
 
     assert row is not None  # narrowed by valid above
 
@@ -2665,7 +2688,7 @@ async def supervisor_heartbeat(
     request: Request,
     response: Response,
     db: DB,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """Persist supervisor-reported appliance-host state + return the
     operator's desired state for the supervisor to act on.
 
@@ -2673,7 +2696,10 @@ async def supervisor_heartbeat(
     docstring); after Wave C2/D this endpoint will be mTLS-gated and
     session_token becomes optional.
 
-    On success:
+    A row that is not approved gets only its id and state back, and only its
+    inventory is stored (``_answer_unapproved``).
+
+    On success, for an approved row:
     * Updates last_seen_at / last_seen_ip.
     * Overwrites the slot-telemetry columns when the supervisor
       reports non-None values (None leaves the column alone so a
@@ -2706,7 +2732,12 @@ async def supervisor_heartbeat(
 
     response.headers[SIGNATURE_VERSIONS_HEADER] = SIGNATURE_VERSION
     try:
-        return await _supervisor_heartbeat(body, request, db)
+        answer = await _supervisor_heartbeat(body, request, db)
+        if isinstance(answer, JSONResponse):
+            # FastAPI does not add the headers set on ``response`` to a
+            # response returned directly.
+            answer.headers.raw.extend(response.headers.raw)
+        return answer
     except HTTPException as exc:
         # #4677 — a restore replays the appliance registry and only then puts
         # the running appliance back, under the install-wide restore lock. A
@@ -2828,11 +2859,120 @@ async def _renew_cert_if_due(db: AsyncSession, row: Appliance) -> bool:
     return True
 
 
+def _record_inventory(row: Appliance, body: SupervisorHeartbeatRequest) -> None:
+    """Store what the Fleet page shows about any node, approved or not."""
+    if body.capabilities is not None:
+        row.capabilities = body.capabilities.model_dump()
+        reported = body.capabilities.supervisor_version
+        if reported and len(reported) <= 64:  # the column's width
+            row.supervisor_version = reported
+
+    # Slot telemetry — only overwrite when the supervisor sent a non-
+    # None value. Lets the supervisor send partial heartbeats (e.g.
+    # NTP sidecar unreadable this tick) without blanking columns it
+    # doesn't currently know about.
+    if body.deployment_kind is not None:
+        row.deployment_kind = body.deployment_kind
+    if body.appliance_variant is not None:
+        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
+        # config:ROLE and reports here. Leave the existing value alone
+        # if the supervisor didn't ship the field this tick (pre-#272).
+        row.appliance_variant = body.appliance_variant
+    if body.architecture is not None:
+        # #1026 — same partial-heartbeat rule: a supervisor that didn't
+        # ship the field leaves the known value in place rather than
+        # blanking it back to UNKNOWN, which would silently disarm the
+        # upgrade-architecture gate on every node during a rollout.
+        row.architecture = body.architecture
+    if body.installed_appliance_version is not None:
+        row.installed_appliance_version = body.installed_appliance_version
+    if body.current_slot is not None:
+        row.current_slot = body.current_slot
+    if body.durable_default is not None:
+        row.durable_default = body.durable_default
+    if body.slot_a_version is not None:
+        row.slot_a_version = body.slot_a_version
+    if body.slot_b_version is not None:
+        row.slot_b_version = body.slot_b_version
+    if body.is_trial_boot is not None:
+        row.is_trial_boot = body.is_trial_boot
+
+
+async def _answer_unapproved(
+    body: SupervisorHeartbeatRequest,
+    request: Request,
+    db: AsyncSession,
+    row: Appliance,
+) -> JSONResponse:
+    """The heartbeat of a row that is not approved.
+
+    Only what the Fleet page shows about a waiting node is stored: when and
+    from where it was last seen, its inventory and its MTU. Nothing else in
+    the request is read. The answer carries the row's id and state and no
+    host configuration: a field left out is one the supervisor applies
+    nothing from, where an empty block could switch a host setting off.
+    ``desired_console_mode`` is sent because a supervisor reads its absence
+    as ``dashboard``.
+    """
+    row.last_seen_at = datetime.now(UTC)
+    row.last_seen_ip = _client_ip(request)
+    _record_inventory(row, body)
+    if body.cluster_health is not None:
+        report = network_report(body.cluster_health)
+        row.cluster_health = {"network": report} if report is not None else {}
+    console_mode = await db.scalar(
+        select(PlatformSettings.console_mode).where(PlatformSettings.id == 1)
+    )
+    answer = SupervisorHeartbeatResponse(
+        appliance_id=row.id,
+        state=row.state,  # type: ignore[arg-type]
+        long_poll=body.wait_seconds > 0,
+        desired_console_mode=console_mode or "dashboard",
+    )
+    await db.commit()
+    if answer.long_poll:
+        await _hold_unapproved(db, answer.appliance_id, body.wait_seconds)
+    return JSONResponse(
+        answer.model_dump(
+            mode="json",
+            include={"appliance_id", "state", "long_poll", "desired_console_mode"},
+        )
+    )
+
+
+async def _hold_unapproved(db: AsyncSession, appliance_id: uuid.UUID, wait_seconds: int) -> None:
+    """Hold a waiting node's heartbeat until it is approved, its row changes,
+    or the long-poll times out. The answer is the same either way: an approved
+    node gets its configuration from the next heartbeat, which a held answer
+    makes it send at once. A row revoked or deleted meanwhile is refused."""
+    deadline = asyncio.get_running_loop().time() + min(float(wait_seconds), _HEARTBEAT_HOLD_CAP_S)
+    async with wake_subscription([appliance_channel(appliance_id)]) as wake:
+        # Subscribed first, so an approval committed since the row was read is
+        # seen here and a later one wakes the wait.
+        row = await db.get(Appliance, appliance_id, populate_existing=True)
+        unchanged = row is not None and row.state != APPLIANCE_STATE_APPROVED
+        await db.rollback()
+        while unchanged:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            if await wake.wait(min(WAKE_TICK_SECONDS, remaining)) in (
+                WakeResult.WAKE,
+                WakeResult.SHUTDOWN,
+            ):
+                break
+    fresh = await db.get(Appliance, appliance_id, populate_existing=True)
+    refusal = _heartbeat_refusal(fresh, appliance_id)
+    await db.rollback()
+    if refusal is not None:
+        raise refusal
+
+
 async def _supervisor_heartbeat(
     body: SupervisorHeartbeatRequest,
     request: Request,
     db: AsyncSession,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """The heartbeat itself; ``supervisor_heartbeat`` above is the route."""
 
     # #170 Wave D follow-up — cert auth takes precedence when the
@@ -2860,7 +3000,13 @@ async def _supervisor_heartbeat(
             appliance_id=str(body.appliance_id),
         )
         await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, exc.detail) from exc
+        raise AgentAuthRefused(
+            status.HTTP_401_UNAUTHORIZED,
+            exc.detail,
+            agent="supervisor",
+            reason="replayed_signature",
+            subject_id=body.appliance_id,
+        ) from exc
     except CertAuthFailed as exc:
         # #5175 — an expired cert is remembered so that, when the session
         # token below does not rescue the request, the refusal carries the
@@ -2894,9 +3040,13 @@ async def _supervisor_heartbeat(
         # claiming to be B).
         if cert_principal.appliance.id != body.appliance_id:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-            raise HTTPException(
+            raise AgentAuthRefused(
                 status.HTTP_403_FORBIDDEN,
                 "Cert subject mismatch.",
+                agent="supervisor",
+                reason="cert_subject_mismatch",
+                subject_id=cert_principal.appliance.id,
+                proven=True,
             )
         row = cert_principal.appliance
     else:
@@ -2933,12 +3083,15 @@ async def _supervisor_heartbeat(
                 # its certificate is not, so the supervisor must not count a
                 # revocation strike. A deleted or revoked row keeps the marker
                 # below, so an expired cert never stops a teardown.
-                raise HTTPException(
+                raise AgentAuthRefused(
                     status.HTTP_403_FORBIDDEN,
                     cert_expired.detail,
                     headers=cert_expired.headers,
+                    agent="supervisor",
+                    reason="cert_expired",
+                    subject_id=row.id,
                 )
-            refusal = _heartbeat_refusal(None)
+            refusal = _heartbeat_refusal(None, body.appliance_id)
             assert refusal is not None
             raise refusal
 
@@ -2953,6 +3106,10 @@ async def _supervisor_heartbeat(
     if refusal is not None:
         raise refusal
 
+    # A row nobody has approved yet gets none of what follows.
+    if row.state != APPLIANCE_STATE_APPROVED:
+        return await _answer_unapproved(body, request, db, row)
+
     # #5175 — renew the supervisor cert inside its window, before the
     # response below ships ``row.cert_pem``.
     await _renew_cert_if_due(db, row)
@@ -2963,41 +3120,7 @@ async def _supervisor_heartbeat(
     heartbeat_answered_at = supervisor_prev_seen
     row.last_seen_at = datetime.now(UTC)
     row.last_seen_ip = _client_ip(request)
-    if body.capabilities is not None:
-        row.capabilities = body.capabilities.model_dump()
-        reported = body.capabilities.supervisor_version
-        if reported and len(reported) <= 64:  # the column's width
-            row.supervisor_version = reported
-
-    # Slot telemetry — only overwrite when the supervisor sent a non-
-    # None value. Lets the supervisor send partial heartbeats (e.g.
-    # NTP sidecar unreadable this tick) without blanking columns it
-    # doesn't currently know about.
-    if body.deployment_kind is not None:
-        row.deployment_kind = body.deployment_kind
-    if body.appliance_variant is not None:
-        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
-        # config:ROLE and reports here. Leave the existing value alone
-        # if the supervisor didn't ship the field this tick (pre-#272).
-        row.appliance_variant = body.appliance_variant
-    if body.architecture is not None:
-        # #1026 — same partial-heartbeat rule: a supervisor that didn't
-        # ship the field leaves the known value in place rather than
-        # blanking it back to UNKNOWN, which would silently disarm the
-        # upgrade-architecture gate on every node during a rollout.
-        row.architecture = body.architecture
-    if body.installed_appliance_version is not None:
-        row.installed_appliance_version = body.installed_appliance_version
-    if body.current_slot is not None:
-        row.current_slot = body.current_slot
-    if body.durable_default is not None:
-        row.durable_default = body.durable_default
-    if body.slot_a_version is not None:
-        row.slot_a_version = body.slot_a_version
-    if body.slot_b_version is not None:
-        row.slot_b_version = body.slot_b_version
-    if body.is_trial_boot is not None:
-        row.is_trial_boot = body.is_trial_boot
+    _record_inventory(row, body)
     # #2021 — what the host reported before this heartbeat, so a host that
     # STARTS applying an upgrade nobody has scheduled is noticed once.
     activity_before = host_upgrade_activity(row)
@@ -3109,6 +3232,7 @@ async def _supervisor_heartbeat(
                         user_id=None,
                         user_display_name=row.hostname,
                         auth_source="supervisor",
+                        source_ip=_client_ip(request),
                         action="appliance.ssh_install_keys_imported",
                         resource_type="appliance",
                         resource_id=str(row.id),
@@ -3851,7 +3975,7 @@ async def _supervisor_heartbeat(
             # reported again next beat, never lost.
             answered_at = datetime.now(UTC)
             fresh = await db.get(Appliance, held_appliance_id, populate_existing=True)
-            refusal = _heartbeat_refusal(fresh)
+            refusal = _heartbeat_refusal(fresh, body.appliance_id)
             if refusal is not None:
                 logger.info(
                     "supervisor_heartbeat_refused_after_hold",
@@ -3876,8 +4000,7 @@ async def _supervisor_heartbeat(
     # supervisor picks them up on the heartbeat right after approval
     # + switches to cert auth on subsequent calls. Always emit them
     # for approved rows (idempotent on the supervisor side — re-saving
-    # the same bytes is a no-op); pending_approval rows have NULL
-    # cert_pem so the field stays None.
+    # the same bytes is a no-op).
     ca_chain_pem: str | None = None
     if row.cert_pem is not None:
         ca = await ensure_ca(db)
@@ -4936,6 +5059,8 @@ async def approve_appliance(
         )
     )
     await db.commit()
+    # A node waiting in a held heartbeat asks again as soon as it hears this.
+    await publish_wake(appliance_channel(row.id))
     logger.info(
         "appliance_approved",
         appliance_id=str(row.id),
@@ -5868,19 +5993,45 @@ async def update_appliance_roles(
                         status.HTTP_422_UNPROCESSABLE_ENTITY,
                         f"DNS server group {target.name!r}: {key_problem}",
                     )
-    # #4681 — an engine change to PowerDNS keeps the group, so none of the
-    # server-add / move refusals ran; a forward or stub zone in it would be
-    # accepted and never answer. Refused here, not at agent registration: a
+    # #4681 / #5799 — an engine change to PowerDNS keeps the group, so none of
+    # the server-add / move refusals ran; a forward or stub zone in it would be
+    # accepted and never answer, and a view in it would be served to every
+    # client. Refused here, not at agent registration: a
     # running node must not be stranded.
     if row.assigned_dns_group_id is not None and "dns-powerdns" in (row.assigned_roles or []):
         if "dns-powerdns" not in prev_dns_roles or row.assigned_dns_group_id != prev_dns_group_id:
             from app.models.dns import DNSServerGroup
-            from app.services.dns.server_move import group_powerdns_refusal
+            from app.services.dns.server_move import group_powerdns_refusal, group_views_refusal
 
             pdns_group = await db.get(DNSServerGroup, row.assigned_dns_group_id)
             if pdns_group is not None:
-                if pdns_problem := await group_powerdns_refusal(db, pdns_group):
+                if pdns_problem := (
+                    await group_powerdns_refusal(db, pdns_group)
+                    or await group_views_refusal(db, pdns_group, "powerdns")
+                ):
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, pdns_problem)
+    # #5904 — the same for ALIAS / LUA (#5827): an engine change to BIND9 or
+    # Technitium keeps the group, so no server-add / move check ran. Refused
+    # here, not at agent registration, for the reason above.
+    if row.assigned_dns_group_id is not None:
+        new_engines = [
+            r
+            for r in sorted(_DNS_ROLES.intersection(row.assigned_roles or []))
+            if r not in prev_dns_roles or row.assigned_dns_group_id != prev_dns_group_id
+        ]
+        if new_engines:
+            from app.models.dns import DNSServerGroup
+            from app.services.appliance.ownership import DNS_ROLE_DRIVER
+            from app.services.dns.server_move import group_record_types_refusal
+
+            rt_group = await db.get(DNSServerGroup, row.assigned_dns_group_id)
+            for engine in new_engines:
+                if rt_group is not None and (
+                    rt_problem := await group_record_types_refusal(
+                        db, rt_group, DNS_ROLE_DRIVER[engine]
+                    )
+                ):
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, rt_problem)
     if signer_check is not None:
         from app.services.dns.dnssec_signers import second_signer_refusal
 
@@ -8196,6 +8347,13 @@ async def schedule_appliance_upgrade(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     resolved_url = row.desired_slot_image_url or target.url
+    # #5708 — an older image (this is also the manual rollback path) is held
+    # by ``_frrk8s_external_hold`` through ``desired_appliance_version``. A
+    # newer one retires a hold an earlier, unrebooted switch left, as
+    # ``slot-upgrade/apply`` does; the heartbeat re-arms it if still needed.
+    if not release_lacks_frrk8s_external(body.desired_appliance_version):
+        row.frrk8s_hold_boot_id = None
+        set_frrk8s_hold(False)
     # #1182 — which way this moves the node. The direction alone never
     # refuses: this is also the manual rollback path, and the label is
     # operator-typed. So a backward move is recorded and logged as a warning,
@@ -8551,18 +8709,31 @@ async def schedule_appliance_set_next_boot(
 
 
 def _frrk8s_external_hold(row: Appliance) -> bool:
-    """#5702 — has a switch to a release without ``frrk8s.external`` been
-    accepted for this node and not yet rebooted into? Covers the single-node
-    rollback (marker the route left), the per-appliance Boot once /
-    set-default intents still pending, and a set-default that already landed
-    in grub but not yet rebooted (``frrk8s_hold_boot_id``)."""
+    """#5702 / #5708 — is a switch to a release without ``frrk8s.external``
+    accepted or possible for this node, and not yet rebooted into? Covers the
+    single-node rollback (marker the route left), the per-appliance Boot once /
+    set-default intents still pending, a set-default that already landed in
+    grub but not yet rebooted (``frrk8s_hold_boot_id``), a Schedule OS upgrade
+    whose wanted image predates the key (``desired_appliance_version``), and
+    an uncommitted trial boot whose next reboot falls back to such a slot."""
     if frrk8s_hold_active() or row.frrk8s_hold_boot_id:
+        return True
+    if release_lacks_frrk8s_external(row.desired_appliance_version):
         return True
     for slot in (row.desired_default_slot, row.desired_next_boot_slot):
         if slot and slot != row.current_slot:
             version = row.slot_a_version if slot == "slot_a" else row.slot_b_version
             if release_lacks_frrk8s_external(version):
                 return True
+    # A trial boot (running slot is not the grub default) that is never
+    # committed reboots into the durable default: keep the values that slot
+    # wrote until the trial is committed, so it finds ones it accepts.
+    durable = row.durable_default
+    if durable in ("slot_a", "slot_b") and row.current_slot and durable != row.current_slot:
+        if release_lacks_frrk8s_external(
+            row.slot_a_version if durable == "slot_a" else row.slot_b_version
+        ):
+            return True
     return False
 
 
@@ -8772,16 +8943,27 @@ async def _cert_principal(request: Request, db: AsyncSession, *, body_streamed: 
 
             await defer_if_restoring(db, "the request")
         logger.warning("appliance.k8s_proxy.cert_auth_failed", reason=exc.reason)
-        raise HTTPException(exc.status_code, "Invalid appliance client cert.") from exc
+        raise AgentAuthRefused(
+            exc.status_code,
+            "Invalid appliance client cert.",
+            agent="supervisor",
+            reason="cert_rejected",
+        ) from exc
     if principal is None:
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             "Cert headers required for kubeapi proxy.",
+            agent="supervisor",
+            reason="no_cert",
         )
     if principal.appliance.state != APPLIANCE_STATE_APPROVED:
-        raise HTTPException(
+        raise AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
             f"Appliance in state {principal.appliance.state!r}; proxy disabled.",
+            agent="supervisor",
+            reason="appliance_not_approved",
+            subject_id=principal.appliance.id,
+            proven=True,
         )
     return principal
 
@@ -9746,7 +9928,14 @@ async def pcap_upload(
             appliance_id=str(appliance.id),
             capture_id=str(capture_id),
         )
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid appliance client cert.")
+        raise AgentAuthRefused(
+            status.HTTP_403_FORBIDDEN,
+            "Invalid appliance client cert.",
+            agent="supervisor",
+            reason="body_signature_mismatch",
+            subject_id=appliance.id,
+            proven=True,
+        )
 
     if size == 0:
         # Stopped before the first packet flushed. Never leave a 0-byte file

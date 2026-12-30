@@ -490,3 +490,33 @@ describe("a stream filter naming a deleted group (#5219)", () => {
     });
   });
 });
+
+describe("a stream filter list that failed to load (#5654)", () => {
+  it("says the DHCP groups and servers could not be read, not drops the lists", async () => {
+    const t = {
+      ...TARGET,
+      kind: "syslog" as const,
+      host: "192.0.2.10",
+      url_set: false,
+      auth_header_set: false,
+      stream_dhcp_activity_log: true,
+    };
+    api.list.mockResolvedValue([t]);
+    api.dhcpGroups.mockRejectedValue(new Error("Network Error"));
+    api.dhcpServers.mockRejectedValue(new Error("Network Error"));
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByTitle("Edit");
+    fireEvent.click(screen.getByTitle("Edit"));
+    expect(
+      (await screen.findAllByText(/Couldn't load the options/)).length,
+    ).toBe(2);
+    expect(screen.getByText("DHCP server groups (none = all)")).toBeTruthy();
+  });
+});

@@ -489,6 +489,12 @@ function InfluxTargetModal({
       setClearPassword(false);
       setClearToken(false);
     },
+    existingId
+      ? {
+          stored: { verifyTls: initial.verify_tls },
+          verifyTls: form.verify_tls,
+        }
+      : null,
   );
   const mustEnterPassword =
     form.version === "v1" &&

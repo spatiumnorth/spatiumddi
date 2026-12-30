@@ -35,6 +35,7 @@ from app.services.dhcp_import import (
     KeaImportError,
     WindowsDHCPImportError,
     commit_import,
+    describe_mirrors,
     detect_conflicts,
     drop_invalid_options,
     drop_invalid_pools,
@@ -388,6 +389,12 @@ async def _attach_conflicts(
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
     preview.total_pools = sum(len(s.pools) for s in preview.scopes)
     preview.total_reservations = sum(len(s.reservations) for s in preview.scopes)
+    # #6078 — how many IPAM addresses and DNS records the commit will make.
+    preview.warnings.extend(
+        await describe_mirrors(
+            db, preview, target_group_id=target_group_id, ipam_space_id=ipam_space_id
+        )
+    )
 
 
 # ── Kea endpoints ────────────────────────────────────────────────────

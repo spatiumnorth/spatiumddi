@@ -168,3 +168,48 @@ def test_registry_names_planned_vendors() -> None:
     for v in PLANNED_VENDORS:
         assert "planned" in (vendor_error(v) or "")
     assert "unknown vendor" in (vendor_error("nope") or "")
+
+
+@pytest.mark.asyncio
+async def test_host_and_ptr_request_disable_and_map_it_5801() -> None:
+    """WAPI omits ``disable`` unless it is in ``_return_fields``; without it a
+    disabled host / PTR record read as enabled."""
+    wapi = FakeWapi()
+    wapi.overrides["record:host"] = (
+        200,
+        {
+            "result": [
+                {
+                    "_ref": "record:host/h:web9.example.com/default",
+                    "name": "web9.example.com",
+                    "view": "default",
+                    "zone": "example.com",
+                    "disable": True,
+                    "ipv4addrs": [{"ipv4addr": "10.1.0.29", "configure_for_dhcp": False}],
+                }
+            ]
+        },
+    )
+    wapi.overrides["record:ptr"] = (
+        200,
+        {
+            "result": [
+                {
+                    "_ref": "record:ptr/p:29.0.1.10.in-addr.arpa/default",
+                    "name": "29.0.1.10.in-addr.arpa",
+                    "ptrdname": "web9.example.com",
+                    "view": "default",
+                    "disable": True,
+                }
+            ]
+        },
+    )
+    async with _provider(wapi) as p:
+        host = (await p.fetch("host")).objects[0]
+        ptr = (await p.fetch("ptr")).objects[0]
+    assert host.data["disabled"] is True
+    assert ptr.data["disabled"] is True
+    for r in wapi.requests:
+        obj = r.url.path.rsplit("/", 1)[1]
+        if obj in ("record:host", "record:ptr"):
+            assert "disable" in r.url.params["_return_fields"].split(",")

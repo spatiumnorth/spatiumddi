@@ -79,7 +79,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function editOptions(value: string) {
+async function editOptions(value: string, shown = "Alpha, Beta") {
   render(
     <QueryClientProvider
       client={
@@ -92,7 +92,7 @@ async function editOptions(value: string) {
     </QueryClientProvider>,
   );
   fireEvent.click(await screen.findByTitle("Edit"));
-  const box = await screen.findByDisplayValue("Alpha, Beta");
+  const box = await screen.findByDisplayValue(shown);
   fireEvent.change(box, { target: { value } });
   fireEvent.click(screen.getByRole("button", { name: /^save/i }));
 }
@@ -163,5 +163,24 @@ describe("#5390", () => {
     await editOptions("Alpha, Beta, Delta");
     expect(await screen.findByText(/Could not re-read the field/)).toBeTruthy();
     expect(updateField).not.toHaveBeenCalled();
+  });
+});
+
+describe("#5694", () => {
+  it("sends a renamed choice where it was typed when nobody else changed the list", async () => {
+    reads = [withOptions(["low", "medium", "high"])];
+    await editOptions("low, middle, high", "low, medium, high");
+    await waitFor(() => expect(updateField).toHaveBeenCalled());
+    expect(updateField).toHaveBeenCalledWith("f1", {
+      options: ["low", "middle", "high"],
+    });
+  });
+
+  it("sends a choice typed in front where it was typed", async () => {
+    await editOptions("none, Alpha, Beta");
+    await waitFor(() => expect(updateField).toHaveBeenCalled());
+    expect(updateField).toHaveBeenCalledWith("f1", {
+      options: ["none", "Alpha", "Beta"],
+    });
   });
 });

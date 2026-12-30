@@ -122,7 +122,11 @@ class Cluster:
         return True, None
 
     def chart(self) -> dict:
-        return yaml.safe_load(self.values_content or "{}") or {}
+        """The values helm renders from: the CR's ``valuesContent`` with the
+        agents' key Secret merged over it (``spec.valuesSecrets``)."""
+        content = yaml.safe_load(self.values_content or "{}") or {}
+        keys = k8s_api.read_values_secret("spatiumddi-appliance-agent-keys", "values.yaml")
+        return k8s_api._deep_merge(content, keys or {})
 
     def agent_blocks(self) -> dict[str, bool]:
         doc = self.chart()

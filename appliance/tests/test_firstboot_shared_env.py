@@ -37,6 +37,12 @@ SHARED = {
 }
 
 
+def _helmchart_doc(text: str) -> dict:
+    """The HelmChart in a render: the control manifest also carries the Secret
+    that holds the agents' keys, so it is no longer one document."""
+    return next(d for d in yaml.safe_load_all(text) if d and d["kind"] == "HelmChart")
+
+
 def _values() -> dict:
     fn = re.search(r"^_render_control_helmchart\(\) \{.*?^\}$", FIRSTBOOT, re.DOTALL | re.MULTILINE)
     assert fn, "firstboot no longer defines _render_control_helmchart"
@@ -48,7 +54,7 @@ def _values() -> dict:
         CHART_APP_SECRET=spatium-control-spatiumddi-app
         DNS_AGENT_KEY_VAL=dnskey123
         DHCP_AGENT_KEY_VAL=dhcpkey456
-        LG_AGENT_KEY_VAL=x
+        LG_AGENT_KEY_VAL=lgkey789
         APPLIANCE_HOSTNAME_VAL=test
         APPLIANCE_HOST_IPS_VAL=10.0.0.1
         INITIAL_NTP_SERVERS_VAL=""
@@ -56,8 +62,20 @@ def _values() -> dict:
         _render_control_helmchart "Y2hhcnQ="
     """
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
-    manifest = yaml.safe_load(out)
-    return yaml.safe_load(manifest["spec"]["valuesContent"])
+    manifest = _helmchart_doc(out)
+    values = yaml.safe_load(manifest["spec"]["valuesContent"])
+    # The agents' keys are not in the CR: the Secret rendered ahead of it
+    # carries them and ``valuesSecrets`` has helm merge it over valuesContent.
+    secret = next(d for d in yaml.safe_load_all(out) if d and d["kind"] == "Secret")
+    return _merge(values, yaml.safe_load(secret["stringData"]["values.yaml"]))
+
+
+def _merge(base: dict, over: dict) -> dict:
+    """helm's own merge: maps recurse, anything else (lists too) is replaced."""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
 
 
 def _names(entries: list[dict]) -> list[str]:
@@ -94,7 +112,10 @@ def test_agent_keys_have_one_source_the_chart_value_not_api_env() -> None:
     assert "DHCP_AGENT_KEY" not in api_env
     assert vals["dnsAgents"]["agentKey"]["value"] == "dnskey123"
     assert vals["dhcpAgents"]["agentKey"]["value"] == "dhcpkey456"
-    assert "LG_AGENT_KEY" in api_env  # still api-only
+    # The looking-glass key is the same shape: the chart value, never a
+    # literal api.env entry (that put it in the Deployment's pod env).
+    assert "LG_AGENT_KEY" not in api_env
+    assert vals["lookingGlass"]["agentKey"]["value"] == "lgkey789"
 
 
 def test_appliance_version_is_a_value_of_its_own_not_a_shared_env_entry() -> None:
@@ -145,7 +166,7 @@ def test_appliance_version_is_stamped_from_the_slot_release_file(tmp_path) -> No
         out = subprocess.run(
             ["bash", "-c", script], capture_output=True, text=True, check=True
         ).stdout
-        vals = yaml.safe_load(yaml.safe_load(out)["spec"]["valuesContent"])
+        vals = yaml.safe_load(_helmchart_doc(out)["spec"]["valuesContent"])
         return vals["applianceVersion"]
 
     assert render("2026.10.16-1") == "2026.10.16-1"

@@ -125,6 +125,17 @@ class VLANUpdate(BaseModel):
             raise ValueError("vlan_id must be between 1 and 4094")
         return v
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str | None) -> str | None:
+        # Same rule as the create; None means "leave alone" (null is 422'd
+        # by the handler's non_nullable set).
+        if v is None:
+            return v
+        if not v.strip():
+            raise ValueError("name is required")
+        return v.strip()
+
 
 class VLANResponse(BaseModel):
     id: uuid.UUID

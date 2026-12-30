@@ -598,6 +598,14 @@ def _filter_tenant_scope(execute_state: Any) -> None:
 
 
 @event.listens_for(Session, "before_flush")
+def _guard_signed_zone_ttls(session: Session, _flush_context: Any, _instances: Any) -> None:
+    """Keep a TTL named refuses out of a DNSSEC-signed zone (#6541)."""
+    from app.services.dns.signed_zone_ttl import check_flush
+
+    check_flush(session)
+
+
+@event.listens_for(Session, "before_flush")
 def _guard_tenant_writes(session: Session, flush_context: Any, instances: Any) -> None:
     """Refuse a flush that writes outside the session's tenant scope (#4263)."""
     if session.info.get("tenant_scope") is None:

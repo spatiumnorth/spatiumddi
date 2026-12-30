@@ -330,8 +330,8 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
                 a._DHCP_DISCOVER_PER_MIN_DEFAULT,
                 "Fires when one client MAC sends DHCPDISCOVERs at this rate or "
                 "faster. A real client sends a few while it waits for an OFFER, "
-                "then stops. Needs the DHCP agent's DISCOVER watch "
-                "(DHCP_DISCOVER_WATCH_ENABLED=1).",
+                "then stops. Enabling the rule starts the Kea agents' DISCOVER "
+                "watch; Windows DHCP servers cannot be watched.",
                 min_=1,
             ),
             _floor(

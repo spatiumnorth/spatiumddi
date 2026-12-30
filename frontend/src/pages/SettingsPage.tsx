@@ -1667,6 +1667,7 @@ export function SettingsPage() {
             ? filteredSections.map((s) => (
                 <button
                   key={s.id}
+                  aria-current={activeId === s.id ? "page" : undefined}
                   onClick={() => setActiveId(s.id)}
                   className={cn(
                     "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
@@ -1695,6 +1696,7 @@ export function SettingsPage() {
                     {entries.map((s) => (
                       <button
                         key={s.id}
+                        aria-current={activeId === s.id ? "page" : undefined}
                         onClick={() => setActiveId(s.id)}
                         className={cn(
                           "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",

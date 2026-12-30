@@ -1014,6 +1014,52 @@ async def _space_not_empty_detail(db: AsyncSession, space_id: UUID, name: str) -
     )
 
 
+# Rows outside the space's subtree that hold it through a RESTRICT foreign key and are
+# not a kind the Trash takes (#5817): (module, class, space column, label).
+_SPACE_HOLDERS: tuple[tuple[str, str, str, str], ...] = (
+    ("multicast", "MulticastGroup", "space_id", "multicast group"),
+    ("network", "NetworkDevice", "ip_space_id", "network device"),
+    ("vsphere", "VSphereTarget", "ipam_space_id", "vSphere endpoint"),
+    ("cloud", "CloudEndpoint", "ipam_space_id", "cloud endpoint"),
+    ("docker", "DockerHost", "ipam_space_id", "Docker host"),
+    ("fortinet", "FortinetFirewall", "ipam_space_id", "FortiGate firewall"),
+    ("kubernetes", "KubernetesCluster", "ipam_space_id", "Kubernetes cluster"),
+    ("meraki", "MerakiOrg", "ipam_space_id", "Meraki organization"),
+    ("netbird", "NetbirdInstance", "ipam_space_id", "NetBird instance"),
+    ("opnsense", "OPNsenseRouter", "ipam_space_id", "OPNsense router"),
+    ("panos", "PANOSFirewall", "ipam_space_id", "PAN-OS firewall"),
+    ("proxmox", "ProxmoxNode", "ipam_space_id", "Proxmox node"),
+    ("tailscale", "TailscaleTenant", "ipam_space_id", "Tailscale tenant"),
+    ("unifi", "UnifiController", "ipam_space_id", "UniFi controller"),
+)
+
+
+async def _space_holders_detail(db: AsyncSession, space_id: UUID, name: str) -> str | None:
+    """Refusal text when something the Trash does not take still holds the space (#5817).
+
+    The space's soft-delete batch leaves these rows live, and their RESTRICT foreign key
+    then blocks the purge for good while the delete promised one. Refuse the delete instead.
+    """
+    import importlib
+
+    parts: list[str] = []
+    for module, cls, column, label in _SPACE_HOLDERS:
+        model = getattr(importlib.import_module(f"app.models.{module}"), cls)
+        count = (
+            await db.execute(
+                select(func.count()).select_from(model).where(getattr(model, column) == space_id)
+            )
+        ).scalar_one()
+        if count:
+            parts.append(f"{count} {label}{'' if count == 1 else 's'}")
+    if not parts:
+        return None
+    return (
+        f"IP space {name!r} is still used by {', '.join(parts)}. "
+        "Delete them or move them to another IP space before deleting the space."
+    )
+
+
 async def _preview_delete_space(
     db: AsyncSession, user: User, args: DeleteSpaceArgs
 ) -> PreviewResult:
@@ -1025,6 +1071,8 @@ async def _preview_delete_space(
 
     if args.permanent:
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            detail = await _space_holders_detail(db, args.space_id, space.name)  # #5817
         if detail is not None:
             return PreviewResult(ok=False, detail=detail)
         return PreviewResult(
@@ -1032,6 +1080,10 @@ async def _preview_delete_space(
             detail="ready",
             preview_text=f"Permanently delete empty IP space `{space.name}`",
         )
+
+    held = await _space_holders_detail(db, args.space_id, space.name)  # #5817
+    if held is not None:
+        return PreviewResult(ok=False, detail=held)
 
     # #3a: embed the current cascade counts so the approve-time drift check
     # catches new blocks / subnets / scopes added since the request.
@@ -1061,6 +1113,9 @@ async def _apply_delete_space(
     if args.permanent:
         ensure_superadmin_step(user, "A permanent space delete")
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            # The RESTRICT foreign key would otherwise surface as a 500 (#5817).
+            detail = await _space_holders_detail(db, args.space_id, space.name)
         if detail is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
@@ -1077,6 +1132,10 @@ async def _apply_delete_space(
         await db.delete(space)
         await db.commit()
         return {"space_id": str(args.space_id), "mode": "delete"}
+
+    held = await _space_holders_detail(db, args.space_id, space.name)  # #5817
+    if held is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
 
@@ -1142,6 +1201,34 @@ register(_OP_DELETE_SPACE)
 # ── delete_zone ────────────────────────────────────────────────────────────
 
 
+async def _zone_owned_rows_text(db: AsyncSession, zone_id: UUID) -> str:
+    """What a zone's permanent delete removes besides its records (#5652).
+
+    The update ACL entries, DNS pools, DNSSEC keys and ACME DNS-01 accounts
+    all go through ON DELETE CASCADE and none of them can be trashed, so the
+    approver is told how many, as the Trash dialog names them.
+    """
+    from app.models.acme import ACMEAccount  # noqa: PLC0415
+    from app.models.dns import DNSKey, DNSPool, DNSZoneUpdateAcl  # noqa: PLC0415
+
+    counts: list[int] = []
+    for model in (DNSZoneUpdateAcl, DNSPool, DNSKey, ACMEAccount):
+        counts.append(
+            (
+                await db.execute(
+                    select(func.count(model.id))
+                    .where(model.zone_id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+        )
+    acl, pools, keys, acme = counts
+    return (
+        f"; also removes {acl} dynamic update ACL entr{'y' if acl == 1 else 'ies'},"
+        f" {pools} DNS pool(s), {keys} DNSSEC key(s) and {acme} ACME DNS-01 account(s)"
+    )
+
+
 class DeleteZoneArgs(BaseModel):
     group_id: UUID
     zone_id: UUID
@@ -1194,6 +1281,7 @@ async def _preview_delete_zone(db: AsyncSession, user: User, args: DeleteZoneArg
         in_trash = f" ({trashed_count} of them in the Trash)" if trashed_count else ""
         suffix = (
             f" — cascades {rec_count} DNS record(s){in_trash}"
+            f"{await _zone_owned_rows_text(db, args.zone_id)}"
             " (pushes a remove-zone write-through to agentless servers first)"
         )
     else:
@@ -2205,7 +2293,13 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                     .execution_options(include_deleted=True)
                 )
             ).scalar_one()
-            text += f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+            text += (
+                f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+                "; also deletes the addresses those reservations kept through the Trash, with"
+                " their DNS aliases and published DNS records, OT devices, BACnet/IP devices"
+                " and multicast memberships (DICOM AEs are unlinked), and is refused while an"
+                " E911 location binding names one"
+            )
         elif trash_type == "dns_zone":
             # A zone's purge takes its records, the trashed ones included.
             from app.models.dns import DNSRecord  # noqa: PLC0415
@@ -2218,6 +2312,7 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                 )
             ).scalar_one()
             text += f"; cascades {record_count} DNS record(s)"
+            text += await _zone_owned_rows_text(db, target.id)
         return PreviewResult(ok=True, detail="ready", preview_text=text + "; it cannot be restored")
 
     return _preview

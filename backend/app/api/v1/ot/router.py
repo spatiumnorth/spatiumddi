@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DB, CurrentUser
 from app.api.v1.ownership._audit import write_audit
 from app.core.permissions import require_permission, require_resource_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.ot import (
     OT_DEVICE_SOURCES,
@@ -709,7 +710,23 @@ async def update_device(
 ) -> OTDeviceRead:
     device, ip = await _load_device_with_address(db, user, device_id)
 
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body,
+        clearable={"ot_role", "purdue_level", "last_seen_at"},
+        non_nullable={
+            "ot_protocol",
+            "profinet_device_name",
+            "ot_vendor",
+            "ot_product",
+            "ot_serial",
+            "firmware_rev",
+            "cell_area",
+            "seen_via",
+            "notes",
+            "tags",
+            "custom_fields",
+        },
+    )
     for key, value in changes.items():
         if key == "purdue_level":
             device.purdue_level = _purdue_decimal(value)
@@ -890,16 +907,14 @@ async def update_zone(
 ) -> OTZoneRead:
     zone, subnet = await _load_zone_with_subnet(db, user, zone_id)
 
-    changes = body.model_dump(exclude_unset=True)
+    # ``purdue_level`` is NOT NULL — a zone with no level is not a zone.
+    # Clearing it is a delete.
+    changes = resolve_update_changes(
+        body,
+        non_nullable={"purdue_level", "cell_area", "name", "description", "tags"},
+    )
     for key, value in changes.items():
         if key == "purdue_level":
-            if value is None:
-                # ``purdue_level`` is NOT NULL — a zone with no level is
-                # not a zone. Clearing it is a delete.
-                raise HTTPException(
-                    status_code=422,
-                    detail="purdue_level cannot be cleared; delete the zone instead",
-                )
             zone.purdue_level = _purdue_decimal(value)
         else:
             setattr(zone, key, value)

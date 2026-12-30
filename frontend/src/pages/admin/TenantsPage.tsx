@@ -15,6 +15,11 @@ import {
   type Tenant,
 } from "@/lib/api";
 import { countNoun } from "@/lib/count-noun";
+import {
+  NEEDS_SUPERADMIN,
+  permissionGate,
+  usePermissions,
+} from "@/hooks/usePermissions";
 import { apiErrorStatus } from "@/lib/refusal";
 import { zebraBodyCls } from "@/lib/utils";
 
@@ -126,6 +131,9 @@ function SpacesModal({
     onError: (e: unknown) => setError(formatDialogError(e, "Failed to remove")),
   });
   const memberIds = new Set((members.data ?? []).map((m) => m.id));
+  // A space in the Trash still counts as the tenant's (#5816); the live-space
+  // list leaves it out, so list it here with its Remove.
+  const trashed = (members.data ?? []).filter((m) => m.in_trash);
   return (
     <Modal title={`IP spaces — ${tenant.name}`} onClose={onClose}>
       <div className="space-y-3">
@@ -170,6 +178,21 @@ function SpacesModal({
               </li>
             );
           })}
+          {trashed.map((s) => (
+            <li key={s.id} className="flex items-center gap-2 px-3 py-2">
+              <Layers className="h-3.5 w-3.5 text-muted-foreground" />
+              <span className="flex-1 truncate">{s.name}</span>
+              <span className="text-xs text-muted-foreground">
+                in the Trash
+              </span>
+              <button
+                onClick={() => unassign.mutate(s.id)}
+                className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
+              >
+                Remove
+              </button>
+            </li>
+          ))}
         </ul>
         <FormError>{error}</FormError>
         <div className="flex justify-end">
@@ -238,6 +261,10 @@ function DeleteModal({
 }
 
 export function TenantsPage() {
+  const superadminGate = permissionGate(
+    usePermissions().isSuperadmin,
+    NEEDS_SUPERADMIN,
+  );
   const [showCreate, setShowCreate] = useState(false);
   const [edit, setEdit] = useState<Tenant | null>(null);
   const [spacesFor, setSpacesFor] = useState<Tenant | null>(null);
@@ -259,7 +286,8 @@ export function TenantsPage() {
           </div>
           <button
             onClick={() => setShowCreate(true)}
-            className="flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90"
+            className="flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            {...superadminGate}
           >
             <Plus className="h-3.5 w-3.5" />
             New Tenant

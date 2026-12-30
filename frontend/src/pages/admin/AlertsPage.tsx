@@ -335,6 +335,14 @@ export function RuleEditorModal({
             {spec.description}
           </p>
         )}
+        {existing?.enabled && existing.discover_watch?.warning && (
+          <p
+            role="alert"
+            className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-[11px] text-amber-700 dark:text-amber-400"
+          >
+            {existing.discover_watch.warning}
+          </p>
+        )}
         {existing && !spec && types && (
           <p className="rounded-md border bg-muted/20 p-3 text-[11px] text-muted-foreground">
             This server does not describe rule type{" "}
@@ -778,7 +786,17 @@ export function AlertsPage() {
                 )}
                 {rules.map((r) => (
                   <tr key={r.id} className="border-b">
-                    <td className="px-4 py-2 font-medium">{r.name}</td>
+                    <td className="px-4 py-2 font-medium">
+                      {r.name}
+                      {r.enabled && r.discover_watch?.warning && (
+                        <p
+                          className="mt-0.5 max-w-md text-[11px] font-normal text-amber-700 dark:text-amber-400"
+                          title={r.discover_watch.warning}
+                        >
+                          Not watching: {r.discover_watch.warning}
+                        </p>
+                      )}
+                    </td>
                     <td className="px-4 py-2 text-muted-foreground">
                       {r.rule_type}
                     </td>

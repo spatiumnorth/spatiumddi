@@ -239,3 +239,14 @@ describe(
     });
   },
 );
+
+describe("allow-query-cache help names the default BIND applies (#5779)", () => {
+  it("says the cache follows allow-recursion, not localhost and localnets", async () => {
+    renderTab();
+    const input = await screen.findByLabelText(/^allow-query-cache/);
+    const help = input.parentElement?.textContent ?? "";
+    expect(help).toMatch(/allow-recursion/);
+    expect(help).toMatch(/nothing is written/);
+    expect(help).not.toMatch(/The default is localhost and localnets/);
+  });
+});

@@ -14,6 +14,7 @@ import {
 import { countNoun } from "@/lib/count-noun";
 import {
   buildScheduleBody,
+  structFields,
   validateSchedule,
   type ScheduleForm,
   type ScheduleKind,
@@ -46,6 +47,9 @@ export function ScheduleChangeModal({
     recordType: "A",
     value: "",
     ttl: "",
+    priority: record?.priority != null ? String(record.priority) : "",
+    weight: record?.weight != null ? String(record.weight) : "",
+    port: record?.port != null ? String(record.port) : "",
   });
   const [error, setError] = useState<string | null>(null);
   const mut = useMutation({
@@ -64,11 +68,14 @@ export function ScheduleChangeModal({
   });
   const set = (patch: Partial<ScheduleForm>) =>
     setF((p) => ({ ...p, ...patch }));
+  const { usesPriority, isSrv } = structFields(
+    record ? record.record_type : f.recordType,
+  );
   const kinds: ScheduleKind[] = record ? ["update", "delete"] : ["create"];
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    const bad = validateSchedule(f);
+    const bad = validateSchedule(f, new Date(), record);
     setError(bad);
     if (!bad) mut.mutate();
   };
@@ -143,6 +150,36 @@ export function ScheduleChangeModal({
                 onChange={(e) => set({ value: e.target.value })}
               />
             </Field>
+            {usesPriority && (
+              <Field label="Priority">
+                <input
+                  className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
+                  inputMode="numeric"
+                  value={f.priority}
+                  onChange={(e) => set({ priority: e.target.value })}
+                />
+              </Field>
+            )}
+            {isSrv && (
+              <>
+                <Field label="Weight">
+                  <input
+                    className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
+                    inputMode="numeric"
+                    value={f.weight}
+                    onChange={(e) => set({ weight: e.target.value })}
+                  />
+                </Field>
+                <Field label="Port">
+                  <input
+                    className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
+                    inputMode="numeric"
+                    value={f.port}
+                    onChange={(e) => set({ port: e.target.value })}
+                  />
+                </Field>
+              </>
+            )}
             <Field label="TTL (seconds)">
               <input
                 className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
@@ -195,12 +232,45 @@ export function ScheduledChangesPanel({
 }) {
   const qc = useQueryClient();
   const [toCancel, setToCancel] = useState<DNSScheduledChange | null>(null);
-  const { data, isError, error } = useQuery({
-    queryKey: ["dns-scheduled-changes", zoneId],
-    queryFn: () =>
-      dnsApi.listScheduledChanges(groupId, zoneId, { page_size: 100 }),
+  const [limit, setLimit] = useState(100);
+  // What is still to come comes first and from its own query, so a long
+  // history of finished changes cannot push a pending one off the panel (#5699).
+  const pendingQ = useQuery({
+    queryKey: ["dns-scheduled-changes", zoneId, "pending"],
+    // Every pending change is what the operator must act on, so page through
+    // all of them rather than stop at the API's page-size cap.
+    queryFn: async () => {
+      const first = await dnsApi.listScheduledChanges(groupId, zoneId, {
+        state: "pending",
+        page_size: 1000,
+      });
+      const items = [...first.items];
+      for (let page = 2; items.length < first.total && page <= 100; page++) {
+        const next = await dnsApi.listScheduledChanges(groupId, zoneId, {
+          state: "pending",
+          page_size: 1000,
+          page,
+        });
+        if (next.items.length === 0) break;
+        items.push(...next.items);
+      }
+      return { ...first, items };
+    },
     refetchInterval: 30_000,
   });
+  // The rest, latest first; the pending rows in it are dropped below.
+  const recentQ = useQuery({
+    queryKey: ["dns-scheduled-changes", zoneId, "recent", limit],
+    queryFn: () =>
+      dnsApi.listScheduledChanges(groupId, zoneId, {
+        newest_first: true,
+        page_size: Math.min(limit, 1000),
+      }),
+    refetchInterval: 30_000,
+  });
+  const data = pendingQ.data && recentQ.data ? recentQ.data : undefined;
+  const isError = pendingQ.isError || recentQ.isError;
+  const error = pendingQ.error ?? recentQ.error;
   const cancel = useMutation({
     mutationFn: (c: DNSScheduledChange) =>
       dnsApi.cancelScheduledChange(groupId, zoneId, c.id),
@@ -209,8 +279,18 @@ export function ScheduledChangesPanel({
       setToCancel(null);
     },
   });
-  const items = data?.items ?? [];
-  const pending = items.filter((c) => c.state === "pending").length;
+  const pendingItems = (pendingQ.data?.items ?? []).filter(
+    (c) => c.state === "pending",
+  );
+  const finishedItems = (recentQ.data?.items ?? []).filter(
+    (c) => c.state !== "pending",
+  );
+  const items = [...pendingItems, ...finishedItems];
+  const pending = pendingQ.data?.total ?? pendingItems.length;
+  const finishedTotal = Math.max(
+    0,
+    (recentQ.data?.total ?? 0) - (pendingQ.data?.total ?? 0),
+  );
 
   return (
     <section className="rounded-lg border" aria-label="Scheduled changes">
@@ -240,8 +320,10 @@ export function ScheduledChangesPanel({
       )}
       {data && items.length === 0 && (
         <p className="px-5 pb-3 text-sm text-muted-foreground">
-          No changes scheduled. Use a record's menu to schedule an update or
-          deactivation, or Schedule change to activate a new record.
+          No changes scheduled.{" "}
+          {canWrite
+            ? "Use a record's menu to schedule an update or deactivation, or Schedule change to activate a new record."
+            : "Scheduling a change needs write permission on DNS records."}
         </p>
       )}
       {items.length > 0 && (
@@ -286,6 +368,21 @@ export function ScheduledChangesPanel({
             ))}
           </tbody>
         </table>
+      )}
+      {finishedItems.length < finishedTotal && (
+        <div className="flex items-center gap-3 border-t px-5 py-2 text-xs text-muted-foreground">
+          <span>
+            Showing the latest {finishedItems.length} of {finishedTotal}{" "}
+            finished changes.
+          </span>
+          <button
+            type="button"
+            onClick={() => setLimit((l) => l + 100)}
+            className="text-primary hover:underline"
+          >
+            Show more
+          </button>
+        </div>
       )}
       <ConfirmModal
         open={toCancel !== null}

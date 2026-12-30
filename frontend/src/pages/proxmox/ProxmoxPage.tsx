@@ -773,6 +773,11 @@ function NodeModal({
     { host, port },
     node && { host: node.host, port: node.port },
     () => setTokenSecret(""),
+    node && {
+      stored: { verifyTls: node.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(node?.token_secret_present);
   const [spaceId, setSpaceId] = useState(node?.ipam_space_id ?? "");

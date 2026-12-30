@@ -158,6 +158,9 @@ def test_a_freshly_installed_slot_a_is_what_a_rollback_recopies(tmp_path, monkey
     monkeypatch.setattr(rig.mod, "detect_active_inactive", lambda: (dict(t.ACTIVE), dict(t.INACTIVE)))
     monkeypatch.setattr(rig.mod, "_sync_mirror_esp", lambda: None)
     monkeypatch.setattr(rig.mod, "_read_grubenv_default", lambda: "slot_a")
+    # #5713: the ESP is "mounted" and the write is trusted; the guard has its own tests.
+    monkeypatch.setattr(rig.mod, "_esp_mounted", lambda: True)
+    monkeypatch.setattr(rig.mod, "_verify_grubenv", lambda key, want: None)
     monkeypatch.setattr(rig.mod, "host_architecture", lambda: "amd64")
     monkeypatch.setattr(rig.mod, "slot_release_fields", lambda target: {"APPLIANCE_ARCH": "amd64"})
     # /var holds the NEWER slot's set (same names and sizes, different bytes)

@@ -154,7 +154,8 @@ async def test_duplicate_header_xlsx_and_addresses(db_session: AsyncSession) -> 
     assert len(parsed.duplicate_headers) == 1
     space = await _space(db_session, "DupHdrX2")
     preview = await preview_import(db_session, parsed, space_id=space.id, strategy="fail")
-    assert any("more than once" in e.reason for e in preview.errors)
+    # Two spellings of one column name both of them (#5711).
+    assert any("'Tags' and 'tags' are read as the same column" in e.reason for e in preview.errors)
 
     addr = parse_payload(b"address,hostname,hostname\n10.7.1.60,a,b\n", "a.csv", "text/csv")
     ap = await preview_address_import(db_session, addr, subnet_id=src.id, strategy="skip")

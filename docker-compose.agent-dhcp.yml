@@ -56,6 +56,15 @@ services:
       AGENT_GROUP: ${DHCP_AGENT_GROUP:-default}
       AGENT_ROLES: primary
 
+      # ── Sniffer switches (#5704) ──────────────────────────────────
+      # Empty = unset. DHCP_DISCOVER_WATCH_ENABLED follows the control plane
+      # when empty (it runs while the DHCP DISCOVER flood alert rule is
+      # enabled); 1 forces it on, 0 forces it off. The other two are off
+      # unless set to 1. All need NET_RAW (below).
+      DHCP_DISCOVER_WATCH_ENABLED: "${DHCP_DISCOVER_WATCH_ENABLED:-}"
+      DHCP_FINGERPRINT_ENABLED: "${DHCP_FINGERPRINT_ENABLED:-}"
+      DHCP_RA_SNIFFER_ENABLED: "${DHCP_RA_SNIFFER_ENABLED:-}"
+
       # ── TLS ───────────────────────────────────────────────────────
       # The control plane's certificate is verified (#1220). A cert from a
       # public CA needs nothing here. For a private CA or a self-signed
@@ -112,6 +121,15 @@ services:
       SPATIUM_SERVER_NAME: ${DHCP_HOSTNAME_2:-dhcp-kea-2}
       AGENT_GROUP: ${DHCP_AGENT_GROUP:-default}
       AGENT_ROLES: secondary
+
+      # ── Sniffer switches (#5704) ──────────────────────────────────
+      # Empty = unset. DHCP_DISCOVER_WATCH_ENABLED follows the control plane
+      # when empty (it runs while the DHCP DISCOVER flood alert rule is
+      # enabled); 1 forces it on, 0 forces it off. The other two are off
+      # unless set to 1. All need NET_RAW (below).
+      DHCP_DISCOVER_WATCH_ENABLED: "${DHCP_DISCOVER_WATCH_ENABLED:-}"
+      DHCP_FINGERPRINT_ENABLED: "${DHCP_FINGERPRINT_ENABLED:-}"
+      DHCP_RA_SNIFFER_ENABLED: "${DHCP_RA_SNIFFER_ENABLED:-}"
       TLS_CA_PATH: "${TLS_CA_PATH:-}"
       SPATIUM_INSECURE_SKIP_TLS_VERIFY: "${SPATIUM_INSECURE_SKIP_TLS_VERIFY:-0}"
     volumes:

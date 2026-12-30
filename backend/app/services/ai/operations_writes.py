@@ -59,7 +59,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.appliance.syslog import validate_syslog_filter, validate_syslog_host
-from app.services.dns import dnssec_policy_support
+from app.services.dns import dnssec_policy_support, signed_zone_ttl
 
 # Re-declared here (tiny) rather than imported from the routers, so this
 # module doesn't drag the whole router import graph in at load time.
@@ -1130,6 +1130,10 @@ async def _preview_sign_zone_dnssec(
         )
         if msg:
             return PreviewResult(ok=False, detail=msg)
+    # #6541 — the REST sign endpoint's refusal; apply meets it at flush.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=refusal)
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1145,6 +1149,9 @@ async def _apply_sign_zone_dnssec(
     from app.services.dns.record_ops import enqueue_dnssec_op  # noqa: PLC0415
 
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_sign")
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise ValueError(refusal)
     if args.policy_id is not None:
         pol = await db.get(DNSSECPolicy, args.policy_id)
         if pol is None:

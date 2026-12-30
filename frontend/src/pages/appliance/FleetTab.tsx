@@ -1293,6 +1293,7 @@ export function FleetTab({
                 <button
                   key={item.key}
                   type="button"
+                  aria-current={view === item.key ? "page" : undefined}
                   onClick={() => setView(item.key)}
                   className={cn(
                     "block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-accent",

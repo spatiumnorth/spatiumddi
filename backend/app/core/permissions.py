@@ -1070,6 +1070,7 @@ def require_resource_permission(
 def require_any_resource_permission(
     *resource_types: str,
     admit_scoped: bool = False,
+    also_on_get: tuple[str, ...] = (),
 ) -> Callable[..., Awaitable[User]]:
     """Like :func:`require_resource_permission` but accepts multiple resource types.
 
@@ -1083,6 +1084,11 @@ def require_any_resource_permission(
     a listed type, for a router whose handlers enforce the per-row boundary
     themselves — a grant scoped to one resource cannot satisfy the unscoped
     check above, so without it that delegate never reaches its own row.
+
+    ``also_on_get`` (#5641) names further actions that open a GET (and HEAD)
+    too, for a router whose read handlers narrow each row to what the caller
+    holds a grant on: write does not imply read, so a delegate holding only
+    ``write`` on one row would otherwise be refused the list of its own row.
     """
 
     async def _dep(
@@ -1092,6 +1098,8 @@ def require_any_resource_permission(
     ) -> User:
         action = action_for_request(request)
         actions = gate_actions(request)
+        if also_on_get and request.method in ("GET", "HEAD"):
+            actions = tuple(dict.fromkeys((*actions, *also_on_get)))
         for rt in resource_types:
             if any(user_has_permission(current_user, a, rt) for a in actions):
                 return current_user

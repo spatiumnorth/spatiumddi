@@ -30,10 +30,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.drivers.dns import blocklist_capable
 from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSServer,
 )
 
 __all__ = ["BlocklistMatch", "ExceptionMatch", "MatchResult", "match_domain", "normalize_domain"]
@@ -137,12 +139,36 @@ async def match_domain(
         )
     ).all()
 
+    # A group none of whose servers renders blocking lists (PowerDNS, Windows,
+    # agentless Technitium, cloud) or that has no server blocks nothing, the
+    # same rule as a list's ``unapplied_warning`` (#5778). That warning also
+    # counts the group owning a view the list is scoped to, so the view path
+    # reads its owning group the same way.
+    gids: set[uuid.UUID] = set()
+    if group_id is not None:
+        gids.add(group_id)
+    if view_id is not None:
+        lists: list[DNSBlockList] = [r[1] for r in entry_rows] + [r[1] for r in exc_rows]
+        for lst in lists:
+            gids.update(v.group_id for v in lst.views if v.id == view_id)
+    renders: set[uuid.UUID] = set()
+    if gids:
+        for gid, driver in (
+            await db.execute(
+                select(DNSServer.group_id, DNSServer.driver).where(DNSServer.group_id.in_(gids))
+            )
+        ).all():
+            if blocklist_capable(driver):
+                renders.add(gid)
+
     def applies(bl: DNSBlockList) -> bool:
         if not bl.enabled:
             return False
-        if group_id is not None and any(g.id == group_id for g in bl.server_groups):
+        if group_id in renders and any(g.id == group_id for g in bl.server_groups):
             return True
-        return view_id is not None and any(v.id == view_id for v in bl.views)
+        return view_id is not None and any(
+            v.id == view_id and v.group_id in renders for v in bl.views
+        )
 
     matches: list[BlocklistMatch] = []
     for entry, bl in entry_rows:

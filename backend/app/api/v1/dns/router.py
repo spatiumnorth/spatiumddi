@@ -54,7 +54,7 @@ from app.api.pagination import (
     paginate,
 )
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
 from app.core.agent_wake import (
     appliance_channel,
@@ -88,6 +88,10 @@ from app.core.permissions import (
 )
 from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    require_secret_for_changed_connection,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
 )
@@ -162,6 +166,7 @@ from app.services.dns import (
     dnssec_policy_support,
     dnssec_signers,
     option_support,
+    signed_zone_ttl,
     technitium_api_apex,
     technitium_api_scope,
 )
@@ -250,9 +255,11 @@ from app.services.dns.reverse_zone import (
 )
 from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.scheduled_changes import record_label as scheduled_record_label
+from app.services.dns.scheduled_changes import run_order as scheduled_run_order
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
+    DRIVER_GATED_RECORD_TYPES,
     ServerMoveError,
     ServerMoveResult,
     catalog_unsupported_message,
@@ -262,11 +269,13 @@ from app.services.dns.server_move import (
     ensure_group_classless_compatible,
     ensure_group_dnssec_policy_compatible,
     ensure_group_powerdns_compatible,
+    ensure_group_record_types_compatible,
     ensure_group_single_driver,
     ensure_group_views_compatible,
     lock_server_row,
     move_server_to_group,
     powerdns_zone_type_refusal,
+    record_type_refusal,
     views_refusal,
     views_unsupported_message,
 )
@@ -301,6 +310,7 @@ from app.services.dns.tsig import (
     normalize_tsig_name,
     rotate_group_tsig_key,
     tsig_secret_problem,
+    zone_master_key_names,
 )
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
@@ -562,33 +572,11 @@ VALID_RECORD_TYPES = {
     "DNAME",
 }
 
-# Record types only some drivers support. Used to gate at the create /
-# update boundary so operators get a clear 422 from the API instead
-# of a confusing apply failure later. Map: type → frozenset of drivers
-# whose backend can serve it.
-_DRIVER_GATED_RECORD_TYPES: dict[str, frozenset[str]] = {
-    "ALIAS": frozenset({"powerdns"}),
-    "LUA": frozenset({"powerdns"}),
-    # SVCB / HTTPS (RFC 9460) + DNAME (RFC 6672) are served natively only by
-    # our self-hosted authoritative backends. The hosted-DNS providers vary
-    # (and would fail at apply rather than create), so gate to bind9 + pdns
-    # + Technitium and let a follow-up widen the set once a provider's apply
-    # path is verified. issue #338.
-    #
-    # Both Technitium drivers qualify — same daemon, so the same wire
-    # capability; the difference between them is who runs it (#810). The
-    # agentless one translates all three in both directions via
-    # ``app.services.technitium.rdata``.
-    "SVCB": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-    # LOC is rendered only by the zone-file / pdns writers. Technitium has no
-    # structured LOC parameters (only raw ``rdata`` hex, which neither driver
-    # sends), the Windows driver formats no LOC for RFC 2136, and the hosted
-    # providers advertise none, so on any of them the create returned 201 and
-    # the op then failed for good (#1778).
-    "LOC": frozenset({"bind9", "powerdns"}),
-    "HTTPS": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-    "DNAME": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-}
+# Record types only some drivers support: the table lives in
+# ``server_move`` (the zone move and server joins read it too, #5827); this
+# gates at the create / update boundary so operators get a clear 422 from the
+# API instead of a confusing apply failure later.
+_DRIVER_GATED_RECORD_TYPES = DRIVER_GATED_RECORD_TYPES
 
 # Zone-level operations only some drivers support. Same shape as
 # ``_DRIVER_GATED_RECORD_TYPES`` but keyed by op name; used by the
@@ -953,6 +941,31 @@ async def _scope_warnings_by_group(
     One query for every group, like :func:`_drivers_by_group`.
     """
     out = await technitium_api_scope.scope_warnings_by_group(db, group_ids)
+    # #5904 — ALIAS / LUA records (#5827) held by a group whose agent-managed
+    # servers cannot serve them: refused at every door now, but an agent that
+    # registers with another engine lands here, and this is where it shows.
+    typed = [gid for gid in group_ids if drivers.get(gid)]
+    if typed:
+        rt_rows = (
+            await db.execute(
+                select(DNSZone.group_id, DNSRecord.record_type)
+                .join(DNSRecord, DNSRecord.zone_id == DNSZone.id)
+                .where(
+                    DNSZone.group_id.in_(typed),
+                    DNSZone.deleted_at.is_(None),
+                    DNSRecord.deleted_at.is_(None),
+                    DNSRecord.record_type.in_(sorted(DRIVER_GATED_RECORD_TYPES)),
+                )
+                .distinct()
+            )
+        ).all()
+        held: dict[uuid.UUID, list[str]] = {}
+        for gid, rtype in rt_rows:
+            held.setdefault(gid, []).append(rtype)
+        for gid, rtypes in held.items():
+            rt_msg = record_type_refusal(drivers.get(gid) or [], rtypes)
+            if rt_msg:
+                out.setdefault(gid, []).append(rt_msg[0].upper() + rt_msg[1:])
     unable = [gid for gid in group_ids if views_refusal(drivers.get(gid) or [])]
     if not unable:
         return out
@@ -1132,6 +1145,9 @@ class ServerResponse(BaseModel):
     # null otherwise). Lets the edit dialog show what is stored, so an
     # untouched save sends nothing and keeps it. Never carries the secrets.
     winrm_settings: WinRMSettings | None = None
+    # The stored certificate check of a technitium_api server with readable
+    # credentials (null otherwise), so the edit dialog shows what is stored.
+    verify_tls: bool | None = None
     is_agentless: bool
     # Agent-state fields used by the Server Detail modal — surfacing
     # these lets operators answer "what's this server doing right now"
@@ -1246,6 +1262,11 @@ class ServerResponse(BaseModel):
             winrm_settings=(
                 winrm_settings_from_blob(s.credentials_encrypted)
                 if s.driver == "windows_dns"
+                else None
+            ),
+            verify_tls=(
+                verify_tls_from_blob(s.credentials_encrypted)
+                if s.driver == "technitium_api"
                 else None
             ),
             is_agentless=is_agentless(s.driver),
@@ -2711,6 +2732,37 @@ def _enforce_bind_check_names(
         raise HTTPException(status_code=422, detail=err)
 
 
+def _enforce_bind_check_names_on_edit(
+    record_type: str,
+    zone_name: str,
+    *,
+    before_name: str | None,
+    after_name: str | None,
+    before_value: str | None,
+    after_value: str | None,
+) -> None:
+    """Apply check-names to an edit, judging only what the edit changes (#1378).
+
+    Shared by the immediate edit and the scheduled edit (#5762) so the two
+    cannot drift: the owner is checked when the name changes, the target when
+    the value changes, and an unrelated edit (a TTL) re-judges neither.
+    """
+    name_changed = (after_name or "").lower() != (before_name or "").lower()
+    value_changed = (after_value or "").strip() != (before_value or "").strip()
+    if not (name_changed or value_changed):
+        return
+    name = after_name or ""
+    fqdn = f"{name}.{zone_name}" if name != "@" else zone_name
+    _enforce_bind_check_names(
+        record_type,
+        fqdn,
+        after_value or "",
+        zone_name,
+        check_owner=name_changed,
+        check_target=value_changed,
+    )
+
+
 # ── Server Group endpoints ──────────────────────────────────────────────────
 
 
@@ -3181,6 +3233,7 @@ async def create_server(
         await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
         await ensure_group_dnssec_policy_compatible(db, group, body.driver)
         await ensure_group_views_compatible(db, group, body.driver)
+        await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
     except ServerMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     await _refuse_second_signer(db, group, driver=body.driver)
@@ -3333,6 +3386,7 @@ async def update_server(
             await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
             await ensure_group_dnssec_policy_compatible(db, group, body.driver)
             await ensure_group_views_compatible(db, group, body.driver)
+            await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
         except ServerMoveError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     # #5336 — an agent-managed server's roles are what its agent registered
@@ -3437,6 +3491,12 @@ async def update_server(
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
                 existing = decrypt_dict(server.credentials_encrypted)
+                require_secret_for_weaker_tls(
+                    existing,
+                    patch,
+                    secret="password",
+                    defaults=WINRM_TLS_DEFAULTS,
+                )
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
@@ -3512,7 +3572,18 @@ async def update_server(
                     secrets={"api_token": merged.get("api_token")},
                     blank_keeps=("api_token",),
                 )
-            merged.update(body.cloud_credentials)
+            patch = dict(body.cloud_credentials)
+            # A null keeps the stored setting. Stored, the driver would read it
+            # as "do not verify".
+            if patch.get("verify_tls", True) is None:
+                del patch["verify_tls"]
+            require_secret_for_weaker_tls(
+                merged,
+                patch,
+                secret="api_token",
+                defaults=VERIFY_TLS_DEFAULTS,
+            )
+            merged.update(patch)
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
             changes["cloud_credentials_set"] = True
@@ -3853,6 +3924,12 @@ async def test_windows_credentials_endpoint(
                     detail="Server has no stored credentials to merge against",
                 )
             existing = decrypt_dict(srv.credentials_encrypted)
+            require_secret_for_changed_connection(
+                SimpleNamespace(**{**WINRM_TLS_DEFAULTS, **existing, "host": srv.host}),
+                {**creds, "host": body.host},
+                destination=("host",),
+                secrets={"password": existing.get("password")},
+            )
             existing.update(creds)
             creds = existing
         creds.setdefault("transport", "ntlm")
@@ -3868,6 +3945,12 @@ async def test_windows_credentials_endpoint(
         if not srv.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
         creds = decrypt_dict(srv.credentials_encrypted)
+        require_secret_for_changed_connection(
+            srv,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password")},
+        )
         host = body.host or srv.host
     else:
         raise HTTPException(
@@ -6222,7 +6305,8 @@ async def _assert_tsig_key_is_unreferenced(
 
     ``key <name>`` appears in ACL entries, view match lists, the group's
     address-match options / ``also_notify`` and zone ``allow_*`` /
-    ``also_notify``. Removing the name leaves an undefined symbol:
+    ``also_notify``; a secondary zone's per-primary ``master_options`` names
+    one too (#5685). Removing the name leaves an undefined symbol:
     ``named-checkconf`` fails and the agent declines the whole bundle, so the
     group stops converging. Dynamic-update grants are not listed here — they
     hold a foreign key, not a name, and a delete reports them separately.
@@ -6274,6 +6358,11 @@ async def _assert_tsig_key_is_unreferenced(
                 in_trash = z.deleted_at is not None
                 trashed_zone = trashed_zone or in_trash
                 cited.append(f"zone '{z.name}' {f}" + (" in the Trash" if in_trash else ""))
+        # A secondary / stub zone's per-primary TSIG key is held by name (#5685).
+        if any(normalize_tsig_name(n) == norm for n in zone_master_key_names(z.master_options)):
+            in_trash = z.deleted_at is not None
+            trashed_zone = trashed_zone or in_trash
+            cited.append(f"zone '{z.name}' master_options" + (" in the Trash" if in_trash else ""))
     if not cited:
         return
     raise HTTPException(
@@ -7148,12 +7237,33 @@ async def export_all_zones(
     result = await db.execute(stmt.order_by(DNSZone.name, DNSZone.view_id, DNSZone.id))
     zones = list(result.scalars().all())
 
+    # #5663 — a split-horizon zone lives once per view under the same name, so
+    # the entry name carries the view ("<view>/<zone>.zone") or the copies
+    # collide in the archive. Zones with no view keep the bare name.
+    view_ids = {z.view_id for z in zones if z.view_id is not None}
+    view_names: dict[uuid.UUID, str] = {}
+    if view_ids:
+        vres = await db.execute(select(DNSView.id, DNSView.name).where(DNSView.id.in_(view_ids)))
+        raw = {vid: vname for vid, vname in vres.all()}
+        # A view name is free text: keep it a single, non-traversing path
+        # segment, and keep two names that sanitize alike apart by id.
+        seen: set[str] = set()
+        for vid, vname in sorted(raw.items(), key=lambda kv: str(kv[0])):
+            seg = vname.replace("/", "_").replace("\\", "_").strip()
+            if seg in ("", ".", "..") or seg in seen:
+                seg = f"{seg or 'view'}-{vid}"
+            seen.add(seg)
+            view_names[vid] = seg
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for zone in zones:
             records = await _load_zone_records(zone.id, db)
             text = await write_zone_file_served(db, zone, records)
-            zf.writestr(zone.name.rstrip(".") + ".zone", text)
+            entry = zone.name.rstrip(".") + ".zone"
+            if zone.view_id is not None and zone.view_id in view_names:
+                entry = view_names[zone.view_id] + "/" + entry
+            zf.writestr(entry, text)
     buf.seek(0)
 
     # UTC timestamp so repeated exports on the same day don't overwrite
@@ -9396,6 +9506,10 @@ async def sign_zone_dnssec(
     zone = await _require_zone(group_id, zone_id, db, current_user)
     _reject_if_synthesised_zone(zone, "DNSSEC-sign")
     await _check_driver_gated_operation("dnssec_sign", group_id, db)
+    # #6541 — also on a re-sign, which the flush check does not see.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     zone.dnssec_enabled = True
     # Policy semantics: field present + value → set; field present + null →
     # reset to BIND's built-in ``default``; field omitted → leave unchanged
@@ -9556,6 +9670,7 @@ class ZoneMovePreviewResponse(BaseModel):
     pools_repointed: int
     zone_state_rows: int
     pending_ops: int
+    scheduled_changes: int = 0
     dnssec_signed: bool
     dnssec_key_count: int
     acme_accounts: int
@@ -9588,6 +9703,9 @@ class ZoneMovePreviewResponse(BaseModel):
     #: #4565 — a view the zone or its records would keep in a target group
     #: that cannot serve views; non-null means the commit refuses.
     views_refusal: str | None = None
+    #: #5827 — records of a type the target's driver cannot serve; non-null
+    #: means the commit refuses.
+    record_type_refusal: str | None = None
     #: #5427 — IPAM subnets bound to the zone; non-null means the commit refuses.
     bound_subnets_refusal: str | None = None
     warnings: list[str]
@@ -9618,6 +9736,7 @@ class ZoneMovePreviewResponse(BaseModel):
             pools_repointed=plan.pools_repointed,
             zone_state_rows=plan.zone_state_rows,
             pending_ops=plan.pending_ops,
+            scheduled_changes=plan.scheduled_changes,
             dnssec_signed=plan.dnssec_signed,
             dnssec_key_count=plan.dnssec_key_count,
             acme_accounts=plan.acme_accounts,
@@ -9636,6 +9755,7 @@ class ZoneMovePreviewResponse(BaseModel):
             dnssec_policy_refusal=plan.dnssec_policy_refusal,
             powerdns_refusal=plan.powerdns_refusal,
             views_refusal=plan.views_refusal,
+            record_type_refusal=plan.record_type_refusal,
             bound_subnets_refusal=plan.bound_subnets_refusal,
             warnings=plan.warnings,
             required_acknowledgements=plan.required_acknowledgements,
@@ -10336,6 +10456,9 @@ async def _classify_one_template_record(
         )
         await _check_driver_gated_record_type(rec.record_type, zone.group_id, db)
         await _check_driver_refusals([(rec.record_type, rec.value, rec.ttl)], zone.group_id, db)
+        refusal = await signed_zone_ttl.record_refusal(db, zone, rec.name, rec.record_type, rec.ttl)
+        if refusal is not None:
+            return "unsupported", refusal, None
     except HTTPException as exc:
         return "unsupported", str(exc.detail), None
     same = await find_identical_record(
@@ -11874,15 +11997,14 @@ async def update_record(
     # check-names (validate-on-write, as above), so resubmitting a row's own
     # name or value with a TTL edit does not re-judge a row that predates it.
     name_changed = (record.name or "").lower() != (before_name or "").lower()
-    value_changed = (record.value or "").strip() != (before_value or "").strip()
-    if zone is not None and (name_changed or value_changed):
-        _enforce_bind_check_names(
+    if zone is not None:
+        _enforce_bind_check_names_on_edit(
             record.record_type,
-            record.fqdn,
-            record.value,
             zone.name,
-            check_owner=name_changed,
-            check_target=value_changed,
+            before_name=before_name,
+            after_name=record.name,
+            before_value=before_value,
+            after_value=record.value,
         )
     # #1230 — an edit must not turn this row into a twin of another. Only
     # checked when a field that makes up the record's identity changed, so a
@@ -12209,6 +12331,9 @@ async def _validate_scheduled_create(
     )
     fqdn = f"{body.name}.{zone.name}" if body.name != "@" else zone.name
     _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name)
+    refusal = await signed_zone_ttl.record_refusal(db, zone, body.name, body.record_type, body.ttl)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     return body.model_dump(mode="json")
 
 
@@ -12229,6 +12354,22 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
+    if "ttl" in payload:
+        refusal = await signed_zone_ttl.record_refusal(
+            db, zone, record.name, record.record_type, payload["ttl"]
+        )
+        if refusal is not None:
+            raise HTTPException(status_code=422, detail=refusal)
+    if {"priority", "weight", "port"} & set(payload):
+        # #5762 — the same per-type check the immediate edit runs, on the
+        # merged fields. Only when one is named, so an unrelated change does
+        # not re-judge a row that predates the rule. The payload stays as sent.
+        _normalize_record_struct_fields(
+            record.record_type,
+            payload.get("priority", record.priority),
+            payload.get("weight", record.weight),
+            payload.get("port", record.port),
+        )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,
@@ -12238,6 +12379,16 @@ async def _validate_scheduled_update(
             port=payload.get("port", record.port),
             origin=zone.name,
         )
+    # #1378 — BIND's check-names, as the immediate edit and a scheduled create
+    # apply it, on the record's name and value with the payload's over them.
+    _enforce_bind_check_names_on_edit(
+        record.record_type,
+        zone.name,
+        before_name=record.name,
+        after_name=payload.get("name", record.name),
+        before_value=record.value,
+        after_value=payload.get("value", record.value),
+    )
     return payload
 
 
@@ -12366,11 +12517,14 @@ async def list_scheduled_changes(
     ),
     action: str | None = Query(None, description="create | update | delete"),
     record_id: uuid.UUID | None = Query(None, description="changes aimed at one record"),
+    newest_first: bool = Query(False, description="latest scheduled time first (default: soonest)"),
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[ScheduledChangeResponse]:
-    """A zone's scheduled changes, soonest first: pending, running and finished
-    alike; filter by ``state``."""
+    """A zone's scheduled changes, soonest first (``newest_first`` reverses it):
+    pending, running and finished alike; filter by ``state``. Changes due at the
+    same instant are listed in the order they run: removals before updates
+    before creations (#5921)."""
     await _require_zone(group_id, zone_id, db, current_user)
     if state is not None and state not in SCHEDULED_CHANGE_STATES:
         raise HTTPException(
@@ -12387,7 +12541,7 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
-    stmt = stmt.order_by(DNSScheduledChange.scheduled_at)
+    stmt = stmt.order_by(*scheduled_run_order(descending=newest_first))
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],
@@ -13197,14 +13351,19 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
     exists, so its name, type and value are unchanged and are not re-judged
     (the record API's update re-judges only what changes); an update writes
     only the TTL and priority / weight / port, which the parser bounds
-    (``bad_ttl``; the wire format caps the others at 16 bits).
+    (``bad_ttl``; the wire format caps the others at 16 bits). The exception
+    is a signed zone's longest TTL (#6541): a create or an update over it is
+    skipped too.
     """
+    ttl_limited = await _ttl_limited(db, zone)
+    if ttl_limited:
+        _withhold_signed_zone_ttl_updates(zone, diff)
     if not diff.to_create:
         return
     needs_absolute = any(
         dotless_target(c.record_type, c.value) is not None for c in diff.to_create
     ) and await group_needs_absolute_targets(db, zone.group_id)
-    check = _sheet_row_validator(zone, {}, needs_absolute)
+    check = _sheet_row_validator(zone, {}, needs_absolute, ttl_limited)
     keep: list[RecordChange] = []
     for i, c in enumerate(diff.to_create, start=1):
         verdict = check(
@@ -13226,6 +13385,24 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
         else:
             keep.append(c)
     diff.to_create = keep
+
+
+async def _ttl_limited(db: DB, zone: DNSZone) -> bool:
+    """Whether ``zone`` is held to a signed zone's longest TTL (#6541)."""
+    return bool(zone.dnssec_enabled) and await signed_zone_ttl.limit_applies(db, zone.group_id)
+
+
+def _withhold_signed_zone_ttl_updates(zone: DNSZone, diff: ZoneDiff) -> None:
+    """Take every update that would give a signed zone a TTL named refuses
+    out of ``diff``, each with a skipped line (#6541)."""
+    keep: list[RecordChange] = []
+    for c in diff.to_update:
+        if c.ttl is not None and c.ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            why = signed_zone_ttl.record_refusal_text(zone.name, c.name, c.record_type, c.ttl)
+            diff.skipped.append(f"{c.name} {c.record_type} {c.value}: skipped - {why}")
+        else:
+            keep.append(c)
+    diff.to_update = keep
 
 
 def _skipped_type_notes(parsed: ParsedZone) -> list[str]:
@@ -13836,7 +14013,7 @@ def _same_int(cell: Any, current: int | None) -> bool:
 
 
 def _sheet_row_validator(
-    zone: DNSZone, gated: dict[str, str], needs_absolute: bool
+    zone: DNSZone, gated: dict[str, str], needs_absolute: bool, ttl_limited: bool
 ) -> sheet_io.RowValidator:
     """The record API's checks for one spreadsheet row, as a per-row verdict.
 
@@ -13905,6 +14082,11 @@ def _sheet_row_validator(
             return _validation_message(exc)
         if body.record_type in gated:
             return gated[body.record_type]
+        # #6541 — ``ttl_limited``: the zone is signed and on BIND9.
+        if ttl_limited and (body.ttl or 0) > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            return signed_zone_ttl.record_refusal_text(
+                zone.name, body.name, body.record_type, body.ttl or 0
+            )
         name_changed = target is None or body.name.lower() != (target.name or "").lower()
         value_changed = target is None or body.value.strip() != (target.value or "").strip()
         try:
@@ -13988,7 +14170,7 @@ async def _plan_sheet_import(
         existing,
         views_by_name={v.name: v.id for v in views},
         mode=mode,
-        validate=_sheet_row_validator(zone, gated, needs_absolute),
+        validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
     )
     return fmt, plan, {v.id: v.name for v in views}
 

@@ -31,3 +31,13 @@ export function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   return new Date(iso).toLocaleString();
 }
+
+/** A switched-off target or device is never scheduled again, so its stored
+ * next-run time is stale: show a dash, not a time that never comes (#5635). */
+export function nextRunLabel(
+  enabled: boolean,
+  fmt: (iso: string | null | undefined) => string,
+  iso: string | null | undefined,
+): string {
+  return enabled ? fmt(iso) : "— (switched off)";
+}

@@ -291,6 +291,34 @@ describe("agentless DNS server (API token)", () => {
     type(screen.getByLabelText("Notes"), "lab box");
     expect(saveBtn().disabled).toBe(false);
   });
+
+  const verifyBox = () =>
+    screen.getByRole("checkbox", {
+      name: /Verify the TLS certificate/,
+    }) as HTMLInputElement;
+
+  it("unticking certificate verification requires the token", async () => {
+    wrap(<ServerModal groupId="g1" server={TECH} onClose={() => {}} />);
+    await screen.findByDisplayValue("tech.example");
+    expect(verifyBox().checked).toBe(true);
+    fireEvent.click(verifyBox());
+    expect(saveBtn().disabled).toBe(true);
+    expect(token().placeholder).toMatch(/TLS checking/);
+  });
+
+  it("a server stored unverified shows it and does not ask", async () => {
+    TECH.verify_tls = false;
+    try {
+      wrap(<ServerModal groupId="g1" server={TECH} onClose={() => {}} />);
+      await screen.findByDisplayValue("tech.example");
+      expect(verifyBox().checked).toBe(false);
+      fireEvent.click(verifyBox());
+      fireEvent.click(verifyBox());
+      expect(saveBtn().disabled).toBe(false);
+    } finally {
+      delete TECH.verify_tls;
+    }
+  });
 });
 
 describe("backup target (password)", () => {
@@ -408,6 +436,19 @@ describe("auth provider (bind password)", () => {
     type(screen.getByDisplayValue("ldap2.example"), "ldap.example");
     expect(bind()).toBeNull();
     expect(document.body.textContent).toMatch(/Secrets are\s+stored/);
+    expect(saveBtn().disabled).toBe(false);
+  });
+
+  it("ignoring certificate errors requires the bind password", async () => {
+    await openEdit();
+    fireEvent.click(screen.getByLabelText(/Ignore TLS certificate errors/));
+    expect(bind()).not.toBeNull();
+    expect(bind()!.required).toBe(true);
+    expect(saveBtn().disabled).toBe(true);
+    expect(document.body.textContent).toMatch(/checked less strictly/);
+    type(bind()!, "pw");
+    expect(saveBtn().disabled).toBe(false);
+    fireEvent.click(screen.getByLabelText(/Ignore TLS certificate errors/));
     expect(saveBtn().disabled).toBe(false);
   });
 

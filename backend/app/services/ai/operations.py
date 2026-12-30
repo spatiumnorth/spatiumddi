@@ -53,6 +53,7 @@ from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
+from app.services.dns import signed_zone_ttl
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
@@ -61,6 +62,7 @@ from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
     holds_address,
+    reservation_hold_refusal,
     take_address_row,
 )
 from app.services.ipam.probe_policy import check_probe_target
@@ -707,6 +709,11 @@ async def _preview_create_ip_address(
             f" — note: address is already recorded with status "
             f"{existing.status!r}; apply will fail unless you delete it first"
         )
+    elif await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid):
+        suffix = (
+            " — note: a DHCP reservation holds this address; apply will fail unless "
+            "the MAC (or DUID) is the reservation's"
+        )
 
     parts = [
         f"Create IP {args.address}",
@@ -871,6 +878,7 @@ async def _static_dhcp_scope_error(
         address=args.address,
         status=args.status,
         mac_address=args.mac_address,
+        duid=args.duid,
     )
     return await new_reservation_refusal(db, probe, user=user)
 
@@ -958,7 +966,9 @@ async def _validate_submit_create_ip_address(
     assert_subnet_takes_addresses(subnet)
     assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
-    await assert_address_unallocated(db, subnet.id, args.address)
+    await assert_address_unallocated(
+        db, subnet.id, args.address, mac_address=args.mac_address, duid=args.duid
+    )
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
@@ -1039,6 +1049,9 @@ async def _apply_create_ip_address(
             f"Address {args.address} is already allocated in subnet {subnet.network} "
             f"(status={existing.status})"
         )
+    held = await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid)
+    if held is not None:
+        raise ValueError(held)
 
     if args.duid and ":" not in args.address:
         raise ValueError("duid is only valid on an IPv6 address")
@@ -2521,6 +2534,11 @@ async def _preview_allocate_subnet(
         await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     ).all()
     occupied = [str(n) for (n,) in child_blocks] + [str(n) for (n,) in child_subnets]
+    # A CIDR held for a future project (#4492) is not free: the apply's carve
+    # skips it, so the preview must not name it (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     chosen = _carve_candidate(block, args.prefix_len, occupied)
     if chosen is None:
         return PreviewResult(
@@ -3185,6 +3203,10 @@ async def _preview_create_dns_record(
     )
     if rdata_err is not None:
         return PreviewResult(ok=False, detail=rdata_err)
+    # #6541 — nor a TTL a signed zone cannot be loaded with.
+    ttl_err = await signed_zone_ttl.record_refusal(db, zone, name, rtype, args.ttl)
+    if ttl_err is not None:
+        return PreviewResult(ok=False, detail=ttl_err)
     # #2060 — nor a dot-less target the group's PowerDNS would refuse.
     target_err = await absolute_target_error(db, zone.group_id, rtype, args.value, zone.name)
     if target_err is not None:
@@ -3838,6 +3860,17 @@ async def _preview_create_dns_zone(
         refusal = await sign_refusal(db, grp.id, lock=False)
         if refusal is not None:
             return PreviewResult(ok=False, detail=refusal)
+        # #6541 — apply meets the same refusal when the zone is written.
+        zone_ttl = await _effective_zone_ttl(db, args, grp.id)
+        if zone_ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX and "bind9" in drivers:
+            return PreviewResult(
+                ok=False,
+                detail=(
+                    f"A DNSSEC-signed zone on BIND9 takes a TTL of at most "
+                    f"{signed_zone_ttl.SIGNED_ZONE_TTL_MAX} seconds (one day), and this one "
+                    f"would have {zone_ttl}. Give it a TTL of one day or less."
+                ),
+            )
 
     for soa_field in ("primary_ns", "admin_email"):
         soa_err = soa_field_error(getattr(args, soa_field), soa_field)
@@ -4165,7 +4198,7 @@ async def _preview_create_dhcp_static(
     ).first()
     suffix = ""
     if existing is not None:
-        suffix = " — note: a static for this IP or MAC already exists; apply will fail"
+        suffix = " — note: a static for this IP or MAC/DUID already exists; apply will fail"
 
     scope_label = subnet.network if shows_network else scope.id
     parts = [
@@ -5466,7 +5499,7 @@ async def _assign_role_catalog_problem(
     pre-existing assignment can still be re-saved."""
     from app.models.dns import DNSServerGroup  # noqa: PLC0415
 
-    if "dns-technitium" not in args.roles and "dns-powerdns" not in args.roles:
+    if not any(r in args.roles for r in ("dns-technitium", "dns-powerdns", "dns-bind9")):
         return None
     if "dns_group_id" in args.model_fields_set:
         try:
@@ -5480,16 +5513,31 @@ async def _assign_role_catalog_problem(
     group = await db.get(DNSServerGroup, group_id)
     if group is None:
         return None
+    # #5904 — ALIAS / LUA records (#5827) against each engine newly assigned
+    # or newly pointed at this group; same refusal as the REST route.
+    from app.services.appliance.ownership import DNS_ROLE_DRIVER  # noqa: PLC0415
+    from app.services.dns.server_move import group_record_types_refusal  # noqa: PLC0415
+
+    for engine in sorted(r for r in args.roles if r in DNS_ROLE_DRIVER):
+        if engine in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
+            continue
+        if rt_problem := await group_record_types_refusal(db, group, DNS_ROLE_DRIVER[engine]):
+            return rt_problem
     if "dns-powerdns" in args.roles:
-        # #4681 — an engine change to PowerDNS keeps the group; same refusal
-        # as the REST route (and as adding a PowerDNS server to the group).
-        from app.services.dns.server_move import group_powerdns_refusal  # noqa: PLC0415
+        # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
+        # refusals as the REST route (and as adding a PowerDNS server to the group).
+        from app.services.dns.server_move import (  # noqa: PLC0415
+            group_powerdns_refusal,
+            group_views_refusal,
+        )
 
         if (
             "dns-powerdns" not in (row.assigned_roles or [])
             or group_id != row.assigned_dns_group_id
         ):
-            return await group_powerdns_refusal(db, group)
+            return await group_powerdns_refusal(db, group) or await group_views_refusal(
+                db, group, "powerdns"
+            )
         return None
     if "dns-technitium" in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
         return None

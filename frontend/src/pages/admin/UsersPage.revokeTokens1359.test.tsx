@@ -45,6 +45,7 @@ const USERS = [
 ];
 
 const revokeApiTokens = vi.fn();
+const resetPassword = vi.fn();
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
@@ -52,6 +53,7 @@ vi.mock("@/lib/api", async () => {
     usersApi: {
       list: () => Promise.resolve(USERS),
       revokeApiTokens: (...a: unknown[]) => revokeApiTokens(...a),
+      resetPassword: (...a: unknown[]) => resetPassword(...a),
     },
     authProvidersApi: { list: () => Promise.resolve([]) },
   };
@@ -89,6 +91,11 @@ function renderPage() {
 }
 
 beforeEach(() => {
+  resetPassword.mockReset();
+  resetPassword.mockResolvedValue({
+    api_tokens_revoked: 0,
+    api_token_count: 2,
+  });
   revokeApiTokens.mockReset();
   revokeApiTokens.mockResolvedValue({
     api_tokens_revoked: 2,
@@ -138,5 +145,39 @@ describe("Users, Revoke all API tokens", () => {
     fireEvent.click(await screen.findByLabelText("Revoke all API tokens"));
     fireEvent.click(screen.getByRole("button", { name: "Revoke all" }));
     expect(await screen.findByText(/Refused for a test reason/)).toBeTruthy();
+  });
+});
+
+// #5950: a reset sets must-change-password, and the server refuses (403) every
+// call with the user's tokens until the user sets a new password; the text
+// must say that instead of calling the tokens working / still active.
+describe("Users, what Reset password says about API tokens (#5950)", () => {
+  it("says tokens are refused until the user changes the password, before and after the save", async () => {
+    superadmin = true;
+    renderPage();
+    fireEvent.click((await screen.findAllByTitle("Reset password"))[0]);
+    const help = await screen.findByText(/leaves API tokens in place/);
+    expect(help.textContent).toMatch(/refused \(403\) until the user sets a/);
+    expect(help.textContent).not.toMatch(/tokens working/);
+
+    const pw = document.querySelectorAll("input[type=password]");
+    fireEvent.change(pw[0], { target: { value: "Correct-Horse-9!" } });
+    fireEvent.change(pw[1], { target: { value: "Correct-Horse-9!" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset Password" }));
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain(
+      "2 API tokens are blocked until the user sets a new password",
+    );
+    expect(status.textContent).not.toMatch(/still active/);
+  });
+
+  it("the Revoke all confirm does not call the tokens active", async () => {
+    superadmin = true;
+    renderPage();
+    fireEvent.click(await screen.findByLabelText("Revoke all API tokens"));
+    const dialog = await screen.findByText(/stops working for good/);
+    expect(dialog.textContent).toMatch(/refused/);
+    expect(dialog.textContent).not.toMatch(/active API token/);
   });
 });

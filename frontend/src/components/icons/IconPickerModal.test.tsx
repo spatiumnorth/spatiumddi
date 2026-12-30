@@ -92,6 +92,35 @@ describe("IconPickerModal (#5022)", () => {
     expect(onSelect).toHaveBeenCalledWith("mdi:account-network");
   });
 
+  it("Enter after a search picks the first match, not Automatic (#5698)", async () => {
+    const { onSelect } = open({ current: "mdi:cctv" });
+    await userEvent.type(
+      screen.getByRole("combobox", { name: "Search icons" }),
+      "account network",
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("option", { name: "Account network" }),
+      ).toBeTruthy(),
+    );
+    await userEvent.keyboard("{Enter}");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith("mdi:account-network");
+  });
+
+  it("Enter with no match does nothing (#5698)", async () => {
+    const { onSelect } = open();
+    await userEvent.type(
+      screen.getByRole("combobox", { name: "Search icons" }),
+      "zzzzqqqq",
+    );
+    await waitFor(() =>
+      expect(screen.getByText("No icons match.")).toBeTruthy(),
+    );
+    await userEvent.keyboard("{Enter}");
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
   it("says so when nothing matches", async () => {
     open();
     await userEvent.type(

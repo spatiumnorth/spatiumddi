@@ -230,6 +230,15 @@ class accepts an option either family accepts.
 Raw `option_data` is refused: it is for internal producers such as the
 E911 location options (#972).
 
+**Commas and backslashes (#6538).** Type a string option (`tftp-server-name`,
+`bootfile-name`, `code:132` / `160` / `161` / `176` / `242`) as the client
+should get it: `MCIPADD=192.0.2.10,MCPORT=1719` reaches the phone whole. Kea
+splits option data at commas, so SpatiumDDI escapes them, and backslashes,
+when it renders the value. A comma you escaped yourself (`\,`, which used to
+be the only way to send one) still means a comma. In list options the comma
+keeps separating items. The server's **Config** tab shows the escaped form,
+which is what Kea is given. The Kea importer reads it back unescaped.
+
 `domain-name-servers`, `interface-mtu` and `boot-file-name` are stored as
 their canonical names. The custom-options editor sends a catalogue name
 (`vendor-encapsulated-options`) with its code. It is stored as `code:43`,
@@ -365,6 +374,13 @@ apart, the v4 leases beside them still land.
 DNSSL uses (`radvd.resolve_dnssl`): the scope's `domain-name`, then the
 subnet's `domain_name`. The two can no longer disagree. A scope's own
 `domain-search` always wins.
+
+**Domain name (option 15, #5895).** An IPv4 scope that sets no `domain-name`
+is sent its subnet's `domain_name` as option 15 (the v4 counterpart of the
+rule above; a value that fails the FQDN check is not sent). A scope's own
+`domain-name` always wins. This applies to Kea (the config bundle). The
+agentless write-through (Windows DHCP, FortiGate) pushes only the scope's own
+options, so on those members set `domain-name` on the scope itself.
 
 ### DHCPPool Model (Dynamic Ranges)
 
@@ -1519,6 +1535,17 @@ How the kill is seen depends on the deployment:
 > two halves read as one time-ordered stream. See
 > [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+### Interfaces that come and go (#6154)
+
+Kea opens its own sockets only when it loads a configuration, and skips an
+interface that is down or has no carrier at that moment. Once the interface
+has been usable for 10 seconds, the agent has Kea retry its skipped sockets
+(`interface-add`, sent Kea's own interface list, so the configuration does not
+change), without a reload, so the other sockets, the leases and the HA state are
+untouched. A socket that does not open (UDP 67 held by another process) is
+logged as `dhcp_interface_socket_not_added` and tried again, ever more slowly,
+at most five minutes apart. A changed address set still draws a reload (#4428).
+
 ## 4e. DISCOVER-flood detection (#4737)
 
 One misbehaving device, or a client rotating its MAC, can drain a pool in
@@ -1528,18 +1555,49 @@ The **`dhcp_discover_flood`** alert rule names the source while there is still
 free space to act in.
 
 **Data source.** Kea keeps no per-client DISCOVER count (its `pkt4-discover-received`
-statistic is one number per server), so the agent counts them itself: an opt-in
-scapy sniffer, `DHCP_DISCOVER_WATCH_ENABLED=1` (same `CAP_NET_RAW` and scapy
-posture as the fingerprint sniffer; optional `DHCP_DISCOVER_WATCH_IFACE`,
-`DHCP_DISCOVER_WATCH_CLIENT_FLOOR` default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR`
-default 10). Each 60 s window it counts DISCOVERs per client MAC and distinct
-MACs per relay (`giaddr`), and posts only the sources above a floor to
-`POST /api/v1/dhcp/agents/discover-rates`. The stream is new and optional:
-an older agent never sends it, the table stays empty and the rule has nothing to
-fire on; an older control plane answers 404 and the batch waits in the
-`discover_rates` spool (entries older than 15 minutes are dropped, a window that
-old is no longer evidence). Memory is bounded (50,000 MACs per window) so a
-MAC-rotating flood cannot grow the agent without limit.
+statistic is one number per server), so the agent counts them itself with a
+scapy sniffer (same `CAP_NET_RAW` and scapy posture as the fingerprint sniffer;
+optional `DHCP_DISCOVER_WATCH_IFACE`, `DHCP_DISCOVER_WATCH_CLIENT_FLOOR`
+default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR` default 10). Each 60 s window it
+counts DISCOVERs per client MAC and distinct MACs per relay (`giaddr`), and
+posts only the sources above a floor to `POST /api/v1/dhcp/agents/discover-rates`. A DISCOVER is counted whatever UDP
+source port it came from, so a relay that forwards from a port other than 67 or
+68 (RFC 8357) is counted too; clients are keyed on the packet's `chaddr`, never
+on the relay's Ethernet address.
+The stream is new and optional: an older agent never sends it, the table stays
+empty and the rule has nothing to fire on; an older control plane answers 404
+and the batch waits in the `discover_rates` spool (entries older than 15
+minutes are dropped, a window that old is no longer evidence). Memory is
+bounded (50,000 MACs per window) so a MAC-rotating flood cannot grow the agent
+without limit.
+
+**What turns the watch on (#5704).** Enabling the rule does: the config bundle
+every Kea agent polls carries `discover_watch`, true while an enabled
+`dhcp_discover_flood` rule exists. The agents start (or stop) the sniffer at
+runtime, without restarting Kea, and a cached bundle restores the state after
+an agent restart with the control plane down. Enabling, disabling, editing or
+deleting the rule wakes the agents at once. The rule has no server or group
+scope, so every Kea agent watches. Nothing needs setting per deployment
+(appliance, Compose, Helm alike), provided the agent can open a raw socket
+(`CAP_NET_RAW`, which the shipped Compose files, charts and appliance pods
+grant).
+
+The agent's environment can override the bundle: `DHCP_DISCOVER_WATCH_ENABLED=1`
+forces the watch on whatever the rule says, `=0` forces it off, and unset or
+empty (what the Compose files pass when `.env` does not set it) follows the
+bundle. An agent too old to know the flag behaves as before: off unless the
+variable is `1`.
+
+Each agent reports whether the watch is actually counting (`running`, `off`, or
+`failed` when the sniffer could not open, for instance without `CAP_NET_RAW`,
+or its thread died later; the agent logs which capability is missing),
+shown as `discover_watch_state` on the DHCP server. A heartbeat that carries no
+`discover_watch` (an agent from before the field) clears it to unknown. When the rule is enabled and
+no Kea agent reports `running`, the rule's row on **Admin → Alerts**, its Edit
+dialog, `GET /api/v1/alerts/rules` (`discover_watch.warning`) and the
+`list_alert_rules` MCP tool all say so, instead of an enabled rule that
+silently watches nothing. **Windows DHCP servers cannot be watched** (there is
+no agent on them to count); they are named in that message.
 
 **The rule** (seeded **disabled** -- the right threshold is a fact about the
 site):
@@ -1551,8 +1609,9 @@ site):
   *distinct* MACs in a window, the shape of a MAC-rotating flood.
 
 The alert names the MAC or relay, the rate, and the subnet / scope the relay
-address falls in (a direct broadcast, or a relay outside every scope, is
-reported against the server). It auto-resolves when the source stops or falls
+address falls in, or the scope that lists it under Relay agents (giaddr) (a
+direct broadcast, or a relay no scope holds or lists, is reported against the
+server). It auto-resolves when the source stops or falls
 under the threshold. A reading that resolves to a scope in the **Trash**, or to
 one with no live dynamic pool, is ignored: there is nothing there to exhaust.
 Restoring the scope brings the alert back on the next window; deleting a server
@@ -1983,7 +2042,42 @@ When two DHCP server containers serve the same pool, they must not hand the same
 ### Modes
 
 - **`hot-standby`** — one active peer + one passive standby. The primary serves all clients; the standby takes over on `partner-down`. Secondary peer's role is rendered as `standby` in the HA hook.
-- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`.
+- **`load-balancing`** — both peers active; Kea splits traffic by hash of client identifier. Secondary peer's role is rendered as `secondary`. Every dynamic pool is shared out between the two (below).
+
+#### Load-balancing: each pool is shared out in slices (#6262)
+
+Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
+
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
+- A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
+- In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
+
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+
+What this costs, compared with one shared pool:
+
+- **One server's share can run out while the other's is free.** Which share a new client is offered from depends on its identifier, so a client whose share is full gets no offer, in normal operation and in `partner-down` alike. The other server does not take it over, however often it retries (the `secs` field, `max-ack-delay` and `max-unacked-clients` only count while the two servers have lost contact): it is served once an address in its own share frees up. Leave spare room in a load-balancing pool. In a pool of two or three addresses, a given client can use only one or two of them.
+
+  How full a pool can get before a device is refused (chance that at least one device is turned away, with random client identifiers):
+
+  | Pool size | Under 1 % up to | 10 % at | With as many devices as addresses, turned away on average |
+  |---|---|---|---|
+  | 20 | 60 % | 75 % | 2 |
+  | 100 | 75 % | 86 % | 4 |
+  | 250 | 85 % | 91 % | 6 |
+  | 1,000 | 90 % | 95 % | 13 |
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+
+Pools that are **not** split:
+
+- A pool of one address. Both servers can offer it.
+- A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
+- A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
+
+A restricted pool that is split shows up in Kea as two classes, `SPATIUM_HA1_<class>` and `SPATIUM_HA2_<class>`, each requiring your class and the server's share.
+
+Both members have to run an agent that splits. During an upgrade of the pair, while one member still offers from the whole pool, the same address can still be given twice. `hot-standby` and standalone servers are rendered as before.
 
 ### What the agent ships
 
@@ -2281,6 +2375,9 @@ rule here has been surfaced to an operator, not just silently logged.
   more Kea members is served by every member independently, with no
   lease coordination; the UI flags an enabled stateful one `v6: no HA`. DHCPv6 HA is
   [#1258](https://github.com/spatiumnorth/spatiumddi/issues/1258).
+- **Load-balancing shares out every dynamic pool** between the two
+  partners (#6262, see §14). One server's share can fill while the
+  other's is free.
 - **Two HA partners.** `libdhcp_ha.so` pairs two servers; a third or
   later Kea member renders as a `backup` peer (#332), which receives
   lease updates but takes no part in the heartbeat.
@@ -2537,6 +2634,24 @@ an empty `test`: a Kea client class with no test matches every packet,
 which would hand a quarantine's option set and lease time to the whole
 network. The agent renderer fails closed the same way.
 
+**Which value wins (#6540).** A device a policy matches gets the policy's
+value of an option even where the scope or the pool sets that option too. A
+host reservation's own option still wins over the policy. Kea takes an option
+from the pool and the subnet before any class, so SpatiumDDI also writes the
+policy's value into each subnet and pool that sets the option, tagged with the
+policy's class (`client-classes` on the `option-data` entry). Where several
+enabled policies match one device and set the same option, the one with the
+lower `priority` number wins, then the name that sorts first; the same order
+decides the lease time. Kea does not promise an order between tagged entries,
+so a later policy's entry is tagged with a helper class,
+`spatium-device-<slug>-over-<hash>`, which matches the policy's devices that
+no earlier policy setting that option matches. Policies are group-wide, so
+this applies in every DHCPv4 scope of the group. Hand-written client classes
+and phone profiles do not do this. A scope's or pool's own option still wins
+over theirs, and where neither sets the option they are evaluated before
+policies. So for a device that matches both, the policy's value wins where
+the scope sets the option, and the class's or profile's where it does not.
+
 The maximum number of signature terms in one expression is 128. Kea's
 parser is not the constraint (a 1024-term / 32 KB expression loads
 fine); per-packet evaluation cost and operator legibility are. Hitting
@@ -2597,12 +2712,19 @@ server in the group.
 to `pxe_profile`. The scope create / edit modal surfaces a "PXE
 profile" picker; null = no PXE on this scope.
 
-**Kea render.** When a scope has a PXE profile attached, the agent
-renders one `client-class` per arch-match (matching DHCP option 93
-via `option dhcp.client-arch`) plus one `iPXE` class guarded by a
-substring match on `option dhcp.user-class` so legacy PXE clients
-see the BIOS bootfile and iPXE clients (which loop back with the
-`iPXE` user-class set) jump straight to the chained iPXE script.
+**Kea render.** When a scope has a PXE profile attached, each rule
+(arch-match) selects its clients by vendor class (option 60) and
+architecture (option 93). A rule of the kind `ipxe_chain` also requires the
+user class `iPXE` (option 77), so it answers iPXE and nobody else (#6539).
+iPXE sends the same vendor class and architecture as the firmware that loaded
+it, so in a profile that has a chain rule no `first_stage` rule gives iPXE its
+boot fields, whatever the priorities say: the firmware is offered its iPXE
+binary, and iPXE is offered the script URL. Priority orders rules of the same
+kind. A pool restricted to a `first_stage` rule's class still serves iPXE; one
+restricted to a chain rule's class serves iPXE only. An `iPXE` vendor class on
+a chain rule, which the form once suggested, is ignored: iPXE never sends it
+in option 60. In a profile with a chain rule for one architecture only, iPXE
+of another architecture is offered no boot file.
 
 **Admin UI.** New `/dhcp/groups/{id}/pxe` page lists profiles for a
 group with create / edit / delete + an in-line preview of the

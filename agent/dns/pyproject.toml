@@ -15,7 +15,7 @@ authors = [{ name = "SpatiumDDI Contributors" }]
 dependencies = [
   "httpx>=0.27",
   "structlog>=24.1",
-  "dnspython>=2.6",
+  "dnspython>=2.9.2",
   "cryptography>=42",
   "pydantic>=2.6",
 ]

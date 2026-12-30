@@ -841,6 +841,30 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
       {{- end }}
 {{- end -}}
 
+{{/* Looking-glass collector PSK (LG_AGENT_KEY): the api reads it
+     (looking_glass/agents.py), nothing else does. Read from a Secret like the
+     DNS / DHCP keys: lookingGlass.agentKey.existingSecret, else the Secret the
+     chart renders from lookingGlass.agentKey.value. Neither set renders
+     nothing, and a name an operator already lists in api.env is left to them
+     (a repeated env name is refused at apply time). The parentheses: with
+     ``helm upgrade --reuse-values`` a table that is new in this chart is
+     missing from the values (#7181). */}}
+{{- define "spatiumddi.lgAgentKeyEnv" -}}
+{{- $key := (.Values.lookingGlass).agentKey | default dict -}}
+{{- $listed := false -}}
+{{- range .Values.api.env -}}{{- if eq .name "LG_AGENT_KEY" -}}{{- $listed = true -}}{{- end -}}{{- end -}}
+{{- if and (not $listed) (or $key.existingSecret $key.value) }}
+- name: LG_AGENT_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ default (printf "%s-lg-agent-key" (include "spatiumddi.fullname" .)) $key.existingSecret }}
+      key: LG_AGENT_KEY
+      {{- if $key.existingSecret }}
+      optional: true
+      {{- end }}
+{{- end }}
+{{- end -}}
+
 {{/*
 #3208 — resources of the ``wait-for-*`` init containers (``initContainers.
 resources``). ``alembic`` in the wait-for-migrate loop imports the whole app's
@@ -1540,4 +1564,25 @@ generated on this render. Empty (required ref) otherwise.
 {{- else -}}
 {{- printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+#6289 — the startup probe of the api's process (the api and the slot-image
+mirror). Takes the merged ``probes`` map; renders nothing with
+``startup.enabled: false``. The numbers are repeated here so that a values set
+without the key (``helm upgrade --reuse-values`` from an older release) still
+gets the probe. mergeOverwrite keeps an explicit 0 / false.
+*/}}
+{{- define "spatiumddi.apiStartupProbe" -}}
+{{- $p := mergeOverwrite (dict "enabled" true "initialDelaySeconds" 0 "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 120) (deepCopy (.startup | default dict)) -}}
+{{- if $p.enabled }}
+startupProbe:
+  httpGet:
+    path: /health/live
+    port: http
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+{{- end }}
 {{- end -}}

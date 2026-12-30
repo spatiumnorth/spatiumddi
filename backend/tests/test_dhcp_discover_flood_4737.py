@@ -649,3 +649,70 @@ async def test_alert_resolves_when_the_source_stops(db_session: AsyncSession) ->
     await db_session.commit()
     await evaluate_all(db_session)
     assert await _open_events(db_session, rid) == []
+
+
+# ── Relay listed on the scope (#5705) ───────────────────────────────────
+
+OUTSIDE_RELAY = "192.0.2.77"
+
+
+async def test_a_relay_listed_by_a_scope_resolves_to_it_though_outside_its_network(
+    db_session: AsyncSession,
+) -> None:
+    """The alert names the subnet the scope's relay agents list, not the server."""
+    from app.services.dhcp.discover_rates import resolve_scope
+
+    sid, scope_id = await _world(db_session)
+    scope = await db_session.get(DHCPScope, scope_id)
+    scope.relay_addresses = [OUTSIDE_RELAY]
+    await db_session.commit()
+    server = await db_session.get(DHCPServer, sid)
+
+    m = await resolve_scope(db_session, server, OUTSIDE_RELAY)
+    assert m.state == "live"
+    assert m.scope is not None and m.scope.id == scope_id
+    assert m.subnet is not None and str(m.subnet.network) == CIDR
+    # An address nobody lists or holds is still the server's.
+    assert (await resolve_scope(db_session, server, "192.0.2.78")).state == "unresolved"
+
+
+async def test_a_listed_relay_beats_a_scope_whose_network_merely_holds_it(
+    db_session: AsyncSession,
+) -> None:
+    from app.services.dhcp.discover_rates import resolve_scope
+
+    sid, scope_id = await _world(db_session)
+    scope = await db_session.get(DHCPScope, scope_id)
+    server = await db_session.get(DHCPServer, sid)
+    # A second, wider-matching scope in the group lists the relay address
+    # that the first scope's network holds.
+    space_id = (await db_session.get(Subnet, scope.subnet_id)).space_id
+    block = IPBlock(space_id=space_id, network="10.0.0.0/8", name="b8")
+    db_session.add(block)
+    await db_session.flush()
+    sub2 = Subnet(space_id=space_id, block_id=block.id, network="10.99.0.0/24", name="far")
+    db_session.add(sub2)
+    await db_session.flush()
+    other = DHCPScope(
+        group_id=scope.group_id, subnet_id=sub2.id, name="far", relay_addresses=[RELAY]
+    )
+    db_session.add(other)
+    await db_session.flush()
+    db_session.add(
+        DHCPPool(scope_id=other.id, start_ip="10.99.0.10", end_ip="10.99.0.20", pool_type="dynamic")
+    )
+    await db_session.commit()
+
+    m = await resolve_scope(db_session, server, RELAY)
+    assert m.scope is not None and m.scope.id == other.id
+
+
+async def test_the_alert_names_the_subnet_for_a_listed_relay(db_session: AsyncSession) -> None:
+    sid, scope_id = await _world(db_session)
+    scope = await db_session.get(DHCPScope, scope_id)
+    scope.relay_addresses = [OUTSIDE_RELAY]
+    await db_session.commit()
+    await _reading(db_session, sid, giaddr=OUTSIDE_RELAY, discovers=120)
+    m = await _matching_dhcp_discover_flood_subjects(db_session, _rule())
+    assert len(m) == 1
+    assert CIDR in m[0][1]

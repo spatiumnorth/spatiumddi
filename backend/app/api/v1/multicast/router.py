@@ -49,6 +49,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.v1._common import BulkDeleteResponse
 from app.api.v1.ownership._audit import write_audit
 from app.core.permissions import require_permission, require_resource_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.ipam import IPSpace
 from app.models.multicast import (
     MEMBERSHIP_ROLES,
@@ -530,7 +531,16 @@ async def update_domain(
     if row is None:
         raise HTTPException(status_code=404, detail="Multicast domain not found")
 
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body,
+        clearable={
+            "vrf_id",
+            "rendezvous_point_device_id",
+            "rendezvous_point_address",
+            "ssm_range",
+        },
+        non_nullable={"name", "description", "pim_mode", "notes", "tags"},
+    )
     if "vrf_id" in changes:
         await _check_vrf(db, changes["vrf_id"])
     if "rendezvous_point_device_id" in changes:
@@ -718,7 +728,25 @@ async def update_group(
     name_before = row.name
     addr_before = str(row.address)
 
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body,
+        clearable={
+            "rtp_payload_type",
+            "bandwidth_mbps_estimate",
+            "vlan_id",
+            "customer_id",
+            "service_id",
+            "domain_id",
+        },
+        non_nullable={
+            "address",
+            "name",
+            "description",
+            "application",
+            "tags",
+            "custom_fields",
+        },
+    )
     if "domain_id" in changes:
         await _check_domain(db, changes["domain_id"])
     for field, value in changes.items():

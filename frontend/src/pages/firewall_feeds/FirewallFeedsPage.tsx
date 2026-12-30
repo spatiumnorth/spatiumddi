@@ -270,7 +270,7 @@ export function FirewallFeedsPage() {
       {created && (
         <TokenModal
           title="Feed created — copy the poll URL now"
-          subtitle="This is the only time the token is shown in full. You can re-reveal it later with a password confirmation."
+          subtitle="The poll URL and token are shown in full here. A superadmin can reveal them again later with Reveal poll URL, after a password or code check; every reveal is audited."
           result={created}
           onClose={() => setCreated(null)}
         />
@@ -337,7 +337,7 @@ export function FirewallFeedsPage() {
   );
 }
 
-// ── Token reveal modal (shown once on create + on rotate) ────────────
+// ── Token reveal modal (shown on create + on rotate) ────────────
 
 function TokenModal({
   title,
@@ -578,7 +578,9 @@ function CreateFeedModal({
         </label>
         <p className="text-[11px] text-muted-foreground">
           The feed serves the current SpatiumDDI-owned IP blocks as a plaintext
-          list. The poll URL + token are shown once after create.
+          list. The poll URL + token are shown in full after create; a
+          superadmin can reveal them again later (password or code check,
+          audited).
         </p>
 
         {error && (

@@ -29,3 +29,28 @@ def same_directory(a: str, b: str) -> bool:
         )
 
     return key(a) == key(b)
+
+
+def account_url_issued_by(directory_url: str, account_url: str) -> bool:
+    """Whether ``account_url`` can be an account URL of the CA at ``directory_url`` (#5612).
+
+    An account URL is only usable at the CA that issued it, and a CA issues
+    them under its own origin (Let's Encrypt, ZeroSSL, Google, Buypass and
+    Pebble all do), so a URL on another scheme, host or port belongs to some
+    other CA. Sent as the ``kid`` to the wrong CA it is answered ``malformed``,
+    which no retry recovers from. Two CAs that share an origin and differ only
+    by path are not told apart here; a wrong URL there is answered
+    ``accountDoesNotExist`` and cleared by the order failure path.
+    """
+
+    def origin(url: str) -> tuple[str, str, int | None] | str:
+        parts = urlsplit(url.strip())
+        try:
+            port = parts.port
+        except ValueError:
+            return url.strip()
+        if port == 443 and parts.scheme.lower() == "https":
+            port = None
+        return (parts.scheme.lower(), (parts.hostname or "").lower(), port)
+
+    return origin(directory_url) == origin(account_url)

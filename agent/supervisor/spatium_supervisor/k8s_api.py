@@ -21,6 +21,7 @@ converts those to a ``failed`` state so heartbeats surface them.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -527,6 +528,87 @@ def list_pods(
     return out
 
 
+def apply_secret(
+    name: str,
+    string_data: dict[str, str],
+    *,
+    namespace: str = "kube-system",
+) -> tuple[bool, str | None]:
+    """Create or update an ``Opaque`` Secret from ``string_data``.
+
+    Server-side apply under the supervisor's field manager, so the keys the
+    caller leaves out are dropped on the next write. Used for the chart values
+    that must not sit in a ``HelmChart``'s ``spec.valuesContent``
+    (:func:`apply_helmchart`'s ``values_secret``)."""
+    body = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "namespace": namespace},
+        "type": "Opaque",
+        "stringData": string_data,
+    }
+    path = (
+        f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+        "?fieldManager=spatium-supervisor&force=true"
+    )
+    try:
+        status, resp = _request(
+            "PATCH",
+            path,
+            body=json.dumps(body).encode("utf-8"),
+            content_type="application/apply-patch+yaml",
+        )
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def delete_secret(name: str, namespace: str = "kube-system") -> tuple[bool, str | None]:
+    """Delete a Secret; an absent one counts as deleted."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("DELETE", path)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 202, 404):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def read_values_secret(name: str, key: str, *, namespace: str = "kube-system") -> dict | None:
+    """The YAML mapping stored under ``key`` of Secret ``name``.
+
+    ``{}`` when the Secret or the key is absent or empty (nothing was ever
+    written there); ``None`` when the answer is unknown (kubeapi unreachable,
+    an unexpected status, an unparseable value). Same contract as
+    :func:`_helmchart_values`: an unknown read is never an empty one."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        log.warning("supervisor.values_secret.read_failed", secret=name, error=str(exc))
+        return None
+    if status == 404:
+        return {}
+    if status != 200:
+        log.warning("supervisor.values_secret.read_failed", secret=name, status=status)
+        return None
+    try:
+        raw = ((json.loads(resp).get("data") or {}).get(key) or "").strip()
+        doc = yaml.safe_load(base64.b64decode(raw).decode("utf-8")) if raw else None
+    except (ValueError, AttributeError, yaml.YAMLError):
+        log.warning("supervisor.values_secret.unparseable", secret=name)
+        return None
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        log.warning("supervisor.values_secret.not_a_mapping", secret=name)
+        return None
+    return doc
+
+
 def apply_helmchart(
     name: str,
     *,
@@ -534,6 +616,7 @@ def apply_helmchart(
     values: dict[str, Any],
     target_namespace: str = "spatium",
     chart_namespace: str = "kube-system",
+    values_secret: tuple[str, str] | None = None,
 ) -> tuple[bool, str | None]:
     """Create or update a ``HelmChart`` custom resource (k3s's
     built-in helm-controller picks it up + runs helm upgrade).
@@ -547,22 +630,30 @@ def apply_helmchart(
     chart sees the operator's per-role flags + the supervisor's
     derived control-plane URL.
 
+    ``values_secret`` is ``(secret name, key)`` of a Secret in
+    ``chart_namespace`` whose YAML values helm-controller merges over
+    ``valuesContent`` (``spec.valuesSecrets``): what must not be readable from
+    the CR itself goes there.
+
     Returns ``(success, error_string)``. Same idempotent shape as
     apply_role_assignment in the compose path: re-applying with the
     same content is a no-op for k3s's helm-controller (Helm tracks
     revision diffs internally).
     """
     values_yaml = yaml.safe_dump(values, default_flow_style=False, sort_keys=False)
+    spec: dict[str, Any] = {
+        "chartContent": chart_content_b64,
+        "targetNamespace": target_namespace,
+        "createNamespace": True,
+        "valuesContent": values_yaml,
+    }
+    if values_secret:
+        spec["valuesSecrets"] = [{"name": values_secret[0], "keys": [values_secret[1]]}]
     body = {
         "apiVersion": "helm.cattle.io/v1",
         "kind": "HelmChart",
         "metadata": {"name": name, "namespace": chart_namespace},
-        "spec": {
-            "chartContent": chart_content_b64,
-            "targetNamespace": target_namespace,
-            "createNamespace": True,
-            "valuesContent": values_yaml,
-        },
+        "spec": spec,
     }
     payload = json.dumps(body).encode("utf-8")
     # Server-side apply with field manager — k3s's helm-controller is
@@ -3392,6 +3483,152 @@ def daemonset_template_env(
     return True, None, None
 
 
+_AGENT_KEY_ENV_SUFFIX = "_AGENT_KEY"
+
+
+def _literal_agent_key_envs(pod_spec: dict) -> list[str]:
+    """Names of the ``*_AGENT_KEY`` env entries of ``pod_spec`` that carry a
+    literal ``value`` (no ``valueFrom``). Names only: the value is never read
+    out, logged or stored."""
+    found: list[str] = []
+    for group in ("containers", "initContainers"):
+        for container in pod_spec.get(group) or []:
+            for env in (container or {}).get("env") or []:
+                if not isinstance(env, dict):
+                    continue
+                name = str(env.get("name") or "")
+                if (
+                    name.endswith(_AGENT_KEY_ENV_SUFFIX)
+                    and env.get("value")
+                    and "valueFrom" not in env
+                ):
+                    found.append(name)
+    return sorted(set(found))
+
+
+def _list_items(path: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        status, body = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return None, str(exc)
+    if status != 200:
+        return None, f"kubeapi status {status} on {path}"
+    try:
+        doc = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return None, f"unparseable list from {path}"
+    items = doc.get("items") if isinstance(doc, dict) else None
+    return [i for i in (items or []) if isinstance(i, dict)], None
+
+
+def _owner(meta: dict, kind: str) -> str:
+    for ref in meta.get("ownerReferences") or []:
+        if (ref or {}).get("kind") == kind:
+            return str(ref.get("name") or "")
+    return ""
+
+
+def prune_literal_agent_key_history(
+    namespace: str = "spatium",
+) -> tuple[list[tuple[str, str, list[str]]], str | None]:
+    """Delete the rollout history that still carries an agent key as a literal.
+
+    Before the agent keys moved into Secrets, the api Deployment and the agent
+    DaemonSets set ``*_AGENT_KEY`` as a plain env ``value``. After the upgrade
+    the live template reads a ``secretKeyRef``, but the superseded ReplicaSets
+    (scaled to 0, kept as rollout history) and the DaemonSets' older
+    ControllerRevisions keep the old template, for ``revisionHistoryLimit``
+    upgrades. This removes those, in ``namespace`` only.
+
+    Never the object a workload is using: a ReplicaSet with replicas, or the
+    Deployment's current revision; a DaemonSet's highest-revision
+    ControllerRevision, or a StatefulSet's current / update revision. If the
+    current one still carries a literal the rollout has not finished, so it is
+    skipped and the next call tries again.
+
+    Returns ``([(kind, name, env_names)] deleted, error)``. One list per kind,
+    filtered here, deleted by name; nothing deleted on a fresh install."""
+    ns = quote(namespace)
+    rss, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/replicasets")
+    if rss is None:
+        return [], err
+    deployments, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/deployments")
+    if deployments is None:
+        return [], err
+    revisions, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/controllerrevisions")
+    if revisions is None:
+        return [], err
+
+    dep_rev = {
+        (d.get("metadata") or {}).get("name"): ((d.get("metadata") or {}).get("annotations") or {})
+        .get("deployment.kubernetes.io/revision")
+        for d in deployments
+    }
+    victims: list[tuple[str, str, list[str]]] = []
+    for rs in rss:
+        meta = rs.get("metadata") or {}
+        envs = _literal_agent_key_envs(
+            ((rs.get("spec") or {}).get("template") or {}).get("spec") or {}
+        )
+        if not envs:
+            continue
+        in_use = (
+            int((rs.get("spec") or {}).get("replicas") or 0) > 0
+            or int((rs.get("status") or {}).get("replicas") or 0) > 0
+        )
+        owner = _owner(meta, "Deployment")
+        current = dep_rev.get(owner)
+        rev = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision")
+        if in_use or (current is not None and current == rev):
+            continue
+        victims.append(("replicaset", str(meta.get("name") or ""), envs))
+
+    ds_top: dict[str, int] = {}
+    for cr in revisions:
+        owner = _owner(cr.get("metadata") or {}, "DaemonSet")
+        if owner:
+            ds_top[owner] = max(ds_top.get(owner, 0), int(cr.get("revision") or 0))
+    sts_current: dict[str, set[str]] = {}
+    sts, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/statefulsets")
+    if sts is None:
+        return [], err
+    for s in sts:
+        st = s.get("status") or {}
+        sts_current[str((s.get("metadata") or {}).get("name") or "")] = {
+            str(st.get("updateRevision") or ""),
+            str(st.get("currentRevision") or ""),
+        }
+    for cr in revisions:
+        meta = cr.get("metadata") or {}
+        pod_spec = ((((cr.get("data") or {}).get("spec") or {}).get("template") or {}).get("spec")) or {}
+        envs = _literal_agent_key_envs(pod_spec)
+        if not envs:
+            continue
+        name = str(meta.get("name") or "")
+        ds = _owner(meta, "DaemonSet")
+        st_owner = _owner(meta, "StatefulSet")
+        if ds and int(cr.get("revision") or 0) >= ds_top.get(ds, 0):
+            continue
+        if st_owner and name in sts_current.get(st_owner, set()):
+            continue
+        if not ds and not st_owner:
+            continue
+        victims.append(("controllerrevision", name, envs))
+
+    deleted: list[tuple[str, str, list[str]]] = []
+    for kind, name, envs in victims:
+        path = f"/apis/apps/v1/namespaces/{ns}/{kind}s/{quote(name)}"
+        try:
+            status, resp = _request("DELETE", path)
+        except (RuntimeError, OSError) as exc:
+            return deleted, str(exc)
+        if status in (200, 202, 404):
+            deleted.append((kind, name, envs))
+        else:
+            return deleted, f"kubeapi status {status} deleting {kind} {name}"
+    return deleted, None
+
+
 def count_nodes(timeout: float = 5.0) -> tuple[int, int, str | None]:
     """``(registered, ready_and_schedulable, error)`` over ``/api/v1/nodes``.
 
@@ -3847,6 +4084,10 @@ _CNPG_OPERATOR_SPREAD_TERM = {
 #: Two replicas plus the surge pod a pod-template rollout adds while the old
 #: pods still hold their nodes.
 _CNPG_OPERATOR_REQUIRED_MIN_NODES = 3
+#: #5682: how many old operator pods a rollout may stop at once below three
+#: nodes. The Deployment's default 25% rounds down to zero of two, and even
+#: one is not enough when the only Ready pod is the one in the way.
+_CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE = "100%"
 
 
 def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
@@ -3879,9 +4120,26 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
       without one. While fewer than three nodes are Ready and uncordoned the
       change is deferred to a later heartbeat, as ``ensure_coredns_ha``
       defers its own.
-    * **fewer**: the term is removed, which is the chart's own template.
-      Never deferred: a preferred-only rollout can always place its surge
-      pod.
+    * **fewer**: the term is removed, which is the chart's own template,
+      and in the same patch the Deployment may stop both old pods at once
+      (``maxUnavailable: 100%``). Never deferred.
+
+    #5682: removing the term starts a rollout too, and the pods it replaces
+    still carry the required term. A required term also keeps every new
+    operator pod off the node its pod runs on, so after a demote to one
+    node the surge pod is refused there, while ``maxUnavailable`` 25%
+    (zero of two) keeps the old pod until a new one is Ready: one pod
+    Running, two Pending, for good. With 100% the Deployment stops the old
+    pods first and the new ones start on whatever nodes remain: a few
+    seconds without an operator on a cluster that has no standby to promote
+    anyway. Below three nodes the reconciler keeps that value (it also frees
+    a rollout an older supervisor left stuck, and it is not part of the pod
+    template, so setting it restarts nothing). From three nodes it puts the
+    Deployment's own default back in the patch that adds the term, so that
+    rollout and every later one keep an operator running throughout: the
+    deferral below guarantees the surge pod a free node. Only the value set
+    here is taken back; a strategy of ``Recreate`` already stops the old
+    pods first and is left alone.
 
     Registered Node objects, not ``control_plane_size``, for the reasons
     ``ensure_coredns_ha`` gives: they are the hostname domains that exist, and
@@ -3889,7 +4147,9 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
     it matters.
 
     The patch is a JSON merge-patch that carries only
-    ``requiredDuringSchedulingIgnoredDuringExecution``. The chart's preferred
+    ``requiredDuringSchedulingIgnoredDuringExecution`` and
+    ``strategy.rollingUpdate.maxUnavailable``, each only when it differs.
+    The chart's preferred
     term and every other field stay exactly as Helm rendered them, so a later
     helm upgrade of spatium-bootstrap (a slot upgrade) has nothing of its own
     to revert: a three-way merge leaves a field the chart has never set. If a
@@ -3919,14 +4179,30 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
         return False, "unparseable cnpg operator deployment"
     if not isinstance(dep, dict):
         return False, "unparseable cnpg operator deployment"
-    tmpl_spec = ((dep.get("spec") or {}).get("template") or {}).get("spec") or {}
+    dep_spec = dep.get("spec") or {}
+    tmpl_spec = (dep_spec.get("template") or {}).get("spec") or {}
     anti = (tmpl_spec.get("affinity") or {}).get("podAntiAffinity") or {}
     current = anti.get("requiredDuringSchedulingIgnoredDuringExecution")
+    strategy = dep_spec.get("strategy") or {}
+    max_unavailable = (strategy.get("rollingUpdate") or {}).get("maxUnavailable")
 
     desired = [_CNPG_OPERATOR_SPREAD_TERM] if want_required else None
-    if (current or None) == desired:
+    term_ok = (current or None) == desired
+    if strategy.get("type") == "Recreate":
+        # Stops every old pod before it starts a new one already, and the
+        # API refuses a rollingUpdate block next to it.
+        strategy_ok = True
+    elif want_required:
+        strategy_ok = max_unavailable != _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+    else:
+        strategy_ok = max_unavailable == _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+    if term_ok and strategy_ok:
         return False, None
-    if want_required and schedulable < _CNPG_OPERATOR_REQUIRED_MIN_NODES:
+    if (
+        want_required
+        and not term_ok
+        and schedulable < _CNPG_OPERATOR_REQUIRED_MIN_NODES
+    ):
         log.info(
             "supervisor.k8s_api.cnpg_operator_spread_deferred",
             registered_nodes=registered,
@@ -3935,22 +4211,28 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
         return False, None
 
     # ``null`` deletes the key under a JSON merge-patch, restoring the chart's
-    # template; a list replaces the key whole.
-    payload = json.dumps(
-        {
+    # template (the term) or the Deployment's default (maxUnavailable 25%); a
+    # list replaces the key whole.
+    patch_spec: dict[str, Any] = {}
+    if not strategy_ok:
+        patch_spec["strategy"] = {
+            "rollingUpdate": {
+                "maxUnavailable": (
+                    None if want_required else _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+                )
+            }
+        }
+    if not term_ok:
+        patch_spec["template"] = {
             "spec": {
-                "template": {
-                    "spec": {
-                        "affinity": {
-                            "podAntiAffinity": {
-                                "requiredDuringSchedulingIgnoredDuringExecution": desired
-                            }
-                        }
+                "affinity": {
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": desired
                     }
                 }
             }
         }
-    ).encode("utf-8")
+    payload = json.dumps({"spec": patch_spec}).encode("utf-8")
     try:
         status, resp = _request(
             "PATCH",
@@ -3965,6 +4247,12 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
             "supervisor.k8s_api.cnpg_operator_spread_reconciled",
             registered_nodes=registered,
             shape="required" if want_required else "chart",
+            template_changed=not term_ok,
+            max_unavailable=(
+                (None if want_required else _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE)
+                if not strategy_ok
+                else max_unavailable
+            ),
         )
         return True, None
     return False, f"kubeapi status {status}: {resp[:200]!r}"

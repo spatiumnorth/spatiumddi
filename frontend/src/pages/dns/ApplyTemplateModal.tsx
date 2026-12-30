@@ -222,7 +222,10 @@ export function ApplyTemplateModal({
               )}
 
               {done && (
-                <p className="rounded bg-emerald-500/10 px-2 py-1.5 text-xs">
+                <p
+                  role="status"
+                  className="rounded bg-emerald-500/10 px-2 py-1.5 text-xs"
+                >
                   {done}
                 </p>
               )}

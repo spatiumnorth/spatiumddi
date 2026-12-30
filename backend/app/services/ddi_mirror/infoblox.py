@@ -82,9 +82,11 @@ _SPECS: dict[str, _Spec] = {
         "network_view",
     ),
     KIND_ZONE: _Spec("zone_auth", "fqdn,view,comment,zone_format,disable", "view"),
-    KIND_HOST: _Spec("record:host", "name,ipv4addrs,view,zone,comment,ttl,extattrs", "view"),
+    KIND_HOST: _Spec(
+        "record:host", "name,ipv4addrs,view,zone,comment,ttl,extattrs,disable", "view"
+    ),
     KIND_A: _Spec("record:a", "name,ipv4addr,view,zone,comment,ttl,disable", "view"),
-    KIND_PTR: _Spec("record:ptr", "name,ptrdname,ipv4addr,view,zone,comment,ttl", "view"),
+    KIND_PTR: _Spec("record:ptr", "name,ptrdname,ipv4addr,view,zone,comment,ttl,disable", "view"),
 }
 
 

@@ -31,6 +31,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace, Subnet
@@ -45,6 +46,21 @@ router = APIRouter(
 
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_host(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("host is required")
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    return v.rstrip("/")
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
 
 
 class FirewallBase(BaseModel):
@@ -70,19 +86,12 @@ class FirewallBase(BaseModel):
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("host is required")
-        if "://" in v:
-            v = v.split("://", 1)[1]
-        return v.rstrip("/")
+        return _clean_host(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -128,6 +137,18 @@ class FirewallUpdate(BaseModel):
     mirror_interfaces: bool | None = None
     mirror_dhcp_leases: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(PANOSFirewall)
+
+    @field_validator("host")
+    @classmethod
+    def _strip_host_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_host(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -600,7 +621,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Palo Alto firewall not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "api_key": body.api_key},
+            {
+                "host": body.host,
+                "port": body.port,
+                "api_key": body.api_key,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"api_key": stored.api_key_encrypted},
         )

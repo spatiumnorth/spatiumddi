@@ -242,6 +242,23 @@ def legacy_group_key(group: DNSServerGroup | None) -> TsigKey | None:
     )
 
 
+def zone_master_key_names(master_options: Any) -> list[str]:
+    """The TSIG key names a zone's per-primary options sign its transfers with (#5685).
+
+    ``DNSZone.master_options`` maps a primary to ``{tsig_key, tls_hostname}``
+    and holds the key by name, so a rename or delete of the key, or a move of
+    the zone to a group that lacks it, has to read this map as well as the
+    address-match lists.
+    """
+    if not isinstance(master_options, dict):
+        return []
+    return [
+        str(o["tsig_key"])
+        for o in master_options.values()
+        if isinstance(o, dict) and o.get("tsig_key")
+    ]
+
+
 async def group_key_names(db: AsyncSession, group_id: uuid.UUID) -> frozenset[str]:
     """Every ``key {}`` name a group's rendered config defines.
 
