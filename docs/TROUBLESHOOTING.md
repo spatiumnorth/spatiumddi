@@ -1235,7 +1235,8 @@ one of your release over it, see
 A restart of all Redis pods could end like that before #6935, a `kubectl rollout restart` for
 instance, and a rollback to a release before it still can. The Sentinels had chosen another master
 while the pod of the old one restarted, and were restarted themselves before the new ones had heard
-of it. Ask each Sentinel which copy is the master (with a Redis password, add `-a <password>`):
+of it. Setting a password on a release before 1.1.2 could end like that as well (#7110). Ask each
+Sentinel which copy is the master (with a Redis password, add `-a <password>`):
 
 ```bash
 for i in 0 1 2; do
@@ -1253,6 +1254,40 @@ kubectl -n spatium delete pod spatium-control-spatiumddi-redis-1
 
 The new pod asks the two others which copy is the master, and follows that one. What was written to
 another master in the meantime is gone.
+
+---
+
+## A copy of Redis follows another copy
+
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`), after a password was set while it ran on a release before 1.1.2
+(#7110), or after one was changed or taken away on any release (#7123). All Redis pods are `Running`
+and `Ready`, and all Sentinels name the same master. But the master has one copy instead of two, and
+the other one follows that copy. While the one in the middle is away, the master has no copy at all,
+and the Sentinels cannot make another one the master (`NOGOODSLAVE`).
+
+Ask each copy whom it follows (without `-a <password>` when Redis has none):
+
+```bash
+for i in 0 1 2; do
+  kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c redis -- \
+    redis-cli -a <password> info replication | grep -E '^(role|master_host|connected_slaves)'
+done
+```
+
+Delete the pod of the copy whose `master_host` is not the master, `redis-2` for instance, and only
+that one:
+
+```bash
+kubectl -n spatium delete pod spatium-control-spatiumddi-redis-2
+```
+
+The new pod asks the Sentinels which copy is the master, and follows that one. An upgrade mends it
+as well, because it restarts every copy.
+
+What was written to Redis during that restart can be lost too, also when all copies look right
+afterwards. If a job that was started in those minutes has not run, start it again. And after a
+password was set there could be [two masters](#redis-has-two-masters).
 
 ---
 

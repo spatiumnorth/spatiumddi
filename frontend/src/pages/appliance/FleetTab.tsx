@@ -589,7 +589,7 @@ function PromotionProgressModal({
   );
 }
 
-function ClusterMembershipModal({
+export function ClusterMembershipModal({
   rows,
   onClose,
 }: {
@@ -650,7 +650,17 @@ function ClusterMembershipModal({
         r.desired_cluster_role !== "member" &&
         !heldByEviction(r, evicting),
     )
-    .sort(byHostname);
+    // #7108 — silent nodes last: an appliance that is gone stays listed
+    // until it is revoked.
+    .sort(
+      (a, b) =>
+        Number(isHeartbeatStale(a.last_seen_at)) -
+          Number(isHeartbeatStale(b.last_seen_at)) || byHostname(a, b),
+    );
+  // Two rows of one name (a node installed again) are told apart by the
+  // date each one paired.
+  const sharedName = (row: ApplianceRow) =>
+    rows.filter((r) => r.hostname === row.hostname).length > 1;
 
   // Captured on a successful promote so PromotionProgressModal can track
   // the very nodes we just promoted as they converge.
@@ -742,6 +752,16 @@ function ClusterMembershipModal({
                     {r.last_seen_ip && (
                       <span className="text-xs text-muted-foreground">
                         {r.last_seen_ip}
+                      </span>
+                    )}
+                    {sharedName(r) && r.paired_at && (
+                      <span className="text-xs text-muted-foreground">
+                        paired {new Date(r.paired_at).toLocaleString()}
+                      </span>
+                    )}
+                    {isHeartbeatStale(r.last_seen_at) && (
+                      <span className="text-xs text-amber-600 dark:text-amber-400">
+                        no heartbeat for {silenceLabel(r.last_seen_at!)}
                       </span>
                     )}
                   </label>
@@ -6194,10 +6214,11 @@ function UpgradeStatusPanel({
           </span>
         </div>
         <p className="mt-1 text-muted-foreground">
-          The host&rsquo;s next heartbeat (a few seconds) confirms it. A cancel
-          takes effect only if it reached the host before the slot apply
-          started; if the host had already started, the running upgrade shows
-          here instead of a cancelled one.
+          The host&rsquo;s next heartbeat carries the clear and a later one
+          confirms it, which can take up to a minute. A cancel takes effect only
+          if it reached the host before the slot apply started; if the host had
+          already started, the running upgrade shows here instead of a cancelled
+          one.
         </p>
       </div>
     );

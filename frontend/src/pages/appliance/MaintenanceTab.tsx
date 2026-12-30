@@ -198,6 +198,15 @@ export function MaintenanceTab() {
         </div>
       </section>
 
+      {/* #6846 — the banner's link goes away with Finish setup; this one
+          stays. */}
+      <p className="text-xs text-muted-foreground">
+        <Link to="/appliance/setup" className="underline">
+          Open the setup wizard
+        </Link>{" "}
+        to go through the first-boot steps again.
+      </p>
+
       <ConfirmModal
         open={confirmReboot}
         title="Reboot appliance?"

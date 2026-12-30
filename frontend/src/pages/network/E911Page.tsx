@@ -548,9 +548,9 @@ function ERLModal({
   onSaved: () => void;
 }) {
   const [name, setName] = useState(erl?.name ?? "");
-  // Without this the column was unreachable from the product, so the
-  // `site_default` binding rule, the site filter and the copilot's site_id
-  // argument could never match anything.
+  // Without this the column was unreachable from the product, so the site
+  // filter of the list and exports and the copilot's site_id argument could
+  // never match anything. No lookup reads it (#6838).
   const [siteId, setSiteId] = useState(erl?.site_id ?? "");
   const sites = useQuery({
     queryKey: ["sites", "e911-picker"],
@@ -658,7 +658,7 @@ function ERLModal({
               value={siteId}
               onChange={(e) => setSiteId(e.target.value)}
               className="w-full rounded-md border bg-background px-2 py-1.5"
-              title="The building this location is in. A site_default binding resolves through it, and it is how the compliance report groups the estate."
+              title="The building this location is in. It filters the location list and exports through the API. A lookup does not use it: to answer for a whole building, add a Site default binding on the Bindings tab."
             >
               <option value="">No site</option>
               {(sites.data?.items ?? []).map((site) => (

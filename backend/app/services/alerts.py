@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1132,9 +1132,12 @@ def _pct_resolve_floor(threshold: float) -> float:
 # off before the peak/current composition (the note is state, not a reading)
 # and appends it to the stored message, so the event says it is held and the
 # figure it resolves under. A pass that no longer holds the subject drops it.
+# The second note is for an event that nobody can check at the moment (#7121).
 _HELD_MARK = "\ue002"
 _HELD_NOTE_RE = re.compile(
-    r"held open: under the rule's threshold but not yet below [0-9.e+-]+%; resolves below that"
+    r"held open(?:"
+    r": under the rule's threshold but not yet below [0-9.e+-]+%; resolves below that"
+    r"| until something newer than [0-9: -]+ UTC is scored)"
 )
 
 
@@ -1750,6 +1753,15 @@ def _fmt_utc(dt: datetime | None) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _resolved_by_hand() -> ColumnElement[bool]:
+    """Events an operator resolved whose subject has matched ever since (#2498)."""
+    return and_(
+        AlertEvent.resolved_at.is_not(None),
+        AlertEvent.last_observed_value["resolved_by"].astext == MANUAL_RESOLVED_BY,
+        AlertEvent.last_observed_value["manual_cleared"].astext.is_(None),
+    )
+
+
 async def _open_event_severities(db: AsyncSession, rule: AlertRule) -> dict[str, str]:
     """Open events of ``rule`` keyed by subject_id, for matchers that
     hold an event standing while their subject is in an undecided state."""
@@ -1863,6 +1875,68 @@ async def _matching_backup_stale_subjects(
     return matches
 
 
+def _held_until_scored(
+    matcher: Callable[[AsyncSession, AlertRule], Awaitable[list[tuple[str, str, str]]]],
+) -> Callable[[AsyncSession, AlertRule], Awaitable[list[tuple[str, str, str]]]]:
+    """Let a DNS threat rule keep the open events it cannot judge (#7121).
+
+    An hour that nobody scored has no row. So these rules also find nothing
+    when the rollup stands still, when query logging is off or when the DNS
+    server is gone, and an event would resolve after ``_DNS_TUNNEL_WINDOW``
+    although the client may go on. Until the scores are up to date again, its
+    subject stays a match. The rule goes on opening events for what was scored,
+    which raising :class:`AlertDataUnavailable` would stop.
+
+    The same holds for an event that was resolved by hand: it is listed so that
+    ``evaluate_all`` does not take the client for gone and open a second one.
+    A muted client is not held, because somebody has looked at it. Neither is
+    anything once the last scored hour was pruned.
+    """
+
+    @functools.wraps(matcher)
+    async def wrapped(db: AsyncSession, rule: AlertRule) -> list[tuple[str, str, str]]:
+        from app.models.dns_threat_mute import DNSThreatMute  # noqa: PLC0415
+        from app.services.dns_threat.aggregate import (  # noqa: PLC0415
+            is_up_to_date,
+            newest_scored_hour,
+        )
+
+        # Read before the matcher does. The rollup fills a gap from the oldest
+        # hour to the newest, so when this one is up to date the matcher sees
+        # them all.
+        scored_until = await newest_scored_hour(db)
+        matches = await matcher(db, rule)
+        if scored_until is None or is_up_to_date(scored_until):
+            return matches
+
+        muted = select(DNSThreatMute.client_ip).where(
+            or_(DNSThreatMute.muted_until.is_(None), DNSThreatMute.muted_until > datetime.now(UTC))
+        )
+        judged = {sid for sid, _, _ in matches}
+        judged |= {str(ip) for ip in (await db.scalars(muted)).all()}
+        events = await db.scalars(
+            select(AlertEvent).where(
+                AlertEvent.rule_id == rule.id,
+                or_(AlertEvent.resolved_at.is_(None), _resolved_by_hand()),
+            )
+        )
+        note = (
+            f"{_HELD_MARK}held open until something newer than {_fmt_utc(scored_until)} is scored"
+        )
+        return matches + [
+            (
+                ev.subject_id,
+                ev.subject_display,
+                f"{(ev.last_observed_value or {}).get('peak_message') or ev.message}{note}",
+            )
+            for ev in events
+            if ev.subject_id not in judged
+        ]
+
+    return wrapped
+
+
+@_held_until_scored
 async def _matching_dns_tunneling_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -1974,6 +2048,7 @@ async def _matching_dns_tunneling_subjects(
     return matches
 
 
+@_held_until_scored
 async def _matching_dns_beaconing_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -2039,6 +2114,7 @@ async def _matching_dns_beaconing_subjects(
     return matches
 
 
+@_held_until_scored
 async def _matching_dns_dga_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -10007,10 +10083,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                     await db.execute(
                         select(AlertEvent).where(
                             AlertEvent.rule_id == rule.id,
-                            AlertEvent.resolved_at.is_not(None),
-                            AlertEvent.last_observed_value["resolved_by"].astext
-                            == MANUAL_RESOLVED_BY,
-                            AlertEvent.last_observed_value["manual_cleared"].astext.is_(None),
+                            _resolved_by_hand(),
                         )
                     )
                 )

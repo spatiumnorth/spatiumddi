@@ -52,6 +52,9 @@ data:
     # credential itself.
     requirepass __PASSWORD__
     masterauth __PASSWORD__
+    # #7110: the user's name goes with the password: a master that has no
+    # password (yet) refuses a password alone, and takes it with the name.
+    masteruser default
 
   sentinel.conf.tmpl: |
     sentinel resolve-hostnames yes
@@ -163,6 +166,15 @@ data:
     # after a power cut from which redis-0 does not come back, for instance. So when this pod
     # starts without an answer from the master, it leaves their names in sentinel.copies. The
     # sentinel container takes them when the master has not come 40 s later either.
+    #
+    # When a password is set on a set that runs, its pods get it one after the other, the last one
+    # first (#7110). The sentinels that still run have none. A Redis that has one refuses their
+    # PING, which is no answer to them: they take it for gone. For a copy that is no harm. But when
+    # this pod is the master, and they could not promote another one while it was away (one of them
+    # stood still for two seconds, and Sentinel does nothing for 30 s then), it starts as the master
+    # with its password. They take it for gone, promote another one now, and cannot tell this one to
+    # follow it: two masters for good. So right before it starts, this pod gives the password to
+    # every sentinel that still has none.
     set -eu
 
     TMPL_DIR="${TMPL_DIR:-/tmpl}"
@@ -328,6 +340,19 @@ data:
         done
     }
 
+    # Give the password to a sentinel that has none yet: one that answers without it. Any other one
+    # has it already, or an older one (#7123), and is left as it is. It goes over stdin, not in argv.
+    tell_the_password() (
+        unset REDISCLI_AUTH
+        [ "$($T redis-cli -h "$1" -p 26379 PING 2>/dev/null || true)" = PONG ] || exit 0
+        answer="$(printf '%s' "$REDIS_PASSWORD" | $T redis-cli -h "$1" -p 26379 -x \
+            SENTINEL SET "$REDIS_MASTER_SET" auth-pass 2>/dev/null | head -n 1 || true)"
+        case "$answer" in
+            OK) say "gave the password to the sentinel of ${1%%.*}" ;;
+            *) say "could not give the password to the sentinel of ${1%%.*}" ;;
+        esac
+    )
+
     MASTER=""
     HOW="a single replica"
     SILENT=no # does this pod start without an answer from the master?
@@ -423,6 +448,16 @@ data:
     fi
     if [ -z "$MASTER" ]; then
         MASTER="$ORDINAL_MASTER"
+    fi
+
+    # Not before the wait is over: a sentinel that gets a password closes its connections to the
+    # master and to every copy, and if it is choosing one at that moment, it finds none fit for it.
+    # All at the same time, so that this takes no longer than one call may.
+    if [ -n "${REDIS_PASSWORD:-}" ] && [ -n "${SAID:-}" ]; then
+        for peer in $(peers); do
+            tell_the_password "$peer" &
+        done
+        wait
     fi
 
     PW="${REDIS_PASSWORD:-}"
@@ -635,12 +670,12 @@ spec:
     - name: redis
       port: 6379
 ---
-# #1547 — Sentinel Service: Celery/kombu reaches the Sentinels
-# through this ClusterIP (the CELERY_* sentinel:// URLs in the
-# api / worker env in k8s/base/), load-balancing across all three
-# pods; redis-py instead lists every Sentinel by its per-pod headless
-# DNS name in REDIS_URL. Mirrors the umbrella chart's redis-sentinel
-# Service. Without it there was no Service exposing port 26379 at all.
+# #1547 — Sentinel Service: any one of the Sentinels. The api, the
+# worker and beat in k8s/base/ name each Sentinel instead: a client
+# that gets one by chance has no other to ask when that one does not
+# answer (#7103). It stays for Deployments applied from a k8s/base/ of
+# before 1.1.2, whose CELERY_* URLs have this name, and for a look by
+# hand. Mirrors the umbrella chart's redis-sentinel Service.
 apiVersion: v1
 kind: Service
 metadata:

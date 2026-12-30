@@ -2522,6 +2522,21 @@ Manual drift checks from the subnet / block / space side use **Check DNS Sync** 
 
 ---
 
+### Turning off or pausing a server without an agent (#7084, #7092)
+
+A hosted provider, Windows DNS or Technitium API server has no agent that catches up by itself. While it is turned off (**Enabled** unticked) or paused (**Pause**) SpatiumDDI sends it no record or zone change, and what it is owed is kept:
+
+- Record changes wait in its queue. The answer to the change carries a `provider_warning`, and the server's **Sync** tab lists them as `pending` with the reason.
+- A zone made meanwhile is marked as not on the server (`zone_create` in the list). A zone deleted for good meanwhile, that SpatiumDDI had put there, waits as `zone_delete`. A zone in the Trash is left at the provider, as at a server that is on.
+
+A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
+
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+
+Two servers of one group can use the same provider account. When one of them has the zone already, the other is checked against it before anything is created or deleted there: at Cloudflare, Linode, Hetzner and Route 53 by the zone's id, at DigitalOcean by the ids of its records, at Vultr by those and the date the zone was made, elsewhere by the account, domain or address of the server. The same copy is accepted as it is, and a delete still waiting for an earlier zone of the name is dropped. That also holds when the server that has the zone was removed from the group in the meantime, and for a zone moved from another group: the ids are kept with what is waiting. A copy in another account is a zone of its own: the waiting delete is sent and the zone is created there. Where nothing tells the two apart, the delete is dropped, so an old zone can stay behind at that server.
+
+---
+
 ## 13. Windows DNS — Path A & B
 
 SpatiumDDI supports Windows Server DNS as an **agentless** backend in two tiers that coexist on the same driver class. Which one applies at runtime depends on whether the server has WinRM credentials configured.
@@ -4019,6 +4034,40 @@ writes an `audit_log` row (`action=export`, `resource_type=dns_query_log`)
 whose `new_value` holds the filter, format and row count. The filename is
 `dns-queries-<server or group>-<UTC YYYYMMDDTHHMMZ>.<csv|jsonl>`. The DHCP
 activity tab has no export yet.
+
+### 21.6 How far the threat scores go (issue #7104)
+
+DNS threat analytics scores the query log hour by hour. A run comes every 15
+minutes and scores the running hour and the one before it. An hour that nobody
+scored has no row, and neither has an hour without a query, so the counts alone
+cannot show that the newest hours are missing.
+
+`GET /api/v1/dns-threat/summary` therefore says how far they go:
+
+- `scored_until` is the start of the newest scored hour on the whole install,
+  whatever `hours` was asked for. A muted client counts too: its hour was
+  scored. It is `null` when nothing was ever scored.
+- `up_to_date` is `false` when that hour began more than two hours ago. While
+  the runs come, it is an hour and a quarter at most.
+
+When it is `false`, Logs → DNS Threat and the DNS tunneling card on the
+Dashboard's Security tab give no all-clear. They name the newest scored hour and
+say that nothing newer has been scored. Either no queries were logged since
+(query logging was switched off, or no client asked anything), or the scoring
+stands still: look at Workers and Beat under Platform Health on the Dashboard.
+The Copilot's `get_dns_threat_summary` has the same two fields, and so have its
+other DNS threat searches when they find nothing.
+An open DNS tunneling, beaconing or DGA alert does not close by itself as long as
+`up_to_date` is `false` (#7121). Its message says which hour it is waiting for.
+
+Only the newest hour counts here. The runs themselves see to it that the hours
+before it are whole (#7148). The first run of an hour looks at the last 24 hours
+and scores every hour of which the query log has more queries than were counted:
+the hours that went by while nothing ran, the hour in which the runs stopped, and
+queries that a DNS agent could deliver only later. The oldest hour comes first and
+the running hour last, so `scored_until` stays old until the gap is filled. What
+the query log no longer has cannot be scored: after a break of more than a day,
+the hours before that have no row or an unfinished one, and this is not reported.
 
 ---
 

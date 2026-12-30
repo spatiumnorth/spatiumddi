@@ -116,7 +116,12 @@ from app.services.appliance.slot_image_target import (
 from app.services.upgrades import chart_bump, lb_exclusion, preflight, redis_master, safety
 
 # The classifier moved to kubeapi_retry (#2767) so the plan path shares it.
-from app.services.upgrades.kubeapi_retry import _kubeapi_transient
+from app.services.upgrades.kubeapi_retry import (
+    FORBIDDEN_RETRIES,
+    READ_RETRY_INTERVAL_S,
+    _kubeapi_forbidden,
+    _kubeapi_transient,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -2077,6 +2082,10 @@ async def _run_step_riding_db_failover(
     was between endpoints used to fail the run. Only the idempotent writes retry,
     and a kubeapi error still failing once the budget is spent is returned as it
     was, as before.
+
+    #7149 — such a step whose write got a 403 is tried again too, but only
+    ``FORBIDDEN_RETRIES`` times and ``READ_RETRY_INTERVAL_S`` apart: an API server
+    that has just started gives one for a moment, and one that stays has to be said.
     """
     budget = DB_FAILOVER_BUDGET_S if budget_s is None else budget_s
     first_failure: float | None = None
@@ -2084,6 +2093,7 @@ async def _run_step_riding_db_failover(
     attempt = 0
     kubeapi_first: float | None = None
     kubeapi_attempt = 0
+    forbidden = 0
     while True:
         attempt_started = _db_retry_clock()
         try:
@@ -2148,6 +2158,23 @@ async def _run_step_riding_db_failover(
         # A step whose error wraps the helper's answer (uncordon's window clear)
         # carries the answer itself as ``detail["kubeapi_error"]``.
         kubeapi_error = result.detail.get("kubeapi_error", result.error)
+        if (
+            not result.ok
+            and step in KUBEAPI_RETRY_STEPS
+            and _kubeapi_forbidden(kubeapi_error)
+            and forbidden < FORBIDDEN_RETRIES
+        ):
+            forbidden += 1
+            logger.warning(
+                "single_node_upgrade_step_kubeapi_forbidden",
+                step=step,
+                node=node_name,
+                attempt=forbidden,
+                retry_in_s=READ_RETRY_INTERVAL_S,
+                error=result.error,
+            )
+            await _db_retry_sleep(READ_RETRY_INTERVAL_S)
+            continue
         if not result.ok and step in KUBEAPI_RETRY_STEPS and _kubeapi_transient(kubeapi_error):
             now = _db_retry_clock()
             if kubeapi_first is None:

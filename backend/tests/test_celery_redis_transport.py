@@ -18,6 +18,7 @@ import pytest
 import redis
 from celery.worker import state as worker_state
 from kombu import Connection
+from kombu.utils.imports import symbol_by_name
 
 from app.celery_app import (
     DNS_LOOKUP_STALL_S,
@@ -157,41 +158,49 @@ def test_result_writes_retry_a_bounded_number_of_times():
 
 
 def test_worst_case_result_write_fits_a_warm_shutdown():
-    # With no master, a failing write costs the stale socket's read, then per
-    # retry one Sentinel lookup + one connect + the max backoff. On a warm
-    # shutdown it happens twice (pool child, then the parent's on_failure),
-    # beside Channel.close()'s two broker reads; all inside the pod's grace.
-    # Each retry can also stall once in getaddrinfo (#1754): the reconnect to
-    # the lost node's Sentinel. No socket timeout bounds it; the worker pod's
-    # resolver options (timeout:2 attempts:2, x2 search candidates) cap it.
+    # A worker that is told to stop, and gets no answer from Redis, makes ten
+    # lookups of the master after its last job (measured on a cluster, #7103):
+    # the result is written three times, by the pool child and twice by the
+    # parent's on_failure, in 1 + REDIS_RESULT_STORE_RETRIES tries each, and
+    # then the broker's channel is closed. All that inside the pod's grace.
+    # A lookup asks each Sentinel in the address. One that is silent costs its
+    # read. Or its name stalls in getaddrinfo (#1754), which no socket timeout
+    # bounds: the worker pod's resolver options (timeout:2 attempts:2) and the
+    # dot at the end of the name (no search candidates) do, and after two such
+    # names the lookup gives up (core/redis_client.py).
+    sentinels = 3
     backoff_s = celery_app.conf.result_backend_max_sleep_between_retries_ms / 1000
 
-    def shutdown_s(lookup_stall_s: float) -> float:
-        write = REDIS_RESULT_SOCKET_TIMEOUT_S + REDIS_RESULT_STORE_RETRIES * (
-            REDIS_SENTINEL_SOCKET_TIMEOUT_S
-            + REDIS_RESULT_CONNECT_TIMEOUT_S
-            + backoff_s
-            + lookup_stall_s
+    def shutdown_s(name_stall_s: float) -> float:
+        lookup = max(
+            2 * name_stall_s,
+            # the last one still names the master that is gone
+            (sentinels - 1) * REDIS_SENTINEL_SOCKET_TIMEOUT_S + REDIS_RESULT_CONNECT_TIMEOUT_S,
         )
-        return 2 * write + 2 * REDIS_SOCKET_TIMEOUT_S
+        write = (1 + REDIS_RESULT_STORE_RETRIES) * lookup + REDIS_RESULT_STORE_RETRIES * backoff_s
+        return 3 * write + lookup
 
-    assert DNS_LOOKUP_STALL_S == 8
+    assert DNS_LOOKUP_STALL_S == 4
     # margin for the rest of a warm shutdown (pool join, signal handling)
     assert shutdown_s(DNS_LOOKUP_STALL_S) + 5 < WORKER_TERMINATION_GRACE_S
-    # With glibc's default options (timeout:5 attempts:2, the ~20 s lookups the
-    # #1717 walk measured) the same estimate does not fit: the pod's resolver
-    # options, not the grace alone, are what make the number hold.
-    assert shutdown_s(5 * 2 * 2) > WORKER_TERMINATION_GRACE_S
+    # Without the dot at the end of the names the resolver tries one more
+    # candidate, and with glibc's default options (timeout:5 attempts:2) it
+    # waits longer: neither fits. The dot and the pod's resolver options, not
+    # the grace alone, are what make the number hold.
+    assert shutdown_s(2 * 2 * 2) > WORKER_TERMINATION_GRACE_S
+    assert shutdown_s(5 * 2) > WORKER_TERMINATION_GRACE_S
     # The upgrade orchestrator's drain waits for a terminating worker pod to
     # be gone, so the grace must leave it room.
     assert WORKER_TERMINATION_GRACE_S + 20 <= DEFAULT_DRAIN_TIMEOUT_S
 
 
-def test_worker_retries_a_lost_broker_every_2s_and_never_gives_up(monkeypatch):
+@pytest.mark.parametrize("addresses", [1, 3])
+def test_worker_retries_a_lost_broker_every_2s_and_never_gives_up(monkeypatch, addresses):
     """#6068: kombu does the waiting here, only the clock is patched.
 
     The waits used to be worked out in this test, so kombu 5.7.0 capping every
-    wait at ``interval_max`` (1 s instead of 2 s) went unnoticed."""
+    wait at ``interval_max`` (1 s instead of 2 s) went unnoticed. With one
+    address for each Sentinel (#7103) it tries all of them between two waits."""
     from celery.utils.imports import symbol_by_name
     from kombu import Connection
     from kombu.utils import functional
@@ -218,13 +227,15 @@ def test_worker_retries_a_lost_broker_every_2s_and_never_gives_up(monkeypatch):
     consumer.app = celery_app
     consumer.first_connection_attempt = False
     consumer.broker_connection_retry_attempt = 0
-    conn = Connection("redis://broker.invalid:6379/0")
+    conn = Connection(";".join(["redis://broker.invalid:6379/0"] * addresses))
     monkeypatch.setattr(conn, "_connection_factory", refuse)
 
     with pytest.raises(Enough):
         consumer.ensure_connected(conn)
 
-    waits = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
+    rounds = attempts[::addresses]
+    assert attempts == [at for at in rounds for _ in range(addresses)][: len(attempts)]
+    waits = [later - earlier for earlier, later in zip(rounds, rounds[1:], strict=False)]
     assert waits[:4] == [1, 2, 2, 2]
     assert set(waits[1:]) == {2}
 
@@ -330,6 +341,71 @@ def test_task_that_outlives_a_broker_outage_is_settled_afterwards(settle):
     finally:
         proxy.down()
         store.delete(name, f"_kombu.binding.{name}")
+        store.close()
+
+
+class _CuttingProxy(_Proxy):
+    """Drops the connection on which a client declares a queue, once. Redis does
+    not get to see that command."""
+
+    cuts = 1
+
+    def _pipe(self, src: socket.socket, dst: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := src.recv(65536):
+                if self.cuts and b"SADD" in data:
+                    self.cuts -= 1
+                    src.shutdown(socket.SHUT_RDWR)
+                    return
+                dst.sendall(data)
+
+
+def _by_a_request(connection: Connection, queue: str) -> None:
+    celery_app.send_task("test.nothing", queue=queue, ignore_result=True, connection=connection)
+
+
+def _by_beat(connection: Connection, queue: str) -> None:
+    from celery.beat import ScheduleEntry, Scheduler
+
+    scheduler = Scheduler(app=celery_app, lazy=True)
+    scheduler.connection = connection
+    options = {"queue": queue}
+    entry = ScheduleEntry("x", "test.nothing", schedule=60, options=options, app=celery_app)
+    scheduler.apply_async(entry, producer=scheduler.producer, advance=False)
+
+
+def _by_a_task_that_retries(connection: Connection, queue: str) -> None:
+    from celery.exceptions import Retry
+
+    import app.tasks.event_outbox  # noqa: F401 — registers the task
+
+    task = celery_app.tasks["app.tasks.event_outbox.process_event_outbox"]
+    task.push_request(id=uuid.uuid4().hex, args=(), kwargs={}, called_directly=False)
+    try:
+        with pytest.raises(Retry):
+            task.retry(countdown=0, queue=queue, connection=connection)
+    finally:
+        task.pop_request()
+
+
+@pytest.mark.parametrize("send", [_by_a_request, _by_beat, _by_a_task_that_retries])
+def test_a_job_is_sent_once_when_redis_drops_the_connection_that_declares_its_queue_7146(send):
+    """kombu connected again for the declaration alone and published on the
+    channel that this had closed: the job was not sent."""
+    url = urlsplit(settings.celery_broker_url)
+    if url.scheme != "redis":
+        pytest.skip("needs a plain Redis broker")
+    queue = f"test-7146-{uuid.uuid4().hex}"
+    store = redis.Redis.from_url(settings.celery_broker_url)
+    proxy = _CuttingProxy(url.hostname, url.port or 6379)
+    try:
+        with celery_app.connection_for_write(f"redis://127.0.0.1:{proxy.port}{url.path}") as c:
+            send(c, queue)
+        assert proxy.cuts == 0
+        assert store.llen(queue) == 1
+    finally:
+        proxy.down()
+        store.delete(queue, f"_kombu.binding.{queue}", f"_kombu.binding_permanent.{queue}")
         store.close()
 
 
@@ -482,7 +558,6 @@ def test_stats_broker_info_is_json_native_on_sentinel_4330():
     broker's ``sentinel_kwargs`` holds a redis ``Retry`` kombu cannot encode, and
     the password, so the stats report must omit it (#4330)."""
     from kombu import Connection
-    from kombu.utils.imports import symbol_by_name
     from kombu.utils.json import dumps
     from redis.retry import Retry
 
@@ -520,3 +595,147 @@ def test_consumer_blueprint_holds_one_connection_step_4436():
     # ``_finalize_steps`` yields step classes, in start order.
     connection_steps = [s for s in steps if issubclass(s, StockConnection)]
     assert [s.__name__ for s in connection_steps] == ["SpatiumConnectionStep"], steps
+
+
+class _Sentinel:
+    """A Sentinel that names one master, or one that takes the connection and
+    never says a word, as redis-py sees it when its node hangs."""
+
+    def __init__(self, *, silent: bool = False):
+        self.silent, self.asked = silent, 0
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.held: list[socket.socket] = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                client, _ = self.listener.accept()
+                self.asked += 1
+                self.held.append(client)
+                if not self.silent:
+                    threading.Thread(target=self._answer, args=(client,), daemon=True).start()
+
+    @staticmethod
+    def _answer(client: socket.socket) -> None:
+        url = urlsplit(settings.celery_broker_url)
+        state = ["name", "mymaster", "ip", url.hostname or "localhost", "port", url.port or 6379]
+        state += ["flags", "master", "num-other-sentinels", 2]
+        said = "".join(f"${len(str(word))}\r\n{word}\r\n" for word in state)
+        masters = f"*1\r\n*{len(state)}\r\n{said}".encode()
+        with contextlib.suppress(OSError, ValueError), client.makefile("rb") as lines:
+            while head := lines.readline():
+                words = [lines.readline() and lines.readline() for _ in range(int(head[1:]))]
+                client.sendall(masters if b"MASTERS" in words[-1].upper() else b"+OK\r\n")
+
+    def close(self) -> None:
+        for s in [self.listener, *self.held]:
+            s.close()
+
+
+@pytest.fixture
+def sentinels(monkeypatch):
+    """``start(silent)``: the Sentinels of three nodes, the ones in ``silent``
+    without an answer; gives them and the address the chart has for them."""
+    from app.core import redis_client
+
+    if urlsplit(settings.celery_broker_url).scheme != "redis":
+        pytest.skip("needs a plain Redis broker to be the master")
+    monkeypatch.setattr(redis_client, "_answered_last", None)
+    running: list[_Sentinel] = []
+
+    def start(silent: set[int], nodes: int = 3) -> tuple[list[_Sentinel], str]:
+        running.extend(_Sentinel(silent=i in silent) for i in range(nodes))
+        database = urlsplit(settings.celery_broker_url).path
+        return running, ";".join(f"sentinel://127.0.0.1:{s.port}{database}" for s in running)
+
+    yield start
+    for sentinel in running:
+        sentinel.close()
+
+
+def _send(url: str, queue: str) -> None:
+    """One job, sent as the app sends it, on a connection of its own."""
+    options = build_redis_transport_options(url, "mymaster", None)
+    options["sentinel_kwargs"]["socket_timeout"] = 0.3
+    with celery_app.connection_for_write(url, transport_options=options) as connection:
+        celery_app.send_task("test.nothing", queue=queue, ignore_result=True, connection=connection)
+
+
+@pytest.mark.parametrize(
+    "silent, nodes",
+    [({0}, 3), ({2}, 3), ({0, 1}, 3), ({0, 1}, 5), ({0, 1, 2, 3}, 5)],
+    ids=["first", "last", "two", "two of five", "four of five"],
+)
+def test_a_job_is_sent_while_a_sentinel_does_not_answer_7103(sentinels, silent, nodes):
+    """With each Sentinel in the address one that answers is enough. The Service
+    in front of them is one address, and a job that got the wrong one was lost."""
+    asked, url = sentinels(silent, nodes)
+    queue = f"test-7103-{uuid.uuid4().hex}"
+    store = redis.Redis.from_url(settings.celery_broker_url)
+    try:
+        for sent in range(1, 4):
+            _send(url, queue)
+            assert store.llen(queue) == sent
+        # kombu makes two Sentinel clients for a connection. Only the first of
+        # them all waits for the silent ones, and only for those at the top.
+        at_the_top = next(i for i, sentinel in enumerate(asked) if not sentinel.silent)
+        assert sum(s.asked for s in asked if s.silent) == at_the_top
+    finally:
+        store.delete(queue, f"_kombu.binding.{queue}")
+
+
+def test_the_result_backend_asks_the_next_sentinel_7103(sentinels, monkeypatch):
+    from celery.backends.redis import SentinelBackend
+
+    asked, url = sentinels({0})
+    options = build_redis_transport_options(url, "mymaster", None)
+    options["sentinel_kwargs"]["socket_timeout"] = 0.3
+    keep = {k: options[k] for k in ("master_name", "sentinel_kwargs")}
+    monkeypatch.setitem(celery_app.conf, "result_backend_transport_options", keep)
+    backend = SentinelBackend(app=celery_app, url=url)
+    key = f"test-7103-{uuid.uuid4().hex}"
+    try:
+        backend.set(key, "kept")
+        assert backend.get(key) == b"kept"
+        assert asked[0].asked == 1
+    finally:
+        backend.client.delete(key)
+
+
+def test_no_text_about_the_broker_has_the_password_7103(monkeypatch):
+    """The password stands in the address once for each Sentinel, and a mask for
+    the first alone would let the others through."""
+    from celery import Celery
+
+    hosts = [f"redis-{i}.redis-headless.spatium.svc.cluster.local.:26379" for i in range(3)]
+    broker, backend = (
+        ";".join(f"sentinel://:s3cret-pw@{host}/{database}" for host in hosts)
+        for database in (1, 2)
+    )
+    # Celery reads the two variables itself, and they win.
+    monkeypatch.setenv("CELERY_BROKER_URL", broker)
+    monkeypatch.setenv("CELERY_RESULT_BACKEND", backend)
+    app = Celery("test-7103")
+    app.conf.broker_transport_options = build_redis_transport_options(
+        broker, "mymaster", "s3cret-pw"
+    )
+    app.conf.result_backend_transport_options = {"master_name": "mymaster"}
+    connection = app.connection_for_write()
+    step_cls = symbol_by_name(SpatiumConsumer.Blueprint.default_steps[0])
+    said = {
+        "the worker's and beat's first lines": f"{connection.as_uri()} {app.backend.as_uri()}",
+        "repr": repr(connection),
+        "celery report": app.bugreport(),
+        "celery inspect conf": repr(app.conf.table(with_defaults=False)),
+        "celery inspect stats": repr(
+            step_cls.info(step_cls.__new__(step_cls), SimpleNamespace(connection=connection))
+        ),
+    }
+    connection.maybe_switch_next()  # as after a failure
+    said["the log after a failure"] = connection.as_uri()
+    assert "redis-1" in said["the log after a failure"]
+    for what, text in said.items():
+        assert "sentinel" in text, what
+        assert "s3cret-pw" not in text, what

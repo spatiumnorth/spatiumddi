@@ -716,7 +716,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="governance.approvals",
         label="Approval workflows",
         group="Security",
-        description="Two-person approval gating for high-blast-radius operations (deletes, bulk ops, factory reset, large imports). A risky action submitted by one operator is queued as a change request and only executes after a *different* eligible approver accepts it — the operation then runs under the approver's identity with the audit log carrying both user IDs. Default-off: when disabled (or no policy matches) every covered handler executes inline exactly as today.",
+        description="Two-person approval gating for high-blast-radius operations (deletes and block sync; bulk changes, a factory reset and imports cannot be put under a policy yet). A risky action submitted by one operator is queued as a change request and only executes after a *different* eligible approver accepts it — the operation then runs under the approver's identity with the audit log carrying both user IDs. Default-off: when disabled (or no policy matches) every covered handler executes inline exactly as today.",
         default_enabled=False,
     ),
     ModuleSpec(

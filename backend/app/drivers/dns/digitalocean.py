@@ -266,6 +266,17 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
             return f"DigitalOcean: CAA value {value!r} is not '<flags> <tag> <value>'."
         return None
 
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        """The ids of the zone's records: the zone itself has none. One page is
+        enough, as two servers of one account are given the same page."""
+        path = f"/domains/{self._zone_handle(normalize_fqdn(zone_name))}/records"
+        async with self._client(self._token(self._load_credentials(server))) as client:
+            resp = await client.get(path, params={"per_page": _PER_PAGE})
+            if _is_not_found(resp):
+                return frozenset()
+            rows = self._unwrap(resp).get("domain_records") or []
+        return frozenset(str(r["id"]) for r in rows if r.get("id"))
+
     # ── Record writes ───────────────────────────────────────────────────
     def _record_payload(self, change: RecordChange) -> dict[str, Any]:
         rec = change.record

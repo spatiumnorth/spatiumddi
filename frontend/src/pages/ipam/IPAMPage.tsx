@@ -118,6 +118,7 @@ import {
   formatApiError,
   formatDialogError,
 } from "@/lib/api";
+import { breakLongWords } from "@/lib/longWords";
 import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   NEEDS_SUPERADMIN,
@@ -3958,6 +3959,12 @@ type CollisionWarning =
       address: string;
       pool_start: string | null;
       pool_end: string | null;
+    }
+  | {
+      kind: "ptr_collision";
+      zone: string;
+      ptr_name: string;
+      existing_value: string;
     };
 
 function parseCollisionWarnings(err: unknown): CollisionWarning[] | null {
@@ -3987,7 +3994,7 @@ function CollisionWarningBanner({
       className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
     >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
-        Heads up — this assignment conflicts with existing IPs:
+        Heads up — this assignment conflicts with existing entries:
       </p>
       <ul className="ml-4 list-disc space-y-0.5">
         {warnings.map((w, i) => (
@@ -4008,13 +4015,26 @@ function CollisionWarningBanner({
                 . The DHCP server may lease it to another client — also add a
                 matching static reservation on the scope.
               </>
-            ) : (
+            ) : w.kind === "mac_collision" ? (
               <>
                 MAC <span className="font-mono">{w.mac_address}</span> is
                 already on <span className="font-mono">{w.existing_ip}</span>
                 {w.existing_hostname ? ` (${w.existing_hostname})` : ""} in{" "}
                 <span className="font-mono">{w.existing_subnet}</span>
               </>
+            ) : w.kind === "ptr_collision" ? (
+              <>
+                Reverse name{" "}
+                <span className="font-mono">
+                  {w.ptr_name === "@" ? w.zone : `${w.ptr_name}.${w.zone}`}
+                </span>{" "}
+                in zone <span className="font-mono">{w.zone}</span> already
+                points to <span className="font-mono">{w.existing_value}</span>
+              </>
+            ) : (
+              // A kind this page does not know yet is named, not drawn as
+              // one of the others (#6850).
+              <>Another conflict: {(w as { kind: string }).kind}</>
             )}
           </li>
         ))}
@@ -4376,6 +4396,8 @@ export function AddAddressModal({
       return { created, staticError, changed };
     },
     onSuccess: ({ staticError, changed }) => {
+      // The row is saved: "click again to save anyway" is over (#6945).
+      setPendingWarnings(null);
       qc.invalidateQueries({ queryKey: ["addresses", subnetId] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
       qc.invalidateQueries({ queryKey: ["dns-group-records"] });
@@ -6115,7 +6137,18 @@ export function SubnetDetail({
   // Surfaced banner for a rejected inline edit (collision 409 / static_dhcp
   // needs-MAC 422 / DHCP-lease 409 / RBAC 403) — without it the cell silently
   // reverts on refetch and the operator thinks the edit saved.
-  const [inlineEditError, setInlineEditError] = useState<string | null>(null);
+  // It and a refused Restore (``actionError``) name no address, so each is kept
+  // with the subnet it was said about and shown on that one only (#6876).
+  const [inlineEditError, setInlineEditError] = useState<{
+    subnetId: string;
+    text: string;
+  } | null>(null);
+  // #516 — surface delete/purge/restore failures (403/409/etc.) instead of
+  // silently swallowing them.
+  const [actionError, setActionError] = useState<{
+    subnetId: string;
+    text: string;
+  } | null>(null);
   // #6120 — what an inline edit or a restore changed on the reservation, or
   // (#6492) why an inline edit made none.
   const [reservationNote, setReservationNote] = useState<string | null>(null);
@@ -6127,6 +6160,7 @@ export function SubnetDetail({
   const inlineEditMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<IPAddress> }) =>
       ipamApi.updateAddress(id, data),
+    onMutate: () => ({ subnetId: subnet.id }),
     onSuccess: (row, { data }) => {
       noteReservationChange(row);
       // #6482 — a refused reservation is not left as Static DHCP: say why the
@@ -6142,7 +6176,11 @@ export function SubnetDetail({
       // statics lists cache the same object (#3076).
       qc.invalidateQueries({ queryKey: ["dhcp-statics"] });
     },
-    onError: (e) => setInlineEditError(formatApiError(e)),
+    onError: (e, _vars, sent) =>
+      setInlineEditError({
+        subnetId: sent?.subnetId ?? subnet.id,
+        text: formatApiError(e),
+      }),
   });
   const [activeSubnetTab, setActiveSubnetTab] = useState<
     "addresses" | "dhcp" | "aliases" | "nat" | "trend" | "address-sets" | "bgp"
@@ -6217,6 +6255,9 @@ export function SubnetDetail({
     setSelectedIpIds(new Set());
     setSortState(null);
     setShowAllAddressRows(false);
+    // A refusal that answered after its subnet was left stays for it.
+    setInlineEditError((m) => (m?.subnetId === subnet.id ? m : null));
+    setActionError((m) => (m?.subnetId === subnet.id ? m : null));
   }, [subnet.id]);
 
   const {
@@ -6699,9 +6740,6 @@ export function SubnetDetail({
   const [confirmPurgeAddr, setConfirmPurgeAddr] = useState<IPAddress | null>(
     null,
   );
-  // #516 — surface delete/purge/restore failures (403/409/etc.) instead of
-  // silently swallowing them.
-  const [actionError, setActionError] = useState<string | null>(null);
   // A refused delete / purge is read inside the confirm that stays open, as an
   // announced line: the banner above sits behind the aria-modal dialog, which
   // a screen reader treats as inert (#4218).
@@ -6747,6 +6785,7 @@ export function SubnetDetail({
   const restoreAddr = useMutation({
     mutationFn: (id: string) =>
       ipamApi.updateAddress(id, { status: "allocated" }),
+    onMutate: () => ({ subnetId: subnet.id }),
     onSuccess: (row) => {
       noteReservationChange(row);
       qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
@@ -6756,8 +6795,11 @@ export function SubnetDetail({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
     },
-    onError: (e) =>
-      setActionError(formatApiError(e, "Failed to restore address.")),
+    onError: (e, _id, sent) =>
+      setActionError({
+        subnetId: sent?.subnetId ?? subnet.id,
+        text: formatApiError(e, "Failed to restore address."),
+      }),
   });
 
   // Non-editable statuses (infrastructure or orphaned addresses)
@@ -6766,12 +6808,12 @@ export function SubnetDetail({
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
-      {actionError && (
+      {actionError?.subnetId === subnet.id && (
         <div
           role="alert"
           className="flex items-start justify-between gap-3 border-b border-destructive/40 bg-destructive/5 px-6 py-2 text-xs text-destructive"
         >
-          <span>{actionError}</span>
+          <span>{actionError.text}</span>
           <button
             type="button"
             onClick={(e) => {
@@ -7385,12 +7427,12 @@ export function SubnetDetail({
                   Show icons
                 </label>
               </div>
-              {inlineEditError && (
+              {inlineEditError?.subnetId === subnet.id && (
                 <div
                   role="alert"
                   className="mb-2 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-xs text-destructive"
                 >
-                  <span className="flex-1">{inlineEditError}</span>
+                  <span className="flex-1">{inlineEditError.text}</span>
                   <button
                     type="button"
                     onClick={(e) => {
@@ -7948,7 +7990,12 @@ export function SubnetDetail({
                                   <CopyButton text={addr.address} />
                                 </span>
                               </td>
-                              <td className="px-4 py-2">
+                              <td
+                                className={cn(
+                                  "px-4 py-2",
+                                  breakLongWords(addr.fqdn ?? addr.hostname),
+                                )}
+                              >
                                 <span className="inline-flex items-center gap-1.5">
                                   <InlineEditableText
                                     value={addr.hostname ?? ""}
@@ -8037,7 +8084,12 @@ export function SubnetDetail({
                                   </span>
                                 )}
                               </td>
-                              <td className="px-4 py-2 text-muted-foreground">
+                              <td
+                                className={cn(
+                                  "px-4 py-2 text-muted-foreground",
+                                  breakLongWords(addr.description),
+                                )}
+                              >
                                 <InlineEditableText
                                   value={addr.description ?? ""}
                                   placeholder="description"
@@ -8050,7 +8102,20 @@ export function SubnetDetail({
                                   }
                                   display={
                                     addr.description ? (
-                                      <>{addr.description}</>
+                                      // On the text, not the editing
+                                      // wrapper: a reader gets it bare.
+                                      <span
+                                        className={
+                                          breakLongWords(addr.description) &&
+                                          "line-clamp-2"
+                                        }
+                                        title={
+                                          breakLongWords(addr.description) &&
+                                          addr.description
+                                        }
+                                      >
+                                        {addr.description}
+                                      </span>
                                     ) : (
                                       <span className="text-muted-foreground/40">
                                         —
@@ -10210,7 +10275,9 @@ function EditSubnetModalForm({
             onChange={setVlanRefId}
             current={subnet.vlan}
           />
-          {subnet.vlan_id != null && !vlanRefId && (
+          {/* Only a tag that never came from a VLAN outlives the save:
+              clearing a stored VLAN takes its tag along (#6763). */}
+          {subnet.vlan_id != null && !subnet.vlan_ref_id && !vlanRefId && (
             <p className="text-[11px] text-muted-foreground italic">
               Current VLAN tag: {subnet.vlan_id} (unassigned — create a Router /
               VLAN to manage).
@@ -11341,6 +11408,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       return { updated, staticError, changed };
     },
     onSuccess: ({ staticError, changed }) => {
+      // The row is saved: "click again to save anyway" is over (#6945).
+      setPendingWarnings(null);
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
       // A status edit moves the subnet's and its blocks' counts (#3325).
       qc.invalidateQueries({ queryKey: ["subnets"] });
@@ -12442,9 +12511,18 @@ export function AddressSetsSubnetPanel({ subnet }: { subnet: Subnet }) {
                     className="border-b last:border-0 hover:bg-muted/20"
                   >
                     <td className="px-4 py-2">
-                      <div className="font-medium">{s.name}</div>
+                      <div
+                        className={cn("font-medium", breakLongWords(s.name))}
+                      >
+                        {s.name}
+                      </div>
                       {s.description && (
-                        <div className="text-xs text-muted-foreground">
+                        <div
+                          className={cn(
+                            "text-xs text-muted-foreground",
+                            breakLongWords(s.description),
+                          )}
+                        >
                           {s.description}
                         </div>
                       )}
@@ -13107,6 +13185,7 @@ export function BulkEditAddressesModal({
           {editStatus && (
             <select
               className={inputCls}
+              aria-label="New status"
               value={status}
               onChange={(e) => setStatus(e.target.value)}
             >
@@ -13143,6 +13222,7 @@ export function BulkEditAddressesModal({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Replace description with…"
+              aria-label="New description"
             />
           )}
         </div>
@@ -13159,6 +13239,7 @@ export function BulkEditAddressesModal({
           {editRole && (
             <select
               className={inputCls}
+              aria-label="New role"
               value={role}
               onChange={(e) => setRole(e.target.value)}
             >
@@ -13206,6 +13287,7 @@ export function BulkEditAddressesModal({
               <input
                 type="datetime-local"
                 className={inputCls}
+                aria-label="New reserved until"
                 value={reservedUntil}
                 onChange={(e) => setReservedUntil(e.target.value)}
               />
@@ -13233,6 +13315,7 @@ export function BulkEditAddressesModal({
               <div className="space-y-1">
                 <select
                   className={inputCls}
+                  aria-label="New DNS zone"
                   value={dnsZoneId}
                   // Not choosable until the re-read answers: a pick made
                   // from the cached list could name a zone it drops (#3368).

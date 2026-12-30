@@ -1365,7 +1365,10 @@ choose another one, about two minutes after they started. If a pod stays in
 `Init` for longer than that, see
 [Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
 The sentinels elect a new master and fail over automatically. The api / worker / beat pick up a `sentinel://` URL and resolve
-the live master through the sentinels — no static master Service needed.
+the live master through the sentinels — no static master Service needed. Their
+settings name every sentinel, so when one does not answer the next one is asked
+(#7103). `REDIS_URL` has them in one URL, with commas. `CELERY_BROKER_URL` and
+`CELERY_RESULT_BACKEND` have a whole URL for each, joined with `;`.
 
 ```yaml
 redis:

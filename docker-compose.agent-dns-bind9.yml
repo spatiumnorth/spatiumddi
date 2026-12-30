@@ -25,7 +25,7 @@ name: spatiumddi-agent-dns
 #
 # For secondary / authoritative pairs, run this compose file on each
 # additional DNS VM with DNS_HOSTNAME set to a unique server name and
-# the same AGENT_GROUP — the control plane wires them into the same
+# the same DNS_AGENT_GROUP — the control plane wires them into the same
 # view / zone set automatically.
 #
 # ──────────────────────────────────────────────────────────────────────

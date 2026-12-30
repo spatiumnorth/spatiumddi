@@ -5435,27 +5435,23 @@ function NetworkPanel() {
         )}
         <NetworkKpi
           label="Circuit alerts"
+          // Two counts, never their sum: a suspended circuit that is past its
+          // term is in both (#6847).
           value={
             w.circuit
               ? "—"
-              : data.circuit_term_expiring_count +
-                data.circuit_status_changed_count
+              : `${data.circuit_term_expiring_count} · ${data.circuit_status_changed_count}`
           }
           tone={
             w.circuit
               ? "default"
-              : data.circuit_term_expiring_count +
-                    data.circuit_status_changed_count >
-                  0
+              : data.circuit_term_expiring_count > 0 ||
+                  data.circuit_status_changed_count > 0
                 ? "warn"
                 : "good"
           }
           to="/network/circuits"
-          hint={
-            w.circuit
-              ? NV
-              : `${data.circuit_term_expiring_count} term · ${data.circuit_status_changed_count} status`
-          }
+          hint={w.circuit ? NV : "past term · suspended or decom"}
         />
         <NetworkKpi
           label="Orphan services"
@@ -6143,11 +6139,22 @@ export function DNSThreatCard() {
   if (moduleOff || isLoading) return null;
   if (!data) return null;
 
-  const tone: Tone = !data.has_data
-    ? "warn"
-    : data.suspicious_clients > 0
+  // The counts end with the newest scored hour. When that is hours ago, a
+  // zero says nothing about the time since (#7104).
+  const behind =
+    data.up_to_date === false && data.scored_until ? (
+      <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+        Nothing newer than {new Date(data.scored_until).toLocaleString()} has
+        been scored. This is <strong>not</strong> an all-clear for the time
+        since.
+      </p>
+    ) : null;
+  const tone: Tone =
+    data.suspicious_clients > 0
       ? "bad"
-      : "good";
+      : !data.has_data || behind
+        ? "warn"
+        : "good";
 
   return (
     <div className="rounded-lg border bg-card p-4">
@@ -6167,19 +6174,24 @@ export function DNSThreatCard() {
       </div>
 
       {!data.has_data ? (
-        <p className="mt-3 text-xs text-amber-600 dark:text-amber-400">
-          Nothing scored yet — this is <strong>not</strong> an all-clear. The
-          rollup needs query logging enabled on a DNS server group.
-        </p>
+        (behind ?? (
+          <p className="mt-3 text-xs text-amber-600 dark:text-amber-400">
+            Nothing scored yet — this is <strong>not</strong> an all-clear. The
+            rollup needs query logging enabled on a DNS server group.
+          </p>
+        ))
       ) : (
         <>
           <div className="mt-3 flex items-baseline gap-2">
             <span
-              className={
+              className={cn(
+                "text-2xl font-semibold",
                 tone === "bad"
-                  ? "text-2xl font-semibold text-rose-600 dark:text-rose-400"
-                  : "text-2xl font-semibold text-emerald-600 dark:text-emerald-400"
-              }
+                  ? "text-rose-600 dark:text-rose-400"
+                  : tone === "warn"
+                    ? "text-amber-600 dark:text-amber-400"
+                    : "text-emerald-600 dark:text-emerald-400",
+              )}
             >
               {data.suspicious_clients}
             </span>
@@ -6200,6 +6212,7 @@ export function DNSThreatCard() {
               )}
             </p>
           )}
+          {behind}
         </>
       )}
     </div>

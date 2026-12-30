@@ -29,6 +29,7 @@ from sqlalchemy import (
     cast,
     event,
     func,
+    inspect,
     literal,
     literal_column,
     null,
@@ -42,7 +43,7 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import Session, aliased, object_session, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.util import await_only
 
@@ -56,7 +57,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
 from app.models.ipam import IPAddress, Subnet
-from app.services.dns import technitium_api_apex
+from app.services.dns import agentless_held, technitium_api_apex
 from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.row_locks import ids_in, lock_op_ids, lock_ops
 from app.services.dns.rrset import rrset_key as record_rrset_key
@@ -98,6 +99,46 @@ RESET_BATCH = 2000
 # keys ride as three array parameters (#2289), so this no longer bounds a
 # bind-parameter count; it only bounds what one statement carries.
 RRSET_KEY_CHUNK = 3000
+
+
+#: ``Session.info`` key: what this transaction's record edits replaced, per
+#: ``(zone id, name, type)``. An agentless op carries it (``replaces``), so a
+#: change that has to wait still says which value it was to take away (#7083).
+_REPLACED_KEY = "spatium_replaced_values"
+_RR_FIELDS = ("value", "priority", "weight", "port")
+
+
+@event.listens_for(DNSRecord, "before_update")
+def _remember_replaced_value(_mapper: Any, _connection: Any, record: DNSRecord) -> None:
+    session = object_session(record)
+    if session is None:
+        return
+    attrs = inspect(record).attrs
+    before: dict[str, Any] = {}
+    changed = False
+    for name in ("name", "record_type", *_RR_FIELDS):
+        history = attrs[name].history
+        before[name] = history.deleted[0] if history.deleted else getattr(record, name)
+        changed = changed or bool(history.deleted)
+    if not changed:
+        return
+    key = (record.zone_id, (before["name"] or "@").lower(), str(before["record_type"]).upper())
+    session.info.setdefault(_REPLACED_KEY, {}).setdefault(key, []).append(
+        {f: before[f] for f in _RR_FIELDS}
+    )
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _forget_replaced_values(session: Any, transaction: Any) -> None:
+    if transaction.parent is None:
+        session.info.pop(_REPLACED_KEY, None)
+
+
+def _with_replaced(db: AsyncSession, zone: DNSZone, record: dict[str, Any]) -> dict[str, Any]:
+    """``record`` plus the values this transaction replaced at its name."""
+    key = record_rrset_key(record)
+    old = db.sync_session.info.get(_REPLACED_KEY, {}).get((zone.id, *key)) if key else None
+    return {**record, "replaces": list(old)} if old else record
 
 
 def retry_delay(attempts: int) -> timedelta:
@@ -528,6 +569,17 @@ async def return_ops_dispatched_elsewhere(
     return len(stale)
 
 
+def zone_create_owed_where(server_id: uuid.UUID, zone_name: str) -> list[Any]:
+    """WHERE clauses selecting the unsettled ``zone_create`` op of one server
+    for a zone name (#7084)."""
+    return [
+        DNSRecordOp.op == agentless_held.ZONE_CREATE,
+        DNSRecordOp.server_id == server_id,
+        DNSRecordOp.zone_name == zone_name,
+        DNSRecordOp.state.in_((*QUEUED_OP_STATES, "failed")),
+    ]
+
+
 def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
     """WHERE clauses selecting the live (queued) ops for ``zone`` on the servers
     of ``group_id`` — every server, as a correlated subquery, so no caller has
@@ -567,6 +619,9 @@ def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
         DNSRecordOp.server_id.in_(select(DNSServer.id).where(DNSServer.group_id == group_id)),
         DNSRecordOp.zone_name == zone.name,
         DNSRecordOp.state.in_(QUEUED_OP_STATES),
+        # A zone create / delete still owed to a turned-off server is about the
+        # zone itself, not a record change waiting in it (#7084).
+        DNSRecordOp.op.not_in(agentless_held.ZONE_OPS),
     ]
 
 
@@ -853,6 +908,10 @@ AGENTLESS_DISPATCH_GRACE = timedelta(seconds=120)
 #: PowerShell round trip per few records.
 AGENTLESS_DISPATCH_LEASE = timedelta(minutes=10)
 AGENTLESS_DISPATCH_LEASE_PER_OP = timedelta(seconds=1)
+#: ``last_error`` of an op sent again because SpatiumDDI changed meanwhile.
+REQUEUED_CHANGED_MEANWHILE = (
+    "The name changed in SpatiumDDI while this was being sent; sending what it holds now."
+)
 # Ids per ``IN`` list when claiming: one bind parameter each, well under
 # asyncpg's 32767.
 _CLAIM_CHUNK = 5000
@@ -1021,89 +1080,134 @@ async def _dispatch_claimed(
     written in a fresh short session and only onto rows that still carry
     this dispatch's claim. Returns the updated rows by id.
     """
-    pairs: list[tuple[uuid.UUID, RecordChange]] = []
-    unreplayable: set[uuid.UUID] = set()
-    for r in rows:
-        change = _change_from_op_row(r)
-        if change is None:
-            unreplayable.add(r.id)
-        else:
-            pairs.append((r.id, change))
+    from app.services.dns import agentless_reconcile  # noqa: PLC0415 — it imports us
+
+    unreplayable = {r.id for r in rows if _change_from_op_row(r) is None}
+    # #7083 — what goes to the provider is decided now, from what SpatiumDDI
+    # holds now, not replayed from the queued rows.
+    plan = await agentless_reconcile.plan_dispatch(bind, server, rows)
+    jobs = plan.jobs
 
     errors: dict[uuid.UUID, str | None] = {}
-    if pairs:
+
+    def _record(job: agentless_reconcile.Job, error: str | None) -> None:
+        for oid in job.op_ids:
+            errors[oid] = error
+
+    if jobs:
         # #1932 — a zone SpatiumDDI auto-created and has not yet confirmed at
         # the provider is created before its ops are sent, by whichever path
         # sends them first. Ops whose zone still could not be created are held
         # back with that error instead of failing "no such zone".
-        blocked = await _ensure_pending_zones_for_ops(bind, server, {r.zone_name for r in rows})
-        if blocked:
-            by_id = {r.id: r for r in rows}
-            kept: list[tuple[uuid.UUID, RecordChange]] = []
-            for oid, change in pairs:
-                zone_error = blocked.get(by_id[oid].zone_name)
-                if zone_error is None:
-                    kept.append((oid, change))
-                else:
-                    errors[oid] = ps_error_text(
-                        f"zone {by_id[oid].zone_name} could not be created at the provider: "
-                        f"{zone_error}",
+        blocked = await _ensure_pending_zones_for_ops(bind, server, {j.zone_name for j in jobs})
+        for job in jobs:
+            if zone_error := blocked.get(job.zone_name):
+                _record(
+                    job,
+                    ps_error_text(
+                        f"zone {job.zone_name} could not be created at the provider: {zone_error}",
                         500,
-                    )
-            pairs = kept
-    if pairs:
+                    ),
+                )
+        jobs = [j for j in jobs if j.zone_name not in blocked]
+    left: set[uuid.UUID] = set()
+    sent: set[uuid.UUID] = set()
+    if jobs:
+        # Read last, right before the send: a claimed change can wait behind
+        # other servers' for a while, and its zone can be deleted or moved then.
+        zones = await _zones_of_ops(bind, server, rows)
+        zone_of = {r.id: r.zone_id for r in rows}
+        sendable: list[agentless_reconcile.Job] = []
+        for job in jobs:
+            found = [zones[z] for oid in job.op_ids if (z := zone_of.get(oid)) is not None]
+            if any(z.left for z in found):
+                left.update(job.op_ids)
+            elif any(z.refused for z in found):
+                _record(
+                    job,
+                    f"zone {job.zone_name} could not be created at the provider: "
+                    "it is in the Trash",
+                )
+            else:
+                sendable.append(job)
+                if not any(z.found_there for z in found):
+                    sent.update(job.op_ids)
+        jobs = sendable
+    if jobs:
         try:
             driver = get_driver(server.driver)
             if batched:
-                results = await driver.apply_record_changes(server, [c for _i, c in pairs])
-                for (oid, _c), res in zip(pairs, results, strict=True):
-                    errors[oid] = None if res.ok else ps_error_text(res.error or "unknown", 500)
+                flat = [(job, c) for job in jobs for c in job.changes]
+                results = (
+                    await driver.apply_record_changes(server, [c for _j, c in flat]) if flat else []
+                )
+                failed: dict[int, str] = {}
+                for (job, _c), res in zip(flat, results, strict=True):
+                    if not res.ok:
+                        failed.setdefault(id(job), ps_error_text(res.error or "unknown", 500))
+                for job in jobs:
+                    _record(job, failed.get(id(job)))
             else:
-                for oid, change in pairs:
+                for job in jobs:
+                    op_name = None
                     try:
-                        await driver.apply_record_change(server, change)
-                        errors[oid] = None
+                        for change in job.changes:
+                            op_name = change.op
+                            await driver.apply_record_change(server, change)
+                        _record(job, None)
                     except Exception as exc:  # noqa: BLE001 — per-op wire error
                         logger.warning(
                             "record_op_failed_agentless",
                             server=str(server.id),
                             driver=server.driver,
-                            zone=change.zone_name,
-                            op=change.op,
+                            zone=job.zone_name,
+                            op=op_name,
                             error=str(exc),
                         )
-                        errors[oid] = ps_error_text(str(exc), 500)
-        except Exception as exc:  # noqa: BLE001 — whole-batch wire/auth failure
+                        _record(job, ps_error_text(str(exc), 500))
+        except Exception as exc:  # noqa: BLE001 — whole-batch wire / auth failure
             logger.warning(
                 "record_op_batch_failed",
                 server=str(server.id),
                 driver=server.driver,
-                count=len(pairs),
+                count=len(jobs),
                 error=str(exc),
             )
-            for oid, _c in pairs:
-                errors.setdefault(oid, ps_error_text(str(exc), 500))
+            for job in jobs:
+                for oid in job.op_ids:
+                    errors.setdefault(oid, ps_error_text(str(exc), 500))
 
     now = datetime.now(UTC)
     ids = [r.id for r in rows]
+    covered_ids = {oid for k in plan.keys for oid in k.covered}
     async with AsyncSession(bind, expire_on_commit=False) as s:
-        current: list[DNSRecordOp] = []
-        for i in range(0, len(ids), _CLAIM_CHUNK):
-            current.extend(
+        # One ascending pass over the rows written here: the ones claimed, and
+        # the older ones this send covers.
+        lock_ids = sorted({*ids, *covered_ids})
+        locked: list[DNSRecordOp] = []
+        for i in range(0, len(lock_ids), _CLAIM_CHUNK):
+            locked.extend(
                 (
                     await s.execute(
                         select(DNSRecordOp)
-                        .where(
-                            DNSRecordOp.id.in_(ids[i : i + _CLAIM_CHUNK]),
-                            DNSRecordOp.state == "in_flight",
-                            DNSRecordOp.updated_at == claimed_at,
-                        )
+                        .where(DNSRecordOp.id.in_(lock_ids[i : i + _CLAIM_CHUNK]))
+                        .order_by(DNSRecordOp.id)
                         .with_for_update()
                     )
                 )
                 .scalars()
                 .all()
             )
+        claimed_ids = set(ids)
+        current = sorted(
+            (
+                r
+                for r in locked
+                if r.id in claimed_ids and r.state == "in_flight" and r.updated_at == claimed_at
+            ),
+            key=lambda r: (r.created_at, r.seq or 0),
+        )
+        again = await agentless_reconcile.changed_since(s, plan.keys)
         if len(current) < len(ids):
             # The lease ran out and the sweep took the row back (or it was
             # purged with its zone): its outcome is no longer ours to write.
@@ -1124,12 +1228,40 @@ async def _dispatch_claimed(
                 row.next_attempt_at = None
                 row.updated_at = now
                 continue
+            if row.id in left:
+                row.state = "superseded"
+                row.last_error = "Not sent: the zone was deleted, or moved to another group."
+                row.next_attempt_at = None
+                row.updated_at = now
+                continue
             error = errors.get(row.id, "dispatch produced no result")
-            if error is None:
+            if error is not None:
+                failures.append((row, error))
+            elif row.id in again:
+                # Changed while it was being sent (#7083): not done yet.
+                row.state = "pending"
+                row.last_error = REQUEUED_CHANGED_MEANWHILE
+                row.next_attempt_at = now
+                row.updated_at = now
+            else:
                 _mark_applied(row, now)
                 applied += 1
-            else:
-                failures.append((row, error))
+        # One send per name covered every older change of it, so none of them is
+        # sent after it (#7083).
+        by_id = {r.id: r for r in locked}
+        for key in plan.keys:
+            newest = by_id.get(key.claimed[-1])
+            if not key.merged or newest is None or newest.state != "applied":
+                continue
+            for oid in key.claimed[:-1]:
+                older = by_id.get(oid)
+                if older is not None and older.state == "applied":
+                    applied -= 1
+                    supersede(older, newest.id, now)
+            for oid in key.covered:
+                older = by_id.get(oid)
+                if older is not None and older.state == "pending":
+                    supersede(older, newest.id, now)
         if failures:
             await fail_attempts(s, failures, now=now)
             # The request's own audit row was committed before the provider
@@ -1156,7 +1288,7 @@ async def _dispatch_claimed(
     if len(current) < len(ids):
         kept_ids = {r.id for r in current}
         await _retract_zone_removed_mid_dispatch(
-            bind, server, [r for r in rows if r.id not in kept_ids]
+            bind, server, [r for r in rows if r.id in sent and r.id not in kept_ids]
         )
     if applied or failures:
         logger.info(
@@ -1174,6 +1306,47 @@ async def _dispatch_claimed(
     }
     await _report_served_serials(bind, server, applied_zones)
     return {r.id: r for r in current}
+
+
+@dataclass(frozen=True)
+class _OpZone:
+    """The zone of a claimed op as it is now, seen from the op's server."""
+
+    #: Deleted for good, or no longer in the server's group.
+    left: bool = False
+    #: In the Trash, and never created there.
+    refused: bool = False
+    #: Auto-created by SpatiumDDI, but the server had one of that name already.
+    found_there: bool = False
+
+
+async def _zones_of_ops(
+    bind: Any, server: DNSServer, rows: Collection[DNSRecordOp]
+) -> dict[uuid.UUID, _OpZone]:
+    ids = {r.zone_id for r in rows if r.zone_id is not None}
+    out = {zone_id: _OpZone(left=True) for zone_id in ids}
+    if not ids:
+        return out
+    async with AsyncSession(bind) as s:
+        zones = await s.scalars(
+            select(DNSZone)
+            .where(DNSZone.id.in_(ids), DNSZone.group_id == server.group_id)
+            .execution_options(include_deleted=True)
+        )
+        for zone in zones.all():
+            created = str(server.id) in (zone.agentless_created_server_ids or [])
+            refused = False
+            if (
+                zone.deleted_at is not None
+                and zone.agentless_create_due_at is not None
+                and not created
+            ):
+                _moved, in_place = await agentless_held.known_copies(s, zone.id)
+                refused = server.id not in in_place
+            out[zone.id] = _OpZone(
+                refused=refused, found_there=zone.is_auto_generated and not created
+            )
+    return out
 
 
 async def _report_served_serials(
@@ -1242,6 +1415,9 @@ async def _retract_zone_removed_mid_dispatch(
     lease, a zone move, a server move, a soft delete), so it fires only when
     every one of these holds:
 
+    - the change was sent, which it is not while the zone's create is refused:
+      a zone of that name there is not SpatiumDDI's (nor is one that an
+      auto-created zone only found there);
     - the op carries the id of the zone it was queued for, and that zone row
       is gone (a permanent delete; a soft-deleted or moved zone still has its
       row, and an op queued before ``zone_id`` existed is left alone);
@@ -1377,7 +1553,9 @@ AGENTLESS_INLINE_ZONE_CREATES = 16
 AGENTLESS_SWEEP_ZONE_CREATES = 32
 
 
-async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[str | None, bool]:
+async def _create_zone_at_provider(
+    server: DNSServer, zone: DNSZone, *, only_ours: bool = False
+) -> tuple[str | None, bool]:
     """Create ``zone`` on one agentless server. Returns ``(error, created)``:
     ``error`` is None when the zone is there afterwards; ``created`` is True
     only when this call made it (the driver reported a change), so it is the
@@ -1388,7 +1566,12 @@ async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[st
     whether the driver adopts it (an empty Technitium zone, a Route 53 zone
     from this row's own earlier attempt) or refuses to adopt it
     (``CloudDNSConflictError``): either way the record ops have a zone to
-    write into, and a foreign zone is the operator's to resolve."""
+    write into, and a foreign zone is the operator's to resolve.
+
+    ``only_ours`` (a zone an operator made while the server was off, #7084):
+    a refusal to adopt stays an error, as it is on the create request of a
+    server that is on, so nothing is written into the zone already there. So
+    does "it was there already" from a driver that cannot tell whose it is."""
     from app.drivers.dns._cloud_base import CloudDNSConflictError  # noqa: PLC0415
 
     try:
@@ -1396,7 +1579,16 @@ async def _create_zone_at_provider(server: DNSServer, zone: DNSZone) -> tuple[st
         if not hasattr(driver, "apply_zone_change"):
             return None, False
         changed = await driver.apply_zone_change(server, zone, "create")
+        if only_ours and changed is False and not driver.zone_create_tells_ours:
+            # Also after a create of ours whose answer was lost: from here the
+            # two look the same, and a zone taken over by mistake is lost data.
+            raise CloudDNSConflictError(
+                f"a zone named {zone.name.rstrip('.')} already exists there, and SpatiumDDI "
+                "did not create it. Remove it there, or run Sync with Servers to take it over."
+            )
     except CloudDNSConflictError as exc:
+        if only_ours:
+            return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
         logger.info(
             "dns.zone.provision_agentless_exists",
             server=str(server.id),
@@ -1434,6 +1626,43 @@ async def _agentless_zone_targets(s: AsyncSession, group_id: uuid.UUID) -> list[
     return [srv for srv in servers if is_agentless(srv.driver)]
 
 
+async def _servers_sharing_our_copy(
+    s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], in_place: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """Those of ``servers`` that reach a provider copy of ``zone`` SpatiumDDI is
+    known to use already: two servers can share one account, and the copy the
+    second finds there is ours (#7084). ``in_place`` are the servers that have
+    this zone already.
+
+    Only what is known counts. A zone row of this name that is itself still
+    waiting for its create, or was refused, says nothing about the copy, and nor
+    does a server whose account cannot be read."""
+    using = set(in_place)
+    others = await s.execute(
+        select(DNSZone)
+        .where(
+            func.lower(func.rtrim(DNSZone.name, ".")) == zone.name.rstrip(".").lower(),
+            DNSZone.id != zone.id,
+        )
+        .execution_options(include_deleted=True)
+    )
+    for other in others.scalars():
+        using |= {uuid.UUID(x) for x in (other.agentless_created_server_ids or [])}
+        if other.agentless_create_due_at is None:
+            using |= {srv.id for srv in await _agentless_zone_targets(s, other.group_id)}
+    known = {
+        (srv.driver, get_driver(srv.driver).provider_identity(srv))
+        for srv in (await s.execute(select(DNSServer).where(DNSServer.id.in_(using)))).scalars()
+        if is_agentless(srv.driver)
+    }
+    return {
+        srv.id
+        for srv in servers
+        if (ident := get_driver(srv.driver).provider_identity(srv)) is not None
+        and (srv.driver, ident) in known
+    }
+
+
 async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.UUID, str | None]:
     """Create an outstanding zone on its group's enabled agentless servers.
 
@@ -1449,16 +1678,56 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             return {}
         group_id = zone.group_id
         servers = await _agentless_zone_targets(s, group_id)
+        held_back = await agentless_held.creates_owed(s, zone_id)
+        moved, noted = await agentless_held.known_copies(s, zone_id)
+        created_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+        in_place = (created_on | noted) - held_back
+        if held_back:
+            # Not asked to create it: a provider that has the zone may refuse.
+            in_place |= held_back & (
+                moved | await _servers_sharing_our_copy(s, zone, servers, in_place)
+            )
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
             apex = await technitium_api_apex.zone_apex_for(s, zone)
+    await agentless_held.note_copy_ids(bind, zone, [srv for srv in servers if srv.id in in_place])
+    async with AsyncSession(bind) as s:
+        remembered = await agentless_held.remembered_copies(s, zone)
     outcomes: dict[uuid.UUID, str | None] = {}
     created: list[str] = []
     for server in servers:
-        if server.is_enabled:
-            outcomes[server.id], made = await _create_zone_at_provider(server, zone)
-            if made:
-                created.append(str(server.id))
+        if agentless_held.held_reason(server) is None:
+            if server.id in in_place:
+                outcomes[server.id] = None
+            else:
+                have_it = [
+                    o
+                    for o in servers
+                    if o.id != server.id
+                    and o.driver == server.driver
+                    and (o.id in in_place or outcomes.get(o.id, "not there") is None)
+                ]
+                try:
+                    same_copy = await agentless_held.reaches_the_copy_of(
+                        server, have_it, zone.name, remembered.get(server.id, {})
+                    )
+                except Exception as exc:  # noqa: BLE001 — post-commit; retried
+                    outcomes[server.id] = ps_error_text(str(exc), 500) or exc.__class__.__name__
+                    continue
+                blocked = await agentless_held.delete_old_zone_first(
+                    bind, server.id, zone.id, zone.name, new_zone_near=same_copy is not False
+                )
+                if blocked is not None:
+                    outcomes[server.id] = blocked
+                    continue
+                if same_copy:
+                    outcomes[server.id] = None
+                else:
+                    outcomes[server.id], made = await _create_zone_at_provider(
+                        server, zone, only_ours=server.id in held_back
+                    )
+                    if made:
+                        created.append(str(server.id))
             write_apex = (
                 getattr(get_driver(server.driver), "apply_zone_apex", None)
                 if server.driver == technitium_api_apex.DRIVER
@@ -1509,6 +1778,7 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             )
             .execution_options(synchronize_session=False)
         )
+        deleted_meanwhile = False
         if created:
             # Durable "SpatiumDDI created it here" (#1771); a retry after a
             # partial failure keeps what an earlier attempt recorded.
@@ -1517,14 +1787,32 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                     select(DNSZone)
                     .where(DNSZone.id == zone_id)
                     .with_for_update()
-                    .execution_options(populate_existing=True)
+                    .execution_options(populate_existing=True, include_deleted=True)
                 )
             ).scalar_one_or_none()
+            deleted_meanwhile = row is None
             if row is not None:
                 row.agentless_created_server_ids = sorted(
                     set(row.agentless_created_server_ids or []) | set(created)
                 )
+        # After the zone row: a zone delete locks that before the zone's ops.
+        await agentless_held.settle_zone_creates(s, zone_id, outcomes)
+        if not done and await s.scalar(select(DNSZone.id).where(DNSZone.id == zone_id)):
+            await agentless_held.note_in_place(
+                s, zone, [sid for sid, error in outcomes.items() if error is None]
+            )
         await s.commit()
+    if deleted_meanwhile:
+        # Deleted for good while the create was on its way: the delete read it
+        # as never made there, so what was just made is taken away here.
+        made_op = DNSRecordOp(zone_id=zone_id, zone_name=zone.name, op="create", record={})
+        for server in servers:
+            if str(server.id) in created:
+                await _retract_zone_removed_mid_dispatch(bind, server, [made_op])
+    if not done:
+        await agentless_held.note_copy_ids(
+            bind, zone, [srv for srv in servers if outcomes.get(srv.id, "not there") is None]
+        )
     return outcomes
 
 
@@ -1560,11 +1848,15 @@ async def note_zones_seen_at_provider(
             zone.agentless_created_server_ids = sorted(
                 set(zone.agentless_created_server_ids or []) | {str(server.id)}
             )
+        # The zone is taken as there: nothing is owed to this server, and a
+        # later delete must not read the create as never done.
+        await agentless_held.settle_zone_creates(db, zone.id, {server.id: None})
         if clears:
             zone.agentless_create_due_at = None
             zone.agentless_create_error = None
         else:
             zone.agentless_create_due_at = datetime.now(UTC)
+            await agentless_held.note_in_place(db, zone, [server.id])
 
 
 async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
@@ -1808,7 +2100,11 @@ async def _dispatch_agentless_units(bind: Any, units: list[_AgentlessUnit]) -> N
         claimed_at = datetime.now(UTC)
         async with AsyncSession(bind, expire_on_commit=False) as s:
             server = await s.get(DNSServer, unit.server_id)
-            if server is None or not server.is_enabled or not is_agentless(server.driver):
+            if (
+                server is None
+                or agentless_held.held_reason(server) is not None
+                or not is_agentless(server.driver)
+            ):
                 # Paused or gone meanwhile: the committed ``pending`` row is
                 # the sweep's to replay (or not) once the server is back.
                 continue
@@ -1904,6 +2200,15 @@ def _publish_wake_after_commit(group_ids: Collection[uuid.UUID]) -> None:
     )
 
 
+def _first_attempt(server: DNSServer) -> dict[str, Any]:
+    """When a new agentless op is first due. A held one (#7084) has no time of
+    its own: the sweep takes it once the server may be written to."""
+    held = agentless_held.held_reason(server)
+    if held is not None:
+        return {"next_attempt_at": None, "last_error": held}
+    return {"next_attempt_at": datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE}
+
+
 async def _apply_agentless(
     db: AsyncSession,
     server: DNSServer,
@@ -1938,15 +2243,16 @@ async def _apply_agentless(
         zone_id=zone.id,
         zone_name=zone.name,
         op=op,
-        record=record,
+        record=_with_replaced(db, zone, record),
         target_serial=target_serial,
         state="pending",
-        next_attempt_at=datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE,
+        **_first_attempt(server),
     )
     db.add(op_row)
     await db.flush()
     # #1539 — the provider is called after the commit, never before it.
-    _defer_agentless(db, server, [op_row], batched=False)
+    if agentless_held.held_reason(server) is None:
+        _defer_agentless(db, server, [op_row], batched=False)
     return op_row
 
 
@@ -2171,21 +2477,7 @@ async def enqueue_record_op(
         return None
 
     if is_agentless(primary.driver):
-        # User flipped the primary off — for agentless, drop the op with a
-        # warning rather than hang on a dead WinRM / nsupdate socket at a paused
-        # server. (Agent-based groups fall through to the fan-out below, which
-        # queues to whatever agent-based servers ARE enabled.)
-        if not primary.is_enabled:
-            logger.warning(
-                "record_op_dropped_server_disabled",
-                zone=zone.name,
-                server=str(primary.id),
-                driver=primary.driver,
-                op=op,
-                name=record.get("name"),
-                type=record.get("type"),
-            )
-            return None
+        # A server that is turned off gets the op queued, not sent (#7084).
         row = await _apply_agentless(db, primary, zone, op, record, target_serial)
         await reassert_ptrs_after_a_deletes(db, zone, primary, [{"op": op, "record": record}])
         return row
@@ -2513,6 +2805,9 @@ async def refused_zone_changes(
                 *where,
                 DNSRecordOp.state.in_(QUEUED_OP_STATES),
                 DNSRecordOp.last_error.is_not(None),
+                # Waiting for the server to be turned on or resumed: nothing
+                # refused it.
+                DNSRecordOp.last_error.not_in(agentless_held.HELD_MESSAGES),
             )
             .order_by(DNSRecordOp.created_at, DNSRecordOp.seq)
             .limit(20)
@@ -2674,16 +2969,6 @@ async def enqueue_record_ops_batch(
         return [None] * len(ops)
 
     if is_agentless(primary.driver):
-        # Agentless: drop at a paused server rather than hang on a dead socket.
-        if not primary.is_enabled:
-            logger.warning(
-                "record_op_batch_dropped_server_disabled",
-                zone=zone.name,
-                server=str(primary.id),
-                driver=primary.driver,
-                count=len(ops),
-            )
-            return [None] * len(ops)
         batch_rows = await _apply_agentless_batch(db, primary, zone, ops)
         await reassert_ptrs_after_a_deletes(db, zone, primary, ops)
         return batch_rows
@@ -2727,16 +3012,6 @@ async def enqueue_record_ops_bulk(
         return 0
 
     if is_agentless(primary.driver):
-        # Agentless: drop at a paused server rather than hang on a dead socket.
-        if not primary.is_enabled:
-            logger.warning(
-                "record_op_bulk_dropped",
-                zone=zone.name,
-                group_id=str(zone.group_id),
-                count=len(ops),
-                reason="agentless primary is disabled",
-            )
-            return 0
         rows = await _apply_agentless_batch(db, primary, zone, ops)
         await reassert_ptrs_after_a_deletes(db, zone, primary, ops)
         return sum(1 for r in rows if r is not None)
@@ -3063,24 +3338,25 @@ async def _apply_agentless_batch(
     await stamp_rrsets_for_ops(db, zone, ops, agentless=True)
 
     op_rows: list[DNSRecordOp] = []
-    due = datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE
+    first_attempt = _first_attempt(server)
     for o in ops:
         row = DNSRecordOp(
             server_id=server.id,
             zone_id=zone.id,
             zone_name=zone.name,
             op=o["op"],
-            record=o["record"],
+            record=_with_replaced(db, zone, o["record"]),
             target_serial=o.get("target_serial"),
             state="pending",
-            next_attempt_at=due,
+            **first_attempt,
         )
         db.add(row)
         op_rows.append(row)
     await db.flush()
     # #1539 — one driver call per batch (Windows chunks inside it), made
     # after the commit rather than inside the transaction.
-    _defer_agentless(db, server, op_rows, batched=True)
+    if agentless_held.held_reason(server) is None:
+        _defer_agentless(db, server, op_rows, batched=True)
     return list(op_rows)
 
 
@@ -3176,6 +3452,9 @@ async def apply_pending_agentless_ops(
                 DNSRecordOp.state == "pending",
                 DNSServer.driver.in_(sorted(AGENTLESS_DRIVERS)),
                 DNSServer.is_enabled.is_(True),
+                DNSServer.maintenance_mode.is_(False),
+                # Settled by the zone create pass, never sent from here.
+                DNSRecordOp.op != agentless_held.ZONE_CREATE,
                 (DNSRecordOp.next_attempt_at.is_(None)) | (DNSRecordOp.next_attempt_at <= now),
             )
             .order_by(DNSRecordOp.created_at, DNSRecordOp.seq)
@@ -3194,6 +3473,13 @@ async def apply_pending_agentless_ops(
     if not claimed:
         return counts
 
+    zone_deletes = [op for op in claimed if op.op == agentless_held.ZONE_DELETE]
+    for op in zone_deletes:
+        if await agentless_held.send_zone_delete(db.bind, op.id) is None:
+            counts["applied"] += 1
+        else:
+            counts["rescheduled"] += 1
+    claimed = [op for op in claimed if op.op != agentless_held.ZONE_DELETE]
     by_server: dict[uuid.UUID, list[DNSRecordOp]] = {}
     for op in claimed:
         by_server.setdefault(op.server_id, []).append(op)
@@ -3206,6 +3492,8 @@ async def apply_pending_agentless_ops(
         for row in outcomes.values():
             if row.state == "applied":
                 counts["applied"] += 1
+            elif row.state == "superseded":
+                continue
             elif row.last_error and row.last_error.startswith("op carries no replayable"):
                 counts["skipped"] += 1
             else:

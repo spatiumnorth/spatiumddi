@@ -630,8 +630,7 @@ Drives the sentinel:// URL branch in commonEnv + the master-name env.
 {{/*
 Comma-separated sentinel host:port list for the redis-py-style
 sentinel:// URL. Points at the per-pod headless DNS so the client can
-reach every sentinel even mid-failover; the sentinel Service fronts
-the same set for kombu.
+reach every sentinel even mid-failover.
 */}}
 {{- define "spatiumddi.redisSentinelHosts" -}}
 {{- $fullname := include "spatiumddi.fullname" . -}}
@@ -643,6 +642,29 @@ the same set for kombu.
 {{- $hosts = append $hosts (printf "%s-%d.%s.%s.svc.cluster.local:26379" $sts $i $headless $.Release.Namespace) -}}
 {{- end -}}
 {{- join "," $hosts -}}
+{{- end -}}
+
+{{/*
+The same sentinels for Celery: one whole URL for each, joined with ";", the
+form that kombu and Celery's result backend take several sentinels in. They
+ask the next one when one does not answer. With the sentinel Service here they
+knew one address: while a lost node's sentinel was still behind it, a job might
+not be sent although the master was there (#7103).
+Password and database stand in each URL, because kombu goes on to the next
+one, as it is, after a failure.
+The dot at the end of a name: the resolver then asks for that name alone, and
+not for the same name in the search domains too (#777). When the cluster's DNS
+does not answer, that halves the wait for each of the names, which a worker's
+stop has to have room for (DNS_LOOKUP_STALL_S in app/celery_app.py).
+Call with (dict "ctx" . "db" <Redis database number>).
+*/}}
+{{- define "spatiumddi.celerySentinelUrl" -}}
+{{- $password := ternary ":$(REDIS_PASSWORD)@" "" .ctx.Values.redis.auth.enabled -}}
+{{- $urls := list -}}
+{{- range splitList "," (include "spatiumddi.redisSentinelHosts" .ctx) -}}
+{{- $urls = append $urls (printf "sentinel://%s%s/%v" $password (replace ":" ".:" .) $.db) -}}
+{{- end -}}
+{{- join ";" $urls -}}
 {{- end -}}
 
 {{- define "spatiumddi.redisAuthEnabled" -}}
@@ -793,11 +815,10 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
   value: "postgresql+asyncpg://{{ include "spatiumddi.postgresUser" . }}:$(POSTGRES_PASSWORD)@{{ include "spatiumddi.postgresHost" . }}:{{ include "spatiumddi.postgresPort" . }}/{{ include "spatiumddi.postgresDatabase" . }}"
 {{- if eq (include "spatiumddi.redisIsSentinel" .) "true" }}
 {{- $sentinelHosts := include "spatiumddi.redisSentinelHosts" . }}
-{{- $sentinelSvc := printf "%s-redis-sentinel" (include "spatiumddi.fullname" .) }}
 {{- /* #272 Phase 3 — Redis Sentinel. The app's redis-py helper parses
-       the comma-separated host list in REDIS_URL; Celery/kombu reaches
-       the sentinels through the Service VIP + the master_name set in
-       celery_app.py's broker_transport_options. */}}
+       the comma-separated host list in REDIS_URL; Celery has the same
+       sentinels in a form of its own (spatiumddi.celerySentinelUrl) and
+       the master_name in celery_app.py's broker_transport_options. */}}
 - name: REDIS_SENTINEL_MASTER
   value: {{ .Values.redis.sentinel.masterName | quote }}
 {{- if .Values.redis.auth.enabled }}
@@ -813,18 +834,14 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
       key: {{ include "spatiumddi.redisSecretPasswordKey" . }}
 - name: REDIS_URL
   value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelHosts }}/0"
-- name: CELERY_BROKER_URL
-  value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelSvc }}:26379/1"
-- name: CELERY_RESULT_BACKEND
-  value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelSvc }}:26379/2"
 {{- else }}
 - name: REDIS_URL
   value: "sentinel://{{ $sentinelHosts }}/0"
-- name: CELERY_BROKER_URL
-  value: "sentinel://{{ $sentinelSvc }}:26379/1"
-- name: CELERY_RESULT_BACKEND
-  value: "sentinel://{{ $sentinelSvc }}:26379/2"
 {{- end }}
+- name: CELERY_BROKER_URL
+  value: {{ include "spatiumddi.celerySentinelUrl" (dict "ctx" . "db" 1) | quote }}
+- name: CELERY_RESULT_BACKEND
+  value: {{ include "spatiumddi.celerySentinelUrl" (dict "ctx" . "db" 2) | quote }}
 {{- else if eq (include "spatiumddi.redisAuthEnabled" .) "true" }}
 - name: REDIS_PASSWORD
   valueFrom:
@@ -886,9 +903,11 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
      DNS / DHCP keys: lookingGlass.agentKey.existingSecret, else the Secret the
      chart renders from lookingGlass.agentKey.value. Neither set renders
      nothing, and a name an operator already lists in api.env is left to them
-     (a repeated env name is refused at apply time). */}}
+     (a repeated env name is refused at apply time). The parentheses: with
+     ``helm upgrade --reuse-values`` a table that is new in this chart is
+     missing from the values (#7181). */}}
 {{- define "spatiumddi.lgAgentKeyEnv" -}}
-{{- $key := .Values.lookingGlass.agentKey -}}
+{{- $key := (.Values.lookingGlass).agentKey | default dict -}}
 {{- $listed := false -}}
 {{- range .Values.api.env -}}{{- if eq .name "LG_AGENT_KEY" -}}{{- $listed = true -}}{{- end -}}{{- end -}}
 {{- if and (not $listed) (or $key.existingSecret $key.value) }}

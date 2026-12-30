@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  *
- * #5122: a row's Delete that asks with the browser's confirm() removes its
+ * #5122: a row's Delete that asks first removes its
  * own button when the list is read again; focus must land on the next
  * row's Delete, never the page body.
  */
@@ -49,9 +49,8 @@ afterEach(() => {
   rows = [tpl("t1", "first"), tpl("t2", "second")];
 });
 
-describe("IPAM template Delete after a browser confirm (#5122)", () => {
+describe("IPAM template Delete after its dialog (#5122)", () => {
   it("hands focus to the next row's Delete once the row goes", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter>
@@ -63,6 +62,9 @@ describe("IPAM template Delete after a browser confirm (#5122)", () => {
     );
     const first = await screen.findByLabelText("Delete template first");
     first.focus();
+    await userEvent.keyboard("{Enter}");
+    const yes = await screen.findByRole("button", { name: "Delete template" });
+    yes.focus();
     await userEvent.keyboard("{Enter}");
     await waitFor(() => expect(first.isConnected).toBe(false));
     await waitFor(() => {

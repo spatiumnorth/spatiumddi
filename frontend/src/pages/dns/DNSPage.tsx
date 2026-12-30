@@ -2396,10 +2396,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           <span>
             <span className="font-medium">Enabled</span>
             <span className="block text-xs text-muted-foreground">
-              Uncheck to pause this server — SpatiumDDI will skip it in the
+              Uncheck to turn this server off — SpatiumDDI will skip it in the
               health probe, the bi-directional sync task, and record-op writes.
-              Useful during Windows DNS / DC maintenance. Status will read{" "}
-              <code>disabled</code> until re-enabled.
+              Useful during Windows DNS / DC maintenance. A server without an
+              agent is sent what changed meanwhile once it is enabled again.
+              Status will read <code>disabled</code> until then.
             </span>
           </span>
         </label>
