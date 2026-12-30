@@ -4057,9 +4057,17 @@ say that nothing newer has been scored. Either no queries were logged since
 stands still: look at Workers and Beat under Platform Health on the Dashboard.
 The Copilot's `get_dns_threat_summary` has the same two fields, and so have its
 other DNS threat searches when they find nothing.
+An open DNS tunneling, beaconing or DGA alert does not close by itself as long as
+`up_to_date` is `false` (#7121). Its message says which hour it is waiting for.
 
-Only the newest hour counts here. An hour that is missing between two scored
-ones, or that was scored only in part, is not reported.
+Only the newest hour counts here. The runs themselves see to it that the hours
+before it are whole (#7148). The first run of an hour looks at the last 24 hours
+and scores every hour of which the query log has more queries than were counted:
+the hours that went by while nothing ran, the hour in which the runs stopped, and
+queries that a DNS agent could deliver only later. The oldest hour comes first and
+the running hour last, so `scored_until` stays old until the gap is filled. What
+the query log no longer has cannot be scored: after a break of more than a day,
+the hours before that have no row or an unfinished one, and this is not reported.
 
 ---
 
