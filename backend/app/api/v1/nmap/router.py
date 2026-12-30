@@ -5,7 +5,8 @@ scans, no triggers (those are tracked separately as roadmap
 follow-ups). Endpoints:
 
 * ``POST /scans`` — kick a new scan, returns the row in ``queued``
-  state and dispatches a Celery task. 202 Accepted.
+  state and dispatches a Celery task. 202 Accepted; 503 when the task
+  cannot be sent, and the scan is then ``failed`` (#7253).
 * ``GET /scans`` — paginated list, filterable by ``ip_address_id`` /
   ``target_ip`` / ``status``.
 * ``GET /scans/{id}`` — full record (incl. raw XML on completion).
@@ -44,7 +45,6 @@ from app.api.pagination import MAX_PAGE
 from app.api.stream_auth import StreamAuthGuard
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.probe_guard import enforce_probe_target
-from app.core.celery_dispatch import dispatch
 from app.core.permissions import require_permission, user_has_permission
 from app.core.responses import EventStreamResponse
 from app.db import get_db
@@ -61,6 +61,7 @@ from app.models.nmap import NmapScan
 from app.services.ipam.live_address import get_live_address
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.nmap import NmapArgError, build_argv, resolve_target
+from app.services.nmap.jobs import JOB_NOT_SENT, send_scan_job
 
 from .schemas import (
     NmapScanCreate,
@@ -251,16 +252,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     await db.commit()
     await db.refresh(scan)
 
-    # Dispatch celery task. Broker outage shouldn't 500 the request —
-    # mirror snmp_poll_now's tolerance: log + leave row in queued so
-    # the operator can re-trigger.
-    try:
-        from app.tasks.nmap import run_scan_task  # noqa: PLC0415
-
-        await dispatch(run_scan_task, str(scan.id))
-    except Exception as exc:  # noqa: BLE001 — broker down
-        logger.warning("nmap_scan_dispatch_failed", scan_id=str(scan.id), error=str(exc))
-
+    if not await send_scan_job(db, scan):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, JOB_NOT_SENT)
     return _to_read(scan)
 
 

@@ -69,6 +69,7 @@ from app.services.ipam.address_create_rules import (
 )
 from app.services.ipam.probe_policy import check_probe_target
 from app.services.nmap import NmapArgError, build_argv, resolve_target
+from app.services.nmap.jobs import JOB_NOT_SENT, send_scan_job
 from app.services.pcap import (
     PcapArgError,
     build_pcap_argv,
@@ -1408,14 +1409,9 @@ async def _apply_run_nmap_scan(
     await db.commit()
     await db.refresh(scan)
 
-    # Dispatch — broker outage shouldn't fail the apply (mirror
-    # router behaviour). The row is queued; operator can re-trigger.
-    try:
-        from app.tasks.nmap import run_scan_task  # noqa: PLC0415
-
-        run_scan_task.delay(str(scan.id))
-    except Exception:  # noqa: BLE001 — broker down
-        pass
+    # Refused, the proposal stays open and can be approved again (#7253).
+    if not await send_scan_job(db, scan):
+        raise ValueError(JOB_NOT_SENT)
 
     return {
         "id": str(scan.id),
