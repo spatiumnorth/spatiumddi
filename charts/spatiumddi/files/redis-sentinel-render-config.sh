@@ -85,6 +85,17 @@
 # with its password. They take it for gone, promote another one now, and cannot tell this one to
 # follow it: two masters for good. So right before it starts, this pod gives the password to
 # every sentinel that still has none.
+#
+# When the password is changed or taken away, the others still have the old one, and refuse
+# this pod whatever it asks (#7123). A copy stood still then until the master had restarted as
+# well, and what was written meanwhile was lost. Nobody but the pods knows the old password any
+# more: Redis on this volume has it in its file. So when this pod gets another one, or none, it
+# logs in with the old one where that is wanted, and has the new one let in beside it (or
+# everybody, when there is none any more), before it asks anything. And right before it starts,
+# it has the others use the new one too. They write both down, because a container can start again
+# before its pod does, and forget the old one at their own restart: their files are written anew
+# then. When one of them does not let this pod in all the same, or does not answer, the others go
+# on with what they use, and this pod starts as it did before.
 set -eu
 
 TMPL_DIR="${TMPL_DIR:-/tmpl}"
@@ -263,6 +274,49 @@ tell_the_password() (
     esac
 )
 
+# The password that Redis on this volume had until now, if this pod gets another one or none
+# (#7123). It stands there as this script wrote it, or in quotes when Redis wrote its file again.
+# redis-cli reads both.
+WAS="$(sed -n 's/^requirepass //p' "$DATA_DIR/redis.conf" 2>/dev/null | head -n 1 || true)"
+case "$WAS" in
+    "${REDIS_PASSWORD:-}" | "\"$(printf '%s' "${REDIS_PASSWORD:-}" | sed 's/[\\"]/\\&/g')\"") WAS="" ;;
+esac
+
+# Let this pod in at the Redis or the sentinel ($2, its port) of another one, if that wants the
+# old password. The first call asks just that. A Redis without a password refuses a password
+# alone, and one more there would shut everybody else out. Both go over stdin, not in argv.
+let_in() {
+    said="$(printf 'AUTH %s\n' "$WAS" | $T redis-cli -h "$1" -p "$2" 2>/dev/null || true)"
+    [ "$said" = OK ] || return 0
+    printf 'AUTH %s\nACL SETUSER default %s\n' "$WAS" "${REDIS_PASSWORD:+>}${REDIS_PASSWORD:-nopass}" |
+        $T redis-cli -h "$1" -p "$2" > /dev/null 2>&1 || true
+    echo "$1 $2"
+}
+
+# Do the Redis and the sentinel of every other pod let this one in? The names of those that do not.
+who_shuts_out() {
+    for peer in $(peers); do
+        for port in 6379 26379; do
+            [ "$($T redis-cli -h "$peer" -p "$port" PING 2>/dev/null || true)" = PONG ] ||
+                echo "${peer%%.*}" &
+        done
+    done
+    wait
+}
+
+# Give the new password, or none, to a setting of another pod's Redis or sentinel ($2, its port).
+hand_over() {
+    to="$1"; port="$2"; shift 2
+    printf '%s' "${REDIS_PASSWORD:-}" |
+        $T redis-cli -h "$to" -p "$port" -x "$@" > /dev/null 2>&1 || true
+}
+
+LET_IN=""
+if [ -n "$WAS" ]; then
+    LET_IN="$(for peer in $(peers); do let_in "$peer" 6379 & let_in "$peer" 26379 & done; wait)"
+    if [ -n "$LET_IN" ]; then say "the password has changed, and the others let this pod in now"; fi
+fi
+
 MASTER=""
 HOW="a single replica"
 SILENT=no # does this pod start without an answer from the master?
@@ -368,6 +422,27 @@ if [ -n "${REDIS_PASSWORD:-}" ] && [ -n "${SAID:-}" ]; then
         tell_the_password "$peer" &
     done
     wait
+fi
+
+# (#7123) And now the others use the new password too: a copy at the master, a sentinel everywhere.
+# Not while one of them shuts this pod out: a sentinel with the new one would take it for gone.
+if [ -n "$LET_IN" ]; then
+    SHUT="$(who_shuts_out | sort -u | tr '\n' ' ')"
+    if [ -z "$SHUT" ]; then
+        echo "$LET_IN" | while read -r peer port; do
+            if [ "$port" = 6379 ]; then
+                hand_over "$peer" 6379 CONFIG SET masterauth
+                # A sentinel writes its file by itself.
+                $T redis-cli -h "$peer" -p 6379 CONFIG REWRITE > /dev/null 2>&1 < /dev/null || true
+            else
+                hand_over "$peer" 26379 SENTINEL CONFIG SET sentinel-pass
+                hand_over "$peer" 26379 SENTINEL SET "$REDIS_MASTER_SET" auth-pass
+            fi
+        done
+        say "the others log in as this pod does from now on"
+    else
+        say "the others go on with the old password, for these do not let this pod in: ${SHUT}"
+    fi
 fi
 
 PW="${REDIS_PASSWORD:-}"

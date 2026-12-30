@@ -15,5 +15,4 @@
   yet. This holds for the appliance, the Helm chart with
   `redis.kind: sentinel`, and the manifest `k8s/ha/redis-sentinel.yaml`.
   If a copy was left behind on your cluster, the upgrade mends it
-  (`docs/TROUBLESHOOTING.md`). It does not hold when a password is
-  changed or taken away (#7123): do that at a quiet time.
+  (`docs/TROUBLESHOOTING.md`).

@@ -48,7 +48,10 @@ def fqdn(i: int) -> str:
 # them name the host in $FAKE/elects from then on. $FAKE/flags/<host> is what the sentinel
 # says of the master, which last answered it in the second in $FAKE/heard/<host>, and it
 # knows two copies. A sentinel wants the password in $FAKE/wants/<host>, and $FAKE/given/<host>
-# is the one that it was given for its master. Every call is logged.
+# is the one that it was given for its master. A redis or sentinel with a file
+# $FAKE/doors/<host>.<port> lets in who sends one of the passwords in it, or everybody when it
+# says "nopass", and $FAKE/uses/<host>.<setting> is what it was told to send itself. Every call
+# is logged.
 FAKE_REDIS_CLI = r"""#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 # #2873: a sentinel with requirepass refuses a client that does not send it.
@@ -56,6 +59,51 @@ wants="$(cat "$FAKE/wants/$2" 2>/dev/null || printf '%s' "${FAKE_REQUIRE_AUTH:-}
 if [ -n "$wants" ] && [ "${REDISCLI_AUTH:-}" != "$wants" ]; then
     echo "NOAUTH Authentication required." >&2
     exit 1
+fi
+door="$FAKE/doors/$2.$4"
+if [ -e "$door" ]; then
+    lets_in=no
+    if grep -qx nopass "$door" || grep -qxF -e "${REDISCLI_AUTH:-}" "$door"; then lets_in=yes; fi
+    if [ "$#" -eq 4 ]; then # the commands come on stdin
+        while read -r line; do
+            case "$lets_in $line" in
+                *" AUTH "*)
+                    pw="${line#AUTH }"
+                    case "$pw" in
+                        '"'*) pw="$(printf '%s' "$pw" | sed 's/^"//; s/"$//; s/\\\(.\)/\1/g')" ;;
+                    esac
+                    if grep -qx nopass "$door"; then
+                        echo "ERR AUTH <password> called without any password configured"
+                    elif grep -qxF -e "$pw" "$door"; then
+                        lets_in=yes
+                        echo OK
+                    else
+                        echo "WRONGPASS invalid username-password pair or user is disabled."
+                    fi ;;
+                "yes ACL SETUSER default nopass") echo nopass > "$door"; echo OK ;;
+                "yes ACL SETUSER default >"*)
+                    if [ "$(cat "$door")" = nopass ]; then : > "$door"; fi
+                    printf '%s\n' "${line#*>}" >> "$door"
+                    echo OK ;;
+                *) echo "NOAUTH Authentication required." ;;
+            esac
+        done
+        exit 0
+    fi
+    if [ "$lets_in" = no ]; then
+        echo "NOAUTH Authentication required."
+        exit 0
+    fi
+    if [ "$5" = -x ]; then
+        cat > "$FAKE/uses/$2.$(shift 5; echo "$*" | tr ' ' -)"
+        echo OK
+        exit 0
+    fi
+    if [ "$5 $6" = "CONFIG REWRITE" ]; then # its file has what it uses now
+        cat "$FAKE/uses/$2.CONFIG-SET-masterauth" > "$FAKE/uses/$2.CONFIG-REWRITE"
+        echo OK
+        exit 0
+    fi
 fi
 n=$(( $(cat "$FAKE/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE/count"
@@ -125,7 +173,8 @@ cat "$FAKE/clock"
 def pod(tmp_path):
     """Run the script as one pod of a three-pod set; returns a runner."""
     tmpl, data, fake, fakebin = (tmp_path / d for d in ("tmpl", "data", "fake", "bin"))
-    kinds = ("answers", "redis", "until", "lost", "flags", "heard", "failover", "wants", "given")
+    kinds = ("answers", "redis", "until", "lost", "flags", "heard", "failover", "wants", "given",
+             "doors", "uses")
     for d in (tmpl, data, fakebin, *(fake / kind for kind in kinds)):
         d.mkdir(parents=True)
     (fake / "clock").write_text("1000")
@@ -229,14 +278,23 @@ def pod(tmp_path):
             assert text == was + (f"replicaof {master} 6379\n" if follows else "")
         copies = data / "sentinel.copies"
         given = {i: f.read_text() for i in range(3) if (f := fake / "given" / fqdn(i)).exists()}
+        doors = {f.name[len(STS) + 1] + f.suffix: f.read_text().split()
+                 for f in (fake / "doors").iterdir()}
+        uses: dict[int, dict[str, str]] = {}
+        for f in (fake / "uses").iterdir():
+            uses.setdefault(int(f.name[len(STS) + 1]), {})[f.suffix[1:]] = f.read_text()
         return {"redis": redis, "sentinel": sentinel, "log": r.stdout, "calls": calls,
                 "copies": copies.read_text() if copies.exists() else None, "given": given,
+                "doors": doors, "uses": uses,
                 "took": int((fake / "clock").read_text()) - 1000}
 
     run.answer, run.redis, run.failover, run.volume = answer, redis, failover, volume
     run.tmpl, run.bin, run.fake = tmpl, fakebin, fake
     run.wants = lambda peer, password: (fake / "wants" / fqdn(peer)).write_text(password)
     run.at = lambda second: (fake / "clock").write_text(str(1000 + second))
+    run.had = lambda line: (data / "redis.conf").write_text(f"appendonly yes\nrequirepass {line}\n")
+    run.door = lambda peer, *lets_in: [(fake / "doors" / f"{fqdn(peer)}.{port}").write_text(
+        "".join(f"{password}\n" for password in lets_in)) for port in (6379, 26379)]
     return run
 
 
@@ -923,6 +981,164 @@ exec "$@"
         assert out["took"] == 5 and out["given"] == {0: "s3cretPw9x"}
     else:
         assert out["took"] == 0 and out["log"].count("could not give the password") == 2
+
+
+# #7123: the password is changed, or taken away. The pods get that one after the other as well.
+# The others still have the old one, and only the file on this pod's own volume knows it.
+OLD, NEW = "0ldPw7q", "s3cretPw9x"
+SETTINGS = ("CONFIG-SET-masterauth", "SENTINEL-CONFIG-SET-sentinel-pass",
+            "SENTINEL-SET-mymaster-auth-pass")
+STDIN = [f"-h {fqdn(peer)} -p {port}" for peer in range(3) for port in (6379, 26379)]
+
+
+def told(password: str) -> dict[str, str]:
+    """And its Redis writes it down: a container can start again before its pod does."""
+    return dict.fromkeys((*SETTINGS, "CONFIG-REWRITE"), password)
+
+
+def doors(**lets_in: list[str]) -> dict[str, list[str]]:
+    return {f"{peer[1:]}.{port}": lets for peer, lets in lets_in.items() for port in (6379, 26379)}
+
+
+def in_quotes(password: str) -> str:
+    """As Redis writes it into its file, when a sentinel has it write that again."""
+    return '"' + password.replace("\\", "\\\\") + '"'
+
+
+@pytest.mark.parametrize("old,new", [(OLD, NEW), (OLD, ""), ("a\\b&c/d", "e\\f&/g$h")],
+                         ids=["another", "none", "special"])
+@pytest.mark.parametrize("writes", [str, in_quotes], ids=["our-file", "redis-wrote-it"])
+def test_the_first_new_pod_has_the_new_password_let_in_and_used(pod, old, new, writes):
+    pod.had(writes(old))
+    for peer in (0, 1):
+        pod.door(peer, old)
+        pod.answer(peer, master=1)
+    pod.redis(1, keys=7, link="none")
+    pod.volume(keys=7)
+    out = pod(2, password=new)
+    # As in a restart that changes nothing.
+    assert replicaof(out["redis"]) == fqdn(1) and out["took"] == 0
+    # Those that run let the old one in until they restart. An empty password is none.
+    assert out["doors"] == doors(_0=[old, new] if new else ["nopass"],
+                                 _1=[old, new] if new else ["nopass"])
+    assert out["uses"] == {0: told(new), 1: told(new)}
+    # First the doors, or nobody answers a question. The settings last: a sentinel closes its
+    # connections then, and when it is choosing a master just now, it finds no copy fit for it.
+    calls = out["calls"]
+    asks = [i for i, call in enumerate(calls) if "SENTINEL get-master-addr-by-name" in call]
+    assert max(i for i, call in enumerate(calls) if call in STDIN) < min(asks)
+    assert [i for i, call in enumerate(calls) if " -x " in call or "REWRITE" in call] == list(
+        range(len(calls) - 8, len(calls)))
+    assert not any(old in call for call in calls)
+    assert "the password has changed" in out["log"]
+    assert "the others log in as this pod does from now on" in out["log"]
+
+
+def test_the_next_new_pod_tells_the_one_that_is_left(pod):
+    pod.had(OLD)
+    pod.door(2, NEW)
+    pod.door(0, OLD, NEW)
+    for peer in (0, 2):
+        pod.answer(peer, master=0)
+    pod.redis(0, keys=7, link="none")
+    out = pod(1, password=NEW)
+    assert out["doors"] == doors(_0=[OLD, NEW, NEW], _2=[NEW])
+    assert out["uses"] == {0: told(NEW)}
+
+
+def test_a_change_that_is_taken_back_half_way(pod):
+    """The others were told to use the new one, and this pod starts again with the old one."""
+    pod.had(NEW)
+    for peer in (0, 1):
+        pod.door(peer, OLD, NEW)
+        pod.answer(peer, master=1)
+    pod.redis(1, keys=7, link="none")
+    assert pod(2, password=OLD)["uses"] == {0: told(OLD), 1: told(OLD)}
+
+
+@pytest.mark.parametrize("had,password", [
+    (OLD, OLD), (in_quotes(OLD), OLD), (in_quotes("a\\b"), "a\\b"), (None, NEW), (None, "")],
+    ids=["same", "same-redis-wrote-it", "same-special", "first", "never-one"])
+def test_a_password_that_stays_or_is_the_first_one_is_nothing_new(pod, had, password):
+    if had:
+        pod.had(had)
+    lets_in = [password] if had else ["nopass"]
+    for peer in (0, 1):
+        pod.door(peer, *lets_in)
+        pod.answer(peer, master=1)
+    pod.redis(1, keys=7, link="none")
+    out = pod(2, password=password)
+    assert out["doors"] == doors(_0=lets_in, _1=lets_in)
+    assert not any(call in STDIN or "CONFIG" in call for call in out["calls"])
+    # What the sentinels get when a first one is set, they get from #7110.
+    given = {} if had or not password else {SETTINGS[2]: password}
+    assert out["uses"] == ({0: given, 1: given} if given else {})
+    assert replicaof(out["redis"]) == fqdn(1) and "password has changed" not in out["log"]
+
+
+@pytest.mark.parametrize("had", [None, "long-gone", '"not closed', "\"\" x", "$(x) `y`"],
+                         ids=["no-file", "changed-twice", "broken", "words", "shell"])
+def test_an_old_password_that_nobody_knows_changes_nothing(pod, had):
+    """This pod was away while the password was changed, for weeks perhaps. It starts as one
+    without an old password does, and at the same time."""
+    if had:
+        pod.had(had)
+    for peer in (0, 1):
+        pod.door(peer, OLD)
+        pod.answer(peer, master=1)
+    pod.redis(1, keys=7, link="none")
+    pod.volume(keys=7)
+    out = pod(2, password=NEW, wait="60")
+    assert out["doors"] == doors(_0=[OLD], _1=[OLD]) and out["uses"] == {}
+    assert replicaof(out["redis"]) == fqdn(0) and out["took"] == 60
+    assert out["log"].splitlines()[-1].endswith(
+        "(no sentinel answered within 60s, so the ordinal rule)")
+
+
+def test_a_set_without_a_password_is_not_shut_by_an_old_one(pod):
+    """This pod was away when the password was taken away, and comes back when one is set again.
+    A password more on a server that has none would shut out everybody who has none."""
+    pod.had(OLD)
+    for peer in (0, 1):
+        pod.door(peer, "nopass")
+        pod.answer(peer, master=1)
+    pod.redis(1, keys=7, link="none")
+    out = pod(2, password=NEW)
+    assert out["doors"] == doors(_0=["nopass"], _1=["nopass"])
+    assert out["uses"] == {0: {SETTINGS[2]: NEW}, 1: {SETTINGS[2]: NEW}}  # from #7110
+
+
+@pytest.mark.parametrize("trouble", ["wants-a-third-one", "silent"])
+def test_when_one_of_them_shuts_this_pod_out_the_others_are_told_nothing(pod, trouble):
+    """A sentinel with the new password would take a Redis that has the old one alone for gone."""
+    pod.had(OLD)
+    pod.door(0, OLD)
+    pod.answer(0, master=0)
+    pod.redis(0, keys=7, link="none")
+    pod.door(1, "a-third-one")
+    (pod.bin / "timeout").write_text(f"""#!/bin/sh
+limit="$1"; shift
+case "{trouble} $*" in
+    "silent redis-cli -h {fqdn(1)} "*) # nothing comes back: until the time is over
+        end=$(( $(cat "$FAKE/clock") + limit )); /bin/sleep 0.3
+        echo "$end" > "$FAKE/clock.$$"; mv "$FAKE/clock.$$" "$FAKE/clock"
+        exit 124 ;;
+esac
+exec "$@"
+""")
+    (pod.bin / "timeout").chmod(0o755)
+    out = pod(2, password=NEW, wait="60")
+    assert out["doors"] == doors(_0=[OLD, NEW], _1=["a-third-one"]) and out["uses"] == {}
+    assert replicaof(out["redis"]) == fqdn(0)
+    assert f"for these do not let this pod in: {STS}-1" in out["log"]
+    # 5 s for each round of calls: the doors, the question, #7110's, and who shuts it out.
+    assert out["took"] == (20 if trouble == "silent" else 0)
+
+
+def test_a_single_replica_with_another_password_asks_nobody(pod):
+    pod.had(OLD)
+    out = pod(0, password=NEW, replicas="1")
+    assert out["calls"] == [] and out["took"] == 0
 
 
 def test_sentinel_template_requires_the_password_when_auth_is_on():
