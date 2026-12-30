@@ -122,6 +122,22 @@ a config key the imported `defineConfig` overload does not accept. It is
 what CI's Frontend — Build job runs, so run it before pushing rather
 than trusting a green typecheck.
 
+#### Dialogs — never the browser's own
+
+Do not call `confirm()`, `alert()` or `prompt()`, with or without
+`window.`. They ignore the theme, block the whole tab, and their buttons
+say "OK" instead of what will happen. The replacements are in
+`frontend/src/components/ui/`:
+
+| Instead of | Use |
+|---|---|
+| `confirm()` | `ConfirmModal`, with `tone="destructive"` for a delete and a button that names the action ("Delete rule") |
+| `prompt()` | `Modal` with a labelled field |
+| `alert()` | An inline error on the page, or the dialog's `error` when a confirmed action was refused |
+
+[#7225](https://github.com/spatiumnorth/spatiumddi/issues/7225) replaces
+the calls that are left and turns on ESLint's `no-alert`.
+
 #### Detail-page headers
 
 Action rows follow a fixed grammar, locked in by the `HeaderButton`
