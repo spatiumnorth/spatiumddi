@@ -92,15 +92,16 @@ _ENTER_AGAIN = "Edit it and enter the value again."
 _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ("acme_client_account", "account_key_encrypted"): (
         "account key",
-        "Register the ACME account again.",
+        "Delete the ACME account on the Certificates page and set it up again. "
+        "Saving it again keeps the unreadable key.",
     ),
     ("acme_client_account", "eab_hmac_encrypted"): (
         "external account binding key",
-        "Register the ACME account again with the binding key from your CA.",
+        "Edit the ACME account and enter the binding key from your CA again.",
     ),
     ("appliance", "desired_k3s_join_token_encrypted"): (
         "cluster join token waiting to be sent",
-        "Cancel the cluster join in Fleet and start it again.",
+        "Demote the node in Fleet and promote it again.",
     ),
     ("appliance", "k3s_join_token_encrypted"): (
         "cluster join token",
@@ -137,7 +138,8 @@ _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("dns_tsig_key", "secret_encrypted"): (
         "secret",
-        "Edit the key, set a new secret, and give it to whatever uses the key.",
+        "Rotate the key and give the new secret to whatever uses it. A key's "
+        "secret cannot be edited.",
     ),
     ("firewall_feed", "token_encrypted"): (
         "feed token",
@@ -149,12 +151,13 @@ _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("user", "totp_secret_encrypted"): (
         "two-factor secret",
-        "Reset the user's two-factor sign-in so they can set it up again.",
+        "On the Users page, use Reset second factor. The user can then set it "
+        "up again. For your own account, ask another superadmin.",
     ),
     ("user", "recovery_codes_encrypted"): (
         "two-factor recovery codes",
-        "The user creates new recovery codes, or an administrator resets their "
-        "two-factor sign-in.",
+        "The user creates new recovery codes under Account, or a superadmin uses "
+        "Reset second factor on the Users page.",
     ),
     ("user", "password_history_encrypted"): (
         "password history",

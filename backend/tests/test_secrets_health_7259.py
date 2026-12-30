@@ -267,3 +267,12 @@ def test_the_copilot_tool_is_off_by_default() -> None:
     assert tool is not None
     assert tool.default_enabled is False
     assert tool.writes is False
+
+
+def test_remedies_name_an_action_that_exists() -> None:
+    """A TSIG key's secret is refused on edit and an ACME account keeps its
+    key when saved again, so "enter it again" would be wrong for both."""
+    from app.services.encrypted_health import _FIELDS
+
+    assert "Rotate" in _FIELDS[("dns_tsig_key", "secret_encrypted")][1]
+    assert "Delete" in _FIELDS[("acme_client_account", "account_key_encrypted")][1]
