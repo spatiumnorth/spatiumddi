@@ -4035,6 +4035,32 @@ whose `new_value` holds the filter, format and row count. The filename is
 `dns-queries-<server or group>-<UTC YYYYMMDDTHHMMZ>.<csv|jsonl>`. The DHCP
 activity tab has no export yet.
 
+### 21.6 How far the threat scores go (issue #7104)
+
+DNS threat analytics scores the query log hour by hour. A run comes every 15
+minutes and scores the running hour and the one before it. An hour that nobody
+scored has no row, and neither has an hour without a query, so the counts alone
+cannot show that the newest hours are missing.
+
+`GET /api/v1/dns-threat/summary` therefore says how far they go:
+
+- `scored_until` is the start of the newest scored hour on the whole install,
+  whatever `hours` was asked for. A muted client counts too: its hour was
+  scored. It is `null` when nothing was ever scored.
+- `up_to_date` is `false` when that hour began more than two hours ago. While
+  the runs come, it is an hour and a quarter at most.
+
+When it is `false`, Logs → DNS Threat and the DNS tunneling card on the
+Dashboard's Security tab give no all-clear. They name the newest scored hour and
+say that nothing newer has been scored. Either no queries were logged since
+(query logging was switched off, or no client asked anything), or the scoring
+stands still: look at Workers and Beat under Platform Health on the Dashboard.
+The Copilot's `get_dns_threat_summary` has the same two fields, and so have its
+other DNS threat searches when they find nothing.
+
+Only the newest hour counts here. An hour that is missing between two scored
+ones, or that was scored only in part, is not reported.
+
 ---
 
 ## 22. Zone name scope — public, private, undelegated (issue #986)

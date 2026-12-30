@@ -12303,6 +12303,14 @@ export interface DNSThreatSummary {
   since: string;
   /** False when the rollup has produced nothing — "no data" is not "no threats". */
   has_data: boolean;
+  /**
+   * Start of the newest scored hour on the whole install, whatever period was
+   * asked for; null when nothing was ever scored (#7104). An API older than
+   * the console, as during an upgrade, sends neither of the two.
+   */
+  scored_until?: string | null;
+  /** False once the counts say nothing about the hours since ``scored_until``. */
+  up_to_date?: boolean;
 }
 
 /**
