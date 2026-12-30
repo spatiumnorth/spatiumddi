@@ -5333,7 +5333,10 @@ same by hand.
 cordoned the node or set the CNPG maintenance window, the orchestrator
 releases the node before it stops: it uncordons it (unless the node was
 already cordoned before the upgrade, which is left as the operator set
-it) and clears the window. If that release fails too, the node is left
+it) and clears the window. While the API server does not answer, it tries
+both again, for up to one minute together, and only as long as the run
+holds the upgrade Lease: after that the node may be another drive's
+(#7249). If that release fails too, the node is left
 held and needs a manual release. The run's `cluster-upgrade-failed`
 alert then carries category `release_failed` instead of the step's own
 category, its message says "Still held after the failed release:"
