@@ -21,6 +21,7 @@ import ipaddress
 import json
 import os
 import socket
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,7 @@ from urllib.parse import urlparse, urlunparse
 
 import structlog
 
+from .cache import load_config
 from .iface_watch import _getifaddrs_ipv4
 
 log = structlog.get_logger(__name__)
@@ -213,6 +215,43 @@ def resolve_peer_urls(failover: dict[str, Any], cache: PeerCache) -> PeerURLs:
     return out
 
 
+def mend_own_address(kea_config: Path, state_dir: Path) -> bool:
+    """Before Kea starts: give the listener in its file an address this host has.
+
+    A restarted container keeps the file but can come back with another
+    address, and Kea then fails to start until the agent renders again, which
+    can be later than the entrypoint's five tries. True when the file changed.
+    """
+    try:
+        doc = json.loads(kea_config.read_text())
+        ha = next(
+            h["parameters"]["high-availability"][0]
+            for h in doc["Dhcp4"]["hooks-libraries"]
+            if "high-availability" in h.get("parameters", {})
+        )
+        own = next(p for p in ha["peers"] if p["name"] == ha["this-server-name"])
+        local = local_addresses()
+        if not local or _split(own["url"])[0] in local:
+            return False
+        bundle = load_config(state_dir)[0] or {}
+        failover = (bundle.get("bundle") or bundle).get("failover") or {}
+        me = failover.get("this_server_name")
+        mine = [p for p in failover.get("peers") or [] if p.get("name") == me]
+        urls = resolve_peer_urls({**failover, "peers": mine}, PeerCache()).urls
+        address = _split(urls.get(str(me), ""))[0]
+        if address not in local:
+            return False
+        own["url"] = _with_address(own["url"], address)
+        tmp = kea_config.with_name(kea_config.name + ".tmp")
+        tmp.write_text(json.dumps(doc, indent=2, sort_keys=True))
+        os.replace(tmp, kea_config)
+    except (OSError, ValueError, LookupError, TypeError, StopIteration):
+        # No file, the image's idle one, or no HA in it: nothing to mend.
+        return False
+    log.info("ha_peer_own_address_mended", address=address)
+    return True
+
+
 __all__ = [
     "CACHE_FILE_NAME",
     "STAND_IN_ADDRESS",
@@ -220,5 +259,10 @@ __all__ = [
     "PeerURLs",
     "local_addresses",
     "lookup",
+    "mend_own_address",
     "resolve_peer_urls",
 ]
+
+
+if __name__ == "__main__":
+    mend_own_address(Path(sys.argv[1]), Path(sys.argv[2]))

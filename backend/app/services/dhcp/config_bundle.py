@@ -578,6 +578,22 @@ def _survives_absent_partner(server: DHCPServer, failover: FailoverConfig) -> bo
     return True
 
 
+# Kea states in which a hot-standby member is still exchanging leases with its
+# partner. ``hot-standby`` also covers the time before Kea notices a loss
+# (``max-response-delay``); ``waiting`` does not count, a lone server sits there.
+_LIVE_PAIR_STATES = frozenset(
+    {"hot-standby", "ready", "syncing", "partner-in-maintenance", "in-maintenance"}
+)
+
+
+def _reports_live_pair(server: DHCPServer) -> bool:
+    """Whether this member itself says, recently, that it talks to its partner."""
+    at = server.ha_last_heartbeat_at
+    if server.ha_state not in _LIVE_PAIR_STATES or at is None:
+        return False
+    return datetime.now(UTC) - at <= PARTNER_REPORT_MAX_AGE
+
+
 def _incremental_block(
     server: DHCPServer, group: DHCPServerGroup | None, failover: FailoverConfig | None
 ) -> dict | None:
@@ -594,7 +610,10 @@ def _incremental_block(
       TERMINATED. A primary's list also holds the ids it reported itself, so it
       never gives up a subnet it serves (#7221).
     * The same pair with a partner that has not heartbeated for
-      ``PARTNER_REPORT_MAX_AGE``: the list is ``None``, no ordering (#7221).
+      ``PARTNER_REPORT_MAX_AGE``, while this member does not itself report a
+      live pair (:func:`_reports_live_pair`): the list is ``None``, no ordering
+      (#7221). While it does, only the partner's agent is silent and its Kea
+      would reject lease updates for a subnet it lacks, so the list stays.
     * Load-balancing, or an HA group of more than two: full reload.
     """
     if INCREMENTAL_CAPABILITY not in (server.agent_capabilities or []):
@@ -612,7 +631,8 @@ def _incremental_block(
     # The agent's own heartbeat: ``last_health_check_at`` is stamped by the
     # health sweep every minute, also for a server it cannot reach.
     seen = partner.agent_last_seen
-    away = seen is None or datetime.now(UTC) - seen > PARTNER_REPORT_MAX_AGE
+    silent = seen is None or datetime.now(UTC) - seen > PARTNER_REPORT_MAX_AGE
+    away = silent and not _reports_live_pair(server)
     if away and _survives_absent_partner(server, failover):
         return {"ok": True, "role": role, "partner_applied_subnet_ids": None}
     reported = partner.applied_subnet_ids

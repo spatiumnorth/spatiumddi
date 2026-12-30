@@ -223,3 +223,52 @@ def test_a_refused_re_render_is_not_repeated_every_tick(
     )
     watcher._tick_once()
     assert calls == [1, 1]
+
+
+def _restarted(tmp_path: Path, own_url: str) -> Path:
+    """Kea's file as written before a restart that changed this server's address."""
+    ensure_layout(tmp_path)
+    save_config(tmp_path, {"failover": _failover(me=own_url)}, "e1")
+    peers = [
+        {"name": ME, "url": "http://172.18.0.2:8000/"},
+        {"name": PARTNER, "url": "http://172.18.0.6:8000/"},
+    ]
+    ha = {"this-server-name": ME, "peers": peers}
+    hook = {"library": "libdhcp_ha.so", "parameters": {"high-availability": [ha]}}
+    kea = tmp_path / "kea-dhcp4.conf"
+    kea.write_text(json.dumps({"Dhcp4": {"hooks-libraries": [hook]}}))
+    return kea
+
+
+def test_the_own_address_in_keas_file_is_mended_before_kea_starts(
+    net: _Net, tmp_path: Path
+) -> None:
+    from spatium_dhcp_agent.ha_peers import mend_own_address
+
+    net.names[ME] = [OWN]
+    kea = _restarted(tmp_path, f"http://{ME}:8000/")
+    assert mend_own_address(kea, tmp_path) is True
+    assert _urls(json.loads(kea.read_text())) == {
+        ME: f"http://{OWN}:8000/",
+        PARTNER: "http://172.18.0.6:8000/",
+    }
+    assert mend_own_address(kea, tmp_path) is False
+
+
+def test_a_typed_address_and_an_idle_file_are_left_alone(
+    net: _Net, tmp_path: Path
+) -> None:
+    from spatium_dhcp_agent.ha_peers import mend_own_address
+
+    kea = _restarted(tmp_path, "http://172.18.0.2:8000/")
+    before = kea.read_text()
+    assert mend_own_address(kea, tmp_path) is False
+    assert kea.read_text() == before
+    kea.write_text('// idle\n{"Dhcp4": {}}')
+    assert mend_own_address(kea, tmp_path) is False
+    assert mend_own_address(tmp_path / "absent", tmp_path) is False
+
+
+def test_the_entrypoint_mends_before_it_starts_kea() -> None:
+    text = (Path(__file__).parents[1] / "images/kea/entrypoint.sh").read_text()
+    assert 0 < text.find("-m spatium_dhcp_agent.ha_peers") < text.find("supervise_kea &")

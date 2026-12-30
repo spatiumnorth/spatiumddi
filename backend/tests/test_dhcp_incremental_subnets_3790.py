@@ -171,6 +171,58 @@ async def test_an_older_agent_is_not_re_rendered_against_a_name_that_is_gone(
     assert incremental["partner_applied_subnet_ids"] == ([1, 2] if waits else None)
 
 
+def _reports(server: DHCPServer, state: str | None, ago: int = 10) -> None:
+    server.ha_state = state
+    server.ha_last_heartbeat_at = datetime.now(UTC) - timedelta(seconds=ago)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "ago", "kept"),
+    [
+        ("hot-standby", 10, True),
+        ("ready", 10, True),
+        ("syncing", 10, True),
+        ("partner-in-maintenance", 10, True),
+        ("partner-down", 10, False),
+        ("communication-recovery", 10, False),
+        ("waiting", 10, False),
+        ("terminated", 10, False),
+        ("", 10, False),
+        (None, 10, False),
+        ("hot-standby", 600, False),
+    ],
+)
+async def test_a_live_pair_keeps_waiting_for_a_partner_whose_agent_is_silent(
+    db_session: AsyncSession, state: str | None, ago: int, kept: bool
+) -> None:
+    """The partner's Kea may run without its agent: it would reject lease
+    updates for a subnet it lacks, and the pair ends TERMINATED (#7221)."""
+    _g, (primary, standby) = await _group(db_session, "hot-standby")
+    primary.agent_capabilities = [*CAP, HA_PEER_STAND_IN_CAPABILITY]
+    _silence(standby)
+    _reports(primary, state, ago)
+    incremental = (await build_config_bundle(db_session, primary)).incremental
+    assert incremental["partner_applied_subnet_ids"] == ([1, 2] if kept else None)
+
+
+@pytest.mark.asyncio
+async def test_the_etag_moves_once_as_the_pair_reports_the_loss(
+    db_session: AsyncSession,
+) -> None:
+    _g, (primary, standby) = await _group(db_session, "hot-standby")
+    primary.agent_capabilities = [*CAP, HA_PEER_STAND_IN_CAPABILITY]
+    healthy = (await build_config_bundle(db_session, primary)).etag
+    _silence(standby)
+    etags = []
+    for state in ("hot-standby", "communication-recovery", "partner-down", "partner-down"):
+        _reports(primary, state)
+        etags.append((await build_config_bundle(db_session, primary)).etag)
+    assert etags[0] == healthy
+    assert etags[1] != healthy
+    assert len(set(etags[1:])) == 1
+
+
 @pytest.mark.asyncio
 async def test_standalone_group_member_is_allowed_alone(db_session: AsyncSession) -> None:
     _g, (a, _b) = await _group(db_session, "standalone")
