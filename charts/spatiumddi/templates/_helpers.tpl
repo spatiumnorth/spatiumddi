@@ -846,9 +846,11 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
      DNS / DHCP keys: lookingGlass.agentKey.existingSecret, else the Secret the
      chart renders from lookingGlass.agentKey.value. Neither set renders
      nothing, and a name an operator already lists in api.env is left to them
-     (a repeated env name is refused at apply time). */}}
+     (a repeated env name is refused at apply time). The parentheses: with
+     ``helm upgrade --reuse-values`` a table that is new in this chart is
+     missing from the values (#7181). */}}
 {{- define "spatiumddi.lgAgentKeyEnv" -}}
-{{- $key := .Values.lookingGlass.agentKey -}}
+{{- $key := (.Values.lookingGlass).agentKey | default dict -}}
 {{- $listed := false -}}
 {{- range .Values.api.env -}}{{- if eq .name "LG_AGENT_KEY" -}}{{- $listed = true -}}{{- end -}}{{- end -}}
 {{- if and (not $listed) (or $key.existingSecret $key.value) }}

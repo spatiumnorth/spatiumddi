@@ -2330,6 +2330,35 @@ for neg in 's/command: \["sleep", "7"\]/command: ["true"]/' \
     fi
 done
 
+# #7181: ``helm upgrade --reuse-values`` renders this chart with the defaults of
+# the chart the release was installed from, so every table a newer chart added is
+# missing. Rendered with the values.yaml of older releases in the place of the
+# chart's own: at their defaults, with agents and an Ingress, and as a cluster.
+echo "── helm upgrade --reuse-values from an older chart (#7181)"
+for old in "$ROOT"/.github/scripts/chart-old-values/*.yaml; do
+    rm -rf "$OUT/old-values-chart"
+    cp -r "$UMBRELLA" "$OUT/old-values-chart"
+    cp "$old" "$OUT/old-values-chart/values.yaml"
+    for shape in defaults agents ha; do
+        case "$shape" in
+            defaults) args=() ;;
+            agents) args=(--set ingress.enabled=true
+                --set dnsAgents.enabled=true --set "dnsAgents.servers[0].name=ns1"
+                --set dhcpAgents.enabled=true --set "dhcpAgents.servers[0].name=dhcp1") ;;
+            ha) args=("${UMBRELLA_HA[@]}") ;;
+        esac
+        if helm template old "$OUT/old-values-chart" --is-upgrade --kube-version "$K8S_VERSION" \
+            ${args[@]+"${args[@]}"} > /dev/null 2> "$OUT/old-values.err"; then
+            echo "   ok: the values of $(basename "$old" .yaml), $shape"
+        else
+            echo "   FAIL: the values of $(basename "$old" .yaml), $shape:" >&2
+            cat "$OUT/old-values.err" >&2
+            failures=$((failures + 1))
+        fi
+    done
+done
+rm -rf "$OUT/old-values-chart"
+
 # #6289: the raw manifests carry the startup probe too, and the value behaves:
 # an override reaches the api and the mirror, a values set without the key
 # (``--reuse-values`` from an older release) still gets it, and
