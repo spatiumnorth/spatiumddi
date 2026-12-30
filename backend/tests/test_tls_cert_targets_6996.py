@@ -237,6 +237,23 @@ async def test_a_bad_server_name_is_refused_at_both_doors(
     assert r.status_code == 422, r.text
 
 
+@pytest.mark.parametrize("field", ["host", "port", "enabled"])
+async def test_an_edit_cannot_empty_what_a_target_needs(
+    client: AsyncClient, db_session: AsyncSession, field: str
+):
+    h = await _auth(db_session)
+    r = await client.post(URL, headers=h, json={"host": "a.example.com", "port": 8443})
+    target = r.json()["id"]
+    r = await client.put(f"{URL}/{target}", headers=h, json={field: None})
+    assert r.status_code == 422, r.text
+    r = await client.get(f"{URL}/{target}", headers=h)
+    assert (r.json()["host"], r.json()["port"], r.json()["enabled"]) == (
+        "a.example.com",
+        8443,
+        True,
+    )
+
+
 @pytest.mark.parametrize(
     ("typed", "stored"),
     [

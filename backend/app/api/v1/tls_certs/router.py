@@ -110,6 +110,14 @@ class TLSCertTargetUpdate(BaseModel):
     interval_hours: int | None = Field(default=None, ge=1, le=168)
     enabled: bool | None = None
 
+    @field_validator("host", "port", "enabled", mode="before")
+    @classmethod
+    def _v_not_null(cls, v: Any) -> Any:
+        # Leaving a field out keeps it; none of these can be emptied.
+        if v is None:
+            raise ValueError("must not be null; leave the field out to keep it")
+        return v
+
     @field_validator("host")
     @classmethod
     def _v_host(cls, v: str | None) -> str | None:
