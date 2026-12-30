@@ -121,6 +121,7 @@ from app.services.upgrades.kubeapi_retry import (
     READ_RETRY_INTERVAL_S,
     _kubeapi_forbidden,
     _kubeapi_transient,
+    read_with_retry,
 )
 
 logger = structlog.get_logger(__name__)
@@ -788,8 +789,11 @@ async def _step_drain(
     )
     exclusion: dict[str, Any] = {}
     step.detail["lb_exclusion"] = exclusion
+    # The label has to outlast the loop, with the time it may wait for the API
+    # server (#7151).
+    longest_s = timeout_s + KUBEAPI_RETRY_BUDGET_S
     try:
-        exclusion.update(await lb_exclusion.withdraw(node_name, drain_timeout_s=timeout_s))
+        exclusion.update(await lb_exclusion.withdraw(node_name, drain_timeout_s=longest_s))
         return await _evict_node_pods(node_name, step, timeout_s=timeout_s)
     finally:
         # Unless nothing was written: a label that may have landed comes off
@@ -799,18 +803,56 @@ async def _step_drain(
 
 
 async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float) -> StepResult:
-    """``_step_drain``'s eviction loop, finishing ``step``."""
+    """``_step_drain``'s eviction loop, finishing ``step``.
+
+    #7151: a question for the node's pods that fails is asked again, by the rule
+    of the other reads of an upgrade (``read_with_retry``): one refused connection
+    used to end the step, and the run with it. The pods have ``timeout_s`` to
+    leave. Time spent waiting for the API server is not theirs: without it no pod
+    can be told to go, or be seen to have gone. That time has the limit of the
+    steps beside this one, ``KUBEAPI_RETRY_BUDGET_S``, once for the whole step. So
+    the step still ends, and it ends before the run's Lease runs out, which cannot
+    be renewed either while the API server is away.
+    """
     deadline = time.monotonic() + timeout_s
+    waited_s = 0.0
     evicted: list[str] = []
     blocked: list[dict[str, Any]] = []
     # The evictable pods the last poll still found on the node (#1804).
     remaining: list[str] = []
 
+    def _waited_since(asked_at: float) -> None:
+        nonlocal deadline, waited_s
+        took = min(time.monotonic() - asked_at, KUBEAPI_RETRY_BUDGET_S - waited_s)
+        waited_s += took
+        deadline += took
+        step.detail["kubeapi_waited_s"] = round(waited_s)
+
     while time.monotonic() < deadline:
+        asked_at = time.monotonic()
         try:
-            pods = k8s.list_pods_on_node(node_name)
+            pods = await read_with_retry(
+                lambda: k8s.list_pods_on_node(node_name),
+                what="pods_on_node",
+                budget_s=KUBEAPI_RETRY_BUDGET_S - waited_s,
+            )
         except k8s.KubeapiUnavailableError as exc:
-            return step.finish(False, error=f"list pods failed: {exc}")
+            _waited_since(asked_at)
+            error = f"list pods failed: {exc}"
+            if _kubeapi_transient(str(exc)):
+                error = (
+                    f"the API server did not say which pods are left on {node_name}, "
+                    f"asked again for {waited_s:.0f}s: {exc}"
+                )
+            return step.finish(
+                False,
+                error=error,
+                evicted_count=len(set(evicted)),
+                evicted=list(set(evicted)),
+                blocked=blocked,
+                remaining=remaining,
+            )
+        _waited_since(asked_at)
 
         # Filter to evictable pods.
         candidates: list[tuple[str, str]] = []  # [(name, namespace)]
@@ -866,6 +908,7 @@ async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float
         # next poll iteration.
         cycle_blocked: list[dict[str, Any]] = []
         for name, ns in candidates:
+            asked_at = time.monotonic()
             status, err = k8s.evict_pod(name, ns)
             if status in (200, 201, 404):
                 evicted.append(f"{ns}/{name}")
@@ -873,6 +916,8 @@ async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float
                 cycle_blocked.append({"pod": f"{ns}/{name}", "reason": "PDB", "error": err})
             else:
                 cycle_blocked.append({"pod": f"{ns}/{name}", "status": status, "error": err})
+                if _kubeapi_transient(err):  # nobody answered: up to 10 s for each pod
+                    _waited_since(asked_at)
         blocked = cycle_blocked
         remaining = sorted(f"{ns}/{name}" for name, ns in candidates)
         await asyncio.sleep(_POLL_INTERVAL_S)
@@ -881,11 +926,14 @@ async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float
     # cycle had refused. A node whose kubelet is down accepts every eviction
     # and removes nothing, so the old count read "0 pod(s) still present"
     # while all of them were.
-    refused = {b["pod"] for b in blocked}
-    not_removed = [p for p in remaining if p not in refused]
+    unanswered = {b["pod"] for b in blocked if _kubeapi_transient(b["error"])}
+    refused = {b["pod"] for b in blocked} - unanswered
+    not_removed = [p for p in remaining if p not in refused | unanswered]
     why: list[str] = []
     if refused:
         why.append(f"{len(refused)} eviction(s) refused")
+    if unanswered:
+        why.append(f"{len(unanswered)} eviction(s) not answered by the API server")
     if not_removed:
         why.append(
             f"{len(not_removed)} evicted but never removed from the node, "
