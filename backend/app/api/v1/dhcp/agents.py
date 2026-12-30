@@ -64,6 +64,7 @@ from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import effective_daemon_report, fresh_role_health
 from app.services.agents.daemon_state import apply_reported_daemon_state
 from app.services.agents.ingest_receipt import (
+    DHCP_LOG_STREAM,
     BatchId,
     IngestAck,
     batch_ingested,
@@ -3686,7 +3687,9 @@ async def agent_log_entries(
     from app.services.logs.kea_parser import parse_kea_line  # noqa: PLC0415
 
     server, _ = auth
-    if not await claim_batch(db, server_id=server.id, batch_id=body.batch_id, stream="dhcp.log"):
+    if not await claim_batch(
+        db, server_id=server.id, batch_id=body.batch_id, stream=DHCP_LOG_STREAM
+    ):
         return duplicate_response(inserted=0)
     capped = body.lines[:1000]
     dropped = max(0, len(body.lines) - len(capped))
