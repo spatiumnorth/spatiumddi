@@ -599,7 +599,8 @@ class _ReplaceHold:
     demote: the slot is abandoned). Module state, like ``_evicted_pending``:
     a supervisor restart mid-replace forgets it, and ``patch_cnpg_instances``'s
     own readiness guard covers the rest of the install window (the Cluster
-    is not whole until the replacement joins).
+    is not whole until the replacement joins) — except when what is left is one
+    node and one member, where no copy can be made and it scales down (#6269).
     """
 
     def __init__(self) -> None:
