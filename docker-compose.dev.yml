@@ -467,11 +467,11 @@ services:
       - NET_RAW
 
   # ── DHCP agent (secondary, HA peer) ───────────────────────────────────
-  # Only starts with `--profile dhcp-ha`. Pair dhcp-kea + dhcp-kea-2 in
-  # a DHCPFailoverChannel (Admin → Failover Channels) with per-peer URLs
-  # reachable on the spatiumddi bridge:
-  #   primary_peer_url:   http://dhcp-kea:8000/
-  #   secondary_peer_url: http://dhcp-kea-2:8000/
+  # Only starts with `--profile dhcp-ha`. To pair dhcp-kea + dhcp-kea-2,
+  # set the HA mode in their DHCP server group and the HA Peer URL on each
+  # server, using names reachable on the spatiumddi bridge:
+  #   dhcp-kea:   http://dhcp-kea:8000/
+  #   dhcp-kea-2: http://dhcp-kea-2:8000/
   dhcp-kea-2:
     profiles: ["dhcp-ha"]
     image: spatiumddi-dhcp-kea-2:dev

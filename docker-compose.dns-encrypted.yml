@@ -4,14 +4,21 @@
 # Overlay for operators who have turned DoT, DoH and/or DoQ on for a server
 # group under DNS → Server Groups → Options → Encrypted transports.
 #
-#   docker compose -f docker-compose.yml \
-#                  -f docker-compose.dns-encrypted.yml \
-#                  --profile dns-bind9 up -d
+# Set these in .env, so that every later command (an upgrade too)
+# uses this file:
 #
-# Substitute --profile dns-technitium or --profile dns-powerdns-with-dnsdist
-# for the other two paths. Only the service belonging to the profile you
-# start is affected; Compose ignores port entries for services that never
-# come up.
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.dns-encrypted.yml
+#   COMPOSE_PROFILES=dns-bind9
+#
+# then run `docker compose up -d`, without -f. Leave
+# docker-compose.override.yml out of the line if you have no such file:
+# Compose stops at a file that does not exist. Do not name the files with -f
+# instead: that counts for one command only, and leaves the override file out.
+#
+# Use dns-technitium or dns-powerdns-with-dnsdist for the other two paths
+# (keep any other profiles you already list). Only the service belonging to
+# the profile you start is affected; Compose ignores port entries for
+# services that never come up.
 #
 # Why an overlay rather than ports in the base file: Compose cannot publish
 # a port conditionally, so binding 853 / 443 unconditionally would break

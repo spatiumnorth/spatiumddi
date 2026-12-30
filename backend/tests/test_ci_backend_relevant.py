@@ -177,6 +177,12 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     ),
     # #3119 — every resource type the server checks must be offered by New Role.
     "test_grant_vocabulary_covers_routes_3119.py": ("frontend/src/lib/permissionVocabulary.ts"),
+    # #7191 / #7197 — the Docker socket lines and the Kea agents' environment.
+    "test_compose_files_7191.py": (
+        "docker-compose.yml",
+        "docker-compose.dev.yml",
+        "docker-compose.agent-dhcp.yml",
+    ),
     "test_e911_held.py": (
         "frontend/default.conf.template",
         "charts/spatiumddi/templates/frontend-tls-config.yaml",

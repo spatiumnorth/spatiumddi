@@ -64,6 +64,9 @@ services:
       DHCP_DISCOVER_WATCH_ENABLED: "${DHCP_DISCOVER_WATCH_ENABLED:-}"
       DHCP_FINGERPRINT_ENABLED: "${DHCP_FINGERPRINT_ENABLED:-}"
       DHCP_RA_SNIFFER_ENABLED: "${DHCP_RA_SNIFFER_ENABLED:-}"
+      # Router Advertisements (#524): 1 runs radvd, empty or 0 leaves it off.
+      # radvd also needs NET_ADMIN under cap_add and IPv6 forwarding.
+      RADVD_MANAGED: "${RADVD_MANAGED:-}"
 
       # ── TLS ───────────────────────────────────────────────────────
       # The control plane's certificate is verified (#1220). A cert from a
@@ -91,9 +94,15 @@ services:
       # so Kea can listen for L2 broadcasts directly. Host-port 6767
       # is lab-only.
       - "${DHCP_HOST_PORT:-6767}:67/udp"
-      # HA hook peer-to-peer HTTP. The partner peer calls this port
-      # for heartbeats + lease updates. Expose if the partner is on
-      # a different host.
+      # HA hook peer-to-peer HTTP, for heartbeats + lease updates. Kea opens
+      # this listener on the address in its own HA Peer URL, and the URL's
+      # one port serves both Kea and its partner, so the port has to be the
+      # same on both sides. A pair on two hosts needs one of:
+      #   * ``network_mode: host`` on both (remove ``networks:`` + ``ports:``),
+      #   * DHCP_HA_HOST_PORT=8000 on both, with names in the URLs
+      #     (http://<DHCP_HOSTNAME>:8000/) that the site's DNS resolves to
+      #     each host.
+      # The default 8001 does not work for two hosts.
       - "${DHCP_HA_HOST_PORT:-8001}:8000/tcp"
     # NET_BIND_SERVICE binds UDP/67; NET_RAW (#365) lets Kea use raw
     # AF_PACKET sockets — the default "direct" socket mode. For a
@@ -130,6 +139,9 @@ services:
       DHCP_DISCOVER_WATCH_ENABLED: "${DHCP_DISCOVER_WATCH_ENABLED:-}"
       DHCP_FINGERPRINT_ENABLED: "${DHCP_FINGERPRINT_ENABLED:-}"
       DHCP_RA_SNIFFER_ENABLED: "${DHCP_RA_SNIFFER_ENABLED:-}"
+      # Router Advertisements (#524): 1 runs radvd, empty or 0 leaves it off.
+      # radvd also needs NET_ADMIN under cap_add and IPv6 forwarding.
+      RADVD_MANAGED: "${RADVD_MANAGED:-}"
       TLS_CA_PATH: "${TLS_CA_PATH:-}"
       SPATIUM_INSECURE_SKIP_TLS_VERIFY: "${SPATIUM_INSECURE_SKIP_TLS_VERIFY:-0}"
     volumes:
