@@ -140,32 +140,16 @@ python3 scripts/seed_demo.py http://localhost:8000 admin <your-password>
 
 ## 4. Resetting the Admin Password (CLI)
 
-If the admin password is lost, reset it directly against the database inside the API container:
+If no superadmin can sign in (forgotten password, lost authenticator or a
+lock-out), follow
+[Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
+It writes a small script, `~/reset-login.py`, and runs it in the API container:
 
 ```bash
-docker compose exec -T api python - <<'EOF'
-from app.core.security import hash_password
-import asyncio
-from sqlalchemy import update
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(
-            update(User)
-            .where(User.username == "admin")
-            .values(
-                hashed_password=hash_password("NewPassword123!"),
-                force_password_change=True,
-            )
-        )
-        await db.commit()
-        print("Password reset OK")
-
-asyncio.run(reset())
-EOF
+docker compose exec -T api python - admin < ~/reset-login.py
 ```
+
+It sets a temporary password, removes the second factor and clears the lock-out.
 
 ---
 
