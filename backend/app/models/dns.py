@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    event,
     func,
 )
 from sqlalchemy import text as sa_text
@@ -2214,6 +2216,60 @@ DNSKEY_STATES: frozenset[str] = frozenset(
         "unknown",
     }
 )
+
+
+class DNSBlockListRevision(Base):
+    """A value that changes with every write to a block list entry or exception.
+
+    The DNS memory estimate keeps its entry counts under it (#7245), so a
+    minute in which no list changed reads no entry. Only the database writes
+    it, through the triggers below: an ORM flush, raw SQL, ``COPY``, a
+    cascade and a ``TRUNCATE`` all move it, so no writer can forget to. The
+    rows carry no meaning beyond the set of them being new after each commit.
+    """
+
+    __tablename__ = "dns_blocklist_revision"
+
+    revision: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=sa_text("gen_random_uuid()")
+    )
+
+
+# One row per writing transaction (the flag is local to it, and a rollback to a
+# savepoint takes it back with the row). Older rows are dropped unless another
+# transaction holds them, so concurrent writers never wait on each other.
+# ``public.`` because a restore's script runs with an empty ``search_path``.
+# The migration that installs these carries its own copy.
+BLOCKLIST_REVISION_FUNCTION = """
+CREATE OR REPLACE FUNCTION dns_blocklist_bump_revision() RETURNS trigger AS $$
+DECLARE
+    fresh uuid := gen_random_uuid();
+BEGIN
+    IF current_setting('spatium.blocklist_changed', true) = 'on' THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.dns_blocklist_revision (revision) VALUES (fresh);
+    DELETE FROM public.dns_blocklist_revision WHERE revision IN (
+        SELECT revision FROM public.dns_blocklist_revision
+        WHERE revision <> fresh FOR UPDATE SKIP LOCKED
+    );
+    PERFORM set_config('spatium.blocklist_changed', 'on', true);
+    RETURN NULL;
+END
+$$ LANGUAGE plpgsql
+"""
+
+for _table in (DNSBlockListEntry.__table__, DNSBlockListException.__table__):
+    event.listen(_table, "after_create", DDL(BLOCKLIST_REVISION_FUNCTION))
+    event.listen(
+        _table,
+        "after_create",
+        DDL(
+            f"CREATE TRIGGER {_table.name}_revision "
+            f"AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON {_table.name} "
+            "FOR EACH STATEMENT EXECUTE FUNCTION dns_blocklist_bump_revision()"
+        ),
+    )
 
 
 class DNSSECPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):

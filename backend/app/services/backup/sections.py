@@ -276,6 +276,9 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_group_assoc",
             "dns_blocklist_view_assoc",
+            # #7245 — moves on every entry / exception write; travels with
+            # the entries it vouches for.
+            "dns_blocklist_revision",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",
