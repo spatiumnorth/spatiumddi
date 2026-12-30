@@ -19,6 +19,7 @@ import ipaddress
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import structlog
 from sqlalchemy import or_, select
@@ -554,10 +555,27 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
 # #3790 — capability a Kea agent advertises when its image carries the
 # subnet_cmds + host_cmds hooks.
 INCREMENTAL_CAPABILITY = "kea-incremental-subnets"
+# #7209 — capability of an agent that never puts a peer's name in Kea's file,
+# so it can re-render while its partner's name is gone.
+HA_PEER_STAND_IN_CAPABILITY = "ha_peer_stand_in"
 # A partner that has not heartbeated this recently is treated as unreachable:
 # with no partner there is nothing to protect, and waiting on a set that can
 # never change would hold a subnet change back forever.
 PARTNER_REPORT_MAX_AGE = timedelta(minutes=2)
+
+
+def _survives_absent_partner(server: DHCPServer, failover: FailoverConfig) -> bool:
+    """Whether this member's Kea still loads a new render while its partner is
+    gone. An agent from before #7209 writes a peer's name into Kea's file when
+    DNS no longer has it, and Kea then refuses the whole configuration."""
+    if HA_PEER_STAND_IN_CAPABILITY in (server.agent_capabilities or []):
+        return True
+    for peer in failover.peers:
+        try:
+            ipaddress.ip_address(urlsplit(peer["url"]).hostname or "")
+        except ValueError:
+            return False
+    return True
 
 
 def _incremental_block(
@@ -570,10 +588,13 @@ def _incremental_block(
     * Standalone (no HA hook for this member): allowed once the agent advertises
       the capability.
     * ``hot-standby`` pair: allowed when both members advertise it and the
-      partner has reported its applied subnet ids recently. The ids ride in the
-      bundle so the agent applies the ordering rule: a member only carries
-      subnets its partner also has, or the partner rejects its lease updates
-      and both go to TERMINATED.
+      partner has reported its applied subnet ids. The ids ride in the bundle
+      so the agent applies the ordering rule: a member only carries subnets its
+      partner also has, or the partner rejects its lease updates and both go to
+      TERMINATED. A primary's list also holds the ids it reported itself, so it
+      never gives up a subnet it serves (#7221).
+    * The same pair with a partner that has not heartbeated for
+      ``PARTNER_REPORT_MAX_AGE``: the list is ``None``, no ordering (#7221).
     * Load-balancing, or an HA group of more than two: full reload.
     """
     if INCREMENTAL_CAPABILITY not in (server.agent_capabilities or []):
@@ -586,16 +607,21 @@ def _incremental_block(
     partner = next((s for s in participants if s.id != server.id), None)
     if partner is None or INCREMENTAL_CAPABILITY not in (partner.agent_capabilities or []):
         return None
-    reported = partner.applied_subnet_ids
-    seen = partner.last_health_check_at
-    if reported is None or seen is None or datetime.now(UTC) - seen > PARTNER_REPORT_MAX_AGE:
-        return None
     role = next(p["role"] for p in failover.peers if p["name"] == failover.this_server_name)
-    return {
-        "ok": True,
-        "role": "primary" if role == "primary" else "standby",
-        "partner_applied_subnet_ids": sorted(reported),
-    }
+    role = "primary" if role == "primary" else "standby"
+    # The agent's own heartbeat: ``last_health_check_at`` is stamped by the
+    # health sweep every minute, also for a server it cannot reach.
+    seen = partner.agent_last_seen
+    away = seen is None or datetime.now(UTC) - seen > PARTNER_REPORT_MAX_AGE
+    if away and _survives_absent_partner(server, failover):
+        return {"ok": True, "role": role, "partner_applied_subnet_ids": None}
+    reported = partner.applied_subnet_ids
+    if reported is None:
+        return None
+    ids = set(reported)
+    if role == "primary":
+        ids.update(server.applied_subnet_ids or [])
+    return {"ok": True, "role": role, "partner_applied_subnet_ids": sorted(ids)}
 
 
 def _build_pxe_match_expression(
