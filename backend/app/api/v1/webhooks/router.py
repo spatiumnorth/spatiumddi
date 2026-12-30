@@ -31,6 +31,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, select
@@ -53,6 +54,7 @@ from app.services.event_publisher import (
 from app.services.forward_secrets import url_display
 
 router = APIRouter(tags=["webhooks"])
+logger = structlog.get_logger(__name__)
 
 
 # ── Schemas ────────────────────────────────────────────────────────────────
@@ -344,6 +346,10 @@ async def create_subscription(
     plaintext = _apply_body(sub, body, creating=True)
     sub.id = sub.id or uuid.uuid4()
     db.add(sub)
+    # Flush before the try: a taken name raises its unique violation here, where
+    # the application's IntegrityError handler answers 409, instead of the
+    # driver's text becoming the response detail (#6979, as #2750).
+    await db.flush()
     _audit(
         db,
         user,
@@ -358,7 +364,8 @@ async def create_subscription(
         subscriptions_cache.invalidate()
     except Exception as exc:  # noqa: BLE001
         await db.rollback()
-        raise HTTPException(status_code=400, detail=f"create failed: {exc}") from exc
+        logger.warning("webhook_create_failed", error=str(exc))
+        raise HTTPException(status_code=400, detail="create failed") from exc
     await db.refresh(sub)
     return _to_response(sub, secret_plaintext=plaintext)
 
@@ -414,6 +421,7 @@ async def update_subscription(
     # The displayed URL drops the path, so flag a repoint within one host.
     new["url_changed"] = sub.url != old_url
     new["secret_rotated"] = body.secret is not None
+    await db.flush()  # a taken name is a 409, as on create (#6979)
     _audit(
         db,
         user,
@@ -429,7 +437,8 @@ async def update_subscription(
         subscriptions_cache.invalidate()
     except Exception as exc:  # noqa: BLE001
         await db.rollback()
-        raise HTTPException(status_code=400, detail=f"update failed: {exc}") from exc
+        logger.warning("webhook_update_failed", error=str(exc))
+        raise HTTPException(status_code=400, detail="update failed") from exc
     await db.refresh(sub)
     return _to_response(sub, secret_plaintext=plaintext)
 

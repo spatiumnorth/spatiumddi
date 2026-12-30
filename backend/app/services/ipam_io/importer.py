@@ -1175,10 +1175,15 @@ def _safe_canon(value: str) -> str:
 
 # Accept every status the exporter can emit so a subnet's own export
 # round-trips cleanly (#504): operator-settable + integration-owned (via
-# IP_STATUSES) plus the network/broadcast placeholders. Rows match on
-# (subnet, address), so re-importing an integration/placeholder row updates
-# the existing row rather than creating a bogus duplicate.
-_VALID_ADDRESS_STATUSES = IP_STATUSES | frozenset({"network", "broadcast"})
+# IP_STATUSES), what only a mirror writes (#6942) and the network/broadcast
+# placeholders. Rows match on (subnet, address), so re-importing an
+# integration/placeholder row updates the existing row rather than creating a
+# bogus duplicate.
+_VALID_ADDRESS_STATUSES = IP_STATUSES | MIRROR_STATUSES | frozenset({"network", "broadcast"})
+
+# Statuses the API never sets by hand (``unifi-client``, ``kubernetes-pod``):
+# the import takes them only on a row that already has them.
+_SYNC_ONLY_STATUSES = MIRROR_STATUSES - IP_STATUSES
 
 # Common MAC notations Postgres MACADDR accepts: 6 hex pairs (``:``/``-``/bare)
 # or 3 hex quads (Cisco ``aabb.ccdd.eeff``). Validate before flush so a
@@ -1255,6 +1260,26 @@ async def _leave_out_the_syncs_values(
             leave.add(key)
     left = {key: fields.pop(key) for key in leave}
     return any(str(value or "") != str(getattr(row, key) or "") for key, value in left.items())
+
+
+def _sync_only_refusal(
+    canonical: str, fields: dict[str, Any], existing: IPAddress | None
+) -> str | None:
+    """Why this row may not take a status only an integration's sync writes.
+
+    A row that already has it round-trips unchanged; on a reserved row
+    :func:`_leave_out_the_syncs_values` drops it. Anything else would make or
+    mark a row as the sync's (#6942).
+    """
+    ip_status = fields.get("status")
+    if ip_status not in _SYNC_ONLY_STATUSES:
+        return None
+    if existing is not None and (existing.status == ip_status or existing.static_assignment_id):
+        return None
+    return (
+        f"{canonical}: status {ip_status!r} is set by the integration's sync only; "
+        "clear the status cell to import this row"
+    )
 
 
 def _row_address_fields(
@@ -1605,6 +1630,12 @@ async def preview_address_import(
 
         row_hostname = fields.get("hostname") or ""
         existing_ip = existing.get(canonical)
+        sync_only = _sync_only_refusal(canonical, fields, existing_ip)
+        if sync_only is not None and (existing_ip is None or strategy == "overwrite"):
+            preview.errors.append(
+                DiffRow(kind="address", action="error", network=canonical, reason=sync_only)
+            )
+            continue
         if existing_ip is None:
             boundary = _boundary_host_refusal(subnet, canonical, fields)
             if boundary is not None:
@@ -1692,6 +1723,16 @@ def _boundary_host_refusal(subnet: Any, canonical: str, fields: dict[str, Any]) 
     if (fields.get("status") or "allocated") in ("network", "broadcast"):
         return None
     return boundary_address_refusal(subnet, canonical)
+
+
+def _audit_stored_status(entry: AuditLog, ip: Any, was: str | None) -> None:
+    """Make an import's audit row carry the status that was stored (#6696).
+
+    A refused or failed reservation settles the status after the row was built.
+    """
+    new_value = entry.new_value or {}
+    if new_value.get("status", was) != ip.status:
+        entry.new_value = {**new_value, "status": ip.status}
 
 
 def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -> None:
@@ -1909,6 +1950,10 @@ async def commit_address_import(
                 result_obj.skipped += 1
                 continue
             if strategy == "overwrite":
+                sync_only = _sync_only_refusal(canonical, fields, existing_ip)
+                if sync_only is not None:
+                    result_obj.errors.append(sync_only)
+                    continue
                 taken = await _other_tenant_name(db, subnet, fields, existing_ip, None)
                 if taken is not None:
                     result_obj.errors.append(f"{canonical}: {taken}")
@@ -2045,6 +2090,7 @@ async def commit_address_import(
                     await _restore_aliases_after_orphan(db, current_user, existing_ip, aliases_back)
                 published_as = existing_ip.status
                 await _sync_dhcp(existing_ip, canonical, old_snapshot, was)
+                _audit_stored_status(audit_rows[-1], existing_ip, old_snapshot["status"])
                 if (existing_ip.status == "orphan") != (published_as == "orphan"):
                     # A failed push put the old status back (#6177) after DNS
                     # was written for the new one.
@@ -2061,6 +2107,10 @@ async def commit_address_import(
             )
 
         # New row
+        sync_only = _sync_only_refusal(canonical, fields, None)
+        if sync_only is not None:
+            result_obj.errors.append(sync_only)
+            continue
         boundary = _boundary_host_refusal(subnet, canonical, fields)
         if boundary is not None:
             result_obj.errors.append(boundary)
@@ -2125,7 +2175,9 @@ async def commit_address_import(
                 # Don't fail the whole import — user can re-run DNS Sync after.
                 result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
         if ip_status == "static_dhcp" and (new_ip.mac_address or new_ip.duid):
+            entry = audit_rows[-1]
             await _sync_dhcp(new_ip, canonical)
+            _audit_stored_status(entry, new_ip, ip_status)
         result_obj.created += 1
 
     # #7: surface a permission-blocked batch distinctly. ``skipped_no_perm``

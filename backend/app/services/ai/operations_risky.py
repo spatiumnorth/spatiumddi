@@ -1516,9 +1516,12 @@ async def _preview_delete_scope(
     # Dynamic leases aren't in the soft-delete batch (they're server-owned), but
     # scope deletion now clears them too (#623) — surface the count so the
     # preview / approval doesn't under-report the blast radius.
+    # Per address: an HA pair reports each lease once per member (#6889).
     lease_count = (
         await db.execute(
-            select(func.count()).select_from(DHCPLease).where(DHCPLease.scope_id == scope.id)
+            select(func.count(func.distinct(DHCPLease.ip_address))).where(
+                DHCPLease.scope_id == scope.id
+            )
         )
     ).scalar_one()
     if lease_count:

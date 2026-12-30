@@ -7,8 +7,10 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from tests.test_windows_reservation_moved_6481 import MAC, _known_row, _row, _setup
 
 FIRST, SECOND = "10.20.0.61", "10.20.0.62"
@@ -46,6 +48,16 @@ async def test_the_second_row_for_one_device_is_not_static_dhcp(
     assert f"stored as {expected}" in warning
     assert (await _row(db_session, subnet.id, SECOND)).status == expected
     assert (await _row(db_session, subnet.id, FIRST)).status == "static_dhcp"
+    # #6696: the audit row carries the status that was stored.
+    row = await _row(db_session, subnet.id, SECOND)
+    (entry,) = (
+        await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.resource_type == "ip_address", AuditLog.resource_id == str(row.id)
+            )
+        )
+    ).scalars()
+    assert entry.new_value["status"] == expected
 
 
 @pytest.mark.asyncio

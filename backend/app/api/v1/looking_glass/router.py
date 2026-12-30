@@ -567,6 +567,7 @@ async def update_peer(peer_id: uuid.UUID, body: PeerUpdate, db: DB, user: Curren
             .where(BGPLGRoute.peer_id == p.id, BGPLGRoute.withdrawn_at.is_(None))
             .values(withdrawn_at=datetime.now(UTC))
         )
+        p.rpki_invalid_count = 0  # no active route left to count (#7020)
 
     audit_payload = body.model_dump(mode="json", exclude_unset=True, exclude={"md5_password"})
     _write_audit(
