@@ -791,8 +791,9 @@ the reference topologies are in
     other, and keep their data. That takes about four minutes on three nodes.
     For two of them some api pods cannot use Redis yet, and `/health/ready`
     names it. A copy of Redis that has the password already goes on following
-    a master that has none yet (#7110). Before 1.1.2 it could not, and a copy
-    could be left behind:
+    a master that has none yet, and gives the password to the Sentinels that
+    have none (#7110). Before 1.1.2 a copy could be left behind, or there were
+    two masters:
     [Troubleshooting](../TROUBLESHOOTING.md#a-copy-of-redis-follows-another-copy).
 
     Change the password, or take it away, at a quiet time (#7123). When you

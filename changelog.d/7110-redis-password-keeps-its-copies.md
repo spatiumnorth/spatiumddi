@@ -9,8 +9,10 @@
   one was away no other master could be chosen. Or the Sentinels chose
   a copy that had stood still, and what was written to Redis during the
   restart, background jobs for instance, was gone. There could also be
-  two masters. Now such a copy is let in, and goes on following the
-  master. This holds for the appliance, the Helm chart with
+  two masters, because a Sentinel without the password takes a master
+  that has it for gone. Now such a copy is let in and goes on following
+  the master, and it gives the password to the Sentinels that have none
+  yet. This holds for the appliance, the Helm chart with
   `redis.kind: sentinel`, and the manifest `k8s/ha/redis-sentinel.yaml`.
   If a copy was left behind on your cluster, the upgrade mends it
   (`docs/TROUBLESHOOTING.md`). It does not hold when a password is
