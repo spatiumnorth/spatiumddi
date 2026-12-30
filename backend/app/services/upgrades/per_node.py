@@ -674,8 +674,16 @@ async def _step_verify_primary_moved(
     )
     deadline = time.monotonic() + timeout_s
     last_primary: str | None = None
+    # Why the last poll learned nothing from the API server, if it did not.
+    unanswered: str | None = None
     while time.monotonic() < deadline:
-        status, body = k8s.get_cnpg_cluster(cluster_name, namespace=namespace)
+        try:
+            status, body = k8s.get_cnpg_cluster(cluster_name, namespace=namespace)
+            unanswered = None if status == 200 else f"kubeapi status {status}"
+        except k8s.KubeapiUnavailableError as exc:
+            # #7151: a refused connection or a timeout is another poll, as a 503
+            # is below. One of them used to crash the step, and end the run.
+            status, body, unanswered = 0, None, str(exc)
         if status == 404:
             # No CNPG Cluster — single-node docker-compose / plain
             # k8s shape. Nothing to switch over.
@@ -697,7 +705,10 @@ async def _step_verify_primary_moved(
         # switchover. A pod we cannot read proves nothing either way, so it
         # is another poll, never a pass.
         if current_primary:
-            pod_status, pod = k8s.get_pod(current_primary, namespace=namespace)
+            try:
+                pod_status, pod = k8s.get_pod(current_primary, namespace=namespace)
+            except k8s.KubeapiUnavailableError as exc:
+                pod_status, pod, unanswered = 0, None, str(exc)
             primary_node = (
                 ((pod or {}).get("spec") or {}).get("nodeName") if pod_status == 200 else None
             )
@@ -709,12 +720,10 @@ async def _step_verify_primary_moved(
                     instances=instances,
                 )
         await asyncio.sleep(_POLL_INTERVAL_S)
-    return step.finish(
-        False,
-        error=(
-            f"primary still on {node_name} after {timeout_s:.0f}s " f"(last seen: {last_primary})"
-        ),
-    )
+    error = f"primary still on {node_name} after {timeout_s:.0f}s (last seen: {last_primary})"
+    if unanswered:
+        error += f"; the last question to the API server failed: {unanswered}"
+    return step.finish(False, error=error)
 
 
 # ── Step 8b: move the Redis master off (#2815) ────────────────────────

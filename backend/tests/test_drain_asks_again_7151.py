@@ -3,7 +3,9 @@
 The drain asks for the pods on its node every 3 seconds, for up to 2 minutes.
 One question that failed ended the step, and the run with it: a refused
 connection, a timeout, the 503 of an API server that is not ready. The steps
-beside it (#2449) and the reads of a plan (#2767, #7149) ask again.
+beside it (#2449) and the reads of a plan (#2767, #7149) ask again. Two steps
+earlier, the wait for the database's primary had the same hole in part: a 503
+was another poll there, a refused connection a crash.
 
 * The drain asks again, by the rule that the other reads have.
 * The pods have their 2 minutes. Time in which the API server does not answer is
@@ -21,12 +23,21 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import socket
+import ssl
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
+from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from app.services.appliance import k8s
 from app.services.upgrades import alerts, kubeapi_retry, lb_exclusion, per_node
@@ -323,3 +334,131 @@ async def test_a_drain_that_is_stopped_while_it_waits_gives_the_node_back(
     with pytest.raises(asyncio.CancelledError):
         await per_node._step_drain("node-1")
     assert restored == ["node-1"]
+
+
+# ── the wait for the database's primary ──────────────────────────────
+
+_CLUSTER = {"spec": {"instances": 3}, "status": {"currentPrimary": "pg-2"}}
+
+
+def _primary(
+    monkeypatch: pytest.MonkeyPatch, api: _ApiServer, fails: Callable[[str, int], int | str | None]
+) -> list[str]:
+    """The primary runs on node-2 already. ``fails(question, n)`` is what is wrong
+    with the n-th question of its kind."""
+    asked: list[str] = []
+
+    def _request(method: str, path: str, **_kwargs: Any) -> tuple[int, bytes]:
+        question = "cluster" if "/clusters/" in path else "pod"
+        asked.append(question)
+        failure = fails(question, asked.count(question))
+        if isinstance(failure, str):
+            raise k8s.KubeapiUnavailableError(f"kubeapi {method} {path}: {failure}")
+        if failure is not None:
+            return failure, b"apiserver not ready"
+        body = _CLUSTER if question == "cluster" else {"spec": {"nodeName": "node-2"}}
+        return 200, json.dumps(body).encode()
+
+    monkeypatch.setattr(k8s, "_request", _request)
+    return asked
+
+
+@pytest.mark.parametrize("failure", [REFUSED, TIMED_OUT, NOT_READY, 403])
+@pytest.mark.parametrize("question", ["cluster", "pod"])
+async def test_the_wait_for_the_primary_gets_past_one_failed_question(
+    api: _ApiServer, monkeypatch: pytest.MonkeyPatch, question: str, failure: int | str
+) -> None:
+    _primary(monkeypatch, api, lambda q, n: failure if (q, n) == (question, 1) else None)
+    step = await per_node._step_verify_primary_moved("pg", "node-1", "spatium")
+    assert step.ok, step.error
+    assert step.detail["primary_node"] == "node-2"
+    assert api.pauses == [3.0]
+
+
+@pytest.mark.parametrize("failure", [REFUSED, NOT_READY])
+async def test_the_wait_for_the_primary_still_ends_and_says_what_failed(
+    api: _ApiServer, monkeypatch: pytest.MonkeyPatch, failure: int | str
+) -> None:
+    _primary(monkeypatch, api, lambda _q, _n: failure)
+    began = api.now
+    step = await per_node._step_verify_primary_moved("pg", "node-1", "spatium")
+    assert step.ok is False
+    assert api.now - began <= per_node.DEFAULT_SWITCHOVER_TIMEOUT_S + 3
+    assert step.error is not None and str(failure) in step.error
+
+
+# ── an answer that breaks off ────────────────────────────────────────
+
+
+@pytest.fixture
+def broken_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[bytes], None]]:
+    """An API server that ends in the middle of its answer: TLS on 127.0.0.1, asked
+    through the product's own ``_request``."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "kubernetes")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    pem = serialization.Encoding.PEM
+    (tmp_path / "ca.crt").write_bytes(cert.public_bytes(pem))
+    (tmp_path / "key").write_bytes(
+        key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "ca.crt", tmp_path / "key")
+    listener = socket.create_server(("127.0.0.1", 0))
+    config = k8s._Config(
+        host="127.0.0.1",
+        port=listener.getsockname()[1],
+        token="t",
+        ca_path=str(tmp_path / "ca.crt"),
+        namespace="spatium",
+    )
+    monkeypatch.setattr(k8s, "get_config", lambda: config)
+
+    def _answer(data: bytes) -> None:
+        def _serve() -> None:
+            connection, _ = listener.accept()
+            with context.wrap_socket(connection, server_side=True) as peer:
+                peer.recv(65536)
+                peer.sendall(data)
+
+        threading.Thread(target=_serve, daemon=True).start()
+
+    yield _answer
+    listener.close()
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        b'HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{"items": [',
+        b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n{"items": [',
+        b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"items": [',
+        b"HTTP/1.1 2",
+    ],
+    ids=["length", "chunked", "until-close", "status-line"],
+)
+def test_an_answer_that_breaks_off_is_an_api_server_that_does_not_answer(
+    broken_off: Callable[[bytes], None], said: bytes
+) -> None:
+    # An API server that ends while it answers. This left the helpers as an
+    # exception that no caller of theirs expects, and crashed the step.
+    broken_off(said)
+    with pytest.raises(k8s.KubeapiUnavailableError) as told:
+        k8s.list_pods_on_node("node-1")
+    assert kubeapi_retry._kubeapi_transient(str(told.value))

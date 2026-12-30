@@ -7,4 +7,6 @@
   until somebody started it again. The drain now asks again, for up to
   five minutes, as the steps beside it do. That time is not taken from
   the two minutes the pods have to leave. When the API server stays away,
-  the error says so and does not blame the pods.
+  the error says so and does not blame the pods. The wait for the
+  database's primary, just before, no longer ends at a refused connection
+  either.

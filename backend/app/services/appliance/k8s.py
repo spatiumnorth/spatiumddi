@@ -182,7 +182,9 @@ def _request(
             # Caller owns the conn — return both so they can close.
             return resp.status, resp
         return resp.status, resp.read()
-    except (OSError, TimeoutError, ssl.SSLError) as exc:
+    except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException) as exc:
+        # HTTPException: the answer broke off, as when the API server ends in the
+        # middle of it (#7151). Unlike a refused connection it is no OSError.
         raise KubeapiUnavailableError(f"kubeapi {method} {path}: {exc}") from exc
     finally:
         if not stream:
