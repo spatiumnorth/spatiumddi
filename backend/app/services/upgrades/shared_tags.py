@@ -104,6 +104,7 @@ from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.system_upgrade import SystemUpgradeRun
 from app.services.appliance import k8s
 from app.services.appliance.ownership import k8s_node_name
+from app.services.upgrades import kubeapi_retry
 
 logger = structlog.get_logger(__name__)
 
@@ -146,7 +147,8 @@ class StepOutcome:
     ``retryable``: the step failed at the kubeapi in a way a later try can
     get past, a request unanswered or refused for now (:func:`_transient`).
     Every step is idempotent, so the drive tries it again rather than end
-    the run on an apiserver that is restarting."""
+    the run on an apiserver that is restarting. ``forbidden``: the answer was
+    a 403, which the drive tries again only so often (#7149)."""
 
     ok: bool
     mode: str = "skipped"
@@ -154,30 +156,37 @@ class StepOutcome:
     detail: dict[str, Any] = field(default_factory=dict)
     retryable: bool = False
 
+    @property
+    def forbidden(self) -> bool:
+        return not self.ok and _status(self.error) == 403
 
-# Statuses the kubeapi answers a request it may take on a later try with:
-# timeout, conflict (a write that raced another one), throttling. Every 5xx
-# is one too: k3s answers 503 "apiserver not ready" while it restarts.
-_TRANSIENT_STATUSES = frozenset({408, 409, 429})
+
 _STATUS_RE = re.compile(r"\bstatus (\d{3})\b")
+
+
+def _status(error: str | None) -> int | None:
+    """The status the k8s helpers put in their error text, None without one."""
+    match = _STATUS_RE.search(error or "")
+    return int(match.group(1)) if match else None
 
 
 def _transient(error: str | None) -> bool:
     """Whether a pin step's ``error`` is the kubeapi's not answering or
     refusing for now (#2028), which the drive tries again, rather than an
-    answer no later try changes: a 403 (RBAC), a 422 (an invalid object), a
-    missing ServiceAccount. Those fail the run at once, as before, so a real
-    fault is never hidden behind five minutes of retries.
+    answer no later try changes: a 422 (an invalid object), a missing
+    ServiceAccount. Those fail the run at once, as before, so a real fault is
+    never hidden behind five minutes of retries. A 403 may be either: an API
+    server that has just started gives one until it has its access rules. So it
+    is tried again, but only ``kubeapi_retry.FORBIDDEN_RETRIES`` times (#7149).
 
-    Reads the status the k8s helpers put in their error text; an error with
-    no status is a request that went unanswered."""
+    An error with no status is a request that went unanswered. Which statuses
+    are for now is ``kubeapi_retry``'s rule. Its reader of the error text is not
+    used here: it wants one that begins with "kubeapi ", as a node's step may
+    fail for any reason, and these name the chart or the list first."""
     if not error or "ServiceAccount not mounted" in error:
         return False
-    match = _STATUS_RE.search(error)
-    if match is None:
-        return True
-    status = int(match.group(1))
-    return status >= 500 or status in _TRANSIENT_STATUSES
+    status = _status(error)
+    return status in (None, 403) or kubeapi_retry._status_transient(status)  # noqa: SLF001
 
 
 def _now_iso() -> str:
