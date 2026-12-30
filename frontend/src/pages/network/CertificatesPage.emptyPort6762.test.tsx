@@ -2,7 +2,8 @@
  * @vitest-environment jsdom
  *
  * An emptied Port box is refused, as an emptied Host is, and never saved as
- * 443 (#6762).
+ * 443 (#6762). A target that an edit moved is checked at once, as a new one
+ * is, so the list does not stay on "unknown".
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -15,7 +16,12 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
-const h = vi.hoisted(() => ({ update: vi.fn() }));
+const h = vi.hoisted(() => ({
+  update: vi.fn(),
+  probe: vi.fn(),
+  list: vi.fn(),
+  saved: {} as Record<string, unknown>,
+}));
 
 const ROW: Record<string, unknown> = {
   id: "r1",
@@ -46,15 +52,23 @@ vi.mock("@/lib/api", async () => {
                 : name === "authApi" && method === "myPermissions"
                   ? async () => ({ is_superadmin: true, grants: [] })
                   : name === "tlsCertsApi" && method === "list"
-                    ? async () => ({ items: [ROW], total: 1 })
+                    ? async () => {
+                        h.list();
+                        return { items: [ROW], total: 1 };
+                      }
                     : name === "tlsCertsApi" && method === "get"
                       ? async () => ROW
                       : name === "tlsCertsApi" && method === "update"
                         ? async (...a: unknown[]) => {
                             h.update(...a);
-                            return ROW;
+                            return { ...ROW, ...h.saved };
                           }
-                        : pending,
+                        : name === "tlsCertsApi" && method === "probeNow"
+                          ? async (...a: unknown[]) => {
+                              h.probe(...a);
+                              return ROW;
+                            }
+                          : pending,
           },
         ),
       ]),
@@ -69,6 +83,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 const { CertificatesPage } = await import("./CertificatesPage");
 
 afterEach(() => {
+  h.saved = {};
   cleanup();
   vi.clearAllMocks();
 });
@@ -103,5 +118,18 @@ describe("certificate target port", () => {
     await waitFor(() =>
       expect(h.update).toHaveBeenCalledWith("r1", { port: 9443 }),
     );
+  });
+
+  it("checks a moved target at once and reads the list again", async () => {
+    await editPort("9443");
+    await waitFor(() => expect(h.probe).toHaveBeenCalledWith("r1"));
+    await waitFor(() => expect(h.list.mock.calls.length).toBeGreaterThan(2));
+  });
+
+  it("leaves a target alone whose certificate still stands", async () => {
+    h.saved = { state: "ok" };
+    await editPort("9443");
+    await waitFor(() => expect(h.list.mock.calls.length).toBeGreaterThan(1));
+    expect(h.probe).not.toHaveBeenCalled();
   });
 });

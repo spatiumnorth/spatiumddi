@@ -576,6 +576,12 @@ async def probe_now(target_id: uuid.UUID, db: DB, user: CurrentUser) -> TLSCertT
     if row is None:
         raise HTTPException(status_code=404, detail="target not found")
     result = await probe_one(db, row, default_interval_hours=await _interval(db))
+    if result.discarded:
+        # Moved while it was checked: the fresh row says so. Deleted: there is
+        # no row to return.
+        still_there = await db.scalar(select(TLSCertTarget.id).where(TLSCertTarget.id == target_id))
+        if still_there is None:
+            raise HTTPException(status_code=404, detail="target not found")
     write_audit(
         db,
         user=user,

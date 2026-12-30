@@ -270,11 +270,14 @@ function CertTargetEditorModal({
     onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["tls-certs"] });
       onClose();
-      // A freshly-added target probes immediately so the row shows a real
-      // state within seconds instead of sitting at "unknown" until the next
-      // sweep. Detached — the modal closes right away; the synchronous probe
-      // refreshes the list when it lands (~a few seconds).
-      if (!existing && saved?.id) {
+      // A freshly-added target, or one that was moved to another endpoint,
+      // probes immediately so the row shows a real state within seconds
+      // instead of sitting at "unknown" until the next sweep. Detached — the
+      // modal closes right away; the synchronous probe refreshes the list
+      // when it lands (~a few seconds).
+      const moved =
+        saved !== existing && saved?.enabled && saved.state === "unknown";
+      if (saved?.id && (!existing || moved)) {
         tlsCertsApi
           .probeNow(saved.id)
           .catch(() => {})

@@ -23,9 +23,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from httpx import AsyncClient
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
+from app.config import settings
 from app.core.security import create_access_token, hash_password
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.auth import User
@@ -485,6 +487,29 @@ async def test_a_host_changed_while_it_is_checked_keeps_nothing_of_the_old_one(
     assert (row.host, row.state, row.fingerprint_sha256) == ("new.example.com", "unknown", None)
     assert row.next_check_at is None
     assert (await db_session.scalars(select(TLSCertProbe))).all() == []
+
+
+async def test_probe_now_of_a_target_deleted_meanwhile_is_a_404(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch
+):
+    h = await _auth(db_session)
+    row = TLSCertTarget(host="gone.example.com", port=443)
+    db_session.add(row)
+    await db_session.commit()
+    target_id = row.id
+
+    async def _deleted_meanwhile(db: AsyncSession, target: TLSCertTarget, **kw: Any):
+        engine = create_async_engine(settings.database_url, poolclass=NullPool)
+        async with engine.begin() as other:
+            await other.execute(delete(TLSCertTarget).where(TLSCertTarget.id == target_id))
+        await engine.dispose()
+        return await real(db, target, **kw)
+
+    real = tls_router.probe_one
+    monkeypatch.setattr(tls_router, "probe_one", _deleted_meanwhile)
+    monkeypatch.setattr(probe_mod, "fetch_endpoint", lambda *_a, **_k: _outcome("X"))
+    r = await client.post(f"{URL}/{target_id}/probe", headers=h)
+    assert (r.status_code, r.json()["detail"]) == (404, "target not found")
 
 
 # ── #6761 ────────────────────────────────────────────────────────────
