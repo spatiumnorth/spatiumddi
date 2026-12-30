@@ -87,6 +87,23 @@ def _zone_label(zone_name: str) -> str:
     return normalize_fqdn(zone_name).rstrip(".")
 
 
+def _alias_target(record_set: Any) -> str | None:
+    """The Azure resource an alias record set points at, else None.
+
+    Azure sends ``targetResource: {}`` on ordinary sets, so only an id counts.
+    """
+    target = getattr(getattr(record_set, "target_resource", None), "id", None)
+    return target if isinstance(target, str) and target else None
+
+
+def _alias_refusal(zone_label: str, relative: str, rtype: str) -> CloudDNSError:
+    fqdn = zone_label if relative == "@" else f"{relative}.{zone_label}"
+    return CloudDNSError(
+        f"{fqdn} {rtype} is an alias of an Azure resource, which SpatiumDDI does not "
+        "replace, so this record was not published. Change it in the Azure portal."
+    )
+
+
 def _relative_name(name: str) -> str:
     """Azure uses ``"@"`` for the apex, same as us — pass through."""
     n = (name or "").strip()
@@ -381,11 +398,29 @@ class AzureDNSDriver(CloudDNSDriverBase):
         else:
             params = self._build_record_set_params(change.record)
 
+        await self._put_unless_alias(client, rg, zone_label, relative, rtype, params)
+
+    async def _put_unless_alias(
+        self,
+        client: Any,
+        rg: str,
+        zone_label: str,
+        relative: str,
+        rtype: str,
+        params: dict[str, Any],
+    ) -> None:
+        """Write a whole record set, unless it is an alias (#7079)."""
+
         def _put() -> None:
+            existing = self._get_record_set(client, rg, zone_label, relative, rtype)
+            if _alias_target(existing):
+                raise _alias_refusal(zone_label, relative, rtype)
             client.record_sets.create_or_update(rg, zone_label, relative, rtype, params)
 
         try:
             await asyncio.to_thread(_put)
+        except CloudDNSError:
+            raise
         except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
             raise self._wrap_errors(exc) from exc
 
@@ -410,20 +445,17 @@ class AzureDNSDriver(CloudDNSDriverBase):
         # set to merge into, so use the plain replace path.
         if rtype not in _RECORD_TYPE_TO_AZURE_ATTR:
             params = self._build_record_set_params(record)
-
-            def _put() -> None:
-                client.record_sets.create_or_update(rg, zone_label, relative, rtype, params)
-
-            try:
-                await asyncio.to_thread(_put)
-            except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
-                raise self._wrap_errors(exc) from exc
+            await self._put_unless_alias(client, rg, zone_label, relative, rtype, params)
             return
 
         new_entry = self._build_record_entry(record)
 
         def _merge_and_put() -> None:
             existing = self._get_record_set(client, rg, zone_label, relative, rtype)
+            # An alias set has no entries, only a target: it would read as
+            # empty and the write would replace it (#7079).
+            if _alias_target(existing):
+                raise _alias_refusal(zone_label, relative, rtype)
             entries = [] if existing is None else self._existing_entries(existing, rtype)
             # Dedupe: if this value is already in the set, it's a no-op.
             new_key = self._entry_key(rtype, new_entry)
@@ -447,6 +479,8 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
         try:
             await asyncio.to_thread(_merge_and_put)
+        except CloudDNSError:
+            raise
         except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
             raise self._wrap_errors(exc) from exc
 
@@ -470,6 +504,10 @@ class AzureDNSDriver(CloudDNSDriverBase):
             existing = self._get_record_set(client, rg, zone_label, relative, rtype)
             if existing is None:
                 # RRset already absent — idempotent no-op.
+                return
+            if _alias_target(existing):
+                # Nothing of ours is in an alias set, and it is not ours to
+                # delete (a CNAME row whose add was refused).
                 return
 
             # CNAME / unlistable types: deleting the value deletes the set.
