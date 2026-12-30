@@ -17,7 +17,7 @@ queue and sent by the retry sweep once the server is on again, or resumed:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -88,6 +88,26 @@ async def queue_zone_create(db: AsyncSession, zone: DNSZone, servers: Sequence[D
     record_ops.note_zone_provision(db, zone.id)
 
 
+async def never_created_on(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
+    """Servers whose create of ``zone`` was held back and never succeeded. A
+    zone of this name there is not SpatiumDDI's, so a delete leaves it."""
+    created = set(zone.agentless_created_server_ids or [])
+    return {sid for sid in await creates_owed(db, zone.id) if str(sid) not in created}
+
+
+async def forget_zone_creates(
+    db: AsyncSession, zone: DNSZone, server_ids: Collection[uuid.UUID]
+) -> None:
+    """Drop the ``zone_create`` ops of a zone that is being deleted there."""
+    await db.execute(
+        delete(DNSRecordOp).where(
+            DNSRecordOp.op == ZONE_CREATE,
+            DNSRecordOp.zone_id == zone.id,
+            DNSRecordOp.server_id.in_(list(server_ids)),
+        )
+    )
+
+
 async def queue_zone_delete(
     db: AsyncSession,
     zone: DNSZone,
@@ -152,9 +172,25 @@ async def creates_owed(s: AsyncSession, zone_id: uuid.UUID) -> set[uuid.UUID]:
 async def settle_zone_creates(
     s: AsyncSession, zone_id: uuid.UUID, outcomes: dict[uuid.UUID, str | None]
 ) -> None:
-    """Record on the ``zone_create`` ops what the create pass found."""
+    """Record on the ``zone_create`` ops what the create pass found.
+
+    Where the zone is there now, the record changes that used up their attempts
+    because it was not are queued again."""
     now = datetime.now(UTC)
     for server_id, error in outcomes.items():
+        if error is None:
+            await s.execute(
+                update(DNSRecordOp)
+                .where(
+                    DNSRecordOp.zone_id == zone_id,
+                    DNSRecordOp.server_id == server_id,
+                    DNSRecordOp.state == "failed",
+                    DNSRecordOp.op.not_in(ZONE_OPS),
+                    DNSRecordOp.last_error.like("zone % could not be created at the provider:%"),
+                )
+                .values(state="pending", attempts=0, next_attempt_at=None, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
         values: dict[str, Any] = {"last_error": error, "updated_at": now}
         if error is None:
             values.update(state="applied", applied_at=now)
@@ -269,6 +305,19 @@ async def delete_old_zone_first(
     earlier zone of this name, so the new one does not inherit its records.
     Returns why the create has to wait, or None."""
     async with AsyncSession(bind, expire_on_commit=False) as s:
+        sending = await s.execute(
+            select(DNSRecordOp.id)
+            .where(
+                DNSRecordOp.op == ZONE_DELETE,
+                DNSRecordOp.server_id == server_id,
+                DNSRecordOp.zone_name == zone_name,
+                DNSRecordOp.state == "in_flight",
+            )
+            .limit(1)
+        )
+        if sending.first() is not None:
+            # Another worker has it on the wire: a create now could be undone.
+            return "the earlier zone of this name is being deleted"
         ids = list(
             (
                 await s.execute(

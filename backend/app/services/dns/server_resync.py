@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers.dns import is_agentless
 from app.models.dns import DNSIngestSnapshot, DNSServer, DNSZone
 from app.services.dns.agent_config import retire_queued_ops
+from app.services.lock_order import lock_zone_rows
 
 # Drivers whose agent runs the ingest read-back (``agent/dns`` supervisor:
 # BIND9 via loopback AXFR, PowerDNS via its REST API). Technitium has none.
@@ -105,15 +106,27 @@ async def resync_after_reenable(db: AsyncSession, server: DNSServer) -> int:
     and nothing is sent in this request. Its outstanding zones are made due
     now, ahead of the changes waiting in them (#7084)."""
     if is_agentless(server.driver):
-        await db.execute(
-            update(DNSZone)
-            .where(
-                DNSZone.group_id == server.group_id,
-                DNSZone.agentless_create_due_at.is_not(None),
+        owed = list(
+            (
+                await db.execute(
+                    select(DNSZone.id).where(
+                        DNSZone.group_id == server.group_id,
+                        DNSZone.agentless_create_due_at.is_not(None),
+                    )
+                )
             )
-            .values(agentless_create_due_at=datetime.now(UTC))
-            .execution_options(synchronize_session=False)
+            .scalars()
+            .all()
         )
+        if owed:
+            # In id order, as every writer of several zone rows takes them.
+            await lock_zone_rows(db, owed)
+            await db.execute(
+                update(DNSZone)
+                .where(DNSZone.id.in_(owed))
+                .values(agentless_create_due_at=datetime.now(UTC))
+                .execution_options(synchronize_session=False)
+            )
         return 0
     retired = await retire_queued_ops(db, server)
     has_dynamic = (

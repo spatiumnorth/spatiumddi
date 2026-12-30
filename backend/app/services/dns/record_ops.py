@@ -1617,7 +1617,6 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
     if outcomes or done:
         reported["agentless_create_error"] = failures or (None if done or not outcomes else "")
     async with AsyncSession(bind) as s:
-        await agentless_held.settle_zone_creates(s, zone_id, outcomes)
         await s.execute(
             update(DNSZone)
             .where(
@@ -1648,6 +1647,8 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                 row.agentless_created_server_ids = sorted(
                     set(row.agentless_created_server_ids or []) | set(created)
                 )
+        # After the zone row: a zone delete locks that before the zone's ops.
+        await agentless_held.settle_zone_creates(s, zone_id, outcomes)
         await s.commit()
     return outcomes
 
@@ -1684,6 +1685,9 @@ async def note_zones_seen_at_provider(
             zone.agentless_created_server_ids = sorted(
                 set(zone.agentless_created_server_ids or []) | {str(server.id)}
             )
+        # The zone is taken as there: nothing is owed to this server, and a
+        # later delete must not read the create as never done.
+        await agentless_held.settle_zone_creates(db, zone.id, {server.id: None})
         if clears:
             zone.agentless_create_due_at = None
             zone.agentless_create_error = None

@@ -8,8 +8,9 @@
   answer's `provider_warning`, and sent by the retry pass once the server
   is on. Several changes of one name are sent as one. A zone made
   meanwhile is created with its records, unless the provider already
-  holds a zone of that name; a zone deleted for good meanwhile is deleted
-  there if SpatiumDDI had put it there. Changes dropped by an older
+  holds a zone of that name, which is then left alone, also when the new
+  zone is deleted again; a zone deleted for good meanwhile is deleted at
+  the server once it is on. Changes dropped by an older
   version before the upgrade cannot be recovered: compare them with the
   zone's *Drift* tab. ACME DNS-01 requests against such a server now time
-  out instead of reporting success.
+  out instead of reporting success, the retries included.

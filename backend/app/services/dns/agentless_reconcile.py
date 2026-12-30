@@ -37,6 +37,8 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.drivers.dns._caa import caa_key
+from app.drivers.dns._txt import txt_strings
 from app.drivers.dns.base import RecordChange, RecordData
 from app.drivers.dns.windows import _PS_VALUE_PROP
 from app.models.dns import DNSRecord, DNSRecordOp, DNSServer, DNSZone
@@ -108,6 +110,23 @@ def _loose(rtype: str, member: dict[str, Any]) -> tuple[Any, ...]:
     elif rtype != "TXT":
         value = value.lower().rstrip(".")
     return (value, member.get("priority"), member.get("weight"), member.get("port"))
+
+
+def _address(driver: str, rtype: str, member: dict[str, Any]) -> tuple[Any, ...]:
+    """What a server's removal of ``member`` can match. Coarser than the value:
+    Windows matches an MX by its host alone, DigitalOcean, Linode and Vultr an
+    SRV without its weight and port, and quoted and unquoted text are one TXT
+    or CAA record."""
+    value, priority, weight, port = _loose(rtype, member)
+    if rtype == "TXT":
+        return (tuple(txt_strings(value)), priority)
+    if rtype == "CAA":
+        return (caa_key(value), priority)
+    if driver == "windows_dns":
+        return (value,)
+    if driver in _UPSERT_BY_VALUE:
+        return (value, priority)
+    return (value, priority, weight, port)
 
 
 def _values_of(rtype: str, op: str, record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -187,16 +206,25 @@ def _changes(
     # A removal names one value, so one added at the server by hand is left.
     # Windows reads a delete without a set as "everything at the name" for the
     # types it cannot match by value; those get the set to keep.
-    if whole and server.driver == "windows_dns" and rtype not in _PS_VALUE_PROP:
-        deletes = [change("delete", m, rrset=rrset) for m in stale]
-    else:
-        deletes = [change("delete", m, rrset_action="delete_value") for m in stale]
+    keep_set = whole and server.driver == "windows_dns" and rtype not in _PS_VALUE_PROP
+
+    def removal(member: dict[str, Any]) -> RecordChange:
+        if keep_set:
+            return change("delete", member, rrset=rrset)
+        return change("delete", member, rrset_action="delete_value")
+
+    # A removal that the server would also match against a value being written
+    # goes first: sent after the write, it would take the new record with it.
+    written = {_address(server.driver, rtype, m) for m in desired}
+    hits = [m for m in stale if _address(server.driver, rtype, m) in written]
+    first = [removal(m) for m in hits]
+    deletes = [removal(m) for m in stale if m not in hits]
     if not desired:
-        return deletes
+        return [*first, *deletes]
     single = rtype in _SINGLE_VALUED
     if server.driver in _UPSERT_BY_VALUE:
         writes = [change("update", m, rrset=rrset if whole else None) for m in desired]
-        return [*deletes, *writes] if single else [*writes, *deletes]
+        return [*first, *deletes, *writes] if single else [*first, *writes, *deletes]
     if replace or single:
         return [change("update", desired[0], rrset=rrset)]
     if whole:
@@ -206,7 +234,7 @@ def _changes(
         # of a value it has; its per-value update does not.
         verb = "update" if server.driver == "cloudflare" else "create"
         writes = [change(verb, m, rrset_action="add") for m in desired]
-    return [*writes, *deletes]
+    return [*first, *writes, *deletes]
 
 
 async def _zones_by_name(

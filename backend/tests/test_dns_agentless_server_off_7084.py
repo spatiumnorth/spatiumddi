@@ -9,6 +9,7 @@ API, as they do for an operator.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from app.drivers.dns.technitium_api import TechnitiumAPIDriver
 from app.drivers.dns.windows import WindowsDNSDriver
 from app.models.auth import User
 from app.models.dns import DNSRecordOp, DNSZone
+from app.services import acme as acme_svc
 from app.services.dns.agentless_held import zones_owed_a_delete
 from tests.test_dns_agentless_delayed_change_7083 import (
     DRIVERS,
@@ -406,3 +408,99 @@ async def test_a_zone_in_the_trash_is_left_as_at_a_server_that_is_on(
         await op.site.db.execute(select(DNSRecordOp.op).where(DNSRecordOp.op == "zone_delete"))
     ).all()
     assert ops == []
+
+
+# ── A zone that was refused is not SpatiumDDI's to delete ───────────────
+
+
+async def _refused_zone(op: Operator, provider: Zone) -> None:
+    """A zone made while off, of which the provider has one already."""
+    await _no_zone_yet(op.site)
+    provider.add("handmade", "A", "192.0.2.99")
+    await op.enabled(False)
+    await op.make_zone()
+    await op.enabled(True)
+    await op.site.sweep()
+
+
+async def test_deleting_a_refused_zone_leaves_the_one_at_the_server(
+    rig: tuple[Operator, Zone],
+) -> None:
+    op, provider = rig
+    await _refused_zone(op, provider)
+
+    await op.delete_zone()
+    await op.site.sweep()
+
+    assert provider.exists and provider.at("handmade") == ["192.0.2.99"]
+    assert await _zone_ops(op.site) == []
+
+
+async def test_records_refused_with_their_zone_are_sent_once_it_is_made(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    await _no_zone_yet(op.site)
+    provider.add("handmade", "A", "192.0.2.99")
+    await op.enabled(False)
+    await op.make_zone()
+    await op.add("www", "192.0.2.10")
+    await op.enabled(True)
+    await op.site.sweep(passes=10)
+    assert ("create", "failed") in await _op_states(op.site)
+
+    # The operator removes the zone that was in the way.
+    provider.exists, provider.rows = False, []
+    await op.site.sweep()
+
+    assert provider.at("www") == ["192.0.2.10"]
+    assert ("create", "applied") in await _op_states(op.site)
+
+
+async def test_a_new_zone_waits_for_the_delete_of_the_old_one_on_the_wire(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    await op.enabled(False)
+    await op.delete_zone()
+    await op.make_zone()
+    delete = next(o for o in await op.site.ops() if o.op == "zone_delete")
+    delete.state = "in_flight"
+    delete.next_attempt_at = datetime.now(UTC) + timedelta(hours=5)
+    await op.site.db.commit()
+    await op.enabled(True)
+    provider.writes = 0
+
+    await op.site.sweep(passes=1)
+
+    assert provider.writes == 0
+
+
+# ── ACME DNS-01 ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("how", ["off", "paused"])
+async def test_an_acme_retry_does_not_report_a_held_record_as_live(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    async def short(*_a: Any, **_kw: Any) -> float:
+        return 1.0
+
+    monkeypatch.setattr(acme_svc, "apply_timeout_for", short)
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    registered = await client.post(
+        "/api/v1/acme/register", json={"zone_id": op.zone_id}, headers=op.headers
+    )
+    assert registered.status_code == 201, registered.text
+    account = registered.json()
+    auth = {"X-Api-User": account["username"], "X-Api-Key": account["password"]}
+    body = {"subdomain": account["subdomain"], "txt": "t" * 43}
+    if how == "off":
+        await op.enabled(False)
+    else:
+        await op.call("POST", f"/servers/{op.site.server.id}/pause", 200, json={})
+
+    for _attempt in range(2):
+        resp = await client.post("/api/v1/acme/update", json=body, headers=auth)
+        assert resp.status_code == 504, resp.text
+    assert provider.at(account["subdomain"], "TXT") == []

@@ -45,6 +45,7 @@ from app.services.dns.record_ops import (
 )
 
 ZONE = "example.test."
+_NUMBERS = ("priority", "weight", "port")
 
 
 # ── In-memory providers ─────────────────────────────────────────────────
@@ -106,6 +107,7 @@ class _DigitalOcean(_Client):
                 "type": r["type"],
                 "data": r["value"],
                 "ttl": r["ttl"],
+                **{f: r.get(f) for f in _NUMBERS},
             }
             for r in self.zone.rows
         ]
@@ -115,6 +117,7 @@ class _DigitalOcean(_Client):
         self.zone.check()
         self.zone.writes += 1
         self.zone.add(json["name"], json["type"], json["data"], json.get("ttl"))
+        self.zone.rows[-1].update({f: json.get(f) for f in _NUMBERS})
         return _Reply({"domain_record": {"id": 0}}, 201)
 
     async def put(self, path: str, json: Any = None) -> _Reply:
@@ -123,6 +126,7 @@ class _DigitalOcean(_Client):
         rid = int(path.rsplit("/", 1)[1])
         row = next(r for r in self.zone.rows if r["id"] == rid)
         row.update(value=json["data"], ttl=json.get("ttl"))
+        row.update({f: json.get(f) for f in _NUMBERS})
         return _Reply({})
 
     async def delete(self, path: str, params: Any = None) -> _Reply:
@@ -782,3 +786,89 @@ async def test_delete_made_while_the_edit_is_on_the_wire(
 
     assert provider.at("www") == []
     await _settled(site)
+
+
+# ── A removal that the server would match against the new value ─────────
+
+
+async def _typed(site: Site, rtype: str, value: str, **numbers: int) -> DNSRecord:
+    record = DNSRecord(
+        zone_id=site.zone.id,
+        name="x",
+        fqdn=f"x.{ZONE}",
+        record_type=rtype,
+        value=value,
+        ttl=300,
+        **numbers,
+    )
+    site.db.add(record)
+    await site.db.flush()
+    await enqueue_record_op(site.db, site.zone, "create", record_op_payload(record))
+    await site.db.commit()
+    return record
+
+
+@pytest.mark.parametrize("driver", ["windows_dns", "digitalocean"])
+async def test_an_mx_made_again_with_another_preference_stays(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    """Windows matches an MX removal by its host, whatever the preference."""
+    provider = Zone()
+    _install(monkeypatch, driver, provider)
+    site = await _site(db_session, driver)
+    old = await _typed(site, "MX", "mail.example.test.", priority=10)
+    provider.down = True
+    await site.delete(old)
+    await _typed(site, "MX", "mail.example.test.", priority=20)
+    provider.down = False
+    await site.sweep()
+
+    assert provider.at("x", "MX") == ["mail.example.test."]
+    await _settled(site)
+
+
+@pytest.mark.parametrize("field, value", [("port", 5061), ("weight", 9)])
+async def test_an_srv_edit_that_waited_keeps_the_record(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, field: str, value: int
+) -> None:
+    """DigitalOcean finds the row without its weight and port."""
+    provider = Zone()
+    _install(monkeypatch, "digitalocean", provider)
+    site = await _site(db_session, "digitalocean")
+    srv = await _typed(site, "SRV", "h.example.test.", priority=10, weight=5, port=5060)
+    provider.down = True
+    setattr(srv, field, value)
+    await site.db.flush()
+    await enqueue_record_op(site.db, site.zone, "update", record_op_payload(srv))
+    await site.db.commit()
+    provider.down = False
+    await site.sweep()
+
+    assert [r[field] for r in provider.rows] == [value]
+    await _settled(site)
+
+
+async def test_a_respelled_txt_value_is_removed_before_it_is_written(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider that reads quoted and unquoted text as one record must not
+    be told to remove the old spelling after it wrote the new one."""
+    provider = Zone()
+    _install(monkeypatch, "digitalocean", provider)
+    site = await _site(db_session, "digitalocean")
+    txt = await _typed(site, "TXT", '"v=spf1 -all"')
+    provider.down = True
+    await site.edit(txt, "v=spf1 -all")
+    provider.down = False
+    sent: list[tuple[str, str]] = []
+    original = DigitalOceanDNSDriver.apply_record_change
+
+    async def recording(self: Any, server: Any, change: Any) -> None:
+        sent.append((change.op, change.record.value))
+        await original(self, server, change)
+
+    monkeypatch.setattr(DigitalOceanDNSDriver, "apply_record_change", recording)
+    await site.sweep()
+
+    assert sent == [("delete", '"v=spf1 -all"'), ("update", "v=spf1 -all")]
+    assert provider.at("x", "TXT") == ["v=spf1 -all"]

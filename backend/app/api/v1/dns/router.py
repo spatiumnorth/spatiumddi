@@ -11151,6 +11151,19 @@ async def _push_zone_to_agentless_servers(
         for note in shared.notes:
             logger.warning("dns.zone.delete_kept_shared_provider_copy", zone=zone.name, note=note)
     reachable = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
+    if op == "delete" and reachable:
+        # #7084 — a zone made while a server was off and refused there (one of
+        # this name is already at the provider) is not SpatiumDDI's to delete.
+        never = await agentless_held.never_created_on(db, zone)
+        await agentless_held.forget_zone_creates(db, zone, [s.id for s in reachable])
+        if kept_notes is not None:
+            kept_notes.extend(
+                f"{s.name}: SpatiumDDI never created {zone.name} there, "
+                "so nothing was deleted there."
+                for s in reachable
+                if s.id in never
+            )
+        reachable = [s for s in reachable if s.id not in never]
     if not reachable:
         return []
     targets = [s for s in reachable if agentless_held.held_reason(s) is None]
