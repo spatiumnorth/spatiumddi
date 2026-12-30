@@ -5077,6 +5077,8 @@ export function BreadcrumbPills({ items }: { items: BreadcrumbItem[] }) {
               title={item.label}
               className={cn(
                 "max-w-full min-w-0 truncate rounded-full px-2 py-0.5 text-xs font-medium transition-colors",
+                // The last step is off because it is here, not refused (#6809).
+                "disabled:cursor-default disabled:opacity-100",
                 PILL_STYLES[item.variant],
               )}
             >
