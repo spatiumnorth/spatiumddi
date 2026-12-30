@@ -521,6 +521,12 @@ helm upgrade ddi oci://ghcr.io/spatiumnorth/charts/spatiumddi \
   --namespace spatiumddi --reset-then-reuse-values
 ```
 
+If you have ever set `image.tag` (the command of the console's "Manual upgrade"
+dialog does), both forms keep it: Helm reports the new chart as deployed while
+the old release goes on running. `helm get values ddi -n spatiumddi` shows it.
+Add `--set image.tag=` (empty) to the command, and the images follow the chart
+again.
+
 ### The api's replica count under the autoscaler (#3111)
 
 While the autoscaler is on, the chart renders no replica count for the api.

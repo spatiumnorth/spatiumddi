@@ -305,7 +305,7 @@ admin password*. Reproduced here so operators don't need to open
 `CLAUDE.md`:
 
 ```bash
-docker compose exec api python - <<'EOF'
+docker compose exec -T api python - <<'EOF'
 import asyncio
 from sqlalchemy import update
 from app.core.security import hash_password

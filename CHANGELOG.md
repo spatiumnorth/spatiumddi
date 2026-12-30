@@ -80,6 +80,10 @@ upgrade a cluster or import data.
   `docker compose up -d` would put 1.1.0 back over the newer
   database, and the API, DNS and DHCP would stay down until `.env`
   names 1.1.1 (#7185).
+- **Helm: check `image.tag`.** If an earlier upgrade set it, as the
+  command of the console's "Manual upgrade" dialog does, Helm reports
+  1.1.1 as deployed while the old release goes on running. Add
+  `--set image.tag=` (empty) to the upgrade command (#7189).
 - **Clusters: check the database first.** Before any upgrade, the
   database row on Cluster → Overview has to read 3 of 3. If it reads
   2 of 3 while every node is Ready, one node may have two copies of

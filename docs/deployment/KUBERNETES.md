@@ -101,7 +101,7 @@ Helm catalog or with Helm:
 
 ```bash
 helm repo add openshift-helm-charts https://charts.openshift.io/
-helm install spatiumddi openshift-helm-charts/spatiumnorth-spatiumddi \
+helm install spatiumddi openshift-helm-charts/spatiumddi \
   --version 1.1.0 -n spatiumddi --create-namespace \
   -f values-openshift-certified.yaml
 ```
@@ -1626,6 +1626,12 @@ defaults, such as the #3110 api sizing
 At the first upgrade to a chart with #3111 the api's replica count changes
 hands; the [chart README](https://github.com/spatiumnorth/spatiumddi/blob/main/charts/spatiumddi/README.md#the-apis-replica-count-under-the-autoscaler-3111)
 says what each kind of release sees.
+
+If you have ever set `image.tag` (the command of the console's "Manual upgrade"
+dialog does), both forms keep it: Helm reports the new chart as deployed while
+the old release goes on running. `helm get values ddi -n spatiumddi` shows it.
+Add `--set image.tag=` (empty) to the command, and the images follow the chart
+again.
 
 Each upgrade renders a fresh per-revision migrate Job; the api / worker / beat
 pods' `wait-for-migrate` init containers hold their rollout until the new

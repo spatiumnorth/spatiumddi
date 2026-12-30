@@ -497,6 +497,8 @@ All manifests default to `:latest`. Pin to a specific version tag (e.g., `2026.0
 
 ```bash
 kubectl set image deployment/api api=ghcr.io/spatiumnorth/spatiumddi-api:2026.04.13-1 -n spatiumddi
+kubectl set image deployment/worker worker=ghcr.io/spatiumnorth/spatiumddi-api:2026.04.13-1 -n spatiumddi
+kubectl set image deployment/beat beat=ghcr.io/spatiumnorth/spatiumddi-api:2026.04.13-1 -n spatiumddi
 kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-frontend:2026.04.13-1 -n spatiumddi
 ```
 
@@ -505,16 +507,20 @@ kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-f
 > **Take a backup before upgrading.** Sign in as a superadmin → **System Admin → Backup → Manual → Build + download**, supply a passphrase you'll remember (or pick a configured destination's **Run now** button). The archive is the single rollback artifact if the upgrade goes sideways. See [`docs/features/SYSTEM_ADMIN.md`](../docs/features/SYSTEM_ADMIN.md#29-backup-and-restore) for the full operator reference.
 
 ```bash
-# Pin the new tag on every deployment
-NEW_TAG=2026.05.11-1
-for d in api worker beat frontend; do
-  kubectl set image deployment/$d $d=ghcr.io/spatiumnorth/spatiumddi-$d:$NEW_TAG -n spatiumddi
-done
+NEW_TAG=<NEW_RELEASE>
+API=ghcr.io/spatiumnorth/spatiumddi-api:$NEW_TAG
 
-# Run the migration job — Alembic is idempotent, safe to re-run
+# Migrate with the new release's image. Safe to re-run.
 kubectl delete job/spatiumddi-migrate -n spatiumddi --ignore-not-found
-kubectl apply -f base/migrate-job.yaml -n spatiumddi
+sed "s#image: ghcr.io/spatiumnorth/spatiumddi-api:latest#image: $API#" base/migrate-job.yaml \
+  | kubectl apply -n spatiumddi -f -
 kubectl wait --for=condition=complete job/spatiumddi-migrate -n spatiumddi --timeout=10m
+
+# api, worker and beat run the same image
+kubectl set image deployment/api api=$API -n spatiumddi
+kubectl set image deployment/worker worker=$API -n spatiumddi
+kubectl set image deployment/beat beat=$API -n spatiumddi
+kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-frontend:$NEW_TAG -n spatiumddi
 ```
 
 Helm chart users: `helm upgrade <release> charts/spatiumddi -n <namespace> --set image.tag=$NEW_TAG`. The chart renders a new migrate Job per Helm revision (`<release>-migrate-r<revision>`, a regular Job, not a hook), and the api / worker / beat pods wait for it in their `wait-for-migrate` init containers.

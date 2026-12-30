@@ -143,7 +143,7 @@ python3 scripts/seed_demo.py http://localhost:8000 admin <your-password>
 If the admin password is lost, reset it directly against the database inside the API container:
 
 ```bash
-docker compose exec api python - <<'EOF'
+docker compose exec -T api python - <<'EOF'
 from app.core.security import hash_password
 import asyncio
 from sqlalchemy import update
