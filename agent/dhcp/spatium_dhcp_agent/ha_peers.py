@@ -244,6 +244,7 @@ def mend_own_address(kea_config: Path, state_dir: Path) -> bool:
         own["url"] = _with_address(own["url"], address)
         tmp = kea_config.with_name(kea_config.name + ".tmp")
         tmp.write_text(json.dumps(doc, indent=2, sort_keys=True))
+        tmp.chmod(kea_config.stat().st_mode & 0o7777)
         os.replace(tmp, kea_config)
     except (OSError, ValueError, LookupError, TypeError, StopIteration):
         # No file, the image's idle one, or no HA in it: nothing to mend.

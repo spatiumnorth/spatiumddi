@@ -247,7 +247,9 @@ def test_the_own_address_in_keas_file_is_mended_before_kea_starts(
 
     net.names[ME] = [OWN]
     kea = _restarted(tmp_path, f"http://{ME}:8000/")
+    kea.chmod(0o640)
     assert mend_own_address(kea, tmp_path) is True
+    assert kea.stat().st_mode & 0o777 == 0o640
     assert _urls(json.loads(kea.read_text())) == {
         ME: f"http://{OWN}:8000/",
         PARTNER: "http://172.18.0.6:8000/",
