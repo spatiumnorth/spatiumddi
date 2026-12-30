@@ -27,13 +27,13 @@ from typing import Any
 
 import httpx
 
-from app.drivers.dns._caa import caa_key, caa_presentation, parse_caa
+from app.drivers.dns._caa import caa_presentation, parse_caa
 from app.drivers.dns._cloud_base import (
-    CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
     normalize_fqdn,
 )
+from app.drivers.dns._rows import HeldRow, RowDNSDriverBase
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Vultr API v2 base. Pinned here (not configurable) — there is no self-hosted
@@ -43,6 +43,8 @@ _API_BASE = "https://api.vultr.com/v2"
 # Vultr's per-page maximum is 500; 100 keeps responses small while still
 # rarely needing a second cursor round trip for typical accounts.
 _PER_PAGE = 100
+# The provider's maximum, for the lookup before every record write.
+_ROWS_PER_PAGE = 500
 
 # Vultr encodes "automatic / default TTL" as the sentinel value 0 on a record
 # (the API auto-assigns when ttl is omitted/0). We surface that as
@@ -51,10 +53,11 @@ _PER_PAGE = 100
 _TTL_AUTO = 0
 
 
-class VultrDNSDriver(CloudDNSDriverBase):
+class VultrDNSDriver(RowDNSDriverBase):
     """Agentless driver for Vultr-hosted authoritative zones (domains)."""
 
     name = "vultr"
+    provider_ns_suffix = ".vultr.com"
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
 
@@ -227,37 +230,36 @@ class VultrDNSDriver(CloudDNSDriverBase):
                 resp = await client.get(f"/domains/{label}/records", params=params)
                 body = self._unwrap(resp)
                 for rec in body.get("records") or []:
-                    raw_ttl = rec.get("ttl")
-                    ttl = None if raw_ttl == _TTL_AUTO else raw_ttl
-                    # Vultr returns priority 0 (or -1) for non-MX/SRV records;
-                    # only surface it for record types that carry a priority.
-                    priority = rec.get("priority")
-                    if rec.get("type") not in ("MX", "SRV"):
-                        priority = None
-                    value = rec["data"]
-                    if rec.get("type") == "CAA":
-                        value = caa_presentation(value)
-                    weight: int | None = None
-                    port: int | None = None
-                    if rec.get("type") == "SRV":
-                        # Priority is Vultr's own field; weight/port ride
-                        # inside the data string (#1526).
-                        value, weight, port = self._split_srv_data(value)
-                    records.append(
-                        RecordData(
-                            name=self._relativize(rec.get("name", ""), zone_fqdn),
-                            record_type=rec["type"],
-                            value=value,
-                            ttl=ttl,
-                            priority=priority,
-                            weight=weight,
-                            port=port,
-                        )
-                    )
+                    records.append(self._row_record(rec, zone_fqdn))
                 cursor = self._next_cursor(body)
                 if not cursor:
                     break
         return records
+
+    def _row_record(self, row: dict[str, Any], zone_fqdn: str) -> RecordData:
+        raw_ttl = row.get("ttl")
+        rtype = row.get("type")
+        # Vultr returns priority 0 (or -1) for non-MX/SRV records; only
+        # surface it for record types that carry a priority.
+        priority = row.get("priority") if rtype in ("MX", "SRV") else None
+        value = row["data"]
+        if rtype == "CAA":
+            value = caa_presentation(value)
+        weight: int | None = None
+        port: int | None = None
+        if rtype == "SRV":
+            # Priority is Vultr's own field; weight/port ride inside the data
+            # string (#1526).
+            value, weight, port = self._split_srv_data(value)
+        return RecordData(
+            name=self._relativize(row.get("name", ""), zone_fqdn),
+            record_type=row["type"],
+            value=value,
+            ttl=None if raw_ttl == _TTL_AUTO else raw_ttl,
+            priority=priority,
+            weight=weight,
+            port=port,
+        )
 
     # ── Record writes ───────────────────────────────────────────────────
     @staticmethod
@@ -320,102 +322,55 @@ class VultrDNSDriver(CloudDNSDriverBase):
             payload["priority"] = rec.priority
         return payload
 
-    async def _find_record_id(
-        self,
-        client: httpx.AsyncClient,
-        label: str,
-        name: str,
-        record_type: str,
-        content: str,
-        priority: int | None = None,
-    ) -> str | None:
-        """Return the Vultr record id matching name+type+value, or ``None``.
-
-        SpatiumDDI keys DNS records per value and supports round-robin (multiple
-        A/AAAA at one hostname) and multiple MX/NS/TXT. So we must match the
-        *specific* value being changed — matching on name+type alone returns the
-        first row of a multi-value RRset and would update/delete the wrong value
-        (issue #331).
-
-        Vultr's ``GET /domains/{domain}/records`` has no server-side content
-        filter, so we page the whole record set and match client-side on
-        name+type+data (and ``priority`` too for MX/SRV).
-        """
+    async def _list_rows(
+        self, client: httpx.AsyncClient, zone_ref: str, name: str, rtype: str
+    ) -> list[dict[str, Any]]:
+        # Vultr's record list has no server-side filter; every page.
+        rows: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
-            params: dict[str, Any] = {"per_page": _PER_PAGE}
+            params: dict[str, Any] = {"per_page": _ROWS_PER_PAGE}
             if cursor:
                 params["cursor"] = cursor
-            resp = await client.get(f"/domains/{label}/records", params=params)
+            resp = await client.get(f"/domains/{zone_ref}/records", params=params)
             body = self._unwrap(resp)
-            for rec in body.get("records") or []:
-                if rec.get("type") != record_type:
-                    continue
-                if (rec.get("name") or "") != name:
-                    continue
-                if record_type == "CAA":
-                    if caa_key(rec.get("data") or "") != caa_key(content or ""):
-                        continue
-                elif rec.get("data") != content:
-                    continue
-                if priority is not None and rec.get("priority") != priority:
-                    continue
-                return str(rec["id"])
+            rows.extend(body.get("records") or [])
             cursor = self._next_cursor(body)
             if not cursor:
-                break
-        return None
+                return rows
+
+    def _row_is_stale(self, row: HeldRow, want: RecordData, own: bool) -> bool:
+        return own and row.raw.get("ttl") != (_TTL_AUTO if want.ttl is None else want.ttl)
+
+    async def _create_row(
+        self,
+        client: httpx.AsyncClient,
+        zone_ref: str,
+        change: RecordChange,
+        held: list[HeldRow],
+    ) -> None:
+        resp = await client.post(f"/domains/{zone_ref}/records", json=self._record_payload(change))
+        self._unwrap(resp)
+
+    async def _replace_row(
+        self, client: httpx.AsyncClient, zone_ref: str, change: RecordChange, row: HeldRow
+    ) -> None:
+        # Vultr updates records via PATCH (not PUT). It accepts a partial
+        # body; send the full payload so name/data/ttl/priority all land.
+        resp = await client.patch(
+            f"/domains/{zone_ref}/records/{row.raw['id']}", json=self._record_payload(change)
+        )
+        self._unwrap(resp)
+
+    async def _delete_row(self, client: httpx.AsyncClient, zone_ref: str, row: HeldRow) -> None:
+        resp = await client.delete(f"/domains/{zone_ref}/records/{row.raw['id']}")
+        self._unwrap(resp)
 
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)
-        zone_fqdn = normalize_fqdn(change.zone_name)
-        label = self._zone_label(zone_fqdn)
-        payload = self._record_payload(change)
+        label = self._zone_label(normalize_fqdn(change.zone_name))
         async with self._client(token) as client:
-            if change.op == "create":
-                resp = await client.post(f"/domains/{label}/records", json=payload)
-                self._unwrap(resp)
-                return
-
-            if change.op == "update":
-                rid = await self._find_record_id(
-                    client,
-                    label,
-                    payload["name"],
-                    change.record.record_type,
-                    payload["data"],
-                    priority=change.record.priority,
-                )
-                if rid is None:
-                    # No existing row to update — treat as create so the desired
-                    # state still lands (mirrors the windows_dns + _cloud_base
-                    # "update is create on miss" contract).
-                    resp = await client.post(f"/domains/{label}/records", json=payload)
-                    self._unwrap(resp)
-                    return
-                # Vultr updates records via PATCH (not PUT). It accepts a partial
-                # body; send the full payload so name/data/ttl/priority all land.
-                resp = await client.patch(f"/domains/{label}/records/{rid}", json=payload)
-                self._unwrap(resp)
-                return
-
-            if change.op == "delete":
-                rid = await self._find_record_id(
-                    client,
-                    label,
-                    payload["name"],
-                    change.record.record_type,
-                    payload["data"],
-                    priority=change.record.priority,
-                )
-                if rid is None:
-                    # Idempotent delete — nothing to remove.
-                    return
-                resp = await client.delete(f"/domains/{label}/records/{rid}")
-                self._unwrap(resp)
-                return
-
-            raise CloudDNSError(f"Vultr: unsupported record op {change.op!r}")
+            await self._apply_rows(client, label, change)
 
     # ── Zone writes ─────────────────────────────────────────────────────
     async def _apply_zone(

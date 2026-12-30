@@ -6,14 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  within,
-} from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { deleteServerDescription } from "./serverDeleteCopy";
@@ -92,8 +85,8 @@ async function openPage() {
     </QueryClientProvider>,
   );
   const group = await screen.findByRole("button", { name: /^Lab/ });
-  if (screen.queryByRole("button", { name: "Expand Lab" }))
-    fireEvent.click(screen.getByRole("button", { name: "Expand Lab" }));
+  // A lone group opens by itself (#5069); a click could close it again.
+  await screen.findByRole("button", { name: "Collapse Lab" });
   return group;
 }
 

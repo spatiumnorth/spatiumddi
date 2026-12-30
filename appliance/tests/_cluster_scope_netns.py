@@ -867,15 +867,12 @@ def main(work: Path) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
         serve()
-<<<<<<< HEAD
     elif sys.argv[1] == "hold":
         hold(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1] == "listen":
         listen(sys.argv[2], int(sys.argv[3]))
-=======
     elif sys.argv[1:3] == ["probe", "pose"]:
         pose(sys.argv[3])
->>>>>>> origin/release/1.1.1
     elif sys.argv[1] == "probe":
         probe(sys.argv[2], sys.argv[3], int(sys.argv[4]), *sys.argv[5:])
     else:
