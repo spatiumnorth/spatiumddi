@@ -74,11 +74,14 @@ async def queue_zone_create(
     zone: DNSZone,
     servers: Sequence[DNSServer],
     moved_copy_on: Collection[uuid.UUID] = (),
+    in_place_on: Collection[uuid.UUID] = (),
 ) -> None:
     """``zone`` is to be created on ``servers`` once they may be written to.
 
     ``moved_copy_on`` are those that reach the provider the zone is moved from:
-    the copy they will find is SpatiumDDI's own."""
+    the copy they will find is SpatiumDDI's own. ``in_place_on`` are the group's
+    other servers, given the zone by the same request: they are not asked to
+    create it again while ``servers`` wait, which most providers refuse."""
     await db.flush()
     delete_marker = delete(DNSRecordOp).where(
         DNSRecordOp.op == ZONE_CREATE,
@@ -89,7 +92,12 @@ async def queue_zone_create(
     for server in servers:
         db.add(
             _zone_op(
-                server, zone, ZONE_CREATE, zone_id=zone.id, moved_copy=server.id in moved_copy_on
+                server,
+                zone,
+                ZONE_CREATE,
+                zone_id=zone.id,
+                moved_copy=server.id in moved_copy_on,
+                in_place=sorted(str(sid) for sid in in_place_on),
             )
         )
     zone.agentless_create_due_at = datetime.now(UTC) + record_ops.AGENTLESS_DISPATCH_GRACE
@@ -126,12 +134,14 @@ async def queue_zone_delete(
     group_id: uuid.UUID,
     servers: Sequence[DNSServer],
     managed_records: Sequence[RecordData],
+    in_place_on: Collection[uuid.UUID] = (),
 ) -> None:
     """``zone`` was deleted while ``servers`` may not be written to. Queued only
     for a server that holds it: one that was never given the zone is left
-    alone, whatever it has under that name."""
+    alone, whatever it has under that name. ``in_place_on`` are servers known to
+    have it while another one still waits for its create."""
     await db.flush()
-    created = set(zone.agentless_created_server_ids or [])
+    created = set(zone.agentless_created_server_ids or []) | {str(sid) for sid in in_place_on}
     for server in servers:
         marker = await db.execute(
             delete(DNSRecordOp).where(*record_ops.zone_create_owed_where(server.id, zone.name))
@@ -181,8 +191,11 @@ async def creates_owed(s: AsyncSession, zone_id: uuid.UUID) -> set[uuid.UUID]:
     return set(rows.scalars().all())
 
 
-async def creates_of_a_moved_copy(s: AsyncSession, zone_id: uuid.UUID) -> set[uuid.UUID]:
-    """Those of :func:`creates_owed` where the zone's own copy is to be found."""
+async def known_copies(
+    s: AsyncSession, zone_id: uuid.UUID
+) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
+    """What the open ``zone_create`` ops of the zone say: the servers that will
+    find the zone's own copy after a move, and the ones that have the zone."""
     rows = await s.execute(
         select(DNSRecordOp.server_id, DNSRecordOp.record).where(
             DNSRecordOp.op == ZONE_CREATE,
@@ -190,7 +203,13 @@ async def creates_of_a_moved_copy(s: AsyncSession, zone_id: uuid.UUID) -> set[uu
             DNSRecordOp.state.in_(_UNSENT),
         )
     )
-    return {server_id for server_id, record in rows.all() if (record or {}).get("moved_copy")}
+    moved: set[uuid.UUID] = set()
+    in_place: set[uuid.UUID] = set()
+    for server_id, record in rows.all():
+        if record.get("moved_copy"):
+            moved.add(server_id)
+        in_place |= {uuid.UUID(x) for x in record.get("in_place") or []}
+    return moved, in_place
 
 
 async def settle_zone_creates(
@@ -229,6 +248,24 @@ async def settle_zone_creates(
             .values(**values)
             .execution_options(synchronize_session=False)
         )
+    present = {str(sid) for sid, error in outcomes.items() if error is None}
+    if not present:
+        return
+    still_open = await s.execute(
+        select(DNSRecordOp)
+        .where(
+            DNSRecordOp.op == ZONE_CREATE,
+            DNSRecordOp.zone_id == zone_id,
+            DNSRecordOp.state.in_(_UNSENT),
+        )
+        .order_by(DNSRecordOp.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for row in still_open.scalars():
+        known = set(row.record.get("in_place") or [])
+        if not present <= known:
+            row.record = {**row.record, "in_place": sorted(known | present)}
 
 
 async def send_zone_delete(

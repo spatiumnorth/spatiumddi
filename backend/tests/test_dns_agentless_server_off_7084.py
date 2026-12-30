@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
-from app.drivers.dns._cloud_base import CloudDNSConflictError
+from app.drivers.dns._cloud_base import CloudDNSConflictError, CloudDNSError
 from app.drivers.dns.cloudflare import CloudflareDNSDriver
 from app.drivers.dns.digitalocean import DigitalOceanDNSDriver
 from app.drivers.dns.route53 import Route53DNSDriver
@@ -50,7 +50,7 @@ _CLASSES = {
 def _zone_writes(monkeypatch: pytest.MonkeyPatch, driver: str, provider: Zone) -> None:
     """The provider's zone create and delete. A create over a zone that is there
     ends as it does in that driver: Cloudflare and Windows DNS answer that nothing
-    changed, the others refuse it."""
+    changed, DigitalOcean's API error is passed on, the others refuse it."""
 
     async def apply_zone_change(_self: Any, _server: Any, _zone: Any, op: str, **_kw: Any) -> bool:
         if provider.down:
@@ -59,6 +59,8 @@ def _zone_writes(monkeypatch: pytest.MonkeyPatch, driver: str, provider: Zone) -
         if op == "create":
             if provider.exists and driver in ("cloudflare", "windows_dns"):
                 return False
+            if provider.exists and driver == "digitalocean":  # Linode and Vultr too
+                raise CloudDNSError("DigitalOcean API error: the domain already exists")
             if provider.exists:
                 raise CloudDNSConflictError("a zone of this name already exists")
             provider.exists, provider.rows = True, []
@@ -507,6 +509,69 @@ async def test_a_copy_made_through_another_server_is_ours(
     zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
     assert zone is not None and not zone.agentless_create_error
     assert ("zone_create", "applied") in await _op_states(op.site)
+
+
+@pytest.mark.parametrize("one_account", [True, False])
+@pytest.mark.parametrize("driver", DRIVERS)
+async def test_a_server_that_is_on_gets_a_new_zones_records_while_another_is_off(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+    one_account: bool,
+) -> None:
+    """The one that made the zone is not asked to make it again, which most
+    providers refuse, neither now nor after one of the waiting servers is on."""
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(
+        _CLASSES[driver],
+        "provider_identity",
+        lambda _self, srv: "one account" if one_account else f"account {srv.id}",
+    )
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    waiting, away = (_twin(op.site.server, op.site.server.group_id) for _ in range(2))
+    waiting.is_enabled = away.is_enabled = False
+    db_session.add_all([waiting, away])
+    await db_session.commit()
+
+    await op.make_zone()
+    first = await op.add("www", "192.0.2.10")
+    assert provider.at("www") == ["192.0.2.10"], first["provider_warning"]
+    await op.site.sweep()
+
+    await op.call("PUT", f"/servers/{waiting.id}", 200, json={"is_enabled": True})
+    await op.site.sweep()
+    await op.add("mail", "192.0.2.20")
+    await op.site.sweep()
+
+    assert "192.0.2.20" in provider.at("mail")
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None
+    if one_account:
+        assert not zone.agentless_create_error
+    else:  # the second server finds a zone in its account that is not known to be ours
+        assert (zone.agentless_create_error or "").startswith(f"{waiting.name}: ")
+
+
+async def test_a_zone_is_deleted_where_it_is_while_another_server_never_got_it(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "digitalocean")
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    away = _twin(op.site.server, op.site.server.group_id)
+    away.is_enabled = False
+    db_session.add(away)
+    await db_session.commit()
+    await op.make_zone()
+    await op.enabled(False)
+    await op.delete_zone()
+    assert provider.exists
+    await op.enabled(True)
+    await op.site.sweep()
+
+    assert not provider.exists
 
 
 @pytest.mark.parametrize("identity", ["one account", None])

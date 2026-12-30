@@ -1554,18 +1554,17 @@ async def _agentless_zone_targets(s: AsyncSession, group_id: uuid.UUID) -> list[
 
 
 async def _servers_sharing_our_copy(
-    s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], owed: set[uuid.UUID]
+    s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], in_place: set[uuid.UUID]
 ) -> set[uuid.UUID]:
     """Those of ``servers`` that reach a provider copy of ``zone`` SpatiumDDI is
     known to use already: two servers can share one account, and the copy the
-    second finds there is ours (#7084). ``owed`` are the servers whose own create
-    is still to be done.
+    second finds there is ours (#7084). ``in_place`` are the servers that have
+    this zone already.
 
     Only what is known counts. A zone row of this name that is itself still
     waiting for its create, or was refused, says nothing about the copy, and nor
     does a server whose account cannot be read."""
-    using = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
-    using |= {srv.id for srv in servers} - owed
+    using = set(in_place)
     others = await s.execute(
         select(DNSZone)
         .where(
@@ -1607,9 +1606,14 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
         group_id = zone.group_id
         servers = await _agentless_zone_targets(s, group_id)
         held_back = await agentless_held.creates_owed(s, zone_id)
+        in_place = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])} - held_back
         if held_back:
-            held_back -= await agentless_held.creates_of_a_moved_copy(s, zone_id)
-            held_back -= await _servers_sharing_our_copy(s, zone, servers, held_back)
+            moved, given = await agentless_held.known_copies(s, zone_id)
+            in_place |= given - held_back
+            # Not asked to create it: a provider that has the zone may refuse.
+            in_place |= held_back & (
+                moved | await _servers_sharing_our_copy(s, zone, servers, in_place)
+            )
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
             apex = await technitium_api_apex.zone_apex_for(s, zone)
@@ -1617,20 +1621,20 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
     created: list[str] = []
     for server in servers:
         if agentless_held.held_reason(server) is None:
-            blocked = await agentless_held.delete_old_zone_first(
-                bind, server.id, zone.id, zone.name
-            )
-            if blocked is not None:
-                outcomes[server.id] = blocked
-                continue
-            outcomes[server.id], made = await _create_zone_at_provider(
-                server,
-                zone,
-                only_ours=server.id in held_back
-                and str(server.id) not in (zone.agentless_created_server_ids or []),
-            )
-            if made:
-                created.append(str(server.id))
+            if server.id in in_place:
+                outcomes[server.id] = None
+            else:
+                blocked = await agentless_held.delete_old_zone_first(
+                    bind, server.id, zone.id, zone.name
+                )
+                if blocked is not None:
+                    outcomes[server.id] = blocked
+                    continue
+                outcomes[server.id], made = await _create_zone_at_provider(
+                    server, zone, only_ours=server.id in held_back
+                )
+                if made:
+                    created.append(str(server.id))
             write_apex = (
                 getattr(get_driver(server.driver), "apply_zone_apex", None)
                 if server.driver == technitium_api_apex.DRIVER

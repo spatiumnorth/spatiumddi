@@ -11159,10 +11159,12 @@ async def _push_zone_to_agentless_servers(
         for note in shared.notes:
             logger.warning("dns.zone.delete_kept_shared_provider_copy", zone=zone.name, note=note)
     reachable = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
+    in_place: set[uuid.UUID] = set()
     if op == "delete" and reachable:
         # #7084 — a zone made while a server was off and refused there (one of
         # this name is already at the provider) is not SpatiumDDI's to delete.
         never = await agentless_held.never_created_on(db, zone)
+        _moved, in_place = await agentless_held.known_copies(db, zone.id)
         await agentless_held.forget_zone_creates(db, zone, [s.id for s in reachable])
         if kept_notes is not None:
             kept_notes.extend(
@@ -11200,11 +11202,15 @@ async def _push_zone_to_agentless_servers(
     # the caller's transaction, so a push that fails below takes it back.
     if held and op == "create":
         await agentless_held.queue_zone_create(
-            db, zone, held, moved_copy_on=adopt_existing_server_ids or ()
+            db,
+            zone,
+            held,
+            moved_copy_on=adopt_existing_server_ids or (),
+            in_place_on=[s.id for s in targets],
         )
     elif held and op == "delete":
         await agentless_held.queue_zone_delete(
-            db, zone, target_group_id, held, managed_records or []
+            db, zone, target_group_id, held, managed_records or [], in_place_on=in_place
         )
     if not targets:
         return []
