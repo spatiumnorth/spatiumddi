@@ -1,0 +1,3 @@
+### Fixed
+
+- Docker mirror: containers on a network that is skipped (the default bridge and the other default networks unless included, and swarm overlays) no longer get written into your own subnet that uses the same range; rows mirrored that way go at the next sync, and records you made or edited are kept ([#7215](https://github.com/spatiumnorth/spatiumddi/issues/7215)). A container's IPv6 address is now mirrored too ([#7216](https://github.com/spatiumnorth/spatiumddi/issues/7216)), and with "Include stopped containers" on, a stopped container shows at its fixed address ([#7217](https://github.com/spatiumnorth/spatiumddi/issues/7217)).
