@@ -1,9 +1,9 @@
 /**
  * @vitest-environment jsdom
  *
- * Bulk delete stays focusable while its request runs (#5208): a disabled
- * button drops keyboard focus to the page body until the answer. And the
- * hand-off to Select all still happens when that answer is slow.
+ * Bulk delete keeps focus while its request runs (#5208): its dialog holds
+ * it until the answer. And the hand-off to Select all still happens when that
+ * answer is slow.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -82,8 +82,7 @@ describe(
   "Domains Bulk delete keeps focus while pending",
   { timeout: 30000 },
   () => {
-    it("is aria-disabled, not disabled, and holds focus", async () => {
-      vi.spyOn(window, "confirm").mockReturnValue(true);
+    it("keeps focus in the dialog while pending and sends once", async () => {
       render(
         <QueryClientProvider
           client={
@@ -107,22 +106,21 @@ describe(
       })) as HTMLButtonElement;
       btn.focus();
       fireEvent.click(btn);
-      await waitFor(() =>
-        expect(btn.getAttribute("aria-disabled")).toBe("true"),
-      );
-      expect(btn.disabled).toBe(false);
-      expect(document.activeElement).toBe(btn);
-      // A second press while pending does not ask again.
-      fireEvent.click(btn);
-      expect(window.confirm).toHaveBeenCalledTimes(1);
+      const yes = screen.getByRole("button", { name: "Delete 1 domain" });
+      yes.focus();
+      fireEvent.click(yes);
+      await waitFor(() => expect(yes.textContent).toBe("Working…"));
+      // A second press while pending sends nothing more.
+      fireEvent.click(yes);
+      expect(document.activeElement).toBe(screen.getByRole("dialog"));
       release({ deleted: 1 });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     });
 
     it("hands focus to Select all when the answer takes over 5 s", async () => {
       h.gate.promise = new Promise((r) => {
         release = r;
       });
-      vi.spyOn(window, "confirm").mockReturnValue(true);
       render(
         <QueryClientProvider
           client={
@@ -144,9 +142,12 @@ describe(
       const btn = await screen.findByRole("button", { name: /bulk delete/i });
       btn.focus();
       fireEvent.click(btn);
+      fireEvent.click(screen.getByRole("button", { name: "Delete 1 domain" }));
       // Longer than the hand-off's 5-second watch (#5208).
       await new Promise((r) => setTimeout(r, 5500));
-      expect(document.activeElement).toBe(btn);
+      expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(
+        true,
+      );
       release({ deleted: 1 });
       await waitFor(() =>
         expect(

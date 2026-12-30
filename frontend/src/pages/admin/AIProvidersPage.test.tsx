@@ -12,6 +12,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -259,6 +260,11 @@ describe("New AI provider's API key (#6694)", () => {
   });
 });
 
+const confirmButton = () =>
+  within(screen.getByRole("dialog")).getByRole("button", {
+    name: "Delete provider",
+  });
+
 describe("A refused Delete provider says why (#5407)", () => {
   it("says a 404 was not found, and the list read again drops the row", async () => {
     state.superadmin = true;
@@ -270,9 +276,9 @@ describe("A refused Delete provider says why (#5407)", () => {
       state.hasKey = null;
       throw { response: { status: 404, data: { detail: "not found" } } };
     });
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     renderPage();
     fireEvent.click(await screen.findByLabelText("Delete provider"));
+    fireEvent.click(confirmButton());
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(
       "Couldn't delete local: it was not found, and may have been deleted",
@@ -292,15 +298,16 @@ describe("A refused Delete provider says why (#5407)", () => {
       response: { status: 403, data: { detail: "Superadmin required" } },
     });
     deleteProvider.mockResolvedValueOnce(undefined);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     renderPage();
     fireEvent.click(await screen.findByLabelText("Delete provider"));
+    fireEvent.click(confirmButton());
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(
       "Couldn't delete local: Superadmin required",
     );
-    fireEvent.click(screen.getByLabelText("Delete provider"));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    // The dialog stays open on the refusal: its button is the retry.
+    fireEvent.click(confirmButton());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(deleteProvider).toHaveBeenCalledTimes(2);
   });
 });

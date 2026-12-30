@@ -83,7 +83,9 @@ export function ConfirmModal({
   return (
     <Modal title={title} onClose={onClose}>
       <div className="space-y-4">
-        <div className="text-sm text-muted-foreground">{message}</div>
+        <div className="break-words text-sm text-muted-foreground">
+          {message}
+        </div>
         {requireCheckboxLabel && (
           <label className="flex items-start gap-2 text-sm">
             <input
@@ -129,7 +131,7 @@ export function ConfirmModal({
           </div>
         )}
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="break-words text-sm text-destructive">
             {error}
           </p>
         )}
