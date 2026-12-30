@@ -34,6 +34,7 @@ from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.services.dhcp import agent_bundle as store
 from app.services.dhcp.config_bundle import build_config_bundle
 from app.tasks import dhcp_agent_bundles as tasks
+from tests.test_appliance_delete_dependents import finish_removals
 
 
 async def _estate(db: AsyncSession) -> dict[str, Any]:
@@ -313,8 +314,9 @@ async def test_deleted_server_polls_404_and_leaves_no_stored_bundle(
     ids = await _estate(db_session)
     await _worker_render(db_session, ids["server"])
     gone = await client.delete(f"/api/v1/dhcp/servers/{ids['server']}", headers=ids["admin"])
-    assert gone.status_code == 204, gone.text
+    assert gone.status_code == 202, gone.text
     assert (await _poll(client, ids)).status_code == 404
+    await finish_removals(db_session)
     db_session.expire_all()
     rows = (
         (

@@ -245,9 +245,23 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Individual DHCP server (Kea instance or Windows DHCP) in a group."""
 
     __tablename__ = "dhcp_server"
+    # Unique among the servers that are not being removed (#6977). Partial, so that
+    # neither is a key of the table: a delete gives the name and the agent up while
+    # it holds the audit-chain lock, and an UPDATE of a key would wait there for
+    # every report of that agent that is under way.
     __table_args__ = (
-        UniqueConstraint("name", name="uq_dhcp_server_name"),
-        Index("ix_dhcp_server_agent_id", "agent_id", unique=True),
+        Index(
+            "uq_dhcp_server_name",
+            "name",
+            unique=True,
+            postgresql_where=sa_text("removing_at IS NULL"),
+        ),
+        Index(
+            "ix_dhcp_server_agent_id",
+            "agent_id",
+            unique=True,
+            postgresql_where=sa_text("removing_at IS NULL"),
+        ),
     )
 
     name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
@@ -434,6 +448,17 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     maintenance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # #6977 - a delete was asked for, and a worker takes the leases and the log
+    # lines out (``app.services.dhcp.server_removal``). From that commit on the
+    # row is no server any more: it has no group, no agent and a name nobody else
+    # has, so whatever looks a server up by one of those does not find it, and an
+    # agent that still runs registers as a new server. ``removing_name`` and
+    # ``removing_group_id`` are the name and the group it had; no foreign key,
+    # the group may be deleted meanwhile. NULL = not being removed.
+    removing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removing_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    removing_group_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # #1111 — bumped in the transaction of every change that feeds this

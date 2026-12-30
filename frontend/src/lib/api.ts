@@ -10021,6 +10021,11 @@ export interface DHCPServer {
   id: string;
   server_group_id: string | null;
   name: string;
+  /** A delete was requested and a worker is still taking the server's leases
+   * and log lines out (#6977). The server is in no group any more and serves
+   * nothing; `removing_group_id` is the group it was in. */
+  removing?: boolean;
+  removing_group_id?: string | null;
   description: string;
   driver: string;
   host: string;
@@ -10718,6 +10723,7 @@ export const dhcpApi = {
       )
       .then((r) => r.data),
 
+  // With no group it lists the servers that are being removed too (#6977).
   listServers: (groupId?: string) =>
     api
       .get<DHCPServer[]>("/dhcp/servers")

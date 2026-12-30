@@ -955,14 +955,44 @@ best-effort by design (failures are logged, not raised): a `502` from an
 unreachable Windows box would roll the DB restore back and make the row
 *unrestorable*, which is the opposite of what a recovery action should do.
 
-### Deleting a server releases its lease mirrors (#2290)
+### Deleting a server (#2290, #6977)
 
-Deleting a DHCP server purges its leases through the same teardown the expiry
-sweep uses: each lease's `auto_from_lease` IPAM mirror is freed and its DDNS
-A/PTR retracted, unless an HA / failover partner (or another client on the
-server) still holds an active lease on the address, in which case the shared
-mirror and DNS stay. The hourly mirror sweep also frees any `status="dhcp"`
-mirror that no lease row backs, healing servers deleted before this fix.
+Deleting a DHCP server, on the DHCP page or by revoking the appliance it is on,
+marks the server and is answered at once (`202` on the DHCP page). A worker does
+the rest. With the answer the server is out of its group:
+
+- an HA partner gets a config without it and serves on its own, as soon as it
+  asks for one;
+- its agent is answered `404`. After a delete on the DHCP page an agent that
+  still runs registers again and is a new server under the same name, in the
+  group again, as before
+  ([Recovering from an accidentally deleted server](../TROUBLESHOOTING.md#recovering-from-an-accidentally-deleted-dns-or-dhcp-server));
+- it takes no change any more (`409`). It stays listed as **Removing…** under the
+  group it was in, until the worker is done.
+
+The worker works in batches, so nobody waits for the whole server. It takes
+minutes when the server has a large log or thousands of leases, and longer when
+those have names in DNS:
+
+1. It takes the server off the lines of its **activity log**. The lines are kept,
+   with the server's name, until the log retention removes them.
+2. It purges its **leases** through the same teardown the expiry sweep uses: each
+   lease's `auto_from_lease` IPAM mirror is freed and its DDNS A/PTR retracted,
+   unless an HA / failover partner (or another client on the server) still holds
+   an active lease on the address, in which case the shared mirror and DNS stay.
+   When a server of that name is in the group again by then, only the old lease
+   rows go: the server reports the leases it has, and its clients keep their
+   addresses and names.
+3. It deletes the server, with its metrics and its lease history.
+
+The hourly mirror sweep also frees any `status="dhcp"` mirror that no lease row
+backs, healing servers deleted before this fix, and what a server that came back
+did not report again.
+
+When a removal has not come to its end after five minutes, because the worker or
+Redis was away or an error stopped it, a sweep starts it again every minute, and
+it resumes where it stopped. After six hours the "server unreachable" alert names
+the server.
 
 ### One address reserved by two server groups (#6079)
 

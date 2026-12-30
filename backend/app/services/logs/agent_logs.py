@@ -79,6 +79,13 @@ class LogServer:
     group_name: str | None
 
 
+def _log_server(server: Any, group_id: uuid.UUID | None, group_name: str | None) -> LogServer:
+    # A DHCP server that is being removed has given its name up (#6977). Its lines
+    # carry the name it had, before a worker has got to them and after.
+    name = getattr(server, "removing_name", None) or server.name
+    return LogServer(server.id, name, server.host, server.driver, group_id, group_name)
+
+
 def can_read_log_server(user: User, server_id: uuid.UUID, group_id: uuid.UUID | None) -> bool:
     """Whether ``user`` may read this server's agent-shipped logs.
 
@@ -127,7 +134,7 @@ async def _resolve(
             )
         if group_id is not None and gid != group_id:
             raise LogScopeError(422, f"That {kind} server is not in the requested group")
-        return [LogServer(server.id, server.name, server.host, server.driver, gid, group_name)]
+        return [_log_server(server, gid, group_name)]
 
     stmt = stmt.where(server_model.driver.in_(drivers))
     if group_id is not None:
@@ -142,7 +149,7 @@ async def _resolve(
         if not can_read_log_server(user, server.id, gid):
             denied += 1
             continue
-        out.append(LogServer(server.id, server.name, server.host, server.driver, gid, group_name))
+        out.append(_log_server(server, gid, group_name))
     # A named group the caller can read none of is a refusal, not an empty
     # answer — "no rows" would read as "nothing was logged". "All servers"
     # with nothing readable is simply empty.

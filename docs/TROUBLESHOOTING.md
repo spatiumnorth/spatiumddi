@@ -19,8 +19,9 @@ of the real, running service containers rather than a stale row.
 
 **What happened**
 
-Deleting a server from the GUI drops the `dns_server` or `dhcp_server`
-row from the control plane database. It does **not** touch the running
+Deleting a server from the GUI takes the `dns_server` or `dhcp_server`
+row out of the control plane database. A worker finishes that, and the
+server is listed as **Removing…** until then. It does **not** touch the running
 agent container. The agent still holds its cached JWT and agent-id on
 disk under `/var/lib/spatium-dns-agent/` or
 `/var/lib/spatium-dhcp-agent/` (cache layout is documented in
@@ -33,7 +34,9 @@ receives a request authenticated with a JWT that references a server row
 that no longer exists it responds with **404**; the agent treats 401 *or*
 404 as "bootstrap is invalid" and re-registers via its pre-shared key
 (`DNS_AGENT_KEY` / `DHCP_AGENT_KEY`). A fresh server row appears in the
-GUI within a heartbeat cycle (~30 s by default).
+GUI within a heartbeat cycle (~30 s by default). A DHCP server is back
+beside its old row; a DNS server once the old row is gone, which takes
+minutes when it has a large query log.
 
 **When the auto-recovery is enough** — just wait. No manual steps. This
 holds only while agent approval is off (the default); see the approval
