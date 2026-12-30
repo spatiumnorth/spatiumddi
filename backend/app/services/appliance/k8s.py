@@ -666,6 +666,47 @@ def patch_secret(
     return False, f"kubeapi status {status}: {body[:200]!r}"
 
 
+def get_configmap(name: str, namespace: str | None = None) -> tuple[int, dict[str, str] | None]:
+    """Read a ConfigMap's ``data``: ``(status, data_or_None)``, status 0 as in
+    :func:`get_secret`."""
+    cfg = get_config()
+    if cfg is None:
+        return 0, None
+    path = f"/api/v1/namespaces/{quote(namespace or cfg.namespace)}/configmaps/{quote(name)}"
+    try:
+        status, body = _request("GET", path)
+    except KubeapiUnavailableError:
+        return 0, None
+    if status != 200:
+        return status, None
+    try:
+        return status, dict(json.loads(body).get("data") or {})
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        return status, None
+
+
+def patch_configmap(
+    name: str, data: dict[str, str], namespace: str | None = None
+) -> tuple[bool, str | None]:
+    """Merge-patch keys into an existing ConfigMap's ``data``."""
+    cfg = get_config()
+    if cfg is None:
+        return False, "ServiceAccount not mounted"
+    path = f"/api/v1/namespaces/{quote(namespace or cfg.namespace)}/configmaps/{quote(name)}"
+    try:
+        status, body = _request(
+            "PATCH",
+            path,
+            body=json.dumps({"data": data}).encode("utf-8"),
+            content_type="application/strategic-merge-patch+json",
+        )
+    except KubeapiUnavailableError as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        return True, None
+    return False, f"kubeapi status {status}: {body[:200]!r}"
+
+
 def patch_deployment_annotation(
     name: str,
     key: str,

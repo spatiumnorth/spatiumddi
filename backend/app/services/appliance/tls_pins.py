@@ -26,7 +26,7 @@ import base64
 import hashlib
 import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -36,6 +36,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.appliance import ApplianceCA, ApplianceCertificate
+from app.services.appliance import k8s
 from app.services.appliance.ca import _load_ca_private_key
 from app.services.appliance.deployment import read_deployed_cert
 
@@ -44,6 +45,13 @@ from app.services.appliance.deployment import read_deployed_cert
 #: negotiable algorithm is one more thing an interceptor could downgrade.
 PIN_SET_ALGORITHM = "rsa-pss-sha256"
 _PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+
+#: Rendered empty by the chart next to the api's TLS listener; the supervisor
+#: reads it by this name (``cp_tls.SERVED_CERTS_CONFIGMAP``).
+SERVED_CERTS_CONFIGMAP = "spatium-appliance-served-certs"
+# The supervisor refuses a copy older than a day, like the signed list, so an
+# unchanged one is re-stamped this often.
+_PUBLISH_REFRESH = timedelta(hours=1)
 
 # The endpoint is unauthenticated and building the list reads the TLS Secret
 # through the Kubernetes API and signs with the CA key, so a signed list is
@@ -118,6 +126,44 @@ async def _deployed_cert() -> tuple[str, str] | None:
         return cert_sha256(deployed[0]), leaf_pem(deployed[0])
     except ValueError:
         return None  # an unparseable Secret vouches for nothing; the rows still count
+
+
+async def publish_served_certs(db: AsyncSession) -> str:
+    """Put the served certificates into the ``spatium-appliance-served-certs``
+    ConfigMap, for the supervisors of this cluster's own nodes (#7255).
+
+    The signed list needs the CA key, and a CA the supervisor already holds.
+    With the key unreadable (#5169), the CA regenerated, or a backup's CA put
+    back, a control-plane node has neither, and before this it was locked out.
+    Its supervisor can read its own cluster's Kubernetes API, which it already
+    trusts, and takes the certificate from there. Public certificates only.
+    A remote appliance runs its own cluster and never sees this object.
+
+    Returns ``published``, ``current`` or why nothing was written.
+    """
+    certs = await _active_row_certs(db)
+    deployed = await _deployed_cert()
+    if deployed is not None:
+        certs[deployed[0]] = deployed[1]
+    if not certs:
+        return "no-certs"
+    served = "".join(certs[fp] for fp in sorted(certs))
+    status, data = await asyncio.to_thread(k8s.get_configmap, SERVED_CERTS_CONFIGMAP)
+    if status != 200 or data is None:
+        return f"unreadable ({status})"
+    now = datetime.now(UTC)
+    if data.get("served.pem") == served:
+        try:
+            if now - datetime.fromisoformat(data["issued_at"]) < _PUBLISH_REFRESH:
+                return "current"
+        except (KeyError, ValueError, TypeError):
+            pass  # no usable stamp: write one
+    ok, err = await asyncio.to_thread(
+        k8s.patch_configmap,
+        SERVED_CERTS_CONFIGMAP,
+        {"served.pem": served, "issued_at": now.isoformat()},
+    )
+    return "published" if ok else f"not written: {err}"
 
 
 async def signed_pin_set(db: AsyncSession) -> dict[str, str] | None:
