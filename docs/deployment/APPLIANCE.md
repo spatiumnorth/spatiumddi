@@ -790,22 +790,26 @@ the reference topologies are in
     Redis, the api, the worker and beat restart with it, one pod after the
     other, and keep their data. That takes about four minutes on three nodes.
     For two of them some api pods cannot use Redis yet, and `/health/ready`
-    names it.
+    names it. A copy of Redis that has the password already goes on following
+    a master that has none yet, and gives the password to the Sentinels that
+    have none (#7110). Before 1.1.2 a copy could be left behind, or there were
+    two masters:
+    [Troubleshooting](../TROUBLESHOOTING.md#a-copy-of-redis-follows-another-copy).
 
-    Then look at the copies. One of them can be left behind (#7110): it
-    follows the other copy instead of the master, and no Sentinel knows it.
+    Change the password, or take it away, at a quiet time (#7123). When you
+    take it away, everything restarts the same way. Another password restarts
+    nothing: each pod reads it when it starts next. So restart them yourself
+    right after it:
 
     ```bash
-    for i in 0 1 2; do
-      kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c redis -- \
-        redis-cli -a <password> info replication |
-        grep -E '^(role|master_host|connected_slaves):'
-    done
+    kubectl -n spatium rollout restart statefulset/spatium-control-spatiumddi-redis \
+      deployment/spatium-control-spatiumddi-{api,worker,beat}
     ```
 
-    All is well when the master has `connected_slaves:2`. If not, delete the
-    pod of the copy whose `master_host` is not the master. The new one asks
-    for the master and follows it.
+    A master that has the old password refuses a copy that has the new one or
+    none. What is written to Redis meanwhile, background jobs for instance,
+    can be lost, and a copy can be left behind. So look at the copies
+    afterwards, the same section has the commands.
 
     The supervisor may read the Secret that has it, because the Sentinels
     want the password too when it asks them for the master (below).

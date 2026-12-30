@@ -47,11 +47,13 @@ def fqdn(i: int) -> str:
 # $FAKE/failover/<host> is what its sentinel answers to SENTINEL FAILOVER: with "OK" all of
 # them name the host in $FAKE/elects from then on. $FAKE/flags/<host> is what the sentinel
 # says of the master, which last answered it in the second in $FAKE/heard/<host>, and it
-# knows two copies. Every call is logged.
+# knows two copies. A sentinel wants the password in $FAKE/wants/<host>, and $FAKE/given/<host>
+# is the one that it was given for its master. Every call is logged.
 FAKE_REDIS_CLI = r"""#!/bin/sh
 echo "$*" >> "$FAKE/calls"
 # #2873: a sentinel with requirepass refuses a client that does not send it.
-if [ -n "${FAKE_REQUIRE_AUTH:-}" ] && [ "${REDISCLI_AUTH:-}" != "$FAKE_REQUIRE_AUTH" ]; then
+wants="$(cat "$FAKE/wants/$2" 2>/dev/null || printf '%s' "${FAKE_REQUIRE_AUTH:-}")"
+if [ -n "$wants" ] && [ "${REDISCLI_AUTH:-}" != "$wants" ]; then
     echo "NOAUTH Authentication required." >&2
     exit 1
 fi
@@ -98,6 +100,10 @@ case "$sub" in
         [ "$ago" -ge 0 ] || ago=0
         printf 'last-ok-ping-reply\n%s\nconfig-epoch\n%s\nnum-slaves\n2\nquorum\n2\n' \
             "${ago}400" "$epoch" ;;
+    "") echo PONG ;; # PING
+    SENTINEL) # -x SENTINEL SET <master set> auth-pass
+        cat > "$FAKE/given/$host"
+        cat "$FAKE/answer-to-set" 2>/dev/null || echo OK ;;
 esac
 """
 # The test's data sets say how many keys they have.
@@ -119,7 +125,7 @@ cat "$FAKE/clock"
 def pod(tmp_path):
     """Run the script as one pod of a three-pod set; returns a runner."""
     tmpl, data, fake, fakebin = (tmp_path / d for d in ("tmpl", "data", "fake", "bin"))
-    kinds = ("answers", "redis", "until", "lost", "flags", "heard", "failover")
+    kinds = ("answers", "redis", "until", "lost", "flags", "heard", "failover", "wants", "given")
     for d in (tmpl, data, fakebin, *(fake / kind for kind in kinds)):
         d.mkdir(parents=True)
     (fake / "clock").write_text("1000")
@@ -222,12 +228,14 @@ def pod(tmp_path):
             follows = name == "redis" and master != me
             assert text == was + (f"replicaof {master} 6379\n" if follows else "")
         copies = data / "sentinel.copies"
+        given = {i: f.read_text() for i in range(3) if (f := fake / "given" / fqdn(i)).exists()}
         return {"redis": redis, "sentinel": sentinel, "log": r.stdout, "calls": calls,
-                "copies": copies.read_text() if copies.exists() else None,
+                "copies": copies.read_text() if copies.exists() else None, "given": given,
                 "took": int((fake / "clock").read_text()) - 1000}
 
     run.answer, run.redis, run.failover, run.volume = answer, redis, failover, volume
-    run.tmpl, run.bin = tmpl, fakebin
+    run.tmpl, run.bin, run.fake = tmpl, fakebin, fake
+    run.wants = lambda peer, password: (fake / "wants" / fqdn(peer)).write_text(password)
     run.at = lambda second: (fake / "clock").write_text(str(1000 + second))
     return run
 
@@ -817,6 +825,104 @@ def test_without_the_password_an_auth_required_sentinel_is_not_heard(pod):
     pod.answer(2, 1)
     out = pod(0, password="", require_auth="s3cretPw9x")
     assert "the sentinels name it" not in out["log"]
+
+
+# #7110: a password is set on a set that runs. The pods get it one after the other.
+PASSWORDS = ["s3cretPw9x", "a&b/c\\d \"e' x$(y) *"]
+
+
+def gives(peer: int) -> list[str]:
+    """The two calls with which a pod gives a sentinel the password."""
+    return [f"-h {fqdn(peer)} -p 26379 {what}"
+            for what in ("PING", "-x SENTINEL SET mymaster auth-pass")]
+
+
+@pytest.mark.parametrize("password", PASSWORDS, ids=["plain", "special"])
+@pytest.mark.parametrize("master", [2, 0], ids=["master", "copy"])
+def test_the_first_new_pod_gives_the_password_to_the_sentinels_that_have_none(
+        pod, master, password):
+    for peer in (0, 1):
+        pod.answer(peer, master=master)
+    pod.redis(0, keys=7, link="none")
+    pod.volume(keys=7)
+    out = pod(2, password=password)
+    assert out["given"] == {0: password, 1: password}
+    # Last of all: a sentinel that gets a password closes its connections, and when it is
+    # choosing a master at that moment, it finds no copy fit for it.
+    assert sorted(out["calls"][-4:]) == sorted(gives(0) + gives(1))
+    assert not any("PING" in c or "SET" in c for c in out["calls"][:-4])
+    for peer in (0, 1):
+        assert f"gave the password to the sentinel of {STS}-{peer}\n" in out["log"]
+
+
+def test_the_sentinels_get_the_password_when_they_have_chosen(pod):
+    """They lost this pod four seconds ago, and choose redis-1 five seconds later."""
+    for peer in (0, 1):
+        pod.answer(peer, master=2, epoch=1)
+        pod.failover(peer, heard=-4)
+        pod.answer(peer, master=1, epoch=2, after=5)
+    pod.redis(1, keys=7, link="none")
+    pod.volume(keys=7)
+    out = pod(2, password="s3cretPw9x")
+    assert replicaof(out["redis"]) == fqdn(1) and out["took"] == 5
+    assert out["given"] == {0: "s3cretPw9x", 1: "s3cretPw9x"}
+    assert not any("PING" in c or "SET" in c for c in out["calls"][:-4])
+
+
+def test_the_second_new_pod_gives_it_only_to_the_sentinel_that_has_none(pod):
+    pod.wants(2, "s3cretPw9x")
+    for peer in (0, 2):
+        pod.answer(peer, master=0)
+    pod.redis(0, keys=7, link="none")
+    assert pod(1, password="s3cretPw9x")["given"] == {0: "s3cretPw9x"}
+
+
+@pytest.mark.parametrize("has", ["s3cretPw9x", "the-old-one"], ids=["same", "other"])
+def test_a_sentinel_that_has_a_password_keeps_the_one_it_has(pod, has):
+    """In a restart that changes nothing, and in one that changes the password (#7123)."""
+    pod.wants(0, has)
+    pod.wants(2, "s3cretPw9x")
+    for peer in (0, 2):
+        pod.answer(peer, master=2)
+    pod.redis(2, keys=7, link="none")
+    out = pod(1, password="s3cretPw9x")
+    assert out["given"] == {} and not any("SET" in c for c in out["calls"])
+    assert out["log"].splitlines() == [
+        f"render-config: {STS}-1 starts as a replica of {fqdn(2)} (the sentinels name it)"]
+
+
+@pytest.mark.parametrize("password,answers", [("", True), ("s3cretPw9x", False)],
+                         ids=["no-password", "cold-start"])
+def test_without_a_password_or_an_answer_there_is_nothing_to_give(pod, password, answers):
+    if answers:
+        for peer in (0, 1):
+            pod.answer(peer, master=0)
+    out = pod(2, password=password)
+    assert out["given"] == {} and not any("PING" in c or "SET" in c for c in out["calls"])
+
+
+@pytest.mark.parametrize("trouble", ["silent", "refuses"])
+def test_a_sentinel_that_does_not_take_it_does_not_stop_the_start(pod, trouble):
+    """At most for as long as one call may take, and the other one gets the password."""
+    for peer in (0, 1):
+        pod.answer(peer, master=0)
+    pod.redis(0, keys=7, link="none")
+    if trouble == "refuses":
+        (pod.fake / "answer-to-set").write_text("ERR no\n")
+    (pod.bin / "timeout").write_text(f"""#!/bin/sh
+limit="$1"; shift
+case "{trouble} $*" in
+    "silent "*"{fqdn(1)} -p 26379 PING") sleep "$limit"; exit 124 ;;
+esac
+exec "$@"
+""")
+    (pod.bin / "timeout").chmod(0o755)
+    out = pod(2, password="s3cretPw9x")
+    assert replicaof(out["redis"]) == fqdn(0)
+    if trouble == "silent":
+        assert out["took"] == 5 and out["given"] == {0: "s3cretPw9x"}
+    else:
+        assert out["took"] == 0 and out["log"].count("could not give the password") == 2
 
 
 def test_sentinel_template_requires_the_password_when_auth_is_on():

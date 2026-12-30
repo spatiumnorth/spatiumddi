@@ -77,6 +77,11 @@ data:
     {{- if $authEnabled }}
     requirepass __PASSWORD__
     masterauth __PASSWORD__
+    # #7110: the user's name goes with the password. When a password is set on a
+    # running set, the pods get it one after the other, and the first ones have to
+    # follow a master that has none yet. Redis refuses a password alone then, and
+    # takes it together with the name.
+    masteruser default
     {{- end }}
   # #1442 — how many pods render-config asks for the current master. Here
   # rather than in the pod's env so a promote that grows the set re-renders
