@@ -157,6 +157,19 @@ Addresses and subnets:
   are refused and get another address, or none when the pool is more
   than half full, until the old leases end. Do it out of hours, or
   shorten the lease time a day before (#6867).
+- **While one server of a hot-standby DHCP pair is off, do not add a
+  subnet or make one larger.** A new subnet does not reach the server
+  that still runs when that one is the primary, so nobody in it gets an
+  address. A subnet that is made larger (Tools, Resize) goes missing on
+  that server altogether: its clients are refused until the other
+  server is back. The console shows nothing of either. Bring the other
+  server back first. If that takes long and the HA Peer URLs hold
+  addresses, as on an appliance, set the group to Load Balancing: after
+  about a minute without DHCP the new subnet is served too. Every
+  further DHCP change costs that minute again while the server is off.
+  Go back to Hot Standby once both have run for a minute. With names in
+  the URLs do not do this, see the DHCP failover entry above. 1.1.0 has
+  the same fault (#7221).
 - **Deleting a subnet whose addresses a firewall integration mirrors
   from DHCP leases** (FortiGate, PAN-OS, Meraki, OPNsense) also
   deletes the E911 bindings, OT and BACnet devices and multicast
