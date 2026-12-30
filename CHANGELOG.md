@@ -30,9 +30,10 @@ fixes: for appliances and clusters under load and during an upgrade,
 for DHCP on Kea, for DNS and IPAM, and for what the console says
 when something is refused or cannot be read. It is built from
 1.1.1-soak.4, which ran for 48 hours on a three-node appliance;
-since then it adds two fixes for the Operator Copilot (#6985, #6694)
-and one for the plain Kubernetes manifests (#6664). It adds two
-small database migrations. Please read "Known issues" before you
+since then it adds two fixes for the Operator Copilot (#6985, #6694),
+one for the plain Kubernetes manifests (#6664), one for upgrades with
+the Helm chart (#7181) and one for packet forwarding on the
+appliance. It adds two small database migrations. Please read "Known issues" before you
 upgrade a cluster or import data.
 
 ### Highlights
