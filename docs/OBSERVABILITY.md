@@ -1441,6 +1441,16 @@ not bare numbers: it reads `[latest reading: ...]` and says what each number
 is, as in "[latest reading: score 58/100 across 3 hourly window(s), 40
 queries]" (#6364).
 
+An open event of the DNS tunneling, beaconing and DGA rules closes only when
+the hours since were scored and the client is not among them (#7121). The rules
+look back six hours. When the newest scored hour began more than two hours ago,
+finding nothing says nothing, so the event stays open and its message ends with
+`held open until something newer than 2026-12-29 08:00 UTC is scored`. The next
+query of any client that is scored ends that. When none will come, for example
+because query logging was switched off for good, resolve the event, mute the
+client or switch the module off. Otherwise it closes when the last scored hour
+is pruned, after 30 days.
+
 A pass is built to fail safely (#2261). Each rule runs in its own
 savepoint, so a rule whose query errors or times out is logged as
 `alert_rule_eval_failed` and skipped while the rest of the pass
