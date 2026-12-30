@@ -1110,6 +1110,29 @@ async def _dispatch_claimed(
                     ),
                 )
         jobs = [j for j in jobs if j.zone_name not in blocked]
+    left: set[uuid.UUID] = set()
+    sent: set[uuid.UUID] = set()
+    if jobs:
+        # Read last, right before the send: a claimed change can wait behind
+        # other servers' for a while, and its zone can be deleted or moved then.
+        zones = await _zones_of_ops(bind, server, rows)
+        zone_of = {r.id: r.zone_id for r in rows}
+        sendable: list[agentless_reconcile.Job] = []
+        for job in jobs:
+            found = [zones[z] for oid in job.op_ids if (z := zone_of.get(oid)) is not None]
+            if any(z.left for z in found):
+                left.update(job.op_ids)
+            elif any(z.refused for z in found):
+                _record(
+                    job,
+                    f"zone {job.zone_name} could not be created at the provider: "
+                    "it is in the Trash",
+                )
+            else:
+                sendable.append(job)
+                if not any(z.found_there for z in found):
+                    sent.update(job.op_ids)
+        jobs = sendable
     if jobs:
         try:
             driver = get_driver(server.driver)
@@ -1205,6 +1228,12 @@ async def _dispatch_claimed(
                 row.next_attempt_at = None
                 row.updated_at = now
                 continue
+            if row.id in left:
+                row.state = "superseded"
+                row.last_error = "Not sent: the zone was deleted, or moved to another group."
+                row.next_attempt_at = None
+                row.updated_at = now
+                continue
             error = errors.get(row.id, "dispatch produced no result")
             if error is not None:
                 failures.append((row, error))
@@ -1259,7 +1288,7 @@ async def _dispatch_claimed(
     if len(current) < len(ids):
         kept_ids = {r.id for r in current}
         await _retract_zone_removed_mid_dispatch(
-            bind, server, [r for r in rows if r.id not in kept_ids]
+            bind, server, [r for r in rows if r.id in sent and r.id not in kept_ids]
         )
     if applied or failures:
         logger.info(
@@ -1277,6 +1306,47 @@ async def _dispatch_claimed(
     }
     await _report_served_serials(bind, server, applied_zones)
     return {r.id: r for r in current}
+
+
+@dataclass(frozen=True)
+class _OpZone:
+    """The zone of a claimed op as it is now, seen from the op's server."""
+
+    #: Deleted for good, or no longer in the server's group.
+    left: bool = False
+    #: In the Trash, and never created there.
+    refused: bool = False
+    #: Auto-created by SpatiumDDI, but the server had one of that name already.
+    found_there: bool = False
+
+
+async def _zones_of_ops(
+    bind: Any, server: DNSServer, rows: Collection[DNSRecordOp]
+) -> dict[uuid.UUID, _OpZone]:
+    ids = {r.zone_id for r in rows if r.zone_id is not None}
+    out = {zone_id: _OpZone(left=True) for zone_id in ids}
+    if not ids:
+        return out
+    async with AsyncSession(bind) as s:
+        zones = await s.scalars(
+            select(DNSZone)
+            .where(DNSZone.id.in_(ids), DNSZone.group_id == server.group_id)
+            .execution_options(include_deleted=True)
+        )
+        for zone in zones.all():
+            created = str(server.id) in (zone.agentless_created_server_ids or [])
+            refused = False
+            if (
+                zone.deleted_at is not None
+                and zone.agentless_create_due_at is not None
+                and not created
+            ):
+                _moved, in_place = await agentless_held.known_copies(s, zone.id)
+                refused = server.id not in in_place
+            out[zone.id] = _OpZone(
+                refused=refused, found_there=zone.is_auto_generated and not created
+            )
+    return out
 
 
 async def _report_served_serials(
@@ -1345,6 +1415,9 @@ async def _retract_zone_removed_mid_dispatch(
     lease, a zone move, a server move, a soft delete), so it fires only when
     every one of these holds:
 
+    - the change was sent, which it is not while the zone's create is refused:
+      a zone of that name there is not SpatiumDDI's (nor is one that an
+      auto-created zone only found there);
     - the op carries the id of the zone it was queued for, and that zone row
       is gone (a permanent delete; a soft-deleted or moved zone still has its
       row, and an op queued before ``zone_id`` existed is left alone);
@@ -1617,6 +1690,9 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
             apex = await technitium_api_apex.zone_apex_for(s, zone)
+    await agentless_held.note_copy_ids(bind, zone, [srv for srv in servers if srv.id in in_place])
+    async with AsyncSession(bind) as s:
+        remembered = await agentless_held.remembered_copies(s, zone)
     outcomes: dict[uuid.UUID, str | None] = {}
     created: list[str] = []
     for server in servers:
@@ -1632,7 +1708,9 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                     and (o.id in in_place or outcomes.get(o.id, "not there") is None)
                 ]
                 try:
-                    same_copy = await agentless_held.reaches_the_copy_of(server, have_it, zone.name)
+                    same_copy = await agentless_held.reaches_the_copy_of(
+                        server, have_it, zone.name, remembered.get(server.id, {})
+                    )
                 except Exception as exc:  # noqa: BLE001 — post-commit; retried
                     outcomes[server.id] = ps_error_text(str(exc), 500) or exc.__class__.__name__
                     continue
@@ -1700,6 +1778,7 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             )
             .execution_options(synchronize_session=False)
         )
+        deleted_meanwhile = False
         if created:
             # Durable "SpatiumDDI created it here" (#1771); a retry after a
             # partial failure keeps what an earlier attempt recorded.
@@ -1708,9 +1787,10 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                     select(DNSZone)
                     .where(DNSZone.id == zone_id)
                     .with_for_update()
-                    .execution_options(populate_existing=True)
+                    .execution_options(populate_existing=True, include_deleted=True)
                 )
             ).scalar_one_or_none()
+            deleted_meanwhile = row is None
             if row is not None:
                 row.agentless_created_server_ids = sorted(
                     set(row.agentless_created_server_ids or []) | set(created)
@@ -1722,6 +1802,17 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                 s, zone, [sid for sid, error in outcomes.items() if error is None]
             )
         await s.commit()
+    if deleted_meanwhile:
+        # Deleted for good while the create was on its way: the delete read it
+        # as never made there, so what was just made is taken away here.
+        made_op = DNSRecordOp(zone_id=zone_id, zone_name=zone.name, op="create", record={})
+        for server in servers:
+            if str(server.id) in created:
+                await _retract_zone_removed_mid_dispatch(bind, server, [made_op])
+    if not done:
+        await agentless_held.note_copy_ids(
+            bind, zone, [srv for srv in servers if outcomes.get(srv.id, "not there") is None]
+        )
     return outcomes
 
 

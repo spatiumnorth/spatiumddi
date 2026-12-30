@@ -28,7 +28,7 @@ from app.drivers.dns.windows import WindowsDNSDriver
 from app.models.auth import User
 from app.models.dns import DNSRecordOp, DNSServer, DNSServerGroup, DNSZone
 from app.services import acme as acme_svc
-from app.services.dns import agentless_held
+from app.services.dns import agentless_held, record_ops
 from app.services.dns.agentless_held import zones_owed_a_delete
 from app.services.dns.record_ops import note_zones_seen_at_provider
 from app.tasks.prune_logs import _sweep_with_session
@@ -744,6 +744,199 @@ async def test_a_delete_done_through_the_same_account_is_not_queued(
     await op.site.sweep()
 
     assert provider.exists and provider.at("handmade") == ["192.0.2.99"]
+
+
+@pytest.mark.parametrize("permanent", [True, False])
+async def test_a_zone_deleted_while_it_is_being_created_is_not_left_there(
+    rig: tuple[Operator, Zone], monkeypatch: pytest.MonkeyPatch, permanent: bool
+) -> None:
+    op, provider = rig
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    await op.enabled(False)
+    await op.make_zone()
+    await op.add("www", "192.0.2.10")
+    cls = _CLASSES[op.site.server.driver]
+    apply = cls.apply_zone_change
+    created: list[str] = []
+
+    async def slow(self: Any, server: Any, zone: Any, what: str, **kw: Any) -> bool:
+        changed = await apply(self, server, zone, what, **kw)
+        if what == "create" and not created:
+            created.append(zone.name)
+            query = "?permanent=true" if permanent else ""
+            await op.call("DELETE", f"/zones/{op.zone_id}{query}", 204)
+        return changed
+
+    monkeypatch.setattr(cls, "apply_zone_change", slow)
+    await op.enabled(True)
+    await op.site.sweep()
+    assert created
+
+    if not permanent:  # it can be restored from the Trash, and goes with it
+        assert provider.exists
+        zone = await op.site.db.get(
+            DNSZone,
+            uuid.UUID(op.zone_id),
+            populate_existing=True,
+            execution_options={"include_deleted": True},
+        )
+        assert zone is not None
+        assert zone.agentless_created_server_ids == [str(op.site.server.id)]
+    else:
+        assert not provider.exists
+
+
+async def _leaves(op: Operator, how: str) -> None:
+    """The server that has the zone is removed, or moved to another group."""
+    server = op.site.server
+    if how == "removed":
+        await op.site.db.delete(server)
+    else:
+        server.group_id = (await _group(op.site.db)).id
+        server.is_primary = False
+    await op.site.db.commit()
+
+
+@pytest.mark.parametrize("state", ["read", "not read", "in the trash"])
+@pytest.mark.parametrize("how", ["removed", "moved"])
+@pytest.mark.parametrize("driver", _TELL_IDS)
+async def test_the_live_zone_stays_when_the_server_that_has_it_left_the_group(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+    how: str,
+    state: str,
+) -> None:
+    """The other server, off until then, is still owed the delete of an earlier
+    zone of the name. Two tokens of one account look like two accounts."""
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(
+        _CLASSES[driver], "provider_identity", lambda _self, srv: f"account {srv.id}"
+    )
+    away = await _second_server_off(op)
+    await op.delete_zone()
+    await op.make_zone()
+    await op.add("www", "192.0.2.20")
+    if state != "not read":
+        await op.site.sweep()
+    if state == "in the trash":
+        await op.call("DELETE", f"/zones/{op.zone_id}", 204)
+    await _leaves(op, how)
+    away.is_primary = away.is_enabled = True
+    await db_session.commit()
+    await op.site.sweep()
+
+    assert provider.exists and provider.at("www") == ["192.0.2.20"]
+    if state == "read":
+        added = await op.add("mail", "192.0.2.30")
+        assert provider.at("mail") == ["192.0.2.30"], added["provider_warning"]
+        zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+        assert zone is not None and not zone.agentless_create_error
+
+
+async def test_the_old_zone_in_another_account_goes_when_the_other_server_left(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, first = await _operator(client, db_session, monkeypatch, "digitalocean")
+    away = await _second_server_off(op)
+    second = Zone()
+    second.add("old", "A", "192.0.2.10")
+    accounts = {op.site.server.id: first, away.id: second}
+
+    async def apply_zone_change(_self: Any, server: Any, _zone: Any, what: str, **_kw: Any) -> bool:
+        accounts[server.id].exists, accounts[server.id].rows = what == "create", []
+        return True
+
+    async def zone_copy_ids(_self: Any, server: Any, _name: str) -> frozenset[str]:
+        return frozenset({str(server.id)}) if accounts[server.id].exists else frozenset()
+
+    monkeypatch.setattr(DigitalOceanDNSDriver, "apply_zone_change", apply_zone_change)
+    monkeypatch.setattr(DigitalOceanDNSDriver, "zone_copy_ids", zone_copy_ids)
+    await op.delete_zone()
+    await op.make_zone()
+    await op.site.sweep()
+    await _leaves(op, "removed")
+    away.is_primary = away.is_enabled = True
+    await db_session.commit()
+    await op.site.sweep()
+
+    assert first.exists
+    assert second.exists and second.at("old") == []
+
+
+@pytest.mark.parametrize("source", ["stays", "removed"])
+@pytest.mark.parametrize("driver", _TELL_IDS)
+async def test_a_zone_moved_to_a_server_that_is_off_is_known_by_its_ids(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+    source: str,
+) -> None:
+    """One token each, so nothing but the zone itself says it is one account."""
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(_CLASSES[driver], "provider_identity", lambda _self, _srv: None)
+    www = await op.add("www", "192.0.2.10")
+    target = await _group(db_session)
+    twin = _twin(op.site.server, target.id)
+    twin.is_enabled = False
+    db_session.add(twin)
+    await db_session.commit()
+    await _move(op, target)
+    assert provider.exists
+    op.group = f"/api/v1/dns/groups/{target.id}"
+    await op.edit(www, "192.0.2.20")
+    if source == "removed":
+        await op.site.sweep()
+        await _leaves(op, "removed")
+    twin.is_enabled = True
+    await db_session.commit()
+    await op.site.sweep()
+    await op.add("mail", "192.0.2.30")
+
+    assert provider.exists and provider.at("www") == ["192.0.2.20"]
+    assert provider.at("mail") == ["192.0.2.30"]
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None and not zone.agentless_create_error
+
+
+@pytest.mark.parametrize("how", ["deleted", "in the trash", "moved"])
+async def test_a_change_in_hand_of_a_refused_zone_leaves_the_one_that_is_there(
+    rig: tuple[Operator, Zone], monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The refused zone goes while the retry has its record change in hand."""
+    op, provider = rig
+    db = op.site.db
+    if how == "moved" and op.site.server.driver == "windows_dns":
+        pytest.skip("the move reads the zone over WinRM first")
+    await _refused(op, provider)
+    target = await _group(db)
+    await db.execute(
+        update(DNSRecordOp)
+        .where(DNSRecordOp.op.not_in(("zone_create", "zone_delete")))
+        .values(state="pending", next_attempt_at=None)
+    )
+    await db.commit()
+    dispatch = record_ops._dispatch_claimed
+    taken: list[int] = []
+
+    async def late(bind: Any, server: Any, rows: Any, **kw: Any) -> Any:
+        if not taken:
+            taken.append(len(rows))
+            if how == "moved":
+                await _move(op, target)
+            else:
+                query = "?permanent=true" if how == "deleted" else ""
+                await op.call("DELETE", f"/zones/{op.zone_id}{query}", 204)
+        return await dispatch(bind, server, rows, **kw)
+
+    monkeypatch.setattr(record_ops, "_dispatch_claimed", late)
+    await op.site.sweep()
+
+    assert taken and taken[0] >= 1
+    assert provider.exists and provider.at("www") == ["192.0.2.99"]
 
 
 @pytest.mark.parametrize("how", ["removed", "moved"])

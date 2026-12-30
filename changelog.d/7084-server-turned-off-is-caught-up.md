@@ -13,7 +13,8 @@
   zone deleted for good meanwhile is deleted at
   the server once it is on. Two servers of a group that share one
   provider account are recognised by the provider's own ids, so the
-  second one neither deletes nor refuses the zone of the first. Changes
+  second one neither deletes nor refuses the zone of the first, also
+  when that server has left the group since. Changes
   dropped by an older version before the upgrade cannot be recovered:
   compare them with the zone's *Drift* tab. ACME DNS-01 requests against
   such a server now time out instead of reporting success, the retries
@@ -23,3 +24,9 @@
   or Technitium server, a move with one of the servers turned off deleted
   the zone at the provider. The copy is now kept, as it is when both are
   on.
+- **A zone at the provider that SpatiumDDI only found there is no longer
+  deleted by a late record change (#7084).** A zone deleted for good
+  while a change of it was being sent had its removal sent once more,
+  whether or not SpatiumDDI had made the zone there. For a subnet's
+  reverse zone that could delete a zone made by hand. A change whose zone
+  is gone is now not sent at all.

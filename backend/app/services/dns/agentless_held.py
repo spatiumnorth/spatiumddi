@@ -18,13 +18,14 @@ queue and sent by the retry sweep once the server is on again, or resumed:
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers._winrm import ps_error_text
@@ -101,6 +102,8 @@ async def queue_zone_create(
             )
         )
     await note_in_place(db, zone, in_place_on)
+    have_it = await db.scalars(select(DNSServer).where(DNSServer.id.in_(list(in_place_on))))
+    await remember_copies(db, zone, have_it.all())
     zone.agentless_create_due_at = datetime.now(UTC) + record_ops.AGENTLESS_DISPATCH_GRACE
     zone.agentless_create_error = "; ".join(
         f"{s.name}: the server is {'paused' if s.is_enabled else 'turned off'}" for s in servers
@@ -139,33 +142,149 @@ async def note_in_place(s: AsyncSession, zone: DNSZone, server_ids: Collection[u
     await s.flush()
 
 
+def _identity(server: DNSServer) -> str | None:
+    """The provider account (or address) of ``server`` as a digest: it is only
+    ever compared."""
+    identity = get_driver(server.driver).provider_identity(server)
+    return None if identity is None else hashlib.sha256(identity.encode()).hexdigest()
+
+
+async def _waiting_ops(s: AsyncSession, zone: DNSZone) -> list[DNSRecordOp]:
+    """What servers of the zone's group are owed under its name: its create, or
+    the delete of an earlier zone."""
+    rows = await s.scalars(
+        select(DNSRecordOp)
+        .join(DNSServer, DNSServer.id == DNSRecordOp.server_id)
+        .where(
+            DNSServer.group_id == zone.group_id,
+            DNSRecordOp.state.in_(_UNSENT),
+            or_(
+                and_(DNSRecordOp.op == ZONE_CREATE, DNSRecordOp.zone_id == zone.id),
+                and_(DNSRecordOp.op == ZONE_DELETE, DNSRecordOp.zone_name == zone.name),
+            ),
+        )
+        .order_by(DNSRecordOp.id)
+        .with_for_update(of=DNSRecordOp)
+        .execution_options(populate_existing=True)
+    )
+    return list(rows)
+
+
+def _copies(op: DNSRecordOp, zone: DNSZone) -> dict[str, dict[str, Any]]:
+    kept = (op.record or {}).get("copies") or {}
+    return dict(kept.get("at") or {}) if kept.get("zone") == str(zone.id) else {}
+
+
+async def remember_copies(s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer]) -> None:
+    """Write into the waiting ops that ``servers`` have ``zone``.
+
+    A waiting server may use the same account, and then finds that copy. The
+    server that has it can leave the group, or be removed, before the other one
+    is on again, so what tells the copy apart is kept with the op."""
+    if not servers:
+        return
+    await s.flush()
+    group = select(DNSServer.id, DNSServer.driver).where(DNSServer.group_id == zone.group_id)
+    drivers = dict((await s.execute(group)).tuples().all())
+    for op in await _waiting_ops(s, zone):
+        at = _copies(op, zone)
+        for server in servers:
+            if server.id != op.server_id and server.driver == drivers.get(op.server_id):
+                at.setdefault(str(server.id), {"identity": _identity(server), "ids": None})
+        if at:
+            op.record = {**(op.record or {}), "copies": {"zone": str(zone.id), "at": at}}
+    await s.flush()
+
+
+async def note_copy_ids(bind: Any, zone: DNSZone, have_it: Sequence[DNSServer]) -> None:
+    """``remember_copies`` for ``have_it``, with the ids the provider gave each
+    copy. They are read once, while the server that has it can be asked."""
+    async with AsyncSession(bind, expire_on_commit=False) as s:
+        await remember_copies(s, zone, have_it)
+        missing = {
+            uuid.UUID(sid)
+            for op in await _waiting_ops(s, zone)
+            for sid, copy in _copies(op, zone).items()
+            if not copy.get("ids")
+        }
+        servers = (
+            (await s.scalars(select(DNSServer).where(DNSServer.id.in_(missing)))).all()
+            if missing
+            else []
+        )
+        await s.commit()
+    found: dict[str, list[str]] = {}
+    for server in servers:
+        if held_reason(server) is not None:
+            continue
+        try:
+            ids = await get_driver(server.driver).zone_copy_ids(server, zone.name)
+        except Exception as exc:  # noqa: BLE001 — asked again on the next pass
+            logger.warning(
+                "dns.zone.copy_ids_unread",
+                server=str(server.id),
+                zone=zone.name,
+                error=ps_error_text(str(exc), 500),
+            )
+            continue
+        if ids:
+            found[str(server.id)] = sorted(ids)
+    if not found:
+        return
+    async with AsyncSession(bind) as s:
+        for op in await _waiting_ops(s, zone):
+            at = _copies(op, zone)
+            if not at.keys() & found.keys():
+                continue
+            at = {sid: {**c, "ids": found.get(sid, c.get("ids"))} for sid, c in at.items()}
+            op.record = {**(op.record or {}), "copies": {"zone": str(zone.id), "at": at}}
+        await s.commit()
+
+
+async def remembered_copies(
+    s: AsyncSession, zone: DNSZone
+) -> dict[uuid.UUID, dict[str, dict[str, Any]]]:
+    """Per waiting server, the copies of ``zone`` written into its ops."""
+    out: dict[uuid.UUID, dict[str, dict[str, Any]]] = {}
+    for op in await _waiting_ops(s, zone):
+        out.setdefault(op.server_id, {}).update(_copies(op, zone))
+    return out
+
+
 async def reaches_the_copy_of(
-    server: DNSServer, others: Sequence[DNSServer], zone_name: str
+    server: DNSServer,
+    others: Sequence[DNSServer],
+    zone_name: str,
+    remembered: dict[str, dict[str, Any]],
 ) -> bool | None:
     """Whether the copy of the zone at ``server``'s provider is the one that
-    ``others`` (servers of the same driver) have. None when nothing tells.
+    ``others`` (servers of the same driver) have, or one ``remembered`` in what
+    the server is owed. None when nothing tells.
 
     Raises when the provider cannot be asked."""
-    if not others:
+    if not others and not remembered:
         return False
     driver = get_driver(server.driver)
-    mine = driver.provider_identity(server)
+    mine = _identity(server)
+    identities = {sid: copy.get("identity") for sid, copy in remembered.items()}
+    identities |= {str(o.id): _identity(o) for o in others}
+    if mine is not None and mine in identities.values():
+        return True
+    ids = await driver.zone_copy_ids(server, zone_name)
+    if ids is None:
+        return None if mine is None or None in identities.values() else False
+    if not ids:
+        return False  # nothing there
+    by_id = {str(o.id): o for o in others}
     verdict: bool | None = False
-    ids: frozenset[str] | None = None
-    for other in others:
-        theirs = driver.provider_identity(other)
-        if mine is not None and mine == theirs:
+    for sid in identities:
+        theirs = set(remembered.get(sid, {}).get("ids") or ())
+        if sid in by_id and not ids & theirs:
+            theirs |= await driver.zone_copy_ids(by_id[sid], zone_name) or frozenset()
+        if ids & theirs:
             return True
-        if ids is None:
-            ids = await driver.zone_copy_ids(server, zone_name)
-        other_ids = await driver.zone_copy_ids(other, zone_name) if ids is not None else None
-        if ids is None:
-            if mine is None or theirs is None:
-                verdict = None
-        elif not other_ids:
+        if not theirs:
             verdict = None  # it should have the zone: nothing to compare with
-        elif ids & other_ids:
-            return True
     return verdict
 
 
@@ -346,9 +465,10 @@ async def send_zone_delete(
         same_name = (
             (
                 await s.execute(
-                    select(DNSZone).where(
-                        DNSZone.group_id == group_id, DNSZone.name == row.zone_name
-                    )
+                    # One in the Trash can be live there, and be restored.
+                    select(DNSZone)
+                    .where(DNSZone.group_id == group_id, DNSZone.name == row.zone_name)
+                    .execution_options(include_deleted=True)
                 )
             )
             .scalars()

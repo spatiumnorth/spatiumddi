@@ -10188,6 +10188,11 @@ async def move_zone_commit(
         others = await shared_zone_copy_servers(db, zone, group_id=source_group_id)
         shared.keep_ids |= others.keep_ids
         shared.notes.extend(n for n in others.notes if n not in shared.notes)
+        # #7084 — a target that is off may find the copy that stays there.
+        kept = await db.scalars(
+            select(DNSServer).where(DNSServer.id.in_(shared.keep_ids - never_made))
+        )
+        await agentless_held.remember_copies(db, zone, kept.all())
         await _push_zone_to_agentless_servers(
             db,
             zone,
