@@ -188,6 +188,26 @@ DNS and DHCP servers:
   for the whole server) are not read by the import, the parity check
   or the sync, and nothing says so. Add them to the scopes in
   SpatiumDDI before you switch (#6987).
+- **Hosted DNS providers (Cloudflare, Route 53, Azure DNS, Google
+  Cloud DNS and the others): check what is live after a change.** An
+  edited or deleted record can stay at the provider and go on
+  answering, and a change that had to wait for the provider can undo a
+  newer one. After an edit, a delete or an outage open the zone's
+  Drift: what it lists as extra on the server is still live (at some
+  providers it always lists their own SOA record). Bring a domain that
+  is already live in with Import, never with Add Zone: Add Zone can
+  take over the live zone at Azure DNS and Cloudflare. If you then
+  delete it, the live zone goes too once the Trash is emptied, which
+  happens by itself after 30 days. SPF, DKIM and DMARC records at
+  Route 53, Google and Azure can be refused or published wrong. All of
+  this is in 1.1.0 too (#7074 to #7084).
+- **Names from the Kubernetes, NetBird and Tailscale integrations can
+  stay old or missing on the DNS servers.** The zone page shows the
+  new state and the servers do not. After a change at the source, add
+  any zone to the server group or restart its DNS agents. Do not press
+  Sync with Servers for these zones: it can bring an old name back. For
+  hosted and Windows DNS servers see the issue. 1.1.0 does it too
+  (#7141).
 - **Windows DNS servers without WinRM credentials** get an MX
   priority of 0 as 10 (#6748).
 - **Type the target of a CNAME or DNAME with letters outside ASCII
@@ -224,6 +244,10 @@ Appliance:
 - **Changing the address of a node with one network port on its
   Network screen (F4)** needs a reboot right away. Allow about 20
   minutes for it (#6642).
+- **Setting, changing or removing the Redis password on a running
+  cluster** can lose background jobs that start during the restart.
+  Do it at a quiet time, and check the three Redis copies afterwards
+  as the issue describes (#7110, #7123).
 - **Restoring the backup of a cluster onto one node** asks the
   database for more copies than there are nodes, and an upgrade does
   not finish in that state. Ask us before you upgrade such an
@@ -249,7 +273,9 @@ Appliance:
 
 - **The appliance forwards packets for the cluster's internal networks only
   between its own nodes and pods.** A machine elsewhere that routes the pod
-  or Service CIDRs by way of an appliance no longer reaches them. Published
+  or Service CIDRs by way of an appliance no longer reaches them, and a packet
+  that arrives from outside with one of their addresses as its source is not
+  forwarded. Published
   addresses and ports (the Web UI, DNS, DHCP, NodePorts, hostPorts and
   MetalLB addresses) work as before. If you added such a route on purpose,
   use one of those instead; see "Pod and Service networks" in the appliance

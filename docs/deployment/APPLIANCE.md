@@ -2113,7 +2113,8 @@ route them by way of this node.
 The appliance forwards packets for the cluster's internal networks (the pod
 and Service CIDRs chosen at install) only between its own nodes and pods. A
 machine elsewhere that routes those CIDRs by way of an appliance gets no
-answer: its packets are dropped on arrival.
+answer: its packets are dropped on arrival. The same goes for a packet that
+arrives from outside with a pod or Service address as its source.
 
 **If you routed to pod or Service addresses on purpose** (a static route on a
 router or a monitoring host pointing a pod or Service CIDR at an appliance
