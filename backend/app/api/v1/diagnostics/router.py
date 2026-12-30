@@ -22,7 +22,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.diagnostics import InternalError
 from app.services import secrets_health
-from app.services.api_token_scopes import read_only_post
+from app.services.api_token_scopes import token_write
 from app.services.dns_names_report import scan_name_conformance
 from app.services.encrypted_health import undecryptable_secrets
 
@@ -321,7 +321,7 @@ async def secrets_health_report(db: DB, current_user: SuperAdmin) -> secrets_hea
 
 
 @router.post("/secrets-health/check", response_model=secrets_health.SecretsHealth)
-@read_only_post
+@token_write("Runs the check and replaces its stored result.")
 async def secrets_health_check_now(
     db: DB, current_user: SuperAdmin
 ) -> secrets_health.SecretsHealth:
