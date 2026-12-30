@@ -567,6 +567,35 @@ async def test_a_server_that_is_on_gets_a_new_zones_records_while_another_is_off
         assert (zone.agentless_create_error or "").startswith(f"{waiting.name}: ")
 
 
+@pytest.mark.parametrize("driver", _TELL_IDS)
+async def test_the_primary_gets_the_waiting_records_into_the_zone_another_server_made(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    """The primary is the one that was off; two tokens of one account."""
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(
+        _CLASSES[driver], "provider_identity", lambda _self, srv: f"account {srv.id}"
+    )
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    db_session.add(_twin(op.site.server, op.site.server.group_id))
+    await db_session.commit()
+    await op.enabled(False)
+    await op.make_zone()
+    www = await op.add("www", "192.0.2.10")
+    await op.edit(www, "192.0.2.20")
+    assert provider.exists and provider.at("www") == []
+
+    await op.enabled(True)
+    await op.site.sweep()
+
+    assert provider.at("www") == ["192.0.2.20"]
+    added = await op.add("mail", "192.0.2.30")
+    assert provider.at("mail") == ["192.0.2.30"], added["provider_warning"]
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None and not zone.agentless_create_error
+
+
 async def test_a_zone_is_deleted_where_it_is_while_another_server_never_got_it(
     client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
