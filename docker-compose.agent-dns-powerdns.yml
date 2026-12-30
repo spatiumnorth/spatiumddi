@@ -27,7 +27,7 @@ name: spatiumddi-agent-dns-powerdns
 #
 # For multi-server PowerDNS groups, run this compose file on each
 # additional VM with DNS_HOSTNAME set to a unique server name and
-# the same AGENT_GROUP — the control plane wires them into the same
+# the same DNS_AGENT_GROUP — the control plane wires them into the same
 # PowerDNS-driver group automatically.
 #
 # Mixing drivers in one group is rejected by the control plane —
