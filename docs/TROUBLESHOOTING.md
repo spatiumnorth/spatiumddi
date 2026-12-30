@@ -710,7 +710,7 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 
 ## Appliance CA key unreadable {#appliance-ca-key-unreadable}
 
-**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
+**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances usually keep heartbeating, but their 90-day certificates cannot be renewed. **From 1.1.0**, a control-plane node whose supervisor has not pinned the current Web UI certificate stops heartbeating instead, and regenerating the CA does not bring it back: see step 4 ([#7255](https://github.com/spatiumnorth/spatiumddi/issues/7255)).
 
 **Cause.** The CA private key is stored encrypted. It was written under a credential key (or `SECRET_KEY`) that this install no longer holds, typically because the pods read a different key Secret than the one the CA was written with, or a restore changed the keys.
 
@@ -746,5 +746,24 @@ curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
 
 The request is refused (409, `appliance_ca_key_readable`) while the current CA key still decrypts, because replacing a working CA gains nothing and risks re-pairing every appliance that misses the swap. Add `"force": true` only if you mean to replace a working CA.
+
+**4. If the heartbeat does not come back after regenerating.** Since 1.1.0 the heartbeat uses TLS, and the supervisor accepts a new Web UI certificate only if its CA vouches for it. A supervisor that was already locked out still holds the old CA, and the new one only arrives in a heartbeat answer. Fleet then shows a valid certificate and a missing heartbeat. On the appliance:
+
+```sh
+sudo k3s kubectl -n spatium logs -l app.kubernetes.io/name=spatium-supervisor --tail=300 | grep repin_refused | tail -2
+```
+
+If the reason is *"the signature does not verify against the appliance CA"*, copy the new CA and certificate to the supervisor by hand. These steps are for a **single appliance** (one approved row in Fleet); they were tested on a one-node 1.1.0 appliance. No private key is copied, and the old files stay in `tls.bak`:
+
+```sh
+D=/var/persist/spatium-supervisor/tls
+P=$(sudo k3s kubectl -n spatium get pod -l cnpg.io/instanceRole=primary -o name)
+q() { sudo k3s kubectl -n spatium exec $P -c postgres -- psql -d spatiumddi -At -c "$1"; }
+q "select cert_pem from appliance_ca where id=1" > new-ca.pem
+q "select cert_pem from appliance where state='approved'" > new-cert.pem
+openssl verify -CAfile new-ca.pem new-cert.pem && sudo cp -a $D $D.bak && sudo tee $D/ca-chain.pem < new-ca.pem > /dev/null && sudo tee $D/cert.pem < new-cert.pem > /dev/null && sudo k3s kubectl -n spatium rollout restart ds/spatium-supervisor
+```
+
+It prints `new-cert.pem: OK` and then `restarted`; if the check fails, nothing is changed. The heartbeat is back within a minute, and the same log then holds `supervisor.tls.pin_vouched`.
 
 **What stays broken.** Regenerating fixes the CA only. Other unreadable values listed in step 1 (the Web UI certificate key, pairing codes, password history) stay unreadable until re-entered: re-upload the Web UI certificate and mint new pairing codes.
