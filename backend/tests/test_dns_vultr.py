@@ -193,7 +193,12 @@ async def test_list_zone_records_drops_priority_for_non_mx(
 
 # ── _apply_record create ────────────────────────────────────────────────
 async def test_apply_record_create_posts_relative_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = _FakeClient({"post": [_FakeResponse(201, {"record": {"id": "new"}})]})
+    fake = _FakeClient(
+        {
+            "get": [_FakeResponse(200, _records_env([]))],
+            "post": [_FakeResponse(201, {"record": {"id": "new"}})],
+        }
+    )
     driver = _patch_client(monkeypatch, fake)
     change = RecordChange(
         op="create",
@@ -216,7 +221,12 @@ async def test_apply_record_create_posts_relative_name(monkeypatch: pytest.Monke
 
 async def test_apply_record_create_apex_uses_empty_name(monkeypatch: pytest.MonkeyPatch) -> None:
     """Apex record renders name as the empty string Vultr expects."""
-    fake = _FakeClient({"post": [_FakeResponse(201, {"record": {"id": "new"}})]})
+    fake = _FakeClient(
+        {
+            "get": [_FakeResponse(200, _records_env([]))],
+            "post": [_FakeResponse(201, {"record": {"id": "new"}})],
+        }
+    )
     driver = _patch_client(monkeypatch, fake)
     change = RecordChange(
         op="create",
@@ -484,7 +494,7 @@ async def test_find_record_id_follows_cursor(monkeypatch: pytest.MonkeyPatch) ->
 
     # Two list pages walked, then the delete against the page-2 row.
     assert [c["method"] for c in fake.calls] == ["get", "get", "delete"]
-    assert fake.calls[1]["params"] == {"per_page": 100, "cursor": "NEXT"}
+    assert fake.calls[1]["params"] == {"per_page": 500, "cursor": "NEXT"}
     delete = next(c for c in fake.calls if c["method"] == "delete")
     assert delete["path"] == "/domains/example.com/records/want"
 
@@ -612,7 +622,12 @@ async def test_apply_record_create_srv_packs_weight_port_into_data(
 ) -> None:
     """Vultr has a priority field but no weight/port fields: SRV data is
     "<weight> <port> <target>" with priority kept separate."""
-    fake = _FakeClient({"post": [_FakeResponse(201, {"record": {"id": "srv1"}})]})
+    fake = _FakeClient(
+        {
+            "get": [_FakeResponse(200, _records_env([]))],
+            "post": [_FakeResponse(201, {"record": {"id": "srv1"}})],
+        }
+    )
     driver = _patch_client(monkeypatch, fake)
     change = RecordChange(
         op="create",

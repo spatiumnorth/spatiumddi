@@ -28,22 +28,20 @@ lifecycle scopes its name lookup to it (#1537); record / read calls do not.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 from typing import Any
 
 import httpx
 import structlog
 
-from app.drivers.dns._caa import caa_key, caa_presentation
+from app.drivers.dns._caa import caa_text, caa_unquoted_value, parse_caa
 from app.drivers.dns._cloud_base import (
-    CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
-    compose_structured_rdata,
     normalize_fqdn,
     split_structured_rdata,
 )
-from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
+from app.drivers.dns._rows import HeldRow, RowDNSDriverBase
+from app.drivers.dns.base import RecordChange, RecordData
 
 logger = structlog.get_logger(__name__)
 
@@ -95,105 +93,14 @@ _TTL_AUTO = 1
 # ``app.drivers.dns``), so it only reaches here from a row stored before that
 # gate or moved in from another group, and Cloudflare then refuses the write.
 
-# Types whose priority is part of the record's identity (two MX with the
-# same exchange and different preferences are two records).
-_PRIORITY_TYPES = frozenset({"MX", "SRV", "URI"})
 
-# Types whose content is a host name: compared case-insensitively and with
-# or without the trailing dot, which is how they come back from the API.
-_NAME_CONTENT_TYPES = frozenset({"CNAME", "NS", "MX", "PTR", "DNAME"})
-
-
-def _content_key(record_type: str, content: str) -> str:
-    """The form in which two spellings of the same value compare equal.
-
-    SpatiumDDI and Cloudflare do not always spell a value alike: a TXT value
-    stored with or without its surrounding quotes, a host name with or
-    without the root dot, an IPv6 address in another notation. Compared
-    literally, the RRset write would read an unchanged record as missing and
-    POST it again, which Cloudflare refuses as an identical record.
-    """
-    value = (content or "").strip()
-    rtype = record_type.upper()
-    if rtype == "TXT":
-        # One quoted string only; a multi-string value ("a" "b") is kept as is.
-        if len(value) >= 2 and value[0] == value[-1] == '"' and '" "' not in value:
-            return value[1:-1]
-        return value
-    if rtype == "CAA":
-        # Bare and quoted spellings are one record (#2943).
-        return caa_key(value)
-    if rtype in ("A", "AAAA"):
-        try:
-            return ipaddress.ip_address(value).compressed
-        except ValueError:
-            return value.lower()
-    if rtype in _NAME_CONTENT_TYPES:
-        return value.rstrip(".").lower()
-    return value
-
-
-def _wire_content(record_type: str, value: str) -> str:
-    """The ``content`` sent for a value: a CAA value in its quoted form
-    (#2943), so a bare stored value neither goes out bare nor misses the
-    quoted row in the server-side ``content`` filter of a lookup."""
-    if record_type.upper() == "CAA":
-        return caa_presentation(value)
-    return value
-
-
-def _srv_member_key(member: RRsetMember) -> tuple[int, int, int, str]:
-    """``(priority, weight, port, target)`` for a desired SRV member.
-
-    Missing numeric fields default to 0, as the ``data`` payload sends them.
-    """
-    return (
-        member.priority if member.priority is not None else 0,
-        member.weight if member.weight is not None else 0,
-        member.port if member.port is not None else 0,
-        member.value.rstrip(".").lower(),
-    )
-
-
-def _srv_row_key(row: dict[str, Any]) -> tuple[int, int, int, str] | None:
-    """``(priority, weight, port, target)`` for a live Cloudflare SRV row.
-
-    Read from the ``data`` object when present, otherwise split out of the
-    composed ``content`` string. ``None`` when neither parses, so the row is
-    never mistaken for a member.
-    """
-    data = row.get("data") or {}
-    if data:
-        try:
-            return (
-                int(data.get("priority") or 0),
-                int(data.get("weight") or 0),
-                int(data.get("port") or 0),
-                str(data.get("target") or "").rstrip(".").lower(),
-            )
-        except (TypeError, ValueError):
-            return None
-    content = str(row.get("content") or "")
-    target, priority, weight, port = split_structured_rdata("SRV", content)
-    if priority is not None and weight is not None and port is not None:
-        return (priority, weight, port, target.rstrip(".").lower())
-    # Cloudflare's own SRV content omits the priority ("<weight> <port>
-    # <target>") and carries it as the row's top-level ``priority``.
-    parts = content.split(None, 2)
-    if len(parts) == 3 and all(p.isascii() and p.isdigit() for p in parts[:2]):
-        try:
-            prio = int(row.get("priority") or 0)
-        except (TypeError, ValueError):
-            return None
-        return (prio, int(parts[0]), int(parts[1]), parts[2].strip().rstrip(".").lower())
-    return None
-
-
-class CloudflareDNSDriver(CloudDNSDriverBase):
+class CloudflareDNSDriver(RowDNSDriverBase):
     """Agentless driver for Cloudflare-hosted authoritative zones."""
 
     name = "cloudflare"
     zone_id_is_opaque = True
+    collapses_zone_suffix = True
+    provider_ns_suffix = ".ns.cloudflare.com"
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         # An explicit account id names the account whatever token reaches it;
@@ -366,41 +273,54 @@ class CloudflareDNSDriver(CloudDNSDriverBase):
                 )
                 body = self._unwrap(resp)
                 for rec in body.get("result") or []:
-                    raw_ttl = rec.get("ttl")
-                    ttl = None if raw_ttl == _TTL_AUTO else raw_ttl
-                    rtype = str(rec["type"]).upper()
-                    value = rec.get("content") or ""
-                    priority = rec.get("priority")
-                    weight: int | None = None
-                    port: int | None = None
-                    if rtype == "SRV":
-                        # SRV components live in the ``data`` object
-                        # (#1526); ``content`` is the composed string.
-                        data = rec.get("data") or {}
-                        if data:
-                            value = str(data.get("target") or value)
-                            priority = data.get("priority", priority)
-                            weight = data.get("weight")
-                            port = data.get("port")
-                        else:
-                            value, priority, weight, port = split_structured_rdata(rtype, value)
-                    records.append(
-                        RecordData(
-                            name=self._relativize(rec["name"], zone_fqdn),
-                            record_type=rec["type"],
-                            value=value,
-                            ttl=ttl,
-                            priority=priority,
-                            weight=weight,
-                            port=port,
-                        )
-                    )
+                    records.append(self._row_record(rec, zone_fqdn))
                 info = body.get("result_info") or {}
                 total_pages = int(info.get("total_pages") or 1)
                 if page >= total_pages:
                     break
                 page += 1
         return records
+
+    def _row_record(self, row: dict[str, Any], zone_fqdn: str) -> RecordData:
+        raw_ttl = row.get("ttl")
+        rtype = str(row["type"]).upper()
+        value = row.get("content") or ""
+        priority = row.get("priority")
+        weight: int | None = None
+        port: int | None = None
+        data = row.get("data") or {}
+        if rtype == "SRV":
+            # SRV components live in the ``data`` object (#1526); ``content``
+            # is the composed string, without the priority.
+            if data:
+                value = str(data.get("target") or value)
+                priority = data.get("priority", priority)
+                weight = data.get("weight")
+                port = data.get("port")
+            else:
+                parts = value.split()
+                if len(parts) == 3 and priority is not None:
+                    value = f"{priority} {value}"
+                value, priority, weight, port = split_structured_rdata(rtype, value)
+        elif rtype == "CAA" and not value and data.get("tag"):
+            value = caa_text(data.get("flags") or 0, data["tag"], str(data.get("value") or ""))
+        return RecordData(
+            name=self._relativize(row["name"], zone_fqdn),
+            record_type=row["type"],
+            value=value,
+            ttl=None if raw_ttl == _TTL_AUTO else raw_ttl,
+            priority=priority,
+            weight=weight,
+            port=port,
+        )
+
+    @staticmethod
+    def record_value_refusal(record_type: str, value: str) -> str | None:
+        """Why Cloudflare cannot hold this record value, or None. A CAA record
+        is sent as ``flags`` / ``tag`` / ``value``, so it has to parse."""
+        if record_type.upper() == "CAA" and parse_caa(value) is None:
+            return f"Cloudflare: CAA value {value!r} is not '<flags> <tag> <value>'."
+        return None
 
     # ── Record writes ───────────────────────────────────────────────────
     @staticmethod
@@ -436,257 +356,105 @@ class CloudflareDNSDriver(CloudDNSDriverBase):
                 "target": rec.value,
             }
             return payload
-        payload["content"] = _wire_content(rec.record_type, rec.value)
+        if rec.record_type.upper() == "CAA":
+            # ``content`` is read-only for a CAA; the parts go in ``data``
+            # (#7089).
+            parsed = parse_caa(rec.value)
+            if parsed is None:
+                raise CloudDNSError(
+                    self.record_value_refusal(rec.record_type, rec.value) or "bad CAA value"
+                )
+            payload["data"] = {
+                "flags": parsed[0],
+                "tag": parsed[1],
+                "value": caa_unquoted_value(rec.value),
+            }
+            return payload
+        payload["content"] = rec.value
         if rec.priority is not None:
             payload["priority"] = rec.priority
         return payload
 
-    async def _find_record_id(
-        self,
-        client: httpx.AsyncClient,
-        zone_id: str,
-        name: str,
-        record_type: str,
-        content: str | None = None,
-        priority: int | None = None,
-    ) -> str | None:
-        """Return the Cloudflare record id matching name+type+value, or ``None``."""
-        rec = await self._find_record(client, zone_id, name, record_type, content, priority)
-        return None if rec is None else str(rec["id"])
+    def _query_name(self, record: RecordData, zone_fqdn: str) -> str:
+        return self._absolute_name(record.name, zone_fqdn)
 
-    async def _find_record(
-        self,
-        client: httpx.AsyncClient,
-        zone_id: str,
-        name: str,
-        record_type: str,
-        content: str | None = None,
-        priority: int | None = None,
-    ) -> dict[str, Any] | None:
-        """Return the Cloudflare record matching name+type+value, or ``None``.
-
-        SpatiumDDI keys DNS records per value and supports round-robin (multiple
-        A/AAAA at one hostname) and multiple MX/NS/TXT. So when ``content`` is
-        given we must match the *specific* value being changed — matching on
-        name+type alone returns the first row of a multi-value RRset and would
-        update/delete the wrong value (issue #331).
-
-        We narrow server-side with the ``content`` filter, then verify the
-        match client-side over the returned list (``priority`` too for
-        MX/SRV) so a content filter that normalises differently for a given
-        rrtype can't silently hand back a sibling value.
-        """
-        params: dict[str, Any] = {"name": name, "type": record_type}
-        if content is not None:
-            params["content"] = content
-        resp = await client.get(f"/zones/{zone_id}/dns_records", params=params)
-        body = self._unwrap(resp)
-        results = body.get("result") or []
-        if not results:
-            return None
-        # Name+type-only lookup (content unknown): keep legacy first-match.
-        if content is None:
-            return dict(results[0])
-        # Value-keyed lookup: pick the row whose content (and priority for
-        # MX/SRV) actually matches — the server-side filter is a narrowing
-        # hint, not a guarantee.
-        for rec in results:
-            if _content_key(record_type, str(rec.get("content") or "")) != _content_key(
-                record_type, content
-            ):
-                continue
-            if priority is not None and rec.get("priority") != priority:
-                continue
-            return dict(rec)
-        return None
-
-    async def _list_rrset(
-        self, client: httpx.AsyncClient, zone_id: str, name: str, record_type: str
+    async def _list_rows(
+        self, client: httpx.AsyncClient, zone_ref: str, name: str, rtype: str
     ) -> list[dict[str, Any]]:
-        """Every Cloudflare record at ``name`` + ``record_type``."""
+        """Every record at ``name`` + ``rtype``. Not filtered by ``content``,
+        which Cloudflare matches exactly, in its own spelling."""
         out: list[dict[str, Any]] = []
         page = 1
         while True:
             resp = await client.get(
-                f"/zones/{zone_id}/dns_records",
-                params={"name": name, "type": record_type, "per_page": 100, "page": page},
+                f"/zones/{zone_ref}/dns_records",
+                params={"name": name, "type": rtype, "per_page": 100, "page": page},
             )
             body = self._unwrap(resp)
-            out.extend(r for r in body.get("result") or [] if r.get("type") == record_type)
+            out.extend(body.get("result") or [])
             info = body.get("result_info") or {}
             if page >= int(info.get("total_pages") or 1):
                 return out
             page += 1
 
-    async def _write_rrset(
+    def _member_record(self, change: RecordChange, member: RecordData) -> RecordData:
+        # The set's one TTL, on every row.
+        return member
+
+    def _row_is_stale(self, row: HeldRow, want: RecordData, own: bool) -> bool:
+        # A proxied record's TTL is auto whatever was set, so it would always
+        # read as mismatched; there is nothing to correct.
+        wire_ttl = _TTL_AUTO if want.ttl is None else want.ttl
+        return not row.raw.get("proxied") and row.raw.get("ttl") != wire_ttl
+
+    async def _create_row(
         self,
         client: httpx.AsyncClient,
-        zone_id: str,
-        zone_fqdn: str,
+        zone_ref: str,
         change: RecordChange,
-        rrset: RRsetData,
+        held: list[HeldRow],
     ) -> None:
-        """Make the records at the op's name + type exactly ``change.rrset``.
-
-        Cloudflare stores one row per value, and the op names only the value
-        it changes TO. Looking the row up by that value (the per-value path
-        below) cannot find the row being changed, so an edit that changes a
-        value used to POST a second record next to the old one: two TXT
-        records where there was one, and two DMARC records make the domain's
-        DMARC policy invalid. The op carries the complete desired set (#783),
-        so the set is reconciled instead: rows that match a member are kept
-        (TTL corrected in place), missing members are created, and only then
-        are the rows no member matches removed, so the name never goes empty.
-
-        SpatiumDDI does not model Cloudflare's ``proxied`` flag, and a PUT or
-        POST without it lands DNS-only, publishing the origin address. So a
-        kept row's flag is carried into its PUT (a proxied row is never PUT:
-        its TTL always reads back as auto), and a created row joins the
-        proxy status the rows at the name already have.
-        """
-        rec = change.record
-        rtype = rec.record_type
-        name = self._absolute_name(rec.name, zone_fqdn)
-        ttl = rrset.ttl if rrset.ttl is not None else rec.ttl
-        wire_ttl = _TTL_AUTO if ttl is None else ttl
-        keyed_priority = rtype in _PRIORITY_TYPES
-
-        unmatched = await self._list_rrset(client, zone_id, name, rtype)
-        proxied = any(r.get("proxied") for r in unmatched)
-        to_create: list[dict[str, Any]] = []
-        is_srv = rtype.upper() == "SRV"
-        for member in rrset.members:
-            payload: dict[str, Any] = {"type": rtype, "name": name, "ttl": wire_ttl}
-            if is_srv:
-                # SRV goes out as a ``data`` object (#1526), matched on all
-                # four components rather than on ``content``.
-                srv_key = _srv_member_key(member)
-                payload["data"] = {
-                    "priority": srv_key[0],
-                    "weight": srv_key[1],
-                    "port": srv_key[2],
-                    "target": member.value,
-                }
-                match = next((r for r in unmatched if _srv_row_key(r) == srv_key), None)
-            else:
-                payload["content"] = _wire_content(rtype, member.value)
-                if member.priority is not None:
-                    payload["priority"] = member.priority
-                key = _content_key(rtype, member.value)
-                match = next(
-                    (
-                        r
-                        for r in unmatched
-                        if _content_key(rtype, str(r.get("content") or "")) == key
-                        and (not keyed_priority or r.get("priority") == member.priority)
-                    ),
-                    None,
-                )
-            if match is None:
-                if proxied:
-                    payload["proxied"] = True
-                to_create.append(payload)
-                continue
-            unmatched.remove(match)
-            # A proxied record's TTL is auto whatever was set, so it would
-            # always read as mismatched; there is nothing to correct.
-            if not match.get("proxied") and match.get("ttl") != wire_ttl:
-                if "proxied" in match:
-                    payload["proxied"] = match["proxied"]
-                resp = await client.put(f"/zones/{zone_id}/dns_records/{match['id']}", json=payload)
-                self._unwrap(resp)
-
-        for payload in to_create:
-            resp = await client.post(f"/zones/{zone_id}/dns_records", json=payload)
-            try:
-                self._unwrap(resp)
-            except CloudDNSError as exc:
-                if "identical record already exists" not in str(exc).lower():
-                    raise
-                # Cloudflare says the value is there, but it did not match
-                # any row above, so it is one of the rows still unmatched.
-                # Deleting them now could delete the very record that was
-                # just reported as present: stop before the delete pass.
-                shown = payload.get("content", payload.get("data"))
-                raise CloudDNSError(
-                    f"Cloudflare: {name} {rtype} {shown!r} exists in a form "
-                    "this driver does not recognise; left the existing records in place."
-                ) from exc
-
-        for row in unmatched:
-            resp = await client.delete(f"/zones/{zone_id}/dns_records/{row['id']}")
+        payload = self._record_payload(change, normalize_fqdn(change.zone_name))
+        # SpatiumDDI does not model Cloudflare's ``proxied`` flag, and a POST
+        # without it lands DNS-only, publishing the origin address. So a new
+        # row joins the proxy status the rows at the name already have.
+        if any(r.raw.get("proxied") for r in held):
+            payload["proxied"] = True
+        resp = await client.post(f"/zones/{zone_ref}/dns_records", json=payload)
+        try:
             self._unwrap(resp)
+        except CloudDNSError as exc:
+            if "identical record already exists" not in str(exc).lower():
+                raise
+            # Cloudflare says the value is there, but it did not match any
+            # row, so it is one of the rows still unmatched. Removing them now
+            # could remove the very record just reported as present: stop.
+            shown = payload.get("content", payload.get("data"))
+            raise CloudDNSError(
+                f"Cloudflare: {payload['name']} {payload['type']} {shown!r} exists in a form "
+                "this driver does not recognise; left the existing records in place."
+            ) from exc
+
+    async def _replace_row(
+        self, client: httpx.AsyncClient, zone_ref: str, change: RecordChange, row: HeldRow
+    ) -> None:
+        payload = self._record_payload(change, normalize_fqdn(change.zone_name))
+        # A PUT replaces the whole record: without the row's own ``proxied``
+        # it would land DNS-only.
+        if "proxied" in row.raw:
+            payload["proxied"] = row.raw["proxied"]
+        resp = await client.put(f"/zones/{zone_ref}/dns_records/{row.raw['id']}", json=payload)
+        self._unwrap(resp)
+
+    async def _delete_row(self, client: httpx.AsyncClient, zone_ref: str, row: HeldRow) -> None:
+        resp = await client.delete(f"/zones/{zone_ref}/dns_records/{row.raw['id']}")
+        self._unwrap(resp)
 
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)
-        zone_fqdn = normalize_fqdn(change.zone_name)
-        payload = self._record_payload(change, zone_fqdn)
         async with self._client(token) as client:
-            zone_id = await self._resolve_zone_id(client, zone_fqdn)
-
-            # #783 — a create or update that carries the complete desired
-            # RRset is a set write. Without one (a caller that opted out via
-            # ``rrset_action``) the per-value behaviour below stands.
-            if change.op in ("create", "update") and change.rrset and change.rrset.members:
-                await self._write_rrset(client, zone_id, zone_fqdn, change, change.rrset)
-                return
-
-            if change.op == "create":
-                resp = await client.post(f"/zones/{zone_id}/dns_records", json=payload)
-                self._unwrap(resp)
-                return
-
-            if change.op == "update":
-                existing = await self._find_record(
-                    client,
-                    zone_id,
-                    payload["name"],
-                    change.record.record_type,
-                    content=(
-                        compose_structured_rdata(change.record)
-                        if change.record.record_type.upper() == "SRV"
-                        else _wire_content(change.record.record_type, change.record.value)
-                    ),
-                    priority=change.record.priority,
-                )
-                if existing is None:
-                    # No existing row to update — treat as create so the
-                    # desired state still lands (mirrors the windows_dns +
-                    # _cloud_base "update is create on miss" contract).
-                    resp = await client.post(f"/zones/{zone_id}/dns_records", json=payload)
-                    self._unwrap(resp)
-                    return
-                # A PUT replaces the whole record: without the row's own
-                # ``proxied`` it would land DNS-only.
-                if "proxied" in existing:
-                    payload["proxied"] = existing["proxied"]
-                resp = await client.put(
-                    f"/zones/{zone_id}/dns_records/{existing['id']}", json=payload
-                )
-                self._unwrap(resp)
-                return
-
-            if change.op == "delete":
-                rid = await self._find_record_id(
-                    client,
-                    zone_id,
-                    payload["name"],
-                    change.record.record_type,
-                    content=(
-                        compose_structured_rdata(change.record)
-                        if change.record.record_type.upper() == "SRV"
-                        else _wire_content(change.record.record_type, change.record.value)
-                    ),
-                    priority=change.record.priority,
-                )
-                if rid is None:
-                    # Idempotent delete — nothing to remove.
-                    return
-                resp = await client.delete(f"/zones/{zone_id}/dns_records/{rid}")
-                self._unwrap(resp)
-                return
-
-            raise CloudDNSError(f"Cloudflare: unsupported record op {change.op!r}")
+            zone_id = await self._resolve_zone_id(client, normalize_fqdn(change.zone_name))
+            await self._apply_rows(client, zone_id, change)
 
     # ── Zone writes ─────────────────────────────────────────────────────
     async def _apply_zone(
