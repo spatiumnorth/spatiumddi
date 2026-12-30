@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_dict
 from app.drivers.dns import get_driver
+from app.drivers.dns._txt import txt_strings
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
 from app.services.dns.pull_from_server import _key, sync_zone_with_server
@@ -189,15 +190,38 @@ async def test_what_an_older_release_wrote_is_repaired_or_removed(
     driver = LEFT[case][0]
     world = install(monkeypatch, driver)
     _, stored = _leave(world, case)
-    # ``\303`` is over 255 as a decimal code, so the stored value is plain text
-    # (``_txt.py``) and is served as it reads, as on the other servers.
-    right = {"route53-octal": (stored.encode(),), "azure-with-quotes": (SPF.encode(),)}
+    # ``\303`` can only be octal: a value imported from Route 53 by an older
+    # release goes on meaning what it meant there.
+    right = {"route53-octal": ("café".encode(),), "azure-with-quotes": (SPF.encode(),)}
     if op == "zone":
         await _delete_zone(driver, [_rec(stored)])
         assert world.gone
         return
     await _apply(driver, op, stored, rrset=_set(stored) if op == "create" else None)
     assert world.served() == ([] if op == "delete" else [right.get(case, (SPF.encode(),))])
+
+
+@pytest.mark.parametrize("driver", ["route53", "google_dns", "azure_dns"])
+async def test_an_octal_value_from_an_older_import_means_the_same_everywhere(
+    monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    world = install(monkeypatch, driver)
+    await _apply(driver, "create", r'"caf\303\251 \100"')
+    assert world.served() == [("café @".encode(),)]
+
+
+@pytest.mark.parametrize(
+    ("stored", "octets"),
+    [
+        (r'"caf\303\251"', "café".encode()),
+        (r'"caf\195\169"', "café".encode()),  # decimal stays decimal
+        (r'"\100"', b"d"),  # either reading is possible: decimal, as before
+        (r'"\303\189"', rb'"\303\189"'),  # neither: text, as before
+        (r'"\\303"', rb"\303"),  # an escaped backslash, not a code
+    ],
+)
+def test_which_values_are_read_as_octal(stored: str, octets: bytes) -> None:
+    assert txt_strings(stored) == [octets]
 
 
 async def test_a_record_that_really_is_several_strings_is_not_taken_for_a_leftover(
@@ -284,7 +308,8 @@ async def test_sync_repairs_what_an_older_release_wrote(
     _leave(world, case)
     zone = await _zone(db_session, driver, stored)
     first = await sync_zone_with_server(db_session, zone)
-    assert (first.pull.imported, first.push.pushed) == (0, 1)
+    # Route 53's octal codes were right all along; the others are written anew.
+    assert (first.pull.imported, first.push.pushed) == (0, 0 if driver == "route53" else 1)
     assert len(world.served()) == 1
     assert await _values(db_session, zone) == [stored]
     second = await sync_zone_with_server(db_session, zone)
