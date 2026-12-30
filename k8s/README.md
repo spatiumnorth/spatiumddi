@@ -523,7 +523,9 @@ kubectl set image deployment/beat beat=$API -n spatiumddi
 kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-frontend:$NEW_TAG -n spatiumddi
 ```
 
-Helm chart users: `helm upgrade <release> charts/spatiumddi -n <namespace> --set image.tag=$NEW_TAG`. The chart renders a new migrate Job per Helm revision (`<release>-migrate-r<revision>`, a regular Job, not a hook), and the api / worker / beat pods wait for it in their `wait-for-migrate` init containers.
+**Helm chart users: the block above is not for you.** Upgrade with the published chart and the values of your release, as ["Upgrading" in KUBERNETES.md](../docs/deployment/KUBERNETES.md#8-upgrading) prints it. A `helm upgrade` that only sets `image.tag` drops all your other values: your DNS and DHCP servers and the Ingress are removed, and an install with an external PostgreSQL starts on a new, empty database.
+
+The chart renders a new migrate Job per Helm revision (`<release>-migrate-r<revision>`, a regular Job, not a hook), and the api / worker / beat pods wait for it in their `wait-for-migrate` init containers.
 
 **GitOps over these manifests.** `base/migrate-job.yaml` has a fixed name, and a Job's pod template is immutable. The `kubectl delete` above is what makes a re-apply work. A controller that only applies (Argo CD, Flux's `Kustomization`) cannot do that step, so the first image bump fails with `spec.template: field is immutable`. Patch the Job into a sync hook in your overlay instead of editing the base, e.g. for Argo CD:
 
