@@ -237,15 +237,21 @@ class VultrDNSDriver(RowDNSDriverBase):
         return records
 
     async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
-        """The ids of the zone's records: the zone itself has none. One page is
-        enough, as two servers of one account are given the same page."""
-        path = f"/domains/{self._zone_label(zone_name)}/records"
+        """What tells the zone apart, as it has no id of its own: when it was
+        made, which an empty zone has too, and the ids of its records. One page
+        is enough, as two servers of one account are given the same page."""
+        path = f"/domains/{self._zone_label(zone_name)}"
         async with self._client(self._token(self._load_credentials(server))) as client:
-            resp = await client.get(path, params={"per_page": _PER_PAGE})
+            zone = await client.get(path)
+            if getattr(zone, "status_code", 0) == 404:
+                return frozenset()
+            made = (self._unwrap(zone).get("domain") or {}).get("date_created")
+            resp = await client.get(f"{path}/records", params={"per_page": _PER_PAGE})
             if getattr(resp, "status_code", 0) == 404:
                 return frozenset()
             rows = self._unwrap(resp).get("records") or []
-        return frozenset(str(r["id"]) for r in rows if r.get("id"))
+        ids = {str(r["id"]) for r in rows if r.get("id")}
+        return frozenset(ids | {f"made {made}"} if made else ids)
 
     def _row_record(self, row: dict[str, Any], zone_fqdn: str) -> RecordData:
         raw_ttl = row.get("ttl")

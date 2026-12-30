@@ -71,8 +71,51 @@ async def test_the_ids_of_the_copy(
 ) -> None:
     asked = _answer(monkeypatch, driver, 200, _body(driver))
     assert await get_driver(driver).zone_copy_ids(_server(driver), "Example.test.") == ids
-    if driver in _OTHER:
+    if driver == "digitalocean":
         assert asked == ["/domains/example.test/records"]
+
+
+def _vultr(monkeypatch: pytest.MonkeyPatch, made: str, rows: list[dict[str, Any]] | None) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/records"):
+            zone = {"domain": "example.test", "date_created": made, "dns_sec": "disabled"}
+            return httpx.Response(200, json={"domain": zone})
+        if rows is None:
+            return httpx.Response(404, json={"error": "gone"})
+        return httpx.Response(200, json={"records": rows})
+
+    monkeypatch.setattr(
+        type(get_driver("vultr")),
+        "_client",
+        lambda _self, _token: httpx.AsyncClient(
+            base_url="http://provider.invalid", transport=httpx.MockTransport(handle)
+        ),
+    )
+
+
+async def _vultr_ids() -> frozenset[str] | None:
+    return await get_driver("vultr").zone_copy_ids(_server("vultr"), "example.test.")
+
+
+async def test_an_empty_zone_at_vultr_is_told_by_when_it_was_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _vultr(monkeypatch, "2026-12-30T03:12:05+00:00", [])
+    first = await _vultr_ids()
+    _vultr(monkeypatch, "2026-12-30T03:12:05+00:00", [{"id": "r1"}])
+    later = await _vultr_ids()
+    _vultr(monkeypatch, "2026-12-30T03:19:44+00:00", [])
+    another = await _vultr_ids()
+    assert first and later and another
+    assert first & later
+    assert not another & later
+
+
+async def test_a_vultr_zone_that_goes_between_the_two_reads_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _vultr(monkeypatch, "2026-12-30T03:12:05+00:00", None)
+    assert await _vultr_ids() == frozenset()
 
 
 @pytest.mark.parametrize("driver", ["digitalocean", "vultr"])
