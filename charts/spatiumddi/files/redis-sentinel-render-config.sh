@@ -42,6 +42,11 @@
 # try, on a slow machine for instance, waits until 10 s after it: with the values of the chart
 # from 25 to 55 s after the loss. One that is back before that starts as the master at once.
 #
+# But a sentinel that stood still for more than two seconds, on a busy machine for instance, does
+# nothing for the next 30 s (it calls that TILT). Then they choose, if they have not found this
+# pod again by then (#7153). They need up to 20 s for that. So when one of them has 20 s of it left
+# or less, this pod waits until 5 s after the end. With more left it starts as the master at once.
+#
 # In two more cases this pod waits, with its Redis down. In every other one it starts as
 # it did before them: at the same time, with the same redis.conf and sentinel.conf.
 #
@@ -190,6 +195,16 @@ about_to_promote() {
     $T redis-cli -h "$3" -p 26379 SENTINEL CKQUORUM "$REDIS_MASTER_SET" 2>/dev/null | grep -q '^OK '
 }
 
+# In how many seconds can enough of the others choose a master? One that stood still says since
+# when it does nothing. 0 when they can now. Nothing when too few of them answer, or when their
+# Redis does not say it.
+choose_again_in() {
+    for peer in $(peers); do
+        { $T redis-cli -h "$peer" -p 26379 INFO sentinel 2>/dev/null || true; } |
+            awk -F '[:\r]' '$1 == "sentinel_tilt_since_seconds" { print ($2 < 0 ? 0 : 30 - $2) }'
+    done | sort -n | sed -n "$((REPLICAS / 2 + 1))p"
+}
+
 # Does this pod's own volume hold data? Redis loads the files that its AOF
 # manifest lists and nothing else (``appendonly yes``: it does not read a
 # dump.rdb). It makes them, empty, when it first starts, so that they are there
@@ -296,6 +311,7 @@ if [ "$REPLICAS" -gt 1 ]; then
     seen="$begun"  # when another copy last had data
     asked="$begun"
     told=0
+    still=0 # until when this pod waits for a sentinel that stood still
     # How long the master is away before a sentinel takes it for gone.
     down_after="$(awk '$2 == "down-after-milliseconds" { ms = $4 } END { print int(ms / 1000) }' \
         "$TMPL_DIR/sentinel.conf.tmpl")"
@@ -318,11 +334,23 @@ if [ "$REPLICAS" -gt 1 ]; then
                 continue
             fi
             # It failed, and the next one is near.
-            if about_to_promote $((again - 20)) $((again + 10)); then
+            if [ "$still" = 0 ] && about_to_promote $((again - 20)) $((again + 10)); then
                 if [ "$told" = 0 ]; then
                     told="$now"
                     say "waits up to 30 s: the sentinels are about to choose another master"
                 fi
+                sleep 1
+                continue
+            fi
+            # They have not tried yet, because one of them does nothing just now. That is over soon.
+            if [ "$still" = 0 ] && about_to_promote 0 86400; then
+                left="$(choose_again_in)"
+                if [ "${left:-0}" -gt 0 ] && [ "$left" -le 20 ]; then
+                    still=$((now + left + 5))
+                    say "waits up to $((left + 5)) s: a sentinel stood still, and they can choose after that"
+                fi
+            fi
+            if [ "$now" -lt "$still" ]; then
                 sleep 1
                 continue
             fi

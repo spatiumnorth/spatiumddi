@@ -1160,7 +1160,8 @@ A copy that starts asks the Sentinels which one is the master. Three kinds of co
 - One that finds the master silent (#6858). With data it waits for a minute at most, and with an
   empty volume as long as a copy with data answers.
 - One that the Sentinels name as the master, with its data, while they are about to choose another
-  one (#6935, #6941). That takes 30 seconds at most. It would be a second master otherwise.
+  one (#6935, #6941). That takes 30 seconds at most, and less than a minute when one of them stood
+  still just before (#7153). It would be a second master otherwise.
 
 Most of the time the Sentinels choose another master within seconds. When they do not, the copy
 that waits asks them to: the first kind after ten seconds, the second after 40. The third kind does
