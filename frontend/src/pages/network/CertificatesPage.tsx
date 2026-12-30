@@ -245,12 +245,14 @@ function CertTargetEditorModal({
   const mut = useMutation({
     mutationFn: async () => {
       if (!host.trim()) throw new Error("Host is required");
+      // An emptied box must not move the check to 443 unasked (#6762).
+      if (!port.trim()) throw new Error("Port is required");
       const parsedInterval = intervalHours.trim()
         ? Number(intervalHours)
         : null;
       const body: TLSCertTargetCreate | TLSCertTargetUpdate = {
         host: host.trim(),
-        port: Number(port) || 443,
+        port: Number(port),
         server_name: serverName.trim() || null,
         display_name: displayName.trim() || null,
         interval_hours: parsedInterval,
