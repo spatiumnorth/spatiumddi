@@ -198,7 +198,10 @@ DNS and DHCP servers:
   is already live in with Import, never with Add Zone: Add Zone can
   take over the live zone at Azure DNS and Cloudflare. If you then
   delete it, the live zone goes too once the Trash is emptied, which
-  happens by itself after 30 days. SPF, DKIM and DMARC records at
+  happens by itself after 30 days. Turn on every server of both groups
+  before you move a zone between two server groups that use the same
+  account: with one of them off, the move can delete the live zone.
+  SPF, DKIM and DMARC records at
   Route 53, Google and Azure can be refused or published wrong. All of
   this is in 1.1.0 too (#7074 to #7084).
 - **Names from the Kubernetes, NetBird and Tailscale integrations can
