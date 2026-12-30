@@ -683,8 +683,8 @@ function OidcConfigFields({
           className={cn(input, "font-mono text-xs")}
         />
         <p className="mt-1 text-xs text-muted-foreground">
-          The IdP's OIDC metadata URL. Fetched at provider save + cached for one
-          hour.
+          The IdP's OIDC metadata URL. Sign-in caches it for one hour; the Test
+          button fetches it each time.
         </p>
       </div>
 

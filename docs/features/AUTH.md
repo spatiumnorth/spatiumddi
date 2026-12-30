@@ -832,6 +832,9 @@ answer names the ACS URL and entity ID that sign-in will use: built on the
 SP metadata is. A provider that is not saved yet has no id, so no ACS URL is
 named for it, and an entity ID only when one was typed.
 
+The OIDC probe asks the discovery URL every time. Sign-in keeps the discovery
+document and signing keys for an hour, per provider and address.
+
 ## Provider priority
 
 When a password-grant login arrives at `/auth/login`:
