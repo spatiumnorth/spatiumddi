@@ -257,12 +257,12 @@ async def test_a_heartbeat_that_marks_beside_another_writer_of_a_server_row(
         ),
         "delete": lambda: estate.api.delete(url, headers=estate.admin),
     }[writer]
-    left = 2 if writer in ("switch", "delete") else 3
+    left = 2 if writer == "switch" else 3
     before = await estate.marks()
     answers = await _side_by_side(
         _hold_row(estate.low), estate.heartbeat(estate.mid, applied_subnet_ids=[1, 2]), write
     )
-    assert answers == [200, 204 if writer == "delete" else 200]
+    assert answers == [200, 202 if writer == "delete" else 200]
     assert await estate.marks() == [seq + 2 for seq in before[:left]], "both marks land"
 
 

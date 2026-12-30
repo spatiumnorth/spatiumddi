@@ -671,8 +671,9 @@ the reference topologies are in
     the instance's pod and PVCs and join a fresh copy from the primary
     (`supervisor.heartbeat.postgres_instance_reclone`). One instance at a
     time, never the primary, never during a failover or switchover, and
-    only while the primary is Ready. And only with proof the WAL the
-    instance needs is gone, because a re-clone copies the whole database:
+    only while the primary is Ready. And only with proof the instance cannot
+    recover, because a re-clone deletes that copy's data and copies the whole
+    database. For WAL that is gone,
     the supervisor reads the primary's replication slots from CNPG's
     instance status (`/pg/status` on port 8000 of the primary pod), with
     the endpoint's TLS verified against the cluster CA under the name
@@ -686,13 +687,37 @@ the reference topologies are in
     keeps failing. A standby that only cannot reach the primary logs the
     future-timeline refusal too, but its slot still reads `reserved`: it is
     held (`supervisor.heartbeat.postgres_instance_reclone_held`, with the
-    reason) and catches up once it reconnects. If the primary's status
+    reason) and catches up once it reconnects, unless it is on another
+    history (next paragraph). If the primary's status
     cannot be read, or its certificate does not verify, or the CA ConfigMap
     is missing, nothing is re-cloned
     (`supervisor.heartbeat.postgres_slot_state_unknown`, once per reason). While it runs, the database row on the
     cluster-health page reads `degraded` (`readyInstances` below
-    `instances`). The manual equivalent is `kubectl cnpg destroy <cluster>
-    <n>`, or deleting the instance's PVC and then its pod.
+    `instances`, or the copy named as not streaming). The manual equivalent
+    is `kubectl cnpg destroy <cluster> <n>`, or deleting the instance's PVC
+    (`--wait=false`) and then its pod; only for the copy that is named, never
+    the primary.
+  - **Two copies on the same timeline number (#7044).** When all nodes are
+    shut down and started minutes apart, two copies can each be promoted to
+    the same new timeline, at different points. The former primary's
+    `pg_rewind` compares the numbers only ("no rewind required"), so it runs
+    as a standby on its own history and loops for ever, with its slot
+    `reserved`. The proof is in the files: before it holds such a loop, the
+    supervisor compares the latest `pg_wal/<timeline>.history` of the copy
+    with the primary's file of the same number. A different switch point in
+    any line is two histories that never meet again, and the copy is
+    re-cloned (`supervisor.heartbeat.postgres_instance_reclone`, with
+    `history_fork` naming both switch points). A file that is missing, empty,
+    cut short or unreadable is not a difference, nor is one list being the
+    start of the other, a copy on a higher timeline than the primary, or a
+    primary that changed between the two reads. The files are read with an
+    exec into the database pods. A ValidatingAdmissionPolicy
+    (`spatium-supervisor-exec`) narrows the supervisor's `pods/exec` to `ls`
+    of `pg_wal` and `cat` of one history file in the postgres container of an
+    instance pod. A copy that streams without a loop is not compared. Two
+    copies that were promoted from the very same position hold identical files
+    although they cannot follow each other; that case is not detected, and the
+    copy is rebuilt by hand.
   - **A node that reboots while another one is lost (#6562).** CloudNativePG
     makes no pod while one of the database's pods is Pending or on its way
     out, and the pod on a lost node is that for as long as the node is away.
@@ -1146,7 +1171,8 @@ with a member powered off, that removal can cost the survivors their quorum.
 
 A demote also moves the Redis master first when it runs on a node that leaves
 (#1860): Sentinel hands it to a node that stays while every Sentinel is still up
-to agree. That takes about ten seconds. If the master is not on a node that stays
+to agree. That takes about five seconds. Writes to Redis wait meanwhile, and none
+that Redis has confirmed is lost (#7033). If the master is not on a node that stays
 after 30 seconds, the demote is refused (409) and nothing has changed.
 
 Once a multi-node control plane exists, the **Control plane** table
@@ -5022,7 +5048,8 @@ so a first-time operator never gets stuck looking for the upload.
 6. Clicks **Start**. Lease is claimed (`spatium-upgrade-lock` in
    `coordination.k8s.io/v1/Lease`); the orchestrator celery task
    begins walking nodes. Each node's primitive is:
-   cordon → CNPG switchover (if primary lands there) → drain →
+   cordon → CNPG switchover (if primary lands there) → Redis master
+   moved (if it is there; writes to Redis wait a few seconds, #7033) → drain →
    `spatium-upgrade-slot apply` → set-next-boot → reboot →
    health-gate → DaemonSet-ready gate → uncordon → settle pause.
 7. Live progress streams into the Plan banner (per-node state pills
@@ -5686,11 +5713,13 @@ For a control plane that predates the header, the supervisor also accepts
 the two 403 details it answered for the same refusals.
 
 **What happens to its servers (#197).** The appliance's DNS and DHCP servers
-go with it: the DHCP servers at once, the DNS servers in the background, listed
-as **Removing…** until their query log has been taken off them (#6943; see
-[DNS.md](../features/DNS.md#designating-the-group-primary-934)). After
-Re-authorize the agents register again as new servers, a DNS agent as soon as its
-old server is gone.
+go with it. They are out of service at once and taken out in the background,
+listed as **Removing…** meanwhile: a DNS server until its query log has been taken
+off it (#6943; see [DNS.md](../features/DNS.md#designating-the-group-primary-934)),
+a DHCP server until its activity log and its leases are worked off (#6977; see
+[DHCP.md](../features/DHCP.md#deleting-a-server-2290-6977)). After Re-authorize
+the agents register again as new servers, a DHCP agent at once, a DNS agent as
+soon as its old server is gone.
 
 **Bringing a revoked appliance back (#6738).** Registration and
 `/supervisor/poll` refuse a revoked row with the same 403, before anything

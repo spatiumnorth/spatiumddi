@@ -696,7 +696,7 @@ function NewPlanModal({
     (s: DNSServer) => s.driver === "windows_dns",
   );
   const windowsDhcp = (dhcpServersQ.data ?? []).filter(
-    (s: DHCPServer) => s.driver === "windows_dhcp",
+    (s: DHCPServer) => s.driver === "windows_dhcp" && !s.removing,
   );
 
   const createMut = useMutation({

@@ -5,9 +5,9 @@ Covers:
 * ``GET /appliances/{id}/dependents`` returns DNS + DHCP server rows
   that share the appliance's hostname (legacy path; appliance_id FK
   is forward-compatible but not populated yet — see issue #197 follow-up).
-* Soft-delete (``DELETE /appliances/{id}``) sweeps the dependents: the
-  dhcp_server rows in the same transaction, the dns_server rows by the
-  worker (#6943). It records the cascaded names in the audit log.
+* Soft-delete (``DELETE /appliances/{id}``) sweeps the dependents: it marks
+  their rows, and the worker takes them out (#6943, #6977). It records the
+  cascaded names in the audit log.
 * An appliance with zero dependents soft-deletes cleanly.
 """
 
@@ -26,16 +26,17 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPServer
 from app.models.dns import DNSServer, DNSServerGroup
-from app.tasks.dns_server_removal import remove_server_with_session
+from app.tasks import dhcp_server_removal, dns_server_removal
 
 
 async def finish_removals(db: AsyncSession) -> None:
-    """What the worker does with the DNS servers that a request has marked: the
-    delete of an appliance leaves them to it (#6943)."""
-    for server_id in list(
-        await db.scalars(select(DNSServer.id).where(DNSServer.removing_at.is_not(None)))
-    ):
-        assert (await remove_server_with_session(db, server_id))["status"] == "removed"
+    """What the worker does with the servers that a request has marked: the
+    delete of an appliance leaves them to it (#6943, #6977)."""
+    for model, removal in ((DNSServer, dns_server_removal), (DHCPServer, dhcp_server_removal)):
+        for server_id in list(
+            await db.scalars(select(model.id).where(model.removing_at.is_not(None)))
+        ):
+            assert (await removal.remove_server_with_session(db, server_id))["status"] == "removed"
 
 
 async def _make_superadmin(db: AsyncSession, password: str = "test-pw-123") -> tuple[User, str]:

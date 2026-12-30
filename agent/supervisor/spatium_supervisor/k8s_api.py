@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import structlog
 import yaml
@@ -1643,7 +1643,8 @@ STUCK_REPORT_AFTER_S = 120
 # on this port of every instance pod. ``kubectl cnpg status`` reads the same
 # document. Reading it straight off the pod IP needs no grant on the pods
 # themselves, where the alternatives each need one much wider than the
-# question: pods/exec (a shell in any pod of the namespace) or pods/proxy.
+# question: pods/exec (a shell in any pod of the namespace, unless an
+# admission policy narrows it, as for the history files below) or pods/proxy.
 #
 # The endpoint presents the cluster's server certificate, signed by the
 # cluster CA (``<cluster>-ca``) with the cluster's service names as SANs
@@ -1667,6 +1668,16 @@ _CNPG_STATUS_NAME_SUFFIX = "-rw"
 # The slot name CNPG gives each instance's HA slot on the primary is
 # ``<prefix><instance name with - as _>``, prefix ``_cnpg_`` by default.
 _CNPG_SLOT_PREFIX = "_cnpg_"
+# #7044 — where CNPG keeps an instance's WAL, and so its timeline history
+# files. The ``pods/exec`` the supervisor may run there is narrowed to the two
+# commands below by the ValidatingAdmissionPolicy in the appliance chart
+# (supervisor-rbac.yaml, ``spatium-supervisor-exec``): change them in both.
+_PG_WAL_DIR = "/var/lib/postgresql/data/pgdata/pg_wal"
+_PG_CONTAINER = "postgres"
+_PG_HISTORY_NAME = re.compile(r"([0-9A-F]{8})\.history")
+_PG_HISTORY_LINE = re.compile(r"(\d+)\t([0-9A-F]{1,8})/([0-9A-F]{1,8})(?:\t.*)?")
+_EXEC_TIMEOUT_S = 5.0
+_EXEC_LIMIT_BYTES = 1024 * 1024
 # walStatus values under which the WAL from the slot's restart_lsn is still
 # on the primary (``unreserved``: past max_wal_size, kept until the next
 # checkpoint): the standby can stream it once it reconnects.
@@ -1737,15 +1748,17 @@ class PostgresReclone:
     "confirmed", "slot"}``; ``marked`` names the instance annotated for a
     re-clone this call (at most one); ``deferred_reason`` says why a due
     instance was not; ``held`` maps a due instance to why it is NOT being
-    re-cloned at all (its WAL still exists, or that cannot be told);
+    re-cloned at all (nothing proves it cannot recover);
     ``clock_reset`` maps an instance whose stuck clock restarted this call
-    to why."""
+    to why. ``history_forks`` maps an instance marked because its timeline
+    history differs from the primary's to both switch points."""
 
     stuck: dict[str, dict[str, Any]] = field(default_factory=dict)
     marked: list[str] = field(default_factory=list)
     deferred_reason: str = ""
     held: dict[str, str] = field(default_factory=dict)
     clock_reset: dict[str, str] = field(default_factory=dict)
+    history_forks: dict[str, str] = field(default_factory=dict)
     # Set on a call that read the primary's slots: ``slot_state_error`` says
     # why they could not be read (so every stuck instance reads ``unknown``
     # and none is re-cloned), "" when they were, with the endpoint's TLS
@@ -1926,12 +1939,260 @@ def _instance_slot(instance: str, slots: dict[str, str] | None) -> str:
     return "absent"
 
 
+def _websocket_message(stream: Any, limit: int, deadline: float) -> tuple[int, bytes]:
+    """The next data message off a server's WebSocket ``stream`` as
+    ``(opcode, payload)``, its fragments joined; a close frame reads as
+    ``(8, b"")``. Pings and pongs are skipped, not answered: the exec has to
+    end by ``deadline`` (``time.monotonic``), which the socket's own timeout
+    cannot enforce while pings arrive. ``OSError`` past it, when the stream
+    ends inside a frame, or when the message exceeds ``limit``."""
+
+    def read(count: int) -> bytes:
+        data = stream.read(count)
+        if len(data) != count:
+            raise OSError("the exec stream ended early")
+        return data
+
+    opcode = 0
+    payload = b""
+    while True:
+        if time.monotonic() > deadline:
+            raise OSError("the exec did not finish in time")
+        first, second = read(2)
+        length = second & 0x7F
+        if length == 126:
+            length = int.from_bytes(read(2), "big")
+        elif length == 127:
+            length = int.from_bytes(read(8), "big")
+        if length + len(payload) > limit:
+            raise OSError("the exec output is too long")
+        mask = read(4) if second & 0x80 else b""
+        data = read(length)
+        if mask:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        kind = first & 0x0F
+        if kind == 8:
+            return 8, b""
+        if kind in (9, 10):
+            continue
+        opcode = kind or opcode
+        payload += data
+        if first & 0x80:
+            return opcode, payload
+
+
+def _exec_result(stream: Any) -> tuple[str | None, str]:
+    """Read one ``v4.channel.k8s.io`` exec session to its end: ``(stdout, "")``
+    when the command succeeded, else ``(None, why)``. Output without the
+    closing success status is not used: it may be cut short."""
+    out: dict[int, bytes] = {1: b"", 2: b"", 3: b""}
+    size = 0
+    deadline = time.monotonic() + _EXEC_TIMEOUT_S
+    while True:
+        opcode, message = _websocket_message(stream, _EXEC_LIMIT_BYTES, deadline)
+        if opcode == 8:
+            break
+        if not message or message[0] not in out:
+            continue
+        out[message[0]] += message[1:]
+        size += len(message)
+        if size > _EXEC_LIMIT_BYTES:
+            return None, "the exec output is too long"
+        if message[0] == 3:
+            break
+    try:
+        status = json.loads(out[3]) if out[3] else {}
+    except ValueError:
+        status = {}
+    if not isinstance(status, dict) or status.get("status") != "Success":
+        said = out[2].decode("utf-8", "replace").strip()
+        if not said and isinstance(status, dict):
+            said = str(status.get("message") or "")
+        return None, said[:200] or "the command reported no result"
+    try:
+        return out[1].decode("utf-8"), ""
+    except UnicodeDecodeError:
+        return None, "the output is not text"
+
+
+def _exec_at(
+    host: str, port: int, cfg: KubeConfig, path: str, token: str | None
+) -> tuple[int, str | None, str]:
+    """One exec over a WebSocket against the apiserver at ``host``:
+    ``(http_status, stdout, why)``. ``RuntimeError`` on a transport failure
+    before the upgrade was answered."""
+    conn = http.client.HTTPSConnection(
+        host, port, timeout=_EXEC_TIMEOUT_S, context=_ssl_context(cfg.ca_path)
+    )
+    try:
+        headers = {
+            "Host": f"[{host}]" if ":" in host else host,
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+            "Sec-WebSocket-Protocol": "v4.channel.k8s.io",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(f"kubeapi exec: {exc}") from exc
+        if resp.status != 101:
+            try:
+                body = resp.read(512).decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException) as exc:
+                body = f"(body not read: {exc})"
+            return resp.status, None, f"kubeapi status {resp.status}: {body[:200]}"
+        try:
+            # ``resp.fp`` is the buffered reader of the socket: frames that
+            # arrived with the response headers are in its buffer.
+            stdout, why = _exec_result(resp.fp)
+        except (OSError, ValueError) as exc:
+            return resp.status, None, f"the exec stream failed: {exc}"
+        return resp.status, stdout, why
+    finally:
+        conn.close()
+
+
+def _exec_in_postgres(namespace: str, pod: str, command: list[str]) -> tuple[str | None, str]:
+    """stdout of ``command`` in ``pod``'s postgres container, or ``(None,
+    why)``. The same apiserver order as :func:`_request`: this node's first,
+    and not at all while it is skipped there after a failed attempt."""
+    cfg = get_config()
+    if cfg is None:
+        return None, "k3s kubeapi not reachable (no config resolved)"
+    query = urlencode(
+        [("container", _PG_CONTAINER), ("stdout", "true"), ("stderr", "true")]
+        + [("command", part) for part in command]
+    )
+    path = f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(pod)}/exec?{query}"
+    targets = [(cfg.host, cfg.port)]
+    local = _local_apiserver_host(cfg)
+    if (
+        local
+        and local != cfg.host
+        and (
+            _local_failed_at is None
+            or time.monotonic() - _local_failed_at >= _LOCAL_APISERVER_RETRY_AFTER_S
+        )
+    ):
+        targets.insert(0, (local, _LOCAL_APISERVER_PORT))
+    why = ""
+    for host, port in targets:
+        try:
+            _status, stdout, why = _exec_at(host, port, cfg, path, current_token())
+        except RuntimeError as exc:
+            why = str(exc)
+            continue
+        return stdout, why
+    return None, why
+
+
+def parse_timeline_history(text: str, timeline: int) -> list[tuple[int, int]] | None:
+    """``[(parent_timeline, switch_point_lsn), ...]`` of the history file of
+    ``timeline``, or None when ``text`` is not a whole, well-formed one: empty,
+    a last line without its newline (cut short), a line PostgreSQL does not
+    write, or parents that do not rise towards ``timeline``."""
+    if not text.endswith("\n"):
+        return None
+    entries: list[tuple[int, int]] = []
+    for line in text.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = _PG_HISTORY_LINE.fullmatch(line)
+        if match is None:
+            return None
+        parent = int(match[1])
+        if parent >= timeline or (entries and parent <= entries[-1][0]):
+            return None
+        entries.append((parent, (int(match[2], 16) << 32) | int(match[3], 16)))
+    return entries or None
+
+
+def _lsn(value: int) -> str:
+    return f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"
+
+
+def _history_fork(
+    copy: str, primary: str, *, primary_timeline: int, namespace: str
+) -> tuple[str | None, str]:
+    """#7044 — proof that ``copy`` is on a history the primary is not:
+    ``(proof, "")``, or ``(None, why_not)``.
+
+    Two copies can each promote to the same new timeline number at different
+    points (all nodes down, the old primary started last). ``pg_rewind``
+    compares the numbers only and says "no rewind required", and the copy can
+    never follow. So its latest ``<timeline>.history`` is compared with the
+    primary's file of the SAME number: two different switch points under one
+    number never meet again. Anything that cannot be read is not a difference,
+    nor is one list being the start of the other. A copy that is merely behind
+    holds the same file as the primary, or one of an earlier number the primary
+    holds too.
+
+    The same file is not proof of the opposite: two copies that promoted from
+    the very same position write the same lines and still cannot follow each
+    other. That is not detected here, and such a copy stays held."""
+    listing, why = _exec_in_postgres(namespace, copy, ["ls", _PG_WAL_DIR])
+    if listing is None:
+        return None, f"its timeline history could not be read: {why}"
+    found = [m for m in map(_PG_HISTORY_NAME.fullmatch, listing.split()) if m]
+    if not found:
+        return None, "it has no timeline history file"
+    name = max(m[0] for m in found)
+    timeline = int(name.split(".")[0], 16)
+    if primary_timeline <= 0 or timeline > primary_timeline:
+        return None, (
+            f"its latest history file is of timeline {timeline} and the primary's "
+            f"timeline is {primary_timeline or 'not reported'}"
+        )
+    histories: list[list[tuple[int, int]]] = []
+    for pod, whose in ((copy, "its"), (primary, "the primary's")):
+        text, why = _exec_in_postgres(namespace, pod, ["cat", f"{_PG_WAL_DIR}/{name}"])
+        if text is None:
+            return None, f"{whose} {name} could not be read: {why}"
+        history = parse_timeline_history(text, timeline)
+        if history is None:
+            return None, f"{whose} {name} is empty or not a whole history file"
+        histories.append(history)
+    for (mine, mine_at), (theirs, theirs_at) in zip(*histories, strict=False):
+        if (mine, mine_at) != (theirs, theirs_at):
+            return (
+                f"timeline {timeline} has two histories: this copy left timeline {mine} at "
+                f"{_lsn(mine_at)}, the primary {primary} left timeline {theirs} at "
+                f"{_lsn(theirs_at)}"
+            ), ""
+    return None, f"its history of timeline {timeline} does not differ from the primary's"
+
+
+def _same_primary(cr_path: str, current: str, since: str) -> bool:
+    """True when the Cluster, read again, still names ``current`` as its one
+    primary, promoted at the same ``since``."""
+    try:
+        status, resp = _request("GET", cr_path)
+        if status != 200:
+            return False
+        cr_status = json.loads(resp).get("status") or {}
+    except (RuntimeError, ValueError, AttributeError):
+        return False
+    return (
+        cr_status.get("currentPrimary") == current
+        and cr_status.get("targetPrimary") == current
+        and str(cr_status.get("currentPrimaryTimestamp") or "") == since
+    )
+
+
 def reclone_blocker(signature: str, evidence: set[str], slot: str) -> str | None:
     """Why an instance that has looped for STUCK_INSTANCE_AFTER_S must NOT be
     re-cloned, or None when there is positive evidence it can never recover.
 
     A re-clone destroys the instance's volume and copies the whole database,
-    so it needs proof the WAL the instance needs is gone, not just a loop:
+    so it needs proof the instance cannot recover, not just a loop. These are
+    the proofs its log and its slot give; a timeline history that differs from
+    the primary's (:func:`_history_fork`, #7044) is one more, which overrides
+    every blocker here but the unreadable slot state:
 
     * the slot state could not be read: hold (fail towards keeping data);
     * a pg_rewind failure loop: re-clone. The former primary needs its own
@@ -1956,7 +2217,7 @@ def reclone_blocker(signature: str, evidence: set[str], slot: str) -> str | None
     if slot in _SLOT_WAL_PRESENT:
         return (
             f"its replication slot on the primary is {slot}: the WAL it needs "
-            "still exists, so it catches up once it reconnects"
+            "still exists, so it can catch up once it reconnects"
         )
     if evidence & _WAL_GONE_SIGNATURES:
         return None
@@ -1975,9 +2236,9 @@ def reclone_stuck_postgres_instances(
     cluster_name: str = _CNPG_DEFAULT_CLUSTER,
     stuck_after_s: float = STUCK_INSTANCE_AFTER_S,
 ) -> PostgresReclone:
-    """Find CNPG instances looping on WAL they can never get, and have CNPG
-    re-clone one of them. ``tracker`` is the caller's state across ticks
-    (mutated in place); ``now`` is a monotonic clock.
+    """Find CNPG instances looping on WAL they can never get or never follow,
+    and have CNPG re-clone one of them. ``tracker`` is the caller's state
+    across ticks (mutated in place); ``now`` is a monotonic clock.
 
     An instance counts as stuck when one of :data:`_STUCK_SIGNATURES`
     repeats (:data:`STUCK_MIN_REPEATS` lines) in its pod's last
@@ -2001,8 +2262,11 @@ def reclone_stuck_postgres_instances(
       a primary left alone (#2132's fourth occurrence: six stuck at once)
       is never asked for six base backups together;
     * there is positive evidence its WAL is gone (:func:`reclone_blocker`,
-      read against the primary's ``pg_replication_slots``). An instance that
-      fails it is reported in ``held`` and keeps its clock.
+      read against the primary's ``pg_replication_slots``), or its latest
+      timeline history file differs from the primary's file of the same
+      number (:func:`_history_fork`, #7044), with the Cluster still naming the
+      same primary after both were read. An instance that has neither is
+      reported in ``held`` and keeps its clock.
 
     Kubeapi errors are returned, never guessed around; a 403 on the log read
     means the supervisor Role predates #2132 and nothing is marked.
@@ -2026,6 +2290,9 @@ def reclone_stuck_postgres_instances(
         return PostgresReclone(error="unparseable Cluster CR")
     current = str(cr_status.get("currentPrimary") or "")
     target = str(cr_status.get("targetPrimary") or "")
+    current_since = str(cr_status.get("currentPrimaryTimestamp") or "")
+    reported = (cr_status.get("instancesReportedState") or {}).get(current) or {}
+    primary_timeline = int(reported.get("timeLineID") or 0)
     if not current or current != target:
         # A failover or switchover is under way, or the primary is unknown:
         # nothing seen now says anything about the next primary.
@@ -2155,6 +2422,22 @@ def reclone_stuck_postgres_instances(
             tracker[instance].evidence,
             out.stuck[instance].get("slot", "unknown"),
         )
+        if blocker and out.stuck[instance].get("slot", "unknown") != "unknown":
+            # #7044 — the WAL may well be there and still never fit: ask the
+            # history files.
+            proof, why = _history_fork(
+                str((instances[instance].get("metadata") or {}).get("name") or instance),
+                str((primary_pod.get("metadata") or {}).get("name") or current),
+                primary_timeline=primary_timeline,
+                namespace=namespace,
+            )
+            if proof is None:
+                blocker = f"{blocker}; {why}"
+            elif _same_primary(cr_path, current, current_since):
+                out.history_forks[instance] = proof
+                blocker = None
+            else:
+                blocker = f"{blocker}; the primary changed while the histories were read"
         if blocker:
             out.held[instance] = blocker
         else:

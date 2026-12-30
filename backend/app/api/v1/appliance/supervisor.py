@@ -224,7 +224,11 @@ from app.services.appliance.var_disk import (
     var_disk_reading,
 )
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
-from app.services.dns.server_removal import mark_removing, start_removals
+from app.services.dhcp.server_removal import groups_left as dhcp_groups_left
+from app.services.dhcp.server_removal import mark_removing as mark_dhcp_removing
+from app.services.dhcp.server_removal import start_removals as start_dhcp_removals
+from app.services.dns.server_removal import mark_removing as mark_dns_removing
+from app.services.dns.server_removal import start_removals as start_dns_removals
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import control_plane_outage
 from app.services.upgrades import shared_tags as upgrade_shared_tags
@@ -5668,17 +5672,19 @@ async def delete_appliance(
     # assignment and the agent containers re-register, recreating the
     # rows automatically. Eventual consistency, but operator-invisible.
     #
-    # The DNS servers are marked here and taken out by a worker (#6943): the
-    # DELETE of one updates every logged query of it, and this request then held
+    # The servers are marked here and taken out by a worker (#6943, #6977): the
+    # DELETE of one updates every line that it logged, and this request then held
     # up all sign-ins and changes, or ran into the 30 s limit and undid it all.
-    # An agent that registers again meanwhile is refused until its old row is gone.
+    # A DNS agent that registers again meanwhile is refused until its old row is
+    # gone. A DHCP agent does not have to wait for that after Re-authorize.
     #
-    # Deleting a DHCP server reads its leases. That must not flush the marks: this
-    # request would have the DNS group's rows before the audit-chain lock (#6855).
+    # The DHCP servers are read again under the audit-chain lock. That must not
+    # flush the DNS marks before it has the lock: this request would have the DNS
+    # group's rows first (#6855).
+    dhcp_names = [s.name for s in dhcp_servers]
     with db.no_autoflush:
-        elected = await mark_removing(db, dns_servers)
-        for dhcp_server in dhcp_servers:
-            await db.delete(dhcp_server)
+        elected = await mark_dns_removing(db, dns_servers)
+        await mark_dhcp_removing(db, dhcp_servers)
     state_at_delete = row.state
     row.state = APPLIANCE_STATE_REVOKED
     row.revoked_at = datetime.now(UTC)
@@ -5700,21 +5706,23 @@ async def delete_appliance(
                 # "what disappeared on 2026-05-25 14:22" can match the
                 # appliance delete to the missing server rows.
                 "cascaded_dns_servers": [s.name for s in dns_servers],
-                "cascaded_dhcp_servers": [s.name for s in dhcp_servers],
+                "cascaded_dhcp_servers": dhcp_names,
+                "cascaded_dhcp_server_groups": await dhcp_groups_left(db, dhcp_servers),
                 # #2276: the server that is its group's primary now.
                 "dns_primary_elected": [s.name for s in elected],
             },
         )
     )
     await db.commit()
-    await start_removals([s.id for s in dns_servers])
+    await start_dns_removals([s.id for s in dns_servers])
+    await start_dhcp_removals([s.id for s in dhcp_servers])
     await db.refresh(row)
     logger.info(
         "appliance_soft_deleted",
         appliance_id=str(appliance_id),
         hostname=row.hostname,
         dns_removing=len(dns_servers),
-        dhcp_dropped=len(dhcp_servers),
+        dhcp_removing=len(dhcp_servers),
         user=current_user.username,
     )
     return _row_to_schema(row)

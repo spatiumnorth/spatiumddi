@@ -19,8 +19,9 @@ of the real, running service containers rather than a stale row.
 
 **What happened**
 
-Deleting a server from the GUI drops the `dns_server` or `dhcp_server`
-row from the control plane database. It does **not** touch the running
+Deleting a server from the GUI takes the `dns_server` or `dhcp_server`
+row out of the control plane database. A worker finishes that, and the
+server is listed as **Removing…** until then. It does **not** touch the running
 agent container. The agent still holds its cached JWT and agent-id on
 disk under `/var/lib/spatium-dns-agent/` or
 `/var/lib/spatium-dhcp-agent/` (cache layout is documented in
@@ -33,7 +34,9 @@ receives a request authenticated with a JWT that references a server row
 that no longer exists it responds with **404**; the agent treats 401 *or*
 404 as "bootstrap is invalid" and re-registers via its pre-shared key
 (`DNS_AGENT_KEY` / `DHCP_AGENT_KEY`). A fresh server row appears in the
-GUI within a heartbeat cycle (~30 s by default).
+GUI within a heartbeat cycle (~30 s by default). A DHCP server is back
+beside its old row; a DNS server once the old row is gone, which takes
+minutes when it has a large query log.
 
 **When the auto-recovery is enough** — just wait. No manual steps. This
 holds only while agent approval is off (the default); see the approval
@@ -645,13 +648,35 @@ lost`) and can never catch up by streaming. A former primary whose `pg_rewind`
 needs WAL that is gone loops the same way. CNPG retries both for ever, and the
 cluster-health database row reads `degraded` (`readyInstances` below `instances`).
 
-Rebuild that one instance from the primary. Never the primary itself:
+A copy can also be stuck while its slot reads `reserved` and its pod is Ready:
+after all nodes were down, two copies may each have been promoted to the same
+timeline number at different points (#7044). The cluster-health row then names
+the copy as `not streaming`, and its log repeats `invalid resource manager ID`
+or `invalid record length` at one position. To confirm it, compare the history
+file of the highest number in that copy's `pg_wal` with the primary's file of
+the same name; different switch points mean the copy can never follow. The same
+switch points do not prove that it can: two copies that were promoted from the
+very same position hold identical files. A copy that stays `not streaming` with
+such a loop is rebuilt by hand:
+
+```bash
+kubectl -n spatium exec <cluster>-<n> -c postgres -- ls /var/lib/postgresql/data/pgdata/pg_wal
+kubectl -n spatium exec <cluster>-<n> -c postgres -- cat /var/lib/postgresql/data/pgdata/pg_wal/<timeline>.history
+kubectl -n spatium get cluster <cluster> -o jsonpath='{.status.currentPrimary}'
+# then the same cat on that pod
+```
+
+On the appliance the seed supervisor re-clones such a copy by itself once it has
+looped for 10 minutes (see APPLIANCE.md, "WAL retention and stuck instances").
+If it has not, or elsewhere, rebuild that one instance from the primary. Only the
+copy that is named, never the primary:
 
 ```bash
 # k3s appliance; <n> is the stuck instance's number, not the primary's.
 kubectl -n spatium cnpg destroy <cluster> <n>
-# or, without the plugin: delete its PVC, then its pod
-kubectl -n spatium delete pvc <cluster>-<n>
+# or, without the plugin: delete its PVC, then its pod. --wait=false, because
+# the claim is only removed once the pod that uses it is gone.
+kubectl -n spatium delete pvc <cluster>-<n> --wait=false
 kubectl -n spatium delete pod <cluster>-<n>
 ```
 
@@ -1120,8 +1145,11 @@ kubectl -n spatium delete pod $N
 
 ## Redis has no master, or a copy stays in `Init`
 
-With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). No background
-job runs, and `/health/ready` names `redis`.
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`). No background job runs, and `/health/ready` names `redis`.
+
+The names in the commands are the appliance's. With the manifest the namespace is `spatiumddi`, the
+copies are `redis-0` to `redis-2`, and Redis has a password.
 
 A copy that starts asks the Sentinels which one is the master. Three kinds of copies wait then, in
 `Init:0/1`:
@@ -1191,8 +1219,14 @@ is away: the StatefulSet makes a copy again only when all copies before it run.
 
 ## Redis has two masters
 
-With Redis on Sentinel (the appliance, and the chart with `redis.kind: sentinel`). Some background
-jobs never run, or run twice, and all Redis pods are `Running` and `Ready`.
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`). Some background jobs never run, or run twice, and all Redis pods are
+`Running` and `Ready`.
+
+With the manifest of a release before 1.1.2 it is like that for ten seconds and more whenever
+`redis-0` comes back after a failover, because it starts as the master every time (#6981). Apply the
+one of your release over it, see
+[`k8s/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/k8s/README.md#redis-ha--sentinel-k8s).
 
 A restart of all Redis pods could end like that before #6935, a `kubectl rollout restart` for
 instance, and a rollback to a release before it still can. The Sentinels had chosen another master

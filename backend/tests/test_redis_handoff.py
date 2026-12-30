@@ -9,6 +9,9 @@ the master to a node that stays when it runs on one that leaves.
 
 #6566 — Sentinel picks a replica by the priority in the last ``INFO`` it read,
 so the fake below does too: a priority set a moment ago can be unknown to it.
+
+#7033 — the old master takes itself for the master until it is told, and what
+it confirms after the failover is lost. ``_hand_off`` checks that it does not.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import pytest
 import redis as redis_sync
 from redis.sentinel import MasterNotFoundError
 
+from app.core import redis_hold
 from app.services.appliance import k8s, redis_handoff
 
 SUFFIX = ".spatium-redis-headless.spatium.svc.cluster.local"
@@ -40,14 +44,16 @@ def _pod(name: str, node: str, ip: str, containers=("redis", "sentinel")) -> dic
 
 
 class Clock:
-    def __init__(self) -> None:
+    def __init__(self, passed=lambda _s: None) -> None:
         self.t = 0.0
+        self.passed = passed
 
     def __call__(self) -> float:
         return self.t
 
     def sleep(self, s: float) -> None:
         self.t += s
+        self.passed(s)
 
 
 class Cluster:
@@ -58,8 +64,11 @@ class Cluster:
 
     def __init__(self, master: str = "spatium-redis-0", pods: dict | None = None) -> None:
         self.pods = dict(pods or PODS)
-        self.clock = Clock()
-        self.master: str | None = master
+        self.clock = Clock(self.passed)
+        self.master: str | None = master  # as Sentinel names it
+        self.old: set[str] = set()  # pods that were it, and were not told yet
+        self.paused: dict[str, float] = {}  # pod -> until when its writes wait
+        self.lost = 0.0  # seconds in which an old one confirmed writes
         self.priority = {ip: "100" for _node, ip in self.pods.values()}
         self.order = sorted(self.pods)
         self.known: dict[str, str] = dict(self.priority)
@@ -110,8 +119,21 @@ class Cluster:
     def land(self, pod: str) -> None:
         """``+switch-master``: Sentinel lists the new master's replicas afresh
         and knows nothing about them before the next ``INFO``."""
+        self.old = (self.old | {str(self.master)}) - {pod}
         self.master = pod
         self.known, self.info_at = {}, self.clock()
+
+    def passed(self, seconds: float) -> None:
+        self.look()
+        if any(self.clock() > self.paused.get(pod, 0.0) for pod in self.old):
+            self.lost += seconds
+
+    def client(self, host: str, port: int, _password: str | None):
+        """What ``WriteHold`` talks to: it has the names, not the addresses."""
+        pod = host.split(".")[0]
+        if port == 26379:
+            return FakeSentinelClient(self, sorted(self.pods).index(pod))
+        return FakeRedis(self, self.ip(pod))
 
 
 class FakeRedis:
@@ -134,13 +156,50 @@ class FakeRedis:
 
     def role(self) -> list:
         self._up()
-        master = self.cluster.master
-        return ["master" if master and self.cluster.ip(master) == self.host else "slave", 0, []]
+        c = self.cluster
+        return ["master" if self.pod in {c.master, *c.old} else "slave", 0, []]
+
+    @property
+    def pod(self) -> str:
+        return next(pod for pod in self.cluster.pods if self.cluster.ip(pod) == self.host)
+
+    def info(self, _section: str) -> dict:
+        return {"role": "master", "master_repl_offset": 0}
+
+    def execute_command(self, *args) -> None:
+        self._up()
+        c = self.cluster
+        if args[0] == "CLIENT PAUSE":
+            if self.pod not in c.paused:
+                c.calls.append(("pause", self.pod))
+            c.paused[self.pod] = c.clock() + args[1] / 1000
+        elif args[0] == "CLIENT UNPAUSE":
+            del c.paused[self.pod]
+        elif args[0] == "REPLICAOF":
+            c.calls.append(("follow", self.pod, args[1].split(".")[0]))
+            c.old.remove(self.pod)
+
+    def pipeline(self, transaction: bool):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
+
+    def execute(self, raise_on_error: bool) -> list:
+        return ["OK"]
 
 
 class FakeSentinelClient:
     def __init__(self, cluster: Cluster, number: int) -> None:
         self.cluster, self.number = cluster, number
+
+    def sentinel_masters(self) -> dict:
+        self.cluster.look()
+        address = {"ip": f"{self.cluster.master}{SUFFIX}", "port": 6379}
+        return {"mymaster": {**address, "down-after-milliseconds": 5000}}
 
     def sentinel_failover(self, name: str) -> bool:
         self.cluster.calls.append(("failover", name))
@@ -179,6 +238,7 @@ def _install(monkeypatch, c: Cluster) -> Cluster:
     monkeypatch.setattr(k8s, "list_pods", lambda namespace=None: pods)
     monkeypatch.setattr(redis_handoff, "_sentinel", lambda: FakeSentinel(c))
     monkeypatch.setattr(redis_handoff, "_redis_at", lambda host: FakeRedis(c, host))
+    monkeypatch.setattr(redis_hold, "_client", c.client)
     return c
 
 
@@ -189,7 +249,13 @@ def cluster(monkeypatch) -> Cluster:
 
 def _hand_off(leaving: set[str], cluster: Cluster | None = None):
     clock = cluster.clock if cluster else Clock()
-    return redis_handoff.hand_off(leaving, sleep=clock.sleep, clock=clock)
+    try:
+        return redis_handoff.hand_off(leaving, sleep=clock.sleep, clock=clock)
+    finally:
+        if cluster:
+            assert cluster.old == set(), "a second master is left behind"
+            assert cluster.lost <= redis_hold.POLL_S, "what it confirmed is gone"
+            assert cluster.paused == {}, "writes go on"
 
 
 def test_the_redis_pods_are_the_statefulsets_with_a_sentinel() -> None:
@@ -243,16 +309,19 @@ def test_a_master_on_a_node_that_stays_is_kept_and_the_leavers_never_promoted(
 def test_a_master_on_a_leaving_node_moves_to_the_node_that_stays(cluster: Cluster) -> None:
     """The walk's case: the master on member-1 when both members leave."""
     cluster.master = "spatium-redis-1"
-    got = _hand_off({"m1", "m2"})
+    got = _hand_off({"m1", "m2"}, cluster)
     assert got.outcome == "moved", got
     assert got.master_before == "spatium-redis-1" and got.master_after == "spatium-redis-0"
     assert "to spatium-redis-0 on seed" in got.detail
     # Both leavers are kept from promotion before the failover is asked:
     # otherwise Sentinel could hand the master to the other leaving member.
+    # The old master's writes wait from before the failover until it follows.
     assert cluster.calls == [
         ("priority", "10.42.1.10", "0"),
         ("priority", "10.42.2.10", "0"),
+        ("pause", "spatium-redis-1"),
         ("failover", "mymaster"),
+        ("follow", "spatium-redis-1", "spatium-redis-0"),
     ]
 
 
@@ -377,7 +446,7 @@ def test_a_failover_sentinel_refuses_is_a_refusal(cluster: Cluster) -> None:
     cluster.master = "spatium-redis-1"
     cluster.failover_error = "NOGOODSLAVE No suitable replica to promote"
     with pytest.raises(redis_handoff.RedisHandoffError) as err:
-        _hand_off({"m1", "m2"})
+        _hand_off({"m1", "m2"}, cluster)
     assert "NOGOODSLAVE" in str(err.value)
     assert cluster.priority["10.42.1.10"] == cluster.priority["10.42.2.10"] == "100"
 

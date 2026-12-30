@@ -88,6 +88,7 @@ from app.services.bgp.hijack_monitor import (
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.dhcp.server_removal import REMOVAL_QUIET_FOR as DHCP_REMOVAL_QUIET_FOR
 from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
@@ -3126,13 +3127,21 @@ async def _matching_server_subjects(
     if server_type in ("dhcp", "any"):
         res = await db.execute(
             select(DHCPServer).where(
-                or_(DHCPServer.status == "unreachable", DHCPServer.status == "error")
+                or_(
+                    and_(
+                        DHCPServer.removing_at.is_(None),
+                        or_(DHCPServer.status == "unreachable", DHCPServer.status == "error"),
+                    ),
+                    # Nothing checks a server that is being removed (#6977). One
+                    # that still is after this long never gets to the end of it.
+                    DHCPServer.removing_at < datetime.now(UTC) - DHCP_REMOVAL_QUIET_FOR,
+                )
             )
         )
         for s in res.scalars().all():
-            display = f"DHCP {s.name}"
-            message = f"DHCP server {s.name} is {s.status}"
-            matches.append((f"dhcp:{s.id}", display, message))
+            name = s.removing_name or s.name
+            state = "still being removed" if s.removing_at is not None else s.status
+            matches.append((f"dhcp:{s.id}", f"DHCP {name}", f"DHCP server {name} is {state}"))
 
     return matches
 

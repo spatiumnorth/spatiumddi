@@ -223,11 +223,11 @@ The repo's `k8s/ha/postgres-docker-compose.yaml` is **not a working HA path**. L
 
 ## 7. Redis High Availability (Docker Compose)
 
-The default single Redis container uses `maxmemory-policy allkeys-lru` for Celery task queues. For HA:
+The default single Redis container uses `maxmemory-policy allkeys-lru` for Celery task queues. For HA, run Redis with Sentinel yourself, on three hosts:
 
-- Use Redis Sentinel (3 nodes) — see `k8s/ha/redis-sentinel.yaml` for the manifest pattern
-- Or use Valkey Cluster (3+ nodes) for horizontal scale
-- Update `REDIS_URL`, `CELERY_BROKER_URL`, and `CELERY_RESULT_BACKEND` to point at the Sentinel/cluster endpoint
+- `k8s/ha/redis-sentinel.yaml` is the pattern for Redis' and Sentinel's own settings, and for what a copy does before it starts: it asks the Sentinels which copy is the master. Take that over too. A copy that starts as the master again, because it was the master before, is a second one after a failover, and what is written to it is lost (#6981). The script in the manifest expects the names that Kubernetes gives the pods.
+- Give `api`, `worker` and `beat` `sentinel://` URLs in `REDIS_URL`, `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND`, in an override file: `docker-compose.yml` sets all three itself. `k8s/base/api.yaml` shows what they look like.
+- Redis and Valkey in cluster mode do not work. SpatiumDDI connects to one master.
 
 ---
 
