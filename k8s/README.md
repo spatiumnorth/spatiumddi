@@ -225,6 +225,41 @@ kubectl apply -f k8s/ha/redis-sentinel.yaml
 
 Three Redis nodes with Sentinel provides automatic failover with quorum of 2.
 
+**Which pod is the master (#6981).** Each pod asks the Sentinels before its
+Redis starts, and follows the master that they name. When none answers for a
+minute, `redis-0` is the master. That is so at the first start, and after a power
+cut. The first start takes about two and a half minutes: `redis-0` waits for that
+minute, and each of the others until the one before it has been up for 30
+seconds. A pod that waits for an answer is in `Init:0/1`. Which master it took,
+and what it waits for when it takes longer, is in its log:
+
+```bash
+kubectl -n spatiumddi logs redis-0 -c render-config
+```
+
+The manifest has the start script of the Helm chart, word for word. What it does
+when a master is lost, and how long a pod waits, is in
+[KUBERNETES.md](../docs/deployment/KUBERNETES.md#redis--sentinel). When a pod
+stays in `Init` for more than three minutes, see
+[Troubleshooting](../docs/TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
+
+**An older one of these files** (before 1.1.2) started `redis-0` as the master
+every time, also when another pod had been made the master since. There were two
+for ten seconds and more then, and what was written to `redis-0` was lost. Apply
+this one over it. If you changed yours, the size of the volumes for instance,
+change this one the same way first. The pods are replaced one after the other,
+which takes about a minute and a half, and keep their data. The ConfigMap of the
+older file is left over, and can go when that is done:
+
+```bash
+kubectl apply -f k8s/ha/redis-sentinel.yaml
+kubectl -n spatiumddi rollout status statefulset/redis
+kubectl -n spatiumddi delete configmap redis-config
+```
+
+The pods read their ConfigMap when they start. So after a change of your own in
+it, do a rolling restart: `kubectl -n spatiumddi rollout restart statefulset/redis`.
+
 The control plane finds the current master through Sentinel (#1547):
 the api / worker / beat env in `k8s/base/` builds `sentinel://` URLs —
 `REDIS_URL` lists every Sentinel by its per-pod headless DNS name, the
@@ -258,8 +293,12 @@ load-bearing, and all three were learned the hard way:
   **all known** sentinels, and ghosts sit in the denominator without ever
   voting — so with three live pods, the third accumulated ghost makes
   failover impossible (6 known, 4 needed, 3 usable) and the master is
-  stranded for good. One ghost per node loss. Verify with
-  `redis-cli -p 26379 sentinel ckquorum mymaster`.
+  stranded for good. One ghost per node loss. Verify with:
+
+  ```bash
+  kubectl -n spatiumddi exec redis-0 -c redis -- \
+    sh -c 'redis-cli -a "$REDIS_PASSWORD" -p 26379 sentinel ckquorum mymaster'
+  ```
 
   Note this is **not** the same as `aof-load-truncated` (default `yes`),
   which only covers a tail that *ends* mid-record. A power cut usually
@@ -277,11 +316,11 @@ kubectl -n spatiumddi delete pvc data-redis-<ordinal>
 kubectl -n spatiumddi delete pod redis-<ordinal>
 ```
 
-**Recommended alternative:** Use the Bitnami Redis Helm chart with `sentinel.enabled=true` for production — it handles Sentinel configuration correctly and includes proper password injection.
+**With Helm, use the project's own chart instead** (`charts/spatiumddi` with `redis.kind: sentinel`). It has the same three pods, and an upgrade of the chart brings its changes.
 
 ### Redis HA — Docker Compose
 
-For Redis HA in Docker Compose, use the Redis Sentinel pattern (see `k8s/ha/redis-sentinel.yaml` comments) or consider [Valkey](https://valkey.io/) with cluster mode.
+There is none ready to use. `k8s/ha/redis-sentinel.yaml` is a pattern for one with Sentinel, see [DOCKER.md](../docs/deployment/DOCKER.md#7-redis-high-availability-docker-compose) for what to take over.
 
 ### Celery Workers — HA
 

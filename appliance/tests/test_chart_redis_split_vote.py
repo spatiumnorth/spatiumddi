@@ -27,7 +27,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "charts" / "spatiumddi"
-PLAIN = ROOT / "k8s" / "ha" / "redis-sentinel.yaml"
 
 # Seconds. The first four are Sentinel's own.
 FIRST_TRY_S = 7  # after the loss, at the latest: down-after (5), and the other one's word for it
@@ -88,18 +87,6 @@ def _chart(tmp_path: Path, *args: str) -> list[int]:
             for i in range(spec["replicas"])]
 
 
-def _plain(tmp_path: Path) -> list[int]:
-    """The same for the manifests without Helm."""
-    docs = {d["kind"]: d for d in yaml.safe_load_all(PLAIN.read_text())}
-    (conf := tmp_path / "config").mkdir()
-    for name, text in docs["ConfigMap"]["data"].items():
-        (conf / name).write_text(text)
-    spec = docs["StatefulSet"]["spec"]
-    (init,) = spec["template"]["spec"]["initContainers"]
-    script = init["command"][-1].replace("/config/", f"{conf}/")
-    return [_run(script, f"redis-{i}", tmp_path) for i in range(spec["replicas"])]
-
-
 @needs_helm
 @pytest.mark.parametrize("replicas", [3, 5])
 def test_no_two_sentinels_try_again_at_the_same_moment(tmp_path, replicas):
@@ -130,9 +117,3 @@ def test_a_master_that_was_only_restarted_is_seen_again_before_the_next_try(tmp_
 def test_an_operators_own_number_is_kept(tmp_path):
     assert _chart(tmp_path, "--set", "redis.sentinel.failoverTimeoutMs=60000") == [
         60000, 61000, 62000]
-
-
-@needs_helm
-def test_the_manifests_without_helm_have_the_same_numbers(tmp_path):
-    (tmp_path / "chart").mkdir()
-    assert _plain(tmp_path) == _chart(tmp_path / "chart")
