@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { Field } from "@/components/ui/field";
 import { countNoun } from "@/lib/count-noun";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { ListEmpty } from "@/components/ui/list-read-error";
@@ -259,22 +260,16 @@ function DomainEditorModal({
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {own.customer && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">
-                Customer
-              </label>
+            <Field label="Customer">
               <CustomerPicker
                 className={inputCls}
                 value={customerId}
                 onChange={setCustomerId}
               />
-            </div>
+            </Field>
           )}
           {own.provider && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">
-                Registrar (Provider)
-              </label>
+            <Field label="Registrar (Provider)">
               <ProviderPicker
                 className={inputCls}
                 value={registrarProviderId}
@@ -285,7 +280,7 @@ function DomainEditorModal({
                 FK successor to the freeform registrar text. Pick a Provider of
                 kind "registrar".
               </p>
-            </div>
+            </Field>
           )}
         </div>
         <div className="space-y-1">
