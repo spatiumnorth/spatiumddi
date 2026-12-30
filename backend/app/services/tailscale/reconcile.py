@@ -36,7 +36,14 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.tailscale import TailscaleTenant
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
-from app.services.dns.record_ops import retract_address_dns
+from app.services.dns.mirror_record_ops import (
+    MirrorRecordChanges,
+    queue_mirror_record_changes,
+)
+from app.services.dns.record_ops import (
+    provision_zone_at_agentless_servers,
+    retract_address_dns,
+)
 from app.services.integration_claim import (
     claim_address,
     merged_custom_fields,
@@ -609,6 +616,8 @@ async def _apply_synthetic_dns(
         )
         db.add(zone)
         await db.flush()
+        # A server without an agent has to be given the zone before its records.
+        await provision_zone_at_agentless_servers(db, zone)
         summary.dns_zones_created += 1
 
     # Compute desired records.
@@ -630,10 +639,12 @@ async def _apply_synthetic_dns(
         # second won't show up in `desired_keys` and will be deleted.
         current_by_key.setdefault(key, r)
 
+    changes = MirrorRecordChanges()
     # Delete records no longer in the desired set.
     for key, row in current_by_key.items():
         if key in desired_keys:
             continue
+        changes.delete(row)
         await db.delete(row)
         summary.dns_records_deleted += 1
 
@@ -657,19 +668,21 @@ async def _apply_synthetic_dns(
             )
             continue
         fqdn = zone_name.rstrip(".") if label == "@" else f"{label}.{zone_name.rstrip('.')}"
-        db.add(
-            DNSRecord(
-                zone_id=zone.id,
-                name=label,
-                fqdn=fqdn,
-                record_type=rtype,
-                value=value,
-                ttl=_SYNTHESISED_RECORD_TTL,
-                auto_generated=True,
-                tailscale_tenant_id=tenant.id,
-            )
+        new_row = DNSRecord(
+            zone_id=zone.id,
+            name=label,
+            fqdn=fqdn,
+            record_type=rtype,
+            value=value,
+            ttl=_SYNTHESISED_RECORD_TTL,
+            auto_generated=True,
+            tailscale_tenant_id=tenant.id,
         )
+        db.add(new_row)
+        changes.creates.append(new_row)
         summary.dns_records_created += 1
+
+    await queue_mirror_record_changes(db, changes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────
