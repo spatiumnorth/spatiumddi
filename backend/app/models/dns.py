@@ -209,7 +209,7 @@ class DNSServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "dns_server_group"
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # group_type values: internal | external | dmz | custom
     group_type: Mapped[str] = mapped_column(String(50), nullable=False, default="internal")
@@ -954,7 +954,6 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("dns_server_group.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
 
     # Forwarders
@@ -2087,7 +2086,6 @@ class DNSBlockListEntry(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "dns_blocklist_entry"
     __table_args__ = (
         UniqueConstraint("list_id", "domain", name="uq_dns_blocklist_entry_list_domain"),
-        Index("ix_dns_blocklist_entry_list_domain", "list_id", "domain"),
         Index("ix_dns_blocklist_entry_domain", "domain"),
     )
 
@@ -2122,7 +2120,6 @@ class DNSBlockListException(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "dns_blocklist_exception"
     __table_args__ = (
         UniqueConstraint("list_id", "domain", name="uq_dns_blocklist_exception_list_domain"),
-        Index("ix_dns_blocklist_exception_list_domain", "list_id", "domain"),
     )
 
     list_id: Mapped[uuid.UUID] = mapped_column(
@@ -2284,7 +2281,7 @@ class DNSSECPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "dnssec_policy"
     __table_args__ = (UniqueConstraint("name", name="uq_dnssec_policy_name"),)
 
-    name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # Built-in seeds (e.g. "default") can't be deleted or renamed.
     is_builtin: Mapped[bool] = mapped_column(
