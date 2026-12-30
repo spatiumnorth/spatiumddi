@@ -5435,27 +5435,23 @@ function NetworkPanel() {
         )}
         <NetworkKpi
           label="Circuit alerts"
+          // Two counts, never their sum: a suspended circuit that is past its
+          // term is in both (#6847).
           value={
             w.circuit
               ? "—"
-              : data.circuit_term_expiring_count +
-                data.circuit_status_changed_count
+              : `${data.circuit_term_expiring_count} · ${data.circuit_status_changed_count}`
           }
           tone={
             w.circuit
               ? "default"
-              : data.circuit_term_expiring_count +
-                    data.circuit_status_changed_count >
-                  0
+              : data.circuit_term_expiring_count > 0 ||
+                  data.circuit_status_changed_count > 0
                 ? "warn"
                 : "good"
           }
           to="/network/circuits"
-          hint={
-            w.circuit
-              ? NV
-              : `${data.circuit_term_expiring_count} term · ${data.circuit_status_changed_count} status`
-          }
+          hint={w.circuit ? NV : "past term · suspended or decom"}
         />
         <NetworkKpi
           label="Orphan services"

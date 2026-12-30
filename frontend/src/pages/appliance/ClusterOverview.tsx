@@ -69,6 +69,7 @@ import {
   pct,
   usageColor,
   useClusterHealthStream,
+  HISTORY_WINDOW_MS,
   type HistPoint,
 } from "./clusterShared";
 import {
@@ -956,6 +957,7 @@ export function HeroChart({
   cpuPct: number | null;
   memPct: number | null;
 }) {
+  const newest = history.length ? history[history.length - 1].t : 0;
   return (
     <div className="rounded-xl border bg-card p-4 shadow-sm">
       <div className="flex items-center justify-between">
@@ -996,7 +998,7 @@ export function HeroChart({
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart
             data={history}
-            margin={{ top: 6, right: 6, bottom: 0, left: -18 }}
+            margin={{ top: 6, right: 6, bottom: 0, left: 0 }}
           >
             <defs>
               <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
@@ -1014,7 +1016,16 @@ export function HeroChart({
               strokeOpacity={0.18}
               vertical={false}
             />
-            <XAxis dataKey="i" hide />
+            {/* The newest sample is at the right edge and the axis is as
+                wide as the heading says, so a few seconds take a few
+                seconds' worth of it (#6845). */}
+            <XAxis
+              dataKey="t"
+              type="number"
+              domain={[newest - HISTORY_WINDOW_MS, newest]}
+              allowDataOverflow
+              hide
+            />
             <YAxis
               domain={[0, 100]}
               width={42}
