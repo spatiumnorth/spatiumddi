@@ -69,8 +69,16 @@ def _zone_op(
     )
 
 
-async def queue_zone_create(db: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer]) -> None:
-    """``zone`` is to be created on ``servers`` once they may be written to."""
+async def queue_zone_create(
+    db: AsyncSession,
+    zone: DNSZone,
+    servers: Sequence[DNSServer],
+    moved_copy_on: Collection[uuid.UUID] = (),
+) -> None:
+    """``zone`` is to be created on ``servers`` once they may be written to.
+
+    ``moved_copy_on`` are those that reach the provider the zone is moved from:
+    the copy they will find is SpatiumDDI's own."""
     await db.flush()
     delete_marker = delete(DNSRecordOp).where(
         DNSRecordOp.op == ZONE_CREATE,
@@ -79,7 +87,11 @@ async def queue_zone_create(db: AsyncSession, zone: DNSZone, servers: Sequence[D
     )
     await db.execute(delete_marker)
     for server in servers:
-        db.add(_zone_op(server, zone, ZONE_CREATE, zone_id=zone.id))
+        db.add(
+            _zone_op(
+                server, zone, ZONE_CREATE, zone_id=zone.id, moved_copy=server.id in moved_copy_on
+            )
+        )
     zone.agentless_create_due_at = datetime.now(UTC) + record_ops.AGENTLESS_DISPATCH_GRACE
     zone.agentless_create_error = "; ".join(
         f"{s.name}: the server is {'paused' if s.is_enabled else 'turned off'}" for s in servers
@@ -167,6 +179,18 @@ async def creates_owed(s: AsyncSession, zone_id: uuid.UUID) -> set[uuid.UUID]:
         )
     )
     return set(rows.scalars().all())
+
+
+async def creates_of_a_moved_copy(s: AsyncSession, zone_id: uuid.UUID) -> set[uuid.UUID]:
+    """Those of :func:`creates_owed` where the zone's own copy is to be found."""
+    rows = await s.execute(
+        select(DNSRecordOp.server_id, DNSRecordOp.record).where(
+            DNSRecordOp.op == ZONE_CREATE,
+            DNSRecordOp.zone_id == zone_id,
+            DNSRecordOp.state.in_(_UNSENT),
+        )
+    )
+    return {server_id for server_id, record in rows.all() if (record or {}).get("moved_copy")}
 
 
 async def settle_zone_creates(

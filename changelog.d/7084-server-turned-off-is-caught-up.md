@@ -15,3 +15,8 @@
   version before the upgrade cannot be recovered: compare them with the
   zone's *Drift* tab. ACME DNS-01 requests against such a server now time
   out instead of reporting success, the retries included.
+- **Moving a zone no longer deletes the live copy when a server is off
+  (#7084).** Between two server groups that use the same provider account
+  or Technitium server, a move with one of the servers turned off deleted
+  the zone at the provider. The copy is now kept, as it is when both are
+  on.

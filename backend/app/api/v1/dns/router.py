@@ -10122,6 +10122,10 @@ async def move_zone_commit(
     # removes anything.
     queued_deletes = await _queued_delete_changes(db, zone, source_group_id)
     try:
+        # #7084 — where the zone's create is still owed, a zone of this name is
+        # not SpatiumDDI's: neither adopted by the target nor deleted. Read
+        # before the move drops the ops that say so.
+        never_made = await agentless_held.never_created_on(db, zone)
         plan = await commit_zone_move(
             db,
             zone,
@@ -10161,7 +10165,7 @@ async def move_zone_commit(
             "create",
             group_id=target_group.id,
             adopt_existing_server_ids=await same_provider_target_ids(
-                db, source_group_id, target_group.id
+                db, source_group_id, target_group.id, never_made
             ),
         )
         # The create gives each NEW target server an empty zone (SOA + NS), so the
@@ -10185,7 +10189,11 @@ async def move_zone_commit(
         shared.keep_ids |= others.keep_ids
         shared.notes.extend(n for n in others.notes if n not in shared.notes)
         await _push_zone_to_agentless_servers(
-            db, zone, "delete", group_id=source_group_id, skip_server_ids=shared.keep_ids
+            db,
+            zone,
+            "delete",
+            group_id=source_group_id,
+            skip_server_ids=shared.keep_ids | never_made,
         )
 
         db.add(
@@ -11191,7 +11199,9 @@ async def _push_zone_to_agentless_servers(
     # #7084 — a server that is turned off is owed the change. Queued here, in
     # the caller's transaction, so a push that fails below takes it back.
     if held and op == "create":
-        await agentless_held.queue_zone_create(db, zone, held)
+        await agentless_held.queue_zone_create(
+            db, zone, held, moved_copy_on=adopt_existing_server_ids or ()
+        )
     elif held and op == "delete":
         await agentless_held.queue_zone_delete(
             db, zone, target_group_id, held, managed_records or []

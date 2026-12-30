@@ -25,8 +25,9 @@ from app.drivers.dns.route53 import Route53DNSDriver
 from app.drivers.dns.technitium_api import TechnitiumAPIDriver
 from app.drivers.dns.windows import WindowsDNSDriver
 from app.models.auth import User
-from app.models.dns import DNSRecordOp, DNSServer, DNSZone
+from app.models.dns import DNSRecordOp, DNSServer, DNSServerGroup, DNSZone
 from app.services import acme as acme_svc
+from app.services.dns import agentless_held
 from app.services.dns.agentless_held import zones_owed_a_delete
 from tests.test_dns_agentless_delayed_change_7083 import (
     DRIVERS,
@@ -439,6 +440,52 @@ async def test_deleting_a_refused_zone_leaves_the_one_at_the_server(
     assert await _zone_ops(op.site) == []
 
 
+def _twin(first: DNSServer, group_id: uuid.UUID) -> DNSServer:
+    return DNSServer(
+        group_id=group_id,
+        name=f"other-{uuid.uuid4().hex[:6]}",
+        driver=first.driver,
+        host=first.host,
+        port=first.port,
+        credentials_encrypted=first.credentials_encrypted,
+        is_enabled=True,
+    )
+
+
+async def _group(db: AsyncSession) -> DNSServerGroup:
+    group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:8]}")
+    db.add(group)
+    await db.flush()
+    return group
+
+
+async def _refused(op: Operator, provider: Zone) -> None:
+    """A zone made while the server was off, refused because of a hand-made one."""
+    await _no_zone_yet(op.site)
+    provider.add("www", "A", "192.0.2.99")
+    await op.enabled(False)
+    await op.make_zone()
+    await op.add("www", "192.0.2.10")
+    await op.enabled(True)
+    await op.site.sweep()
+    assert provider.at("www") == ["192.0.2.99"]
+
+
+async def _move(op: Operator, target: DNSServerGroup) -> None:
+    url = f"/zones/{op.zone_id}/move"
+    plan = await op.call("POST", f"{url}/preview", 200, json={"target_group_id": str(target.id)})
+    await op.call(
+        "POST",
+        f"{url}/commit",
+        200,
+        json={
+            "target_group_id": str(target.id),
+            "confirmation_zone_name": ZONE,
+            "acknowledgements": plan["required_acknowledgements"],
+        },
+    )
+
+
 @pytest.mark.parametrize("driver", ["cloudflare", "windows_dns"])
 async def test_a_copy_made_through_another_server_is_ours(
     client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, driver: str
@@ -449,17 +496,7 @@ async def test_a_copy_made_through_another_server_is_ours(
     monkeypatch.setattr(_CLASSES[driver], "provider_identity", lambda _self, _srv: "one account")
     await _no_zone_yet(op.site)
     provider.exists = False
-    first = op.site.server
-    other = DNSServer(
-        group_id=first.group_id,
-        name=f"other-{uuid.uuid4().hex[:6]}",
-        driver=driver,
-        host=first.host,
-        port=first.port,
-        credentials_encrypted=first.credentials_encrypted,
-        is_enabled=True,
-    )
-    db_session.add(other)
+    db_session.add(_twin(op.site.server, op.site.server.group_id))
     await db_session.commit()
     await op.enabled(False)
     await op.make_zone()
@@ -470,6 +507,109 @@ async def test_a_copy_made_through_another_server_is_ours(
     zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
     assert zone is not None and not zone.agentless_create_error
     assert ("zone_create", "applied") in await _op_states(op.site)
+
+
+@pytest.mark.parametrize("identity", ["one account", None])
+@pytest.mark.parametrize("driver", ["cloudflare", "windows_dns"])
+async def test_a_refused_zone_in_the_trash_does_not_make_the_copy_ours(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+    identity: str | None,
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(_CLASSES[driver], "provider_identity", lambda _self, _srv: identity)
+    await _refused(op, provider)
+    await op.call("DELETE", f"/zones/{op.zone_id}", 204)
+    await op.enabled(False)
+    await op.make_zone()
+    await op.add("www", "192.0.2.10")
+    await op.enabled(True)
+    await op.site.sweep()
+
+    assert provider.at("www") == ["192.0.2.99"]
+
+
+async def test_a_refused_zone_of_another_group_does_not_make_the_copy_ours(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    await _refused(op, provider)
+    group = await _group(db_session)
+    twin = _twin(op.site.server, group.id)
+    twin.is_enabled = False
+    db_session.add(twin)
+    zone = DNSZone(group_id=group.id, name=ZONE, zone_type="primary", kind="forward")
+    db_session.add(zone)
+    await db_session.flush()
+    await agentless_held.queue_zone_create(db_session, zone, [twin])
+    twin.is_enabled = True
+    zone.agentless_create_due_at = datetime.now(UTC) - timedelta(minutes=1)
+    await db_session.commit()
+    await op.site.sweep()
+
+    await db_session.refresh(zone)
+    assert "already exists" in (zone.agentless_create_error or "")
+
+
+async def test_moving_a_refused_zone_leaves_the_one_at_the_old_server(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    monkeypatch.setattr(
+        _CLASSES["cloudflare"], "provider_identity", lambda _self, srv: f"account {srv.id}"
+    )
+    await _refused(op, provider)
+    target = await _group(db_session)
+    await db_session.commit()
+    await _move(op, target)
+    await op.site.sweep()
+
+    assert provider.exists and provider.at("www") == ["192.0.2.99"]
+
+
+async def test_a_zone_moved_to_a_server_that_is_off_finds_its_own_copy(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    await op.add("www", "192.0.2.10")
+    target = await _group(db_session)
+    twin = _twin(op.site.server, target.id)
+    twin.is_enabled = False
+    db_session.add(twin)
+    await db_session.commit()
+    provider.writes = 0
+    await _move(op, target)
+    assert provider.exists and provider.writes == 0
+    twin.is_enabled = True
+    zone = await db_session.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None
+    zone.agentless_create_due_at = datetime.now(UTC) - timedelta(minutes=1)
+    await db_session.commit()
+    await op.site.sweep()
+
+    await db_session.refresh(zone)
+    assert zone.agentless_create_due_at is None and not zone.agentless_create_error
+    assert provider.exists and provider.at("www") == ["192.0.2.10"]
+
+
+async def test_a_zone_moved_away_from_a_server_that_is_off_is_not_deleted_later(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both servers use one account, so the copy the old one had is the live one."""
+    op, provider = await _operator(client, db_session, monkeypatch, "cloudflare")
+    await op.add("www", "192.0.2.10")
+    old = op.site.server.id
+    target = await _group(db_session)
+    db_session.add(_twin(op.site.server, target.id))
+    await db_session.commit()
+    await op.enabled(False)
+    await _move(op, target)
+    await op.call("PUT", f"/servers/{old}", 200, json={"is_enabled": True})
+    await op.site.sweep()
+
+    assert provider.exists and provider.at("www") == ["192.0.2.10"]
 
 
 async def test_records_refused_with_their_zone_are_sent_once_it_is_made(

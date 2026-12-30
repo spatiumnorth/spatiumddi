@@ -1556,26 +1556,39 @@ async def _agentless_zone_targets(s: AsyncSession, group_id: uuid.UUID) -> list[
 async def _servers_sharing_our_copy(
     s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], owed: set[uuid.UUID]
 ) -> set[uuid.UUID]:
-    """Those of ``servers`` that reach a provider copy of ``zone`` SpatiumDDI
-    already uses through another server or for another zone row: two servers can
-    share one account, and the copy the second finds there is ours (#7084).
-    ``owed`` are the servers whose own create is still to be done."""
-    from app.services.dns.zone_move import shared_zone_copy_servers  # noqa: PLC0415
+    """Those of ``servers`` that reach a provider copy of ``zone`` SpatiumDDI is
+    known to use already: two servers can share one account, and the copy the
+    second finds there is ours (#7084). ``owed`` are the servers whose own create
+    is still to be done.
 
-    made_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
-    made_on |= {srv.id for srv in servers} - owed
-    makers = {
-        (m.driver, get_driver(m.driver).provider_identity(m))
-        for m in (await s.execute(select(DNSServer).where(DNSServer.id.in_(made_on)))).scalars()
-        if is_agentless(m.driver)
+    Only what is known counts. A zone row of this name that is itself still
+    waiting for its create, or was refused, says nothing about the copy, and nor
+    does a server whose account cannot be read."""
+    using = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    using |= {srv.id for srv in servers} - owed
+    others = await s.execute(
+        select(DNSZone)
+        .where(
+            func.lower(func.rtrim(DNSZone.name, ".")) == zone.name.rstrip(".").lower(),
+            DNSZone.id != zone.id,
+        )
+        .execution_options(include_deleted=True)
+    )
+    for other in others.scalars():
+        using |= {uuid.UUID(x) for x in (other.agentless_created_server_ids or [])}
+        if other.agentless_create_due_at is None:
+            using |= {srv.id for srv in await _agentless_zone_targets(s, other.group_id)}
+    known = {
+        (srv.driver, get_driver(srv.driver).provider_identity(srv))
+        for srv in (await s.execute(select(DNSServer).where(DNSServer.id.in_(using)))).scalars()
+        if is_agentless(srv.driver)
     }
-    shared = {
+    return {
         srv.id
         for srv in servers
         if (ident := get_driver(srv.driver).provider_identity(srv)) is not None
-        and (srv.driver, ident) in makers
+        and (srv.driver, ident) in known
     }
-    return shared | (await shared_zone_copy_servers(s, zone)).keep_ids
 
 
 async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.UUID, str | None]:
@@ -1595,6 +1608,7 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
         servers = await _agentless_zone_targets(s, group_id)
         held_back = await agentless_held.creates_owed(s, zone_id)
         if held_back:
+            held_back -= await agentless_held.creates_of_a_moved_copy(s, zone_id)
             held_back -= await _servers_sharing_our_copy(s, zone, servers, held_back)
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
