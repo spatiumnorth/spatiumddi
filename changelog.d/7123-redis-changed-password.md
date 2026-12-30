@@ -12,3 +12,9 @@
   beside it. Each of them forgets the old one when it restarts. This
   holds for the appliance, the Helm chart with `redis.kind: sentinel`,
   and the manifest `k8s/ha/redis-sentinel.yaml`.
+- **Another `redis.auth.password` takes effect (Helm chart and appliance,
+  #7123).** The chart wrote it into the Secret and restarted nothing. So
+  the old password stayed in use, and let everybody in who knew it. Now
+  Redis, the api, the worker and beat restart with it. After a change in
+  a Secret of your own (`redis.auth.existingSecret`) restart them by
+  hand: `docs/deployment/APPLIANCE.md` has the command.

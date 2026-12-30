@@ -801,9 +801,15 @@ the reference topologies are in
     (#7123). So the copies stay in step, and nothing is lost. An api pod or a
     worker that has not restarted yet can be refused for a minute or two.
 
-    When you take `auth` out again, they restart by themselves. Another
-    password restarts nothing: each pod reads it when it starts next. So
-    restart them yourself right after it:
+    Set, change or take away the password only while every node is up. The
+    restart of Redis waits for a copy that is away. The api, the workers and
+    beat do not, and a Redis that has not restarted refuses them then until
+    that copy is back.
+
+    When you take `auth` out again, or change `redis.auth.password`, they
+    restart by themselves. The chart does not see a password in a Secret of
+    your own (`existingSecret`), and each pod reads that when it starts next.
+    So restart them yourself right after you have changed it:
 
     ```bash
     kubectl -n spatium rollout restart statefulset/spatium-control-spatiumddi-redis \
