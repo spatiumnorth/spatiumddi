@@ -95,6 +95,17 @@ class _Server:
 _CREDS = {"api_token": "tok"}
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(CloudflareDNSDriver, "_held_in", _no_records)
+
+
 # ── _list_zones pagination ──────────────────────────────────────────────
 async def test_list_zones_paginates_and_flags_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
     page1 = _env(

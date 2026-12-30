@@ -108,6 +108,17 @@ class _Server:
 _CREDS = {"api_token": "tok"}
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _absent(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(DigitalOceanDNSDriver, "_domain_is_there", _absent)
+
+
 # ── _list_zones pagination ──────────────────────────────────────────────
 async def test_list_zones_paginates_and_flags_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
     page1 = _domains(["example.com", "10.in-addr.arpa"], next_url="https://api/domains?page=2")

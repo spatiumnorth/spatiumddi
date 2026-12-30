@@ -98,6 +98,7 @@ class CloudflareDNSDriver(RowDNSDriverBase):
     """Agentless driver for Cloudflare-hosted authoritative zones."""
 
     name = "cloudflare"
+    honours_adopt_existing = True
     zone_id_is_opaque = True
     collapses_zone_suffix = True
     provider_ns_suffix = ".ns.cloudflare.com"
@@ -262,23 +263,34 @@ class CloudflareDNSDriver(RowDNSDriverBase):
     ) -> list[RecordData]:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(zone_name)
-        records: list[RecordData] = []
         async with self._client(token) as client:
             zone_id = await self._resolve_zone_id(client, zone_fqdn)
-            page = 1
-            while True:
-                resp = await client.get(
-                    f"/zones/{zone_id}/dns_records",
-                    params={"per_page": _PER_PAGE, "page": page},
-                )
-                body = self._unwrap(resp)
-                for rec in body.get("result") or []:
-                    records.append(self._row_record(rec, zone_fqdn))
-                info = body.get("result_info") or {}
-                total_pages = int(info.get("total_pages") or 1)
-                if page >= total_pages:
-                    break
-                page += 1
+            return await self._records_of(client, zone_id, zone_fqdn)
+
+    async def _held_in(
+        self, client: httpx.AsyncClient, zone_id: str, zone_fqdn: str
+    ) -> list[RecordData]:
+        """``_records_of`` the zone the create / delete resolved, for their checks."""
+        return await self._records_of(client, zone_id, zone_fqdn)
+
+    async def _records_of(
+        self, client: httpx.AsyncClient, zone_id: str, zone_fqdn: str
+    ) -> list[RecordData]:
+        records: list[RecordData] = []
+        page = 1
+        while True:
+            resp = await client.get(
+                f"/zones/{zone_id}/dns_records",
+                params={"per_page": _PER_PAGE, "page": page},
+            )
+            body = self._unwrap(resp)
+            for rec in body.get("result") or []:
+                records.append(self._row_record(rec, zone_fqdn))
+            info = body.get("result_info") or {}
+            total_pages = int(info.get("total_pages") or 1)
+            if page >= total_pages:
+                break
+            page += 1
         return records
 
     def _row_record(self, row: dict[str, Any], zone_fqdn: str) -> RecordData:
@@ -465,6 +477,7 @@ class CloudflareDNSDriver(RowDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
+        adopt_existing: bool = False,
     ) -> bool | None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(getattr(zone, "name", ""))
@@ -491,15 +504,11 @@ class CloudflareDNSDriver(RowDNSDriverBase):
                     if _ZONE_ALREADY_EXISTS not in exc.codes:
                         raise
                     try:
-                        await self._resolve_zone_id(client, zone_fqdn, account_id)
+                        zone_id = await self._resolve_zone_id(client, zone_fqdn, account_id)
                     except _CloudflareZoneNotFound:
                         raise exc from None
-                    logger.info(
-                        "cloudflare.apply_zone.create_already_exists",
-                        server=str(getattr(server, "id", "")),
-                        zone=bare,
-                    )
-                    return False
+                    live = await self._held_in(client, zone_id, zone_fqdn)
+                    return self._take_existing_zone(server, zone_fqdn, live, adopt_existing)
                 return True
 
             if op == "delete":
@@ -515,6 +524,8 @@ class CloudflareDNSDriver(RowDNSDriverBase):
                         zone=bare,
                     )
                     return False
+                live = await self._held_in(client, zone_id, zone_fqdn)
+                self._refuse_unmanaged_delete(zone_fqdn, live, managed_records)
                 resp = await client.delete(f"/zones/{zone_id}")
                 try:
                     self._unwrap(resp)

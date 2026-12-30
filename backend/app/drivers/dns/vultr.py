@@ -57,6 +57,7 @@ class VultrDNSDriver(RowDNSDriverBase):
     """Agentless driver for Vultr-hosted authoritative zones (domains)."""
 
     name = "vultr"
+    honours_adopt_existing = True
     provider_ns_suffix = ".vultr.com"
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
@@ -390,6 +391,13 @@ class VultrDNSDriver(RowDNSDriverBase):
             await self._apply_rows(client, label, change)
 
     # ── Zone writes ─────────────────────────────────────────────────────
+    async def _domain_is_there(self, client: httpx.AsyncClient, label: str) -> bool:
+        resp = await client.get(f"/domains/{label}")
+        if getattr(resp, "status_code", 0) == 404:
+            return False
+        self._unwrap(resp)
+        return True
+
     async def _apply_zone(
         self,
         server: Any,
@@ -398,26 +406,39 @@ class VultrDNSDriver(RowDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
-    ) -> None:
+        adopt_existing: bool = False,
+    ) -> bool | None:
         token = self._token(creds)
         label = self._zone_label(getattr(zone, "name", ""))
+        zone_fqdn = normalize_fqdn(getattr(zone, "name", ""))
         async with self._client(token) as client:
             if op == "create":
                 # Omit "ip" so Vultr creates an empty zone (no seeded A record);
                 # SpatiumDDI then pushes records explicitly. DNSSEC defaults off.
                 payload = {"domain": label, "dns_sec": "disabled"}
                 resp = await client.post("/domains", json=payload)
-                self._unwrap(resp)
-                return
+                try:
+                    self._unwrap(resp)
+                except CloudDNSError:
+                    # #7114 — refused: is the domain in this account already?
+                    # The words alone do not say (it may be in another one).
+                    if not await self._domain_is_there(client, label):
+                        raise
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    return self._take_existing_zone(server, zone_fqdn, live, adopt_existing)
+                return None
 
             if op == "delete":
+                if await self._domain_is_there(client, label):
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    self._refuse_unmanaged_delete(zone_fqdn, live, managed_records)
                 resp = await client.delete(f"/domains/{label}")
                 if getattr(resp, "status_code", 0) == 404:
                     # Already gone at the provider; deleting it is done
                     # (#1889, as #1537).
-                    return
+                    return None
                 self._unwrap(resp)
-                return
+                return None
 
             raise CloudDNSError(f"Vultr: unsupported zone op {op!r}")
 

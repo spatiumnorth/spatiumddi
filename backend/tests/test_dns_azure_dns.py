@@ -58,6 +58,17 @@ def _patch_client(monkeypatch: pytest.MonkeyPatch, driver: AzureDNSDriver, clien
     monkeypatch.setattr(driver, "_client", lambda creds: client)
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(AzureDNSDriver, "_live_records", _no_records)
+
+
 # ── Registry / capabilities ────────────────────────────────────────────────
 
 

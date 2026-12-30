@@ -101,6 +101,17 @@ class _Server:
 _CREDS = {"api_token": "tok"}
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(LinodeDNSDriver, "_live_records", _no_records)
+
+
 # ── _list_zones pagination + reverse flag ───────────────────────────────
 async def test_list_zones_paginates_and_flags_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
     page1 = _env(
@@ -595,7 +606,10 @@ async def test_error_envelope_raises_clouddnserror(monkeypatch: pytest.MonkeyPat
 
 async def test_error_envelope_with_field_is_qualified(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {"errors": [{"reason": "domain must be unique", "field": "domain"}]}
-    fake = _FakeClient({"post": [_FakeResponse(400, payload)]})
+    # The refused create is followed by a look for the domain (#7114).
+    fake = _FakeClient(
+        {"post": [_FakeResponse(400, payload)], "get": [_FakeResponse(200, _env([]))]}
+    )
     driver = _patch_client(monkeypatch, fake)
     zone = type("Z", (), {"name": "example.org."})()
 

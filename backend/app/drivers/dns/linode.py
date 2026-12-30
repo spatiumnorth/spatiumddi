@@ -107,6 +107,7 @@ class LinodeDNSDriver(RowDNSDriverBase):
     """Agentless driver for Linode-hosted (DNS Manager) authoritative zones."""
 
     name = "linode"
+    honours_adopt_existing = True
     zone_id_is_opaque = True
     collapses_zone_suffix = True
     provider_ns_suffix = ".linode.com"
@@ -432,7 +433,8 @@ class LinodeDNSDriver(RowDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
-    ) -> None:
+        adopt_existing: bool = False,
+    ) -> bool | None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(getattr(zone, "name", ""))
         bare = zone_fqdn.rstrip(".")
@@ -446,8 +448,18 @@ class LinodeDNSDriver(RowDNSDriverBase):
                     "soa_email": f"hostmaster@{bare}",
                 }
                 resp = await client.post("/domains", json=payload)
-                self._unwrap(resp)
-                return
+                try:
+                    self._unwrap(resp)
+                except CloudDNSError as exc:
+                    # #7114 — refused: is the domain in this account already?
+                    # The words alone do not say (it may be in another one).
+                    try:
+                        await self._resolve_domain_id(client, zone_fqdn)
+                    except LinodeDomainNotFound:
+                        raise exc from None
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    return self._take_existing_zone(server, zone_fqdn, live, adopt_existing)
+                return None
 
             if op == "delete":
                 # Already gone at the provider is done (#1889, as #1537):
@@ -455,13 +467,15 @@ class LinodeDNSDriver(RowDNSDriverBase):
                 try:
                     domain_id = await self._resolve_domain_id(client, zone_fqdn)
                 except LinodeDomainNotFound:
-                    return
+                    return None
+                live = await self._live_records(server, creds, zone_fqdn)
+                self._refuse_unmanaged_delete(zone_fqdn, live, managed_records)
                 resp = await client.delete(f"/domains/{domain_id}")
                 if _is_not_found(resp):
                     # Gone between the lookup and the delete.
-                    return
+                    return None
                 self._unwrap(resp)
-                return
+                return None
 
             raise CloudDNSError(f"Linode: unsupported zone op {op!r}")
 

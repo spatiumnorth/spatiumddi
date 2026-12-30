@@ -81,6 +81,7 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
     """Agentless driver for DigitalOcean-hosted authoritative zones."""
 
     name = "digitalocean"
+    honours_adopt_existing = True
     provider_ns_suffix = ".digitalocean.com"
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
@@ -365,6 +366,13 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
             await self._apply_rows(client, handle, change)
 
     # ── Zone writes ─────────────────────────────────────────────────────
+    async def _domain_is_there(self, client: httpx.AsyncClient, bare: str) -> bool:
+        resp = await client.get(f"/domains/{bare}")
+        if _is_not_found(resp):
+            return False
+        self._unwrap(resp)
+        return True
+
     async def _apply_zone(
         self,
         server: Any,
@@ -373,24 +381,36 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
-    ) -> None:
+        adopt_existing: bool = False,
+    ) -> bool | None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(getattr(zone, "name", ""))
         bare = zone_fqdn.rstrip(".")
         async with self._client(token) as client:
             if op == "create":
                 resp = await client.post("/domains", json={"name": bare})
-                self._unwrap(resp)
-                return
+                try:
+                    self._unwrap(resp)
+                except CloudDNSError:
+                    # #7114 — refused: is the domain in this account already?
+                    # The words alone do not say (it may be in another one).
+                    if not await self._domain_is_there(client, bare):
+                        raise
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    return self._take_existing_zone(server, zone_fqdn, live, adopt_existing)
+                return None
 
             if op == "delete":
+                if await self._domain_is_there(client, bare):
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    self._refuse_unmanaged_delete(zone_fqdn, live, managed_records)
                 resp = await client.delete(f"/domains/{bare}")
                 if _is_not_found(resp):
                     # Already gone at the provider; deleting it is done
                     # (#1889, as #1537).
-                    return
+                    return None
                 self._unwrap(resp)
-                return
+                return None
 
             raise CloudDNSError(f"DigitalOcean: unsupported zone op {op!r}")
 
