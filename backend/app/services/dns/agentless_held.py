@@ -39,6 +39,9 @@ logger = structlog.get_logger(__name__)
 HELD_OFF = "Not sent: the server is turned off. It is sent when the server is turned on again."
 HELD_PAUSED = "Not sent: the server is paused. It is sent after Resume."
 HELD_MESSAGES = (HELD_OFF, HELD_PAUSED)
+#: Shown for a ``zone_create`` whose zone is in the Trash (#7178). Not stored:
+#: the op keeps its place, and a restore sends it.
+IN_TRASH = "Not sent: the zone is in the Trash. It is made when the zone is restored."
 ZONE_CREATE = "zone_create"
 ZONE_DELETE = "zone_delete"
 ZONE_OPS = (ZONE_CREATE, ZONE_DELETE)
@@ -298,7 +301,8 @@ async def never_created_on(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
 async def forget_zone_creates(
     db: AsyncSession, zone: DNSZone, server_ids: Collection[uuid.UUID]
 ) -> None:
-    """Drop the ``zone_create`` ops of a zone that is being deleted there."""
+    """Drop the ``zone_create`` ops of a zone that is being deleted there, or
+    moved away from there."""
     await db.execute(
         delete(DNSRecordOp).where(
             DNSRecordOp.op == ZONE_CREATE,

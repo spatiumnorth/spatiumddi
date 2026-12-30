@@ -635,7 +635,8 @@ class WindowsDNSDriver(DNSDriver):
                 await self._apply_record_change_rfc2136(server, change)
                 results[idx] = RecordChangeResult(ok=True, change=change)
             except Exception as exc:  # noqa: BLE001 — per-op isolation
-                results[idx] = RecordChangeResult(ok=False, change=change, error=str(exc))
+                error = str(exc) or type(exc).__name__  # #7179
+                results[idx] = RecordChangeResult(ok=False, change=change, error=error)
 
         if rfc2136_ops:
             await asyncio.gather(*(_one_rfc2136(i, c) for i, c in rfc2136_ops))

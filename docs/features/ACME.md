@@ -282,7 +282,9 @@ next render, which takes about 30 s at a million records, so the wait
 is two of that server's slowest recent renders plus 10 s, capped at
 55 s so it ends before the web frontend's 60 s proxy timeout (#1184).
 If the agent is unreachable or the wait runs out, the endpoint
-returns 504; LE / ACME clients retry automatically.
+returns 504; LE / ACME clients retry automatically. The same call
+again waits for the same change, and answers 200 only once the value
+has arrived. A change that was given up after its retries answers 502.
 
 **Wildcard certs:** at most the two most recent values are kept at
 the same subdomain. A third `/update` evicts the oldest. This
