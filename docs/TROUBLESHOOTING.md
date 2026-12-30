@@ -381,10 +381,17 @@ Docker Compose, from the directory with `docker-compose.yml`:
 docker compose exec -T api python - admin < ~/reset-login.py
 ```
 
-Kubernetes (replace `<namespace>` and `<release>`; `kubectl get deploy -A` shows them):
+Kubernetes. The deployment's name depends on the release name, so look it up
+first (`helm list -A` shows the release and its namespace):
 
 ```bash
-kubectl -n <namespace> exec -i deploy/<release>-spatiumddi-api -c api -- python - admin < ~/reset-login.py
+kubectl -n <namespace> get deploy -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api
+```
+
+Then use the name it prints:
+
+```bash
+kubectl -n <namespace> exec -i deploy/<api deployment> -c api -- python - admin < ~/reset-login.py
 ```
 
 Appliance, in a shell on a control-plane node. Run `sudo -v` on its own first,
