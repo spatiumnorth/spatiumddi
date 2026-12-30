@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import structlog
+from amqp.exceptions import RecoverableConnectionError
 from celery import Celery, Task
 from celery.backends.redis import RedisBackend
 from celery.exceptions import Reject
@@ -25,6 +26,7 @@ from celery.signals import (
 from celery.worker import state as worker_state
 from celery.worker.consumer import Consumer
 from celery.worker.consumer.connection import Connection as ConnectionStep
+from kombu import Producer
 from kombu.transport.redis import QoS as RedisQoS
 from redis.backoff import NoBackoff
 from redis.retry import Retry
@@ -80,6 +82,46 @@ def _install_pool_acquire_timeout() -> None:
 _install_pool_acquire_timeout()
 
 
+# ── A connection lost while a queue is declared costs no job (#7146) ────
+#
+# The first job for a queue on each connection declares the queue. When
+# Redis drops the connection at that moment, kombu 5.7.0 connects again and
+# declares again, but ``Producer._publish`` took its channel before the
+# declaration and goes on with that one, which is closed by then:
+# ``AttributeError: 'NoneType' object has no attribute 'client'`` from
+# ``kombu/transport/redis.py``. No retry covers that error, so the job was
+# not sent.
+
+
+def _install_lost_declaration_retry() -> None:
+    """Tell kombu that its connection was lost when the declaration closed the
+    channel.
+
+    Its own retry of the publish knows that error: it connects, gives the
+    producer the new channel and starts again. Nothing has been sent at this
+    point, so the job goes out once. Every sender passes here: a request, a
+    task, a retry, beat. kombu has fixed this after 5.7.0 (celery/kombu#2806).
+    With that release the channel here is the new one, this does nothing, and
+    it can go. Idempotent, so a re-import does not wrap twice.
+    """
+    original = Producer.maybe_declare
+    if getattr(original, "_spatium_lost_declaration_retry", False):
+        return
+
+    @functools.wraps(original)
+    def maybe_declare(self: Any, entity: Any, retry: bool = False, **retry_policy: Any) -> Any:
+        declared = original(self, entity, retry, **retry_policy)
+        if entity and self.channel.connection is None:
+            raise RecoverableConnectionError("connection lost while the queue was declared")
+        return declared
+
+    maybe_declare._spatium_lost_declaration_retry = True  # type: ignore[attr-defined]
+    Producer.maybe_declare = maybe_declare  # type: ignore[method-assign]
+
+
+_install_lost_declaration_retry()
+
+
 # ── A lost broker connection does not restore running tasks (#6150) ─────
 
 
@@ -114,18 +156,15 @@ def _keep_running_messages_unacked() -> None:
 # converts it into ``Reject(requeue=False)`` (celery 5.6.3
 # ``app/task.py`` ``retry``). With ``task_acks_late`` that deletes the
 # message: a retry attempted while the Redis master is unreachable is lost.
-# One reachable form is a kombu bug: ``Producer._publish`` holds its channel
-# in a local, a Redis error inside ``maybe_declare`` makes kombu's ``ensure``
-# ``collect()`` the connection (closing that channel), and the publish then
-# dies on the closed channel with ``AttributeError: 'NoneType' object has no
-# attribute 'client'`` from ``kombu/transport/redis.py``. Main hid it behind a
-# read that never timed out; with the #1669 socket timeouts the error
-# surfaces. Here a reject caused by a broker failure is turned into a
-# requeue: the message goes back to the queue (or, if Redis is still down,
-# stays in kombu's unacked set until it is restored), and the task runs again
-# — every task is idempotent (non-negotiable #9), so running it again early is
-# the documented contract, where losing it is not. Any other publish failure
-# (an unserialisable argument, say) keeps celery's drop, or it would loop.
+# One form was the ``AttributeError`` from ``kombu/transport/redis.py`` on a
+# channel that the declaration had closed. A retry no longer meets it (#7146,
+# above); the rule below still knows it. Here a reject caused by a broker
+# failure is turned into a requeue: the message goes back to the queue (or, if
+# Redis is still down, stays in kombu's unacked set until it is restored), and
+# the task runs again — every task is idempotent (non-negotiable #9), so
+# running it again early is the documented contract, where losing it is not.
+# Any other publish failure (an unserialisable argument, say) keeps celery's
+# drop, or it would loop.
 def _is_broker_failure(exc: BaseException | None) -> bool:
     if exc is None:
         return False
