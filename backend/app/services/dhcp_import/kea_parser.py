@@ -943,7 +943,7 @@ def _parse_subnet(
     above: _Above,
     top_keys: set[str],
     global_lease_time: int | None,
-    global_ddns: bool,
+    global_ddns: Any,
     warnings: list[str],
     unstated: list[str],
     blocks: dict[str, ImportedMACBlock],
@@ -1062,7 +1062,7 @@ def _parse_subnet(
         unstated.append(canonical)
     min_lt = _int(entry.get("min-valid-lifetime"), "min-valid-lifetime", parse_warnings)
     max_lt = _int(entry.get("max-valid-lifetime"), "max-valid-lifetime", parse_warnings)
-    ddns_enabled = bool(entry.get("ddns-send-updates", global_ddns))
+    stated_ddns = entry.get("ddns-send-updates", global_ddns)
     own_relay = _relay(entry, parse_warnings)
     relay = own_relay if own_relay is not None else above.relay
 
@@ -1077,7 +1077,7 @@ def _parse_subnet(
         options=options,
         pools=pools,
         reservations=reservations,
-        ddns_enabled=ddns_enabled,
+        ddns_enabled=None if stated_ddns is None else bool(stated_ddns),
         v6_address_mode="stateful",
         relay_addresses=relay or [],
         parse_warnings=parse_warnings,
@@ -1458,12 +1458,10 @@ def parse_kea_config(data: bytes) -> ImportPreview:
         global_lease_time = (
             _int(block.get("valid-lifetime"), f"{wrapper}: valid-lifetime", warnings) or None
         )
-        global_ddns = bool(block.get("ddns-send-updates", False))
-        if global_options:
-            warnings.append(
-                f"{wrapper}: {len(global_options)} global option(s) applied to every "
-                f"imported {af} scope (SpatiumDDI has no group-wide option surface on import)."
-            )
+        global_ddns = block.get("ddns-send-updates")
+        # #6791 — the line on the options at the top goes here, and is written
+        # once the subnets show which of them a scope takes.
+        options_at = len(warnings)
         # #1690 — the global timers every subnet without its own inherits; the
         # per-subnet ones are warned about in ``_parse_subnet``.
         global_timers = [k for k in ("renew-timer", "rebind-timer") if block.get(k) is not None]
@@ -1558,7 +1556,15 @@ def parse_kea_config(data: bytes) -> ImportPreview:
             warnings=warnings,
             blocks=blocks,
         )
-        over_top.extend(_class_over_top_warnings(classes, {k for s in subnets for k in s.from_top}))
+        from_top = {k for s in subnets for k in s.from_top}
+        if from_top:
+            warnings.insert(
+                options_at,
+                f"{wrapper}: {len(from_top)} option(s) at the top of the file put on each "
+                f"imported {af} scope that has no value of its own for them (SpatiumDDI has "
+                "no group-wide option surface on import).",
+            )
+        over_top.extend(_class_over_top_warnings(classes, from_top))
         scopes.extend(s.scope for s in subnets)
         client_classes.extend(classes)
         for key, note in _UNSUPPORTED_KEYS.items():

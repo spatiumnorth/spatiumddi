@@ -439,7 +439,7 @@ preview lists, per scope, what changes and what stays:
 | Minimum / maximum lease time | the file's | the file's | kept (cleared if the new lease falls outside) |
 | Name | the file's `comment`, else kept | kept | the server's, else kept |
 | Description | kept | kept | the server's, else kept |
-| DDNS flag | the file's | kept | kept |
+| DDNS flag | the file's `ddns-send-updates`, else kept | kept | kept |
 | Enabled / disabled | kept | kept | kept, unless enabling on commit |
 | Relay agents | the file's `relay`, else kept | kept | kept |
 | Phone and PXE profiles, tags, router advertisements, IPv6 address mode, lease cache, host-name sync, DNS drift tracking, DDNS host-name policy | kept | kept | kept |
