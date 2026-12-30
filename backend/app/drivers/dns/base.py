@@ -503,6 +503,11 @@ class DNSDriver(ABC):
 
     name: str = "abstract"
 
+    #: Whether a zone create that finds the zone there answers ``False`` only
+    #: for one that is SpatiumDDI's, and refuses any other with an error. Where
+    #: it is not set, ``False`` says no more than "it was there already".
+    zone_create_tells_ours: bool = False
+
     def provider_identity(self, server: Any) -> str | None:
         """Identify the external system an AGENTLESS server drives (#3805).
 

@@ -1497,7 +1497,8 @@ async def _create_zone_at_provider(
 
     ``only_ours`` (a zone an operator made while the server was off, #7084):
     a refusal to adopt stays an error, as it is on the create request of a
-    server that is on, so nothing is written into the zone already there."""
+    server that is on, so nothing is written into the zone already there. So
+    does "it was there already" from a driver that cannot tell whose it is."""
     from app.drivers.dns._cloud_base import CloudDNSConflictError  # noqa: PLC0415
 
     try:
@@ -1505,6 +1506,13 @@ async def _create_zone_at_provider(
         if not hasattr(driver, "apply_zone_change"):
             return None, False
         changed = await driver.apply_zone_change(server, zone, "create")
+        if only_ours and changed is False and not driver.zone_create_tells_ours:
+            # Also after a create of ours whose answer was lost: from here the
+            # two look the same, and a zone taken over by mistake is lost data.
+            raise CloudDNSConflictError(
+                f"a zone named {zone.name.rstrip('.')} already exists there, and SpatiumDDI "
+                "did not create it. Remove it there, or run Sync with Servers to take it over."
+            )
     except CloudDNSConflictError as exc:
         if only_ours:
             return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
@@ -1545,6 +1553,31 @@ async def _agentless_zone_targets(s: AsyncSession, group_id: uuid.UUID) -> list[
     return [srv for srv in servers if is_agentless(srv.driver)]
 
 
+async def _servers_sharing_our_copy(
+    s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], owed: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """Those of ``servers`` that reach a provider copy of ``zone`` SpatiumDDI
+    already uses through another server or for another zone row: two servers can
+    share one account, and the copy the second finds there is ours (#7084).
+    ``owed`` are the servers whose own create is still to be done."""
+    from app.services.dns.zone_move import shared_zone_copy_servers  # noqa: PLC0415
+
+    made_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    made_on |= {srv.id for srv in servers} - owed
+    makers = {
+        (m.driver, get_driver(m.driver).provider_identity(m))
+        for m in (await s.execute(select(DNSServer).where(DNSServer.id.in_(made_on)))).scalars()
+        if is_agentless(m.driver)
+    }
+    shared = {
+        srv.id
+        for srv in servers
+        if (ident := get_driver(srv.driver).provider_identity(srv)) is not None
+        and (srv.driver, ident) in makers
+    }
+    return shared | (await shared_zone_copy_servers(s, zone)).keep_ids
+
+
 async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.UUID, str | None]:
     """Create an outstanding zone on its group's enabled agentless servers.
 
@@ -1561,6 +1594,8 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
         group_id = zone.group_id
         servers = await _agentless_zone_targets(s, group_id)
         held_back = await agentless_held.creates_owed(s, zone_id)
+        if held_back:
+            held_back -= await _servers_sharing_our_copy(s, zone, servers, held_back)
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
             apex = await technitium_api_apex.zone_apex_for(s, zone)

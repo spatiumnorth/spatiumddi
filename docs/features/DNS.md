@@ -2529,7 +2529,7 @@ A hosted provider, Windows DNS or Technitium API server has no agent that catche
 
 A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
 
-Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
 
 ---
 

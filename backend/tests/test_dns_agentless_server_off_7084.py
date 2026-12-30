@@ -25,7 +25,7 @@ from app.drivers.dns.route53 import Route53DNSDriver
 from app.drivers.dns.technitium_api import TechnitiumAPIDriver
 from app.drivers.dns.windows import WindowsDNSDriver
 from app.models.auth import User
-from app.models.dns import DNSRecordOp, DNSZone
+from app.models.dns import DNSRecordOp, DNSServer, DNSZone
 from app.services import acme as acme_svc
 from app.services.dns.agentless_held import zones_owed_a_delete
 from tests.test_dns_agentless_delayed_change_7083 import (
@@ -47,14 +47,17 @@ _CLASSES = {
 
 
 def _zone_writes(monkeypatch: pytest.MonkeyPatch, driver: str, provider: Zone) -> None:
-    """The provider's zone create and delete. A create over a zone that is
-    there is refused, as the cloud drivers refuse to adopt one with records."""
+    """The provider's zone create and delete. A create over a zone that is there
+    ends as it does in that driver: Cloudflare and Windows DNS answer that nothing
+    changed, the others refuse it."""
 
     async def apply_zone_change(_self: Any, _server: Any, _zone: Any, op: str, **_kw: Any) -> bool:
         if provider.down:
             raise RuntimeError("provider unreachable")
         provider.writes += 1
         if op == "create":
+            if provider.exists and driver in ("cloudflare", "windows_dns"):
+                return False
             if provider.exists:
                 raise CloudDNSConflictError("a zone of this name already exists")
             provider.exists, provider.rows = True, []
@@ -434,6 +437,39 @@ async def test_deleting_a_refused_zone_leaves_the_one_at_the_server(
 
     assert provider.exists and provider.at("handmade") == ["192.0.2.99"]
     assert await _zone_ops(op.site) == []
+
+
+@pytest.mark.parametrize("driver", ["cloudflare", "windows_dns"])
+async def test_a_copy_made_through_another_server_is_ours(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    """Two servers of one account (or one AD domain): the one that is on makes
+    the zone, and the other finds it there when it is turned on."""
+    op, provider = await _operator(client, db_session, monkeypatch, driver)
+    monkeypatch.setattr(_CLASSES[driver], "provider_identity", lambda _self, _srv: "one account")
+    await _no_zone_yet(op.site)
+    provider.exists = False
+    first = op.site.server
+    other = DNSServer(
+        group_id=first.group_id,
+        name=f"other-{uuid.uuid4().hex[:6]}",
+        driver=driver,
+        host=first.host,
+        port=first.port,
+        credentials_encrypted=first.credentials_encrypted,
+        is_enabled=True,
+    )
+    db_session.add(other)
+    await db_session.commit()
+    await op.enabled(False)
+    await op.make_zone()
+    assert provider.exists
+    await op.enabled(True)
+    await op.site.sweep()
+
+    zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
+    assert zone is not None and not zone.agentless_create_error
+    assert ("zone_create", "applied") in await _op_states(op.site)
 
 
 async def test_records_refused_with_their_zone_are_sent_once_it_is_made(

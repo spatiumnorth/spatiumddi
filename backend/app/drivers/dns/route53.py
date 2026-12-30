@@ -56,6 +56,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
     """Agentless driver for Amazon Route 53 hosted zones."""
 
     name: str = "route53"
+    zone_create_tells_ours = True
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         key = str(creds.get("access_key_id") or "").strip()
