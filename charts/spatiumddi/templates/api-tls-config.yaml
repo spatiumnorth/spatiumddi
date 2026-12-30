@@ -1,4 +1,4 @@
-{{- if .Values.api.tlsListener.enabled }}
+{{- if (.Values.api.tlsListener).enabled }}
 {{- /* #4430 — the api pod's TLS sidecar (see api.tlsListener in values.yaml).
        Mounted over the frontend image's default template. The image's entrypoint
        envsubst's it, and nothing below is an environment variable. The sidecar
