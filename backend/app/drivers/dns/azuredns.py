@@ -114,6 +114,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
     """Agentless Azure DNS driver via the ``azure-mgmt-dns`` SDK."""
 
     name = "azure_dns"
+    honours_adopt_existing = True
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         sub_id = str(creds.get("subscription_id") or "").strip().lower()
@@ -701,6 +702,37 @@ class AzureDNSDriver(CloudDNSDriverBase):
         return params
 
     # ── Zone write ───────────────────────────────────────────────────────
+    async def _live_records(
+        self, server: Any, creds: dict[str, Any], zone_name: str
+    ) -> list[RecordData]:
+        """As ``_list_zone_records``, plus a placeholder for each record set it
+        leaves out (an alias record, a type it does not map): the zone is not
+        empty, and SpatiumDDI does not have what is in it."""
+        client = self._client(creds)
+        rg = self._resource_group(creds)
+
+        def _list() -> list[Any]:
+            return list(client.record_sets.list_by_dns_zone(rg, _zone_label(zone_name)))
+
+        try:
+            record_sets = await asyncio.to_thread(_list)
+        except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
+            raise self._wrap_errors(exc) from exc
+        records: list[RecordData] = []
+        for rs in record_sets:
+            kind = str(getattr(rs, "type", "") or "").rsplit("/", 1)[-1].upper()
+            records.extend(
+                self._expand_record_set(rs)
+                or [
+                    RecordData(
+                        name=_relative_name(getattr(rs, "name", "@")),
+                        record_type=kind,
+                        value="(not shown)",
+                    )
+                ]
+            )
+        return records
+
     async def _apply_zone(
         self,
         server: Any,
@@ -709,6 +741,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
+        adopt_existing: bool = False,
     ) -> bool | None:
         client = self._client(creds)
         rg = self._resource_group(creds)
@@ -718,10 +751,9 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
             # #1537 — ``If-None-Match: *`` makes the PUT create-only: an
             # existing zone of this name in this resource group answers
-            # 412 Precondition Failed, which is the converged state (a zone
-            # name is unique per resource group, so it IS the same zone).
-            # Without it the PUT silently overwrote the existing zone's
-            # tags / properties.
+            # 412 Precondition Failed. Without it the PUT silently overwrote
+            # the existing zone's tags / properties. Whether the zone found
+            # may be taken over depends on what is in it (#7080).
             def _create() -> None:
                 client.zones.create_or_update(
                     rg, zone_label, {"location": "global"}, if_none_match="*"
@@ -731,14 +763,19 @@ class AzureDNSDriver(CloudDNSDriverBase):
                 await asyncio.to_thread(_create)
             except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
                 if _http_status(exc) == 412:
-                    logger.info(
-                        "azure_dns.apply_zone.create_already_exists",
-                        server=str(getattr(server, "id", "")),
-                        zone=zone_label,
-                    )
-                    return False
+                    live = await self._live_records(server, creds, zone.name)
+                    return self._take_existing_zone(server, zone.name, live, adopt_existing)
                 raise self._wrap_errors(exc) from exc
             return True
+
+        try:
+            live = await self._live_records(server, creds, zone.name)
+        except CloudDNSError as exc:
+            # An absent zone: the delete below answers for it.
+            if getattr(exc.__cause__, "status_code", None) != 404:
+                raise
+        else:
+            self._refuse_unmanaged_delete(zone.name, live, managed_records)
 
         # delete — zone delete is a long-running operation; block on the
         # poller. Some SDK versions expose a synchronous ``delete`` instead.
