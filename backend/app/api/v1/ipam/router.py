@@ -14326,8 +14326,10 @@ async def _build_bulk_allocate_candidates(
             select(IPAddress.hostname).where(
                 func.lower(IPAddress.hostname).in_(host_set),
                 IPAddress.forward_zone_id == effective_zone,
-                # A free ``available`` row's leftover name is not a taken one.
+                # A free ``available`` row's leftover name is not a taken one,
                 holds_address(),
+                # nor is the name of an address whose subnet is in the Trash (#6966).
+                live_subnet_clause(),
             )
         )
         taken_hosts = {h.lower() for (h,) in rows.all() if h}
