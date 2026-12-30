@@ -56,6 +56,16 @@ def _redis_set(*args: str) -> dict:
 
 
 @needs_helm
+def test_no_cpu_quota_holds_the_sentinel():
+    """One whose timer comes two seconds late chooses no master for the next 30, and a CPU limit
+    of 200m held it for so long now and then (#7153)."""
+    (sentinel,) = [c for c in _redis_set()["template"]["spec"]["containers"]
+                   if c["name"] == "sentinel"]
+    assert "cpu" in sentinel["resources"]["requests"]
+    assert sentinel["resources"]["limits"] == {"memory": "128Mi"}
+
+
+@needs_helm
 def test_a_rolling_restart_waits_until_redis_is_whole_again():
     spec = _redis_set()
     (sentinel,) = [c for c in spec["template"]["spec"]["containers"] if c["name"] == "sentinel"]

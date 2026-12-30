@@ -674,12 +674,12 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+          # No CPU limit, as in the chart: it held the sentinel for seconds (#7153).
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
-              cpu: 200m
               memory: 128Mi
       volumes:
         - name: config
