@@ -30,6 +30,7 @@ can monkeypatch the client factory. Blocking SDK calls run in
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote
 
@@ -473,7 +474,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative: str,
         rtype: str,
         record: RecordData,
-        members: list[RecordData],
+        members: Sequence[RecordData] = (),
     ) -> None:
         """Create one record value, read-merging into the live RRset.
 
@@ -537,7 +538,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative: str,
         rtype: str,
         record: RecordData,
-        members: list[RecordData],
+        members: Sequence[RecordData] = (),
     ) -> None:
         """Delete one record value, reducing the live RRset.
 
@@ -665,7 +666,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         return entry
 
     def _legacy_entry_keys(
-        self, record: RecordData, members: list[RecordData]
+        self, record: RecordData, members: Sequence[RecordData]
     ) -> set[tuple[Any, ...]]:
         """``_entry_key`` of ``record`` as an older release wrote it, unless
         that is another record at the name (``members``)."""
