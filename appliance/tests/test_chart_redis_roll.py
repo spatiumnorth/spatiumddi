@@ -81,6 +81,7 @@ SET = "rel-redis"
 # What the two other pods say. $FAKE/said has "<from which second> <pod> <the master its
 # sentinel names> <epoch> <when it last heard from that one> <the copies it knows>" lines, of
 # which the last one of a pod that has begun counts. A pod without a line does not answer.
+# $FAKE/quorum is what each sentinel says when it is asked whether it reaches enough of them.
 # The clock is a file that only the fake ``sleep`` moves on.
 FAKES = {
     "redis-cli": r"""
@@ -94,6 +95,7 @@ echo "$said" | {
         "26379 get-master-addr-by-name") printf '%s\n6379\n' "$master.rel-headless.ns.svc.cluster.local" ;;
         "26379 MASTER") printf '%s\n' name mymaster flags master num-slaves "$copies" \
             last-ok-ping-reply "${ago}400" config-epoch "$epoch" ;;
+        "26379 CKQUORUM") cat "$FAKE/quorum" ;;
         "6379 ") printf 'role:slave\r\nmaster_link_status:up\r\ndb1:keys=7,expires=0\r\n' ;;
         *) echo "$*" >> "$FAKE/asked" ;;
     esac
@@ -119,9 +121,13 @@ def restarted(tmp_path):
     (tmpl / "redis.conf.tmpl").write_text("appendonly yes\n")
 
     def run(*said: tuple, replicas: int = 3, down_after: int = 5000,
-            failover_timeout: int = 20000) -> tuple[str, int]:
+            failover_timeout: int = 20000, enough: bool = False) -> tuple[str, int]:
         """The master it goes by, and the seconds it waited."""
         (fake / "clock").write_text("1000")
+        (fake / "quorum").write_text(
+            "OK 2 usable Sentinels. Quorum and failover authorization can be reached\n" if enough
+            else "NOQUORUM 1 usable Sentinels. Not enough available Sentinels to reach the "
+                 "majority and authorize a failover\n")
         (fake / "said").write_text("".join(
             f"{1000 + since} {SET}-{pod} {SET}-{master} {epoch} {1000 + heard} {copies}\n"
             for since, pod, master, epoch, heard, copies in said))
@@ -191,6 +197,24 @@ def test_the_old_master_waits_for_their_next_try_when_that_is_near(
 def test_the_old_master_follows_the_one_that_their_next_try_has_made(restarted, promoted):
     assert restarted((0, 0, 2, 4, -36, 2), (0, 1, 2, 4, -36, 2),
                      (promoted, 0, 0, 6, promoted, 2)) == ("0", promoted)
+
+
+@pytest.mark.parametrize("promoted", [1, 6, 11])
+def test_a_sentinel_that_gives_no_answer_may_be_about_to_promote_as_well(restarted, promoted):
+    # #7153: the name of the other pod is not found for a moment, for instance.
+    assert restarted((0, 0, 2, 4, -3, 2), (promoted, 0, 0, 5, promoted, 2),
+                     enough=True) == ("0", promoted)
+    # When it is back after a second, it is as if both had answered.
+    assert restarted((0, 0, 2, 4, -3, 2), (1, 1, 2, 4, -3, 2), (promoted, 1, 0, 5, promoted, 2),
+                     enough=True) == ("0", promoted)
+
+
+@pytest.mark.parametrize(("said", "waited"), [
+    ((-3, 2), 12), ((99, 2), 15), ((-40, 2), 15),  # as long as for both of them
+    ((-15, 2), 0), ((-3, 0), 0),  # it is not about to: too long ago, or it knows no copy
+])
+def test_one_sentinel_does_not_hold_the_old_master_for_ever(restarted, said, waited):
+    assert restarted((0, 0, 2, 4, *said), enough=True) == ("2", waited)
 
 
 def test_nobody_waits_for_a_next_try_that_will_not_come(restarted):

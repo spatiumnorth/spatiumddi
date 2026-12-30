@@ -132,21 +132,37 @@ peers() {
     done
 }
 
-# One peer sentinel's answer, as "<config epoch> <master address> <seconds since the
-# master last answered it> <copies it knows> <its flags for the master>", or nothing.
+# The master that this peer's sentinel names.
+named_by() {
+    $T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name "$REDIS_MASTER_SET" \
+        2>/dev/null | head -n 1 || true
+}
+
+# One peer sentinel's answer, as "<config epoch> <master address> <seconds since the master
+# last answered it> <copies it knows> <its flags for the master> <the peer>", or nothing. That
+# is more than one question, and a sentinel can go over to a new master between two of them. It
+# gave the old address with the new epoch then, and that counted as much as the answer of one
+# that names the new master (#7153). So the address is asked for once more at the end. When it
+# is another one by then, it is all asked again, three times at most.
 ask() {
-    host="$($T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name \
-        "$REDIS_MASTER_SET" 2>/dev/null | head -n 1 || true)"
-    case "$host" in
-        "" | *[!A-Za-z0-9.:-]*) return 0 ;;
-    esac
-    { $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" 2>/dev/null || true; } |
-        awk -v host="$host" '
-            { is[name] = $0; name = $0 }
-            END {
-                heard = int(is["last-ok-ping-reply"] / 1000)
-                print is["config-epoch"] + 0, host, heard, is["num-slaves"] + 0, is["flags"]
-            }'
+    for _ in 1 2 3; do
+        host="$(named_by "$1")"
+        case "$host" in
+            "" | *[!A-Za-z0-9.:-]*) return 0 ;;
+        esac
+        line="$({ $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" \
+            2>/dev/null || true; } | awk -v host="$host" -v peer="$1" '
+                { is[name] = $0; name = $0 }
+                END {
+                    if (is["config-epoch"] == "") exit
+                    heard = int(is["last-ok-ping-reply"] / 1000)
+                    print is["config-epoch"], host, heard, is["num-slaves"] + 0, is["flags"], peer
+                }')"
+        if [ -n "$line" ] && [ "$(named_by "$1")" = "$host" ]; then
+            echo "$line"
+            return 0
+        fi
+    done
 }
 
 # What the peers answer, the highest config epoch first. Its master is the one
@@ -159,12 +175,19 @@ discover() {
 
 # This pod is the master: are the sentinels about to promote another one? They are when
 # most of the set names this pod, knows a copy, and lost it at least $1 and less than $2
-# seconds ago.
+# seconds ago. A peer that gives this pod no answer may be one of them (#7153). So when it is
+# those that would make the difference, one that says so is asked whether it reaches enough
+# others to promote a copy. When they are gone it does not, and this pod does not wait.
 about_to_promote() {
-    n="$(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" '
-        $2 == me && $3 >= from && $3 < to && $4 > 0 { n++ }
-        END { print n + 0 }')"
-    [ "$n" -gt $((REPLICAS / 2)) ]
+    # How many say so, how many say nothing, and one of those that say so.
+    # shellcheck disable=SC2046 # three words
+    set -- $(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" -v all="$REPLICAS" '
+        NF { said++ }
+        $2 == me && $3 >= from && $3 < to && $4 > 0 { n++; peer = $NF }
+        END { print n + 0, all - 1 - said, peer }')
+    if [ "$1" -gt $((REPLICAS / 2)) ]; then return 0; fi
+    if [ "$1" = 0 ] || [ $(($1 + $2)) -le $((REPLICAS / 2)) ]; then return 1; fi
+    $T redis-cli -h "$3" -p 26379 SENTINEL CKQUORUM "$REDIS_MASTER_SET" 2>/dev/null | grep -q '^OK '
 }
 
 # Does this pod's own volume hold data? Redis loads the files that its AOF
