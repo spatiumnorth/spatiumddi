@@ -255,6 +255,66 @@ async def test_an_address_that_became_an_alias_is_one_again(
     assert ops["delete"] < ops["create"]
 
 
+async def test_a_name_added_and_deleted_since_the_backup_goes_as_well(site: Site) -> None:
+    """Its deletion still waited for a server that was away. The restore replaces the queue,
+    and the name is neither in the database nor in the backup."""
+    group, (agent, away) = await site.group("powerdns", "powerdns")
+    zone = await site.dynamic_zone(group, ZONE)
+    await site.add(group, zone, "www", "192.0.2.1")
+    dump = await site.backup()
+    new = await site.add(group, zone, "new", "192.0.2.3")
+    for server in (agent, away):
+        await server.sync()
+    await site.delete(group, zone, new)
+    await agent.sync()
+    assert set(away.a_records(ZONE)) == {"www", "new"}
+
+    await site.restore(dump)
+
+    waiting = select(DNSRecordOp.server_id).where(DNSRecordOp.state == "pending")
+    assert (await site.db.scalars(waiting)).all() == [away.server_id]
+    for server in (agent, away):
+        await server.sync()
+        assert server.a_records(ZONE) == {"www": "192.0.2.1"}
+
+
+@pytest.mark.parametrize("case", ["", "added-again", "off-in-the-backup"])
+async def test_a_server_that_is_turned_on_again_takes_the_names_out(site: Site, case: str) -> None:
+    """What waits for a server is dropped as it is turned on, since it writes all its zones.
+    The names to take out are the exception, unless one was added again meanwhile."""
+    group, (agent,) = await site.group("powerdns")
+
+    async def turned(on: bool) -> None:
+        server = f"/api/v1/dns/groups/{group}/servers/{agent.server_id}"
+        resp = await site.client.put(server, json={"is_enabled": on}, headers=site.headers)
+        assert resp.status_code == 200, resp.text
+
+    zone = await site.dynamic_zone(group, ZONE)
+    await site.add(group, zone, "www", "192.0.2.1")
+    await agent.sync()
+    if case == "off-in-the-backup":
+        await turned(False)
+    dump = await site.backup()
+    if case == "off-in-the-backup":
+        await turned(True)
+        await agent.read_back(ZONE)
+    await site.add(group, zone, "new", "192.0.2.3")
+    await agent.sync()
+    left = {"www": "192.0.2.1"}
+    assert agent.a_records(ZONE) == {**left, "new": "192.0.2.3"}
+
+    await site.restore(dump)
+
+    if case != "off-in-the-backup":
+        await turned(False)
+    if case == "added-again":
+        await site.add(group, zone, "new", "192.0.2.33")
+        left["new"] = "192.0.2.33"
+    await turned(True)
+    await agent.sync()
+    assert agent.a_records(ZONE) == left
+
+
 async def test_a_name_on_its_way_out_is_not_taken_for_a_clients(site: Site) -> None:
     """The agent reads the zone for its clients' records on its own time, so it can do so
     after it wrote the restored zone and before it took the name out."""

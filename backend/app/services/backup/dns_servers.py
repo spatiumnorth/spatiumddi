@@ -132,7 +132,7 @@ BEGIN
     CREATE TEMPORARY TABLE spatium_live_dns_report ON COMMIT DROP AS
         SELECT * FROM public.dns_ingest_snapshot;
     CREATE TEMPORARY TABLE spatium_live_dns_record ON COMMIT DROP AS
-        SELECT z.group_id, lower(rtrim(z.name, '.')) AS zone,
+        SELECT NULL::uuid AS server_id, z.group_id, lower(rtrim(z.name, '.')) AS zone,
                z.dynamic_update_enabled AS took_updates, r.zone_id, r.id, r.view_id,
                r.name, lower(r.name) AS label, r.fqdn, r.record_type, r.value, r.ttl,
                r.priority, r.weight, r.port, r.created_at, r.modified_at,
@@ -144,6 +144,14 @@ BEGIN
            AND (r.deleted_at IS NULL OR r.import_source = '{EXTERNAL_IMPORT_SOURCE}')
            AND z.group_id IN (SELECT group_id FROM public.dns_server
                                WHERE driver IN {_sql_list(INGEST_DRIVERS)});
+    -- A server that was away has a name that was deleted meanwhile, until it is told.
+    INSERT INTO pg_temp.spatium_live_dns_record
+           (server_id, group_id, zone, took_updates, name, label, record_type, value, is_served,
+            by_client)
+        SELECT s.id, s.group_id, lower(rtrim(o.zone_name, '.')), true, o.record ->> 'name',
+               lower(o.record ->> 'name'), o.record ->> 'type', o.record ->> 'value', true, false
+          FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
+         WHERE s.driver = 'powerdns' AND o.{_QUEUED} AND o.op = 'delete';
     CREATE TEMPORARY TABLE spatium_live_dns_op ON COMMIT DROP AS
         SELECT o.id FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
          WHERE o.{_QUEUED} AND NOT (s.{_HAS_AGENT});
@@ -390,6 +398,7 @@ BEGIN
           JOIN public.dns_server s
             ON s.group_id = z.group_id
                AND (s.driver = 'powerdns' OR s.driver = 'bind9' AND NOT l.took_updates)
+               AND s.id = coalesce(l.server_id, s.id)
          WHERE l.is_served AND NOT l.by_client
            AND NOT (l.label = '@' AND l.record_type = 'NS')
            AND NOT EXISTS (

@@ -106,7 +106,15 @@ async def force_zone_resync(db: AsyncSession, server: DNSServer) -> int:
     if is_agentless(server.driver):
         return 0
     _bump(server)
-    return await retire_queued_ops(db, server)
+    return await _retire_queued(db, server)
+
+
+async def _retire_queued(db: AsyncSession, server: DNSServer) -> int:
+    """The full write covers what is queued. After a restore not all of it (#7319): in a zone
+    that its clients write to, the agent keeps the names that were added since the backup
+    until their removal, which the restore queued, reaches it."""
+    restored = await awaits_restored_zones(db, server.id)
+    return await retire_queued_ops(db, server, but_removals=restored)
 
 
 def _bump(server: DNSServer) -> None:
@@ -157,7 +165,7 @@ async def resync_after_reenable(db: AsyncSession, server: DNSServer) -> int:
                 .execution_options(synchronize_session=False)
             )
         return 0
-    retired = await retire_queued_ops(db, server)
+    retired = await _retire_queued(db, server)
     has_dynamic = (
         server.driver in INGEST_DRIVERS
         and (await db.execute(_dynamic_zones_query(server.group_id).limit(1))).first() is not None
