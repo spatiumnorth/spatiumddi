@@ -428,7 +428,8 @@ async def settle_zone_creates(
     """Record on the ``zone_create`` ops what the create pass found.
 
     Where the zone is there now, the record changes that used up their attempts
-    because it was not are queued again."""
+    because it was not are queued again, and those still backing off are due at
+    once (#7301). The sender takes them in the order they were queued."""
     now = datetime.now(UTC)
     for server_id, error in outcomes.items():
         if error is None:
@@ -442,6 +443,20 @@ async def settle_zone_creates(
                     DNSRecordOp.last_error.like("zone % could not be created at the provider:%"),
                 )
                 .values(state="pending", attempts=0, next_attempt_at=None, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            # #7301 — a change that was tried and waits does not sit out its
+            # pause. One never tried keeps the grace its own dispatch holds.
+            await s.execute(
+                update(DNSRecordOp)
+                .where(
+                    DNSRecordOp.zone_id == zone_id,
+                    DNSRecordOp.server_id == server_id,
+                    DNSRecordOp.state == "pending",
+                    DNSRecordOp.op.not_in(ZONE_OPS),
+                    DNSRecordOp.attempts > 0,
+                )
+                .values(next_attempt_at=None, updated_at=now)
                 .execution_options(synchronize_session=False)
             )
         values: dict[str, Any] = {"last_error": error, "updated_at": now}
