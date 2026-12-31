@@ -73,6 +73,13 @@ from app.services.proxmox.client import (
     _ProxmoxSDNVnet,
 )
 from app.services.proxmox.held import Held, hold_unread, remembered_vnets
+from app.services.withdrawn_names import (
+    labels,
+    publish_again,
+    published_names,
+    sort_out,
+    withdrawn,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -1301,6 +1308,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
             "mirrored from it before is kept"
         )
 
+    published = await published_names(db, "proxmox_node_id", node.id)
     await _apply_blocks_and_subnets(db, node, desired_subnets, summary, sdn_vnets, held)
     # #1559 — a guest whose configuration could not be read this pass is
     # indistinguishable from "guest gone" in the desired set, and its
@@ -1323,6 +1331,10 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     else:
         await _apply_addresses(db, node, desired_addresses + offline_hosts, summary, held.addresses)
 
+    # #7045: a machine that was away for a sync gets its name back.
+    gone = await withdrawn(db, published)
+    names, back = await sort_out(db, "proxmox_node_id", node.id, {**held.names, **gone})
+
     node.last_synced_at = datetime.now(UTC)
     node.last_sync_error = None
     node.pve_version = summary.pve_version
@@ -1331,7 +1343,11 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     node.last_discovery = _build_discovery_payload(
         all_guests, desired_subnets, desired_addresses, sdn_vnets, sdn_subnets
     )
-    node.last_discovery["read"] = held.read
+    discovery = node.last_discovery
+    discovery["read"] = {**held.read, "names": names}
+
+    def remember(memory: dict[str, dict[str, Any]]) -> None:
+        node.last_discovery = {**discovery, "read": {**held.read, "names": memory}}
 
     db.add(
         AuditLog(
@@ -1363,6 +1379,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
                     "unreadable_nodes": summary.unreadable_nodes,
                     "silent_guests": summary.silent_guests,
                 },
+                "names_withdrawn": labels(gone),
                 "warnings": summary.warnings,
             },
         )
@@ -1384,6 +1401,10 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
         addresses_created=summary.addresses_created,
         addresses_updated=summary.addresses_updated,
         addresses_deleted=summary.addresses_deleted,
+        names_withdrawn=len(gone),
+    )
+    await publish_again(
+        db, node, resource_type="proxmox_node", memory=names, back=back, store=remember
     )
     return summary
 

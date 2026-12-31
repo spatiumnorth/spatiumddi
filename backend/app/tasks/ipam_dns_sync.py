@@ -226,6 +226,8 @@ class _Unit:
     the records of an address that the request does not name."""
 
     create_ip_ids: list[Any] = field(default_factory=list)
+    #: ``(address id, record type, zone id)`` of missing records it leaves out
+    skip_records: list[Any] = field(default_factory=list)
     update_record_ids: list[Any] = field(default_factory=list)
     delete_record_ids: list[Any] = field(default_factory=list)
     mirror_ip_ids: list[Any] = field(default_factory=list)
@@ -294,6 +296,7 @@ async def _sync_batch(
     so a zone or subnet removed since the plan writes nothing."""
     from app.api.v1.ipam.router import (  # noqa: PLC0415
         DnsSyncCommitRequest,
+        DnsSyncRecordKey,
         _apply_dns_sync,
         _dns_sync_lock_targets,
         _lock_dns_sync_rows,
@@ -309,6 +312,11 @@ async def _sync_batch(
         create_for_ip_ids=[i for u in batch for i in u.create_ip_ids],
         update_record_ids=[i for u in batch for i in u.update_record_ids],
         delete_stale_record_ids=[i for u in batch for i in u.delete_record_ids],
+        skip_records=[
+            DnsSyncRecordKey(ip_id=ip_id, record_type=record_type, zone_id=zone_id)
+            for u in batch
+            for ip_id, record_type, zone_id in u.skip_records
+        ],
     )
     # #2577 — the plan is this subnet's own, so the stale records it asks to
     # delete are what may be deleted.

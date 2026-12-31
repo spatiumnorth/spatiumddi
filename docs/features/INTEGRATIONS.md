@@ -133,7 +133,7 @@ Per-endpoint config (`ProxmoxNode` rows):
 | `dns_group_id` | Optional. |
 | `mirror_vms` | Default `true`. Turn off to mirror bridges only. |
 | `mirror_lxc` | Default `true`. |
-| `include_stopped` | Default `false`. |
+| `include_stopped` | Default `false`: the addresses of a stopped machine leave IPAM, and come back with it. See [A machine that was away](#a-machine-that-was-away). |
 | `infer_vnet_subnets` | Default `false`. When on, infer SDN VNet CIDRs from guest NICs for VNets that have no declared subnet — exact from `static_cidr`, speculative /24 from runtime IPs. |
 
 ### Mirror semantics
@@ -154,6 +154,20 @@ A sync that could not read part of the cluster still succeeds and syncs the rest
 - **An SDN question that fails** (anything but 404 or 501) keeps the VNet subnets and their gateway rows. Proxmox does not refuse a token without `SDN.Audit` the VNet list, it leaves out the VNets the token may not see. So when a VNet mirrored before is not listed, the sync asks for the token's own permissions on it (`/access/permissions`), and removes it only if the token may still see it. If the token loses `SDN.Audit` for good, the rows stay until the role is restored or you delete them.
 
 The sync's `proxmox.reconcile` audit entry lists what was not read under `warnings`.
+
+### A machine that was away
+
+With **Include stopped** off, the addresses of a stopped machine leave IPAM at the next sync, and so do those of the machines on a node that is offline. With it on, a stopped machine still loses the addresses that only its guest agent knows. The DNS records IPAM had published for such an address are withdrawn with it.
+
+When the machine is back at the same address, with the same name and MAC, the sync publishes the records again that it had withdrawn (#7045), and only those: a name that nobody had published stays out of DNS. It does not publish them again when
+
+- a record of that name was made in the meantime, or the address publishes into another zone by then,
+- another machine had the address in between, or
+- the machine was away for more than 30 days.
+
+The address then reads "out of sync", and **Sync DNS** publishes its name. An alias that somebody gave the address goes with it for good.
+
+The audit log has both steps. `names_withdrawn` in the sync's `proxmox.reconcile` entry lists the names it took out of DNS. A `dns-sync` entry of the endpoint lists the names that were published again, and those that were not, each with the reason.
 
 ### Setup — minimum-privilege token
 
