@@ -5131,7 +5131,8 @@ export function ConformityPanel() {
           </p>
           <p className="text-[11px] text-muted-foreground">
             {summary?.overall_pass ?? 0} pass · {summary?.overall_fail ?? 0}{" "}
-            fail · {summary?.overall_warn ?? 0} warn
+            fail · {summary?.overall_warn ?? 0} warn ·{" "}
+            {summary?.overall_not_applicable ?? 0} not applicable
           </p>
         </div>
         <div className="rounded-lg border bg-card p-4">
@@ -5261,7 +5262,8 @@ export function ConformityPanel() {
                   ·{" "}
                   <span className="text-red-600 dark:text-red-400">
                     {fw.fail_count}f
-                  </span>
+                  </span>{" "}
+                  · <span>{fw.not_applicable_count}n/a</span>
                 </p>
               </Link>
             );

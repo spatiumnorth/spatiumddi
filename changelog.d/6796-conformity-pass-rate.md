@@ -8,4 +8,5 @@
   the passes out of pass, warn and fail, so it goes up on many installs
   after the upgrade although nothing was evaluated anew. Where nothing was
   judged there is a dash and not 0%, and 100% is shown only when everything
-  passed.
+  passed. The Dashboard and Platform Insights now also show how many results
+  were "not applicable", as the Conformity page does.

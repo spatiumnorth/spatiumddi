@@ -1114,7 +1114,8 @@ function ConformityPanel() {
                   ·{" "}
                   <span className="text-red-600 dark:text-red-400">
                     {fw.fail_count} fail
-                  </span>
+                  </span>{" "}
+                  · <span>{fw.not_applicable_count} n/a</span>
                 </p>
               </div>
             );

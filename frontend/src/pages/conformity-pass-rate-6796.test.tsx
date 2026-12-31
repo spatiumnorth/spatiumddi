@@ -80,7 +80,10 @@ function show(page: JSX.Element) {
   );
 }
 
-/** The rate on each framework's card, by the only bold figure it has. */
+/**
+ * The rate on each framework's card, by the only bold figure it has. Beside it
+ * each card says how much was not judged: a check that broke is part of that.
+ */
 async function rates() {
   await screen.findByText("One passed");
   return FRAMEWORKS.map((f) => {
@@ -89,6 +92,9 @@ async function rates() {
       .closest(".rounded-lg.border.p-3, .rounded-md.border.p-3");
     const drawn = [...(card?.querySelectorAll(".font-bold") ?? [])];
     expect(drawn, f.framework).toHaveLength(1);
+    expect(card?.textContent, f.framework).toMatch(
+      new RegExp(`(\\D|^)${f.not_applicable_count} ?n/a$`),
+    );
     return drawn[0].textContent;
   });
 }
@@ -118,7 +124,7 @@ describe("Conformity pass rate", () => {
     expect(await rates()).toEqual(RATES);
     const overall = screen.getByText("Overall pass rate").parentElement;
     expect(overall?.textContent).toBe(
-      "Overall pass rate71%5 pass · 1 fail · 1 warn",
+      "Overall pass rate71%5 pass · 1 fail · 1 warn · 213 not applicable",
     );
     // Nothing judged is no bad mark: no red, no amber.
     const card = screen.getByText("Nothing applied").closest("a");
