@@ -41,15 +41,17 @@ from app.models.ipam import IPAddress, IPBlock, NATMapping, Subnet
 from app.models.panos import FIREWALL_OBJECT_KINDS, FirewallObject
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
-from app.services.integration_claim import release_vanished
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP_FKS,
     ResizePlan,
     SpaceRelease,
+    addresses_in_space,
     drop_wrapper_block,
     follow_resized_networks,
     gateway_changed,
     owned_addresses_in_space,
+    owned_by_other_integration,
     retire_vanished_subnet,
 )
 from app.services.ipam.mirror_rows import (
@@ -63,6 +65,7 @@ from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import claim_mirror_subnets
 
 _BIGINT_MAX = 2**63 - 1
+_CHUNK = 5000  # asyncpg's bind-parameter limit is 32767
 
 
 @dataclass(frozen=True)
@@ -683,6 +686,45 @@ async def apply_subnets(
             summary.blocks_deleted += 1
 
 
+async def _leased_but_free(
+    db: AsyncSession,
+    owner: FirewallOwner,
+    target_id: Any,
+    subnets: list[Subnet],
+    rows: list[IPAddress],
+) -> list[IPAddress]:
+    """The ``rows``, all at an address the firewall reports, that read
+    ``available`` and are the mirror's to take (#7040): its own ones, and
+    nobody's in the subnet its own row would go into."""
+
+    def ours_to_take(row: IPAddress) -> bool:
+        if row.status != "available":
+            return False
+        holder = getattr(row, owner.fk_attr)
+        if holder is not None:
+            return bool(holder == target_id)
+        subnet = _find_subnet_for_ip(subnets, str(row.address))
+        return (
+            subnet is not None
+            and subnet.id == row.subnet_id
+            and not owned_by_other_integration(row, owner.fk_attr)
+        )
+
+    # Somebody may be allocating the address this moment. So the rows are locked,
+    # and what counts is what they are then.
+    ids = sorted(row.id for row in rows if ours_to_take(row))
+    locked: list[IPAddress] = []
+    for at in range(0, len(ids), _CHUNK):
+        locked += await db.scalars(
+            select(IPAddress)
+            .where(IPAddress.id.in_(ids[at : at + _CHUNK]))
+            .order_by(IPAddress.id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+    return [row for row in locked if ours_to_take(row)]
+
+
 async def apply_addresses(
     db: AsyncSession,
     owner: FirewallOwner,
@@ -692,7 +734,9 @@ async def apply_addresses(
     summary: MirrorSummary,
 ) -> None:
     """Mirror DHCP leases / fixed reservations / clients as owner-owned IP rows.
-    Un-claims (rather than deletes) a row an operator has since edited
+    Takes a row that reads ``available`` at one of their addresses, and leaves
+    any other row of somebody else's alone (#7040). Un-claims (rather than
+    deletes) a row an operator has since edited
     (``integration_claim.release_vanished``), and frees (rather than deletes)
     one a registry entry names (#6952)."""
     subnets = list(
@@ -709,7 +753,20 @@ async def apply_addresses(
         if ma.address and ma.address not in desired:
             desired[ma.address] = ma
 
+    # Rows at a desired address that this target does not own: the subnet's
+    # reserved gateway row (#3347), an operator's row, another integration's.
+    # Inserting beside one would violate ``uq_ip_address_subnet_address`` and
+    # fail the whole sync, so that address is skipped with a warning. Not one
+    # that reads ``available``: IPAM would go on offering an address that is
+    # leased (#7040).
     dirty: set[Any] = set()
+    held = await addresses_in_space(db, space_id, [a for a in desired if a not in current])
+    reported = [*held, *(row for addr, row in current.items() if addr in desired)]
+    for row in await _leased_but_free(db, owner, target_id, subnets, reported):
+        dirty |= await claim_address(db, row, owner.fk_attr, target_id, desired, summary.warnings)
+        current[str(row.address)] = row
+    foreign_at = {(row.subnet_id, str(row.address)) for row in held}
+
     vanished = [row for addr, row in current.items() if addr not in desired]
     dirty.update(row.subnet_id for row in vanished)
     gone = await release_vanished(db, vanished, owner.fk_attr, summary, lease_mirror=True)
@@ -719,21 +776,6 @@ async def apply_addresses(
     for row in await free_registered_rows(db, gone, summary.warnings):
         await db.delete(row)
         summary.addresses_deleted += 1
-
-    # Rows at a desired address that this target does not own: the subnet's
-    # reserved gateway row (#3347), an operator's row, another integration's.
-    # Inserting beside one would violate ``uq_ip_address_subnet_address`` and
-    # fail the whole sync, so that address is skipped with a warning.
-    space_subnet_ids = [s.id for s in subnets]
-    new_addrs = [a for a in desired if a not in current]
-    foreign_at: set[tuple[Any, str]] = set()
-    if space_subnet_ids and new_addrs:
-        held = await db.execute(
-            select(IPAddress.subnet_id, IPAddress.address).where(
-                IPAddress.subnet_id.in_(space_subnet_ids), IPAddress.address.in_(new_addrs)
-            )
-        )
-        foreign_at = {(sid, str(a)) for sid, a in held.all()}
 
     replaced: list[IPAddress] = []
     for addr, ma in desired.items():
@@ -767,7 +809,7 @@ async def apply_addresses(
             changed = False
             if takes_another_mac(row, ma.mac):
                 replaced.append(row)
-            # A row freed above, and reported again.
+            # A row freed before and reported again, or a free one just taken.
             if row.status == "available" and row.static_assignment_id is None:
                 row.auto_from_lease = ma.auto_from_lease
             if row.status != ma.status:
