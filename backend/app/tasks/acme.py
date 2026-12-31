@@ -25,8 +25,9 @@ from typing import Any
 
 import httpx
 import structlog
-from sqlalchemy import or_, select, text
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.celery_app import celery_app
 from app.core.task_lock import single_flight
@@ -41,6 +42,10 @@ _RENEW_WINDOW_DAYS = 30
 # Session-stable advisory-lock key so only one renewal sweep runs at a
 # time across api/worker replicas (released on connection close).
 _RENEW_LOCK_KEY = 0x53504D52454E  # "SPMREN"-ish
+# How long an order may be ``pending``, which is until a worker takes its job
+# (#7150). Longer than Redis keeps a job back whose worker died with it (an
+# hour), shorter than the 12 h between two renewals.
+_PENDING_LIMIT = timedelta(hours=6)
 
 
 @celery_app.task(
@@ -95,6 +100,7 @@ def renew_due_certificates(self: object) -> str:  # type: ignore[type-arg]
     meaningful sense, and a second issue deactivates the first, so keying on
     ``is_active`` alone left every DoT cert but the newest to expire.
 
+    First it ends the orders that no job will ever take up (#7150).
     Idempotent + advisory-locked. Creates a fresh ACMEOrder per due cert
     reusing THAT cert's issuance shape (#1529 — the challenge type,
     provider and domains of the successful order that produced it) and
@@ -114,6 +120,10 @@ async def _renew() -> str:
     from app.models.settings import PlatformSettings
 
     async with task_session() as db:
+        # Before the lock and the gates: one statement, right to run twice, and
+        # an order hangs in the console whether or not certificates are renewed.
+        await _end_orders_without_a_job(db)
+
         # Serialise across replicas — session-scoped lock, freed on close.
         got = (
             await db.execute(text("select pg_try_advisory_lock(:k)"), {"k": _RENEW_LOCK_KEY})
@@ -234,6 +244,45 @@ async def _renew() -> str:
     if skipped_manual:
         result += f" skipped_manual={skipped_manual}"
     return result
+
+
+async def _end_orders_without_a_job(db: AsyncSession) -> None:
+    """End every order that is ``pending`` for longer than ``_PENDING_LIMIT`` (#7150).
+
+    An order is stored before its job is sent. A send that failed, a process
+    that died in between, or a job that Redis lost would leave it ``pending``
+    for good, and the sweep would skip every certificate with its names. Now
+    the same run places a new order for one that is due.
+
+    Ended and not sent again: whoever asked for it may have asked again since,
+    and the late certificate would take the place of the newer one. A job that
+    comes after all finds its order ended and leaves it (``run_order``).
+    """
+    from app.models.acme_client import (  # noqa: PLC0415
+        ACME_ORDER_INVALID,
+        ACME_ORDER_PENDING,
+        ACMEOrder,
+    )
+
+    ended = await db.execute(
+        update(ACMEOrder)
+        .where(
+            ACMEOrder.status == ACME_ORDER_PENDING,
+            ACMEOrder.created_at < datetime.now(UTC) - _PENDING_LIMIT,
+        )
+        .values(
+            status=ACME_ORDER_INVALID,
+            last_error=(
+                "This order was never started: its job was not sent, or it was lost. "
+                "SpatiumDDI requests a renewal again by itself; request any other "
+                "certificate again."
+            ),
+        )
+        .returning(ACMEOrder.id)
+    )
+    for order_id in ended.scalars().all():
+        logger.warning("acme_client_order_without_a_job", order_id=str(order_id))
+    await db.commit()
 
 
 # ── #1529: per-certificate issuance shape + manual-renewal alert ────

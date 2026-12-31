@@ -157,6 +157,10 @@ spec:
     metadata:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
+      {{- with (include "spatiumddi.redisPasswordChecksum" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.redis.hostUsers "conflict" false "workload" "redis" "why" "") | nindent 6 }}
       {{- with (include "spatiumddi.priorityClassName" (dict "component" .Values.redis.priorityClassName "fallback" (.Values.global).priorityClassName)) }}
@@ -264,9 +268,13 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6
+          # No CPU limit, as for the frontend (#5807). At 200m this container had 20 ms of CPU in
+          # each 100, and what was counted beyond that it paid back standing still, now and then
+          # for 2 seconds: after a quarter of a second at once, or a redis-cli that somebody ran
+          # in it. A sentinel whose timer is 2 seconds late chooses no master for 30 (#7153).
           resources:
             requests: { cpu: 25m, memory: 32Mi }
-            limits:   { cpu: 200m, memory: 128Mi }
+            limits:   { memory: 128Mi }
       volumes:
         - name: tmpl
           configMap:

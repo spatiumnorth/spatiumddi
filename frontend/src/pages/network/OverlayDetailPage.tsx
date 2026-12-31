@@ -45,6 +45,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { RecordReadError } from "@/components/ui/list-read-error";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -140,8 +141,12 @@ export function OverlayDetailPage() {
   }
   if (overlayQ.isError || !overlayQ.data) {
     return (
-      <div className="p-6 text-sm text-destructive">
-        Overlay not found.{" "}
+      <div className="p-6 text-sm">
+        <RecordReadError
+          error={overlayQ.error}
+          what="this overlay"
+          notFound="Overlay not found."
+        />{" "}
         <Link to="/network/overlays" className="underline">
           Back to overlays
         </Link>

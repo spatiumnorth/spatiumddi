@@ -636,7 +636,8 @@ async def release_integration_rows(
     # provenance), so record what was kept and what was dropped.
     from app.models.audit import AuditLog  # noqa: PLC0415
 
-    db.add(
+    defer_audit(
+        db,
         AuditLog(
             user_id=user.id if user else None,
             user_display_name=user.display_name if user else "system",
@@ -647,7 +648,7 @@ async def release_integration_rows(
             resource_display=target_name or INTEGRATION_OWNERSHIP[own_fk],
             changed_fields=["integration_owner"],
             new_value={"integration": INTEGRATION_OWNERSHIP[own_fk], **summary.as_dict()},
-        )
+        ),
     )
     return summary
 
@@ -1502,7 +1503,8 @@ async def _grow_mirrored_subnet(
             await commit_subnet_resize(
                 db, subnet, str(new), replace_default_placeholders=bool(placeholders)
             )
-            db.add(
+            defer_audit(
+                db,
                 AuditLog(
                     user_display_name="system",
                     auth_source="system",
@@ -1518,7 +1520,7 @@ async def _grow_mirrored_subnet(
                         "reason": "source network resized",
                     },
                     result="success",
-                )
+                ),
             )
     except ResizeError as exc:
         return str(exc)

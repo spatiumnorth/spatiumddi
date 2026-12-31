@@ -796,20 +796,42 @@ the reference topologies are in
     two masters:
     [Troubleshooting](../TROUBLESHOOTING.md#a-copy-of-redis-follows-another-copy).
 
-    Change the password, or take it away, at a quiet time (#7123). When you
-    take it away, everything restarts the same way. Another password restarts
-    nothing: each pod reads it when it starts next. So restart them yourself
-    right after it:
+    Another password, or none any more: the first copy of Redis that restarts
+    still knows the old one from its own volume, and has the others let it in
+    (#7123). So the copies stay in step, and nothing is lost. An api pod or a
+    worker that has not restarted yet can be refused for a minute or two.
+
+    Set, change or take away the password only while every node is up. The
+    restart of Redis waits for a copy that is away. The api, the workers and
+    beat do not, and a Redis that has not restarted refuses them then until
+    that copy is back.
+
+    When you take `auth` out again, or change `redis.auth.password`, they
+    restart by themselves. The chart does not see a password in a Secret of
+    your own (`existingSecret`), and each pod reads that when it starts next.
+    So restart them yourself right after you have changed it:
 
     ```bash
     kubectl -n spatium rollout restart statefulset/spatium-control-spatiumddi-redis \
       deployment/spatium-control-spatiumddi-{api,worker,beat}
     ```
 
-    A master that has the old password refuses a copy that has the new one or
-    none. What is written to Redis meanwhile, background jobs for instance,
-    can be lost, and a copy can be left behind. So look at the copies
-    afterwards, the same section has the commands.
+    Until a copy has restarted, it lets the old password in beside the new
+    one, also when the restart stops half way. If the old one got out, see
+    that the restart comes to its end. Or, once the first copy has restarted
+    and told the others the new one, shut the old one out by hand on each
+    copy that has not restarted, `redis-0` here (each answers `OK` three
+    times):
+
+    ```bash
+    kubectl -n spatium rollout status statefulset/spatium-control-spatiumddi-redis
+    shut_out() {  # the container, its port, and how it writes its file
+      printf '%s\n' "AUTH <new password>" "ACL SETUSER default resetpass ><new password>" "$3" |
+        kubectl -n spatium exec -i spatium-control-spatiumddi-redis-0 -c "$1" -- redis-cli -p "$2"
+    }
+    shut_out redis 6379 "CONFIG REWRITE"
+    shut_out sentinel 26379 "SENTINEL FLUSHCONFIG"
+    ```
 
     The supervisor may read the Secret that has it, because the Sentinels
     want the password too when it asks them for the master (below).
@@ -5088,6 +5110,10 @@ so a first-time operator never gets stuck looking for the upload.
    moved (if it is there; writes to Redis wait a few seconds, #7033) → drain →
    `spatium-upgrade-slot apply` → set-next-boot → reboot →
    health-gate → DaemonSet-ready gate → uncordon → settle pause.
+   While the API server does not answer, cordon, drain and uncordon ask
+   it again for up to five minutes. The drain does not take that time
+   from the two minutes the pods have to leave the node, and an error
+   that comes of it names the API server (#7151).
 7. Live progress streams into the Plan banner (per-node state pills
    + ETA). Halt / Resume / Abort buttons exposed.
    A Halt or Abort takes effect when the node in flight ends: the drive
@@ -5307,7 +5333,10 @@ same by hand.
 cordoned the node or set the CNPG maintenance window, the orchestrator
 releases the node before it stops: it uncordons it (unless the node was
 already cordoned before the upgrade, which is left as the operator set
-it) and clears the window. If that release fails too, the node is left
+it) and clears the window. While the API server does not answer, it tries
+both again, for up to one minute together, and only as long as the run
+holds the upgrade Lease: after that the node may be another drive's
+(#7249). If that release fails too, the node is left
 held and needs a manual release. The run's `cluster-upgrade-failed`
 alert then carries category `release_failed` instead of the step's own
 category, its message says "Still held after the failed release:"

@@ -467,6 +467,20 @@ def _patient_throttle_redis() -> Iterator[None]:
         yield
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _patient_refusal_audit() -> Iterator[None]:
+    """A refused agent credential is answered after 1 s even when its audit row
+    is still being written. The app writes it in a session of its own; here
+    every session is the test's, so on a loaded CI runner the test then used
+    the session while the row was being committed. A test that sets the wait
+    itself still does."""
+    from app.core import denial_audit
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(denial_audit, "AGENT_REFUSAL_WRITE_WAIT_S", 60.0)
+        yield
+
+
 @pytest.fixture
 def stepup_budget(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     """Stand in for the Redis-backed step-up budget; holds the counted

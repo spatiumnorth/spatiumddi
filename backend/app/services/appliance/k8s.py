@@ -182,7 +182,9 @@ def _request(
             # Caller owns the conn — return both so they can close.
             return resp.status, resp
         return resp.status, resp.read()
-    except (OSError, TimeoutError, ssl.SSLError) as exc:
+    except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException) as exc:
+        # HTTPException: the answer broke off, as when the API server ends in the
+        # middle of it (#7151). Unlike a refused connection it is no OSError.
         raise KubeapiUnavailableError(f"kubeapi {method} {path}: {exc}") from exc
     finally:
         if not stream:
@@ -1046,13 +1048,14 @@ def list_pods_on_node(node_name: str) -> list[dict[str, Any]]:
     path = f"/api/v1/pods?fieldSelector=spec.nodeName%3D{quote(node_name)}"
     status, body = _request("GET", path)
     if status != 200:
+        # The words by which ``kubeapi_retry`` tells what to ask again (#7151).
         raise KubeapiUnavailableError(
-            f"list pods-on-node {node_name} returned {status}: {body[:200]!r}"
+            f"kubeapi status {status}: pods on node {node_name}: {body[:200]!r}"
         )
     try:
         data = json.loads(body)
     except (json.JSONDecodeError, ValueError) as exc:
-        raise KubeapiUnavailableError(f"list pods-on-node bad json: {exc}") from exc
+        raise KubeapiUnavailableError(f"kubeapi pods on node {node_name} bad json: {exc}") from exc
     return data.get("items") or []
 
 

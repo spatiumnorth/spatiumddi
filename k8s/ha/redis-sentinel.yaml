@@ -132,6 +132,11 @@ data:
     # try, on a slow machine for instance, waits until 10 s after it: with the values of the chart
     # from 25 to 55 s after the loss. One that is back before that starts as the master at once.
     #
+    # But a sentinel that stood still for more than two seconds, on a busy machine for instance, does
+    # nothing for the next 30 s (it calls that TILT). Then they choose, if they have not found this
+    # pod again by then (#7153). They need up to 20 s for that. So when one of them has 20 s of it left
+    # or less, this pod waits until 5 s after the end. With more left it starts as the master at once.
+    #
     # In two more cases this pod waits, with its Redis down. In every other one it starts as
     # it did before them: at the same time, with the same redis.conf and sentinel.conf.
     #
@@ -175,6 +180,17 @@ data:
     # with its password. They take it for gone, promote another one now, and cannot tell this one to
     # follow it: two masters for good. So right before it starts, this pod gives the password to
     # every sentinel that still has none.
+    #
+    # When the password is changed or taken away, the others still have the old one, and refuse
+    # this pod whatever it asks (#7123). A copy stood still then until the master had restarted as
+    # well, and what was written meanwhile was lost. Nobody but the pods knows the old password any
+    # more: Redis on this volume has it in its file. So when this pod gets another one, or none, it
+    # logs in with the old one where that is wanted, and has the new one let in beside it (or
+    # everybody, when there is none any more), before it asks anything. And right before it starts,
+    # it has the others use the new one too. They write both down, because a container can start again
+    # before its pod does, and forget the old one at their own restart: their files are written anew
+    # then. When one of them does not let this pod in all the same, or does not answer, the others go
+    # on with what they use, and this pod starts as it did before.
     set -eu
 
     TMPL_DIR="${TMPL_DIR:-/tmpl}"
@@ -222,21 +238,37 @@ data:
         done
     }
 
-    # One peer sentinel's answer, as "<config epoch> <master address> <seconds since the
-    # master last answered it> <copies it knows> <its flags for the master>", or nothing.
+    # The master that this peer's sentinel names.
+    named_by() {
+        $T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name "$REDIS_MASTER_SET" \
+            2>/dev/null | head -n 1 || true
+    }
+
+    # One peer sentinel's answer, as "<config epoch> <master address> <seconds since the master
+    # last answered it> <copies it knows> <its flags for the master> <the peer>", or nothing. That
+    # is more than one question, and a sentinel can go over to a new master between two of them. It
+    # gave the old address with the new epoch then, and that counted as much as the answer of one
+    # that names the new master (#7153). So the address is asked for once more at the end. When it
+    # is another one by then, it is all asked again, three times at most.
     ask() {
-        host="$($T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name \
-            "$REDIS_MASTER_SET" 2>/dev/null | head -n 1 || true)"
-        case "$host" in
-            "" | *[!A-Za-z0-9.:-]*) return 0 ;;
-        esac
-        { $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" 2>/dev/null || true; } |
-            awk -v host="$host" '
-                { is[name] = $0; name = $0 }
-                END {
-                    heard = int(is["last-ok-ping-reply"] / 1000)
-                    print is["config-epoch"] + 0, host, heard, is["num-slaves"] + 0, is["flags"]
-                }'
+        for _ in 1 2 3; do
+            host="$(named_by "$1")"
+            case "$host" in
+                "" | *[!A-Za-z0-9.:-]*) return 0 ;;
+            esac
+            line="$({ $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" \
+                2>/dev/null || true; } | awk -v host="$host" -v peer="$1" '
+                    { is[name] = $0; name = $0 }
+                    END {
+                        if (is["config-epoch"] == "") exit
+                        heard = int(is["last-ok-ping-reply"] / 1000)
+                        print is["config-epoch"], host, heard, is["num-slaves"] + 0, is["flags"], peer
+                    }')"
+            if [ -n "$line" ] && [ "$(named_by "$1")" = "$host" ]; then
+                echo "$line"
+                return 0
+            fi
+        done
     }
 
     # What the peers answer, the highest config epoch first. Its master is the one
@@ -249,12 +281,29 @@ data:
 
     # This pod is the master: are the sentinels about to promote another one? They are when
     # most of the set names this pod, knows a copy, and lost it at least $1 and less than $2
-    # seconds ago.
+    # seconds ago. A peer that gives this pod no answer may be one of them (#7153). So when it is
+    # those that would make the difference, one that says so is asked whether it reaches enough
+    # others to promote a copy. When they are gone it does not, and this pod does not wait.
     about_to_promote() {
-        n="$(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" '
-            $2 == me && $3 >= from && $3 < to && $4 > 0 { n++ }
-            END { print n + 0 }')"
-        [ "$n" -gt $((REPLICAS / 2)) ]
+        # How many say so, how many say nothing, and one of those that say so.
+        # shellcheck disable=SC2046 # three words
+        set -- $(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" -v all="$REPLICAS" '
+            NF { said++ }
+            $2 == me && $3 >= from && $3 < to && $4 > 0 { n++; peer = $NF }
+            END { print n + 0, all - 1 - said, peer }')
+        if [ "$1" -gt $((REPLICAS / 2)) ]; then return 0; fi
+        if [ "$1" = 0 ] || [ $(($1 + $2)) -le $((REPLICAS / 2)) ]; then return 1; fi
+        $T redis-cli -h "$3" -p 26379 SENTINEL CKQUORUM "$REDIS_MASTER_SET" 2>/dev/null | grep -q '^OK '
+    }
+
+    # In how many seconds can enough of the others choose a master? One that stood still says since
+    # when it does nothing. 0 when they can now. Nothing when too few of them answer, or when their
+    # Redis does not say it.
+    choose_again_in() {
+        for peer in $(peers); do
+            { $T redis-cli -h "$peer" -p 26379 INFO sentinel 2>/dev/null || true; } |
+                awk -F '[:\r]' '$1 == "sentinel_tilt_since_seconds" { print ($2 < 0 ? 0 : 30 - $2) }'
+        done | sort -n | sed -n "$((REPLICAS / 2 + 1))p"
     }
 
     # Does this pod's own volume hold data? Redis loads the files that its AOF
@@ -353,6 +402,49 @@ data:
         esac
     )
 
+    # The password that Redis on this volume had until now, if this pod gets another one or none
+    # (#7123). It stands there as this script wrote it, or in quotes when Redis wrote its file again.
+    # redis-cli reads both.
+    WAS="$(sed -n 's/^requirepass //p' "$DATA_DIR/redis.conf" 2>/dev/null | head -n 1 || true)"
+    case "$WAS" in
+        "${REDIS_PASSWORD:-}" | "\"$(printf '%s' "${REDIS_PASSWORD:-}" | sed 's/[\\"]/\\&/g')\"") WAS="" ;;
+    esac
+
+    # Let this pod in at the Redis or the sentinel ($2, its port) of another one, if that wants the
+    # old password. The first call asks just that. A Redis without a password refuses a password
+    # alone, and one more there would shut everybody else out. Both go over stdin, not in argv.
+    let_in() {
+        said="$(printf 'AUTH %s\n' "$WAS" | $T redis-cli -h "$1" -p "$2" 2>/dev/null || true)"
+        [ "$said" = OK ] || return 0
+        printf 'AUTH %s\nACL SETUSER default %s\n' "$WAS" "${REDIS_PASSWORD:+>}${REDIS_PASSWORD:-nopass}" |
+            $T redis-cli -h "$1" -p "$2" > /dev/null 2>&1 || true
+        echo "$1 $2"
+    }
+
+    # Do the Redis and the sentinel of every other pod let this one in? The names of those that do not.
+    who_shuts_out() {
+        for peer in $(peers); do
+            for port in 6379 26379; do
+                [ "$($T redis-cli -h "$peer" -p "$port" PING 2>/dev/null || true)" = PONG ] ||
+                    echo "${peer%%.*}" &
+            done
+        done
+        wait
+    }
+
+    # Give the new password, or none, to a setting of another pod's Redis or sentinel ($2, its port).
+    hand_over() {
+        to="$1"; port="$2"; shift 2
+        printf '%s' "${REDIS_PASSWORD:-}" |
+            $T redis-cli -h "$to" -p "$port" -x "$@" > /dev/null 2>&1 || true
+    }
+
+    LET_IN=""
+    if [ -n "$WAS" ]; then
+        LET_IN="$(for peer in $(peers); do let_in "$peer" 6379 & let_in "$peer" 26379 & done; wait)"
+        if [ -n "$LET_IN" ]; then say "the password has changed, and the others let this pod in now"; fi
+    fi
+
     MASTER=""
     HOW="a single replica"
     SILENT=no # does this pod start without an answer from the master?
@@ -363,6 +455,7 @@ data:
         seen="$begun"  # when another copy last had data
         asked="$begun"
         told=0
+        still=0 # until when this pod waits for a sentinel that stood still
         # How long the master is away before a sentinel takes it for gone.
         down_after="$(awk '$2 == "down-after-milliseconds" { ms = $4 } END { print int(ms / 1000) }' \
             "$TMPL_DIR/sentinel.conf.tmpl")"
@@ -385,11 +478,23 @@ data:
                     continue
                 fi
                 # It failed, and the next one is near.
-                if about_to_promote $((again - 20)) $((again + 10)); then
+                if [ "$still" = 0 ] && about_to_promote $((again - 20)) $((again + 10)); then
                     if [ "$told" = 0 ]; then
                         told="$now"
                         say "waits up to 30 s: the sentinels are about to choose another master"
                     fi
+                    sleep 1
+                    continue
+                fi
+                # They have not tried yet, because one of them does nothing just now. That is over soon.
+                if [ "$still" = 0 ] && about_to_promote 0 86400; then
+                    left="$(choose_again_in)"
+                    if [ "${left:-0}" -gt 0 ] && [ "$left" -le 20 ]; then
+                        still=$((now + left + 5))
+                        say "waits up to $((left + 5)) s: a sentinel stood still, and they can choose after that"
+                    fi
+                fi
+                if [ "$now" -lt "$still" ]; then
                     sleep 1
                     continue
                 fi
@@ -458,6 +563,27 @@ data:
             tell_the_password "$peer" &
         done
         wait
+    fi
+
+    # (#7123) And now the others use the new password too: a copy at the master, a sentinel everywhere.
+    # Not while one of them shuts this pod out: a sentinel with the new one would take it for gone.
+    if [ -n "$LET_IN" ]; then
+        SHUT="$(who_shuts_out | sort -u | tr '\n' ' ')"
+        if [ -z "$SHUT" ]; then
+            echo "$LET_IN" | while read -r peer port; do
+                if [ "$port" = 6379 ]; then
+                    hand_over "$peer" 6379 CONFIG SET masterauth
+                    # A sentinel writes its file by itself.
+                    $T redis-cli -h "$peer" -p 6379 CONFIG REWRITE > /dev/null 2>&1 < /dev/null || true
+                else
+                    hand_over "$peer" 26379 SENTINEL CONFIG SET sentinel-pass
+                    hand_over "$peer" 26379 SENTINEL SET "$REDIS_MASTER_SET" auth-pass
+                fi
+            done
+            say "the others log in as this pod does from now on"
+        else
+            say "the others go on with the old password, for these do not let this pod in: ${SHUT}"
+        fi
     fi
 
     PW="${REDIS_PASSWORD:-}"
@@ -623,12 +749,12 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+          # No CPU limit, as in the chart: it held the sentinel for seconds (#7153).
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
-              cpu: 200m
               memory: 128Mi
       volumes:
         - name: config

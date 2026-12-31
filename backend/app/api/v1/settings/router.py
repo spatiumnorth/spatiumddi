@@ -4555,6 +4555,9 @@ async def update_audit_target(
         or (row.enabled and not was_enabled)
     ):
         forward_status.reset_row(row)
+    # Flush before the try, as create does: a taken name is the same 409, not
+    # the driver's text in the detail (#6979).
+    await db.flush()
     _audit_forward_target(db, current_user, "update", row, old_value=old_value)
     try:
         await db.commit()

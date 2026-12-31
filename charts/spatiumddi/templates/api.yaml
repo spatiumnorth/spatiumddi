@@ -27,9 +27,13 @@ spec:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
       {{- $agentKeys := include "spatiumddi.agentKeysChecksum" . }}
-      {{- if or $agentKeys .Values.api.podAnnotations }}
+      {{- $redisPassword := include "spatiumddi.redisPasswordChecksum" . }}
+      {{- if or $agentKeys $redisPassword .Values.api.podAnnotations }}
       annotations:
         {{- with $agentKeys }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with $redisPassword }}
         {{- . | nindent 8 }}
         {{- end }}
         {{- with .Values.api.podAnnotations }}

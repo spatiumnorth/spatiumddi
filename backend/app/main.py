@@ -202,7 +202,11 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         [{"action": "*", "resource_type": "*"}],
     ),
     "Viewer": (
-        "Read-only access to every resource.",
+        "Read-only access to every resource, apart from what takes a "
+        "superadmin whatever a role grants: among them users, sign-in "
+        "providers, webhooks, the Trash, backups, tenants, AI providers, "
+        "Platform Insights, diagnostics, the Windows cutover and the server "
+        "lists of the DNS and DHCP importers.",
         [{"action": "read", "resource_type": "*"}],
     ),
     "IPAM Editor": (
@@ -1291,11 +1295,14 @@ def create_app() -> FastAPI:
         # frontend the feature would silently degrade to the dead end it
         # fixes. ``X-Stepup-Required`` marks a 403 that wants the operator
         # step-up, so a dialog can prompt and resubmit (#1412).
+        # ``X-Provider-Copies-Kept`` is what a permanent delete says about
+        # zones left at a DNS provider (#7180).
         expose_headers=[
             "X-Total-Count",
             "X-Result-Truncated",
             "X-Adoption-Required",
             "X-Stepup-Required",
+            "X-Provider-Copies-Kept",
         ],
     )
 
@@ -1464,6 +1471,7 @@ def create_app() -> FastAPI:
     # Not captured to the diagnostics surface on purpose: the capture opens
     # a database session, and during the outage that is another 5 s connect
     # timeout in front of the 503. The warning line carries the route.
+    from kombu.exceptions import OperationalError as BrokerOperationalError  # noqa: PLC0415
     from sqlalchemy.exc import PendingRollbackError as SAPendingRollbackError  # noqa: PLC0415
     from sqlalchemy.exc import TimeoutError as SAPoolTimeoutError  # noqa: PLC0415
 
@@ -1500,6 +1508,7 @@ def create_app() -> FastAPI:
     @app.exception_handler(TimeoutError)
     @app.exception_handler(ConnectionError)
     @app.exception_handler(SAPoolTimeoutError)
+    @app.exception_handler(BrokerOperationalError)
     async def _dependency_unavailable(request: Request, exc: Exception) -> Response:
         return await _dependency_down_response(request, exc)
 

@@ -817,3 +817,43 @@ describe("the dialogs announce what happened (#3525)", () => {
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 });
+
+describe("a zone left at the DNS provider (#7180)", () => {
+  const note =
+    "cf-1: SpatiumDDI never created example.test. there, so nothing was deleted there.";
+
+  async function purge(headers: Record<string, string>) {
+    list.mockResolvedValue({
+      items: [{ ...entry(1), type: "dns_zone" as const }],
+      total: 1,
+    });
+    permanentDelete.mockResolvedValue({ status: 204, data: "", headers });
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TrashPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Delete"));
+    fireEvent.click(screen.getByText("Delete permanently"));
+  }
+
+  it("is named, and the dialog stays until it is closed", async () => {
+    await purge({ "x-provider-copies-kept": `${note} | cf-2: kept.` });
+    expect(await screen.findByText(note)).toBeTruthy();
+    expect(screen.getByText("cf-2: kept.")).toBeTruthy();
+    expect(screen.queryByText("Delete permanently")).toBeNull();
+    fireEvent.click(screen.getByText("Close"));
+    expect(screen.queryByText("Permanently delete?")).toBeNull();
+  });
+
+  it("closes as before when nothing was left", async () => {
+    await purge({});
+    await waitFor(() =>
+      expect(screen.queryByText("Permanently delete?")).toBeNull(),
+    );
+  });
+});

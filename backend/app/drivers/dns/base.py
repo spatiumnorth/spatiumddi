@@ -578,7 +578,8 @@ class DNSDriver(ABC):
                 await self.apply_record_change(server, change)
                 results.append(RecordChangeResult(ok=True, change=change))
             except Exception as exc:  # noqa: BLE001 — per-op isolation
-                results.append(RecordChangeResult(ok=False, change=change, error=str(exc)))
+                error = str(exc) or type(exc).__name__  # #7179
+                results.append(RecordChangeResult(ok=False, change=change, error=error))
         return results
 
     @abstractmethod

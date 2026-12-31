@@ -86,6 +86,9 @@ services:
       # minimal — see backend/Dockerfile.
       target: dev
     restart: unless-stopped
+    # #7072 — a health check that runs out of time leaves its program behind;
+    # the init as process 1 collects it, and forwards the stop signal.
+    init: true
     # #2944 — above the image's uvicorn --timeout-graceful-shutdown (20 s) so
     # lifespan shutdown runs before the kill; Docker's default is 10 s.
     stop_grace_period: 30s
@@ -162,6 +165,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    init: true  # collects timed-out health checks (#7072), as on api
     networks:
       - spatiumddi
     command: celery -A app.celery_app worker --loglevel=info --concurrency=4 --without-mingle --without-heartbeat --without-gossip -Q ipam,dns,dhcp,default,bundles
@@ -220,6 +224,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    init: true  # collects timed-out health checks (#7072), as on api
     networks:
       - spatiumddi
     command: celery -A app.celery_app beat --loglevel=info

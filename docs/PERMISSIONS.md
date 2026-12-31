@@ -467,6 +467,12 @@ confines a bound group, so turning it off never widens anyone's access.
 
 Built-in roles (`is_builtin=True`) can be cloned but not deleted.
 
+The Viewer's `read` on `*` does not reach what takes a superadmin whatever a
+role grants (#6801): among them users, sign-in providers, webhooks, the Trash,
+backups, tenants, AI providers, tools and usage, Platform Insights,
+diagnostics, the Windows cutover plans and the server lists of the DNS and DHCP
+importers.
+
 ### DNS and DHCP: data writes vs infrastructure (#1861)
 
 Until #1861 the DNS Editor and DHCP Editor descriptions promised "Full CRUD"

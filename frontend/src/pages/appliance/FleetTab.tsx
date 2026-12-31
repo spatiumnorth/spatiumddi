@@ -68,6 +68,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { ApprovalModal } from "./ApprovalModal";
 import { RebootUpgradeNotice } from "./RebootUpgradeNotice";
 import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
+import { UnreadableSecretsUpgradeNotice } from "@/components/layout/UnreadableSecretsBanner";
 import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
 import { useSessionState } from "@/lib/useSessionState";
@@ -6829,6 +6830,7 @@ function ApplianceOsUpgradeSection({
               />
             </div>
           )}
+          <UnreadableSecretsUpgradeNotice />
           <UpgradeDirectionNotice
             direction={direction}
             tag={tag}

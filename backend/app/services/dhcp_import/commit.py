@@ -912,7 +912,7 @@ def _overwrite_values(
     else:
         values["min_lease_time"] = parsed.min_lease_time
         values["max_lease_time"] = parsed.max_lease_time
-    if source == "kea":
+    if parsed.ddns_enabled is not None:
         values["ddns_enabled"] = parsed.ddns_enabled
     if parsed.relay_addresses:
         values["relay_addresses"] = list(parsed.relay_addresses)
@@ -1080,6 +1080,7 @@ async def _overwrite_settings_kept(
     also = [
         label
         for label, is_set in (
+            ("DDNS flag", existing.ddns_enabled and parsed.ddns_enabled is None),
             ("name", bool(existing.name) and not parsed.name),
             ("description", bool(existing.description) and not parsed.description),
             ("tags", bool(existing.tags)),
@@ -1917,7 +1918,7 @@ def _scope_kwargs(
         min_lease_time=parsed.min_lease_time,
         max_lease_time=parsed.max_lease_time,
         options=canonical_domain_options(parsed.options),
-        ddns_enabled=parsed.ddns_enabled,
+        ddns_enabled=bool(parsed.ddns_enabled),
         ddns_hostname_policy=parsed.ddns_hostname_policy or "client",
         relay_addresses=list(parsed.relay_addresses),
         import_source=source,

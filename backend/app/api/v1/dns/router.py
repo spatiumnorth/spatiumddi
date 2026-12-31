@@ -37,7 +37,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import InvalidRequestError
@@ -262,6 +262,7 @@ from app.services.dns.record_ops import (
     record_op_payload,
     refused_zone_changes,
     resolve_primary_server,
+    zone_create_in_trash_where,
     zone_not_on_server_message,
 )
 from app.services.dns.resolver_presets import (
@@ -8085,8 +8086,13 @@ async def get_server_pending_ops(
             )
         )
 
+    # The create of a zone in the Trash is listed with words of its own and
+    # counted nowhere (#7178).
+    in_trash = zone_create_in_trash_where()
     counts_res = await db.execute(
-        select(DNSRecordOp.state, func.count()).where(*op_filter).group_by(DNSRecordOp.state)
+        select(DNSRecordOp.state, func.count())
+        .where(*op_filter, not_(in_trash))
+        .group_by(DNSRecordOp.state)
     )
     counts: dict[str, int] = {row[0]: int(row[1]) for row in counts_res.all()}
 
@@ -8095,6 +8101,12 @@ async def get_server_pending_ops(
         .where(*op_filter)
         .order_by(DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc().nulls_last())
         .limit(limit)
+    )
+    rows = ops_res.scalars().all()
+    trashed = set(
+        await db.scalars(
+            select(DNSRecordOp.id).where(DNSRecordOp.id.in_([op.id for op in rows]), in_trash)
+        )
     )
     items = [
         PendingOpEntry(
@@ -8107,13 +8119,13 @@ async def get_server_pending_ops(
             record={k: v for k, v in (op.record or {}).items() if k != "managed"},
             target_serial=op.target_serial,
             attempts=op.attempts,
-            last_error=op.last_error,
+            last_error=agentless_held.IN_TRASH if op.id in trashed else op.last_error,
             created_at=op.created_at,
             applied_at=op.applied_at,
             next_attempt_at=op.next_attempt_at,
             superseded_by=op.superseded_by,
         )
-        for op in ops_res.scalars().all()
+        for op in rows
     ]
     return PendingOpsResponse(
         server_id=server.id,
@@ -10154,6 +10166,7 @@ async def move_zone_commit(
         # not SpatiumDDI's: neither adopted by the target nor deleted. Read
         # before the move drops the ops that say so.
         never_made = await agentless_held.never_created_on(db, zone)
+        owed = await agentless_held.creates_owed(db, zone.id)
         plan = await commit_zone_move(
             db,
             zone,
@@ -10228,6 +10241,9 @@ async def move_zone_commit(
             group_id=source_group_id,
             skip_server_ids=shared.keep_ids | never_made,
         )
+        # A create still waiting at the group the zone left is never sent: the
+        # delete above drops it only for the servers it goes to (#7178).
+        await agentless_held.forget_zone_creates(db, zone, owed)
 
         db.add(
             AuditLog(
@@ -11206,6 +11222,10 @@ async def _push_zone_to_agentless_servers(
                 if s.id in never
             )
         reachable = [s for s in reachable if s.id not in never]
+    if op == "delete" and group_id is None:
+        # A server left out for its provider copy has nothing left to be given
+        # either (#7178).
+        await agentless_held.forget_zone_creates(db, zone, skip)
     if not reachable:
         return []
     targets = [s for s in reachable if agentless_held.held_reason(s) is None]
