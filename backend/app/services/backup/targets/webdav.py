@@ -36,6 +36,10 @@ Implementation notes:
   send a minimal request body with ``getlastmodified`` +
   ``getcontentlength`` + ``resourcetype`` properties, which
   every RFC 4918 implementation honours.
+* A redirect is not an answer (#6581). A sign-in proxy sends a
+  request it does not accept to a page that answers 200, so
+  :func:`_check_redirect` lets an upload, a delete or a listing
+  follow one only on the same server and to the same file.
 """
 
 from __future__ import annotations
@@ -90,8 +94,49 @@ _PROPFIND_BODY = b"""<?xml version="1.0" encoding="utf-8"?>
 _DAV_NS = "{DAV:}"
 
 
+#: What a person can do about a redirect that is not followed.
+_REDIRECT_ADVICE = (
+    "If that is a sign-in page, the server did not accept the user name and password "
+    "for WebDAV. If the collection has moved, put its new address into Collection URL."
+)
+
+
 def _ensure_trailing_slash(url: str) -> str:
     return url if url.endswith("/") else url + "/"
+
+
+async def _check_redirect(response: httpx.Response) -> None:
+    """httpx response hook: refuse a redirect that would make another
+    request out of an upload, a delete or a listing (#6581).
+
+    httpx follows a 302 or 303 with a GET, and a 301, 307 or 308 with the
+    same method and body, wherever they lead. The driver then took the last
+    answer, the 200 of a sign-in page for example, for the server's word on
+    the archive. So a redirect is followed only when the method is kept, on
+    the same server (or its https side), and for a write to the same file
+    name, which is what a moved collection and a server that sends http on to
+    https look like. A read may be served from elsewhere, as some servers do;
+    :meth:`WebDAVDestination.download` looks at what came.
+    """
+    request = response.request
+    if not response.has_redirect_location or request.method in ("GET", "HEAD"):
+        return
+    old, new = request.url, request.url.join(response.headers["location"])
+    if (
+        response.status_code in (301, 307, 308)
+        and new.host == old.host
+        and (
+            (new.scheme, new.port) == (old.scheme, old.port)
+            or (old.scheme, new.scheme) == ("http", "https")
+        )
+        # A listing is believed only as a 207, so any path will do for it.
+        and (request.method == "PROPFIND" or new.path.split("/")[-1] == old.path.split("/")[-1])
+    ):
+        return
+    raise BackupDestinationError(
+        f"WebDAV {request.method} was only redirected ({response.status_code}), to "
+        f"{safe_url(str(new))}, so it does not count as done. {_REDIRECT_ADVICE}"
+    )
 
 
 class WebDAVDestination(BackupDestination):
@@ -163,6 +208,7 @@ class WebDAVDestination(BackupDestination):
             timeout=_WEBDAV_TIMEOUT,
             verify=verify,
             follow_redirects=True,
+            event_hooks={"response": [_check_redirect]},
         )
 
     def _archive_url(self, config: dict[str, Any], filename: str) -> str:
@@ -315,6 +361,11 @@ class WebDAVDestination(BackupDestination):
                         out += chunk
                         if max_bytes is not None and len(out) > max_bytes:
                             raise ArchiveTooLargeError(name, max_bytes)
+                    if resp.history and not out.startswith(b"PK"):  # not a zip file
+                        raise BackupDestinationError(
+                            f"WebDAV GET of {name!r} was redirected to {safe_url(str(resp.url))}, "
+                            f"and what came from there is not an archive. {_REDIRECT_ADVICE}"
+                        )
                     return bytes(out)
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 raise BackupDestinationError(f"WebDAV GET failed: {describe_exc(exc)}") from exc
@@ -381,12 +432,18 @@ class WebDAVDestination(BackupDestination):
                             "fix permissions before scheduling"
                         ),
                     }
+            except BackupDestinationError as exc:  # a redirect, in words already
+                return {"ok": False, "error": str(exc)}
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
                 return {
                     "ok": False,
                     "error": f"webdav: {scrub_url(describe_exc(exc), probe_target)}",
                 }
-        return {
-            "ok": True,
-            "detail": f"wrote + verified + deleted probe at {safe_url(probe_target)}",
-        }
+        detail = f"wrote + verified + deleted probe at {safe_url(probe_target)}"
+        if put.history:
+            detail += (
+                f". The server sends this on to {safe_url(str(put.url)).rsplit('/', 1)[0]}: put that "
+                "address into Collection URL, because the password and each archive go to the old "
+                "one first, and a server may cut a large upload that it only redirects"
+            )
+        return {"ok": True, "detail": detail}
