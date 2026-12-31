@@ -48,7 +48,13 @@ from sqlalchemy.util import await_only
 
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
-from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
+from app.drivers.dns.base import (
+    RecordChange,
+    RecordChangeRefused,
+    RecordData,
+    RRsetData,
+    RRsetMember,
+)
 from app.models.audit import AuditLog
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
 from app.models.ipam import IPAddress, Subnet
@@ -271,7 +277,12 @@ def queued_after(
     return seq is not None and other_seq is not None and seq > other_seq
 
 
-async def _successors(db: AsyncSession, ops: Collection[DNSRecordOp]) -> dict[uuid.UUID, uuid.UUID]:
+async def _successors(
+    db: AsyncSession,
+    ops: Collection[DNSRecordOp],
+    *,
+    states: tuple[str, ...] = ("pending", "in_flight", "applied"),
+) -> dict[uuid.UUID, uuid.UUID]:
     """For each op, the newest op queued STRICTLY after it for the same server
     and RRset, if any (#1232). One query per server per key chunk.
 
@@ -280,7 +291,8 @@ async def _successors(db: AsyncSession, ops: Collection[DNSRecordOp]) -> dict[uu
     would put the old state back. Strictly after, by ``queued_after``: within
     one transaction that is the queue order (#1489), so a failed delete is
     superseded by the create queued after it instead of retrying and removing
-    the record again. A ``failed`` or ``superseded`` op is not a successor.
+    the record again. A ``failed`` or ``superseded`` op is not a successor
+    unless ``states`` says otherwise.
     """
     out: dict[uuid.UUID, uuid.UUID] = {}
     by_server: dict[uuid.UUID, list[tuple[DNSRecordOp, tuple[str, str, str]]]] = {}
@@ -309,7 +321,7 @@ async def _successors(db: AsyncSession, ops: Collection[DNSRecordOp]) -> dict[uu
                                 # ``>=``: an op of the earliest op's own
                                 # transaction can follow it (#1489).
                                 DNSRecordOp.created_at >= earliest,
-                                DNSRecordOp.state.in_(("pending", "in_flight", "applied")),
+                                DNSRecordOp.state.in_(states),
                             ),
                             keys[i : i + RRSET_KEY_CHUNK],
                         )
@@ -337,6 +349,36 @@ def supersede(op: DNSRecordOp, successor_id: uuid.UUID, now: datetime) -> None:
     op.superseded_by = successor_id
     op.next_attempt_at = None
     op.updated_at = now
+
+
+async def _supersede_overtaken(
+    db: AsyncSession,
+    ops: Collection[DNSRecordOp],
+    now: datetime,
+    *,
+    sent_together: Collection[uuid.UUID] = (),
+) -> set[uuid.UUID]:
+    """Supersede each of ``ops``, rows of a Windows server about to be sent,
+    that a newer op for its RRset has overtaken. Returns their ids.
+
+    The Windows driver writes the op's whole RRset, so sending an older op
+    after a newer one puts old values back over what was written since. That
+    holds when the newer one ``failed`` too: what it replaced is not what the
+    operator wants any more. A newer op in ``sent_together`` goes out in the
+    same call, after this one, and overtakes nothing. The apex NS is not
+    written as a set (only the named value is removed), so it is left alone.
+    """
+    ops = [
+        op for op in ops if not ((key := op_rrset_key(op)) is not None and key[1:] == ("@", "NS"))
+    ]
+    successors = await _successors(db, ops, states=("pending", "in_flight", "applied", "failed"))
+    overtaken: set[uuid.UUID] = set()
+    for op in ops:
+        successor = successors.get(op.id)
+        if successor is not None and successor not in sent_together:
+            supersede(op, successor, now)
+            overtaken.add(op.id)
+    return overtaken
 
 
 async def fail_attempts(
@@ -1026,6 +1068,7 @@ async def _dispatch_claimed(
             pairs.append((r.id, change))
 
     errors: dict[uuid.UUID, str | None] = {}
+    refused: set[uuid.UUID] = set()
     if pairs:
         # #1932 — a zone SpatiumDDI auto-created and has not yet confirmed at
         # the provider is created before its ops are sent, by whichever path
@@ -1052,6 +1095,8 @@ async def _dispatch_claimed(
                 results = await driver.apply_record_changes(server, [c for _i, c in pairs])
                 for (oid, _c), res in zip(pairs, results, strict=True):
                     errors[oid] = None if res.ok else (res.error or "unknown")[:500]
+                    if res.refused:
+                        refused.add(oid)
             else:
                 for oid, change in pairs:
                     try:
@@ -1067,6 +1112,8 @@ async def _dispatch_claimed(
                             error=str(exc),
                         )
                         errors[oid] = str(exc)[:500]
+                        if isinstance(exc, RecordChangeRefused):
+                            refused.add(oid)
         except Exception as exc:  # noqa: BLE001 — whole-batch wire/auth failure
             logger.warning(
                 "record_op_batch_failed",
@@ -1125,7 +1172,16 @@ async def _dispatch_claimed(
             else:
                 failures.append((row, error))
         if failures:
-            await fail_attempts(s, failures, now=now)
+            # A refusal is final: replayed after a later edit, the same change
+            # could be allowed and put the old value back.
+            for row, message in failures:
+                if row.id in refused:
+                    row.attempts += 1
+                    row.state = "failed"
+                    row.last_error = message
+                    row.next_attempt_at = None
+                    row.updated_at = now
+            await fail_attempts(s, [f for f in failures if f[0].id not in refused], now=now)
             # The request's own audit row was committed before the provider
             # was called, so a provider refusal gets its own (#1539) — the
             # failure is never visible only in a log line.
@@ -1655,6 +1711,13 @@ async def _dispatch_agentless_units(bind: Any, units: list[_AgentlessUnit]) -> N
                 # the sweep's to replay (or not) once the server is back.
                 continue
             rows = await _claim(s, [r.id for r in unit.op_rows], now=claimed_at)
+            if rows and server.driver == "windows_dns":
+                overtaken = await _supersede_overtaken(
+                    s, rows, claimed_at, sent_together={r.id for r in rows}
+                )
+                if overtaken:
+                    _mirror_outcomes(targets, {r.id: r for r in rows if r.id in overtaken})
+                    rows = [r for r in rows if r.id not in overtaken]
             await s.commit()
         if not rows:
             continue  # rolled back with a savepoint, or the sweep has it
@@ -2858,9 +2921,15 @@ async def apply_pending_agentless_ops(
     servers: dict[uuid.UUID, DNSServer] = {}
     for _op, server in due:
         servers[server.id] = server
+    overtaken = await _supersede_overtaken(
+        db, [op for op, server in due if server.driver == "windows_dns"], now
+    )
+    if overtaken:
+        due = [row for row in due if row[0].id not in overtaken]
+        await db.flush()
     claimed_at = datetime.now(UTC)
     claimed = await _claim(db, [op.id for op, _s in due], now=claimed_at) if due else []
-    if stale or claimed:
+    if stale or claimed or overtaken:
         await db.flush()
         await db.commit()
     if not claimed:
