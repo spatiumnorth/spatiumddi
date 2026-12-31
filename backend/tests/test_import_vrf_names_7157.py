@@ -17,16 +17,19 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
 from app.models.ipam import IPAddress, IPSpace, Subnet
+from app.models.ownership import Customer
+from app.models.tenant import Tenant
 from app.models.vrf import VRF
 from app.services.ai.operations import get_operation
 from app.services.netbox_import import commit as importer
 from app.services.netbox_import.canonical import (
     ImportedAddress,
+    ImportedCustomer,
     ImportedSpace,
     ImportedSubnet,
     ImportedVRF,
@@ -748,6 +751,21 @@ async def test_an_ip_space_linked_to_another_vrf_by_hand(
 
 
 @pytest.mark.asyncio
+async def test_an_ip_space_of_a_tenant_is_not_asked_about(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """The import does not use it, and says that already: its link does not matter."""
+    core, tenant = VRF(name="Core"), Tenant(name="ACME")
+    db_session.add_all([core, tenant])
+    await db_session.flush()
+    db_session.add(IPSpace(name="cust-a", vrf_id=core.id, tenant_id=tenant.id))
+    await db_session.commit()
+    nb.prefix(LAN, vrf=nb.vrf("cust-a", ACME))
+    [said] = (await _import(db_session, admin)).warnings
+    assert said.startswith("Tenant 'ACME' has an IP space named 'cust-a'.")
+
+
+@pytest.mark.asyncio
 async def test_two_vrfs_under_other_names_here_get_two_ip_spaces(
     db_session: AsyncSession, admin: User, nb: NetBoxServer
 ) -> None:
@@ -1131,6 +1149,53 @@ async def test_one_plan_committed_twice_at_once_is_one_import(
         "MGMT": ACME_HOSTS,
         f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
     }
+
+
+@pytest.mark.asyncio
+async def test_a_section_is_not_one_vrfs_so_it_is_imported_all_the_same(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """phpIPAM: only the VRF waits for the next preview, and the section's link with it."""
+    plan = ImportPreview(
+        source="phpipam",
+        vrfs=[ImportedVRF(name="MGMT", rd=UMBRELLA)],
+        spaces=[ImportedSpace(name="Umbrella", vrf_name="MGMT")],
+        subnets=[ImportedSubnet(network=LAN, space_name="Umbrella")],
+        addresses=[ImportedAddress(address="10.232.0.10", space_name="Umbrella", hostname="u10")],
+    )
+    other = ImportPreview(source="phpipam", vrfs=[ImportedVRF(name="MGMT", rd=ACME)])
+    _overtake(monkeypatch, "_find_vrf", admin, other)
+    done = await commit_import(
+        db_session, preview=plan, conflict_actions={}, space_strategy="per_section", actor=admin
+    )
+    assert [e.kind for e in done.entities if e.action_taken == "failed"] == ["vrf"]
+    assert await _hosts(db_session) == {"Umbrella": ["u10"]}
+    assert (await _links(db_session))["Umbrella"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_customer_that_is_gone_before_its_vrf_is_a_failure_and_no_endless_loop(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The database refuses the VRF, and no other one has its name."""
+    real = importer._find_vrf
+
+    async def gone(db: AsyncSession, name: str, rd: str | None) -> VRF | None:
+        async with _TestSessionLocal() as other:
+            await other.execute(delete(Customer))
+            await other.commit()
+        return await real(db, name, rd)
+
+    monkeypatch.setattr(importer, "_find_vrf", gone)
+    plan = ImportPreview(
+        source="netbox",
+        customers=[ImportedCustomer(name="ACME")],
+        vrfs=[ImportedVRF(name="MGMT", rd=ACME, customer_name="ACME")],
+    )
+    done = await commit_import(db_session, preview=plan, conflict_actions={}, actor=admin)
+    failed = [(e.kind, e.error or "") for e in done.entities if e.action_taken == "failed"]
+    assert [kind for kind, _ in failed] == ["vrf"]
+    assert "customer" in failed[0][1]
 
 
 @pytest.mark.asyncio
