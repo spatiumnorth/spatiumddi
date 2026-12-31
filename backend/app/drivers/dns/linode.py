@@ -279,13 +279,16 @@ class LinodeDNSDriver(RowDNSDriverBase):
 
     def _row_record(self, row: dict[str, Any], zone_fqdn: str) -> RecordData:
         raw_ttl = row.get("ttl_sec")
-        is_srv = str(row["type"]).upper() == "SRV"
+        rtype = str(row["type"]).upper()
+        is_srv = rtype == "SRV"
         return RecordData(
             name=self._relativize(row.get("name") or "", zone_fqdn),
             record_type=row["type"],
             value=self._read_value(row),
             ttl=None if raw_ttl in (None, _TTL_DEFAULT) else raw_ttl,
-            priority=row.get("priority"),
+            # Linode has a ``priority`` on every row, 0 where it means nothing
+            # (#7117).
+            priority=row.get("priority") if rtype in ("MX", "SRV") else None,
             # SRV weight/port are their own Linode fields (#1526); other
             # types don't carry them.
             weight=row.get("weight") if is_srv else None,

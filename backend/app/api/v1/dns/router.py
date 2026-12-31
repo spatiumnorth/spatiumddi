@@ -10,7 +10,7 @@ import re
 import uuid
 import zipfile
 import zlib
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -2748,6 +2748,29 @@ def _normalize_record_struct_fields(
             detail=f"{rtype} records do not take {', '.join(extra)}",
         )
     return None, None, None
+
+
+def _drop_stray_struct_fields(
+    record_type: str,
+    priority: int | None,
+    weight: int | None,
+    port: int | None,
+    named: Collection[str],
+) -> tuple[int | None, int | None, int | None]:
+    """An edit's priority / weight / port without the stored numbers the type
+    does not take, unless the edit names them (#7117).
+
+    A row imported before the fix can hold one (Linode sends ``priority: 0``
+    for every record); refusing it would refuse a change of the value or TTL.
+    """
+    takes = {"MX": ("priority",), "SRV": ("priority", "weight", "port")}.get(
+        record_type.upper(), ()
+    )
+
+    def keep(field: str, value: int | None) -> int | None:
+        return value if field in takes or field in named else None
+
+    return keep("priority", priority), keep("weight", weight), keep("port", port)
 
 
 def _validate_soa_field(v: str | None, field: str | None = None) -> str:
@@ -12360,7 +12383,10 @@ async def update_record(
     # update, so this checks the final priority/weight/port against the row's
     # type and normalizes, e.g. defaulting MX priority to 10).
     record.priority, record.weight, record.port = _normalize_record_struct_fields(
-        record.record_type, record.priority, record.weight, record.port
+        record.record_type,
+        *_drop_stray_struct_fields(
+            record.record_type, record.priority, record.weight, record.port, changes
+        ),
     )
     # Only validate the value when it's actually being changed (issue #597
     # review): re-validating the merged value on an unrelated edit (e.g. TTL
@@ -12772,12 +12798,21 @@ async def _validate_scheduled_update(
         payload.get("weight", stored.weight),
         payload.get("port", stored.port),
     )
-    if {"priority", "weight", "port"} & set(payload):
+    if set(payload) - {"icon"}:
         # #5762 — the same per-type check the immediate edit runs, on the
-        # merged fields. Only when one is named, so an unrelated change does
-        # not re-judge a row that predates the rule. The payload stays as sent.
+        # merged fields, so what it will refuse is refused now and not when
+        # the change is due. A number that only echoes the stored one is not
+        # a change, as there (#7117). The payload stays as sent.
+        named = {
+            k
+            for k in ("priority", "weight", "port")
+            if k in payload and payload[k] != getattr(record, k)
+        }
         _normalize_record_struct_fields(
-            record.record_type, merged.priority, merged.weight, merged.port
+            record.record_type,
+            *_drop_stray_struct_fields(
+                record.record_type, merged.priority, merged.weight, merged.port, named
+            ),
         )
     if "value" in payload:
         _validate_address_record_value(
