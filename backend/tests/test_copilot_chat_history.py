@@ -305,6 +305,11 @@ _NONE, _SILENCE = "no result", "(no answer)"
 _YES_NO, _SHALL_I = "ask_yes_no", "Shall I list the addresses that look unused?"
 
 
+def _asks(question: str) -> str:
+    """The part of ``ask_yes_no``'s answer that counts here."""
+    return json.dumps({"kind": "yes_no_question", "question": question})
+
+
 @pytest.mark.parametrize(
     ("rows", "sent"),
     [
@@ -410,6 +415,29 @@ _YES_NO, _SHALL_I = "ask_yes_no", "Shall I list the addresses that look unused?"
             ["a", "1", _NONE, _SILENCE, "b"],
             id="stopped-before-the-yes-or-no-question",
         ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _calls("1", tool=_YES_NO),
+                _result("1", _asks(_SHALL_I), tool=_YES_NO),
+                _says("user", "Yes"),
+                _says("user", "b"),
+            ],
+            ["a", "1", _asks(_SHALL_I), _SHALL_I, "Yes", _SILENCE, "b"],
+            id="a-yes-that-got-an-error",
+        ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _calls("1", "2", "3", tool=_YES_NO),
+                _result("1", _asks(" "), tool=_YES_NO),
+                _result("2", "what?", tool=_YES_NO),
+                _result("3", "[]", tool=_YES_NO),
+                _says("user", "b"),
+            ],
+            ["a", "1 2 3", _asks(" "), "what?", "[]", _SILENCE, "b"],
+            id="a-yes-or-no-question-that-says-nothing",
+        ),
     ],
 )
 async def test_a_broken_chat_is_sent_in_order(
@@ -496,9 +524,11 @@ async def test_a_long_answer_to_a_yes_keeps_the_question(
     what it answers, and not the whole chain of them."""
     rows = [_says("user", "clean up")]
     for n in range(before):
-        asked = json.dumps({"kind": "yes_no_question", "question": f"Subnet {n}?"})
-        rows += [_calls("1", tool=_YES_NO), _result("1", asked, tool=_YES_NO)]
-        rows.append(_says("user", f"Yes to {n}"))
+        rows += [
+            _calls("1", tool=_YES_NO),
+            _result("1", _asks(f"Subnet {n}?"), tool=_YES_NO),
+            _says("user", f"Yes to {n}"),
+        ]
     await _store(chat, [*rows, *_question("", rounds=5, calls=10)[1:]])
     orchestrator, session = chat
 
