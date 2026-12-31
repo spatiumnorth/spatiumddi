@@ -157,8 +157,11 @@ async def reconcile_firewall(db: AsyncSession, fw: FortinetFirewall) -> MirrorSu
         db, FORTINET_OWNER, fw.id, fw.ipam_space_id, [_to_address(ls) for ls in leases], summary
     )
 
+    left_out = summary.left_out_text()
+    if left_out:
+        summary.warnings.append(left_out)
     fw.last_synced_at = datetime.now(UTC)
-    fw.last_sync_error = None
+    fw.last_sync_error = left_out
     fw.sw_version = info.version
     fw.model = info.model
     fw.object_count = summary.object_count

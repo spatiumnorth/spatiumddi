@@ -228,7 +228,8 @@ class FirewallObject(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Index("ix_firewall_object_panos_firewall_id", "panos_firewall_id"),
         Index("ix_firewall_object_fortinet_firewall_id", "fortinet_firewall_id"),
         Index("ix_firewall_object_meraki_org_id", "meraki_org_id"),
-        Index("ix_firewall_object_value", "value"),
+        # None on ``value``: a group's member list is longer than an index row
+        # may be, and the sync that brought it failed (#6998).
     )
 
     # ── Owner (exactly one non-NULL, per the CHECK above) ────────────

@@ -190,8 +190,11 @@ async def reconcile_org(db: AsyncSession, org: MerakiOrg) -> MirrorSummary:
     )
     await apply_addresses(db, MERAKI_OWNER, org.id, org.ipam_space_id, addresses, summary)
 
+    left_out = summary.left_out_text()
+    if left_out:
+        summary.warnings.append(left_out)
     org.last_synced_at = datetime.now(UTC)
-    org.last_sync_error = None
+    org.last_sync_error = left_out
     org.network_count = network_count
     org.object_count = summary.object_count
 

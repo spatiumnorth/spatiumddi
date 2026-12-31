@@ -641,6 +641,8 @@ The admin page at `/paloalto` collects the connection + scope. Provide either a 
 
 The address-object / NAT / interface-subnet / DHCP-lease mirror is identical across every firewall vendor — only the *owner* (which provenance FK carries the vendor id) differs. `backend/app/services/firewall_mirror.py` holds that logic once, parameterized by a `FirewallOwner` (`paloalto` / `fortinet` / `meraki`). Each vendor reconciler fetches from its own client, maps the wire shapes into neutral `MirrorObject` / `MirrorNat` / `MirrorSubnet` / `MirrorAddress` dataclasses, and calls `apply_objects` / `apply_nat` / `apply_subnets` / `apply_addresses`. The #605 PAN-OS reconciler was migrated onto this engine (its test suite pins the behaviour). The `firewall_endpoint_object` store carries all three vendors via mutually-exclusive owner FKs with a `num_nonnulls(...) = 1` CHECK, and `INTEGRATION_OWNERSHIP_FKS` centralises the sibling-ownership guard set so no mirror claims another vendor's rows.
 
+**One entry does not end the sync** (#6998). The member list of a group is stored whole, however many members it has. An object or a NAT rule that the database cannot store (a name of more than 255 characters, 128 for a NAT rule, or a character it does not take) is left out alone: the rest of the sync goes through, and the row of the firewall names the entry and the reason under **Last sync** until it is corrected on the firewall. An object that was mirrored before keeps its last good value meanwhile. A device's own name in a DHCP lease only loses such a character.
+
 ---
 
 ## Fortinet FortiGate (#606)
