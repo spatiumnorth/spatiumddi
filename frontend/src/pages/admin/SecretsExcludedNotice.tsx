@@ -26,8 +26,9 @@ export function SecretsExcludedNotice({
             the restore replaces this install&rsquo;s own users with them, so
             you will be signed out and no account will work until a password is
             reset by hand outside the console (the recovery command in the
-            troubleshooting guide, run inside the api container or pod). The pre-restore safety dump cannot be rolled
-            back from the console either.
+            troubleshooting guide, run inside the api container or pod). The
+            pre-restore safety dump cannot be rolled back from the console
+            either.
           </div>
           <label className="flex items-start gap-2">
             <input
