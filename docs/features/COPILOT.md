@@ -64,6 +64,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 
 - **Per-turn dedup loop guard** — if the model emits the exact same tool call twice in a turn (a known failure mode of smaller open-weight models), the orchestrator skips re-execution and feeds back a synthetic warning telling the model the result is already in context
 - **Tool-not-found auto-correction** — when the model hallucinates a tool name, the error response includes the full list of real tool names + a hint, so the next iteration self-corrects rather than giving up
+- **Long chats** — the model is sent the newest 40 messages of a chat, from the beginning of the question that the oldest of them belongs to. A tool call and its result are never cut apart; what was said before is not sent
 - **Scope rules in the system prompt** — Copilot is explicitly *not* a general-purpose coding assistant; refuses code-generation requests outside narrow platform-config contexts
 - **Audit everything** — every tool call, every Apply, every chat turn writes through to the append-only audit log
 

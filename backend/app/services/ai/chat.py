@@ -73,8 +73,9 @@ logger = structlog.get_logger(__name__)
 MAX_TOOL_ROUNDS: int = 5
 
 # Hard cap on total chat history length sent to the model. Beyond
-# this we drop oldest messages (preserving the system message). Stops
-# token cost from running away on long sessions.
+# this we drop the oldest questions, each with all that belongs to it
+# (preserving the system message). Stops token cost from running away
+# on long sessions.
 MAX_HISTORY_MESSAGES: int = 40
 
 
@@ -757,11 +758,17 @@ class ChatOrchestrator:
                     tool_calls=tool_calls,
                 )
             )
-        # Hard cap — drop oldest non-system rows if too long.
+        # Hard cap — drop the oldest questions if too long. The vendors
+        # refuse the result of a tool without the call that asked for it,
+        # so go back from the cut to the question it falls into (#7003).
+        # On to the next one would leave nothing of a question that fills
+        # the cap by itself.
         if len(msgs) > MAX_HISTORY_MESSAGES:
             head = [m for m in msgs if m.role == "system"][:1]
-            tail = msgs[-(MAX_HISTORY_MESSAGES - len(head)) :]
-            msgs = head + [m for m in tail if m.role != "system"]
+            start = len(msgs) - (MAX_HISTORY_MESSAGES - len(head))
+            while start > 0 and msgs[start].role != "user":
+                start -= 1
+            msgs = head + [m for m in msgs[start:] if m.role != "system"]
         return msgs
 
     async def _enabled_tool_names(self, provider: AIProvider | None = None) -> set[str]:
