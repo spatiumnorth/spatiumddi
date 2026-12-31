@@ -20125,6 +20125,8 @@ export interface BGPHijackDetection {
 export interface BGPRefreshResult {
   asn_id: string;
   asn_number: number;
+  /** False: RIPEstat did not send the list of prefixes the ASN announces. */
+  announced_list_answered: boolean;
   prefixes_added: number;
   prefixes_evaluated: number;
   /** Of those, how many RIPEstat did not answer for; they keep their state. */

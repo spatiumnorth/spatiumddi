@@ -83,7 +83,7 @@ class BGPTrackedPrefix(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # ``roa`` | ``announced`` | ``both`` | ``manual``. Manual rows are
     # never auto-pruned; auto rows (roa / announced / both) are
     # reconciled against the live sources each pass, and stay while a
-    # detection is open on them.
+    # detection is open on them or an origin is allowed for them.
     source: Mapped[str] = mapped_column(
         String(16), nullable=False, default="roa", server_default=sa_text("'roa'")
     )

@@ -59,6 +59,7 @@ const tracked = (
 const result = (over: Partial<BGPRefreshResult>): BGPRefreshResult => ({
   asn_id: "asn-1",
   asn_number: 64500,
+  announced_list_answered: true,
   prefixes_added: 0,
   prefixes_evaluated: 3,
   prefixes_unanswered: 0,
@@ -112,6 +113,21 @@ describe("Check BGP now (#6993)", () => {
     check();
     await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
     expect(api.refreshBgp).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("the first check of an ASN (#6994)", () => {
+  it("does not say that it announces nothing when nobody answered", async () => {
+    show();
+    api.refreshBgp.mockResolvedValue(
+      result({ announced_list_answered: false, prefixes_evaluated: 0 }),
+    );
+    await screen.findByText(/No tracked prefixes/);
+    expect(screen.queryByRole("status")).toBeNull();
+    check();
+    expect((await screen.findByRole("status")).textContent).toBe(
+      "RIPEstat did not say which prefixes this ASN announces, so some may be missing below.",
+    );
   });
 });
 

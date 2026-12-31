@@ -99,7 +99,8 @@ async def _run_poll() -> dict[str, Any]:
             if not refresh_due_by_asn.get(asn_row.id, True):
                 continue
             try:
-                prefixes_added += await refresh_tracked_prefixes_for_asn(db, asn_row, now=now)
+                refresh = await refresh_tracked_prefixes_for_asn(db, asn_row, now=now)
+                prefixes_added += refresh.added
                 refreshed += 1
             except Exception as exc:  # noqa: BLE001 — one bad AS shouldn't poison the sweep
                 logger.warning(

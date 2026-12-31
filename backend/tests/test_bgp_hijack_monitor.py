@@ -540,7 +540,7 @@ async def test_poll_refresh_gated_by_cadence(
     calls = {"n": 0}
     real_refresh = poll_mod.refresh_tracked_prefixes_for_asn
 
-    async def _spy(db: AsyncSession, asn: ASN, *, now: datetime) -> int:
+    async def _spy(db: AsyncSession, asn: ASN, *, now: datetime) -> hm.TrackedRefresh:
         calls["n"] += 1
         return await real_refresh(db, asn, now=now)
 

@@ -1225,6 +1225,9 @@ async def allowlist_bgp_hijack_origin(
 class RefreshBgpResult(BaseModel):
     asn_id: uuid.UUID
     asn_number: int
+    # False: RIPEstat did not send the list of prefixes the AS announces, so
+    # none was removed and new ones may be missing (#6994).
+    announced_list_answered: bool
     prefixes_added: int
     prefixes_evaluated: int
     # Of those, how many RIPEstat did not answer for. They keep their state.
@@ -1256,7 +1259,7 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         raise HTTPException(status_code=400, detail="private ASN — no public routing presence")
 
     now = _dt.now(_UTC)
-    added = await refresh_tracked_prefixes_for_asn(db, asn, now=now)
+    refresh = await refresh_tracked_prefixes_for_asn(db, asn, now=now)
     await db.flush()
 
     rows = (
@@ -1291,7 +1294,8 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         resource_id=str(asn_id),
         resource_display=f"AS{asn.number}",
         new_value={
-            "prefixes_added": added,
+            "announced_list_answered": refresh.announced_answered,
+            "prefixes_added": refresh.added,
             "prefixes_evaluated": evaluated,
             "prefixes_unanswered": unanswered,
             "detections_opened": opened,
@@ -1302,7 +1306,8 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
     return RefreshBgpResult(
         asn_id=asn_id,
         asn_number=int(asn.number),
-        prefixes_added=added,
+        announced_list_answered=refresh.announced_answered,
+        prefixes_added=refresh.added,
         prefixes_evaluated=evaluated,
         prefixes_unanswered=unanswered,
         detections_opened=opened,

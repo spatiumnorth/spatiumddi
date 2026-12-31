@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
 from app.models.alerts import AlertEvent, AlertRule
-from app.models.asn import ASN
+from app.models.asn import ASN, ASNRpkiRoa
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
@@ -383,3 +383,97 @@ async def test_a_cached_answer_is_never_older_than_the_last_sighting() -> None:
     """An answer may come from the cache. One that closes a detection has to be
     newer than the last look that saw the announcement."""
     assert timedelta(seconds=cache.RIPESTAT_TTL_SECONDS) < hm.DEFAULT_DELIST_WINDOW
+
+
+# ── #6994: no answer changes nothing, and a person's word stays ───────
+
+PLAIN = "203.0.113.0/24"
+
+
+async def _allowed(ripe: RipeStat, clock: Clock, client: AsyncClient, db: AsyncSession) -> None:
+    """The second origin is a scrubbing provider: somebody allows him for ``P``.
+    ``OTHER`` and ``PLAIN`` are ours too, and only RIPEstat's list names them."""
+    await _hijacked(ripe, clock, OTHER, PLAIN)
+    detection = (await db.execute(select(BGPHijackDetection))).scalars().one()
+    url = f"/api/v1/asns/bgp/hijacks/{detection.id}/allowlist-origin"
+    assert (await client.post(url, headers=await _admin(db))).status_code == 200
+    ripe.routed(P, OURS)
+    await clock.later(6, times=3)
+    assert await clock.open() == []
+
+
+async def test_a_list_that_does_not_come_deletes_nothing(
+    ripe: RipeStat, clock: Clock, client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _allowed(ripe, clock, client, db_session)
+    # OTHER has a ROA as well, and a ROA for a third prefix arrives meanwhile.
+    third = "198.51.100.0/24"
+    for prefix in (OTHER, third):
+        db_session.add(
+            ASNRpkiRoa(
+                asn_id=clock.asn_id,
+                prefix=prefix,
+                max_length=25,
+                trust_anchor="ripe",
+                state="valid",
+            )
+        )
+    await db_session.commit()
+    before = {
+        OTHER: ("announced", []),
+        P: ("announced", [STRANGER]),
+        PLAIN: ("announced", []),
+    }
+
+    async def rows() -> dict[str, tuple[str, list[int]]]:
+        return {p: (r.source, r.allowed_origins) for p, r in (await clock.tracked()).items()}
+
+    assert await rows() == before
+    ripe.silent = {"announced-prefixes"}
+    await clock.later(6)
+    # What a ROA names is known without RIPEstat, so the third one is tracked.
+    assert await rows() == {**before, third: ("roa", [])}
+    headers = await _admin(db_session)
+    r = await client.post(f"/api/v1/asns/{clock.asn_id}/refresh-bgp", headers=headers)
+    assert (r.status_code, r.json()["announced_list_answered"]) == (200, False)
+    db_session.expire_all()
+    assert await rows() == {**before, third: ("roa", [])}
+
+    # He is back, and nobody calls him a hijacker; somebody else is caught.
+    ripe.silent = set()
+    ripe.routed(P, OURS, STRANGER, PROVIDER)
+    await clock.later(6)
+    assert await clock.open() == [(P, PROVIDER, hm.KIND_PREFIX_HIJACK)]
+    assert await rows() == {**before, OTHER: ("both", []), third: ("roa", [])}
+
+
+async def test_an_empty_list_is_an_answer(
+    ripe: RipeStat, clock: Clock, client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The AS announces nothing any more. What nobody decided anything for goes;
+    the prefix with an allowed origin stays, like one added by hand."""
+    await _allowed(ripe, clock, client, db_session)
+    ripe.announces(OURS)
+    await clock.later(6)
+    assert {p: r.allowed_origins for p, r in (await clock.tracked()).items()} == {P: [STRANGER]}
+    ripe.routed(P, STRANGER)
+    await clock.later(6)
+    assert await clock.open() == []
+    r = await client.post(
+        f"/api/v1/asns/{clock.asn_id}/refresh-bgp", headers=await _admin(db_session)
+    )
+    assert r.json()["announced_list_answered"] is True
+
+
+async def test_the_first_look_without_an_answer_says_so(
+    ripe: RipeStat, clock: Clock, client: AsyncClient, db_session: AsyncSession
+) -> None:
+    ripe.silent = {"*"}
+    ripe.announces(OURS, P)
+    headers = await _admin(db_session)
+    url = f"/api/v1/asns/{clock.asn_id}/refresh-bgp"
+    first = (await client.post(url, headers=headers)).json()
+    assert (first["prefixes_evaluated"], first["announced_list_answered"]) == (0, False)
+    ripe.silent = set()
+    second = (await client.post(url, headers=headers)).json()
+    assert (second["prefixes_added"], second["announced_list_answered"]) == (1, True)

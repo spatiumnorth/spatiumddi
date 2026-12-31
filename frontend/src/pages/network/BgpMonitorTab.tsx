@@ -134,6 +134,19 @@ export function BgpMonitorTab({
 
   const prefixes = prefixesQ.data ?? [];
   const hijacks = hijacksQ.data ?? [];
+  // What the last "Check BGP now" asked RIPEstat and got no answer to.
+  const checked = refreshM.data;
+  const unanswered: string[] = [];
+  if (checked && !checked.announced_list_answered) {
+    unanswered.push(
+      "RIPEstat did not say which prefixes this ASN announces, so some may be missing below.",
+    );
+  }
+  if (checked && checked.prefixes_unanswered > 0) {
+    unanswered.push(
+      `RIPEstat did not answer for ${checked.prefixes_unanswered} of ${countNoun(checked.prefixes_evaluated, "prefix", "prefixes")}. What is shown there is from the last check that was answered.`,
+    );
+  }
   // A refused Add is said inside Track a prefix while it is open (#5124);
   // once it is closed (Cancel, or Esc while the Add was in flight) the tab
   // says it, so the reason is never dropped.
@@ -179,15 +192,13 @@ export function BgpMonitorTab({
             Check BGP now
           </HeaderButton>
         </div>
-        {/* #6993 — a check without an answer is not a check. */}
-        {!!refreshM.data?.prefixes_unanswered && (
+        {/* #6993 / #6994 — a check without an answer is not a check. */}
+        {unanswered.length > 0 && (
           <div
             role="status"
             className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
           >
-            RIPEstat did not answer for {refreshM.data.prefixes_unanswered} of{" "}
-            {countNoun(refreshM.data.prefixes_evaluated, "prefix", "prefixes")}.
-            What is shown there is from the last check that was answered.
+            {unanswered.join(" ")}
           </div>
         )}
         <div className="rounded-lg border">

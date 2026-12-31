@@ -1567,7 +1567,10 @@ poll auto-populates them from each public ASN's **RPKI ROAs** + the
 **RIPEstat `announced-prefixes`** feed; operators can also add
 `source="manual"` rows (never auto-pruned). A prefix that neither
 source names any more is dropped, but not while a detection is open on
-it: a hijack can displace your own announcement. `expected_origin_asn`
+it: a hijack can displace your own announcement. One that somebody
+allowed an origin for stays until somebody stops tracking it. When
+RIPEstat does not answer, the set stays as it is; only an answered list
+(an empty one too) can take a prefix away (#6994). `expected_origin_asn`
 is denormalised from the AS number for a fast mismatch compare, and
 `allowed_origins` is the operator allowlist of *additional* legitimate
 origins (intentional multi-origin / anycast / DDoS-scrubbing).

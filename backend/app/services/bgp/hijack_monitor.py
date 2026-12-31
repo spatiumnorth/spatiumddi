@@ -32,7 +32,7 @@ from __future__ import annotations
 import ipaddress
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 import structlog
 from sqlalchemy import select
@@ -442,12 +442,20 @@ async def evaluate_tracked_prefix(
     }
 
 
+class TrackedRefresh(NamedTuple):
+    """What :func:`refresh_tracked_prefixes_for_asn` did."""
+
+    added: int
+    # False: RIPEstat did not say what the AS announces.
+    announced_answered: bool
+
+
 async def refresh_tracked_prefixes_for_asn(
     db: AsyncSession,
     asn: ASN,
     *,
     now: datetime,
-) -> int:
+) -> TrackedRefresh:
     """Reconcile the auto-managed tracked prefixes for one AS.
 
     Sources:
@@ -457,10 +465,12 @@ async def refresh_tracked_prefixes_for_asn(
 
     Manual rows (``source="manual"``) are never touched here. Auto rows
     that vanish from BOTH sources are removed, unless a detection is open
-    on them (#6993). ``expected_origin_asn`` is (re)stamped from
-    ``asn.number`` so a correction propagates.
+    on them (#6993) or somebody allowed an origin for them (#6994).
+    ``expected_origin_asn`` is (re)stamped from ``asn.number`` so a
+    correction propagates.
 
-    Returns the number of tracked-prefix rows added.
+    When the announced list does not come, that is not an empty list
+    (#6994): nothing is removed and no source is re-stamped.
     """
     from app.services.bgp import fetch_announced_prefixes  # noqa: PLC0415
 
@@ -478,7 +488,8 @@ async def refresh_tracked_prefixes_for_asn(
 
     announced_prefixes: set[str] = set()
     ann = await fetch_announced_prefixes(int(asn.number))
-    if ann.get("available"):
+    answered = bool(ann.get("available"))
+    if answered:
         for entry in ann.get("prefixes") or []:
             net = _parse_net(entry.get("prefix"))
             if net is not None:
@@ -547,14 +558,16 @@ async def refresh_tracked_prefixes_for_asn(
         else:
             # Re-stamp derived fields; never touch a manual row's source.
             row.expected_origin_asn = int(asn.number)
-            if row.source != "manual":
+            if row.source != "manual" and answered:
                 row.source = src
 
-    # Prune auto rows that disappeared from both sources.
+    # Prune auto rows that disappeared from both sources. An allowed origin
+    # is a person's word about the prefix, like a row added by hand: only a
+    # person takes it back.
     for prefix, row in existing_by_prefix.items():
-        if row.source == "manual" or prefix in hijacked:
+        if row.source == "manual" or row.allowed_origins or prefix in hijacked:
             continue
-        if prefix not in source_by_prefix:
+        if answered and prefix not in source_by_prefix:
             await db.delete(row)
 
     unlinked = [d for d in open_rows if d.tracked_prefix_id is None]
@@ -563,7 +576,7 @@ async def refresh_tracked_prefixes_for_asn(
         for d in unlinked:
             d.tracked_prefix_id = existing_by_prefix[str(d.tracked_prefix)].id
 
-    return added
+    return TrackedRefresh(added, answered)
 
 
 __all__ = [
