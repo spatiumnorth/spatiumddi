@@ -1503,10 +1503,14 @@ class SyncLoop:
             # roll back the apply (we already serve the new config). A zone
             # held back (#1403) is not serving the serial it was rendered
             # with, so it is left out and keeps the serial it last reported.
-            self._report_zone_state(bundle, skip=self._unconverged_zone_keys())
             # This bundle replaces the one applied at startup, and its report
             # covers the same question.
             self._boot_report_bundle = None
+            if not self._report_zone_state(bundle, skip=self._unconverged_zone_keys()):
+                # #7319 — sent again at the next polls. After a restore the control
+                # plane waits for this one, and PowerDNS has no other for a zone that
+                # does not change.
+                self._arm_boot_report(bundle)
 
             # DNSSEC (issue #49): BIND9 signs inline from the rendered
             # config, so after a structural reload we read each signed

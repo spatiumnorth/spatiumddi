@@ -62,6 +62,9 @@ async def test_every_server_serves_the_restored_records_at_a_later_serial(
 
     await site.restore(dump)
 
+    # The full write has every record of the zone, so nothing is queued beside it.
+    waiting = select(DNSRecordOp.op).where(DNSRecordOp.state == "pending")
+    assert (await site.db.scalars(waiting)).all() == []
     for agent, served, written in zip(agents, before, writes, strict=True):
         await agent.sync()
         assert agent.a_records("corp.example.") == ARCHIVED

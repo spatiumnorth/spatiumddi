@@ -10,12 +10,13 @@ records.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -163,6 +164,76 @@ async def test_its_clients_records_are_read_back_once_it_wrote_the_zone(site: Si
     await agent.sync()
     assert (await agent.ingest(ZONE, ("laptop", "192.0.2.50")))["added"] == 1
     assert await _names(site, zone) == {"laptop": "192.0.2.50"}
+
+
+@pytest.mark.parametrize("zone_id", [True, False], ids=["", "archive-from-before-zone_id"])
+async def test_powerdns_drops_our_names_from_a_zone_its_clients_write_to(
+    site: Site, zone_id: bool
+) -> None:
+    """Its agent cannot tell a name we gave it from one a client wrote. So in such a zone
+    it keeps what the bundle does not have, and the ones added since the backup stayed.
+    So did one that was in the trash then and is not now."""
+    group, agents = await site.group("powerdns", "powerdns")
+    zone = await site.dynamic_zone(group, ZONE)
+    www = await site.add(group, zone, "www", "192.0.2.1")
+    back = await site.add(group, zone, "back", "192.0.2.5")
+    for agent in agents:
+        await agent.sync()
+    in_the_trash = update(DNSRecord).where(DNSRecord.id == uuid.UUID(back))
+    await site.execute(in_the_trash.values(deleted_at=datetime.now(UTC)))
+    column = "ALTER TABLE dns_record_op {} COLUMN zone_id"
+    if not zone_id:
+        await site.execute(text(column.format("DROP")))
+    dump = await site.backup()
+    if not zone_id:
+        await site.execute(text(column.format("ADD") + " uuid"))
+    await site.execute(in_the_trash.values(deleted_at=None))
+    await site.change(group, zone, www, "192.0.2.99")
+    for value in ("192.0.2.3", "192.0.2.4"):
+        await site.add(group, zone, "new", value)
+    phone = {"name": "phone", "fqdn": f"phone.{ZONE}", "record_type": "A", "value": "192.0.2.51"}
+    site.db.add(DNSRecord(zone_id=zone, import_source="ddns_external", **phone))
+    await site.db.commit()
+    for agent in agents:
+        await agent.sync()
+        assert set(agent.a_records(ZONE)) == {"www", "new", "back"}
+        # What clients wrote: one it reported (the row above), one it has yet to report.
+        agent.zones[ZONE][("phone", "A")] = {"192.0.2.51"}
+        agent.zones[ZONE][("laptop", "A")] = {"192.0.2.50"}
+
+    await site.restore(dump)
+
+    if not zone_id:
+        await site.execute(text(column.format("ADD") + " uuid"))
+    for agent in agents:
+        await agent.sync()
+        assert agent.a_records(ZONE) == {
+            "www": "192.0.2.1",
+            "phone": "192.0.2.51",
+            "laptop": "192.0.2.50",
+        }
+
+
+async def test_a_name_on_its_way_out_is_not_taken_for_a_clients(site: Site) -> None:
+    """The agent reads the zone for its clients' records on its own time, so it can do so
+    after it wrote the restored zone and before it took the name out."""
+    group, (agent, other) = await site.group("powerdns", "powerdns")
+    zone = await site.dynamic_zone(group, ZONE)
+    await agent.sync()
+    dump = await site.backup()
+    await site.add(group, zone, "new", "192.0.2.3")
+    for server in (agent, other):
+        await server.sync()
+    await site.restore(dump)
+
+    body = await agent.poll()
+    assert body is not None
+    await agent.apply({**body, "pending_record_ops": []})
+    said = await agent.ingest(ZONE, ("new", "192.0.2.3"), ("laptop", "192.0.2.50"))
+    assert said["added"] == 1
+    assert await _names(site, zone) == {"laptop": "192.0.2.50"}
+    await other.sync()
+    assert "new" not in other.a_records(ZONE)
 
 
 async def test_a_server_that_was_off_does_not_wait_for_its_own_reports(site: Site) -> None:

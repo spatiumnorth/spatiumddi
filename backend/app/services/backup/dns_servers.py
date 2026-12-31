@@ -20,7 +20,9 @@ and :func:`replay_postlude`:
   know that one, it goes far past the one it knows: for a zone deleted since the
   backup, one whose clients write to it, and every zone of a restore on another install;
 * drops the changes still queued for those servers. The full write has every restored
-  record, and a queued op would put an older one on top of it;
+  record, and a queued op would put an older one on top of it. A PowerDNS server is
+  also told which names to take out of a zone that its clients write to: the full write
+  keeps every name there that the bundle does not have, as one may be a client's;
 * forgets the serials the servers reported, and notes for each agent server and zone
   the one it is awaited at (``DNSServerZoneState``). Until a server reports it, the
   console does not call the zone in sync, and nothing it still serves from before is
@@ -47,6 +49,7 @@ from sqlalchemy.pool import NullPool
 
 from app.db import task_connect_args
 from app.drivers.dns import AGENTLESS_DRIVERS
+from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.rrset import RRSET_OPS
 from app.services.dns.serial import SERIAL_MODULUS
 from app.services.dns.server_resync import RESYNC_EPOCH
@@ -112,6 +115,18 @@ BEGIN
                WHERE st.zone_id = z.id AND st.current_serial >= 0
           ) r ON true
          GROUP BY z.id;
+    CREATE TEMPORARY TABLE spatium_live_dns_rrset ON COMMIT DROP AS
+        SELECT DISTINCT ON (z.id, lower(r.name), r.record_type)
+               z.group_id, lower(rtrim(z.name, '.')) AS zone, lower(r.name) AS name,
+               r.record_type AS type,
+               jsonb_build_object('name', r.name, 'type', r.record_type, 'value', r.value,
+                   'priority', r.priority, 'weight', r.weight, 'port', r.port,
+                   'rrset', jsonb_build_object('members', '[]'::jsonb)) AS record
+          FROM public.dns_zone z JOIN public.dns_record r ON r.zone_id = z.id
+         WHERE z.dynamic_update_enabled AND z.deleted_at IS NULL AND r.deleted_at IS NULL
+           AND r.import_source IS DISTINCT FROM '{EXTERNAL_IMPORT_SOURCE}'
+           AND NOT (r.name = '@' AND r.record_type = 'NS')
+           AND z.group_id IN (SELECT group_id FROM public.dns_server WHERE driver = 'powerdns');
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING '{_MARKER}-failed: %', SQLERRM;
 END
@@ -216,14 +231,40 @@ $spatium$;
 """
 
 # Signing and unsigning stay: they say what the restored zone says. A key rollover is
-# done once, and it was asked for before the backup.
+# done once, and it was asked for before the backup. The new ops are queued by the
+# replay, so they ship with the first bundle of the restored rows, after its full write.
 _SETTLE_QUEUE = """
 DO $spatium$
 BEGIN
-    IF to_regclass('public.dns_record_op') IS NOT NULL THEN
-        DELETE FROM public.dns_record_op o USING public.dns_server s
-         WHERE s.id = o.server_id AND s.{has_agent}
-           AND o.state IN ('pending', 'in_flight') AND o.op IN {dropped};
+    IF to_regclass('public.dns_record_op') IS NULL THEN
+        RETURN;
+    END IF;
+    DELETE FROM public.dns_record_op o USING public.dns_server s
+     WHERE s.id = o.server_id AND s.{has_agent}
+       AND o.state IN ('pending', 'in_flight') AND o.op IN {dropped};
+    IF to_regclass('pg_temp.spatium_live_dns_rrset') IS NULL THEN
+        RETURN;
+    END IF;
+    CREATE TEMPORARY TABLE spatium_dns_removal ON COMMIT DROP AS
+        SELECT gen_random_uuid() AS id, s.id AS server_id, z.id AS zone_id,
+               z.name AS zone_name, l.record, z.last_serial
+          FROM pg_temp.spatium_live_dns_rrset l
+          JOIN public.dns_zone z
+            ON z.group_id = l.group_id AND lower(rtrim(z.name, '.')) = l.zone
+          JOIN public.dns_server s ON s.group_id = z.group_id AND s.driver = 'powerdns'
+         WHERE NOT EXISTS (
+             SELECT 1 FROM public.dns_record r
+              WHERE r.zone_id = z.id AND lower(r.name) = l.name AND r.record_type = l.type
+                AND to_jsonb(r) ->> 'deleted_at' IS NULL);
+    INSERT INTO public.dns_record_op
+           (id, server_id, zone_name, op, record, target_serial, state, attempts)
+        SELECT id, server_id, zone_name, 'delete', record, last_serial, 'pending', 0
+          FROM pg_temp.spatium_dns_removal;
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'dns_record_op'
+                  AND column_name = 'zone_id') THEN
+        UPDATE public.dns_record_op o SET zone_id = n.zone_id
+          FROM pg_temp.spatium_dns_removal n WHERE n.id = o.id;
     END IF;
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING '{marker}-failed: %', SQLERRM;
