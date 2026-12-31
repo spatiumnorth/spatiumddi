@@ -409,7 +409,8 @@ function HostRow({ host }: { host: NmapHostResult }) {
         className={cn(
           "flex w-full items-center gap-2 px-2 py-1.5 text-left text-xs",
           hasDetail && "cursor-pointer hover:bg-muted/30",
-          !hasDetail && "cursor-default",
+          // Off means there is nothing to unfold, not a refusal (#6809).
+          !hasDetail && "cursor-default disabled:opacity-100",
         )}
       >
         {hasDetail ? (

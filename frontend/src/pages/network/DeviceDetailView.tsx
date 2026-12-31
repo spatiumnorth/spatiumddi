@@ -46,7 +46,7 @@ import {
 } from "./_shared";
 import { DeviceFormModal } from "./DeviceFormModal";
 import { FormError } from "@/components/ui/form-error";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, RecordReadError } from "@/components/ui/list-read-error";
 import { nextRunLabel } from "@/lib/tls-cert-state";
 
 type Tab = "overview" | "interfaces" | "arp" | "fdb" | "neighbours";
@@ -68,6 +68,7 @@ export function DeviceDetailView() {
     data: device,
     isFetching,
     isError,
+    error,
   } = useQuery({
     queryKey: ["network-device", id],
     queryFn: () => networkApi.getDevice(id),
@@ -121,7 +122,13 @@ export function DeviceDetailView() {
   if (isError) {
     return (
       <div className="p-6">
-        <p className="text-sm text-destructive">Device not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this device"
+            notFound="Device not found."
+          />
+        </p>
         <Link
           to="/network/devices"
           className="mt-2 inline-flex items-center gap-1 text-sm text-primary hover:underline"

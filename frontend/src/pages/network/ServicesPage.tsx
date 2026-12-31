@@ -1491,7 +1491,10 @@ export function ServicesPage() {
                     colSpan={10}
                   >
                     {byResourceActive ? (
-                      `No services reference this ${resourceKindParam ? RESOURCE_KIND_LABELS[resourceKindParam] : "resource"}.`
+                      // #6798 — a refused read is not "no services".
+                      <ListEmpty error={byResourceQuery.error} what="services">
+                        {`No services reference this ${resourceKindParam ? RESOURCE_KIND_LABELS[resourceKindParam] : "resource"}.`}
+                      </ListEmpty>
                     ) : (
                       <ListEmpty
                         error={query.error}

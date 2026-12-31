@@ -202,7 +202,11 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         [{"action": "*", "resource_type": "*"}],
     ),
     "Viewer": (
-        "Read-only access to every resource.",
+        "Read-only access to every resource, apart from what takes a "
+        "superadmin whatever a role grants: among them users, sign-in "
+        "providers, webhooks, the Trash, backups, tenants, AI providers, "
+        "Platform Insights, diagnostics, the Windows cutover and the server "
+        "lists of the DNS and DHCP importers.",
         [{"action": "read", "resource_type": "*"}],
     ),
     "IPAM Editor": (
