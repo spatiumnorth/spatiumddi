@@ -599,7 +599,11 @@ the reference topologies are in
   least 2 control-plane members): `number` replicas must confirm each commit,
   so a failover loses nothing. With durability *required* the database stops
   accepting writes while fewer than `number` synchronous replicas are
-  available; *preferred* falls back to asynchronous instead. The seed
+  available; *preferred* falls back to asynchronous instead. *Required* starts
+  once a replica is Ready and streams, and asks for as many as do until there
+  are `number` of them, so a replica that is still being made, or has stopped,
+  holds no write up (#7107). What it asks for already it goes on asking for
+  when a replica goes away. The seed
   supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
   later shrinks, `number` is lowered to fit and the block turns off below 2
   members, so a demote or dead-node replace never fails the chart render.
@@ -4562,7 +4566,7 @@ replacement told the seed to evict it.
   appliance running this control plane is recorded as it. So a three-node
   backup restored onto one rebuilt node asks for one database instance, whether
   or not the node has the old seed's hostname, and saved synchronous
-  replication stays off until there is a second instance to replicate to.
+  replication stays off until the second instance is Ready and streams.
   The seed also removes what its cluster still holds of each such node, as
   after a demote, and its row reads **left**. Rebuild the other nodes by
   installing, pairing and promoting them, and revoke the old rows.

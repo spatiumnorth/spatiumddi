@@ -2864,6 +2864,8 @@ def heartbeat_once(
                 mem_total_mib=k8s_api.sizing_memory_mib(cfg.state_dir),
                 cpu_count=k8s_api.node_cpu_count(),
                 cnpg_instances=cnpg_instances,
+                cnpg_ready=pg_scale.ready,
+                cnpg_streaming=body_out.get("postgres_streaming_replicas"),
                 postgres_synchronous=body_out.get("desired_postgres_synchronous") or {},
                 cp_target=None if hold else cp_target,
             )

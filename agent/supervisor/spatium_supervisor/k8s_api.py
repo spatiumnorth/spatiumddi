@@ -4182,20 +4182,40 @@ def postgres_synchronous_values(cfg: Any, instances: int) -> dict[str, Any]:
     }
 
 
-def _synchronous_override(cfg: Any, instances: int, current_doc: dict) -> dict[str, Any]:
+def _synchronous_override(
+    cfg: Any, instances: int, current_doc: dict, ready: int | None, streaming: int | None
+) -> dict[str, Any]:
     """The ``cnpg.synchronous`` key for the owned overrides (#1261). Off is
     rendered as ``{"enabled": False}`` only to switch off a block this
     supervisor wrote earlier; otherwise it is left out, so an install that
-    never opted in keeps the exact values firstboot rendered (#1005)."""
+    never opted in keeps the exact values firstboot rendered (#1005).
+
+    #7107 — with ``required`` every commit waits for ``number`` copies beside
+    the primary, so it asks for no more of them than there are. A new instance
+    is asked for minutes before its copy exists, and the block used to be
+    written with it: until that copy streamed nobody could sign in. A copy is
+    there when it is Ready (``ready`` counts the primary too; None is not known,
+    so none) and streams, by the control plane's count (``streaming``; None from
+    one that does not say, and Ready decides). Ready alone comes late: a copy
+    that stopped counts for another 20 seconds, and one that runs without
+    replicating for good. What is in force already stays, or a copy that is away
+    for a moment would take the guarantee off. The rest follows on the first
+    heartbeat that finds the copies there."""
     vals = postgres_synchronous_values(cfg, instances)
+    current = ((current_doc.get("postgresql") or {}).get("cnpg") or {}).get("synchronous") or {}
     if vals["enabled"]:
-        return {"synchronous": vals}
-    was_on = bool(
-        (((current_doc.get("postgresql") or {}).get("cnpg") or {}).get("synchronous") or {}).get(
-            "enabled"
-        )
-    )
-    return {"synchronous": {"enabled": False}} if was_on else {}
+        if vals["dataDurability"] == "required":
+            in_force = (
+                int(current.get("number") or 1)
+                if current.get("enabled") and current.get("dataDurability") == "required"
+                else 0
+            )
+            there = (ready or 0) - 1
+            if streaming is not None:
+                there = min(there, streaming)
+            vals["number"] = min(vals["number"], max(in_force, there))
+        return {"synchronous": vals} if vals["number"] > 0 else {}
+    return {"synchronous": {"enabled": False}} if current.get("enabled") else {}
 
 
 def apply_control_plane_overrides(
@@ -4206,6 +4226,8 @@ def apply_control_plane_overrides(
     mem_total_mib: int | None = None,
     cpu_count: int | None = None,
     cnpg_instances: int | None = None,
+    cnpg_ready: int | None = None,
+    cnpg_streaming: int | None = None,
     postgres_synchronous: dict[str, Any] | None = None,
     cp_target: int | None = None,
 ) -> tuple[bool, str | None]:
@@ -4251,7 +4273,10 @@ def apply_control_plane_overrides(
     #1261 — ``postgres_synchronous`` (the operator's opt-in, see
     ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
     clamped to the CNPG instance count; ``None`` (an older control plane that
-    does not send it) renders the chart defaults, i.e. asynchronous.
+    does not send it) renders the chart defaults, i.e. asynchronous. #7107 —
+    ``cnpg_ready`` is the Cluster's count of Ready instances (``CnpgScale.ready``)
+    and ``cnpg_streaming`` the control plane's count of the copies that stream;
+    both hold ``required`` back until its copies are there.
 
     #285 Phase 6 — ``web_ui_allowed_cidrs`` (empty = open) also lands on the
     frontend as ``loadBalancerSourceRanges``, so the MetalLB VIP path is
@@ -4347,6 +4372,8 @@ def apply_control_plane_overrides(
                             cp_target or cp_size,
                         ),
                         current_doc,
+                        cnpg_ready,
+                        cnpg_streaming,
                     )
                 },
                 sized.get("postgresql", {}),

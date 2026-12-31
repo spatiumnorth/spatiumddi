@@ -178,8 +178,9 @@ export function DatabaseReplicationCard() {
             </select>
           </label>
           <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs">
-            <strong>Required</strong> never loses a committed write, but the
-            database stops accepting writes while fewer than {number} replica
+            <strong>Required</strong> starts once the replicas are ready. From
+            then on it never loses a committed write, but the database stops
+            accepting writes while fewer than {number} replica
             {number === 1 ? " is" : "s are"} available, so a node loss in a
             small cluster can halt writes until it is back.{" "}
             <strong>Preferred</strong> keeps writing and degrades to
