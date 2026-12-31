@@ -40,6 +40,9 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { exportErrorMessage, isRefused } from "@/lib/refusal";
 import { FormError } from "@/components/ui/form-error";
 
+/** The rows one list draws; a list that is cut there says so. */
+const RESULTS_SHOWN = 500;
+
 /**
  * Conformity admin page (issue #106).
  *
@@ -48,7 +51,9 @@ import { FormError } from "@/components/ui/form-error";
  *   - Per-framework summary card row (totals + pass / warn / fail).
  *   - Policies table with inline toggle / re-evaluate / edit / delete.
  *   - Latest results panel filterable by policy / status — clicking a
- *     row reveals the diagnostic JSON.
+ *     row reveals the diagnostic JSON. It lists what the cards count, each
+ *     enabled policy's most recent evaluation; the results of every
+ *     evaluation are one choice away (#6794).
  *
  * Built-in policies (``is_builtin=true``) cannot be deleted and only
  * accept a narrow set of edits — the form auto-locks the identity
@@ -69,6 +74,7 @@ export function ConformityPage() {
     "fail",
   );
   const [policyFilter, setPolicyFilter] = useState<string>("");
+  const [everyEvaluation, setEveryEvaluation] = useState(false);
 
   const policiesQ = useQuery({
     queryKey: ["conformity-policies"],
@@ -83,12 +89,18 @@ export function ConformityPage() {
     queryFn: () => conformityApi.listCheckKinds(),
   });
   const resultsQ = useQuery({
-    queryKey: ["conformity-results", statusFilter, policyFilter],
+    queryKey: [
+      "conformity-results",
+      statusFilter,
+      policyFilter,
+      everyEvaluation,
+    ],
     queryFn: () =>
       conformityApi.listResults({
         status: statusFilter || undefined,
         policy_id: policyFilter || undefined,
-        limit: 500,
+        current: everyEvaluation ? undefined : true,
+        limit: RESULTS_SHOWN,
       }),
   });
 
@@ -98,6 +110,8 @@ export function ConformityPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["conformity-policies"] });
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      // A policy that is off has no latest results (#6794).
+      qc.invalidateQueries({ queryKey: ["conformity-results"] });
     },
   });
 
@@ -362,8 +376,28 @@ export function ConformityPage() {
         {/* Results */}
         <section className="space-y-2">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Latest results</h2>
+            <div>
+              <h2 className="text-sm font-semibold">
+                {everyEvaluation
+                  ? "Results of every evaluation"
+                  : "Latest results"}
+              </h2>
+              <p className="text-[11px] text-muted-foreground">
+                {everyEvaluation
+                  ? "Newest first. A failure stays in this list after it is put right."
+                  : "From the most recent evaluation of each enabled policy."}
+              </p>
+            </div>
             <div className="flex items-center gap-2 text-xs">
+              <select
+                aria-label="Evaluations to list"
+                value={everyEvaluation ? "every" : "latest"}
+                onChange={(e) => setEveryEvaluation(e.target.value === "every")}
+                className="rounded-md border bg-background px-2 py-1 text-xs"
+              >
+                <option value="latest">Latest evaluation</option>
+                <option value="every">Every evaluation</option>
+              </select>
               <select
                 value={policyFilter}
                 onChange={(e) => setPolicyFilter(e.target.value)}
@@ -392,10 +426,15 @@ export function ConformityPage() {
             </div>
           </div>
           <ResultsList
-            results={resultsQ.data ?? []}
+            results={resultsQ.data?.items ?? []}
+            total={resultsQ.data?.total ?? null}
             loading={resultsQ.isLoading}
             error={resultsQ.error}
             policies={policies}
+            offPolicyChosen={
+              !everyEvaluation &&
+              policies.some((p) => p.id === policyFilter && !p.enabled)
+            }
           />
         </section>
       </div>
@@ -611,15 +650,21 @@ function FrameworkCard({
 
 function ResultsList({
   results,
+  total,
   loading,
   error,
   policies,
+  offPolicyChosen,
 }: {
   results: ConformityResult[];
+  /** How many match in all; null for the history, which is not counted. */
+  total: number | null;
   loading: boolean;
   /** The results query's error: a failed read is not "No results match". */
   error?: unknown;
   policies: ConformityPolicy[];
+  /** The latest results are asked of a policy that is off: it has none. */
+  offPolicyChosen: boolean;
 }) {
   const policyById = useMemo(
     () => new Map(policies.map((p) => [p.id, p])),
@@ -640,10 +685,19 @@ function ResultsList({
     return (
       <div className="rounded-lg border bg-card p-6 text-center text-xs text-muted-foreground">
         <ListEmpty error={error} what="the conformity results">
-          No results match the current filter.{" "}
-          {canAdmin
-            ? "Re-evaluate a policy or relax the filter."
-            : "Relax the filter."}
+          {offPolicyChosen ? (
+            <>
+              This policy is disabled, so it has no latest results. Choose
+              &ldquo;Every evaluation&rdquo; to see what it found before.
+            </>
+          ) : (
+            <>
+              No results match the current filter.{" "}
+              {canAdmin
+                ? "Re-evaluate a policy or relax the filter."
+                : "Relax the filter."}
+            </>
+          )}
         </ListEmpty>
       </div>
     );
@@ -713,6 +767,17 @@ function ResultsList({
           })}
         </tbody>
       </table>
+      {total !== null && total > results.length ? (
+        <p className="border-t px-3 py-2 text-[11px] text-muted-foreground">
+          Showing {results.length.toLocaleString()} of {total.toLocaleString()}{" "}
+          results. Choose a policy or a status to see the others.
+        </p>
+      ) : total === null && results.length >= RESULTS_SHOWN ? (
+        <p className="border-t px-3 py-2 text-[11px] text-muted-foreground">
+          Showing the newest {results.length.toLocaleString()} results. Choose a
+          policy or a status to see older ones.
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -881,6 +946,8 @@ function PolicyEditorModal({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["conformity-policies"] });
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      // Another scope or check retires the last evaluation's results.
+      qc.invalidateQueries({ queryKey: ["conformity-results"] });
       onClose();
     },
     onError: (e: unknown) => {

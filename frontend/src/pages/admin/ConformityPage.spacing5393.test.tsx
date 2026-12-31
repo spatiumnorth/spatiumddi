@@ -41,7 +41,7 @@ vi.mock("@/lib/api", async () => {
         frameworks: [fw("PCI-DSS 4.0", 6), fw("SOC2", 1)],
       }),
       listCheckKinds: async () => [],
-      listResults: async () => [],
+      listResults: async () => ({ items: [], total: 0 }),
     },
   };
 });

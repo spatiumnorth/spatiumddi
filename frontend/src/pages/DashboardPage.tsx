@@ -107,7 +107,7 @@ import {
   type AlertEvent,
   type ConfigApplyStatus,
   type AlertRule,
-  type ConformityResult,
+  type ConformityResultPage,
   type ConformitySummary,
   type NetworkDashboardSummary,
   type IntegrationsDashboardSummary,
@@ -5040,7 +5040,7 @@ function ComplianceKpi({
 //
 //   - Per-framework summary cards (pulls /conformity/summary).
 //   - "Generate audit PDF" button (uses the authenticated blob fetch).
-//   - Recent failing results table (top 20 fail status).
+//   - Currently failing: what the Failing card counts, the first 20.
 //   - Quick link to /admin/conformity for full management.
 //
 // The companion Compliance tab covers the static + reactive picture
@@ -5060,9 +5060,11 @@ export function ConformityPanel() {
     refetchInterval: pollUnlessRefused(60_000),
     enabled: moduleOn && gate.may,
   });
-  const failingQ = useQuery<ConformityResult[]>({
-    queryKey: ["conformity-results", "fail-recent"],
-    queryFn: () => conformityApi.listResults({ status: "fail", limit: 20 }),
+  // What fails now, not the newest failures ever recorded (#6794).
+  const failingQ = useQuery<ConformityResultPage>({
+    queryKey: ["conformity-results", "failing-now"],
+    queryFn: () =>
+      conformityApi.listResults({ status: "fail", current: true, limit: 20 }),
     refetchInterval: pollUnlessRefused(60_000),
     enabled: moduleOn && gate.may,
   });
@@ -5106,6 +5108,8 @@ export function ConformityPanel() {
     );
   }
 
+  const failing = failingQ.data?.items ?? [];
+  const failingTotal = failingQ.data?.total ?? 0;
   const summary = summaryQ.data;
   const totalEvaluated = summary
     ? summary.overall_pass +
@@ -5277,7 +5281,7 @@ export function ConformityPanel() {
       <div className="rounded-lg border bg-card">
         <div className="flex items-center justify-between border-b px-4 py-2.5">
           <h3 className="text-xs font-semibold uppercase tracking-wider">
-            Recent failing results
+            Currently failing
           </h3>
           <Link
             to="/admin/conformity"
@@ -5294,7 +5298,7 @@ export function ConformityPanel() {
           <div className="px-4 py-6 text-center text-xs">
             <ListReadError error={failingQ.error} what="failing results" />
           </div>
-        ) : (failingQ.data ?? []).length === 0 ? (
+        ) : failing.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-muted-foreground">
             <Check className="mx-auto mb-2 h-4 w-4 text-emerald-500" />
             Nothing currently failing. Either no policies are enabled, or every
@@ -5302,7 +5306,7 @@ export function ConformityPanel() {
           </div>
         ) : (
           <ul className="divide-y max-h-96 overflow-auto">
-            {(failingQ.data ?? []).map((r) => (
+            {failing.map((r) => (
               <li key={r.id} className="px-4 py-2 text-xs">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="truncate font-medium">
@@ -5318,6 +5322,12 @@ export function ConformityPanel() {
               </li>
             ))}
           </ul>
+        )}
+        {failingTotal > failing.length && (
+          <p className="border-t px-4 py-2 text-[11px] text-muted-foreground">
+            Showing {failing.length} of {failingTotal.toLocaleString()} failing
+            results.
+          </p>
         )}
       </div>
     </div>

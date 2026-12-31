@@ -12880,6 +12880,12 @@ export interface ConformityResult {
   diagnostic: Record<string, unknown> | null;
 }
 
+export interface ConformityResultPage {
+  items: ConformityResult[];
+  /** How many results match in all; null when the server did not count them. */
+  total: number | null;
+}
+
 export interface ConformityFrameworkRollup {
   framework: string;
   policies_total: number;
@@ -12945,6 +12951,10 @@ export const conformityApi = {
     api
       .post<ConformityEvaluateResult>(`/conformity/policies/${id}/evaluate`)
       .then((r) => r.data),
+  // ``current``: only what holds now, each enabled policy's most recent
+  // evaluation, with the number of results that match (X-Total-Count), so a
+  // page can say how many it did not draw. Without it the rows of every
+  // evaluation, which carry no total (#6794).
   listResults: (
     params: {
       policy_id?: string;
@@ -12952,12 +12962,14 @@ export const conformityApi = {
       resource_id?: string;
       status?: ConformityStatus;
       since?: string;
+      current?: boolean;
       limit?: number;
     } = {},
-  ) =>
-    api
-      .get<ConformityResult[]>("/conformity/results", { params })
-      .then((r) => r.data),
+  ): Promise<ConformityResultPage> =>
+    api.get<ConformityResult[]>("/conformity/results", { params }).then((r) => {
+      const total = Number(r.headers?.["x-total-count"] ?? NaN);
+      return { items: r.data, total: Number.isFinite(total) ? total : null };
+    }),
   summary: () =>
     api.get<ConformitySummary>("/conformity/summary").then((r) => r.data),
   listCheckKinds: () =>
