@@ -6725,6 +6725,15 @@ type SyncRecord = {
   ttl: number | null;
 };
 
+type RepairedRecord = {
+  action: "repaired" | "removed";
+  name: string;
+  record_type: string;
+  value: string;
+  old_name: string;
+  old_value: string;
+};
+
 type SyncResultPayload =
   | {
       ok: true;
@@ -6734,6 +6743,8 @@ type SyncResultPayload =
       imported: number;
       skipped_unsupported: number;
       imported_records: SyncRecord[];
+      // Rows an earlier version stored damaged (#6168).
+      repaired_records?: RepairedRecord[];
       // push direction
       push_candidates: number;
       push_skipped_matching?: number;
@@ -6790,6 +6801,7 @@ export function SyncResultModal({
     imported,
     skipped_unsupported,
     imported_records,
+    repaired_records = [],
     push_skipped_matching,
     pushed,
     pushed_records,
@@ -6797,8 +6809,14 @@ export function SyncResultModal({
     queued_for_agent,
   } = result;
   const somethingHappened =
-    imported > 0 || pushed > 0 || push_errors.length > 0;
-  const wide = imported_records.length > 0 || pushed_records.length > 0;
+    imported > 0 ||
+    pushed > 0 ||
+    push_errors.length > 0 ||
+    repaired_records.length > 0;
+  const wide =
+    imported_records.length > 0 ||
+    pushed_records.length > 0 ||
+    repaired_records.length > 0;
 
   return (
     <Modal
@@ -6831,6 +6849,9 @@ export function SyncResultModal({
               records={imported_records}
               heading="New records added to SpatiumDDI"
             />
+          )}
+          {repaired_records.length > 0 && (
+            <RepairedTable records={repaired_records} />
           )}
         </div>
 
@@ -6913,6 +6934,47 @@ export function SyncResultModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+function RepairedTable({ records }: { records: RepairedRecord[] }) {
+  return (
+    <div className="mt-2 rounded-md border">
+      <div className="border-b px-3 py-2 text-xs font-medium text-muted-foreground">
+        Records an earlier version stored damaged ({records.length})
+      </div>
+      <div className="max-h-60 overflow-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-muted/40">
+            <tr className="text-left">
+              <th className="px-3 py-1.5 font-medium">Name</th>
+              <th className="px-3 py-1.5 font-medium">Type</th>
+              <th className="px-3 py-1.5 font-medium">Stored value</th>
+              <th className="px-3 py-1.5 font-medium">Result</th>
+            </tr>
+          </thead>
+          <tbody className={zebraBodyCls}>
+            {records.map((r, i) => (
+              <tr key={i} className="border-t align-top">
+                <td className="px-3 py-1 font-mono">{r.name}</td>
+                <td className="px-3 py-1">{r.record_type}</td>
+                <td className="px-3 py-1 font-mono break-all">{r.old_value}</td>
+                <td className="px-3 py-1">
+                  {r.action === "repaired" ? (
+                    <>
+                      Corrected from the server:{" "}
+                      <span className="font-mono break-all">{r.value}</span>
+                    </>
+                  ) : (
+                    "Removed, the right record is already there"
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -15254,6 +15316,9 @@ export function SyncWithServersResultModal({
                                   </td>
                                   <td className="px-3 py-1 tabular-nums text-emerald-600">
                                     {item.imported || "—"}
+                                    {item.repaired
+                                      ? `, ${item.repaired} repaired`
+                                      : ""}
                                   </td>
                                   <td
                                     className={`px-3 py-1 tabular-nums ${item.queued_for_agent ? "text-amber-600" : "text-emerald-600"}`}
