@@ -11,4 +11,5 @@
   rule, which names the sessions that were established and ends when it
   reports again. The Routes tab says whose routes are the last ones
   reported. The sessions of a disabled collector are unknown as well, and
-  raise no alert.
+  raise no alert. A peer that is moved to another collector no longer
+  keeps the state that the first one had sent.

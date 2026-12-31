@@ -83,6 +83,7 @@ from app.services.bgp.hijack_monitor import RPKI_INVALID
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
 from app.services.looking_glass.reverse_lookup import best_route_for_ip
 from app.services.looking_glass.session_state import (
+    SESSION_UNKNOWN,
     collector_reports,
     current_session_state,
     last_reported_state,
@@ -552,6 +553,10 @@ async def update_peer(peer_id: uuid.UUID, body: PeerUpdate, db: DB, user: Curren
 
     for k, v in changes.items():
         setattr(p, k, v)
+    if p.collector_id != old_collector_id:
+        # The new collector has not seen the session yet (#6995).
+        p.session_state = SESSION_UNKNOWN
+        p.uptime_started_at = None
 
     # md5_password: truthy -> rotate; "" -> clear; omitted/None -> keep
     # (mirrors NetworkDeviceUpdate's secret-rotation convention).

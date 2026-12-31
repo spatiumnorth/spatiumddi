@@ -2930,7 +2930,7 @@ async def _matching_bgp_hijack_subjects(
 
 async def _matching_bgp_lg_session_down_subjects(
     db: AsyncSession,
-    rule: AlertRule,  # noqa: ARG001 — symmetry with sibling evaluators
+    rule: AlertRule,
     now: datetime,
 ) -> list[tuple[str, str, str]]:
     """``bgp_lg_session_down`` — an enabled peer whose session is not
@@ -2968,12 +2968,7 @@ async def _matching_bgp_lg_session_down_subjects(
         if peer.session_state == "established" or not collector.enabled:
             if peer.down_since is not None:
                 peer.down_since = None
-            if (
-                collector.enabled
-                and not collector_reports(collector)
-                # The sweep's mark is the last change of a lost collector's row.
-                and (now - collector.modified_at) > _BGP_LG_SESSION_DOWN_GRACE
-            ):
+            if collector.enabled and not collector_reports(collector):
                 unseen.setdefault(collector, []).append(display)
             continue
         if peer.down_since is None:
@@ -2994,7 +2989,23 @@ async def _matching_bgp_lg_session_down_subjects(
         )
         matches.append((str(peer.id), display, message))
 
+    raised: set[str] = set()
+    if unseen:
+        raised = set(
+            await db.scalars(
+                select(AlertEvent.subject_id).where(
+                    AlertEvent.rule_id == rule.id,
+                    or_(AlertEvent.resolved_at.is_(None), _resolved_by_hand()),
+                )
+            )
+        )
     for collector, sessions in unseen.items():
+        subject_id = lost_collector_subject_id(collector.id)
+        # The last change of a lost collector's row is the sweep's mark, until
+        # somebody edits it. So the grace is for a new alert only: an edit does
+        # not end the one that stands, or repeat one that was resolved by hand.
+        if subject_id not in raised and (now - collector.modified_at) <= _BGP_LG_SESSION_DOWN_GRACE:
+            continue
         since = collector.last_seen_at
         named = ", ".join(sessions[:_BGP_LG_UNSEEN_NAMED])
         if len(sessions) > _BGP_LG_UNSEEN_NAMED:
@@ -3004,9 +3015,7 @@ async def _matching_bgp_lg_session_down_subjects(
             f"reported{f' since {since.isoformat()}' if since else ''}, so nobody sees whether "
             f"its sessions still stand. Last reported established: {named}."
         )
-        matches.append(
-            (lost_collector_subject_id(collector.id), f"collector {collector.name}", message)
-        )
+        matches.append((subject_id, f"collector {collector.name}", message))
     return matches
 
 

@@ -39,10 +39,10 @@ def current_session_state_sql() -> ColumnElement[str]:
 
 def last_reported_state(peer: BGPLGPeer, collector: LookingGlassCollector) -> str | None:
     """What the collector said last. ``None``: it has not reported since the
-    peer was made, and the state in the row is only the one it starts with."""
+    peer was made or moved to it, and the state in the row is nobody's word."""
     if collector.last_seen_at is None or collector.last_seen_at < peer.created_at:
         return None
-    return peer.session_state
+    return None if peer.session_state == SESSION_UNKNOWN else peer.session_state
 
 
 def lost_collector_subject_id(collector_id: uuid.UUID) -> str:

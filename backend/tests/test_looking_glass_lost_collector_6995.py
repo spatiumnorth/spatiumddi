@@ -253,6 +253,27 @@ async def test_a_new_peer_was_never_reported(glass: Glass) -> None:
     assert (await glass.session(edge))["last_reported_state"] == "idle"
 
 
+async def test_a_peer_moved_to_another_collector_was_not_seen_there_yet(glass: Glass) -> None:
+    """What the first collector said is no word about the session of the second."""
+    gone, here = await glass.collector("lg-gone"), await glass.collector("lg-here")
+    edge = await glass.peer(gone, "edge", 1)
+    await glass.beat(gone, {edge: "established"})
+    await glass.beat(here, {})
+    await glass.lose(gone)
+
+    moved = await glass.ask("PATCH", f"/peers/{edge}", json={"collector_id": here["id"]})
+    assert (moved["session_state"], moved["uptime_started_at"]) == ("unknown", None)
+    assert await glass.states(edge, here) == {"unknown"}
+    assert (await glass.counts())["established"] == 0
+    await glass.beat(here, {edge: "established"})
+    assert await glass.states(edge, here) == {"established"}
+
+    # Back to the lost one, which has said nothing since.
+    await glass.ask("PATCH", f"/peers/{edge}", json={"collector_id": gone["id"]})
+    row = await glass.session(edge)
+    assert (row["session_state"], row["last_reported_state"]) == ("unknown", None)
+
+
 # ── the Copilot ──────────────────────────────────────────────────────────
 
 
@@ -354,6 +375,37 @@ async def test_a_collector_gets_time_to_report_again(
     await glass.db.commit()
     glass.db.expire_all()
     assert list(await glass.alerts()) == [_collector_subject(gone)]
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+async def test_an_edit_of_a_lost_collector_is_no_news(
+    glass: Glass, monkeypatch: pytest.MonkeyPatch, by_hand: bool
+) -> None:
+    """Somebody notes in its description that a part is ordered. The alert is
+    not over, and one that was resolved by hand is not raised again."""
+    grace = timedelta(minutes=2)
+    monkeypatch.setattr(alerts_svc, "_BGP_LG_SESSION_DOWN_GRACE", grace)
+
+    async def time_goes_by() -> None:
+        marked = LookingGlassCollector.modified_at
+        await glass.db.execute(update(LookingGlassCollector).values(modified_at=marked - grace))
+        await glass.db.commit()
+        glass.db.expire_all()
+
+    gone = await glass.collector("lg-gone")
+    await glass.beat(gone, {await glass.peer(gone, "edge", 1): "established"})
+    await glass.lose(gone)
+    await time_goes_by()
+    (event,) = (await glass.alerts()).values()
+    if by_hand:
+        url = f"/api/v1/alerts/events/{event.id}/resolve"
+        assert (await glass.client.post(url, headers=glass.admin)).status_code == 200
+
+    await glass.ask("PATCH", f"/collectors/{gone['id']}", json={"description": "part ordered"})
+    for _ in range(2):
+        standing = [e.id for e in (await glass.alerts()).values()]
+        assert standing == ([] if by_hand else [event.id])
+        await time_goes_by()
 
 
 async def test_a_long_list_of_sessions_is_counted(glass: Glass) -> None:

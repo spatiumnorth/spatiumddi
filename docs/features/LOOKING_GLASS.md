@@ -286,12 +286,13 @@ is marked `unreachable`, and its sessions turn **Unknown**: not up, and not down
 either. The *Sessions* tab and the peer dialog say why, and what was reported
 last. The Dashboard card counts these sessions by themselves. The *Routes* tab
 says whose routes are the last ones reported: none is withdrawn, for nobody saw
-them go. The sessions of a collector that is disabled are Unknown as well.
+them go. The sessions of a collector that is disabled are Unknown as well, and so
+is a peer that you move to another collector, until that one reports it.
 
 With the alert rule *BGP Looking Glass session down* enabled, a collector that
 stays away for two more minutes raises one alert. It names the sessions that were
-Established and ends when the collector reports again. A disabled collector
-raises none.
+Established and ends when the collector reports again, not when somebody edits
+the collector. A disabled collector raises none.
 
 ## Relationship to two adjacent BGP surfaces (don't conflate)
 
