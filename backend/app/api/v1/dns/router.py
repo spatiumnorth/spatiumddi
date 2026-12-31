@@ -15511,14 +15511,13 @@ async def _require_record(
 
 
 def _reject_if_synthesised_zone(zone: DNSZone, op: str) -> None:
-    """Refuse writes against a Tailscale-synthesised zone.
+    """Refuse writes against a Tailscale- or NetBird-synthesised zone.
 
-    Phase 2 materialises ``<tailnet>.ts.net`` from the device list
-    and the reconciler is the only authorised writer — operator
-    edits would be silently overwritten on the next sync, so we
-    block them at the API instead. To make changes, delete the
-    Tailscale tenant (or rebind it to a different DNS group), then
-    the operator can manage the zone manually.
+    Phase 2 materialises the mesh's domain from the device list and the
+    reconciler is the only authorised writer — operator edits would be
+    silently overwritten on the next sync, so we block them at the API
+    instead. Unbinding the DNS group on the tenant / instance (or choosing
+    another one) releases the zone to the operator (#7395).
     """
     msg = synthesised_zone_error(zone, op)
     if msg is not None:

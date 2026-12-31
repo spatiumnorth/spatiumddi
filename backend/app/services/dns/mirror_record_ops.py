@@ -11,6 +11,7 @@ transaction, and the agents are woken after its commit.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import is_agentless
+from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSZone
 from app.services.dns.record_ops import (
     defer_dns_group_wake,
@@ -27,6 +29,7 @@ from app.services.dns.record_ops import (
     sweep_zone_ops,
 )
 from app.services.dns.serial import bump_zone_serial
+from app.services.integration_ownership import INTEGRATION_OWNERSHIP, defer_audit
 from app.services.lock_order import lock_zone_rows
 
 
@@ -83,6 +86,105 @@ async def queue_mirror_record_changes(db: AsyncSession, changes: MirrorRecordCha
             db, zone, [{**o, "target_serial": target_serial} for o in ops]
         )
     defer_dns_group_wake(db, {z.group_id for z in zones})
+
+
+async def release_unbound_mirror_zones(
+    db: AsyncSession,
+    *,
+    own_fk: str,
+    target_id: uuid.UUID,
+    bound_group_id: uuid.UUID | None,
+    host_names: Collection[str] | None = None,
+    user: Any = None,
+) -> int:
+    """Hand a Tailscale / NetBird zone the target no longer feeds to the operator
+    (#7395). Returns how many were released.
+
+    A zone is released when it is outside the DNS group the target is bound to
+    (unbound, or bound to another one). With ``host_names`` (the source's
+    machine names, after its domain changed) one in the bound group is released
+    too when no machine is under it any more. The zone and its records keep
+    their content and lose their owner, so a person can edit and delete them; a
+    later sync leaves the zone alone, as it does any zone of a person's.
+    """
+    zones = (
+        (
+            await db.execute(
+                select(DNSZone)
+                .where(getattr(DNSZone, own_fk) == target_id)
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    hosts = None if host_names is None else {h.strip().rstrip(".").lower() for h in host_names}
+
+    def abandoned(zone: DNSZone) -> bool:
+        if zone.group_id != bound_group_id:
+            return True
+        suffix = "." + zone.name.rstrip(".").lower()
+        return hosts is not None and not any(h.endswith(suffix) for h in hosts)
+
+    released = [z for z in zones if abandoned(z)]
+    if not released:
+        return 0
+    await lock_zone_rows(db, [z.id for z in released])
+    for zone in released:
+        records = await db.scalars(
+            select(DNSRecord)
+            .where(DNSRecord.zone_id == zone.id, getattr(DNSRecord, own_fk) == target_id)
+            .execution_options(include_deleted=True)
+        )
+        for record in records:
+            setattr(record, own_fk, None)
+            # Not IPAM's either: an ownerless auto record reads as its leftover.
+            record.auto_generated = False
+        setattr(zone, own_fk, None)
+        defer_audit(
+            db,
+            AuditLog(
+                user_id=user.id if user else None,
+                user_display_name=user.display_name if user else "system",
+                auth_source=user.auth_source if user else "system",
+                action="update",
+                resource_type="dns_zone",
+                resource_id=str(zone.id),
+                resource_display=zone.name,
+                changed_fields=[own_fk],
+                old_value={own_fk: str(target_id)},
+                new_value={
+                    own_fk: None,
+                    "integration": INTEGRATION_OWNERSHIP[own_fk],
+                    "outcome": "released",
+                },
+                result="success",
+            ),
+        )
+    await db.flush()
+    return len(released)
+
+
+async def remove_mirror_names(
+    db: AsyncSession, *, own_fk: str, target_id: uuid.UUID, group_id: uuid.UUID
+) -> int:
+    """Take the target's records out of its zones in ``group_id``: no machine of
+    the source has a name any more (#7395). Returns how many."""
+    changes = MirrorRecordChanges()
+    rows = await db.scalars(
+        select(DNSRecord)
+        .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+        .where(
+            getattr(DNSRecord, own_fk) == target_id,
+            getattr(DNSZone, own_fk) == target_id,
+            DNSZone.group_id == group_id,
+        )
+    )
+    for row in rows:
+        changes.delete(row)
+        await db.delete(row)
+    await queue_mirror_record_changes(db, changes)
+    return len(changes.deletes)
 
 
 async def queue_target_record_deletes(

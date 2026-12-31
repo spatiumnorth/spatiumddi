@@ -5826,7 +5826,7 @@ export function ZoneDetailView({
                 onSelect: () => setConfirmDelete(true),
                 disabled: !!zone.tailscale_tenant_id,
                 title: zone.tailscale_tenant_id
-                  ? "Delete the Tailscale tenant or unbind its DNS group to release this zone."
+                  ? "Unbind the DNS group on the Tailscale tenant to release this zone."
                   : undefined,
                 ...permissionGate(can("delete", "dns_zone"), NEEDS_ZONE_DELETE),
               },
