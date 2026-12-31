@@ -226,9 +226,9 @@ def block_is_active(block: NetworkBlock, now: datetime) -> bool:
 
 
 async def _load_blocks(db: AsyncSession, kind: str) -> list[NetworkBlock]:
-    return list(
-        (await db.execute(select(NetworkBlock).where(NetworkBlock.kind == kind))).scalars().all()
-    )
+    blocks = select(NetworkBlock).where(NetworkBlock.kind == kind)
+    blocks = blocks.execution_options(populate_existing=True)
+    return list((await db.execute(blocks)).scalars().all())
 
 
 async def _begin_pass(db: AsyncSession, target: _Target, wait: float | None = None) -> bool:
@@ -254,10 +254,12 @@ async def _load_pushes(
     rows = (
         (
             await db.execute(
-                select(NetworkBlockPush).where(
+                select(NetworkBlockPush)
+                .where(
                     NetworkBlockPush.target_kind == target_kind,
                     NetworkBlockPush.target_id == target_id,
                 )
+                .execution_options(populate_existing=True)
             )
         )
         .scalars()
@@ -275,6 +277,42 @@ async def _load_pushes(
 # that was set then, or the networks of Meraki. It comes off from there, whatever
 # the target is set to by now. What the device does not have any more counts as
 # taken off; anything else it refuses stays on the row, and the next pass tries again.
+# No place on a row: the value was there before the block, so a lift leaves it (#6991).
+
+
+async def _note_first(
+    db: AsyncSession,
+    target_kind: str,
+    target_id: uuid.UUID,
+    active: Iterable[NetworkBlock],
+    pushes: dict[uuid.UUID, NetworkBlockPush],
+    here: str,
+    on_device: set[str],
+) -> bool:
+    """Write down what this pass will put on the device, before it does (#6991).
+
+    A value that is there and on no row was put there by somebody else. So one of ours
+    has to be on a row by the time the device has it, also when the worker stops half
+    way. Commits when there is something to write, and says so: that ends the turn that
+    ``_begin_pass`` took."""
+    noted = False
+    for b in active:
+        push = pushes.get(b.id)
+        if push is None:
+            push = NetworkBlockPush(
+                block_id=b.id, target_kind=target_kind, target_id=target_id, places=[]
+            )
+            db.add(push)
+            noted = True
+        places = _places(push, here)
+        if b.value not in on_device and here not in places:
+            places = [*places, here]
+        if places != push.places:
+            push.places = places
+            noted = True
+    if noted:
+        await db.commit()
+    return noted
 
 
 def _places(push: NetworkBlockPush, here: str) -> list[str]:
@@ -307,10 +345,10 @@ def _would_remove(
     out: list[str] = []
     for bid, push in pushes.items():
         b = blocks.get(bid)
-        if b is None or not block_is_active(b, now):
-            out.append(push_value_hint(push, b))
-        else:
+        if b is not None and block_is_active(b, now):
             out.extend(_named(b.value, place, here) for place in _elsewhere(push, here))
+        elif push.places != []:
+            out.append(push_value_hint(push, b))
     return out
 
 
@@ -504,6 +542,10 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
         async with _opnsense_client(router) as client:
             on_device = set(await client.alias_list_addresses(alias))
             await _opnsense_renamed(client, alias, on_device, pushes, block_by_id)
+            if await _note_first(
+                db, "opnsense", router.id, active_blocks, pushes, alias, on_device
+            ):
+                return await reconcile_opnsense(db, router)  # from the start, in a new turn
             take = _opnsense_take(client, alias, {alias: on_device}, removed_vals)
 
             # Lift blocks that are no longer active (or whose row is gone).
@@ -551,7 +593,6 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
                             now,
                             status="error",
                             error=f"reconfigure failed: {exc}",
-                            place=alias,
                         )
                     summary.errors += len(to_confirm)
                     summary.ok = False
@@ -562,7 +603,7 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
 
             # Reconfigure succeeded (or nothing to apply) — confirm pushes.
             for b, push, stuck in to_confirm:
-                _confirm(db, summary, push, b.id, "opnsense", router.id, now, alias, stuck)
+                _confirm(db, summary, push, b.id, "opnsense", router.id, now, stuck)
     except OPNsenseClientError as exc:
         summary.ok = False
         summary.error = str(exc)
@@ -720,7 +761,7 @@ async def reconcile_unifi(db: AsyncSession, controller: UnifiController) -> Bloc
                     await client.block_client(site, b.value)
                     # Blocked on the new site by now, so it can leave the one before.
                     stuck = await _leave(push, b.value, site, take, _SITE)
-                    _confirm(db, summary, push, b.id, "unifi", controller.id, now, site, stuck)
+                    _confirm(db, summary, push, b.id, "unifi", controller.id, now, stuck, site)
                     if new:
                         added_vals.append(b.value)
                         summary.added += 1
@@ -858,6 +899,8 @@ async def reconcile_panos(db: AsyncSession, fw: PANOSFirewall) -> BlockSyncSumma
         async with _panos_client(fw) as client:
             regs = await client.list_registered_ips(tag)
             on_device = {r.ip for r in regs}
+            if await _note_first(db, "paloalto", fw.id, active_blocks, pushes, tag, on_device):
+                return await reconcile_panos(db, fw)  # from the start, in a new turn
             take = _panos_take(client, tag, {tag: on_device}, removed_vals)
 
             # Unregister blocks that are no longer active (or whose row is gone).
@@ -877,7 +920,7 @@ async def reconcile_panos(db: AsyncSession, fw: PANOSFirewall) -> BlockSyncSumma
                         summary.added += 1
                     # It carries the new tag by now, so it can lose the one before.
                     stuck = await _leave(push, b.value, tag, take, _TAG)
-                    _confirm(db, summary, push, b.id, "paloalto", fw.id, now, tag, stuck)
+                    _confirm(db, summary, push, b.id, "paloalto", fw.id, now, stuck)
                 except PANOSClientError as exc:
                     _upsert_push(
                         db, push, b.id, "paloalto", fw.id, now, status="error", error=str(exc)
@@ -1174,13 +1217,13 @@ def _confirm(
     target_kind: str,
     target_id: uuid.UUID,
     now: datetime,
-    here: str,
     stuck: str | None,
+    place: str | None = None,
 ) -> None:
-    """The value is in ``here``. ``stuck`` is what it could not leave."""
+    """The value is where it should be now. ``stuck`` is what it could not leave."""
     status = "error" if stuck else "pushed"
     _upsert_push(
-        db, push, block_id, target_kind, target_id, now, status=status, error=stuck, place=here
+        db, push, block_id, target_kind, target_id, now, status=status, error=stuck, place=place
     )
     summary.errors += stuck is not None
 

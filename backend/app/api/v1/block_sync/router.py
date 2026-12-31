@@ -96,6 +96,8 @@ class BlockPushOut(BaseModel):
     push_status: str
     last_pushed_at: datetime | None
     last_error: str | None
+    # The device had the value before this block, so a lift leaves it there (#6991).
+    there_before: bool
 
 
 class BlockOut(BaseModel):
@@ -259,6 +261,7 @@ def _block_out(block: NetworkBlock, pushes: list[NetworkBlockPush]) -> BlockOut:
                 push_status=p.push_status,
                 last_pushed_at=p.last_pushed_at,
                 last_error=p.last_error,
+                there_before=p.push_status == "pushed" and p.places == [],
             )
             for p in pushes
         ],

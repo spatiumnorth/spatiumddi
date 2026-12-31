@@ -157,7 +157,9 @@ class NetworkBlockPush(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Where the value was put on the device, and so where a lift takes it out: the
     # alias, the tag or the site, or ``<network>/<client>`` for Meraki (#6990).
     # The setting on the target can be another one by then. NULL = not known: a
-    # Meraki row from before this column, or a push the device never took.
+    # Meraki row from before this column, or a push the device never took. Empty =
+    # nowhere: the value was on the device before the block, so a lift leaves it
+    # (#6991, OPNsense and PAN-OS).
     places: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
 
 

@@ -1,4 +1,5 @@
-"""Block Sync: a value comes off the device from where it was put (#6990).
+"""Block Sync: a value comes off the device from where it was put (#6990), and only
+when it was Block Sync that put it there (#6991).
 
 Driven as a person drives it: the target is armed and changed, and blocks are made
 and lifted, through the API; what the routes queue is run, then the sweep of every
@@ -253,10 +254,14 @@ class _Target:
         await self._call("DELETE", f"/blocks/{block_id}")
         await self.settle()
 
+    async def pushes(self, block_id: str) -> list[dict[str, Any]]:
+        """What the page gets of a block, target by target."""
+        (one,) = [b for b in await self._call("GET", "/blocks") if b["id"] == block_id]
+        return list(one["pushes"])
+
     async def says(self, block_id: str) -> list[tuple[str, str | None]]:
         """The page's word on a block: the state of each target, and the error."""
-        (one,) = [b for b in await self._call("GET", "/blocks") if b["id"] == block_id]
-        return [(p["push_status"], p["last_error"]) for p in one["pushes"]]
+        return [(p["push_status"], p["last_error"]) for p in await self.pushes(block_id)]
 
     async def row(self) -> Any:
         """The target's own row, as it is now."""
@@ -748,6 +753,218 @@ async def test_a_pass_that_waited_puts_nothing_on_a_target_that_is_off_by_then(
     await late
     assert target.device.did == []
     assert (await target.row()).last_block_sync_error is None
+
+
+# ── An entry that was there before the block (#6991) ─────────────────
+
+LISTS = pytest.mark.parametrize("target", ["opnsense", "paloalto"], indirect=True)
+OTHER = "192.0.2.69"
+
+
+@LISTS
+@pytest.mark.parametrize("by", ["lift", "expiry", "disarm", "disarm with another name"])
+async def test_an_entry_that_was_there_before_the_block_stays(target: _Target, by: str) -> None:
+    target.device.held["trial"].add(IP)
+    theirs, ours = await target.block(), await target.block(OTHER)
+    assert target.device.held["trial"] == {IP, OTHER}
+    assert target.device.did.count("put trial") == 1
+    for block, older in ((theirs, True), (ours, False)):
+        assert await target.says(block) == [("pushed", None)]
+        assert [p["there_before"] for p in await target.pushes(block)] == [older]
+
+    if by == "lift":
+        await target.lift(theirs)
+        await target.lift(ours)
+    elif by == "expiry":
+        past = datetime.now(UTC) - timedelta(minutes=1)
+        await target.db.execute(update(NetworkBlock).values(expires_at=past))
+        await target.db.commit()
+        await target.settle()
+    else:
+        await target.disarm("blocked" if by.endswith("name") else None)
+        await target.work()
+    assert target.device.where(IP) == ["trial"]
+    assert target.device.where(OTHER) == []
+    for block in (theirs, ours):
+        assert await target.says(block) == []
+
+
+@LISTS
+async def test_an_entry_that_goes_while_the_block_is_in_force_is_put_back_as_ours(
+    target: _Target,
+) -> None:
+    target.device.held["trial"].add(IP)
+    block = await target.block()
+    target.device.held["trial"].clear()
+    await target.settle()
+    assert target.device.where(IP) == ["trial"]
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@LISTS
+async def test_a_block_that_moves_leaves_the_entries_of_others_in_both_places(
+    target: _Target,
+) -> None:
+    """One of them is in the first alias already, the other one in the second."""
+    target.device.held["trial"].add(IP)
+    target.device.held["blocked"].add(OTHER)
+    blocks = [await target.block(), await target.block(OTHER)]
+    await target.arm("blocked")
+    await target.settle()
+    assert target.device.held["trial"] == {IP}
+    assert target.device.held["blocked"] == {IP, OTHER}
+    for block in blocks:
+        assert await target.says(block) == [("pushed", None)]
+        await target.lift(block)
+    assert target.device.held["trial"] == {IP}
+    assert target.device.held["blocked"] == {OTHER}
+
+
+@OPNSENSE
+async def test_an_entry_that_was_there_before_stays_in_a_renamed_alias(target: _Target) -> None:
+    target.device.held["trial"].add(IP)
+    block = await target.block()
+    target.device.rename("trial", "blocked")
+    await target.arm("blocked")
+    await target.settle()
+    await target.lift(block)
+    assert target.device.where(IP) == ["blocked"]
+
+
+@LISTS
+async def test_an_entry_in_the_new_place_stays_when_ours_was_taken_out_by_hand(
+    target: _Target,
+) -> None:
+    """The old alias is still there, so it was not renamed."""
+    block = await target.block()
+    target.device.held["trial"].discard(IP)
+    target.device.held["blocked"].add(IP)
+    await target.arm("blocked")
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(IP) == ["blocked"]
+
+
+@LISTS
+async def test_what_a_pass_that_stopped_half_way_has_put_is_ours(
+    target: _Target, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker ends after the device has the address and before the pass is written down."""
+    with monkeypatch.context() as broken:
+
+        def stop(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("the worker was stopped")
+
+        broken.setattr(reconcile, "_confirm", stop)
+        block = await target.ask()
+        await target.work()
+    assert target.device.where(IP) == ["trial"]
+    ((state, _error),) = await target.says(block)
+    assert state == "pending"
+
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@LISTS
+@pytest.mark.parametrize("what", ["lifted", "moved"])
+async def test_what_changes_between_the_two_turns_of_a_pass_counts(
+    target: _Target, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """A pass writes down what it will put on the device, and starts over. The block is
+    lifted in between, or the target gets another name and another pass moves the block,
+    and one that was in force before."""
+    older = await target.block(OTHER)
+    target.device.did.clear()
+    note = reconcile._note_first
+    between: list[str] = []
+    block = await target.ask()
+
+    async def then(*args: Any) -> bool:
+        noted = await note(*args)
+        if noted and not between:
+            between.append(what)
+            if what == "lifted":
+                await target._call("DELETE", f"/blocks/{block}")
+            else:
+                await target.arm("blocked")
+                await target.work()
+        return noted
+
+    monkeypatch.setattr(reconcile, "_note_first", then)
+    await target.work()
+    assert between == [what]
+    if what == "lifted":
+        assert target.device.did == []
+        return
+    for ip, one in ((IP, block), (OTHER, older)):
+        assert target.device.where(ip) == ["blocked"]
+        await target.lift(one)
+        assert target.device.where(ip) == []
+
+
+@pytest.mark.parametrize("target", ["opnsense"], indirect=True)
+async def test_an_address_whose_alias_was_not_loaded_is_ours(target: _Target) -> None:
+    target.device.refuses["reload"] = "it said no"
+    block = await target.block()
+    assert await target.says(block) == [("error", "reconfigure failed: it said no")]
+    target.device.refuses.clear()
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@LISTS
+async def test_a_push_that_an_older_version_could_not_finish_is_ours(target: _Target) -> None:
+    """It wrote no place on such a row, and the address can be on the device."""
+    block = await target.block()
+    await target.write_rows(places=None, last_pushed_at=None, push_status="error")
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@LISTS
+async def test_two_targets_on_one_device_leave_nothing_behind(target: _Target) -> None:
+    """The second one finds the address there, put by the first."""
+    first = await target.row()
+    secret = "api_secret_encrypted" if target.kind == "opnsense" else "api_key_encrypted"
+    second = target.model(
+        name="fw1 again",
+        ipam_space_id=first.ipam_space_id,
+        host=first.host,
+        **{secret: getattr(first, secret)},
+    )
+    target.db.add(second)
+    await target.db.commit()
+    ids = (target.id, second.id)
+    target.id = second.id
+    await target.arm("trial")
+    block = await target.block()
+    assert await target.says(block) == [("pushed", None)] * 2
+    assert target.device.did.count("put trial") == 1
+    for one in ids:  # one after the other, and the other one goes on in between
+        assert target.device.where(IP) == ["trial"]
+        target.id = one
+        await target.disarm()
+        await target.settle()
+    assert target.device.where(IP) == []
+
+
+@LISTS
+async def test_the_preview_does_not_take_off_what_was_there_before(target: _Target) -> None:
+    target.device.held["trial"].add(IP)
+    theirs, ours = await target.block(), await target.block(OTHER)
+    for block in (theirs, ours):
+        await target._call("DELETE", f"/blocks/{block}")
+    path = f"/targets/{target.kind}/{target.id}/reconcile?preview=true"
+    assert (await target._call("POST", path))["to_remove"] == [OTHER]
 
 
 # ── Meraki: the networks where it was put ────────────────────────────
