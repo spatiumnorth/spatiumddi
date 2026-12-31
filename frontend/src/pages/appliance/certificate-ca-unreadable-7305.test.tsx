@@ -94,6 +94,30 @@ describe("unreadable appliance CA", () => {
     await waitFor(() => expect(activate).toHaveBeenCalledTimes(1));
   });
 
+  it("shows a refused Activate, in the question and on the page", async () => {
+    const refusal = {
+      response: { status: 409, data: { detail: "The key does not match." } },
+    };
+    let activate = mount(["branch-dns"]);
+    activate.mockRejectedValue(refusal);
+    fireEvent.click(await screen.findByRole("button", { name: "Activate" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Activate anyway" }),
+    );
+    expect(await screen.findByText("The key does not match.")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Activate anyway" }),
+    ).toBeTruthy();
+
+    cleanup();
+    activate = mount([]);
+    activate.mockRejectedValue(refusal);
+    fireEvent.click(await screen.findByRole("button", { name: "Activate" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "The key does not match.",
+    );
+  });
+
   it("activates at once when nothing would be lost", async () => {
     const activate = mount([]);
     fireEvent.click(await screen.findByRole("button", { name: "Activate" }));

@@ -236,6 +236,12 @@ export function CertificatesTab() {
         </FormError>
       )}
 
+      {activate.error && !riskyActivate && (
+        <FormError className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
+          The certificate was not activated: {extractError(activate.error)}
+        </FormError>
+      )}
+
       {isLoading ? (
         <div className="py-12 text-center text-sm text-muted-foreground">
           Loading…
@@ -338,11 +344,18 @@ export function CertificatesTab() {
         }
         confirmLabel="Activate anyway"
         tone="destructive"
-        onClose={() => setRiskyActivate(null)}
-        onConfirm={() => {
-          if (riskyActivate) activate.mutate(riskyActivate.cert.id);
+        onClose={() => {
           setRiskyActivate(null);
+          activate.reset();
         }}
+        onConfirm={() =>
+          riskyActivate &&
+          activate.mutate(riskyActivate.cert.id, {
+            onSuccess: () => setRiskyActivate(null),
+          })
+        }
+        loading={activate.isPending}
+        error={activate.error ? extractError(activate.error) : null}
       />
 
       <ConfirmModal
