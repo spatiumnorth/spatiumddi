@@ -146,6 +146,26 @@ async def test_a_zone_holding_txt_records_can_be_deleted(
     assert world.gone
 
 
+@pytest.mark.parametrize("beside_an_address", [False, True], ids=["txt-only", "with-a"])
+@pytest.mark.parametrize("held", [f'"{TOKEN}"', TOKEN], ids=["quoted", "bare"])
+async def test_a_one_word_txt_typed_without_quotes_does_not_keep_a_google_zone(
+    monkeypatch: pytest.MonkeyPatch, held: str, beside_an_address: bool
+) -> None:
+    # The delete check (#7306) and the step that empties the zone must read
+    # this value alike, or the zone is emptied around it and then refused.
+    world = install(monkeypatch, "google_dns")
+    world.put("@", held)
+    records = [_rec(TOKEN)]
+    if beside_an_address:
+        world.put("www", "192.0.2.80", rtype="A")
+        records.append(RecordData(name="www", record_type="A", value="192.0.2.80", ttl=300))
+
+    await _delete_zone("google_dns", records)
+
+    assert world.gone
+    assert world.rrsets == []
+
+
 @pytest.mark.parametrize("driver", DRIVERS)
 async def test_text_we_do_not_have_stays_and_keeps_the_zone(
     monkeypatch: pytest.MonkeyPatch, driver: str
