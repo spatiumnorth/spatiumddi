@@ -346,6 +346,33 @@ async def test_401_raises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_find_client_reads_the_list_of_a_network_once() -> None:
+    """Block Sync asks every network about each client (#6992)."""
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        network = request.url.path.split("/")[-2]
+        if network == "N2" and len(asked) == 2:
+            return httpx.Response(500, json={"errors": ["try again"]})
+        rows = [("k1", "aa:bb:cc:00:00:01"), ("", "aa:bb:cc:00:00:02"), ("k9", "aa:bb:cc:00:00:01")]
+        clients = [{"id": key, "mac": mac} for key, mac in rows]
+        return httpx.Response(200, json=clients if network == "N1" else [])
+
+    client = _client_with_handler(handler)
+    try:
+        assert await client.find_client("N1", "aa-bb-cc-00-00-01") == "k1"
+        with pytest.raises(MerakiClientError):
+            await client.find_client("N2", "aa:bb:cc:00:00:01")
+        assert await client.find_client("N1", "aa:bb:cc:00:00:02") is None
+        for _ in range(2):  # an error is not remembered
+            assert await client.find_client("N2", "aa:bb:cc:00:00:01") is None
+    finally:
+        await client._client.aclose()  # type: ignore[union-attr]
+    assert [path.split("/")[-2] for path in asked] == ["N1", "N2", "N2"]
+
+
+@pytest.mark.asyncio
 async def test_find_client_matches_by_mac() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

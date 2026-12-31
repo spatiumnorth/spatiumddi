@@ -945,8 +945,8 @@ async def reconcile_panos(db: AsyncSession, fw: PANOSFirewall) -> BlockSyncSumma
 # ``block_policy_name`` (the Meraki built-in ``Blocked``) via the Dashboard
 # API. The cloud applies it immediately (no on-prem deploy). Like UniFi there
 # is no cheap "list blocked" read, so convergence is push-row driven with a
-# periodic re-assert. Blocking a MAC means resolving it to a (network, client)
-# across the org's appliance networks first.
+# periodic re-assert. A policy holds in one network, and each network has a client of
+# its own for a MAC, so a block goes into every one that knows the MAC (#6992).
 
 
 def _meraki_client(org: MerakiOrg) -> MerakiClient:
@@ -969,24 +969,16 @@ def meraki_config_error(org: MerakiOrg) -> str | None:
     return None
 
 
-async def _meraki_resolve(client: MerakiClient, networks: list, mac: str) -> tuple[str, str] | None:
-    """Find the (network_id, client_id) for a MAC across the org's appliance
-    networks. Returns None when the MAC isn't currently seen anywhere."""
-    for net in networks:
-        client_id = await client.find_client(net.id, mac)
-        if client_id is not None:
-            return net.id, client_id
-    return None
-
-
 async def _meraki_find(
-    client: MerakiClient, networks: list, mac: str
-) -> tuple[list[str], dict[str, str]]:
-    """A place, ``<network>/<client>``, for every network that knows a MAC address, and
-    the networks that could not be asked, with the reason."""
+    client: MerakiClient, networks: list, mac: str, unasked: dict[str, str]
+) -> list[str]:
+    """A place, ``<network>/<client>``, for every network that knows a MAC address. A
+    network that could not be asked goes into ``unasked`` with the reason, and is not
+    asked again in this pass."""
     places: list[str] = []
-    unasked: dict[str, str] = {}
     for net in networks:
+        if net.id in unasked:
+            continue
         try:
             client_id = await client.find_client(net.id, mac)
         except MerakiClientError as exc:
@@ -994,7 +986,40 @@ async def _meraki_find(
             continue
         if client_id is not None:
             places.append(f"{net.id}/{client_id}")
-    return places, unasked
+    return places
+
+
+async def _meraki_block(
+    client: MerakiClient,
+    networks: list,
+    mac: str,
+    policy: str,
+    before: list[str],
+    unasked: dict[str, str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Set the policy in every network that knows a client, and where it was set
+    ``before``. Returns the places a lift has to go to, the ones that took the policy in
+    this pass, and what went wrong."""
+    names = {net.id: net.name or net.id for net in networks}
+    found = await _meraki_find(client, networks, mac, unasked)
+    places, took, wrong = list(before), [], []
+    for place in [*found, *(p for p in before if p not in found)]:
+        net_id, _, client_id = place.partition("/")
+        if net_id not in names:
+            continue  # not a network of this target any more; the lift still goes there
+        try:
+            await client.set_client_policy(net_id, client_id, policy)
+            took.append(place)
+        except MerakiClientError as exc:
+            if exc.status_code == 404 and place not in found:
+                places.remove(place)  # the client is gone from that network
+                continue
+            wrong.append(f"not blocked in network {names[net_id]}: {exc}")
+            if exc.status_code is not None and exc.status_code < 500:
+                continue  # a plain no; without an answer the policy may be set
+        if place not in places:
+            places.append(place)
+    return places, took, wrong
 
 
 async def _meraki_lift(
@@ -1003,6 +1028,7 @@ async def _meraki_lift(
     rows: Iterable[tuple[NetworkBlockPush, NetworkBlock | None]],
     client: MerakiClient,
     networks: list,
+    unasked: dict[str, str],
     taken: list[str],
 ) -> None:
     """Set the clients back to Normal, each in the networks where it was blocked."""
@@ -1029,7 +1055,7 @@ async def _meraki_lift(
             known.append((push, b))
             continue
         # Blocked by a version that did not keep where: every network that knows the client.
-        places, unasked = await _meraki_find(client, networks, b.value)
+        places = await _meraki_find(client, networks, b.value, unasked)
         left = list(unasked.values())
         if not left and not places and push.last_pushed_at is not None:
             left = [_MERAKI_UNSEEN]
@@ -1098,10 +1124,11 @@ async def reconcile_meraki(db: AsyncSession, org: MerakiOrg) -> BlockSyncSummary
     try:
         async with _meraki_client(org) as client:
             networks = await client.list_networks(list(org.network_ids or []))
+            unasked: dict[str, str] = {}
 
             # Lift — restore lifted/expired/deleted blocks to Normal.
             ended = _to_lift(pushes, block_by_id, now)
-            await _meraki_lift(db, summary, ended, client, networks, removed_vals)
+            await _meraki_lift(db, summary, ended, client, networks, unasked, removed_vals)
 
             # (Re)assert active blocks. Periodic re-assert because Meraki has no
             # "list blocked" read (mirrors UniFi).
@@ -1115,39 +1142,33 @@ async def reconcile_meraki(db: AsyncSession, org: MerakiOrg) -> BlockSyncSummary
                 )
                 if is_pushed and not stale:
                     continue
-                try:
-                    found = await _meraki_resolve(client, networks, b.value)
-                    if found is None:
-                        # The MAC isn't currently seen in any network — record a
-                        # soft error so the operator knows it's not yet enforced;
-                        # the next sweep retries (the device may reappear).
-                        _upsert_push(
-                            db,
-                            push,
-                            b.id,
-                            "meraki",
-                            org.id,
-                            now,
-                            status="error",
-                            error="client not currently seen in any org network",
-                        )
-                        summary.errors += 1
-                        continue
-                    net_id, client_id = found
-                    await client.set_client_policy(net_id, client_id, policy)
-                    # A row of a version that did not keep where stays without: a lift
-                    # looks in every network, as this one may not be the only one.
-                    old = push is not None and push.places is None and push.last_pushed_at
-                    place = None if old else f"{net_id}/{client_id}"
-                    _upsert_push(db, push, b.id, "meraki", org.id, now, place=place)
-                    if not is_pushed:
-                        added_vals.append(b.value)
-                        summary.added += 1
-                except MerakiClientError as exc:
-                    _upsert_push(
-                        db, push, b.id, "meraki", org.id, now, status="error", error=str(exc)
-                    )
-                    summary.errors += 1
+                before = list(push.places or ()) if push is not None else []
+                places, took, wrong = await _meraki_block(
+                    client, networks, b.value, policy, before, unasked
+                )
+                if not places and not wrong:
+                    # The MAC isn't currently seen in any network — record a
+                    # soft error so the operator knows it's not yet enforced;
+                    # the next sweep retries (the device may reappear).
+                    wrong = ["client not currently seen in any org network"]
+                wrong += unasked.values()
+                # Written to the audit log when a network has it that had it not.
+                never = push is None or push.last_pushed_at is None
+                if took and (never or not set(took) <= set(before)):
+                    added_vals.append(b.value)
+                    summary.added += 1
+                status = "error" if wrong else "pushed"
+                # NULL on a row of a version that did not keep where: it stays unknown
+                # as long as no network knows the client.
+                known = push is None or push.places is not None
+                push = _upsert_push(
+                    db, push, b.id, "meraki", org.id, now, status=status, error="; ".join(wrong)
+                )
+                if places or known:
+                    push.places = places
+                if took:
+                    push.last_pushed_at = now
+                summary.errors += bool(wrong)
     except MerakiClientError as exc:
         summary.ok = False
         summary.error = str(exc)
@@ -1175,7 +1196,7 @@ def _upsert_push(
     status: str = "pushed",
     error: str | None = None,
     place: str | None = None,
-) -> None:
+) -> NetworkBlockPush:
     """``place``: where the value was put, kept on the row for the lift (#6990)."""
     if push is None:
         push = NetworkBlockPush(
@@ -1185,11 +1206,12 @@ def _upsert_push(
         )
         db.add(push)
     push.push_status = status
-    push.last_error = error
+    push.last_error = error or None
     if status == "pushed":
         push.last_pushed_at = now
     if place is not None and place not in (push.places or ()):
         push.places = [*(push.places or ()), place]
+    return push
 
 
 async def _leave(
@@ -1341,7 +1363,7 @@ async def lift_all_for_target(
                 return summary  # no org/creds to work with; leave rows as-is
             async with _meraki_client(org) as client:
                 networks = await client.list_networks(list(org.network_ids or []))
-                await _meraki_lift(db, summary, rows, client, networks, removed_vals)
+                await _meraki_lift(db, summary, rows, client, networks, {}, removed_vals)
     except _CLIENT_ERRORS as exc:
         summary.ok = False
         summary.error = str(exc)

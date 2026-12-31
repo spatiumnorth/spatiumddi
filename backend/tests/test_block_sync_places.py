@@ -1,5 +1,6 @@
 """Block Sync: a value comes off the device from where it was put (#6990), and only
-when it was Block Sync that put it there (#6991).
+when it was Block Sync that put it there (#6991). In Meraki it is put into every
+network that knows the client (#6992).
 
 Driven as a person drives it: the target is armed and changed, and blocks are made
 and lifted, through the API; what the routes queue is run, then the sweep of every
@@ -153,11 +154,13 @@ class _Meraki(_Device):
     def __init__(self) -> None:
         super().__init__()
         self.networks = {"N_1": "Head office", "N_2": "Branch"}
+        self.covered = set(self.networks)  # the target's list of networks
         self.seen: dict[str, set[str]] = {"N_1": set(), "N_2": set()}
         self.lists: list[str] = []
 
     async def list_networks(self, network_ids: list[str] | None = None) -> list[Any]:
-        return [SimpleNamespace(id=n, name=name) for n, name in self.networks.items()]
+        networks = [(n, name) for n, name in self.networks.items() if n in self.covered]
+        return [SimpleNamespace(id=n, name=name) for n, name in networks]
 
     async def find_client(self, network_id: str, mac: str) -> str | None:
         self.lists.append(network_id)
@@ -166,9 +169,10 @@ class _Meraki(_Device):
         return f"k{mac[-2:]}" if mac in self.seen[network_id] else None
 
     async def set_client_policy(self, network_id: str, client_id: str, policy: str) -> None:
-        if network_id in self.gone:
-            raise MerakiClientError(f"PUT /networks/{network_id}: HTTP 404", status_code=404)
         assert policy in ("Blocked", "Normal")
+        answer = "HTTP 404" if network_id in self.gone else self.refuses.get(network_id, "")
+        if answer:
+            raise MerakiClientError(answer, status_code=int(answer[5:]))
         self._write(
             "put" if policy == "Blocked" else "take",
             self.networks[network_id],
@@ -1103,6 +1107,218 @@ async def test_a_client_that_was_never_blocked_anywhere_goes_without_an_error(
     assert state == "error" and "not currently seen" in error
     await target.write_rows(places=None)  # as a version before wrote it
     await target.lift(block)
+    assert await target.says(block) == []
+
+
+# ── Meraki: every network that knows the client (#6992) ──────────────
+
+
+@MERAKI
+async def test_a_client_is_blocked_in_every_network_that_knows_it(target: _Target) -> None:
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    block = await target.block()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+    assert await target.audited() == [
+        {"added": [MAC], "removed": []},
+        {"added": [], "removed": [MAC]},
+    ]
+
+
+@MERAKI
+@pytest.mark.parametrize("answer", ["HTTP 500", "HTTP 403", "HTTP 404"])
+async def test_a_network_that_does_not_take_the_block_is_named(
+    target: _Target, answer: str
+) -> None:
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    target.device.refuses["N_2"] = answer
+    block = await target.block()
+    assert target.device.where(MAC) == ["Head office"]
+    assert await target.says(block) == [("error", f"not blocked in network Branch: {answer}")]
+    assert (await target.row()).last_block_sync_error == "1 push error(s)"
+
+    target.device.refuses.clear()
+    await target.settle()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    assert await target.says(block) == [("pushed", None)]
+
+
+@MERAKI
+async def test_a_network_that_cannot_be_asked_is_named_and_asked_once_a_pass(
+    target: _Target,
+) -> None:
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    target.device.refuses["ask N_2"] = "it said no"
+    block, unseen = await target.ask(), await target.ask("02:57:80:00:17:02")
+    target.queued.clear()
+    target.device.lists.clear()
+    await tasks._run_one("meraki", str(target.id))
+    assert target.device.lists.count("N_2") == 1
+    assert target.device.where(MAC) == ["Head office"]
+    left = "could not ask network Branch: it said no"
+    assert await target.says(block) == [("error", left)]
+    ((state, error),) = await target.says(unseen)
+    assert state == "error" and "not currently seen" in error and left in error
+
+    target.device.refuses.clear()
+    await target.settle()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    assert await target.says(block) == [("pushed", None)]
+
+
+@MERAKI
+async def test_a_client_that_turns_up_in_another_network_is_blocked_there_too(
+    target: _Target,
+) -> None:
+    target.device.seen["N_1"].add(MAC)
+    block = await target.block()
+    target.device.seen["N_2"].add(MAC)
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    assert await target.says(block) == [("pushed", None)]
+
+
+@MERAKI
+async def test_a_client_that_moves_to_another_network_stays_blocked_in_the_first(
+    target: _Target,
+) -> None:
+    target.device.seen["N_1"].add(MAC)
+    block = await target.block()
+    target.device.seen = {"N_1": set(), "N_2": {MAC}}
+    target.device.held["Head office"].clear()  # set to Normal in the dashboard by hand
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    await target.lift(block)
+    assert target.device.where(MAC) == []
+
+
+@MERAKI
+async def test_a_client_that_none_has_seen_for_a_month_is_blocked_where_it_was(
+    target: _Target,
+) -> None:
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    target.device.seen["N_2"].clear()
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+
+    # Its entry is gone from the network: it is blocked nowhere any more.
+    target.device.gone.add("N_2")
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "not currently seen" in error
+    assert [p["there_before"] for p in await target.pushes(block)] == [False]
+    await target.lift(block)
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_network_that_is_not_covered_any_more_gets_the_lift_only(target: _Target) -> None:
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    block = await target.block()
+    target.device.covered = {"N_1"}
+    target.device.did.clear()
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    assert target.device.did == ["put Head office"]
+    await target.lift(block)
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_the_only_network_that_knows_a_client_refuses_it(target: _Target) -> None:
+    target.device.seen["N_2"].add(MAC)
+    target.device.refuses["N_2"] = "HTTP 403"
+    block = await target.block()
+    assert await target.says(block) == [("error", "not blocked in network Branch: HTTP 403")]
+    target.device.refuses["N_2"] = "HTTP 502"  # no word whether it is blocked
+    await target.settle()
+    assert await target.audited() == []
+    target.device.refuses.clear()
+    await target.settle()
+    assert await target.audited() == [{"added": [MAC], "removed": []}]
+
+
+@MERAKI
+async def test_a_block_that_went_nowhere_is_lifted_while_a_network_cannot_be_asked(
+    target: _Target,
+) -> None:
+    target.device.refuses["ask N_2"] = "HTTP 403"
+    block = await target.block()
+    ((state, _error),) = await target.says(block)
+    assert state == "error"
+    await target.lift(block)
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_network_that_never_took_the_block_does_not_hold_up_the_lift(
+    target: _Target,
+) -> None:
+    """The key may read it and not write it."""
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    target.device.refuses["N_2"] = "HTTP 403"
+    block = await target.block()
+    await target.lift(block)
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+@pytest.mark.parametrize("answer", ["HTTP 502", "it did not answer"])
+async def test_a_block_that_may_have_been_taken_is_lifted(target: _Target, answer: str) -> None:
+    """The answer was lost, the policy was set."""
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    write = target.device.set_client_policy
+
+    async def lost(network_id: str, client_id: str, policy: str) -> None:
+        await write(network_id, client_id, policy)
+        if network_id == "N_2" and policy == "Blocked":
+            code = int(answer[5:]) if answer.startswith("HTTP") else None
+            raise MerakiClientError(answer, status_code=code)
+
+    target.device.set_client_policy = lost
+    block = await target.block()
+    assert await target.says(block) == [("error", f"not blocked in network Branch: {answer}")]
+    target.device.seen["N_2"].clear()
+    await target.lift(block)
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_half_blocked_client_is_not_written_to_the_audit_log_every_minute(
+    target: _Target,
+) -> None:
+    target.device.seen = {"N_1": {MAC}, "N_2": {MAC}}
+    target.device.refuses["N_2"] = "HTTP 403"
+    await target.block()
+    await target.settle()
+    assert await target.audited() == [{"added": [MAC], "removed": []}]
+    target.device.refuses.clear()
+    await target.settle()
+    await target.settle()
+    assert await target.audited() == [{"added": [MAC], "removed": []}] * 2
+
+
+@MERAKI
+async def test_an_older_block_goes_into_the_other_networks_too(target: _Target) -> None:
+    block = await _blocked_by_an_older_version(target, "N_1", "N_2")
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    for seen in target.device.seen.values():
+        seen.clear()
+    await target.lift(block)
+    assert target.device.where(MAC) == []
     assert await target.says(block) == []
 
 
