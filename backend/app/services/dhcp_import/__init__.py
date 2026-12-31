@@ -30,6 +30,7 @@ from .commit import (
     drop_invalid_pools,
     drop_invalid_reservations,
     drop_unservable_hostnames,
+    windows_group_keeps_state,
 )
 from .isc_dhcp_parser import IscImportError, parse_isc_config
 from .kea_parser import KeaImportError, parse_kea_config
@@ -50,6 +51,7 @@ __all__ = [
     "ScopeConflict",
     "WindowsDHCPImportError",
     "commit_import",
+    "windows_group_keeps_state",
     "describe_mirrors",
     "detect_conflicts",
     "drop_invalid_options",

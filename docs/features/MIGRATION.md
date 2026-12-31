@@ -318,6 +318,11 @@ servers. A scope that is disabled on Windows stays disabled either way. A Kea
 or ISC file import keeps each scope's state from the file, as before;
 unticking the box (`enable_scopes: false`) imports them disabled.
 
+**Into the group the Windows server is in**, each scope keeps the state it has on
+Windows and the box is not offered: a scope stored as disabled there would be
+switched off on Windows by its next save. The same goes for a group that holds
+Windows servers only.
+
 **Overwrite** never disables a scope that is already enabled here unless the
 scopes are being enabled from the source, whose state they then take.
 
