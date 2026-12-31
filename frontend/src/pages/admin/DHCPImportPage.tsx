@@ -869,7 +869,7 @@ function WarnBlock({ title, items }: { title: string; items: string[] }) {
   );
 }
 
-function CommitResultPanel({
+export function CommitResultPanel({
   result,
   onReset,
 }: {
