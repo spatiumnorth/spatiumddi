@@ -4519,7 +4519,7 @@ async def _apply_create_dhcp_static(
     # Windows / cloud write-through (raises before anything commits), agent
     # wake, the IPAM ``static_dhcp`` mirror, then the cached subnet / block
     # counts. All in this one transaction, committed below.
-    removed = await push_static_change(db, row, action="create")
+    removed = await push_static_change(db, row, action="create", description_changed=True)
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(

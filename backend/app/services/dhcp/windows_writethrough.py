@@ -92,7 +92,7 @@ import asyncio
 import ipaddress
 import uuid
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,7 +103,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import get_driver
 from app.drivers.dhcp.base import RemoveReservationItem
-from app.drivers.dhcp.windows import failover_management_blocker
+from app.drivers.dhcp.windows import failover_management_blocker, lost_letters
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPStaticAssignment
 from app.models.ipam import Subnet
 from app.services.dhcp.cloud_writethrough import (
@@ -646,6 +646,7 @@ async def push_scope_upsert(
     *,
     adopt_existing: bool = False,
     placement: WindowsPlacement | None = None,
+    typed: Collection[str] = (),
 ) -> None:
     """Push a scope create/update to the agentless members of the scope's group.
 
@@ -663,6 +664,8 @@ async def push_scope_upsert(
     written create-or-update; two or more are probed, and only the members
     that already hold the scope are written, update-only. ``placement``
     decides where a scope no member holds yet goes (``WindowsPlacement``).
+
+    ``typed``: the text fields the request has just set (#7413).
     """
     # Cloud/REST members first — independent of, and not gated by, the Windows
     # early-return below (a cloud-only group has no Windows members).
@@ -699,6 +702,7 @@ async def push_scope_upsert(
             is_active=bool(scope.is_active),
             options=canonical_domain_options(scope.options),
             create_if_missing=create[server.id],
+            **({"typed": typed} if typed else {}),
         )
         if applied is False:
             # The probe saw it on this member seconds ago. Re-creating it here
@@ -1128,6 +1132,7 @@ async def push_static_change(
     prev_mac: str | None = None,
     prev_ip: str | None = None,
     hostname_changed: bool = True,
+    description_changed: bool = False,
 ) -> list[str]:
     """Push a static assignment change to the Windows members that hold the scope.
 
@@ -1145,6 +1150,9 @@ async def push_static_change(
     #6168: an update with ``hostname_changed=False`` leaves the name Windows
     holds alone. The stored host name is a cleaned form, so writing it back on
     a tags or description edit renamed ``réception``.
+
+    #7413: ``description_changed`` says the request set the description, so a
+    "?" in it was typed; otherwise it is compared with what Windows holds.
     """
     scope = await db.get(DHCPScope, static.scope_id)
     if scope is None:
@@ -1220,7 +1228,8 @@ async def push_static_change(
             ip_changed = prev_ip is not None and _norm_ip(prev_ip) != _norm_ip(
                 str(static.ip_address)
             )
-            if (mac_changed or ip_changed) and (keep_name or "\ufffd" in description):
+            unsure = "\ufffd" in description or ("?" in description and not description_changed)
+            if (mac_changed or ip_changed) and (keep_name or unsure):
                 # The remove below loses Windows' own text: read it first.
                 before = await driver.read_reservations(  # type: ignore[attr-defined]
                     server,
@@ -1230,8 +1239,9 @@ async def push_static_change(
                 for row in before.get("rows", [])[:1]:
                     if keep_name:
                         hostname, keep_name = str(row.get("name") or ""), False
-                    if "\ufffd" in description:
-                        description = str(row.get("description") or "")
+                    held_text = str(row.get("description") or "")
+                    if "\ufffd" in description or (unsure and lost_letters(description, held_text)):
+                        description = held_text
             if mac_changed:
                 # Old MAC's reservation must go; the new MAC gets a
                 # fresh add below.
@@ -1255,6 +1265,7 @@ async def push_static_change(
             hostname=hostname,
             description=description,
             **({"keep_name": True} if keep_name else {}),
+            **({"typed": ("description",)} if description_changed else {}),
         )
         return applied
 
