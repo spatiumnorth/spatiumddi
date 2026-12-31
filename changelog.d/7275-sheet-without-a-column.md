@@ -10,4 +10,5 @@
   column and leave the cell empty. The preview names the headings that it did
   not read, and says how many records every view will answer. A row is refused
   when it does not say which of several records it changes, and when the file
-  has no `view` column and only views have the name of its new record.
+  has no `view` column and only views have the name of its new record. A file
+  is not refused for a TTL that it does not change.

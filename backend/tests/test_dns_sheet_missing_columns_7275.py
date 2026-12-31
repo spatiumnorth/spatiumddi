@@ -473,3 +473,25 @@ async def test_a_number_in_the_value_is_said(client: AsyncClient, db_session: As
     assert [(u["priority"], u["ttl"], u["changed_fields"]) for u in p["to_update"]] == [
         (20, 600, ["priority"])
     ]
+
+
+@pytest.mark.parametrize("columns", ["name,type,value,comment", ALL])
+async def test_a_ttl_that_the_sheet_leaves_alone_is_not_judged(
+    client: AsyncClient, db_session: AsyncSession, columns: str
+) -> None:
+    """Cloudflare takes no TTL under 30 (#2942). A record from before that rule
+    can get a comment, as on the record API: the TTL is not what changes."""
+    h = await _headers(db_session)
+    grp, zone, servers = await _zone(db_session)
+    servers[0].driver = "cloudflare"
+    db_session.add(_rec(zone, "www", "A", "203.0.113.80", ttl=10))
+    await db_session.commit()
+    row = (await _state(db_session, zone))[0] | {"comment": "shop"}
+    done = await _commit(client, h, grp, zone, _sheet(columns, [row]))
+    assert done["updated"] == 1
+    assert await _state(db_session, zone) == [row]
+
+    # One that the sheet sets is judged.
+    data = _sheet(ALL, [row | {"ttl": "20"}])
+    refused = await _commit(client, h, grp, zone, data, expect=422)
+    assert "TTL 20" in refused["detail"]

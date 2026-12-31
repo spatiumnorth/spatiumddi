@@ -2453,7 +2453,9 @@ a UTF-16 BOM (Excel's "Unicode text"); an unreadable file or a corrupt sheet
 is a 422, never a 500.
 
 **A record whose TTL predates the #2073 bounds** (negative, say) re-imports
-with its TTL as it is; a row that sets a TTL out of bounds is a row error.
+with its TTL as it is; a row that sets a TTL out of bounds is a row error. So
+does one with a TTL that the group's cloud provider does not take (#2942): only
+a TTL that the sheet changes is judged.
 
 **Copilot.** `export_dns_zone_records` (read-only, enabled by default) returns
 the same rows as the export. There is no import tool: a bulk write is the

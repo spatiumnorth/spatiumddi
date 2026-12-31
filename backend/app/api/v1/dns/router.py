@@ -14942,7 +14942,7 @@ async def import_zone_spreadsheet_commit(
             (
                 u.candidate.record_type,
                 u.candidate.value if "value" in u.changed else None,
-                u.candidate.ttl,
+                u.candidate.ttl if "ttl" in u.changed else None,
             )
             for u in plan.updates
         ],
