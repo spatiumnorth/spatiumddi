@@ -13,5 +13,5 @@
   open which of several records it changes. So is one in a file without a
   `view` column that leaves open which view its new record is for, because only
   views have that name, and so is a replace without that column that would open
-  the whole zone to another view. A file is not refused for a TTL that it does
-  not change.
+  the whole zone to a view or close it to one. A file is not refused for a TTL
+  that it does not change.

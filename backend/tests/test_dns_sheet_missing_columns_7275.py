@@ -395,6 +395,28 @@ async def test_a_pinned_zone_has_one_view_to_mean(
     assert [c["value"] for c in p["to_create"]] == ["198.51.100.4"]
 
 
+@pytest.mark.parametrize("others", [["outside"], ["inside", "outside"]])
+async def test_a_pinned_zone_asks_for_a_name_that_another_view_has(
+    client: AsyncClient, db_session: AsyncSession, others: list[str]
+) -> None:
+    """``db`` has an address in ``outside`` from before the zone was pinned to
+    ``inside``. A new one could be meant for either, and would be answered
+    inside."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    views = {n: DNSView(group_id=grp.id, name=n) for n in ("inside", "outside")}
+    db_session.add_all(views.values())
+    await db_session.flush()
+    zone.view_id = views["inside"].id
+    for i, n in enumerate(others):
+        db_session.add(_rec(zone, "db", "A", f"198.51.100.{i}", view_id=views[n].id))
+    await db_session.commit()
+    data = _sheet("name,type,value", [_row("db", "A", "198.51.100.9")])
+    p = await _preview(client, h, grp, zone, data)
+    reasons = [(e["row"], f" {', '.join(others)}," in e["reason"]) for e in p["errors"]]
+    assert reasons == [(2, True)]
+
+
 @pytest.mark.parametrize("views", [["inside"], ["inside", "outside"]])
 async def test_where_one_view_serves_the_zone_there_is_no_question(
     client: AsyncClient, db_session: AsyncSession, views: list[str]
@@ -618,16 +640,15 @@ async def test_a_sheet_without_a_view_column_closes_the_zone_to_no_view(
     client: AsyncClient, db_session: AsyncSession, more: int, deletes: str, step: str
 ) -> None:
     """A replace that leaves out what ``outside`` has of its own: nobody there
-    would get an answer for any name of the zone, ``mail`` among them."""
+    would get an answer for any name of the zone, ``mail`` among them. That it
+    deletes ``gone`` too does not matter, as ``inside`` still has ``www``."""
     h = await _headers(db_session)
     grp, zone = await _www_in_two_views(db_session)
+    rows = [_row(f"x{i}", "A", f"203.0.113.9{i}", view="outside") for i in range(more)]
+    rows.append(_row("gone", "A", "198.51.100.9", view="inside"))
+    await _commit(client, h, grp, zone, _sheet("name,type,value,view", rows))
     before = await _state(db_session, zone)
-    outside = next(r for r in before if r["view"] == "outside")
-    extra = [outside | {"id": "", "name": f"x{i}", "value": f"203.0.113.9{i}"} for i in range(more)]
-    if extra:
-        await _commit(client, h, grp, zone, _sheet("name,type,value,view", extra))
-        before = await _state(db_session, zone)
-    kept = [r for r in before if r["view"] != "outside"]
+    kept = [r for r in before if r["view"] != "outside" and r["name"] != "gone"]
     data = _sheet("name,type,value", kept)
     if step == "preview":
         p = await _preview(client, h, grp, zone, data, mode="replace")
@@ -635,6 +656,7 @@ async def test_a_sheet_without_a_view_column_closes_the_zone_to_no_view(
         reason = p["errors"][0]["reason"]
         assert "close the whole zone" in reason and "(outside)" in reason
         assert deletes in reason and "column view" in reason
+        assert [n for n in p["notes"] if n.startswith("Views")] == []
         return
     await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE, expect=422)
     assert await _state(db_session, zone) == before

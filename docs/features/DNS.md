@@ -2393,18 +2393,20 @@ many there are. When the file has no `view` column and only views have the
 name, or have its records of that type, the row is an error that names those
 views: a new address for an inside name would be answered outside (#7275). Add
 the column to say where it belongs. There is no such question where one view
-alone will serve the zone and has the name itself: the zone is pinned to it,
-its records name no other, or the group has no other. Geo views (§17) count,
-as they answer every record without a view.
+alone serves the zone and no other view has the name: the zone is pinned to
+it, its records name no other, or the group has no other. Geo views (§17)
+count, as they answer every record without a view.
 
 **A few rows can open or close the whole zone to a view,** because a zone that
 is not pinned is served in the views that its records name, and in every view
 when they name none (§2). An import that deletes the last record with a view,
 or takes its view off, opens the zone to every view. One that adds the first
-record with a view closes it to the others. The preview's `notes` name the
-views that start or stop to answer the zone. A file without a `view` column
-does not say that the zone is to be opened: such a replace is refused, by an
-error without a row number.
+record with a view closes it to the others. Where two views have records, the
+one whose last record is deleted loses the whole zone. The preview's `notes`
+name the views that start or stop to answer the zone. A file without a `view`
+column does not say that this is meant, so it never opens or closes the zone:
+such a replace is refused, by an error without a row number that names the
+views and the records it would delete.
 
 Two rows that resolve to one record make the second an error, and so does a
 row that would leave the zone holding the same record twice — two identical new
