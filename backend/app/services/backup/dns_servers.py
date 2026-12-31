@@ -104,7 +104,7 @@ def _ahead(serial: str, of: str) -> str:
 # A zone's serial here is the latest one it is known to be served at: ours, or what a
 # server last reported past it (a signed zone, a client's own updates). ``restored_at`` is
 # when a backup was restored here last; a refused password has the same action. The records
-# of clients are noted with ours, and with those that an operator moved to the trash. A zone
+# of clients are noted with ours, and both with what an operator moved to the trash. A zone
 # counts whether it takes client updates now or not, as the restored one may.
 _CAPTURE = f"""
 DO $spatium$
@@ -150,7 +150,6 @@ BEGIN
                r.deleted_at IS NOT NULL AS in_trash, false AS one_value, false AS is_beside
           FROM public.dns_zone z JOIN public.dns_record r ON r.zone_id = z.id
          WHERE z.deleted_at IS NULL
-           AND (r.deleted_at IS NULL OR r.import_source = '{EXTERNAL_IMPORT_SOURCE}')
            AND z.group_id IN (SELECT group_id FROM public.dns_server
                                WHERE driver IN {_sql_list(INGEST_DRIVERS)});
     -- A server that was away has a name that was deleted meanwhile, until it is told.
@@ -301,8 +300,8 @@ $spatium$;
 # the trash do not say why they lack a name. There the archive's records stand, but for the
 # names that a client has written since: such a name counts with all its values. When the
 # archive has several for it, they can be other clients', and stand as well. A record that an
-# operator deleted is in the trash, or has one of ours in its place, and one that was renamed
-# still has its id: that is undone, like any other change.
+# operator deleted is in the trash, or one of ours took its place, which can be in the trash
+# itself by now. One that was renamed still has its id. That is undone, like any other change.
 _SETTLE_CLIENTS = """
 DO $spatium$
 BEGIN
@@ -417,7 +416,7 @@ BEGIN
        AND NOT EXISTS (
            SELECT 1 FROM pg_temp.spatium_live_dns_record n
             WHERE n.zone_id = l.zone_id AND n.label = l.label AND n.record_type = l.record_type
-              AND n.view_id = r.view_id);
+              AND n.view_id = r.view_id AND n.is_served);
     -- Several clients can share a name, as domain controllers do. One that has registered since
     -- comes beside those in the archive: it does not say that the others are gone.
     UPDATE pg_temp.spatium_live_dns_record l SET is_beside = true

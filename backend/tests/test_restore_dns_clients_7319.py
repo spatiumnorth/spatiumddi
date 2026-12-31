@@ -222,6 +222,7 @@ async def test_what_an_operator_did_to_a_clients_record_is_undone(site: Site) ->
         pytest.param([10, 11], None, {11: "rename"}, [10], [10, 11], id="one-renamed"),
         pytest.param([10], None, {10: "rename"}, [77], [77], id="renamed-and-registered-again"),
         pytest.param([10], None, {10: "change"}, [10, 99], [10], id="changed-and-registered-again"),
+        pytest.param([10], None, {10: "ours"}, [], [10], id="ours-put-over-it-and-deleted"),
     ],
 )
 @pytest.mark.parametrize("driver", ["bind9", "powerdns"])
@@ -258,11 +259,18 @@ async def test_what_an_operator_did_to_one_address_of_a_name_is_undone(
     if since is not None:
         await clients_have(*since)
     for address, action in by_hand.items():
-        of_it = DNSRecord.value == f"203.0.113.{address}"
-        record = await site.db.scalar(select(DNSRecord.id).where(of_it))
-        await site.db.commit()
+        if action == "ours":
+            # Its client's record goes with that, not to the trash.
+            record = await site.add(group, zone, "gc", "203.0.113.99")
+            await agent.sync()
+            await agent.read_back(ZONE)
+            assert await stored() == [("gc", "203.0.113.99")]
+        else:
+            of_it = DNSRecord.value == f"203.0.113.{address}"
+            record = str(await site.db.scalar(select(DNSRecord.id).where(of_it)))
+            await site.db.commit()
         url = f"/api/v1/dns/groups/{group}/zones/{zone}/records/{record}"
-        if action == "trash":
+        if action in ("trash", "ours"):
             resp = await site.client.delete(url, headers=site.headers)
         else:
             new = {"name": "renamed"} if action == "rename" else {"value": "203.0.113.99"}
@@ -773,6 +781,23 @@ async def test_a_zone_in_one_view_and_in_those_of_a_pool_that_answers_by_place(
     if not still:  # and nobody can know where the new one was meant to be answered
         now[("pc4", None)] = now.pop(("pc4", "internal"))
     assert await _in_views(site, zone) == now
+
+
+async def test_a_name_of_one_view_stays_in_it_beside_one_in_the_trash(site: Site) -> None:
+    """The live zone has the name in that view only in the trash. The client's record is from
+    there, not from another view, and nothing outside is told its address."""
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, *_BOTH)
+    await agent.ingest(ZONE, ("pc1", "203.0.113.1"), view="internal")
+    dump = await site.backup()
+    await site.execute(update(DNSRecord).values(deleted_at=func.now()))
+    await _views(site, group, "internal")
+    await agent.ingest(ZONE, ("pc1", "203.0.113.77"), view="internal")
+
+    await site.restore(dump)
+
+    assert await _in_views(site, zone) == {("pc1", "internal"): "203.0.113.77"}
 
 
 async def test_a_zone_that_was_moved_to_a_group_with_views_of_its_own(site: Site) -> None:
