@@ -184,6 +184,9 @@ class _Meraki(_Device):
             raise self.error(self.refuses[f"ask {network_id}"])
         return f"k{mac[-2:]}" if mac in self.seen[network_id] else None
 
+    async def network_exists(self, network_id: str) -> bool:
+        return network_id in self.networks
+
     async def set_client_policy(self, network_id: str, client_id: str, policy: str) -> None:
         assert policy in ("Blocked", "Normal")
         answer = "HTTP 404" if network_id in self.gone else self.refuses.get(network_id, "")
@@ -1287,6 +1290,42 @@ async def test_a_network_that_is_gone_blocks_nobody(target: _Target) -> None:
 
 
 @MERAKI
+@pytest.mark.parametrize("covered", [True, False], ids=["", "not on the target's list any more"])
+@pytest.mark.parametrize("by", ["lift", "disarm"])
+async def test_a_client_that_a_network_does_not_find_is_not_called_lifted(
+    target: _Target, by: str, covered: bool
+) -> None:
+    """The network is there and answers 404 for the client. The policy can still be set."""
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    target.device.gone.add("N_2")
+    if not covered:
+        target.device.covered = {"N_1"}
+    if by == "lift":
+        await target.lift(block)
+    else:
+        await target.disarm()
+        await target.work()
+    assert target.device.where(MAC) == ["Branch"]
+    ((state, error),) = await target.says(block)
+    network = "Branch" if covered else "N_2"
+    assert state == "error" and error == (
+        f"could not be lifted from network {network}: Meraki does not find the client there, "
+        "set its policy to Normal in the Meraki dashboard"
+    )
+
+    # The network finds it again.
+    target.device.gone.clear()
+    if by == "disarm":
+        await target.arm()
+        await target.lift(block)
+    else:
+        await target.settle()
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
 async def test_a_network_that_refuses_the_lift_is_named(target: _Target) -> None:
     target.device.seen["N_2"].add(MAC)
     block = await target.block()
@@ -1478,7 +1517,8 @@ async def test_a_client_that_none_has_seen_for_a_month_is_blocked_where_it_was(
     await target.settle()
     assert await target.says(block) == [("pushed", None)]
 
-    # Its entry is gone from the network: it is blocked nowhere any more.
+    # The network does not find it any more. The policy can still be set, so it stays on
+    # record, and the lift does not call it lifted while the network is there.
     target.device.gone.add("N_2")
     await target.write_rows(**_HOUR)
     await target.settle()
@@ -1486,6 +1526,28 @@ async def test_a_client_that_none_has_seen_for_a_month_is_blocked_where_it_was(
     assert state == "error" and "not currently seen" in error
     assert [p["there_before"] for p in await target.pushes(block)] == [False]
     await target.lift(block)
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "Branch" in error and "Meraki dashboard" in error
+    del target.device.networks["N_2"]
+    await target.settle()
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_network_that_does_not_find_a_client_is_no_error_while_another_one_blocks_it(
+    target: _Target,
+) -> None:
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    target.device.seen = {"N_1": {MAC}, "N_2": set()}
+    target.device.gone.add("N_2")
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    assert target.device.where(MAC) == ["Branch", "Head office"]
+    assert await target.says(block) == [("pushed", None)]
+    target.device.gone.clear()
+    await target.lift(block)
+    assert target.device.where(MAC) == []
     assert await target.says(block) == []
 
 

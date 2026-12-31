@@ -356,6 +356,17 @@ class MerakiClient:
             )
         return out
 
+    async def network_exists(self, network_id: str) -> bool:
+        """``GET /networks/{id}``. 404 for a network that was deleted, and for one that the
+        key has no access to any more."""
+        try:
+            await self._get_json(f"/networks/{network_id}")
+        except MerakiClientError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+        return True
+
     async def _fetch_vlans(self, network_id: str) -> list[dict[str, Any]]:
         """Raw ``GET /networks/{id}/appliance/vlans`` list.
 

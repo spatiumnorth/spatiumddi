@@ -7,3 +7,6 @@
   last 31 days, and in one where it turns up later within the hour. When a
   network refuses the block, or cannot be asked, the target says which one. Blocks
   from before this upgrade are put into the other networks within an hour.
+- When a Meraki network does not find a client any more, its block stays on the
+  page with an error after the lift (#6992), because the policy can still be set
+  there. Set it to Normal in the Meraki dashboard.

@@ -185,6 +185,29 @@ async def test_list_networks_honors_network_ids_filter() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "there"), [(200, True), (404, False), (403, None), (500, None)])
+async def test_network_exists_takes_only_a_404_for_a_network_that_is_gone(
+    code: int, there: bool | None
+) -> None:
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(code, json={"id": "N1"} if code == 200 else {"errors": ["no"]})
+
+    client = _client_with_handler(handler)
+    try:
+        if there is None:
+            with pytest.raises(MerakiClientError):
+                await client.network_exists("N1")
+        else:
+            assert await client.network_exists("N1") is there
+    finally:
+        await client._client.aclose()  # type: ignore[union-attr]
+    assert [path.rsplit("/networks/", 1)[1] for path in asked] == ["N1"]
+
+
+@pytest.mark.asyncio
 async def test_list_vlans_parses_subnet_and_appliance_ip() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

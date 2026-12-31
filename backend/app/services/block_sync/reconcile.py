@@ -83,9 +83,11 @@ _ALIAS, _TAG, _SITE = "alias {}".format, "tag {}".format, "site {}".format
 # What a UniFi controller answers when it does not have the site, or the client, any more.
 _UNIFI_GONE = ("api.err.NoSiteContext", "api.err.Unknown")
 
+_MERAKI_BY_HAND = "set its policy to Normal in the Meraki dashboard"
+_MERAKI_NOT_FOUND = f"Meraki does not find the client there, {_MERAKI_BY_HAND}"
 _MERAKI_UNSEEN = (
     "no network has seen this client in the last 31 days, so the block could not be lifted: "
-    "set its policy to Normal in the Meraki dashboard"
+    f"{_MERAKI_BY_HAND}"
 )
 
 
@@ -1070,8 +1072,7 @@ async def _meraki_block(
             took.append(place)
         except MerakiClientError as exc:
             if exc.status_code == 404 and place not in found:
-                places.remove(place)  # the client is gone from that network
-                continue
+                continue  # not found there for now, and the lift still goes there
             wrong.append(f"not blocked in network {names[net_id]}: {exc}")
             if exc.status_code is not None and exc.status_code < 500:
                 continue  # a plain no; without an answer the policy may be set
@@ -1099,8 +1100,12 @@ async def _meraki_lift(
         try:
             await client.set_client_policy(net_id, client_id, "Normal")
         except MerakiClientError as exc:
-            if exc.status_code != 404:  # 404: the network, or the client, is gone
+            if exc.status_code != 404:
                 raise
+            # The network is gone, or it only does not find the client. That one can still
+            # be blocked there, for the day it turns up again.
+            if net_id in names or await client.network_exists(net_id):
+                raise MerakiClientError(_MERAKI_NOT_FOUND, status_code=404) from exc
         else:
             if mac not in taken:
                 taken.append(mac)
@@ -1206,7 +1211,7 @@ async def reconcile_meraki(db: AsyncSession, org: MerakiOrg) -> BlockSyncSummary
                 places, took, wrong = await _meraki_block(
                     client, networks, b.value, policy, before, unasked
                 )
-                if not places and not wrong:
+                if not took and not wrong:
                     # The MAC isn't currently seen in any network — record a
                     # soft error so the operator knows it's not yet enforced;
                     # the next sweep retries (the device may reappear).
