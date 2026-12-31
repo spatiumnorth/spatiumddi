@@ -89,7 +89,12 @@ _TABLES: dict[str, _Table] = {
 _ENTER_AGAIN = "Edit it and enter the value again."
 # These edits merge what was typed into the stored credentials, which fails
 # while those cannot be read (#7296), so clear them first.
-_CLEAR_THEN_ENTER = "Edit it, choose Clear and Save, then edit it again and enter the credentials."
+# The form cannot show the transport, port, HTTPS or VDOM kept with them either.
+_CLEAR_THEN_ENTER = (
+    "Edit it, choose Clear and Save, then edit it again and enter the credentials. "
+    "Check the connection settings beside them too: the form shows its defaults, "
+    "not what was stored."
+)
 
 # column -> (what the value is called, what to do about it)
 _FIELDS: dict[tuple[str, str], tuple[str, str]] = {

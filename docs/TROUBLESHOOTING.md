@@ -1491,7 +1491,7 @@ The pod starts within seconds, the member reports to Fleet, and an upgrade asked
 
 **Fix.** *See details* names each one and what to do about it; most are entered again on the page where they were first set up. SpatiumDDI checks every 10 minutes and when the worker starts, and *Check again* checks at once. Do not put an earlier key back once anything has been saved since the change: those newer values would stop being readable.
 
-If the bar says the check *could not* run, look in the api log for `secrets_health_read_failed` (the stored result could not be read, usually Redis), and in the api and worker logs for `secrets_health_check_failed`. At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
+If the bar says the check *could not* run, look in the api log for `secrets_health_read_failed` (the stored result could not be read, usually Redis), in the api and worker logs for `secrets_health_check_failed`, and in the api log for `secrets_health_store_failed` (*Check again* ran but its result could not be stored, usually Redis). At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
 
 The same report is at `GET /api/v1/diagnostics/secrets-health` (superadmin), and `POST /api/v1/diagnostics/secrets-health/check` runs it now.
 
