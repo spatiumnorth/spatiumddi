@@ -2551,8 +2551,9 @@ its records).
   a zone that stays (a /24 reverse zone kept for a sibling /25, the
   forward zone) are what this covers. Hand-made records are untouched.
 - While a subnet is in the Trash, the integrations leave its network
-  alone (#6963). A sync that made a new subnet for it would stop the
-  Restore; it says on the integration's page that the network waits
+  alone (#6963), and a new network that would go into a block in the
+  Trash waits too. A sync that made a new subnet or block there would
+  stop the Restore; it says on the integration's page what it waits for
   (INTEGRATIONS.md, "Shared shape", rule 14).
 - IP addresses are deliberately NOT soft-deletable — they
   cascade-delete with their parent subnet, and the parent subnet

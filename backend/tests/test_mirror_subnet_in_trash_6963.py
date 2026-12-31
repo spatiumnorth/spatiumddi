@@ -10,6 +10,7 @@ through the API, as a person's do.
 from __future__ import annotations
 
 import ast
+import ipaddress
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from httpx import AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.docker import DockerHost
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.unifi import UnifiController
 from app.services import lock_order
@@ -64,7 +66,7 @@ from tests.test_tailscale_token_expiry_2138 import _headers
 
 NET, GATEWAY, SEEN, MINE = "172.30.30.0/24", "172.30.30.1", "172.30.30.11", "172.30.30.200"
 MAC = "02:00:00:00:00:11"
-VPC = "172.30.0.0/16"
+VPC, PRIVATE = "172.30.0.0/16", "172.16.0.0/12"
 SAID = " in the Trash, so this sync leaves "
 
 
@@ -97,7 +99,7 @@ class Source:
         # The page of an OPNsense router shows its warnings, the others' the error.
         if hasattr(self.target, "last_sync_warning"):
             assert self.target.last_sync_error is None
-            assert (self.target.last_sync_warning or "").count(SAID) == len(about)
+            assert (self.target.last_sync_warning or "").count(SAID) == "".join(about).count(SAID)
         else:
             assert self.target.last_sync_error == (about[0] if about else None)
         return about
@@ -343,8 +345,8 @@ class Person:
     async def restores(self, row_id: uuid.UUID, kind: str = "subnet", expect: int = 200) -> Any:
         return await self._ask("POST", f"/admin/trash/{kind}/{row_id}/restore", expect)
 
-    async def deletes_for_good(self, row_id: uuid.UUID) -> None:
-        await self._ask("DELETE", f"/admin/trash/subnet/{row_id}", 204)
+    async def deletes_for_good(self, row_id: uuid.UUID, kind: str = "subnet") -> None:
+        await self._ask("DELETE", f"/admin/trash/{kind}/{row_id}", 204)
 
 
 @pytest.fixture
@@ -774,6 +776,151 @@ async def test_a_vpc_block_with_nothing_to_restore_is_made_again(
     assert await source.sync() == []
     assert set(await _blocks(db, source.space_id)) == {VPC, NET}
     assert (await _row(db, source.space_id, SEEN)).subnet_id == by_hand
+
+
+def _reports(source: Source, monkeypatch: pytest.MonkeyPatch, *cidrs: str) -> None:
+    """From now on the Docker host, or the VPC, has these networks."""
+    networks = [(cidr, cidr, str(ipaddress.ip_network(cidr)[1])) for cidr in cidrs]
+    engine = docker_t._engine(networks, [("web", cidrs[0], SEEN)])
+    fake = cloud_t._FakeConnector(inventory=_vpc(*cidrs))
+    reconcile: Any = reconcile_host if isinstance(source.target, DockerHost) else reconcile_endpoint
+
+    async def run(target: Any) -> Any:
+        with docker_t._patch_client(engine), cloud_t._patch_connector(fake):
+            return await reconcile(source.db, target)
+
+    monkeypatch.setattr(source, "run", run)
+
+
+@pytest.mark.parametrize("make", SOURCES, ids=lambda make: make.__name__.strip("_"))
+@pytest.mark.asyncio
+async def test_a_new_network_waits_for_its_block(
+    db_session: AsyncSession, person: Person, make: Callable[[AsyncSession], Awaitable[Source]]
+) -> None:
+    """The block is in the Trash with another subnet in it. The mirror would make a new
+    one for the network, and that would stop the Restore of both."""
+    db = db_session
+    source = await make(db)
+    await db.commit()
+    wide = str(
+        ipaddress.ip_network(source.network).supernet(
+            new_prefix=12 if "/24" in source.network else 8
+        )
+    )
+    block = await person.makes_block(source.space_id, wide)
+    inside = f"{wide.split('.')[0]}.17.0.0/24"
+    other = await person.makes(source.space_id, inside, block)
+    await person.deletes(block, "ip_block")
+    for _ in range(2):
+        [said] = await source.sync()
+        assert said.startswith(
+            f'Block {wide} ("by hand {wide}") is{SAID}the new network {source.network} out'
+        )
+        assert source.network not in await _subnets(db, source.space_id)
+        assert wide not in await _blocks(db, source.space_id)
+    await person.restores(block, "ip_block")
+    assert await source.sync() == []
+    subnets = await _subnets(db, source.space_id)
+    assert {source.network, inside} <= set(subnets) and subnets[inside].id == other
+    assert (await _blocks(db, source.space_id))[wide] == block
+
+
+@pytest.mark.parametrize("gone", ["the block", "its subnet"])
+@pytest.mark.parametrize("make", [_docker, _cloud], ids=["private", "vpc"])
+@pytest.mark.asyncio
+async def test_the_block_is_made_again_once_nothing_in_it_can_be_restored(
+    db_session: AsyncSession,
+    person: Person,
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[AsyncSession], Awaitable[Source]],
+    gone: str,
+) -> None:
+    """One block, with the network that had waited in it as well. A VPC had two then,
+    one beside the other, for good."""
+    db = db_session
+    source = await make(db)
+    await db.commit()
+    await source.sync()
+    before = await _blocks(db, source.space_id)
+    ((wide, block),) = before.items()
+    lan = (await _subnets(db, source.space_id))[NET].id
+    await person.deletes(block, "ip_block")
+
+    new = "172.30.40.0/24"
+    _reports(source, monkeypatch, NET, new)
+    [said] = await source.sync()
+    assert said.startswith(f'{NET} ("') and said.count(SAID) == 2
+    assert f'Block {wide} ("' in said and f"{SAID}the new network {new} out" in said
+    assert await _blocks(db, source.space_id) == {} == await _subnets(db, source.space_id)
+
+    if gone == "the block":
+        await person.deletes_for_good(block, "ip_block")
+    else:
+        await person.deletes_for_good(lan)
+    for _ in range(2):
+        assert await source.sync() == []
+        assert list(await _blocks(db, source.space_id)) == [wide]
+        assert set(await _subnets(db, source.space_id)) == {NET, new}
+    # And that one can be deleted and restored like the first.
+    again = (await _blocks(db, source.space_id))[wide]
+    await person.deletes(again, "ip_block")
+    assert len(await source.sync()) == 1
+    await person.restores(again, "ip_block")
+    assert await source.sync() == []
+    assert set(await _subnets(db, source.space_id)) == {NET, new}
+
+
+@pytest.mark.asyncio
+async def test_a_new_network_goes_into_a_live_block_around_it(
+    db_session: AsyncSession, person: Person
+) -> None:
+    """Then nothing stops the Restore of the one in the Trash."""
+    db = db_session
+    source = await _docker(db)
+    await db.commit()
+    outer = await person.makes_block(source.space_id, PRIVATE)
+    lab = await person.makes_block(source.space_id, VPC, outer)
+    other = await person.makes(source.space_id, "172.30.40.0/24", lab)
+    await person.deletes(lab, "ip_block")
+    assert await source.sync() == []
+    subnets = await _subnets(db, source.space_id)
+    assert list(subnets) == [NET] and subnets[NET].block_id == outer
+    await person.restores(lab, "ip_block")
+    assert await source.sync() == []
+    assert (await _subnets(db, source.space_id))["172.30.40.0/24"].id == other
+    assert await _blocks(db, source.space_id) == {PRIVATE: outer, VPC: lab}
+
+
+@pytest.mark.parametrize("case", ["empty", "of a live block", "mirrored", "has grown"])
+@pytest.mark.asyncio
+async def test_a_block_in_the_trash_that_keeps_nothing_out(
+    db_session: AsyncSession, person: Person, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Nothing can be restored with it: it had no subnet, or one that a live block had.
+    Or no network is new: its subnet, in that live block, is mirrored on, and so is the
+    size it has at the source by now."""
+    db = db_session
+    source = await _docker(db)
+    await db.commit()
+    by_hand = await person.makes_block(source.space_id, NET if case == "has grown" else VPC)
+    await source.sync()
+    private = (await _blocks(db, source.space_id))[PRIVATE]
+    first = (await _subnets(db, source.space_id))[NET]
+    assert first.block_id == by_hand
+    networks = [NET, "172.20.0.0/24"]
+    if case == "of a live block":
+        await person.deletes(await person.makes(source.space_id, "172.30.40.0/24", by_hand))
+    elif case != "empty":
+        await person.makes(source.space_id, "172.21.0.0/24", private)
+        networks = [NET] if case == "mirrored" else ["172.30.30.0/23"]
+    await person.deletes(private, "ip_block")
+    _reports(source, monkeypatch, *networks)
+    for _ in range(2):
+        assert await source.sync() == []
+        subnets = await _subnets(db, source.space_id)
+        assert set(subnets) == set(networks)
+        assert case == "has grown" or subnets[NET].id == first.id
+        assert (await _row(db, source.space_id, SEEN)).subnet_id == subnets[networks[0]].id
 
 
 # ── What the page says, and what it costs ─────────────────────────────

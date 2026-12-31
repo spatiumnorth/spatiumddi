@@ -68,7 +68,7 @@ from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
-    blocks_in_trash_with_subnets,
+    blocks_waited_for,
     drop_wrapper_block,
     follow_resized_networks,
     gateway_changed,
@@ -453,7 +453,8 @@ async def _apply_blocks_and_subnets(
     # If an enclosing block exists we nest beneath it rather than creating
     # a same-CIDR duplicate.
     desired_block_cidrs: set[str] = set()
-    in_trash = await blocks_in_trash_with_subnets(db, endpoint.ipam_space_id)  # #6963
+    missing = [_parse_net(d.network) for d in desired_blocks if d.network not in existing_networks]
+    waiting = await blocks_waited_for(db, endpoint.ipam_space_id, [n for n in missing if n])
     for d in desired_blocks:
         if d.network in existing_networks:
             # Already present (operator-curated, foreign, or ours). If it's
@@ -466,12 +467,12 @@ async def _apply_blocks_and_subnets(
                 if owned.description != d.description:
                     owned.description = d.description
             continue
-        if d.network in in_trash:
-            continue
         enclosing = _find_enclosing_operator_block(blocks, d.network, endpoint.id)
         if enclosing is not None:
             # An operator / foreign block already encloses this CIDR — we
             # don't need our own block; subnets nest under the enclosing one.
+            continue
+        if _parse_net(d.network) in waiting:  # #6963
             continue
         new_block = IPBlock(
             space_id=endpoint.ipam_space_id,
