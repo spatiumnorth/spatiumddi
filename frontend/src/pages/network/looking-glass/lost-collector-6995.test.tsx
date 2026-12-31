@@ -144,7 +144,7 @@ describe("the Sessions list", () => {
     sessions(
       session("edge-1", {
         session_state: "unknown",
-        last_reported_state: "unknown",
+        last_reported_state: null,
       }),
     );
     expect((await cells("edge-1"))[2]).toBe("unknown");
@@ -260,7 +260,7 @@ describe("the Routes list", () => {
     glass.listPeers.mockResolvedValue([
       peer("edge-0"),
       peer("spare", { session_state: "unknown", enabled: false }),
-      peer("odd", { session_state: "unknown", last_reported_state: "unknown" }),
+      peer("moved", { session_state: "unknown", last_reported_state: null }),
       ...Array.from({ length: unknown }, (_, n) =>
         peer(`edge-${n + 1}`, { session_state: "unknown" }),
       ),

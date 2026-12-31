@@ -198,13 +198,14 @@ export function RoutesTab({
   const peers = peersQ.data ?? [];
   // The routes of a peer whose collector does not report are not withdrawn:
   // nobody saw them go. The list says that they are the last ones reported.
-  // (A state that was itself reported as "unknown" is no such case.)
+  // (Null: the peer is new to its collector, or the collector itself does not
+  // know the state. That says nothing about whether it reports.)
   const unseen = peers
     .filter(
       (p) =>
         p.enabled &&
         p.session_state === "unknown" &&
-        p.last_reported_state !== "unknown" &&
+        p.last_reported_state !== null &&
         (!applied.peerId || p.id === applied.peerId),
     )
     .map((p) => p.name);
