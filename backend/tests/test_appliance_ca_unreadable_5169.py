@@ -51,7 +51,11 @@ def _pub() -> tuple[bytes, str]:
 
 
 async def _appliance(
-    db: AsyncSession, *, state: str, last_seen_at: datetime | None = None
+    db: AsyncSession,
+    *,
+    state: str,
+    last_seen_at: datetime | None = None,
+    variant: str = "control-plane",
 ) -> Appliance:
     der, fp = _pub()
     row = Appliance(
@@ -62,7 +66,7 @@ async def _appliance(
         public_key_fingerprint=fp,
         state=state,
         deployment_kind="appliance",
-        appliance_variant="control-plane",
+        appliance_variant=variant,
     )
     db.add(row)
     await db.commit()
@@ -196,13 +200,18 @@ async def test_regenerate_lists_offline_appliances(
 ) -> None:
     headers = await _admin(db_session)
     await _break_ca(db_session)
+    # Remote appliances: a control-plane node follows through its cluster (#7255).
     online = await _appliance(
-        db_session, state=APPLIANCE_STATE_APPROVED, last_seen_at=datetime.now(UTC)
+        db_session,
+        state=APPLIANCE_STATE_APPROVED,
+        last_seen_at=datetime.now(UTC),
+        variant="application",
     )
     stale = await _appliance(
         db_session,
         state=APPLIANCE_STATE_APPROVED,
         last_seen_at=datetime.now(UTC) - timedelta(hours=2),
+        variant="application",
     )
     resp = await client.post(
         f"{_BASE}/ca/regenerate", json={"confirm": "REGENERATE CA"}, headers=headers

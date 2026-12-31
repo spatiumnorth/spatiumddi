@@ -4282,6 +4282,8 @@ class ZoneSyncItem(BaseModel):
     push_errors: list[str]
     queued_for_agent: bool = False
     error: str | None = None
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired: int = 0
 
 
 class SyncFromServerResponse(BaseModel):
@@ -4638,6 +4640,7 @@ async def _sync_single_server(
                 ZoneSyncItem(
                     zone=zone_name.rstrip("."),
                     imported=result.pull.imported,
+                    repaired=len(result.pull.repaired_records),
                     pushed=result.push.pushed,
                     server_records=result.pull.server_records,
                     push_errors=result.push.push_errors,
@@ -14459,6 +14462,8 @@ class SyncWithServerResponse(BaseModel):
     imported: int
     skipped_unsupported: int
     imported_records: list[dict]
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired_records: list[dict] = []
     # Push (DB → server)
     push_candidates: int
     # #3671 — the zone's records the server already holds, so none was pushed.
@@ -14518,6 +14523,7 @@ async def sync_zone_with_server_endpoint(
     if body.apply and (
         result.pull.imported
         or result.pull.repaired
+        or result.pull.repaired_records
         or result.push.pushed
         or result.push.push_errors
     ):
@@ -14533,6 +14539,7 @@ async def sync_zone_with_server_endpoint(
                 result="error" if result.push.push_errors else "success",
                 new_value={
                     "imported": result.pull.imported,
+                    "repaired": len(result.pull.repaired_records),
                     "pushed": result.push.pushed,
                     "push_errors": len(result.push.push_errors),
                     "server_records": result.pull.server_records,
@@ -14547,6 +14554,7 @@ async def sync_zone_with_server_endpoint(
         imported=result.pull.imported,
         skipped_unsupported=result.pull.skipped_unsupported,
         imported_records=result.pull.imported_records,
+        repaired_records=result.pull.repaired_records,
         push_candidates=result.push.candidates,
         push_skipped_matching=result.push.already_matched,
         pushed=result.push.pushed,

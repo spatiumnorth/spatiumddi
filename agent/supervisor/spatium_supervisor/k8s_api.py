@@ -529,6 +529,19 @@ def list_pods(
     return out
 
 
+def read_configmap(name: str, namespace: str = "spatium") -> dict[str, str] | None:
+    """The ``data`` of a ConfigMap in THIS node's cluster, or None when there
+    is none or it cannot be read."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/configmaps/{quote(name)}"
+    try:
+        status, body = _request("GET", path)
+        if status != 200:
+            return None
+        return dict(json.loads(body).get("data") or {})
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def apply_secret(
     name: str,
     string_data: dict[str, str],

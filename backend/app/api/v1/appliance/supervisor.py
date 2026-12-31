@@ -5944,9 +5944,9 @@ class RegenerateCAResponse(BaseModel):
     skipped: int
     offline: list[str] = Field(
         description=(
-            "Re-signed appliances not heard from recently. They receive the new "
-            "certificate on their next heartbeat; any that cannot reconnect "
-            "must be re-paired."
+            "Re-signed remote appliances not heard from recently. One whose pinned "
+            "certificate still matches takes the new CA with its next heartbeat; "
+            "any other needs spatium-pair run on its console."
         )
     )
     skipped_hostnames: list[str]
@@ -5966,9 +5966,10 @@ async def regenerate_appliance_ca(
 ) -> RegenerateCAResponse:
     """#5169 recovery for an undecryptable CA key. One transaction: new CA,
     every approved appliance re-signed. Supervisors take the new certificate
-    and CA chain on their next heartbeat; ``offline`` lists the appliances
-    that have not heartbeated recently, which must be re-paired if they cannot
-    reconnect. Refused (409) while the current CA key still decrypts unless
+    and CA chain on their next heartbeat; control-plane nodes can do so even
+    when their pinned certificate is stale (#7255). ``offline`` lists the
+    remote appliances that have not heartbeated recently, which need
+    spatium-pair on their console if they do not come back. Refused (409) while the current CA key still decrypts unless
     ``force`` is set. Audited with fingerprints and counts, never key
     material."""
     if body.confirm != REGENERATE_CA_CONFIRMATION:
