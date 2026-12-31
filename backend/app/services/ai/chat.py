@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -663,17 +663,21 @@ _NO_RESULT = json.dumps(
         "hint": "Call the tool again if its result is still needed.",
     }
 )
+# And of a question that got no answer, or an empty one.
+_NO_ANSWER = "(no answer)"
 
 
 def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
     """The stored messages as every vendor takes them (#7004): behind a
     message with tool calls comes one result for each call, before anything
-    else.
+    else, and between two questions one answer that says something.
 
-    What is stored can differ. Stop, or a lost connection, leaves calls
-    without a result, and two tabs in one chat put the messages of one turn
-    between those of the other. A single such place gets every later question
-    refused, so it is mended here, for the chats that have one already too.
+    What is stored can differ. Stop, a lost connection or an error leaves
+    calls without a result and questions without an answer. A model can answer
+    nothing. Two tabs in one chat put the messages of one turn between those
+    of the other. A single such place gets every later question refused, by
+    one vendor or another, so it is mended here, for the chats that have one
+    already too.
     """
     out: list[ChatMessage] = []
     # For each message with calls, the places in ``out`` that still wait.
@@ -690,8 +694,17 @@ def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
                     places.remove(place)
                     break
             continue
-        if m.role == "assistant" and not m.tool_calls and not m.content.strip():
-            continue  # says nothing, and Anthropic refuses it
+        # A message with calls has their results behind it, so what comes last
+        # here is a question, a result or an answer.
+        last = out[-1].role if out else None
+        if m.role == "user" and last in ("user", "tool"):
+            out.append(ChatMessage(role="assistant", content=_NO_ANSWER))
+        elif m.role == "assistant":
+            if last == "assistant":  # the other tab's, which came in between
+                said = [t for t in (out.pop().content, m.content) if t.strip()]
+                m = replace(m, content="\n\n".join(said))
+            if not m.tool_calls and not m.content.strip():
+                m = replace(m, content=_NO_ANSWER)
         out.append(m)
         if m.tool_calls:
             waiting.append(list(range(len(out), len(out) + len(m.tool_calls))))

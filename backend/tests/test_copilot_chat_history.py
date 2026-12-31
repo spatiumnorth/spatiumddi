@@ -24,9 +24,13 @@ _TOOL = "list_ip_spaces"
 
 
 def _refusal(messages: Sequence[ChatMessage]) -> str | None:
-    """OpenAI's words. Anthropic refuses the same two, and an empty answer too."""
+    """OpenAI's words. Anthropic refuses the same two, and an empty answer too.
+    The chat templates of Mistral and Gemma want question and answer in turn."""
     if any(m.role == "assistant" and not (m.content or m.tool_calls) for m in messages):
         return "all messages must have non-empty content"
+    turns = [m.role for m in messages if m.role in ("user", "assistant") and not m.tool_calls]
+    if any(role != ("assistant" if n % 2 else "user") for n, role in enumerate(turns)):
+        return "conversation roles must alternate user/assistant/user/assistant/..."
     waiting: list[str] = []
     for m in messages:
         if m.role == "tool":
@@ -144,9 +148,10 @@ async def test_every_question_of_a_long_chat_is_answered(
 async def test_the_history_begins_with_the_question_the_cut_falls_into(
     chat: tuple[ChatOrchestrator, AIChatSession], newest: int
 ) -> None:
-    """Six rows a question, and the last one moves the cut on by one row each time."""
+    """Six rows a question, and the newest one moves the cut on by one row each time."""
     rows = [row for n in range(12) for row in _question(f"question {n}", rounds=1, calls=3)]
-    await _store(chat, [*rows, *(AIChatMessage(role="user", content="?") for _ in range(newest))])
+    rows += _question("the newest", rounds=1, calls=newest)
+    await _store(chat, [*rows, AIChatMessage(role="user", content="?")])
     orchestrator, session = chat
 
     history = await orchestrator._load_history(session)
@@ -176,7 +181,8 @@ async def test_a_chat_without_a_question_is_sent_whole(
     chat: tuple[ChatOrchestrator, AIChatSession],
 ) -> None:
     """The way back to the question ends at the beginning of the chat."""
-    rows = [AIChatMessage(role="assistant", content=str(n)) for n in range(MAX_HISTORY_MESSAGES)]
+    ids = [str(n) for n in range(MAX_HISTORY_MESSAGES)]
+    rows = [row for i in ids for row in (_calls(i, text=f"call {i}"), _result(i, f"result {i}"))]
     await _store(chat, rows)
     orchestrator, session = chat
 
@@ -256,6 +262,29 @@ async def test_a_chat_goes_on_after_stop(
     assert (await _stored(chat))[: 3 + kept] == stored
 
 
+@pytest.mark.parametrize("error", [None, "the server is away"])
+async def test_a_chat_goes_on_after_a_question_without_an_answer(
+    chat: tuple[ChatOrchestrator, AIChatSession],
+    model: _Model,
+    monkeypatch: pytest.MonkeyPatch,
+    error: str | None,
+) -> None:
+    async def silent(_request: ChatRequest) -> AsyncIterator[ChatChunk]:
+        if error:
+            raise ValueError(error)
+        yield ChatChunk(finish_reason="stop")
+
+    with monkeypatch.context() as once:
+        once.setattr(model, "chat", silent)
+        assert (error or "") in await _ask(chat, "overview")
+    stored = await _stored(chat)
+
+    for question in ("and now?", "once more"):
+        assert await _ask(chat, question) == f"Answer to {question}"
+
+    assert (await _stored(chat))[: len(stored)] == stored
+
+
 def _calls(*ids: str, text: str = "") -> AIChatMessage:
     asked = [{"id": i, "name": _TOOL, "arguments": "{}"} for i in ids]
     return AIChatMessage(role="assistant", content=text, tool_calls=asked)
@@ -269,7 +298,7 @@ def _says(role: str, text: str) -> AIChatMessage:
     return AIChatMessage(role=role, content=text)
 
 
-_NONE = "no result"
+_NONE, _SILENCE = "no result", "(no answer)"
 
 
 @pytest.mark.parametrize(
@@ -277,12 +306,12 @@ _NONE = "no result"
     [
         pytest.param(
             lambda: [_says("user", "a"), _calls("1", "2"), _says("user", "b")],
-            ["a", "1 2", _NONE, _NONE, "b"],
+            ["a", "1 2", _NONE, _NONE, _SILENCE, "b"],
             id="stopped-before-the-first-result",
         ),
         pytest.param(
             lambda: [_says("user", "a"), _calls("1", "2"), _result("2", "r2"), _says("user", "b")],
-            ["a", "1 2", _NONE, "r2", "b"],
+            ["a", "1 2", _NONE, "r2", _SILENCE, "b"],
             id="one-of-two-results",
         ),
         pytest.param(
@@ -296,8 +325,22 @@ _NONE = "no result"
                 _result("2", "r2"),
                 _says("assistant", "B"),
             ],
-            ["a", "1", "r1", "b", "2", "r2", "A", "B"],
+            ["a", "1", "r1", _SILENCE, "b", "2", "r2", "A\n\nB"],
             id="two-tabs-in-one-chat",
+        ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _says("user", "b"),
+                _says("assistant", "A"),
+                _calls("2", text="Let me look."),
+                _result("2", "r2"),
+                _says("assistant", "B"),
+                _says("assistant", ""),
+                _says("user", "c"),
+            ],
+            ["a", _SILENCE, "b", "A\n\nLet me look.", "r2", "B", "c"],
+            id="an-answer-while-the-other-tab-still-asks",
         ),
         pytest.param(
             lambda: [_says("user", "a"), _result("9", "r9"), _says("assistant", "A")],
@@ -313,13 +356,29 @@ _NONE = "no result"
                 _result("same", "first"),
                 _result("same", "second"),
             ],
-            ["a", "same", _NONE, "b", "same same", "first", "second"],
+            ["a", "same", _NONE, _SILENCE, "b", "same same", "first", "second"],
             id="a-server-that-gives-every-call-the-same-id",
         ),
         pytest.param(
             lambda: [_says("user", "a"), _says("assistant", " \n"), _says("user", "b")],
-            ["a", "b"],
+            ["a", _SILENCE, "b"],
             id="an-empty-answer",
+        ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _calls("1"),
+                _result("1", "r1"),
+                _says("assistant", ""),
+                _says("user", "b"),
+            ],
+            ["a", "1", "r1", _SILENCE, "b"],
+            id="an-empty-answer-after-a-tool",
+        ),
+        pytest.param(
+            lambda: [_says("user", "a"), _says("user", "b"), _says("user", "c")],
+            ["a", _SILENCE, "b", _SILENCE, "c"],
+            id="questions-that-got-an-error",
         ),
     ],
 )
