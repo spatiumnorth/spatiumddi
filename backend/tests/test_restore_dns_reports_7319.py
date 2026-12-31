@@ -255,13 +255,20 @@ async def test_an_address_that_became_an_alias_is_one_again(
     assert ops["delete"] < ops["create"]
 
 
-async def test_a_name_added_and_deleted_since_the_backup_goes_as_well(site: Site) -> None:
+@pytest.mark.parametrize("driver", ["powerdns", "bind9"])
+async def test_a_name_added_and_deleted_since_the_backup_goes_as_well(
+    site: Site, driver: str
+) -> None:
     """Its deletion still waited for a server that was away. The restore replaces the queue,
-    and the name is neither in the database nor in the backup."""
-    group, (agent, away) = await site.group("powerdns", "powerdns")
+    and the name is neither in the database nor in the backup. BIND9's agent knows our names,
+    but not one that was added while the zone took no client updates."""
+    group, (agent, away) = await site.group(driver, driver)
     zone = await site.dynamic_zone(group, ZONE)
     await site.add(group, zone, "www", "192.0.2.1")
     dump = await site.backup()
+    if driver == "bind9":
+        off = update(DNSZone).where(DNSZone.id == zone).values(dynamic_update_enabled=False)
+        await site.execute(off)
     new = await site.add(group, zone, "new", "192.0.2.3")
     for server in (agent, away):
         await server.sync()

@@ -154,10 +154,12 @@ BEGIN
     INSERT INTO pg_temp.spatium_live_dns_record
            (server_id, group_id, zone, took_updates, name, label, record_type, value, is_served,
             by_client)
-        SELECT s.id, s.group_id, lower(rtrim(o.zone_name, '.')), true, o.record ->> 'name',
-               lower(o.record ->> 'name'), o.record ->> 'type', o.record ->> 'value', true, false
+        SELECT s.id, s.group_id, lower(rtrim(o.zone_name, '.')), z.dynamic_update_enabled,
+               o.record ->> 'name', lower(o.record ->> 'name'), o.record ->> 'type',
+               o.record ->> 'value', true, false
           FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
-         WHERE s.driver = 'powerdns' AND o.{_QUEUED} AND o.op = 'delete';
+          LEFT JOIN public.dns_zone z ON z.id = o.zone_id
+         WHERE s.driver IN {_sql_list(INGEST_DRIVERS)} AND o.{_QUEUED} AND o.op = 'delete';
     CREATE TEMPORARY TABLE spatium_live_dns_op ON COMMIT DROP AS
         SELECT o.id FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
          WHERE o.{_QUEUED} AND NOT (s.{_HAS_AGENT});
