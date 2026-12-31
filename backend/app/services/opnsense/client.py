@@ -259,12 +259,13 @@ def _assert_alias_op_ok(data: Any, label: str) -> None:
     raise OPNsenseClientError(f"{label}: unexpected response {str(data)[:200]}")
 
 
-def _alias_entry(text: str) -> str:
-    """An entry of an alias the way its table lists it: one address without a mask."""
+def _alias_entry(text: str) -> str | None:
+    """An entry of an alias the way its table lists it: one address without a mask. None
+    for one that is no address, like a host name or the URL of a list."""
     try:
         net = parse_network(text)
     except ValueError:
-        return text
+        return None
     return str(net.network_address) if net.num_addresses == 1 else str(net)
 
 
@@ -1053,8 +1054,8 @@ class OPNsenseClient:
         return await self._alias_uuid(alias) is not None
 
     async def alias_content(self, alias: str) -> set[str] | None:
-        """What the settings of an alias hold, None for a name that the firewall does not
-        have. ``alias_list_addresses`` reads the table in use, and that is empty as well
+        """The addresses in the settings of an alias, None for a name that the firewall does
+        not have. ``alias_list_addresses`` reads the table in use, and that is empty as well
         when the alias is switched off or the firewall could not read it.
 
         ``GET /api/firewall/alias/getItem/{uuid}`` returns ``{"alias": {"content":
@@ -1070,7 +1071,7 @@ class OPNsenseClient:
         if not isinstance(content, dict):
             return set()
         chosen = [k for k, v in content.items() if isinstance(v, dict) and v.get("selected") == 1]
-        return {_alias_entry(text) for text in chosen if text}
+        return {entry for entry in map(_alias_entry, chosen) if entry}
 
     async def alias_add_address(self, alias: str, address: str) -> None:
         """Add one IP to a table alias.

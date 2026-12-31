@@ -960,7 +960,8 @@ def _alias_routes(content: Any) -> Any:
 @pytest.mark.asyncio
 async def test_alias_content_is_what_the_settings_of_the_alias_hold() -> None:
     """An option list: every entry is selected, and the other aliases are on offer. An
-    alias of networks keeps one address with its mask, and its table lists it without."""
+    alias of networks keeps one address with its mask, and its table lists it without. A
+    host name is no address."""
     kept = ["192.0.2.5", "192.0.2.6/32", "2001:DB8::5/128", "198.51.100.0/24", "fw.example.test"]
     content = {text: {"value": text, "selected": 1} for text in kept}
     content["bogons"] = {"value": "bogons", "selected": 0, "description": "Bogon networks"}
@@ -970,14 +971,17 @@ async def test_alias_content_is_what_the_settings_of_the_alias_hold() -> None:
         "192.0.2.6",
         "2001:db8::5",
         "198.51.100.0/24",
-        "fw.example.test",
     }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "content",
-    [{"": {"value": "", "selected": 1}, "bogons": {"value": "bogons", "selected": 0}}, []],
+    [
+        {"": {"value": "", "selected": 1}, "bogons": {"value": "bogons", "selected": 0}},
+        {"https://example.test/blocked.txt": {"value": "", "selected": 1}},
+        [],
+    ],
 )
 async def test_alias_content_tells_an_empty_alias_from_none(content: Any) -> None:
     client = _client_with_handler(_alias_routes(content))
