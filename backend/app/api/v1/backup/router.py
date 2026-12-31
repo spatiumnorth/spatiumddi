@@ -37,13 +37,16 @@ from app.api.pre_body_auth import PreBodyAuthRoute
 from app.api.stepup import require_operator_stepup
 from app.config import settings
 from app.core.content_disposition import content_disposition
+from app.core.request_meta import get_trusted_client_ip
 from app.core.responses import ZipResponse
 from app.models.audit import AuditLog
+from app.models.settings import PlatformSettings
 from app.services.api_token_scopes import token_write
 from app.services.backup import (
     BackupArchiveError,
     BackupCryptoError,
     BackupRestoreError,
+    access_restrictions,
     apply_backup_restore,
     build_backup_archive,
 )
@@ -533,6 +536,7 @@ async def restore_backup(
             db_url=str(settings.database_url),
             sections=sections_list,
             allow_newer_schema=allow_newer_schema,
+            restorer_ip=get_trusted_client_ip(request),
         )
     except Exception as exc:
         logger.warning(
@@ -797,7 +801,7 @@ class PutBackResponse(BaseModel):
     "Replaces the whole database with the pre-upgrade snapshot after a schema rollback; a write by any measure, SuperAdmin only, never for a read token"
 )
 async def put_back_pre_upgrade_snapshot(
-    body: PutBackRequest, db: DB, current_user: SuperAdmin
+    body: PutBackRequest, request: Request, db: DB, current_user: SuperAdmin
 ) -> PutBackResponse:
     """Replace the database with the pre-upgrade snapshot (#5101).
 
@@ -834,7 +838,7 @@ async def put_back_pre_upgrade_snapshot(
         resource_display=plan.filename,
     )
     try:
-        outcome = await put_back(db, plan)
+        outcome = await put_back(db, plan, restorer_ip=get_trusted_client_ip(request))
     except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
         logger.warning(
             "pre_upgrade_put_back_failed", error=str(exc), error_class=type(exc).__name__
@@ -904,13 +908,17 @@ async def put_back_pre_upgrade_snapshot(
     "Parses manifest.json from an uploaded platform backup, no write and no outbound call; kept write-scoped because it takes a whole archive and is a step of the SuperAdmin-only restore flow"
 )
 async def preview_archive_manifest(
+    request: Request,
+    db: DB,
     current_user: SuperAdmin,
     archive: UploadFile = File(...),
 ) -> dict[str, Any]:
     """Pull just ``manifest.json`` from an uploaded archive without
     applying anything. Lets the restore UI show the operator
     "you're about to restore from <hostname> @ <created_at>" before
-    they commit to the typed-confirmation step.
+    they commit to the typed-confirmation step. ``access_warnings`` names
+    any Web UI or SSH source restriction of the archive's that does not
+    include the caller's address (#7376).
     """
     archive_bytes = await archive.read()
     if not archive_bytes:
@@ -925,6 +933,10 @@ async def preview_archive_manifest(
     )
 
     try:
-        return manifest_preview_payload(archive_bytes)
+        payload = manifest_preview_payload(archive_bytes)
     except BackupArchiveError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    payload["access_warnings"] = await access_restrictions.preview_warnings(
+        archive_bytes, await db.get(PlatformSettings, 1), get_trusted_client_ip(request)
+    )
+    return payload

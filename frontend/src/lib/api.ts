@@ -3409,6 +3409,9 @@ export interface BackupManifestPreviewResponse {
    *  (#5433). Absent from an older server; the manifest carries the same
    *  flag. */
   secrets_excluded?: boolean;
+  /** The archive's Web UI / SSH source restrictions that do not include
+   *  your address; a restore does not apply them (#7376). */
+  access_warnings?: string[];
 }
 
 /** The operator step-up: a local account's password, or an authenticator

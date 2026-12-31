@@ -31,6 +31,7 @@ import { stepUpBody } from "@/lib/stepup";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { AccessRestrictionNotice } from "./AccessRestrictionNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
 import { FactoryResetSection } from "./FactoryResetSection";
 import { RestoreDrillsSection } from "./RestoreDrillsSection";
@@ -482,6 +483,7 @@ function RestoreBackupCard() {
           </FormError>
         )}
         {preview && <ManifestPreview preview={preview} />}
+        <AccessRestrictionNotice preview={preview} />
         {secretsExcluded && (
           <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
         )}
