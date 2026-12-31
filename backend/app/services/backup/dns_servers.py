@@ -147,7 +147,7 @@ BEGIN
                r.deleted_at IS NULL AS is_served,
                r.deleted_at IS NULL
                    AND r.import_source IS NOT DISTINCT FROM '{EXTERNAL_IMPORT_SOURCE}' AS by_client,
-               false AS one_value, false AS is_beside
+               r.deleted_at IS NOT NULL AS in_trash, false AS one_value, false AS is_beside
           FROM public.dns_zone z JOIN public.dns_record r ON r.zone_id = z.id
          WHERE z.deleted_at IS NULL
            AND (r.deleted_at IS NULL OR r.import_source = '{EXTERNAL_IMPORT_SOURCE}')
@@ -301,8 +301,8 @@ $spatium$;
 # the trash do not say why they lack a name. There the archive's records stand, but for the
 # names that a client has written since: such a name counts with all its values. When the
 # archive has several for it, they can be other clients', and stand as well. A record that an
-# operator deleted is in the trash, or has one of ours in its place: that is undone, like any
-# other change.
+# operator deleted is in the trash, or has one of ours in its place, and one that was renamed
+# still has its id: that is undone, like any other change.
 _SETTLE_CLIENTS = """
 DO $spatium$
 BEGIN
@@ -381,6 +381,11 @@ BEGIN
          SELECT 1 FROM pg_temp.spatium_live_dns_record l
           WHERE l.zone_id = z.id AND l.by_client AND l.created_at <= z.since
             AND NOT EXISTS (SELECT 1 FROM public.dns_record r WHERE r.id = l.id));
+    -- One that an operator renamed goes from its new name. The archive has it.
+    UPDATE pg_temp.spatium_live_dns_record l SET by_client = false, one_value = true
+      FROM public.dns_record r
+     WHERE r.id = l.id AND l.by_client
+       AND (lower(r.name), r.record_type) IS DISTINCT FROM (l.label, l.record_type);
     -- Which record can stand in the archive's zone is decided here, once. It has the view that
     -- it was read from, where its zone was in more than one (``dns.ingest``). When that view has
     -- no copy of the restored zone, it stands without one in a zone that is in one at most. In
@@ -417,7 +422,6 @@ BEGIN
     -- comes beside those in the archive: it does not say that the others are gone.
     UPDATE pg_temp.spatium_live_dns_record l SET is_beside = true
       FROM pg_temp.spatium_archived_dns_name r
-      JOIN pg_temp.spatium_dns_live_copy z ON z.live_id = r.live_id AND NOT z.goes_on
      WHERE r.live_id = l.zone_id AND r.label = l.label AND r.record_type = l.record_type
        AND r.is_shared AND l.by_client;
     UPDATE pg_temp.spatium_live_dns_record l SET by_client = false, one_value = true
@@ -429,43 +433,39 @@ BEGIN
             WHERE n.zone_id = l.zone_id AND n.label = l.label AND n.record_type = l.record_type
               AND n.by_client AND (z.goes_on OR n.created_at > z.since)
               AND (n.id = l.id OR NOT l.is_beside));
-    -- A name of ours stays ours, and nothing can stand beside an alias. An address that comes
-    -- beside the archive's can be one of them.
+    -- A name of ours stays ours, and nothing can stand beside an alias.
     UPDATE pg_temp.spatium_live_dns_record l SET by_client = false, is_served = false
       FROM pg_temp.spatium_dns_live_copy z
      WHERE z.live_id = l.zone_id AND l.by_client AND EXISTS (
          SELECT 1 FROM public.dns_record r
           WHERE r.zone_id = z.id AND lower(r.name) = l.label AND r.deleted_at IS NULL
-            AND CASE WHEN r.import_source IS DISTINCT FROM '{external}'
-                     THEN r.record_type = l.record_type OR 'CNAME' IN (r.record_type, l.record_type)
-                     ELSE l.is_beside AND r.record_type = l.record_type AND r.value = l.value
-                          AND (r.priority, r.weight, r.port)
-                              IS NOT DISTINCT FROM (l.priority, l.weight, l.port)
-                          AND coalesce(r.view_id = l.view_id, r.view_id IS NULL) END);
+            AND r.import_source IS DISTINCT FROM '{external}'
+            AND (r.record_type = l.record_type OR 'CNAME' IN (r.record_type, l.record_type)));
     -- An address refers to its record and has no index for that: PostgreSQL would read all
     -- addresses for each record deleted here.
     IF to_regclass('public.ip_address') IS NOT NULL THEN
         CREATE INDEX spatium_restored_dns ON public.ip_address (dns_record_id);
     END IF;
-    -- What an operator moved to the trash comes back beside the values that are still there,
-    -- unless a client has written that name anew.
+    -- A record goes when a later one takes its place, or when its client took it away. Then the
+    -- live zone does not have it any more, and nothing shows an operator: it is not in the trash
+    -- or under another name, and the name has none of ours and no newer one in the trash.
     DELETE FROM public.dns_record WHERE id IN (
         SELECT r.id
           FROM public.dns_record r
           JOIN pg_temp.spatium_dns_live_copy z ON z.id = r.zone_id
+          LEFT JOIN pg_temp.spatium_live_dns_record o ON o.id = r.id
           LEFT JOIN pg_temp.spatium_live_dns_record l
             ON l.zone_id = z.live_id AND l.label = lower(r.name)
                AND (l.record_type = r.record_type
                     OR l.by_client AND 'CNAME' IN (l.record_type, r.record_type))
-          LEFT JOIN public.dns_record a ON a.id = l.id
+               AND NOT (l.in_trash
+                        AND EXISTS (SELECT 1 FROM public.dns_record a WHERE a.id = l.id))
          WHERE r.import_source = '{external}' AND r.deleted_at IS NULL
-         GROUP BY r.id, z.goes_on
-        HAVING (coalesce(bool_or(l.by_client AND coalesce(l.view_id = r.view_id, true)
-                                 AND NOT (l.is_beside AND l.record_type = r.record_type)), false)
-                OR z.goes_on AND coalesce(bool_and(l.by_client), true))
-               AND NOT coalesce(bool_or(l.by_client AND l.id = r.id)
-                                OR bool_or(l.id = r.id)
-                                   AND NOT bool_or(l.by_client AND a.id IS NULL), false));
+           AND o.by_client IS NOT TRUE
+         GROUP BY r.id, z.goes_on, o.id
+        HAVING coalesce(bool_or(l.by_client AND coalesce(l.view_id = r.view_id, true)
+                                AND NOT (l.is_beside AND l.record_type = r.record_type)), false)
+            OR z.goes_on AND o.id IS NULL AND coalesce(bool_and(l.by_client), true));
     DROP INDEX IF EXISTS public.spatium_restored_dns;
     INSERT INTO public.dns_record
            (id, zone_id, view_id, name, fqdn, record_type, value, ttl, priority, weight, port,
@@ -474,7 +474,13 @@ BEGIN
                l.priority, l.weight, l.port, false, '{external}', l.created_at, l.modified_at
           FROM pg_temp.spatium_live_dns_record l
           JOIN pg_temp.spatium_dns_live_copy z ON z.live_id = l.zone_id
-         WHERE l.by_client
+         WHERE l.by_client AND NOT EXISTS (  -- not twice in one view
+             SELECT 1 FROM public.dns_record r
+              WHERE r.zone_id = z.id AND lower(r.name) = l.label AND r.deleted_at IS NULL
+                AND r.record_type = l.record_type AND r.value = l.value
+                AND (r.priority, r.weight, r.port)
+                    IS NOT DISTINCT FROM (l.priority, l.weight, l.port)
+                AND coalesce(r.view_id = l.view_id, r.view_id IS NULL))
         ON CONFLICT (id) DO NOTHING;
     IF to_regclass('public.dns_ingest_snapshot') IS NOT NULL THEN
         DELETE FROM public.dns_ingest_snapshot p USING pg_temp.spatium_dns_live_copy z

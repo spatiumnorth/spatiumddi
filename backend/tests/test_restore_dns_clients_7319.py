@@ -197,33 +197,89 @@ async def test_what_an_operator_did_to_a_clients_record_is_undone(site: Site) ->
     assert agent.a_records(ZONE)["pc1"] == "203.0.113.1"
 
 
+@pytest.mark.parametrize(
+    ("then", "since", "by_hand", "now", "expected"),
+    [
+        pytest.param([10, 11], None, {11: "trash"}, [10], [10, 11], id="one-deleted"),
+        pytest.param(
+            [10, 11],
+            None,
+            {10: "trash", 11: "trash"},
+            [10],
+            [10, 11],
+            id="both-deleted-and-one-is-back",
+        ),
+        pytest.param(
+            [10, 11], None, {11: "trash"}, [10, 12], [10, 11, 12], id="one-deleted-and-a-third"
+        ),
+        pytest.param([10, 11], None, {11: "trash"}, [], [11], id="one-deleted-and-the-other-left"),
+        pytest.param([10], None, {10: "trash"}, [77], [77], id="deleted-and-registered-again"),
+        pytest.param([10], [77], {77: "trash"}, [], [10], id="a-newer-one-deleted"),
+        pytest.param(
+            [10, 11], [10, 12], {12: "trash"}, [10], [10, 11], id="the-newer-one-of-two-deleted"
+        ),
+        pytest.param([10], None, {10: "rename"}, [], [10], id="renamed"),
+        pytest.param([10, 11], None, {11: "rename"}, [10], [10, 11], id="one-renamed"),
+        pytest.param([10], None, {10: "rename"}, [77], [77], id="renamed-and-registered-again"),
+        pytest.param([10], None, {10: "change"}, [10, 99], [10], id="changed-and-registered-again"),
+    ],
+)
 @pytest.mark.parametrize("driver", ["bind9", "powerdns"])
-async def test_one_of_two_addresses_that_an_operator_deleted_is_back(
-    site: Site, driver: str
+async def test_what_an_operator_did_to_one_address_of_a_name_is_undone(
+    site: Site,
+    driver: str,
+    then: list[int],
+    since: list[int] | None,
+    by_hand: dict[int, str],
+    now: list[int],
+    expected: list[int],
 ) -> None:
-    """The other one is still there. A client that was deleted as well has registered another
-    address since: that one counts."""
+    """And no client is lost with it. ``since`` is what its clients had before that, ``now``
+    what the server has when they have registered again, or have not. Of a name with one address
+    in the backup, a later one is the same client's."""
     group, (agent,) = await site.group(driver)
     zone = await site.dynamic_zone(group, ZONE)
     await agent.sync()
-    one, two = ("gc", "203.0.113.10"), ("gc", "203.0.113.11")
-    await agent.ingest(ZONE, one, two, ("pc1", "203.0.113.1"))
-    dump = await site.backup()
-    for value in ("203.0.113.11", "203.0.113.1"):
-        record = await site.db.scalar(select(DNSRecord.id).where(DNSRecord.value == value))
+
+    async def clients_have(*addresses: int) -> None:
+        agent.zones[ZONE].pop(("gc", "A"), None)
+        if addresses:
+            agent.zones[ZONE][("gc", "A")] = {f"203.0.113.{n}" for n in addresses}
+        await agent.read_back(ZONE)
+
+    async def stored() -> list[tuple[str, str]]:
+        rows = select(DNSRecord.name, DNSRecord.value).where(DNSRecord.deleted_at.is_(None))
+        found = [(name, value) for name, value in (await site.db.execute(rows)).all()]
         await site.db.commit()
-        record_url = f"/api/v1/dns/groups/{group}/zones/{zone}/records/{record}"
-        resp = await site.client.delete(record_url, headers=site.headers)
+        return sorted(found)
+
+    await clients_have(*then)
+    dump = await site.backup()
+    if since is not None:
+        await clients_have(*since)
+    for address, action in by_hand.items():
+        of_it = DNSRecord.value == f"203.0.113.{address}"
+        record = await site.db.scalar(select(DNSRecord.id).where(of_it))
+        await site.db.commit()
+        url = f"/api/v1/dns/groups/{group}/zones/{zone}/records/{record}"
+        if action == "trash":
+            resp = await site.client.delete(url, headers=site.headers)
+        else:
+            new = {"name": "renamed"} if action == "rename" else {"value": "203.0.113.99"}
+            resp = await site.client.put(url, json=new, headers=site.headers)
         assert resp.status_code in (200, 204), resp.text
     await agent.sync()
-    await agent.ingest(ZONE, one, ("pc1", "203.0.113.77"))
+    await clients_have(*now)
 
     await site.restore(dump)
 
-    there = select(DNSRecord.name, DNSRecord.value).where(DNSRecord.deleted_at.is_(None))
-    rows = [tuple(row) for row in (await site.db.execute(there)).all()]
-    await site.db.commit()
-    assert sorted(rows) == [one, two, ("pc1", "203.0.113.77")]
+    right = [("gc", f"203.0.113.{n}") for n in expected]
+    assert await stored() == right
+    for _ in range(2):
+        await agent.sync()
+        assert agent.zones[ZONE] == {("gc", "A"): {value for _name, value in right}}
+        await agent.read_back(ZONE)
+    assert await stored() == right
 
 
 async def test_a_client_that_has_registered_again_is_left_alone(site: Site) -> None:
