@@ -3465,6 +3465,8 @@ async def _take_row_back(
     st: DHCPStaticAssignment,
     was: AddressState,
     user: User | None,
+    *,
+    dns_settled: bool,
 ) -> tuple[IPAMStaticSync | None, str | None]:
     """Give a rewritten mirrored row back to its reservation (#6934): one made
     before the takeover locked its row (#6870).
@@ -3524,7 +3526,14 @@ async def _take_row_back(
         notes: list[str] = []
         # Writes the row, its DNS and audit row, and locks it against the sync.
         await upsert_ipam_for_static(
-            db, scope, st, action="update", user=user, warnings=notes, asked=asked
+            db,
+            scope,
+            st,
+            action="update",
+            user=user,
+            warnings=notes,
+            asked=asked,
+            dns_settled=dns_settled,
         )
         # The notes name what changed; else say that the row went back.
         notice = " ".join(notes) or note
@@ -3602,7 +3611,9 @@ async def sync_static_for_ipam_row(
 
     if linked is not None and was is not None and _still_the_reservations(linked, row, was):
         if linked.deleted_at is None:
-            done, back_note = await _take_row_back(db, row, linked, was, acting_user)
+            done, back_note = await _take_row_back(
+                db, row, linked, was, acting_user, dns_settled=not publish
+            )
             if done is not None:
                 return done
             taken_back = True

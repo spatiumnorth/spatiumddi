@@ -1786,8 +1786,8 @@ async def commit_address_import(
     subnet-wide write).
     """
     from app.api.v1.ipam.router import (
-        _has_host_records,
         _aliases_to_restore,
+        _has_host_records,
         _resolve_effective_zone,
         _restore_aliases_after_orphan,
         _sync_dns_record,
