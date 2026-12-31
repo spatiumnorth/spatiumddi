@@ -5832,6 +5832,12 @@ async def _apply_assign_appliance_role_locked(
     # the store/re-validate round-trip.)
     moved_servers: list[dict[str, Any]] = []
     retired_servers: list[str] = []
+    if not args.dns_group_id:
+        # #7429 / #7454 — a save that names no group, or clears it, can return
+        # to the previous engine too; one that names a group does so in the move.
+        from app.services.appliance.dns_group_move import restore_running_engine  # noqa: PLC0415
+
+        await restore_running_engine(db, row, user)
     if "dns_group_id" in args.model_fields_set:
         if args.dns_group_id:
             dns_group = await db.get(DNSServerGroup, UUID(args.dns_group_id))
@@ -5849,11 +5855,6 @@ async def _apply_assign_appliance_role_locked(
             row.assigned_dns_group_id = dns_group.id
         else:
             row.assigned_dns_group_id = None
-    else:
-        # #7429 — a roles-only save can return to the previous engine too.
-        from app.services.appliance.dns_group_move import restore_running_engine
-
-        await restore_running_engine(db, row, user)
     if "dhcp_group_id" in args.model_fields_set:
         if args.dhcp_group_id:
             dhcp_group = await db.get(DHCPServerGroup, UUID(args.dhcp_group_id))

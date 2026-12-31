@@ -6223,6 +6223,12 @@ async def update_appliance_roles(
     # assignment, an omitted field leaves it alone. The downstream
     # role_assignment builder already handles a group-less role (no
     # AGENT_GROUP shipped), so clearing is a supported state.
+    if body.dns_group_id is None:
+        # #7429 / #7454 — a save that names no group, or clears it, can return
+        # to the previous engine too; one that names a group does so in the move.
+        from app.services.appliance.dns_group_move import restore_running_engine
+
+        await restore_running_engine(db, row, current_user)
     if "dns_group_id" in body.model_fields_set:
         if body.dns_group_id is None:
             row.assigned_dns_group_id = None
@@ -6266,11 +6272,6 @@ async def update_appliance_roles(
             retired_servers = dns_move.retired
             moved_servers.extend(dns_move.moved)
             row.assigned_dns_group_id = dns_group.id
-    elif body.roles is not None:
-        # #7429 — a roles-only save can return to the previous engine too.
-        from app.services.appliance.dns_group_move import restore_running_engine
-
-        await restore_running_engine(db, row, current_user)
     # #1858 — a Technitium appliance must not be pointed at a group holding a
     # key Technitium cannot use. (Catalog zones are no longer refused here:
     # the agent-managed driver supports them, #1766.) The own-server move

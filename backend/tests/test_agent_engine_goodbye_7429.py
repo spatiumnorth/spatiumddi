@@ -17,9 +17,15 @@ from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import create_access_token, hash_password
 from app.models.appliance import Appliance
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.dns import DNSServerGroup
+from app.services.ai.operations import (
+    AssignApplianceRoleArgs,
+    _apply_assign_appliance_role,
+)
 from app.services.appliance.dns_group_move import move_appliance_dns_servers
 from tests.test_agent_engine_switch_7313 import Engine, _Actor, _appliance
 from tests.test_agent_register_name_in_use_7220 import DNS, INSTANCE, _assert_refused, _heard, _row
@@ -262,6 +268,50 @@ async def test_a_roles_only_save_back_restores_the_row(
     )
     assert audit is not None
     assert audit.new_value["old_driver"] == "powerdns"
+
+
+@pytest.mark.parametrize("group", [{}, {"dns_group_id": None}], ids=["roles-only", "unassigned"])
+@pytest.mark.parametrize("via", ["fleet", "copilot"])
+async def test_a_save_back_without_a_group_restores_the_row(
+    client: AsyncClient, db_session: AsyncSession, via: str, group: dict[str, None]
+) -> None:
+    """#7454: through both doors, also with the group set to "(unassigned)"."""
+    from app.services.agents.instance_ownership import engine_switch_of
+
+    user = User(
+        username=f"u-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="x",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    user.groups = []
+    db_session.add(user)
+    appliance = await _appliance(db_session, "dns-bind9")
+    appliance.capabilities = {"can_run_dns_bind9": True, "can_run_dns_powerdns": True}
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    await _running(client, db_session)
+    target = await _group(db_session, "other-7454")
+    await _save_engine_and_group(db_session, appliance, "dns-powerdns", target)
+    assert (await _row(db_session, DNS)).driver == "powerdns"
+    await db_session.refresh(appliance)
+    await db_session.refresh(user)
+    await db_session.refresh(user, ["groups"])
+
+    if via == "fleet":
+        resp = await client.put(
+            f"/api/v1/appliance/appliances/{appliance.id}/roles",
+            json={"roles": ["dns-bind9"], **group},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+    else:
+        args = AssignApplianceRoleArgs(appliance_id=str(appliance.id), roles=["dns-bind9"], **group)
+        await _apply_assign_appliance_role(db_session, user, args)
+
+    row = await _row(db_session, DNS)
+    assert row.driver == "bind9"
+    assert engine_switch_of(row) is None
 
 
 async def test_the_advice_survives_a_cut_log_line(

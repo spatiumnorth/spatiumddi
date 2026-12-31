@@ -180,9 +180,12 @@ own agent was heard from within the last minute
 ([#7220](https://github.com/spatiumnorth/spatiumddi/issues/7220)), and it is
 let in by itself once that agent has been silent for that long, which is also
 how a replaced machine or a lost state directory recovers. An appliance
-whose DNS engine is switched in Fleet does not wait: the control plane knows
-of the switch and lets the new engine in at once
-([#7313](https://github.com/spatiumnorth/spatiumddi/issues/7313)). Being let
+whose DNS engine is switched in Fleet does not wait that long: the control plane knows
+of the switch and lets the new engine in as soon as the old engine's agent
+has said it is stopping, or after about a minute when it says nothing (an
+agent from before this change, or one that was killed)
+([#7313](https://github.com/spatiumnorth/spatiumddi/issues/7313),
+[#7429](https://github.com/spatiumnorth/spatiumddi/issues/7429)). Being let
 in also clears the duplicate episode. With agent approval on, a new identity
 waits for approval instead, as before. Give every machine its own server name
 (`DNS_HOSTNAME` / `DHCP_HOSTNAME`). A machine that has already run as that
