@@ -8,16 +8,18 @@ What the clients wrote is not: nobody would tell them to write it again.
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import (
     DNSIngestSnapshot,
+    DNSPool,
+    DNSPoolMember,
     DNSRecord,
     DNSRecordOp,
     DNSServer,
@@ -193,6 +195,35 @@ async def test_what_an_operator_did_to_a_clients_record_is_undone(site: Site) ->
     }
     await agent.sync()
     assert agent.a_records(ZONE)["pc1"] == "203.0.113.1"
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_one_of_two_addresses_that_an_operator_deleted_is_back(
+    site: Site, driver: str
+) -> None:
+    """The other one is still there. A client that was deleted as well has registered another
+    address since: that one counts."""
+    group, (agent,) = await site.group(driver)
+    zone = await site.dynamic_zone(group, ZONE)
+    await agent.sync()
+    one, two = ("gc", "203.0.113.10"), ("gc", "203.0.113.11")
+    await agent.ingest(ZONE, one, two, ("pc1", "203.0.113.1"))
+    dump = await site.backup()
+    for value in ("203.0.113.11", "203.0.113.1"):
+        record = await site.db.scalar(select(DNSRecord.id).where(DNSRecord.value == value))
+        await site.db.commit()
+        record_url = f"/api/v1/dns/groups/{group}/zones/{zone}/records/{record}"
+        resp = await site.client.delete(record_url, headers=site.headers)
+        assert resp.status_code in (200, 204), resp.text
+    await agent.sync()
+    await agent.ingest(ZONE, one, ("pc1", "203.0.113.77"))
+
+    await site.restore(dump)
+
+    there = select(DNSRecord.name, DNSRecord.value).where(DNSRecord.deleted_at.is_(None))
+    rows = [tuple(row) for row in (await site.db.execute(there)).all()]
+    await site.db.commit()
+    assert sorted(rows) == [one, two, ("pc1", "203.0.113.77")]
 
 
 async def test_a_client_that_has_registered_again_is_left_alone(site: Site) -> None:
@@ -516,30 +547,217 @@ async def test_a_name_taken_away_while_a_server_was_away_does_not_come_back(
     assert not any("pc4" in agent.a_records(ZONE) for agent in agents)
 
 
-async def test_a_record_of_a_view_that_the_backup_does_not_have_goes_with_it(site: Site) -> None:
-    group, zone, _agents = await _registered(site, "bind9")
-    before = await _stored(site, zone)
-    dump = await site.backup()
-    view = DNSView(group_id=group, name="guests")
-    site.db.add(view)
-    await site.db.flush()
-    tablet = {"name": "tablet", "fqdn": f"tablet.{ZONE}", "record_type": "A"}
-    site.db.add(
-        DNSRecord(
-            zone_id=zone,
-            view_id=view.id,
-            value="203.0.113.8",
-            import_source="ddns_external",
-            **tablet,
-        )
+async def _views(site: Site, group: uuid.UUID, *names: str) -> None:
+    """The group has these views now, in this order."""
+    views = delete(DNSView).where(DNSView.group_id == group, DNSView.name.not_in(names))
+    await site.db.execute(views)
+    has = set(await site.db.scalars(select(DNSView.name).where(DNSView.group_id == group)))
+    for order, name in enumerate(names):
+        if name not in has:
+            site.db.add(DNSView(group_id=group, name=name, order=order))
+        place = update(DNSView).where(DNSView.group_id == group, DNSView.name == name)
+        await site.db.flush()
+        await site.db.execute(place.values(order=order))
+    await site.db.commit()
+
+
+async def _in_views(site: Site, zone: uuid.UUID) -> dict[tuple[str, str | None], str]:
+    """What the clients have, by name and view."""
+    rows = select(DNSRecord.name, DNSView.name, DNSRecord.value).outerjoin(
+        DNSView, DNSRecord.view_id == DNSView.id
     )
-    await site.execute(update(DNSIngestSnapshot).values(reported_at=func.now()))
-    assert ("tablet*", "A") in await _stored(site, zone)
+    ours = DNSRecord.import_source.is_(None)
+    found = (await site.db.execute(rows.where(DNSRecord.zone_id == zone, ~ours))).all()
+    await site.db.commit()
+    assert len({(name, view) for name, view, _ in found}) == len(found)
+    return {(name, view): value for name, view, value in found}
 
-    outcome = await site.restore(dump)
 
-    assert outcome.warnings == []
-    assert await _stored(site, zone) == before
+_THEN = {"pc1": "203.0.113.1", "pc2": "203.0.113.2", "pc3": "203.0.113.3"}
+_BOTH = ("internal", "external")
+
+
+@pytest.mark.parametrize(
+    ("then", "since", "expected"),
+    [
+        pytest.param((), _BOTH, {("pc1", None): 77, ("pc4", None): 4}, id="none-to-two"),
+        pytest.param(
+            ("internal",),
+            _BOTH,
+            {("pc1", "internal"): 77, ("pc4", "internal"): 4},
+            id="one-to-two",
+        ),
+        pytest.param(
+            ("internal",),
+            ("lab", "internal"),
+            {("pc1", None): 77, ("pc4", None): 4},
+            id="one-to-two-and-the-new-one-is-read",
+        ),
+        pytest.param(_BOTH, (), {("pc1", "internal"): 77, ("pc4", None): 4}, id="two-to-none"),
+        pytest.param(
+            _BOTH, ("internal",), {("pc1", "internal"): 77, ("pc4", None): 4}, id="two-to-one"
+        ),
+        pytest.param(
+            _BOTH,
+            ("lab", *_BOTH),
+            {("pc1", "internal"): 1, ("pc2", "internal"): 2},
+            id="two-to-three-and-the-new-one-is-read",
+        ),
+        pytest.param(_BOTH, ("again", *_BOTH), {("pc1", "internal"): 1}, id="both-made-again"),
+    ],
+)
+async def test_views_that_changed_since_the_backup(
+    site: Site,
+    then: tuple[str, ...],
+    since: tuple[str, ...],
+    expected: dict[tuple[str, str | None], int],
+) -> None:
+    """Each view has a copy of the zone. The server reports the first one's, and a new record
+    carries that view where the zone is in more than one. In the restored zone it needs a view
+    that the zone is in, or none. Where there is no place for it, the backup's one stands."""
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, *then)
+    await agent.ingest(ZONE, *_THEN.items(), view=next(iter(then), None))
+    await site.a_week_passes()
+    pc3 = {key: value for key, value in (await _in_views(site, zone)).items() if key[0] == "pc3"}
+    dump = await site.backup()
+    if since[:1] == ("again",):
+        await _views(site, group)
+        since = since[1:]
+    await _views(site, group, *since)
+    await agent.ingest(ZONE, *_NOW.items(), view=next(iter(since), None))
+
+    await site.restore(dump)
+
+    now = {key: f"203.0.113.{n}" for key, n in expected.items()}
+    assert await _in_views(site, zone) == {**now, **pc3}
+    assert await _waiting(site) == []
+
+
+async def _only_in(site: Site, zone: uuid.UUID, view: str | None, pinned: bool) -> None:
+    """The zone is in this view alone, as it is pinned to it or as our only record with a view
+    names it. Without a name it is in all."""
+    view_id = await site.db.scalar(select(DNSView.id).where(DNSView.name == view))
+    if pinned:
+        await site.execute(update(DNSZone).where(DNSZone.id == zone).values(view_id=view_id))
+        return
+    if view_id is None:
+        await site.execute(delete(DNSRecord).where(DNSRecord.import_source.is_(None)))
+        return
+    fields = {"name": "www", "fqdn": f"www.{ZONE}", "record_type": "A", "value": "192.0.2.1"}
+    site.db.add(DNSRecord(zone_id=zone, view_id=view_id, **fields))
+    await site.db.commit()
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "by-a-record"])
+async def test_a_zone_that_was_in_one_view_and_is_in_both_since(site: Site, pinned: bool) -> None:
+    """It is in that one alone again. A record that was read from the other view since would
+    not be answered in any."""
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, *_BOTH)
+    await _only_in(site, zone, "external", pinned)
+    await agent.ingest(ZONE, *_THEN.items(), view="external")
+    dump = await site.backup()
+    await _only_in(site, zone, None, pinned)
+    await agent.ingest(ZONE, *_NOW.items(), view="internal")
+
+    await site.restore(dump)
+
+    assert await _in_views(site, zone) == {(name, None): value for name, value in _NOW.items()}
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "by-a-record"])
+async def test_a_zone_that_was_in_both_views_and_is_in_one_since(site: Site, pinned: bool) -> None:
+    """Its clients write to the other view's copy now. What they wrote there is not put into
+    the view that the backup has their names in: nothing would answer them where they are."""
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, *_BOTH)
+    await agent.ingest(ZONE, *_THEN.items(), view="internal")
+    dump = await site.backup()
+    await _only_in(site, zone, "external", pinned)
+    await agent.ingest(ZONE, *_NOW.items(), view="external")
+
+    await site.restore(dump)
+
+    internal = {(name, "internal"): value for name, value in _THEN.items()}
+    now = {(name, None): value for name, value in _NOW.items()}
+    assert await _in_views(site, zone) == {**internal, **now}
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["one-view", "pinned"])
+@pytest.mark.parametrize("still", [True, False], ids=["", "gone-since"])
+async def test_a_zone_in_one_view_and_in_those_of_a_pool_that_answers_by_place(
+    site: Site, still: bool, pinned: bool
+) -> None:
+    """Its members for a place bring views of their own, with a copy of the zone in each. So a
+    client's name is answered in the operator's view alone, and stays there."""
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, *_BOTH[: 1 + pinned])
+    if pinned:
+        await _only_in(site, zone, "internal", pinned)
+    fields = {"name": "app", "record_name": "app", "record_type": "A", "hc_type": "none"}
+    pool = DNSPool(group_id=group, zone_id=zone, **fields)
+    here = DNSPoolMember(address="192.0.2.10", serving_cidrs=["198.51.100.0/24"])
+    pool.members = [DNSPoolMember(address="192.0.2.11"), here]
+    site.db.add(pool)
+    await site.db.commit()
+    await agent.ingest(ZONE, *_THEN.items(), view="internal")
+    dump = await site.backup()
+    if not still:
+        await site.execute(delete(DNSPool))
+    await agent.ingest(ZONE, *_NOW.items(), view="internal")
+
+    await site.restore(dump)
+
+    now = {(name, "internal"): value for name, value in _NOW.items()}
+    if not still:  # and nobody can know where the new one was meant to be answered
+        now[("pc4", None)] = now.pop(("pc4", "internal"))
+    assert await _in_views(site, zone) == now
+
+
+async def test_a_zone_that_was_moved_to_a_group_with_views_of_its_own(site: Site) -> None:
+    """The backup has those views too, and yet the zone is not in them."""
+    other, (there,) = await site.group("bind9")
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    for each in (group, other):
+        await _views(site, each, *_BOTH)
+    await agent.ingest(ZONE, *_THEN.items(), view="internal")
+    before = await _in_views(site, zone)
+    dump = await site.backup()
+    await site.execute(update(DNSZone).where(DNSZone.id == zone).values(group_id=other))
+    assert (await there.ingest(ZONE, *_NOW.items(), view="internal"))["added"] == 3
+
+    await site.restore(dump)
+
+    assert await _in_views(site, zone) == before
+
+
+@pytest.mark.parametrize("ours", ["A", "CNAME"])
+async def test_a_clients_record_stays_when_a_later_one_cannot_stand(site: Site, ours: str) -> None:
+    """The name is ours in one view, and a client's in the other. We deleted ours since the
+    backup, and the client wrote another address. Ours is back, so that address has no place
+    in the zone. The one in the backup had."""
+    group, (agent,) = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, "external", "internal")
+    await agent.ingest(ZONE, ("pc1", "203.0.113.1"), view="external")
+    internal = await site.db.scalar(select(DNSView.id).where(DNSView.name == "internal"))
+    value = "192.0.2.1" if ours == "A" else f"www.{ZONE}"
+    fields = {"name": "pc1", "fqdn": f"pc1.{ZONE}", "record_type": ours, "value": value}
+    site.db.add(DNSRecord(zone_id=zone, view_id=internal, **fields))
+    await site.db.commit()
+    dump = await site.backup()
+    await site.execute(delete(DNSRecord).where(DNSRecord.import_source.is_(None)))
+    await agent.ingest(ZONE, ("pc1", "203.0.113.77"), view="external")
+
+    await site.restore(dump)
+
+    assert await _in_views(site, zone) == {("pc1", "external"): "203.0.113.1"}
 
 
 async def test_names_taken_away_do_not_read_all_addresses_each(site: Site) -> None:
@@ -665,6 +883,153 @@ async def test_a_client_that_has_one_more_address_keeps_both(site: Site, driver:
     await site.db.commit()
     await agent.sync()
     assert agent.zones[ZONE][("pc1", "A")] == both
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_a_name_that_several_clients_share_in_a_zone_that_was_made_again(
+    site: Site, driver: str
+) -> None:
+    """Two domain controllers have one name, each with its address. The first one has registered
+    again, and a third one is new. The second one has not had to yet, and is still there."""
+    group, (agent,) = await site.group(driver)
+    zone = await site.dynamic_zone(group, ZONE)
+    await agent.sync()
+    await agent.ingest(ZONE, ("gc", "203.0.113.10"), ("gc", "203.0.113.11"))
+    dump = await site.backup()
+    resp = await site.client.delete(
+        f"/api/v1/dns/groups/{group}/zones/{zone}?permanent=true", headers=site.headers
+    )
+    assert resp.status_code in (200, 204), resp.text
+    await agent.sync()
+    await site.dynamic_zone(group, ZONE)
+    await agent.sync()
+    await agent.ingest(ZONE, ("gc", "203.0.113.10"), ("gc", "203.0.113.12"))
+
+    await site.restore(dump)
+
+    of_the_zone = select(DNSRecord.value).where(DNSRecord.zone_id == zone)
+    found = sorted(await site.db.scalars(of_the_zone))
+    await site.db.commit()
+    assert found == ["203.0.113.10", "203.0.113.11", "203.0.113.12"]
+    await agent.sync()
+    assert agent.zones[ZONE] == {("gc", "A"): set(found)}
+
+
+_Row = tuple[str | None, str, str, int | None]
+
+
+def _a(address: int, view: str | None = None) -> _Row:
+    return view, "A", f"203.0.113.{address}", None
+
+
+def _srv(host: str, priority: int) -> _Row:
+    return None, "SRV", host, priority
+
+
+# From a state before the backup, which does not have it any more.
+_OLDER = _a(9)
+
+
+@pytest.mark.parametrize(
+    ("views", "then", "since", "expected"),
+    [
+        pytest.param((), [_a(1)], [_a(2)], [_a(2)], id="one-address"),
+        pytest.param(
+            (), [_a(1), _a(2)], [_a(3), _OLDER], [_a(1), _a(2), _a(3)], id="two-addresses"
+        ),
+        pytest.param(
+            (),
+            [_srv("dc1", 0), _srv("dc2", 0)],
+            [_srv("dc1", 0), _srv("dc2", 10)],
+            [_srv("dc1", 0), _srv("dc2", 0), _srv("dc2", 10)],
+            id="another-priority",
+        ),
+        pytest.param(
+            (),
+            [_a(1), _a(2)],
+            [(None, "CNAME", ZONE, None)],
+            [(None, "CNAME", ZONE, None)],
+            id="an-alias-since",
+        ),
+        pytest.param(
+            ("internal",),
+            [_a(1, "internal")],
+            [_a(2, "internal")],
+            [_a(2, "internal")],
+            id="in-the-only-view",
+        ),
+        pytest.param(
+            ("internal",),
+            [_a(1, "internal")],
+            [_a(2)],
+            [_a(2, "internal")],
+            id="without-the-only-view-since",
+        ),
+        pytest.param(
+            _BOTH,
+            [_a(1, "internal"), _a(2, "external")],
+            [_a(3, "internal")],
+            [_a(3, "internal"), _a(2, "external")],
+            id="one-in-each-view",
+        ),
+        pytest.param(
+            _BOTH,
+            [_a(1), _a(2, "internal")],
+            [_a(1, "internal")],
+            [_a(1), _a(2, "internal")],
+            id="one-from-before-the-views",
+        ),
+        pytest.param(
+            _BOTH,
+            [_a(1, "internal"), _a(2, "internal"), ("external", "CNAME", ZONE, None)],
+            [_a(1, "external")],
+            [_a(1, "internal"), _a(2, "internal"), _a(1, "external")],
+            id="an-alias-in-the-other-view",
+        ),
+    ],
+)
+async def test_a_later_record_and_those_of_its_name_in_the_backup(
+    site: Site,
+    views: tuple[str, ...],
+    then: list[_Row],
+    since: list[_Row],
+    expected: list[_Row],
+) -> None:
+    """The server is another machine since, so nobody knows which of them was taken away. With
+    one value in the backup, a later one is the same client's. With more it can be anyone's."""
+    group, _agents = await site.group("bind9")
+    zone = await site.dynamic_zone(group, ZONE)
+    await _views(site, group, *views)
+    names = select(DNSView.name, DNSView.id)
+    view_ids = {name: view_id for name, view_id in (await site.db.execute(names)).all()}
+
+    async def written(rows: list[_Row]) -> None:
+        for row in rows:
+            view, record_type, value, priority = row
+            record = DNSRecord(zone_id=zone, name="gc", fqdn=f"gc.{ZONE}")
+            record.view_id = view_ids.get(view)
+            record.record_type, record.value, record.priority = record_type, value, priority
+            record.import_source = "ddns_external"
+            if row == _OLDER:
+                record.created_at = datetime.now(UTC) - timedelta(days=9)
+            site.db.add(record)
+        await site.db.commit()
+
+    await written(then)
+    await site.a_week_passes()
+    await site.execute(update(DNSServer).values(last_seen_at=func.now() - timedelta(days=7)))
+    dump = await site.backup()
+    await _another_machine(site)
+    await site.execute(delete(DNSRecord))
+    await written(since)
+
+    await site.restore(dump)
+
+    columns = (DNSView.name, DNSRecord.record_type, DNSRecord.value, DNSRecord.priority)
+    rows = select(*columns).outerjoin(DNSView, DNSRecord.view_id == DNSView.id)
+    found = [tuple(row) for row in (await site.db.execute(rows)).all()]
+    await site.db.commit()
+    assert sorted(found, key=str) == sorted(expected, key=str)
 
 
 async def test_a_client_whose_name_is_an_alias_since(site: Site) -> None:

@@ -186,12 +186,16 @@ class Agent:
         held = [(name, vs) for (name, rtype), vs in self.zones[zone].items() if rtype == "A"]
         return await self.ingest(zone, *((name, value) for name, vs in held for value in vs))
 
-    async def ingest(self, zone: str, *records: tuple[str, str]) -> dict[str, Any]:
-        """The report of the records its clients wrote themselves (name, address)."""
+    async def ingest(
+        self, zone: str, *records: tuple[str, str], view: str | None = None
+    ) -> dict[str, Any]:
+        """The report of the records its clients wrote themselves (name, address), read from
+        that view's copy of the zone."""
         resp = await self.client.post(
             "/api/v1/dns/agents/ingested-records",
             json={
                 "zone_name": zone,
+                "view_name": view,
                 "records": [
                     {"name": name, "record_type": "A", "value": value} for name, value in records
                 ],
