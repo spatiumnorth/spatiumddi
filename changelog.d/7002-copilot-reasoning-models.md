@@ -7,7 +7,9 @@
   The limit goes out under the name the model knows
   (`max_completion_tokens`), and the temperature is left to the model.
   This is remembered for an hour, so only the first question takes
-  longer. It holds for Azure OpenAI, Google Gemini and every compatible
-  server, and for the daily digest. Such a model spends part of the
-  limit on thinking: raise `max_tokens` in the provider's options when
-  its answers break off.
+  longer. It holds for Google Gemini and every compatible server, and for
+  the daily digest. It holds for Azure OpenAI too, but there
+  `max_completion_tokens` needs a newer `api_version` in the provider's
+  options: `2024-09-01-preview` or later. Some models want a later one
+  still, and name it. Such a model spends part of the limit on thinking:
+  raise `max_tokens` in the provider's options when its answers break off.
