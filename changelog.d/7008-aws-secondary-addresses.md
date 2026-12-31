@@ -7,7 +7,7 @@
   a host name, so that no DNS name comes from it, and with the machine in
   its description. Where the Kubernetes mirror has the pods too, the row
   gets the pod's name. The Ansible inventory leaves such an address out
-  until somebody names it. Expect more rows, and fuller subnets, after the
-  first sync. An Elastic IP on such an address says which machine it is
-  attached to. A sync of thousands of addresses is faster than before, and
-  one of more than 32,767 no longer fails.
+  until somebody names or describes it. Expect more rows, and fuller
+  subnets, after the first sync. An Elastic IP on such an address says
+  which machine it is attached to. A sync of thousands of addresses is
+  faster than before, and one of more than 32,767 no longer fails.

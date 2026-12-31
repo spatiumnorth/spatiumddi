@@ -416,24 +416,32 @@ async def test_a_pod_leaves_a_row_that_somebody_edited(db_session: AsyncSession)
     _, rows = await _sync(db_session, endpoint, account)
     rows[NODE[1]].hostname = "mail"
     rows[NODE[2]].description = "kept free for the move"
-    for address in NODE[1:3]:
+    rows[NODE[3]].status = "reserved"
+    for address in NODE[1:4]:
         rows[address].user_modified_at = datetime.now(UTC)
     await db_session.commit()
 
-    pods = await _pods(db_session, cluster, a=NODE[1], b=NODE[2], c=NODE[3])
-    assert set(pods) == {NODE[3]}
+    pods = await _pods(db_session, cluster, a=NODE[1], b=NODE[2], c=NODE[3], d=NODE[4])
+    assert set(pods) == {NODE[4]}
     _, rows = await _sync(db_session, endpoint, account)
     assert rows[NODE[1]].hostname == "mail"
     assert rows[NODE[2]].description == "kept free for the move"
+    assert rows[NODE[3]].status == "reserved"
 
 
-async def test_what_somebody_put_on_a_row_outlives_the_pod(db_session: AsyncSession) -> None:
+async def test_what_somebody_put_on_a_row_outlives_the_pod(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
     """A tag locks nothing, so the pod gets the row, and the tag stays on it."""
     endpoint, cluster, account = await _eks(db_session)
     _, rows = await _sync(db_session, endpoint, account)
     was = rows[NODE[1]].id
-    rows[NODE[1]].tags = {"owner": "shop"}
+    headers = {"Authorization": f"Bearer {await _admin_token(db_session)}"}
     await db_session.commit()
+    edit = {"tags": {"owner": "shop"}}
+    answer = await client.put(f"/api/v1/ipam/addresses/{was}", json=edit, headers=headers)
+    assert answer.status_code == 200, answer.text
+    await db_session.refresh(rows[NODE[1]])
 
     pod = (await _pods(db_session, cluster, web=NODE[1]))[NODE[1]]
     assert (pod.id, pod.hostname, pod.tags) == (was, "web.shop", {"owner": "shop"})
