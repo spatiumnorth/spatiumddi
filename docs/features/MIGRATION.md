@@ -664,6 +664,21 @@ that block, or a prefix for them in NetBox, and import again.
    `import_source=netbox`. There is **no agent wake** — NetBox seeds
    IPAM rows only and touches no DNS / DHCP config bundle.
 
+**What the filters hold for.** Each of them holds for prefixes and IP
+addresses, and so for the limit of 25,000 of the two together.
+
+- **Within (CIDR)** takes the prefixes and addresses in that network, and
+  the aggregates in it or around it.
+- **Status** is one status as NetBox writes it, such as `active`.
+  `container` is a status of prefixes only, `dhcp` and `slaac` are ones of
+  IP addresses only. The import then has nothing of the other kind, and the
+  preview says so. IP addresses that come without their prefixes need a
+  subnet that is here already.
+- **Tenant** goes by the tenant of each row itself. An address in NetBox
+  often has none, because its prefix has one. Such addresses are left out,
+  and the preview says how many there are in the tenant's prefixes. For a
+  tenant with very many VRFs or prefixes it counts a part, and says "At least".
+
 ### Space strategy — `per_vrf` vs `single`
 
 The crux decision is which IP space each prefix / address lands in:

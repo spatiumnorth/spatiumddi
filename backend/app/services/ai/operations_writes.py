@@ -2566,7 +2566,8 @@ class CommitNetboxImportArgs(BaseModel):
     status: str | None = Field(default=None, description="NetBox prefix/address status slug.")
     family: Literal[4, 6] | None = Field(default=None, description="Address family filter (4 / 6).")
     within_include: str | None = Field(
-        default=None, description="Only prefixes within (and including) this CIDR."
+        default=None,
+        description="Only prefixes and IP addresses within (and including) this CIDR.",
     )
 
 
