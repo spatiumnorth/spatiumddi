@@ -216,6 +216,18 @@ async def test_what_one_model_refused_is_not_held_against_another(vendor: _Vendo
             id="context-too-long",
         ),
         pytest.param(
+            _error("invalid max_tokens: only 8192 is allowed for this model"),
+            id="limit-too-large-in-a-vendors-own-words",
+        ),
+        pytest.param(
+            _error("max_tokens: 200000. Only up to 8192 is allowed for this model."),
+            id="limit-too-large-by-far",
+        ),
+        pytest.param(
+            _error("The model 'gpt-4-32k' is deprecated. Choose another one."),
+            id="a-model-that-is-gone",
+        ),
+        pytest.param(
             _error(
                 "Function tools with reasoning_effort are not supported for this model in "
                 "/v1/chat/completions. To use function tools, use /v1/responses.",
@@ -274,6 +286,32 @@ async def test_a_refusal_in_a_gateways_own_words(vendor: _Vendor) -> None:
     assert await _ask(vendor) == _ANSWER
     assert vendor.seen[-1]["max_completion_tokens"] == 2048
     assert "temperature" not in vendor.seen[-1]
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        pytest.param("`temperature` is deprecated for this model.", id="anthropic"),
+        pytest.param("invalid temperature: only 1 is allowed for this model", id="moonshot"),
+        pytest.param("invalid temperature: only 0.6 is allowed for this model", id="moonshot-0.6"),
+        pytest.param(
+            "Model incompatible request argument supplied: temperature", id="openai-search"
+        ),
+        pytest.param(
+            "litellm.UnsupportedParamsError: gpt-5 models don't support temperature=0.3. Only "
+            "temperature=1 is supported.",
+            id="litellm",
+        ),
+    ],
+)
+async def test_a_temperature_refused_in_a_vendors_own_words(vendor: _Vendor, words: str) -> None:
+    """As it comes through a gateway, or from a compatible API of the vendor's own."""
+    vendor.refuses = lambda body: _error(words) if "temperature" in body else None
+
+    assert await _ask(vendor) == _ANSWER
+
+    assert len(vendor.seen) == 2
+    assert vendor.seen[-1]["max_tokens"] == 2048
 
 
 async def test_the_code_is_enough(vendor: _Vendor) -> None:

@@ -30,9 +30,15 @@ _INSTEAD: dict[str, str | None] = {
 }
 
 # OpenAI's codes for "this model does not take it", and the words of a server
-# that sends no code. A number that is too large has other codes and words.
+# that sends no code: a gateway, or another vendor. A number that is too large
+# has other codes and words. The one that is allowed is a temperature's here,
+# and not a limit's.
 _CODES = frozenset({"unsupported_parameter", "unsupported_value"})
-_WORDS = re.compile(r"\bunsupported\b|(\bnot|n't) support", re.IGNORECASE)
+_WORDS = re.compile(
+    r"\b(unsupported|deprecated|incompatible)\b|(\bnot|n't) support"
+    r"|\bonly [01](\.\d+)? is allowed",
+    re.IGNORECASE,
+)
 
 # (server, model) -> (since when, the fields it refused), so that only the
 # first question pays for finding out. Kept for an hour, because a deployment
