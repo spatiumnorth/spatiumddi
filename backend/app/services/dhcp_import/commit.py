@@ -1137,11 +1137,14 @@ async def windows_group_keeps_state(
 ) -> bool:
     """Whether a Windows import into this group must keep each scope's state.
 
-    In a group a Windows server is in, the stored state is what the next save
-    of the scope writes to that server. Stored disabled while Windows serves
-    it, a change of the lease time would switch the scope off there. That
-    holds when the source is in the group itself, and in a group of Windows
-    servers only, where nothing starts serving because of the import.
+    In the group the source server is in, the stored state is what the next
+    save of the scope writes to that server. Stored disabled while Windows
+    serves it, a change of the lease time would switch the scope off there.
+
+    Any other group is not that case, one of Windows servers included: there
+    the next save creates the scope on a second server, and enabled it would
+    hand out the addresses the source still does. A plan that does not name its
+    source is taken as the group's own when the group has Windows servers only.
     """
     rows = (
         await db.execute(
@@ -1151,7 +1154,9 @@ async def windows_group_keeps_state(
         )
     ).all()
     windows = {server_id for server_id, driver in rows if driver == "windows_dhcp"}
-    return source_server_id in windows or (bool(windows) and len(windows) == len(rows))
+    if source_server_id is not None:
+        return source_server_id in windows
+    return bool(windows) and len(windows) == len(rows)
 
 
 async def commit_import(

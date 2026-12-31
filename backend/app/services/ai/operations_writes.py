@@ -2435,7 +2435,7 @@ def _dhcp_preview_text(preview: Any, *, keeps_state: bool = False) -> str:
         return (
             f"Import {len(preview.scopes)} scope(s) / {preview.total_pools} pool(s) / "
             f"{preview.total_reservations} reservation(s) from {preview.source} into the "
-            "group of a Windows server. Each scope is imported enabled or disabled as "
+            "group this server is in. Each scope is imported enabled or disabled as "
             "Windows has it."
         )
     return (

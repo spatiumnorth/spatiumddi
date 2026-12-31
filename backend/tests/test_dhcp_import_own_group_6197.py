@@ -176,8 +176,11 @@ async def test_overwrite_repairs_a_scope_stored_disabled(
 @pytest.mark.parametrize(
     ("members", "source_in_group", "drop_source", "keeps"),
     [
-        # Another Windows server's group: its next save would reach that one.
-        (("windows_dhcp",), False, False, True),
+        # Another Windows server's group: the next save creates the scope there,
+        # and two servers would hand out the same addresses.
+        (("windows_dhcp",), False, False, False),
+        # The source's group with a second Windows server in it.
+        (("windows_dhcp",), True, False, True),
         # A Kea server in the source's own group changes nothing for Windows.
         (("kea",), True, False, True),
         # A plan from a client that does not hand the server back.
