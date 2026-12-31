@@ -1214,7 +1214,10 @@ async def test_checklist_read_is_read_only_and_patch_creates_the_row(
     await db_session.commit()
 
     views = await checklist_mod.read_checklist(db_session, plan=plan)
-    assert len(views) == len(checklist_mod.DECOMMISSION_CHECKLIST)
+    # A plan with a zone only: every step but the DHCP ones (#7393).
+    assert len(views) == sum(
+        s.applies_to != "dhcp_scope" for s in checklist_mod.DECOMMISSION_CHECKLIST
+    )
     assert all(v.is_done is False for v in views)
     stored = (
         await db_session.execute(

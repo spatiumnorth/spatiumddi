@@ -604,38 +604,104 @@ def _dhcp_section(
     return out
 
 
-def _decommission_section(dns_host: str, dhcp_host: str, *, has_dhcp: bool) -> list[str]:
+def _ps_stop_service(name: str) -> list[str]:
+    return [
+        "```powershell",
+        "# Stop and disable rather than uninstall — the role and its data stay on",
+        "# disk, which is what makes a late rollback possible.",
+        f"Stop-Service -Name {name} -Force ; Set-Service -Name {name} -StartupType Disabled",
+        "```",
+        "",
+    ]
+
+
+def _ps_list_dns_zones(host: str) -> list[str]:
+    return [
+        "```powershell",
+        "# What the DNS server still holds. Changes nothing.",
+        f"Get-DnsServerZone -ComputerName {ps_single_quote(ps_one_line(host))}",
+        "```",
+        "",
+    ]
+
+
+def _ps_list_dhcp_scopes(host: str) -> list[str]:
+    host = ps_single_quote(ps_one_line(host))
+    return [
+        "```powershell",
+        "# What the DHCP server still serves, IPv6 included. Changes nothing.",
+        f"Get-DhcpServerv4Scope -ComputerName {host}",
+        f"Get-DhcpServerv6Scope -ComputerName {host}",
+        "```",
+        "",
+    ]
+
+
+def _decommission_section(
+    dns_host: str, dhcp_host: str, *, has_dns: bool, has_dhcp: bool
+) -> list[str]:
+    """Commands for the services this plan moved, and no other (#7393).
+
+    Each of them acts on a whole server, while a plan holds single zones and
+    scopes, so each is preceded by the check that nothing else is left on it.
+    One Windows server often runs both services, and the other one may be
+    moving on another day, or never.
+    """
     out = [
         "## After the window — decommission",
         "",
         (
             "Work the plan's decommission checklist in the UI; it tracks the ticks and notes "
-            "per plan. Two steps are worth having the exact command for."
+            "per plan."
         ),
         "",
-        "### Deauthorize the Windows DHCP server in AD",
+        (
+            "**Every command below acts on a whole server, and this plan holds single zones "
+            "or scopes.** Run one only when nothing in use is left on the server it acts on: "
+            "run **Discover** and account for every entry that is not on this plan and cut "
+            "over, here or in another plan. A zone or scope that stays on Windows keeps its "
+            "service running."
+        ),
         "",
     ]
     if has_dhcp:
+        out += [
+            "### Deauthorize the Windows DHCP server in AD",
+            "",
+            (
+                "Only when no scope in use is left on it: afterwards Windows hands out no "
+                "lease from this server, for any scope. Discover lists IPv4 scopes only."
+            ),
+            "",
+        ]
+        out += _ps_list_dhcp_scopes(dhcp_host)
         out += _ps_deauthorize_dhcp(dhcp_host)
-    else:
-        out += ["This plan migrates no DHCP scopes; nothing to deauthorize.", ""]
+        out += [
+            "### Stop the Windows DHCP service (only after a full soak)",
+            "",
+            (
+                f"Run on `{dhcp_host}`, only when no scope in use is left on it (the list "
+                "above), and after at least one full DHCP lease cycle."
+            ),
+            "",
+        ]
+        out += _ps_stop_service("DHCPServer")
+    if has_dns:
+        out += [
+            "### Stop the Windows DNS service (only after a full soak)",
+            "",
+            (
+                f"Run on `{dns_host}`, only when no zone in use is left on it: a forwarder "
+                "or stub zone counts, and so does a zone that was kept on Windows for its "
+                "secure updates. A DNS server can also resolve names for clients and for "
+                "Active Directory without holding their zone. Stopping it ends that too."
+            ),
+            "",
+        ]
+        out += _ps_list_dns_zones(dns_host)
+        out += _ps_stop_service("DNS")
     out += [
-        "### Stop the Windows services (only after a full soak)",
-        "",
-        "```powershell",
-        "# Stop and disable rather than uninstall — the role, its zone data and its",
-        "# scope database stay on disk, which is what makes a late rollback possible.",
-        "Stop-Service -Name DNS -Force ; Set-Service -Name DNS -StartupType Disabled",
-        (
-            "Stop-Service -Name DHCPServer -Force ; Set-Service -Name DHCPServer "
-            "-StartupType Disabled"
-        ),
-        "```",
-        "",
-        f"Run those on `{dns_host}` / `{dhcp_host}` respectively. Do not uninstall the "
-        "roles until the checklist is complete and the plan has soaked for at least one "
-        "full DHCP lease cycle.",
+        "Do not uninstall the roles until the checklist is complete and the plan has soaked.",
         "",
     ]
     return out
@@ -730,6 +796,9 @@ def render_runbook(
             )
 
     lines += _decommission_section(
-        dns_host, dhcp_host, has_dhcp=any(i.kind == "dhcp_scope" for i in ordered)
+        dns_host,
+        dhcp_host,
+        has_dns=any(i.kind == "dns_zone" for i in ordered),
+        has_dhcp=any(i.kind == "dhcp_scope" for i in ordered),
     )
     return "\n".join(lines).rstrip() + "\n"

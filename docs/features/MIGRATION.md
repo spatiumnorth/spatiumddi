@@ -1284,6 +1284,13 @@ the Windows DHCP failover relationship, DHCP option 6, monitoring and
 alerting, a retained final export, and stopping (not uninstalling) each
 Windows service.
 
+A plan shows the steps of what it moves (DNS zones, DHCP scopes) and
+the general ones; a step that was already ticked or annotated stays. The
+runbook's last chapter is the same: it has the commands for the services
+the plan moved, and no other. Each of those commands acts on a whole
+server, so both say to run it only when no zone or scope in use is left
+there, the ones outside the plan included.
+
 The catalog is versioned code and the ticks are data: seeding is an
 idempotent upsert on `(plan, key)` that refreshes an item's wording and
 ordering while leaving `is_done` / `done_at` / notes strictly alone, and
