@@ -1471,6 +1471,7 @@ def create_app() -> FastAPI:
     # Not captured to the diagnostics surface on purpose: the capture opens
     # a database session, and during the outage that is another 5 s connect
     # timeout in front of the 503. The warning line carries the route.
+    from kombu.exceptions import OperationalError as BrokerOperationalError  # noqa: PLC0415
     from sqlalchemy.exc import PendingRollbackError as SAPendingRollbackError  # noqa: PLC0415
     from sqlalchemy.exc import TimeoutError as SAPoolTimeoutError  # noqa: PLC0415
 
@@ -1507,6 +1508,7 @@ def create_app() -> FastAPI:
     @app.exception_handler(TimeoutError)
     @app.exception_handler(ConnectionError)
     @app.exception_handler(SAPoolTimeoutError)
+    @app.exception_handler(BrokerOperationalError)
     async def _dependency_unavailable(request: Request, exc: Exception) -> Response:
         return await _dependency_down_response(request, exc)
 

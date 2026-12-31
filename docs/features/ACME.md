@@ -452,7 +452,10 @@ cloud-hosted DNS-01 layer on top of it (Phases 3–4 below).
 2. The operator requests a cert (`POST /issue`) with one or more
    domains. This creates a `pending` `ACMEOrder` and enqueues the
    Celery task `app.tasks.acme.run_acme_order`, which drives the rest
-   off the request thread. Poll `GET /orders/{id}` for progress.
+   off the request thread. Poll `GET /orders/{id}` for progress. When
+   the task cannot be sent because Redis does not answer, the order is
+   ended (`invalid`, with the reason in `last_error`) and the request
+   gets a 503 that says so: request the certificate again.
 3. The orchestrator
    (`backend/app/services/acme_client/orchestrator.py`) ensures the
    account exists at the CA, creates the order, and fetches its
@@ -538,7 +541,7 @@ renewal never changes which certificate is active. Secret material — the accou
 | `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). Changing the directory URL also drops the stored EAB HMAC and the old key ID (both belong to the old CA) unless a new HMAC is sent, and the audit row carries `eab_hmac_cleared` / `eab_kid_cleared`. Host case, an explicit `:443` and a trailing slash do not count as a change. |
 | `DELETE` | `/account` | delete | 204. Orders cascade (`ON DELETE CASCADE`). Also needs `admin` on `appliance` while the account renews an active Let's Encrypt Web UI certificate. |
 | `POST` | `/preview` | read | Body `domains[]`. Returns one `ACMEDomainResolution` per domain — whether the name is auto-solvable, and how (`managed` boolean + `zone_name` / `record_name` / `driver`). No mutation; safe to call before `/issue`. |
-| `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. Requires an account to exist first. |
+| `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. 503 when the task cannot be sent; the order is then `invalid`. Requires an account to exist first. |
 | `GET` | `/orders` | read | All orders, newest first. |
 | `GET` | `/orders/{id}` | read | One order — poll while `status` ∈ {`pending`, `processing`}. `manual_challenges[]` carries the TXT pairs to add when `allow_manual` left a domain unsolvable automatically. |
 | `POST` | `/orders/{id}/cancel` | write | Local bookkeeping cancel (marks `invalid`); RFC 8555 has no client-driven order recall. Only `pending` / `processing` orders. |
@@ -606,6 +609,13 @@ advisory lock so two overlapping beat ticks can't both drive the same
 renewal, and a cert already comfortably inside its validity window is
 skipped. A renewal failure is recorded on the order's `last_error`
 and retried on the next 12 h tick — it never crash-loops.
+
+An order whose task was lost does not hold up a renewal for good. An
+order is `pending` only until a worker takes its task. The task first
+ends every order that has been `pending` for more than 6 hours
+(`invalid`, with the reason in `last_error`), also while auto-renew is
+off. The same run then requests the certificates that are due. An order
+that was placed by hand is ended too, but not placed again.
 
 The shipped **`secret_expiring`** alert rule now also watches the
 Let's Encrypt Web-UI cert (subject `appliance_cert_tls:<id>`), so even
