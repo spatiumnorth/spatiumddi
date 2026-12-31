@@ -686,8 +686,9 @@ def _apply_view_rule(
             if starts
             else f"close the whole zone to views that answer it today ({stops})"
         )
-        # A record that the file names keeps its view, so the deletes do this.
-        views = [v["id"] for v in before if starts or v not in after]
+        # A record that the file names keeps its view, so the deletes do this, of
+        # records with a view. (The views of a geo pool have no id.)
+        views = [v["id"] for v in before if v["id"] and (starts or v not in after)]
         last = [f"{r.name} {r.record_type} {r.value}" for r in plan.deletes if r.view_id in views]
         more = f" and {len(last) - 3} more" if len(last) > 3 else ""
         reason = (

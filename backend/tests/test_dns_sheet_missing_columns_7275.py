@@ -671,6 +671,29 @@ async def test_a_sheet_without_a_view_column_closes_the_zone_to_no_view(
     assert [v["name"] for v in await zone_holding_views(db_session, zone)] == ["inside"]
 
 
+async def test_the_error_names_no_record_that_every_view_has(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The views of a geo pool have no id, and a record for every view names
+    none. ``srv2`` is deleted too, but the zone would not open because of it."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _one_scoped(db_session)
+    pool = DNSPool(
+        group_id=grp.id, zone_id=zone.id, name="p", record_name="p", record_type="A", ttl=30
+    )
+    db_session.add(pool)
+    await db_session.flush()
+    db_session.add(
+        DNSPoolMember(pool_id=pool.id, address="203.0.113.9", serving_cidrs=["203.0.113.0/24"])
+    )
+    await db_session.commit()
+    data = _sheet("name,type,value", [_row("srv1", "A", "198.51.100.11")])
+    p = await _preview(client, h, grp, zone, data, mode="replace")
+    assert sorted(d["name"] for d in p["to_delete"]) == ["srv2", "vault"]
+    assert [e["row"] for e in p["errors"]] == [None]
+    assert "because it deletes vault A 198.51.100.3, and" in p["errors"][0]["reason"]
+
+
 async def test_a_view_that_loses_the_whole_zone_is_told(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
