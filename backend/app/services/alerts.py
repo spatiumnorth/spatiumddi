@@ -4954,14 +4954,15 @@ async def _matching_dns_agent_duplicate_instance_subjects(
             continue
         where = f" from {row.duplicate_agent_ip}" if row.duplicate_agent_ip else ""
         message = (
-            f"Two DNS agent processes are polling as server '{row.name}' at once. "
-            f"Only the most recent one is served; the other{where} is refused and "
-            "keeps answering from its last cached configuration, so record changes "
-            "never reach it. Usually a cloned VM or a copied agent state directory "
-            "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. A second machine "
-            "given the same server name needs a name of its own. Auto-resolves "
-            "ten minutes after the other agent stops polling."
+            f"A second DNS agent is claiming server '{row.name}'. Only one is "
+            f"served; the other{where} is refused. A cloned VM or a copied agent "
+            "state directory keeps the same agent_id: the refused agent answers from "
+            "its last cached configuration, so record changes never reach it; stop "
+            "it, or clear its state directory so it registers as a server of its "
+            "own. A second machine given the same server name gets no configuration "
+            "at all: give it a name of its own, and clear its agent state directory "
+            "if it has run as this server before. Auto-resolves ten minutes after "
+            "the refused agent stops asking."
         )
         matches.append((f"dns_server:{row.id}", f"{row.name} (DNS)", message, None))
     return matches
@@ -4999,14 +5000,15 @@ async def _matching_dhcp_agent_duplicate_instance_subjects(
             continue
         where = f" from {row.duplicate_agent_ip}" if row.duplicate_agent_ip else ""
         message = (
-            f"Two DHCP agent processes are polling as server '{row.name}' at once. "
-            f"Only the most recent one is served; the other{where} is refused and "
-            "keeps answering from its last cached configuration, so scope changes "
-            "never reach it. Usually a cloned VM or a copied agent state directory "
-            "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. A second machine "
-            "given the same server name needs a name of its own. Auto-resolves "
-            "ten minutes after the other agent stops polling."
+            f"A second DHCP agent is claiming server '{row.name}'. Only one is "
+            f"served; the other{where} is refused. A cloned VM or a copied agent "
+            "state directory keeps the same agent_id: the refused agent answers from "
+            "its last cached configuration, so scope changes never reach it; stop "
+            "it, or clear its state directory so it registers as a server of its "
+            "own. A second machine given the same server name gets no configuration "
+            "at all: give it a name of its own, and clear its agent state directory "
+            "if it has run as this server before. Auto-resolves ten minutes after "
+            "the refused agent stops asking."
         )
         matches.append((f"dhcp_server:{row.id}", f"{row.name} (DHCP)", message, None))
     return matches
