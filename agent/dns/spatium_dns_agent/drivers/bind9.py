@@ -504,6 +504,66 @@ def _safe_match_list(entries: Any) -> list[str]:
     return kept
 
 
+def _deny_zone_losses(bundle: dict[str, Any]) -> dict[str, Any]:
+    """``bundle`` with every list closed that a dropped zone index would widen.
+
+    An ACL that loses an entry to its zone index matches less, so anything that
+    negates it admits more: such an ACL ships empty, and such a list ``none``.
+    ACLs citing a losing one lose too. Returns ``bundle`` itself when no ACL
+    holds a zone index.
+    """
+    acls = bundle.get("acls") or []
+    lost: set[str] = set()
+    emptied: set[str] = set()
+    for acl in acls:
+        for e in acl.get("entries") or []:
+            value = str(e.get("value", "")).strip()
+            if "%" in value and not _safe_conf_entries([value]):
+                lost.add(acl.get("name"))
+                if e.get("negate") or value.startswith("!"):
+                    emptied.add(acl.get("name"))
+    if not lost:
+        return bundle
+    grew = True
+    while grew:
+        grew = False
+        for acl in acls:
+            name = acl.get("name")
+            for e in acl.get("entries") or []:
+                value = str(e.get("value", "")).strip()
+                if value.lstrip("!").strip() not in lost:
+                    continue
+                if (e.get("negate") or value.startswith("!")) and name not in emptied:
+                    emptied.add(name)
+                    grew = True
+                if name not in lost:
+                    lost.add(name)
+                    grew = True
+
+    def close(holder: dict[str, Any]) -> dict[str, Any]:
+        out = dict(holder)
+        for field, value in holder.items():
+            if field != "also_notify" and isinstance(value, list):
+                if any(
+                    isinstance(v, str)
+                    and v.strip().startswith("!")
+                    and v.strip()[1:].strip() in lost
+                    for v in value
+                ):
+                    out[field] = ["none"]
+        return out
+
+    out = dict(bundle)
+    out["acls"] = [{**a, "entries": []} if a.get("name") in emptied else a for a in acls]
+    for key in ("options",):
+        if isinstance(out.get(key), dict):
+            out[key] = close(out[key])
+    for key in ("views", "zones"):
+        if out.get(key):
+            out[key] = [close(item) for item in out[key]]
+    return out
+
+
 def _screened_forwarders(zone: dict[str, Any]) -> dict[str, Any]:
     """A forward zone or view with its unusable ``forwarders`` left out."""
     return {**zone, "forwarders": _safe_conf_entries(zone.get("forwarders"), server=True)}
@@ -4281,6 +4341,7 @@ class Bind9Driver(DriverBase):
     _unwritable_zones: tuple[HeldZone, ...] = ()
 
     def render(self, bundle: dict[str, Any]) -> None:
+        bundle = _deny_zone_losses(bundle)
         self._skipped_records = set()
         self._unwritable_zones = ()
         self._learned_rrsets = {}

@@ -272,7 +272,9 @@ def _entry_dict(
     return out
 
 
-def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
+def _safe_acls_block(
+    acls: Sequence[Any], zone_losses: dict[str, bool] | None = None
+) -> list[dict[str, Any]]:
     """Assemble the bundle's ``acls`` block so that it always renders.
 
     Validation on the ACL endpoints (#899) guards what an operator types
@@ -297,6 +299,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
     long-poll. An exception here is not a failed edit, it is every agent in
     the group getting a 500 on every poll, forever, with no way to fix it
     from the UI — strictly worse than the inert-config bug being fixed.
+
+    ``zone_losses`` is filled with each ACL that lost an entry to a zone index:
+    name -> whether one of them was negated (:func:`_deny_zone_losses`).
     """
     prepared: list[dict[str, Any]] = []
     for acl in acls:
@@ -325,6 +330,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
                     value=e.value,
                     error=str(exc),
                 )
+                if zone_losses is not None and "%" in str(e.value):
+                    negated = bool(e.negate) or str(e.value).strip().startswith("!")
+                    zone_losses[name] = zone_losses.get(name, False) or negated
                 continue
             entries.append({"value": e.value, "negate": e.negate})
         prepared.append({"id": str(acl.id), "name": name, "entries": entries})
@@ -352,6 +360,37 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
     except AclCycleError as exc:
         logger.error("dns_acl_cycle_in_bundle", error=str(exc))
         return sorted(prepared, key=lambda a: a["name"])
+
+
+def _deny_zone_losses(acls: list[dict[str, Any]], losses: dict[str, bool]) -> frozenset[str]:
+    """Empty every ACL that would admit more for an entry left out over its
+    zone index, and return the ACLs that no longer match all they did.
+
+    An ACL that lost a negated entry admits more, so it ships empty (``none``).
+    So does one that negates an ACL which lost any entry, and every ACL citing
+    a losing one is losing too. ``acls`` is edited in place. Each ACL is added
+    once, so a reference cycle ends.
+    """
+    lost = set(losses)
+    emptied = {name for name, negated in losses.items() if negated}
+    grew = True
+    while grew:
+        grew = False
+        for acl in acls:
+            for entry in acl["entries"]:
+                text = str(entry["value"]).strip()
+                if is_name_reference(text) not in lost:
+                    continue
+                if (entry.get("negate") or text.startswith("!")) and acl["name"] not in emptied:
+                    emptied.add(acl["name"])
+                    grew = True
+                if acl["name"] not in lost:
+                    lost.add(acl["name"])
+                    grew = True
+    for acl in acls:
+        if acl["name"] in emptied:
+            acl["entries"] = []
+    return frozenset(lost)
 
 
 def _key_name_norm(name: str) -> str:
@@ -408,6 +447,7 @@ def _drop_undefined_key_refs(
     known_acls: frozenset[str] | None = None,
     deny_if_emptied: bool = False,
     bind9_refused_prefixes: _Bind9RefusedPrefixes = "keep",
+    lost_acls: frozenset[str] = frozenset(),
 ) -> Any:
     """``elements`` without any citation the bundle does not define (#2282, #2283).
 
@@ -437,6 +477,10 @@ def _drop_undefined_key_refs(
     ACL entries are not either, since an entry-less ACL already renders
     ``{ none; }``.
 
+    ``lost_acls`` names the ACLs left short over a zone index
+    (:func:`_deny_zone_losses`): an access list that negates one would admit
+    more, so it is ``["none"]``.
+
     ``bind9_refused_prefixes`` is what to do with a prefix BIND 9 refuses
     (#2695): one with host bits set (``10.0.0.5/24``) or a mask where the
     length goes (``10.0.0.0/255.255.255.0``). The API refuses both now, but a
@@ -460,6 +504,12 @@ def _drop_undefined_key_refs(
     """
     if not isinstance(elements, list):
         return elements
+    if deny_if_emptied and any(
+        str(el).strip().startswith("!") and is_name_reference(str(el)) in lost_acls
+        for el in elements
+    ):
+        logger.warning("dns_bundle_list_denied_zone_index", where=where)
+        return ["none"]
     kept = []
     widened = False
     rewritten = False
@@ -1956,7 +2006,8 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # into ``acl "<name>" { … };`` stanzas; before this the block carried
     # ``{id, name}`` only, so an ACL was inert config and any reference to
     # one was an undefined symbol that failed the entire bundle.
-    acls_block = _safe_acls_block(acls)
+    zone_losses: dict[str, bool] = {}
+    acls_block = _safe_acls_block(acls, zone_losses)
 
     # #2282 / #2283 — never ship a ``key <name>`` or ACL name the bundle does
     # not define. Access lists that empty out become ``none``, not "inherit".
@@ -1970,7 +2021,6 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     refused_notify: _Bind9RefusedPrefixes = "drop" if bind9 else "keep"
     for a in acls_block:
         entries: list[dict[str, Any]] = []
-        widened = False
         for e in a["entries"]:
             value = _drop_undefined_key_refs(
                 [e["value"]],
@@ -1980,11 +2030,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             )
             if value:
                 entries.append({**e, "value": value[0]})
-            elif "%" in str(e["value"]) and (e.get("negate") or str(e["value"]).startswith("!")):
-                widened = True
-        # Without a negated entry the ACL would admit more: an empty one
-        # renders ``none``.
-        a["entries"] = [] if widened else entries
+            elif "%" in str(e["value"]):
+                # A prefix only a BIND9 server is shipped as its network.
+                negated = bool(e.get("negate")) or str(e["value"]).strip().startswith("!")
+                zone_losses[a["name"]] = zone_losses.get(a["name"], False) or negated
+        a["entries"] = entries
+    lost_acls = _deny_zone_losses(acls_block, zone_losses)
     for ve in views_block:
         for f in ("match_clients", "match_destinations", "allow_query", "allow_query_cache"):
             ve[f] = _drop_undefined_key_refs(
@@ -1994,6 +2045,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=True,
                 bind9_refused_prefixes=refused,
+                lost_acls=lost_acls,
             )
     for f in (*ADDRESS_MATCH_LIST_OPTIONS, "also_notify"):
         if f in options_block:
@@ -2004,6 +2056,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
                 bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                lost_acls=lost_acls,
             )
 
     if "forwarders" in options_block:
@@ -2023,6 +2076,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
                 bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                lost_acls=lost_acls,
             )
         return zp
 
