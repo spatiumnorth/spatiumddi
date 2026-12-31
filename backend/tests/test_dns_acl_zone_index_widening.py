@@ -1,6 +1,6 @@
 """An ACL entry left out over its zone index never widens a list.
 
-A stored ``[!"fe80::1%eth0 plain", any]`` must ship as ``none``, not ``any``,
+A stored ``[!"fe80::1::2%eth0", any]`` must ship as ``none``, not ``any``,
 and so must every list that negates an ACL left short that way.
 """
 
@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dns import DNSAcl, DNSAclEntry, DNSServer, DNSServerGroup, DNSServerOptions
 from app.services.dns.agent_config import build_config_bundle
 
-BAD = "fe80::1%eth0 plain"
+#: No address in front of the ``%``, so the entry can only be left out.
+BAD = "fe80::1::2%eth0"
 
 
 async def _bundle(
@@ -82,3 +83,15 @@ async def test_a_cycle_ends(db_session: AsyncSession) -> None:
 async def test_a_prefix_shipped_as_its_network_loses_nothing(db_session: AsyncSession) -> None:
     acls, _ = await _bundle(db_session, {"a": ["!10.0.0.5/24", "any"]}, ["a"])
     assert acls == {"a": ["!10.0.0.0/24", "any"]}
+
+
+async def test_an_address_ships_without_its_zone_index(db_session: AsyncSession) -> None:
+    # BIND ignores the index when it matches a client, so nothing is lost and
+    # no list may close, or open (``blackhole``), over it.
+    acls, query = await _bundle(
+        db_session,
+        {"office": ["!fe80::1%eth0", "10.0.0.0/8"], "lan": ["fe80::%eth0/64"]},
+        ["!fe80::2%eth0", "!office", "lan", "any"],
+    )
+    assert acls == {"lan": ["fe80::/64"], "office": ["!fe80::1", "10.0.0.0/8"]}
+    assert query == ["!fe80::2", "!office", "lan", "any"]

@@ -126,7 +126,9 @@ _MAX_ERROR = 2000
 #   (``rpz-ip`` and its kin) is left out. Unchanged for every group without one.
 # 23: an ACL or list that a left-out zone-index entry would widen ships as
 #   ``none``. Unchanged for every group without one.
-RENDERER_REVISION = 23
+# 24: an address in a list that matches clients ships without its zone index
+#   instead of being left out, so 23 is only for text that is no address.
+RENDERER_REVISION = 24
 
 
 def _serves(revision: int | None) -> bool:

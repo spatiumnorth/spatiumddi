@@ -277,7 +277,10 @@ def _render_allow_update(zone: dict[str, Any], group_key_name: str | None) -> st
                 continue
             kind = e.get("match_kind")
             if kind == "ip" and e.get("ip_cidr"):
-                items.extend(f"{c};" for c in _safe_conf_entries([e["ip_cidr"]]))
+                items.extend(
+                    f"{c};"
+                    for c in _safe_conf_entries([_without_zone_index(str(e["ip_cidr"]))])
+                )
             elif kind == "tsig_key" and e.get("tsig_key_name"):
                 name = e["tsig_key_name"]
                 if name in seen_keys:
@@ -461,6 +464,75 @@ _ZONED_SERVER = re.compile(
     r"[Ff][Ee][89ABab][0-9A-Fa-f]:[0-9A-Fa-f:.]*%[A-Za-z0-9_.\-]{1,15}"
     r'(?:[ ]*@[ ]*[0-9]+|(?:[ ]+port[ ]+[0-9]+)?(?:[ ]+key[ ]+"?[A-Za-z0-9._\-]+"?)?)'
 )
+
+
+#: ``!``, an IPv6 address, its zone index and a prefix length.
+_ZONED_MATCH_RE = re.compile(
+    r"\s*(!?)\s*([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)%.*?(/[0-9]{1,3})?\s*", re.S
+)
+
+
+def _without_zone_index(text: str) -> str:
+    """An entry of a list that matches clients, without its zone index.
+
+    BIND 9 loads ``fe80::1%eth0`` there when the interface exists, and then
+    matches the address on every link: the zone index is ignored. So the
+    address alone matches the same clients. Leaving the entry out would not:
+    a negated one is what keeps a client out. Text that holds no IPv6 address
+    is returned as it is.
+    """
+    match = _ZONED_MATCH_RE.fullmatch(text) if "%" in text else None
+    if match is None:
+        return text
+    bang, address, length = match.groups(default="")
+    try:
+        ipaddress.ip_network(address + length, strict=False)
+    except ValueError:
+        return text
+    return f"{bang}{address}{length}"
+
+
+#: Bundle lists that name servers to talk to, not clients.
+_SERVER_LISTS = frozenset({"also_notify", "forwarders", "masters"})
+
+
+def _without_zone_indexes(bundle: dict[str, Any]) -> dict[str, Any]:
+    """``bundle`` with no zone index on an address that matches clients.
+
+    Returns ``bundle`` itself when it holds none.
+    """
+
+    def plain(holder: dict[str, Any]) -> dict[str, Any]:
+        changed = {}
+        for field, value in holder.items():
+            if field in _SERVER_LISTS or not isinstance(value, list):
+                continue
+            new = [_without_zone_index(v) if isinstance(v, str) else v for v in value]
+            if new != value:
+                changed[field] = new
+        return {**holder, **changed} if changed else holder
+
+    def plain_acl(acl: dict[str, Any]) -> dict[str, Any]:
+        entries = acl.get("entries") or []
+        if not any("%" in str(e.get("value", "")) for e in entries):
+            return acl
+        return {
+            **acl,
+            "entries": [
+                {**e, "value": _without_zone_index(str(e.get("value", "")))} for e in entries
+            ],
+        }
+
+    changed: dict[str, Any] = {}
+    options = bundle.get("options")
+    if isinstance(options, dict) and (new_options := plain(options)) is not options:
+        changed["options"] = new_options
+    for key, fix in (("acls", plain_acl), ("views", plain), ("zones", plain)):
+        old = bundle.get(key) or []
+        new = [fix(item) for item in old]
+        if any(a is not b for a, b in zip(new, old, strict=True)):
+            changed[key] = new
+    return {**bundle, **changed} if changed else bundle
 
 
 def _zone_index_ok(token: str, *, server: bool) -> bool:
@@ -4341,7 +4413,7 @@ class Bind9Driver(DriverBase):
     _unwritable_zones: tuple[HeldZone, ...] = ()
 
     def render(self, bundle: dict[str, Any]) -> None:
-        bundle = _deny_zone_losses(bundle)
+        bundle = _deny_zone_losses(_without_zone_indexes(bundle))
         self._skipped_records = set()
         self._unwritable_zones = ()
         self._learned_rrsets = {}

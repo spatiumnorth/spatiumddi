@@ -38,7 +38,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.types import UserDefinedType
 
 from app.config import settings
-from app.core.address_text import parse_address
+from app.core.address_text import parse_address, without_zone_index
 from app.core.blocklist_names import max_rendered_length, render_name
 from app.core.crypto import decrypt_str
 from app.core.dns_names import MAX_NAME_LEN
@@ -312,13 +312,14 @@ def _safe_acls_block(
             continue
         entries: list[dict[str, Any]] = []
         for e in sorted(acl.entries, key=lambda e: (e.order, e.value)):
+            value = without_zone_index(e.value)
             try:
                 # Syntax only: whether a bare name actually resolves is
                 # decided by the known-set sweep below, and how a prefix
                 # BIND 9 refuses renders by the server's driver (#2695,
                 # ``_drop_undefined_key_refs``).
                 validate_address_match_list(
-                    [e.value],
+                    [value],
                     field="entries",
                     allow_unknown_names=True,
                     allow_bind9_refused_prefixes=True,
@@ -334,7 +335,7 @@ def _safe_acls_block(
                     negated = bool(e.negate) or str(e.value).strip().startswith("!")
                     zone_losses[name] = zone_losses.get(name, False) or negated
                 continue
-            entries.append({"value": e.value, "negate": e.negate})
+            entries.append({"value": value, "negate": e.negate})
         prepared.append({"id": str(acl.id), "name": name, "entries": entries})
 
     # A reference to an ACL that was just skipped would be an undefined
@@ -504,6 +505,11 @@ def _drop_undefined_key_refs(
     """
     if not isinstance(elements, list):
         return elements
+    # ``also-notify`` names servers; every other list here matches clients.
+    names_servers = where.startswith(("options.", "zone:")) and where.endswith("also_notify")
+    if not names_servers:
+        plain = [without_zone_index(el) if isinstance(el, str) else el for el in elements]
+        elements = elements if plain == elements else plain
     if deny_if_emptied and any(
         str(el).strip().startswith("!") and is_name_reference(str(el)) in lost_acls
         for el in elements
@@ -518,10 +524,9 @@ def _drop_undefined_key_refs(
         name = key_reference(text)
         acl = is_name_reference(text) if known_acls is not None else None
         network = bind9_refused_prefix(text) if bind9_refused_prefixes != "keep" else None
-        # A list that matches clients (an ACL's entries too) takes no zone
-        # index; ``also-notify`` names servers. A prefix shipped as its
-        # network below has already lost the index with its host bits.
-        names_servers = where.startswith(("options.", "zone:")) and where.endswith("also_notify")
+        # What still holds a ``%`` in a list that matches clients is no
+        # address. A prefix shipped as its network below has already lost the
+        # index with its host bits.
         zoned = (
             "%" in text
             and not (names_servers and _zone_index_ok(text))
@@ -692,6 +697,10 @@ def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[s
     kept: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
         if entry.get("match_kind") == "ip" and "%" in str(entry.get("ip_cidr") or ""):
+            plain = without_zone_index(str(entry["ip_cidr"]))
+            if "%" not in plain:
+                kept.append({**entry, "ip_cidr": plain})
+                continue
             # A source address goes into ``allow-update`` as it stands.
             logger.warning(
                 "dns_update_acl_entry_dropped_zone_index",
