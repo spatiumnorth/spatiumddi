@@ -654,15 +654,25 @@ async def test_the_id_alone_does_not_make_two_vrfs_one(
     assert await _hosts(db_session) == {"ACME": ["acme"], "MGMT": ["umbrella"]}
 
 
-async def _give_rd(db: AsyncSession, nb: NetBoxServer, vrf: dict[str, Any], where: str) -> None:
-    """The second RD of ``cust-a``, in NetBox or here."""
+async def _give_rd(
+    db: AsyncSession,
+    nb: NetBoxServer,
+    vrf: dict[str, Any],
+    where: str,
+    was: str = ACME,
+    now: str | None = "65010:11",
+) -> None:
+    """Another RD for this one VRF, in NetBox or here."""
     if where == "NetBox":
-        vrf["rd"] = "65010:11"
+        vrf["rd"] = now
         for kind in ("ipam/prefixes", "ipam/ip-addresses"):
             for row in nb.rows[kind]:
-                row["vrf"]["rd"] = "65010:11"
+                if row["vrf"]["id"] == vrf["id"]:
+                    row["vrf"]["rd"] = now
     else:
-        await db.execute(update(VRF).values(route_distinguisher="65010:11"))
+        await db.execute(
+            update(VRF).where(VRF.route_distinguisher == was).values(route_distinguisher=now)
+        )
         await db.commit()
 
 
@@ -702,6 +712,77 @@ async def test_the_preview_asks_about_a_vrf_whose_rd_was_corrected(
     await _give_rd(db_session, nb, vrf, other)
     assert (await _import(db_session, admin)).warnings == []
     assert await _hosts(db_session) == {"cust-a": ["a10"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renamed_here", [False, True])
+@pytest.mark.parametrize(("where", "other"), [("NetBox", "SpatiumDDI"), ("SpatiumDDI", "NetBox")])
+async def test_the_preview_asks_about_a_corrected_rd_that_is_in_a_name_too(
+    db_session: AsyncSession,
+    admin: User,
+    nb: NetBoxServer,
+    where: str,
+    other: str,
+    renamed_here: bool,
+) -> None:
+    """The second one has its RD behind its name here, and keeps that name."""
+    _, umbrella = _two_customers(nb)
+    await _import(db_session, admin)
+    before = await _hosts(db_session)
+    here = "Renamed here" if renamed_here else f"MGMT ({UMBRELLA})"
+    second = update(VRF).where(VRF.route_distinguisher == UMBRELLA)
+    await db_session.execute(second.values(name=here))
+    await db_session.commit()
+
+    await _give_rd(db_session, nb, umbrella, where, UMBRELLA, "65010:22")
+
+    rds = {where: "65010:22", other: UMBRELLA}
+    assert (
+        f"SpatiumDDI has VRFs from NetBox with another RD: '{here}' "
+        f"({rds['SpatiumDDI']} here, {rds['NetBox']} in NetBox)."
+    ) in (await _preview(db_session)).warnings[-1]
+
+    # What it asks for works: the VRF and its IP space are found.
+    await _give_rd(db_session, nb, umbrella, other, UMBRELLA, "65010:22")
+    done = await _commit(db_session, admin, await _preview(db_session))
+    assert done.total_created == 0
+    assert await _hosts(db_session) == before
+
+
+@pytest.mark.asyncio
+async def test_a_vrf_with_its_rd_in_its_name_is_found_when_netbox_has_none_now(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """Its id and its name say it, as for one that has its RD here only as an RD."""
+    _, umbrella = _two_customers(nb)
+    await _import(db_session, admin)
+    before = await _hosts(db_session)
+
+    await _give_rd(db_session, nb, umbrella, "NetBox", UMBRELLA, None)
+
+    assert (await _commit(db_session, admin, await _preview(db_session))).total_created == 0
+    assert await _hosts(db_session) == before
+
+
+@pytest.mark.asyncio
+async def test_a_netbox_that_was_set_up_anew_finds_its_vrfs_by_their_rds(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """All ids are other ones then. With an RD on both sides nothing comes twice."""
+    _two_customers(nb, rds=(None, None))
+    first = await _import(db_session, admin)
+    before = await _hosts(db_session)
+    for vrf, rd in zip(first.vrfs, (ACME, UMBRELLA), strict=True):
+        here = update(VRF).where(VRF.name == vrf.name)
+        await db_session.execute(here.values(route_distinguisher=rd))
+    await db_session.commit()
+
+    nb.rows = {}
+    anew = _two_customers(nb)
+    assert not {v["id"] for v in anew} & {v.netbox_id for v in first.vrfs}
+
+    assert (await _commit(db_session, admin, await _preview(db_session))).total_created == 0
+    assert await _hosts(db_session) == before
 
 
 @pytest.mark.asyncio

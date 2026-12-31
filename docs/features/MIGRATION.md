@@ -727,6 +727,14 @@ changed since the last import:
 - **An IP space that was renamed here** is made again. Rename one only after
   the last import.
 
+**Two NetBox installs, or one that was set up anew.** Every NetBox counts its
+ids from 1. Two installs can have a VRF of one name and one id. When one of
+the two has no RD, they are taken for one VRF, and the preview does not warn
+of it. A NetBox that was set up anew has other ids for the same VRFs. Those
+without an RD are taken for new ones then, and their networks come again. So
+give such VRFs an RD, in NetBox and here, before you import from the second
+NetBox or from the new one.
+
 Where neither an RD nor an id can tell, a VRF is taken for the one of its
 name. The preview lists those too, with what to do first when one of them is
 another VRF.

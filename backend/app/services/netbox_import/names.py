@@ -20,6 +20,7 @@ the plan's names still are:
 from __future__ import annotations
 
 import itertools
+import re
 import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -58,6 +59,16 @@ class NamedVRF:
     space_is_new: bool = True  # not one that is linked to its VRF already
 
 
+# What an import puts behind the name of a second one: its RD, its id in the
+# source, or a number. It stays there when the RD is corrected later.
+_BEHIND = re.compile(r" \((\S+:\S+|\S+ id \d+|\d+)\)$")
+
+
+def _name_in_source(name: str) -> str:
+    """The name of a VRF or an IP space here, without what an import put behind it."""
+    return _BEHIND.sub("", name)
+
+
 def _same_vrf(vrf: ImportedVRF, row: VRFRow) -> bool | None:
     """Whether ``row`` is ``vrf``. ``None`` when nothing but a name says so.
 
@@ -86,8 +97,16 @@ class VRFNames:
         self._label = SOURCE_LABELS[source]
         self._rows = {r.id: r for r in rows}
         self._row_called = {r.name: r for r in self._rows.values()}
-        # IP space -> the VRF that it is linked to.
+        # IP space -> the VRF that it is linked to, and the other way round.
         self._row_of_space = {space: self._rows[vrf] for space, vrf in links if vrf in self._rows}
+        self._spaces_of: dict[uuid.UUID, list[str]] = {}
+        for space, row in self._row_of_space.items():
+            self._spaces_of.setdefault(row.id, []).append(space)
+        # Name in the source -> the VRFs that an import called so here, or their
+        # IP spaces, whatever it put behind the name.
+        self._rows_named: dict[str, list[VRFRow]] = {}
+        for name, row in (*self._row_called.items(), *self._row_of_space.items()):
+            self._rows_named.setdefault(_name_in_source(name), []).append(row)
         self.all = [NamedVRF(v) for v in vrfs]
         self._oldest_first = sorted(self.all, key=lambda n: n.vrf.netbox_id or 0)
         self._find_rows()
@@ -163,11 +182,15 @@ class VRFNames:
         def with_its_rd(vrf: ImportedVRF) -> list[VRFRow]:
             return by_rd.get(vrf.rd or "", [])
 
+        def with_its_name(vrf: ImportedVRF) -> list[VRFRow]:
+            return self._rows_named.get(vrf.name, [])
+
         free = set(self._rows)
         for rows_for, answer in (
             (with_its_rd, True),
             (self._rows_of_spaces, True),
             (self._rows_called, True),
+            (with_its_name, True),
             (self._rows_called, None),
         ):
             for named in self._oldest_first:
@@ -203,10 +226,13 @@ class VRFNames:
         """The IP space here that is linked to its VRF, under one of its names.
 
         The link alone is not enough: two installs can use one RD for two VRFs,
-        and those share a VRF here, but not an IP space.
+        and those share a VRF here, but not an IP space. What is behind the name
+        may be older than what the source says now.
         """
         if named.row is not None:
-            for name in self._known_names(named.vrf):
+            linked = sorted(self._spaces_of.get(named.row.id, ()))
+            others = [s for s in linked if _name_in_source(s) == named.vrf.name]
+            for name in (*self._known_names(named.vrf), *others):
                 space = await find_space_by_name(db, name) if name not in taken else None
                 if space is not None and space.vrf_id == named.row.id:
                     return name
@@ -250,7 +276,11 @@ class VRFNames:
             if row is None:
                 # One of its name and its id, but not of its RD. It can be the same
                 # VRF, with an RD that was corrected, or another install's.
-                for other in (*self._rows_called(vrf), *self._rows_of_spaces(vrf)):
+                for other in (
+                    *self._rows_called(vrf),
+                    *self._rows_of_spaces(vrf),
+                    *self._rows_named.get(vrf.name, ()),
+                ):
                     if other.id not in matched and _same_id(vrf, other):
                         there = f"{other.rd} here, {vrf.rd} in {self._label}"
                         other_rd.append(f"{other.name!r} ({there})")
