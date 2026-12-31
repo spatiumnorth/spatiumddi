@@ -157,7 +157,7 @@ async def ensure_self_signed_cert() -> None:
             # warn that the VIP isn't covered.
             deferred: list[str] = []
             if active_row.source == CERT_SOURCE_SELF_SIGNED and not covered:
-                deferred = await _appliances_a_new_cert_would_lose(db)
+                deferred = await appliances_a_new_cert_would_lose(db)
                 if deferred:
                     logger.warning("appliance_cert_regeneration_deferred", appliances=deferred)
             if active_row.source == CERT_SOURCE_SELF_SIGNED and not covered and not deferred:
@@ -562,7 +562,7 @@ _NEW_CA_GRACE = _dt.timedelta(days=7)
 _ALIVE_WITHIN = _dt.timedelta(days=30)
 
 
-async def _appliances_a_new_cert_would_lose(db: AsyncSession) -> list[str]:
+async def appliances_a_new_cert_would_lose(db: AsyncSession) -> list[str]:
     """Remote appliances that could not verify a new certificate (#7255).
 
     A remote supervisor adopts one only when the appliance CA it holds vouches
@@ -689,7 +689,7 @@ async def reconcile_cluster_cert_sans() -> dict[str, object]:
         if _sans_cover(active_row.sans_json, desired):
             return {"status": "covered", "sans": desired}
 
-        lose = await _appliances_a_new_cert_would_lose(db)
+        lose = await appliances_a_new_cert_would_lose(db)
         if lose:
             logger.warning("appliance_cert_regeneration_deferred", appliances=lose)
             return {"status": "deferred", "appliances": lose}

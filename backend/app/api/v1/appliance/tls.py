@@ -41,9 +41,12 @@ from app.core.responses import PemResponse
 from app.models.appliance import (
     CERT_SOURCE_CSR,
     CERT_SOURCE_UPLOADED,
+    ApplianceCA,
     ApplianceCertificate,
 )
 from app.models.audit import AuditLog
+from app.services.appliance.bootstrap import appliances_a_new_cert_would_lose
+from app.services.appliance.ca_regenerate import ca_key_readable
 from app.services.appliance.deployment import deploy_and_reload
 from app.services.appliance.tls import (
     KEY_TYPES,
@@ -186,6 +189,29 @@ async def list_certificates(db: DB) -> list[CertificateSummary]:
         )
     )
     return [_to_summary(row) for row in result.scalars().all()]
+
+
+class ActivationRisk(BaseModel):
+    """What a change of the Web UI certificate would cost right now (#7305)."""
+
+    ca_key_unreadable: bool
+    # Remote appliances that could not verify a new certificate: they keep the
+    # pinned one and are locked out once it is replaced.
+    stranded_appliances: list[str]
+
+
+@router.get(
+    "/activation-risk",
+    response_model=ActivationRisk,
+    dependencies=[Depends(require_permission("admin", "appliance"))],
+    summary="Which appliances a new Web UI certificate would lock out",
+)
+async def activation_risk(db: DB) -> ActivationRisk:
+    ca = await db.get(ApplianceCA, 1)
+    return ActivationRisk(
+        ca_key_unreadable=ca is not None and not ca_key_readable(ca),
+        stranded_appliances=await appliances_a_new_cert_would_lose(db),
+    )
 
 
 @router.get(

@@ -14324,12 +14324,23 @@ export interface CSRImportPayload {
   activate?: boolean;
 }
 
+export interface CertificateActivationRisk {
+  ca_key_unreadable: boolean;
+  /** Remote appliances that could not verify a new certificate. */
+  stranded_appliances: string[];
+}
+
 export const applianceTlsApi = {
   list: () =>
     api.get<ApplianceCertificate[]>("/appliance/tls").then((r) => r.data),
   get: (id: string) =>
     api
       .get<ApplianceCertificateDetail>(`/appliance/tls/${id}`)
+      .then((r) => r.data),
+  // #7305 — what a new Web UI certificate would cost right now.
+  activationRisk: () =>
+    api
+      .get<CertificateActivationRisk>("/appliance/tls/activation-risk")
       .then((r) => r.data),
   // Public certificate PEM, for a standalone agent's TLS_CA_PATH (#4660).
   downloadPem: (id: string) =>

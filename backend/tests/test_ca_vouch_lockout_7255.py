@@ -214,7 +214,7 @@ async def test_offline_names_the_remote_appliances_only(db_session: AsyncSession
 async def test_a_certificate_is_not_reminted_under_appliances_that_could_not_verify_it(
     db_session: AsyncSession,
 ) -> None:
-    lose = bootstrap._appliances_a_new_cert_would_lose
+    lose = bootstrap.appliances_a_new_cert_would_lose
     ca = await ensure_ca(db_session)
     remote = _appliance("branch", ca=ca, remote=True)
     db_session.add_all([_appliance("seed", ca=ca), remote])

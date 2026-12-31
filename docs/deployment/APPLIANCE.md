@@ -1296,7 +1296,9 @@ appliance could not verify the new one: while the CA key is unreadable, and for
 up to 7 days after a regenerate while a remote appliance has not heartbeated
 since (log `appliance_cert_regeneration_deferred`, which names them). Uploaded
 and ACME certificates are yours and are applied as before; with an unreadable
-CA key they lock remote appliances out, so regenerate the CA first.
+CA key they lock remote appliances out, so regenerate the CA first. The Web UI
+Certificate page says so, and names those appliances, in the dialogs that add a
+certificate and before Activate (an ACME renewal asks nobody).
 
 A supervisor whose clock is wrong refuses a good certificate too. Its log now
 says so (`supervisor.tls.pinned_certificate_rejected` and
