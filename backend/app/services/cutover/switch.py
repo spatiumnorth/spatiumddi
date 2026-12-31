@@ -39,6 +39,7 @@ least clever code in the package:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -664,6 +665,11 @@ async def execute_rollback(
     raise ValueError(f"Unsupported cutover item kind {item.kind!r}")
 
 
+#: How long a way back waits for the lease and reservation lists of Windows,
+#: which has every scope of the server to go through.
+_WAY_BACK_READ_SECONDS = 60
+
+
 async def _clients_windows_does_not_know(
     db: AsyncSession,
     driver: WindowsDHCPReadOnlyDriver,
@@ -704,10 +710,10 @@ async def _clients_windows_does_not_know(
 
     was_read = True
     try:
-        known = await driver.get_scope_leases(server, source_ref)
-        source = match_source_scope(
-            await driver.get_scopes(server), subnet_cidr="", source_scope_id=source_ref
-        )
+        async with asyncio.timeout(_WAY_BACK_READ_SECONDS):
+            known = await driver.get_scope_leases(server, source_ref)
+            scopes = await driver.get_scopes(server)
+        source = match_source_scope(scopes, subnet_cidr="", source_scope_id=source_ref)
         known = known + list((source or {}).get("statics") or [])
     except Exception as exc:  # noqa: BLE001 — the list is then the whole of it
         logger.warning("cutover_rollback_windows_leases_unread", error=str(exc))
@@ -865,20 +871,6 @@ async def _rollback_dhcp(
         raise WindowsPushError(f"{said} {state}") from exc
 
     actions.append(f"Re-activated scope {ref} on {server_name}")
-    clients, windows_was_read = await _clients_windows_does_not_know(
-        db, driver, source_server, scope, ref
-    )
-    warnings: list[str] = []
-    if clients:
-        warnings.append(
-            f"{len(clients)} device(s) hold an address from SpatiumDDI for which "
-            f"{server_name} has no lease or reservation of theirs. It has those addresses as "
-            "free and may give one to a second device."
-            if windows_was_read
-            else f"The leases of {server_name} could not be read, so all {len(clients)} "
-            "device(s) holding a SpatiumDDI lease are listed. Windows may have their "
-            "addresses as free."
-        )
 
     now = datetime.now(UTC)
     item.stage = "rolled_back"
@@ -901,14 +893,12 @@ async def _rollback_dhcp(
             "Reservations created by the lease handover are still on the managed scope. They are "
             "stamped import_source=windows_cutover and are harmless while the scope is inactive; "
             "delete them only if you do not intend to retry the cutover.",
-            *(_way_back_client_steps(ref) if clients else []),
         ],
         # A device moves back when it asks again: half a lease for most, a whole
         # one at the most.
         "recovery_estimate_seconds": scope.lease_time,
-        # From the leases the agents have reported.
-        "clients_to_check": clients,
-        "warnings": warnings,
+        "clients_to_check": [],
+        "warnings": [],
     }
     _record_event(
         db,
@@ -918,7 +908,6 @@ async def _rollback_dhcp(
         summary=(
             f"Rolled DHCP scope {ref} back: deactivated in SpatiumDDI, "
             f"re-activated on {server_name}"
-            + (f"; {len(clients)} device(s) to check" if clients else "")
         ),
         detail=result,
         current_user=current_user,
@@ -927,6 +916,41 @@ async def _rollback_dhcp(
     # If it fails the item still reads cut over and Roll back can be run again.
     if finalize is not None:
         await db.commit()
+
+    # #7394 — only now: Windows serves again and that is recorded, whatever
+    # becomes of the reads below.
+    clients, windows_was_read = await _clients_windows_does_not_know(
+        db, driver, source_server, scope, ref
+    )
+    warnings: list[str] = []
+    if clients:
+        warnings.append(
+            f"{len(clients)} device(s) hold an address from SpatiumDDI for which "
+            f"{server_name} has no lease or reservation of theirs. It has those addresses as "
+            "free and may give one to a second device."
+            if windows_was_read
+            else f"The leases of {server_name} could not be read, so all {len(clients)} "
+            "device(s) holding a SpatiumDDI lease are listed. Windows may have their "
+            "addresses as free."
+        )
+        result = {
+            **result,
+            # From the leases the agents have reported.
+            "clients_to_check": clients,
+            "warnings": warnings,
+            "instructions": [*result["instructions"], *_way_back_client_steps(ref)],
+        }
+        _record_event(
+            db,
+            plan=plan,
+            item=item,
+            kind="rollback",
+            summary=f"Way back of DHCP scope {ref}: {len(clients)} device(s) to check",
+            detail=result,
+            current_user=current_user,
+        )
+        if finalize is not None:
+            await db.commit()
     return result
 
 

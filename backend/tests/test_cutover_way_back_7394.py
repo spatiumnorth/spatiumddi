@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
+from app.models.cutover import CutoverItem
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.services.cutover import runbook as runbook_mod
+from app.services.cutover import switch as switch_svc
 from tests.test_cutover import _plan_with_item, _Switch, _user
 from tests.test_cutover import switch as switch  # noqa: F401 — the fixture
 
@@ -76,6 +80,28 @@ async def test_way_back_lists_every_holder_when_windows_cannot_be_read(
         "10.20.0.100",
         "10.20.0.101",
     ]
+    assert "could not be read" in res.json()["warnings"][0]
+
+
+async def test_way_back_is_recorded_before_windows_is_read_again(
+    switch: _Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Windows server that hangs on the lease read cannot undo the record."""
+    await _switch_with_leases(switch)
+    monkeypatch.setattr(switch_svc, "_WAY_BACK_READ_SECONDS", 0.05)
+    stages: list[str] = []
+
+    async def _hangs(server: Any, scope_id: str) -> list[dict[str, Any]]:
+        async with switch.sessions() as db:
+            stages.extend((await db.execute(select(CutoverItem.stage))).scalars().all())
+        await asyncio.sleep(30)
+        return []
+
+    switch.windows.get_scope_leases = _hangs  # type: ignore[method-assign]
+
+    res = await switch.post("rollback")
+    assert res.status_code == 200, res.text
+    assert stages == ["rolled_back"]
     assert "could not be read" in res.json()["warnings"][0]
 
 
