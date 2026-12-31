@@ -463,7 +463,14 @@ async def update_static(
         # Nothing differs from what is stored: no push, no IPAM / DNS write.
         await db.refresh(st)
         return st
-    removed = await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
+    removed = await push_static_change(
+        db,
+        st,
+        action="update",
+        prev_mac=prev_mac,
+        prev_ip=prev_ip,
+        hostname_changed="hostname" in changes,
+    )
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(
