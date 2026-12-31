@@ -816,6 +816,9 @@ operator review.
   window (default 5 minutes is sensible).
 - Operator-supplied custom headers are applied last, but the
   `X-SpatiumDDI-*` namespace is reserved and can't be overridden.
+  The console takes one `Key: value` a line. A line without a colon, a
+  name no header can have and a name that is there twice are refused
+  with the number of the line, and nothing is saved (#6756).
 
 **Delivery semantics.** At-least-once modulo the audit-row commit
 window. The outbox write happens after the audit row commits, so a

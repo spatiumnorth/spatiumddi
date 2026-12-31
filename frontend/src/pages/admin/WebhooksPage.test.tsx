@@ -43,6 +43,7 @@ const HOOK: WebhookSubscription = {
 };
 
 const update = vi.fn();
+const create = vi.fn();
 // What the server holds now; the page's list reads it.
 let stored: WebhookSubscription = HOOK;
 
@@ -62,6 +63,7 @@ vi.mock("@/lib/api", async () => {
       listEventTypes: async () => ["ip_address.created"],
       listDeliveries: () => new Promise(() => {}),
       update: (...args: unknown[]) => update(...args),
+      create: (...args: unknown[]) => create(...args),
     },
   };
 });
@@ -71,10 +73,11 @@ const { WebhooksPage } = await import("./WebhooksPage");
 afterEach(() => {
   cleanup();
   update.mockReset();
+  create.mockReset();
   stored = HOOK;
 });
 
-async function openEdit(): Promise<HTMLElement> {
+async function open(button: RegExp, title: RegExp): Promise<HTMLElement> {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
@@ -83,9 +86,16 @@ async function openEdit(): Promise<HTMLElement> {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(await screen.findByRole("button", { name: /Edit/ }));
-  return screen.findByRole("dialog", { name: /Edit webhook subscription/ });
+  const opener = await screen.findByRole<HTMLButtonElement>("button", {
+    name: button,
+  });
+  // Held until the permissions are read.
+  await waitFor(() => expect(opener.disabled).toBe(false));
+  fireEvent.click(opener);
+  return screen.findByRole("dialog", { name: title });
 }
+
+const openEdit = () => open(/Edit/, /Edit webhook subscription/);
 
 const maxAttemptsField = (dialog: HTMLElement) =>
   dialog.querySelector<HTMLInputElement>('input[type="number"][max="20"]')!;
@@ -197,6 +207,59 @@ describe("Edit webhook saves only what changed (#4236)", () => {
       ).toBeNull(),
     );
     expect(update).not.toHaveBeenCalled();
+  });
+});
+
+describe("a header line that is no header (#6756)", () => {
+  const typeHeaders = (dialog: HTMLElement, value: string) =>
+    fireEvent.change(within(dialog).getByLabelText(/^Custom headers/), {
+      target: { value },
+    });
+  const press = (dialog: HTMLElement, name: string) =>
+    fireEvent.click(within(dialog).getByRole("button", { name }));
+
+  it("is refused in New, and goes once it has its colon", async () => {
+    create.mockResolvedValue({ ...HOOK, secret_plaintext: null });
+    const dialog = await open(/New subscription/, /New webhook subscription/);
+    fireEvent.change(within(dialog).getByLabelText("Name"), {
+      target: { value: "n" },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/^URL/), {
+      target: { value: "https://192.0.2.1/hook" },
+    });
+    typeHeaders(dialog, "X-Env: lab\nAuthorization Bearer s3cret");
+    press(dialog, "Create");
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toMatch(/line 2: there is no colon/);
+    expect(alert.textContent).not.toMatch(/s3cret/);
+    expect(create).not.toHaveBeenCalled();
+
+    typeHeaders(dialog, "X-Env: lab\nAuthorization: Bearer s3cret");
+    press(dialog, "Create");
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0][0].headers).toEqual({
+      "X-Env": "lab",
+      Authorization: "Bearer s3cret",
+    });
+  });
+
+  it("is refused in Edit, where the other lines would replace the stored headers", async () => {
+    stored = { ...HOOK, headers_set: true, header_names: ["Authorization"] };
+    const dialog = await openEdit();
+    typeHeaders(dialog, "Authorization Bearer s3cret\nX-Env: lab");
+    press(dialog, "Save");
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toMatch(/line 1: there is no colon/);
+    expect(update).not.toHaveBeenCalled();
+
+    // "Remove all stored headers" does not ask what is still in the box.
+    update.mockResolvedValue({ ...HOOK, secret_plaintext: null });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", { name: /Remove all stored/ }),
+    );
+    press(dialog, "Save");
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]).toEqual(["wh-1", { headers: {} }]);
   });
 });
 
