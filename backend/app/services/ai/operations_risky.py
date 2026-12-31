@@ -200,7 +200,18 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     # hash memory; the inflated cost also made Postgres JIT-compile the
     # preview's counts.
     mirror = aliased(IPAddress)
-    own_scope = and_(DHCPScope.subnet_id == mirror.subnet_id, DHCPScope.deleted_at.is_(None))
+    # The batch's scopes as one array parameter: a space's worth of them as an
+    # IN list, beside the count's own list of subnets, could pass asyncpg's
+    # bind-parameter limit.
+    scope_ids = _batch_scope_ids(batch)
+    in_batch = any_(literal(scope_ids, ARRAY(PG_UUID(as_uuid=True))))
+    # The batch's scopes only (#7425): without that test this selects the lease
+    # mirrors of the whole installation.
+    own_scope = and_(
+        DHCPScope.id == in_batch,
+        DHCPScope.subnet_id == mirror.subnet_id,
+        DHCPScope.deleted_at.is_(None),
+    )
     lease_mirrors = (
         select(mirror.id)
         .join(DHCPScope, own_scope)
@@ -210,13 +221,9 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         )
         .where(mirror.auto_from_lease.is_(True))
     )
-    # The batch's scopes as one array parameter: a space's worth of them as an
-    # IN list, beside the count's own list of subnets, could pass asyncpg's
-    # bind-parameter limit.
-    scope_ids = [row.obj.id for row in batch.rows if isinstance(row.obj, DHCPScope)]
     reservations = (
         select(cast(DHCPStaticAssignment.id, String)).where(
-            DHCPStaticAssignment.scope_id == any_(literal(scope_ids, ARRAY(PG_UUID(as_uuid=True))))
+            DHCPStaticAssignment.scope_id == in_batch
         )
         # Trashed reservations too, as ``remove_ipam_for_scope_statics`` reads them.
         .execution_options(include_deleted=True)
