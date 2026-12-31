@@ -63,13 +63,13 @@ from app.services.dns.tsig import (
     transfer_fallback_kwargs,
     transfer_needs_tsig,
 )
-from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 from app.services.dns.view_expectation import (
     ViewExpectation,
     read_first_view,
     read_other_views,
     view_expectation,
 )
+from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 from app.services.technitium.rdata import (
     canonical_ip,
     strip_bare_authority_slash,
