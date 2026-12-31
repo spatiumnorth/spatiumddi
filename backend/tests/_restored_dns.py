@@ -67,6 +67,8 @@ class Agent:
         # since then are in what it serves, not in these.
         self.bundle: dict[str, Any] = {}
         self.files: dict[str, tuple[int, dict[tuple[str, str], set[str]]]] = {}
+        # BIND9's list of the names it was sent, of each zone that clients write to.
+        self.owned: dict[str, set[tuple[str, str]]] = {}
 
     async def poll(self) -> dict[str, Any] | None:
         """One config poll. None when the answer is 304 (nothing changed)."""
@@ -90,13 +92,16 @@ class Agent:
         if body["structural_etag"] != self.tag:
             self.tag = body["structural_etag"]
             self.full_writes += 1
-            before, served, files = self.zones, self.serials, self.files
-            self.zones, self.serials, self.files = {}, {}, {}
+            before, served, files, owned = self.zones, self.serials, self.files, self.owned
+            self.zones, self.serials, self.files, self.owned = {}, {}, {}, {}
             for zone in body["zones"]:
                 name, rrsets, serial = zone["name"], {}, zone["serial"]
                 for rec in zone["records"]:
                     rrsets.setdefault((rec["name"], rec["type"]), set()).add(rec["value"])
                 self.files[name] = (serial, dict(rrsets))
+                if zone["dynamic_update_enabled"]:
+                    self.owned[name] = set(rrsets)
+                    rrsets = self._with_its_clients(before.get(name, {}), rrsets, owned.get(name))
                 if self.driver == "bind9" and name in served:
                     # named loads a zone again only for another file than the last one,
                     # and never at an earlier serial than it serves.
@@ -105,18 +110,40 @@ class Agent:
                     elif not later(serial, served[name]):
                         serial = served[name] + (rrsets != before[name])
                 if self.driver == "powerdns" and name in served:
-                    # It never numbers a zone lower than PowerDNS does, and in a zone that
-                    # clients write to it keeps the names it was not sent.
+                    # It never numbers a zone lower than PowerDNS does.
                     if not later(serial, served[name]):
                         serial = served[name]
-                    if zone["dynamic_update_enabled"]:
-                        rrsets = {**before[name], **rrsets}
                 self.zones[name], self.serials[name] = rrsets, serial
             await self.report()
         for op in body["pending_record_ops"]:
             await self._apply_op(op)
         if body["pending_record_ops"]:
             await self.report()
+
+    def _with_its_clients(
+        self,
+        held: dict[tuple[str, str], set[str]],
+        sent: dict[tuple[str, str], set[str]],
+        owned: set[tuple[str, str]] | None,
+    ) -> dict[tuple[str, str], set[str]]:
+        """What a full write leaves in a zone that clients write to. PowerDNS's agent keeps
+        every name it was not sent, BIND9's only one that it never was."""
+        if self.driver == "technitium":
+            return sent
+        ours = owned if self.driver == "bind9" and owned is not None else set()
+        return {**{k: v for k, v in held.items() if k not in ours}, **sent}
+
+    async def clients_write(self, zone: str, **hosts: str | None) -> dict[str, Any]:
+        """Its clients register an address each, or take their name away (None), and the
+        next report of the zone says so."""
+        for name, address in hosts.items():
+            self.zones[zone].pop((name, "A"), None)
+            if address:
+                self.zones[zone][(name, "A")] = {address}
+        return await self.read_back(zone)
+
+    async def read_back(self, zone: str) -> dict[str, Any]:
+        return await self.ingest(zone, *self.a_records(zone).items())
 
     async def ingest(self, zone: str, *records: tuple[str, str]) -> dict[str, Any]:
         """The report of the records its clients wrote themselves (name, address)."""
@@ -142,6 +169,8 @@ class Agent:
         rrsets.pop(key, None)
         if members:
             rrsets[key] = set(members)
+        if (ours := self.owned.get(op["zone_name"])) is not None:
+            (ours.add if members else ours.discard)(key)
         self.serials[op["zone_name"]] = op["target_serial"]
         resp = await self.client.post(
             f"/api/v1/dns/agents/ops/{op['op_id']}/ack", json={"result": "ok"}, headers=self.headers
