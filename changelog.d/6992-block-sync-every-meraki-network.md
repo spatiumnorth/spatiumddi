@@ -9,4 +9,5 @@
   from before this upgrade are put into the other networks within an hour.
 - When a Meraki network does not find a client any more, its block stays on the
   page with an error after the lift (#6992), because the policy can still be set
-  there. Set it to Normal in the Meraki dashboard.
+  there. Set it to Normal in the Meraki dashboard. SpatiumDDI does not see that,
+  so the error goes only when the network finds the client again or is deleted.
