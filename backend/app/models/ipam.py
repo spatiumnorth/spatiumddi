@@ -1045,6 +1045,11 @@ class Subnet(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     )
 
 
+# The end of the description that the cloud mirror writes for an address beside
+# a network card's own one. ``IPAddress.unnamed_cloud_secondary`` reads it.
+CLOUD_SECONDARY = ", secondary address"
+
+
 class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Individual IP address within a subnet."""
 
@@ -1342,6 +1347,21 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     imported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     subnet: Mapped[Subnet] = relationship("Subnet", back_populates="addresses")
+
+    @property
+    def unnamed_cloud_secondary(self) -> bool:
+        """An address that the cloud mirror knows, and not whose it is (#7008).
+
+        A network card at AWS has secondary addresses beside its own one, on
+        EKS those of the pods. Nobody has named this one, so a mirror that
+        knows who has it takes the row over, and it is no host of its own. The
+        words tell it from a machine whose name has no letter that DNS allows.
+        """
+        return (
+            self.cloud_endpoint_id is not None
+            and not self.hostname
+            and self.description.endswith(CLOUD_SECONDARY)
+        )
 
 
 class SubnetDomain(UUIDPrimaryKeyMixin, TimestampMixin, Base):

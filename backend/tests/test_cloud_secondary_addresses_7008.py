@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.cloud import CloudEndpoint
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.kubernetes import KubernetesCluster
 from app.services import integration_claim, integration_ownership
 from app.services.cloud import reconcile as reconcile_mod
 from app.services.cloud.base import (
@@ -29,6 +30,8 @@ from app.services.cloud.base import (
 )
 from app.services.cloud.reconcile import ReconcileSummary, reconcile_endpoint
 from app.services.dns.sync_check import compute_subnet_dns_drift
+from app.services.kubernetes.client import _K8sLBService, _K8sNode, _K8sPod
+from app.services.kubernetes.reconcile import reconcile_cluster
 from tests.test_cloud_aws import _ec2_full, _elb_stubs, _make_connector, _StubClient
 from tests.test_cloud_reconcile import (
     _FakeConnector,
@@ -37,9 +40,11 @@ from tests.test_cloud_reconcile import (
     _patch_connector,
 )
 from tests.test_dns_blank_hostname_retraction import _env
+from tests.test_kubernetes_reconcile import _FakeClient, _make_cluster, _patch_client
 
 FIRST = ["10.0.1.10", "10.0.1.11", "10.0.1.12"]
 SECOND = ["10.0.1.20", "10.0.1.21"]
+NODE = [f"10.0.1.{n}" for n in range(10, 16)]
 
 
 def _card(*addresses: str, mac: str = "0a:00:00:00:00:01", **public: str) -> dict[str, Any]:
@@ -324,6 +329,151 @@ async def test_the_public_address_of_a_secondary_one_keeps_its_name(
         "198.51.100.11": ("eip-mail", "aws public IP eip-mail (attached to web)"),
         "198.51.100.12": ("eip-nat", "aws public IP eip-nat (attached)"),
         "198.51.100.13": ("eip-spare", "aws public IP eip-spare (unattached)"),
+    }
+
+
+# ── Who has the address ───────────────────────────────────────────────
+#
+# The cloud mirror knows a secondary address and not whose it is.
+
+
+async def _eks(
+    db: AsyncSession, *, pod_cidr: str = ""
+) -> tuple[CloudEndpoint, KubernetesCluster, Any]:
+    """An account with one node of a cluster, both mirrored into one space."""
+    endpoint = await _endpoint(db)
+    space = await db.get(IPSpace, endpoint.ipam_space_id)
+    assert space is not None
+    cluster = await _make_cluster(
+        db, space, pod_cidr=pod_cidr, service_cidr="172.20.0.0/16", mirror_pods=True
+    )
+    await db.commit()
+    return endpoint, cluster, _account(**{"node-1": [_card(*NODE)]})
+
+
+async def _pods(
+    db: AsyncSession, cluster: KubernetesCluster, *, vip: str | None = None, **pods: str
+) -> dict[str, IPAddress]:
+    """A sync of the cluster while ``node-1`` has these pods, name → address."""
+    fake = _FakeClient(
+        nodes=[_K8sNode(name="node-1", internal_ip=NODE[0], ready=True)],
+        lb_services=[_K8sLBService(namespace="shop", name="front", ip=vip, hostname=None)],
+        pods=[
+            _K8sPod(namespace="shop", name=name, pod_ip=address, phase="Running")
+            for name, address in pods.items()
+        ],
+    )
+    with _patch_client(fake):
+        summary = await reconcile_cluster(db, cluster)
+    assert summary.ok, summary.error
+    rows = await db.scalars(select(IPAddress).where(IPAddress.kubernetes_cluster_id == cluster.id))
+    return {str(row.address): row for row in rows}
+
+
+async def test_the_pods_keep_their_names_through_a_roll_out(db_session: AsyncSession) -> None:
+    """On EKS a pod has a secondary address of its node, and each new version of
+    it another one. By then the cloud mirror has a row there."""
+    endpoint, cluster, account = await _eks(db_session)
+    # The state of before the upgrade: the primary address and the pods.
+    await _sync(db_session, endpoint, _account(**{"node-1": [_card(NODE[0])]}))
+    await _pods(db_session, cluster, **{"web-1": NODE[1], "db-1": NODE[2]})
+    await _sync(db_session, endpoint, account)
+
+    for n, web, db in ((2, 3, 4), (3, 1, 2)):
+        pods = {f"web-{n}": NODE[web], f"db-{n}": NODE[db]}
+        rows = await _pods(db_session, cluster, **pods)
+        assert {row.hostname: address for address, row in rows.items()} == {
+            f"{name}.shop": address for name, address in pods.items()
+        }
+        # Nothing of the network card's stays on the row of a pod.
+        assert {(r.status, r.mac_address, r.cloud_endpoint_id) for r in rows.values()} == {
+            ("kubernetes-pod", None, None)
+        }
+        # The cloud mirror takes nothing from them, and has the others again.
+        summary, clouds = await _sync(db_session, endpoint, account)
+        assert (summary.addresses_created, summary.addresses_updated) == (2, 0)
+        assert set(clouds) == set(NODE) - set(pods.values())
+        assert {(r.hostname, r.description, str(r.mac_address)) for r in clouds.values()} == {
+            ("node-1", "aws instance node-1 (running)", "0a:00:00:00:00:01"),
+            ("", "aws instance node-1 (running), secondary address", "0a:00:00:00:00:01"),
+        }
+        assert {a: r.hostname for a, r in rows.items()} == {a: f"{p}.shop" for p, a in pods.items()}
+
+
+async def test_so_does_the_address_of_a_service(db_session: AsyncSession) -> None:
+    endpoint, cluster, account = await _eks(db_session)
+    await _sync(db_session, endpoint, account)
+    rows = await _pods(db_session, cluster, vip=NODE[5])
+    assert {a: (r.status, r.hostname) for a, r in rows.items()} == {
+        NODE[5]: ("kubernetes-lb", "front.shop")
+    }
+
+
+async def test_a_pod_leaves_a_row_that_somebody_edited(db_session: AsyncSession) -> None:
+    endpoint, cluster, account = await _eks(db_session)
+    _, rows = await _sync(db_session, endpoint, account)
+    rows[NODE[1]].hostname = "mail"
+    rows[NODE[2]].description = "kept free for the move"
+    for address in NODE[1:3]:
+        rows[address].user_modified_at = datetime.now(UTC)
+    await db_session.commit()
+
+    pods = await _pods(db_session, cluster, a=NODE[1], b=NODE[2], c=NODE[3])
+    assert set(pods) == {NODE[3]}
+    _, rows = await _sync(db_session, endpoint, account)
+    assert rows[NODE[1]].hostname == "mail"
+    assert rows[NODE[2]].description == "kept free for the move"
+
+
+async def test_what_somebody_put_on_a_row_outlives_the_pod(db_session: AsyncSession) -> None:
+    """A tag locks nothing, so the pod gets the row, and the tag stays on it."""
+    endpoint, cluster, account = await _eks(db_session)
+    _, rows = await _sync(db_session, endpoint, account)
+    was = rows[NODE[1]].id
+    rows[NODE[1]].tags = {"owner": "shop"}
+    await db_session.commit()
+
+    pod = (await _pods(db_session, cluster, web=NODE[1]))[NODE[1]]
+    assert (pod.id, pod.hostname, pod.tags) == (was, "web.shop", {"owner": "shop"})
+    assert await _pods(db_session, cluster) == {}
+    _, rows = await _sync(db_session, endpoint, account)
+    again = rows[NODE[1]]
+    assert (again.id, again.hostname, again.tags) == (was, "", {"owner": "shop"})
+    assert again.description == "aws instance node-1 (running), secondary address"
+
+
+async def test_a_pod_network_of_its_own_leaves_the_card_its_rows(db_session: AsyncSession) -> None:
+    """Where the pod's row goes into the cluster's own subnet, none is in its way."""
+    endpoint, cluster, account = await _eks(db_session, pod_cidr="10.0.0.0/16")
+    _, clouds = await _sync(db_session, endpoint, account)
+    was = {address: row.id for address, row in clouds.items()}
+    for _ in range(2):
+        pods = await _pods(db_session, cluster, web=NODE[1])
+        assert pods[NODE[1]].hostname == "web.shop"
+        subnet = await db_session.get(Subnet, pods[NODE[1]].subnet_id)
+        assert subnet is not None and subnet.kubernetes_cluster_id == cluster.id
+        _, clouds = await _sync(db_session, endpoint, account)
+        assert {address: row.id for address, row in clouds.items()} == was
+
+
+async def test_a_pod_never_has_two_rows(db_session: AsyncSession) -> None:
+    """The one it has is in a wide subnet made by hand, from before the account came."""
+    endpoint, cluster, account = await _eks(db_session)
+    block = IPBlock(space_id=endpoint.ipam_space_id, network="10.0.0.0/8", name="all")
+    db_session.add(block)
+    await db_session.flush()
+    db_session.add(
+        Subnet(space_id=block.space_id, block_id=block.id, network="10.0.0.0/16", name="all")
+    )
+    await db_session.commit()
+    was = (await _pods(db_session, cluster, web=NODE[1]))[NODE[1]].id
+    _, clouds = await _sync(db_session, endpoint, account)
+    assert set(clouds) == set(NODE)
+    await _pods(db_session, cluster, web=NODE[1])
+    query = select(IPAddress.id, IPAddress.kubernetes_cluster_id).filter_by(address=NODE[1])
+    assert {id_: owner for id_, owner in (await db_session.execute(query)).all()} == {
+        was: cluster.id,
+        clouds[NODE[1]].id: None,
     }
 
 

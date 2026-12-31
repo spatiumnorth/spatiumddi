@@ -56,7 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.crypto import decrypt_dict
 from app.models.audit import AuditLog
 from app.models.cloud import CloudEndpoint
-from app.models.ipam import IPAddress, IPBlock, Subnet
+from app.models.ipam import CLOUD_SECONDARY, IPAddress, IPBlock, Subnet
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.cloud.base import (
     CloudConnectorError,
@@ -392,7 +392,7 @@ def _compute_desired(
                         address=nic.private_ip,
                         status="cloud-instance",
                         hostname=inst.name if nic.primary else "",
-                        description=desc if nic.primary else f"{desc}, secondary address",
+                        description=desc if nic.primary else desc + CLOUD_SECONDARY,
                         # MACADDR loads as lowercase colon form; Azure
                         # reports ``00-0D-3A-…``, which would compare
                         # unequal on every sync (#3596).
