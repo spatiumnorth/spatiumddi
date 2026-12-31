@@ -213,9 +213,6 @@ _CEILING_DETAIL = (
     "already hold every permission its roles carry; only a superadmin can do "
     "so for a group carrying wildcard ('*') permissions."
 )
-_LAST_SUPERADMIN_DETAIL = (
-    "This change would leave no active superadmin. Make another account a " "superadmin first."
-)
 
 
 def _role_permissions(roles: list[Role]) -> list[dict]:
@@ -279,8 +276,9 @@ async def _enforce_superadmin_remains(
     resource_id: str,
     resource_display: str,
 ) -> None:
-    """Refuse (409) a change that would leave no active superadmin."""
-    if not await leaves_no_active_superadmin(db, change):
+    """Refuse (409) a change that would leave no superadmin who can sign in."""
+    refusal = await leaves_no_active_superadmin(db, change)
+    if refusal is None:
         return
     await refuse_and_audit(
         db,
@@ -292,7 +290,7 @@ async def _enforce_superadmin_remains(
         resource_display=resource_display,
         reason="would leave no active superadmin",
         status_code=status.HTTP_409_CONFLICT,
-        detail=_LAST_SUPERADMIN_DETAIL,
+        detail=refusal,
     )
 
 

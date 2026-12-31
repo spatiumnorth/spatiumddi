@@ -5120,6 +5120,8 @@ export interface AuthProviderUpdate {
   // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthGroupMapping {
@@ -5144,6 +5146,8 @@ export interface AuthGroupMappingUpdate extends StepUp {
   external_group?: string;
   internal_group_id?: string;
   priority?: number;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthProviderTestResult {

@@ -35,7 +35,7 @@ import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { cn } from "@/lib/utils";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { StepUpSection } from "@/components/StepUpSection";
-import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
+import { isStepUpRequired, signInRiskMessage, stepUpBody } from "@/lib/stepup";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
 
@@ -1510,6 +1510,13 @@ function MappingsSection({ providerId }: { providerId: string }) {
     setStepTotp("");
   }
 
+  // An edit the server will only take with the risk acknowledged (#7375).
+  const [pendingRisk, setPendingRisk] = useState<{
+    message: string;
+    mappingId: string;
+    body: AuthGroupMappingUpdate;
+  } | null>(null);
+
   function failed(err: unknown, retry: NonNullable<typeof pendingStepUp>) {
     if (isStepUpRequired(err)) {
       setPendingStepUp(retry);
@@ -1550,12 +1557,19 @@ function MappingsSection({ providerId }: { providerId: string }) {
       setError(null);
       clearStepUp();
     },
-    onError: (err, vars) =>
+    onError: (err, vars) => {
+      const message = signInRiskMessage(err);
+      if (message) {
+        setPendingRisk({ message, ...vars });
+        setError(null);
+        return;
+      }
       failed(err, {
         kind: "update",
         mappingId: vars.mappingId,
         body: vars.body,
-      }),
+      });
+    },
   });
 
   function confirmStepUp() {
@@ -1829,6 +1843,22 @@ function MappingsSection({ providerId }: { providerId: string }) {
       {error && (
         <FormError className="text-xs text-destructive">{error}</FormError>
       )}
+      <ConfirmModal
+        open={pendingRisk !== null}
+        title="Save this mapping anyway?"
+        message={pendingRisk?.message ?? ""}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        onConfirm={() => {
+          if (!pendingRisk) return;
+          updateMut.mutate({
+            mappingId: pendingRisk.mappingId,
+            body: { ...pendingRisk.body, acknowledge_sign_in_risk: true },
+          });
+          setPendingRisk(null);
+        }}
+        onClose={() => setPendingRisk(null)}
+      />
       <ConfirmModal
         open={confirmDeleteId !== null}
         title="Delete mapping"
@@ -2429,6 +2459,11 @@ export function AuthProvidersPage() {
       setMutateError(formatApiError(err));
     },
   });
+  const [riskyUpdate, setRiskyUpdate] = useState<{
+    message: string;
+    id: string;
+    body: AuthProviderUpdate;
+  } | null>(null);
   const updateMut = useMutation({
     mutationFn: ({
       id,
@@ -2443,7 +2478,16 @@ export function AuthProvidersPage() {
       setEditing(null);
       setMutateError("");
     },
-    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+    onError: (
+      err: Error & { response?: { data?: { detail?: string } } },
+      vars,
+    ) => {
+      const message = signInRiskMessage(err);
+      if (message) {
+        setRiskyUpdate({ message, ...vars });
+        setMutateError("");
+        return;
+      }
       if (isStepUpRequired(err)) {
         setNeedsStepUp(true);
         setMutateError("");
@@ -2726,6 +2770,22 @@ export function AuthProvidersPage() {
           {mutateError}
         </FormError>
       )}
+      <ConfirmModal
+        open={riskyUpdate !== null}
+        title="Save this provider anyway?"
+        message={riskyUpdate?.message ?? ""}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        onConfirm={() => {
+          if (!riskyUpdate) return;
+          updateMut.mutate({
+            id: riskyUpdate.id,
+            body: { ...riskyUpdate.body, acknowledge_sign_in_risk: true },
+          });
+          setRiskyUpdate(null);
+        }}
+        onClose={() => setRiskyUpdate(null)}
+      />
       <ConfirmModal
         open={confirmDelete !== null}
         title="Delete auth provider"

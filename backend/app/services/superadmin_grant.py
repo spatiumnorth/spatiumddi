@@ -78,6 +78,14 @@ class SuperadminModel:
     # module docstring), but "is anyone left who can administer the install"
     # cannot.
     active: set[uuid.UUID] = field(default_factory=set)
+    # How an account signs in (#7375), read only by
+    # :meth:`sign_in_capable_superadmins`. Local accounts with a password set,
+    # external accounts by the provider they are linked to, the providers that
+    # are on, and each mapping as (provider, group) by its id.
+    local_password: set[uuid.UUID] = field(default_factory=set)
+    linked: dict[uuid.UUID, uuid.UUID] = field(default_factory=dict)
+    enabled_providers: set[uuid.UUID] = field(default_factory=set)
+    mappings: dict[uuid.UUID, tuple[uuid.UUID, uuid.UUID]] = field(default_factory=dict)
 
     def grant_until(self, group_id: uuid.UUID, expires_at: datetime) -> None:
         """Add a ``*`` / ``*`` time-bound grant."""
@@ -110,6 +118,29 @@ class SuperadminModel:
                 out |= members & self.active
         return out
 
+    def sign_in_capable_superadmins(self) -> set[uuid.UUID]:
+        """The :meth:`durable_active_superadmins` that have a way to sign in
+        (#7375): a local password, or a link to a provider that is on and
+        whose mappings can still give superadmin at the next sign-in, which
+        replaces the account's groups with the mapped ones (and is refused
+        with none mapped).
+
+        Judged from the database alone. Whether the provider answers, accepts
+        this person, or still reports the external group a mapping names is not
+        known here, and no provider is ever asked."""
+        out: set[uuid.UUID] = set()
+        for user_id in self.durable_active_superadmins():
+            if user_id in self.local_password:
+                out.add(user_id)
+                continue
+            provider_id = self.linked.get(user_id)
+            if provider_id not in self.enabled_providers:
+                continue
+            groups = [g for p, g in self.mappings.values() if p == provider_id]
+            if groups and (user_id in self.flagged or any(map(self.holds_full_role, groups))):
+                out.add(user_id)
+        return out
+
 
 async def load_model(db: AsyncSession) -> SuperadminModel:
     model = SuperadminModel()
@@ -140,9 +171,33 @@ async def load_model(db: AsyncSession) -> SuperadminModel:
     for group_id, action, resource_type, resource_id, expires_at in live.tuples():
         if is_full_grant(action, resource_type, resource_id):
             model.grant_until(group_id, expires_at)
-    model.mapped_groups = set(
-        (await db.execute(select(AuthGroupMapping.internal_group_id))).scalars()
+    for mapping_id, provider_id, group_id in await db.execute(
+        select(
+            AuthGroupMapping.id,
+            AuthGroupMapping.provider_id,
+            AuthGroupMapping.internal_group_id,
+        )
+    ):
+        model.mappings[mapping_id] = (provider_id, group_id)
+    model.mapped_groups = {group_id for _, group_id in model.mappings.values()}
+    model.enabled_providers = set(
+        (
+            await db.execute(select(AuthProvider.id).where(AuthProvider.is_enabled.is_(True)))
+        ).scalars()
     )
+    for user_id, source, has_password, linked_to in await db.execute(
+        select(
+            User.id,
+            User.auth_source,
+            User.hashed_password.is_not(None),
+            User.auth_provider_id,
+        )
+    ):
+        if source == "local":
+            if has_password:
+                model.local_password.add(user_id)
+        elif linked_to is not None:
+            model.linked[user_id] = linked_to
     return model
 
 
@@ -248,11 +303,26 @@ async def newly_superadmin(
     )
 
 
+NO_SUPERADMIN_LEFT = (
+    "This change would leave no active superadmin. Make another account a superadmin first."
+)
+NO_SUPERADMIN_CAN_SIGN_IN = (
+    "This change would leave no superadmin who can sign in: any that remain sign in through "
+    "a provider that would be off, deleted or no longer mapped to a superadmin group, or "
+    "have no password. Make a local account a superadmin first (Administration → Users), "
+    "then try again."
+)
+
+
 async def leaves_no_active_superadmin(
     db: AsyncSession, change: Callable[[SuperadminModel], None]
-) -> bool:
-    """Whether ``change`` would take the install from at least one active,
-    durable superadmin (the flag, or a ``*`` / ``*`` role) to none.
+) -> str | None:
+    """Why ``change`` must be refused, or None.
+
+    It is refused when it would take the install from at least one active,
+    durable superadmin (the flag, or a ``*`` / ``*`` role) to none, or from at
+    least one who can sign in to none (#7375,
+    :meth:`SuperadminModel.sign_in_capable_superadmins`).
 
     With none left, only the CLI password-reset recipe can administer the
     install again. Like :func:`newly_superadmin`, ``change`` mutates an
@@ -264,11 +334,13 @@ async def leaves_no_active_superadmin(
     commit (or roll back) the change it guards in the same transaction."""
     await lock_superadmin_changes(db)
     before = await load_model(db)
-    if not before.durable_active_superadmins():
-        return False
     after = copy.deepcopy(before)
     change(after)
-    return not after.durable_active_superadmins()
+    if before.durable_active_superadmins() and not after.durable_active_superadmins():
+        return NO_SUPERADMIN_LEFT
+    if before.sign_in_capable_superadmins() and not after.sign_in_capable_superadmins():
+        return NO_SUPERADMIN_CAN_SIGN_IN
+    return None
 
 
 def loaded_user_holds_superadmin(user: User) -> bool:
@@ -295,6 +367,8 @@ async def holds_superadmin(db: AsyncSession, user_id: uuid.UUID) -> bool:
 
 
 __all__ = [
+    "NO_SUPERADMIN_CAN_SIGN_IN",
+    "NO_SUPERADMIN_LEFT",
     "NewSuperadmins",
     "SuperadminModel",
     "holds_superadmin",
