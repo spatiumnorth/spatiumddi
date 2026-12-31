@@ -97,7 +97,8 @@ def _ahead(serial: str, of: str) -> str:
 # A zone's serial here is the latest one it is known to be served at: ours, or what a
 # server last reported past it (a signed zone, a client's own updates). ``heard_at`` is when
 # a server last reported what its clients wrote. Their records are noted with ours, and with
-# those that an operator moved to the trash.
+# those that an operator moved to the trash. A zone counts whether it takes client updates now
+# or not, as the restored one may.
 _CAPTURE = f"""
 DO $spatium$
 BEGIN
@@ -131,14 +132,15 @@ BEGIN
     CREATE TEMPORARY TABLE spatium_live_dns_report ON COMMIT DROP AS
         SELECT * FROM public.dns_ingest_snapshot;
     CREATE TEMPORARY TABLE spatium_live_dns_record ON COMMIT DROP AS
-        SELECT z.group_id, lower(rtrim(z.name, '.')) AS zone, r.zone_id, r.id, r.view_id,
+        SELECT z.group_id, lower(rtrim(z.name, '.')) AS zone,
+               z.dynamic_update_enabled AS took_updates, r.zone_id, r.id, r.view_id,
                r.name, lower(r.name) AS label, r.fqdn, r.record_type, r.value, r.ttl,
                r.priority, r.weight, r.port, r.created_at, r.modified_at,
                r.deleted_at IS NULL AS is_served,
                r.deleted_at IS NULL
                    AND r.import_source IS NOT DISTINCT FROM '{EXTERNAL_IMPORT_SOURCE}' AS by_client
           FROM public.dns_zone z JOIN public.dns_record r ON r.zone_id = z.id
-         WHERE z.dynamic_update_enabled AND z.deleted_at IS NULL
+         WHERE z.deleted_at IS NULL
            AND (r.deleted_at IS NULL OR r.import_source = '{EXTERNAL_IMPORT_SOURCE}')
            AND z.group_id IN (SELECT group_id FROM public.dns_server
                                WHERE driver IN {_sql_list(INGEST_DRIVERS)});
@@ -354,6 +356,10 @@ $spatium$;
 # Signing and unsigning stay: they say what the restored zone says. A key rollover is
 # done once, and it was asked for before the backup. The new ops are queued by the
 # replay, so they ship with the first bundle of the restored rows, after its full write.
+# That write takes every name out of a zone that the bundle does not have. Only where clients
+# write to the zone as well it keeps those that may be theirs: PowerDNS's agent all of them,
+# BIND9's the ones that it does not know as ours. It knows them if the zone took client
+# updates when it was last written.
 _SETTLE_QUEUE = """
 DO $spatium$
 BEGIN
@@ -365,7 +371,9 @@ BEGIN
      WHERE s.id = o.server_id AND o.{queued} AND o.op IN {dropped}
        AND (s.{has_agent}
             OR NOT EXISTS (SELECT 1 FROM pg_temp.spatium_live_dns_op l WHERE l.id = o.id));
-    IF to_regclass('pg_temp.spatium_live_dns_record') IS NULL THEN
+    IF to_regclass('pg_temp.spatium_live_dns_record') IS NULL OR NOT EXISTS (
+        SELECT 1 FROM public.dns_zone z
+         WHERE to_jsonb(z) ->> 'dynamic_update_enabled' = 'true') THEN
         RETURN;
     END IF;
     CREATE TEMPORARY TABLE spatium_dns_change ON COMMIT DROP AS
@@ -378,14 +386,16 @@ BEGIN
           FROM pg_temp.spatium_live_dns_record l
           JOIN public.dns_zone z
             ON z.group_id = l.group_id AND lower(rtrim(z.name, '.')) = l.zone
-          JOIN public.dns_server s ON s.group_id = z.group_id AND s.driver = 'powerdns'
+               AND z.dynamic_update_enabled AND z.deleted_at IS NULL
+          JOIN public.dns_server s
+            ON s.group_id = z.group_id
+               AND (s.driver = 'powerdns' OR s.driver = 'bind9' AND NOT l.took_updates)
          WHERE l.is_served AND NOT l.by_client
            AND NOT (l.label = '@' AND l.record_type = 'NS')
            AND NOT EXISTS (
              SELECT 1 FROM public.dns_record r
               WHERE r.zone_id = z.id AND lower(r.name) = l.label
-                AND r.record_type = l.record_type
-                AND to_jsonb(r) ->> 'deleted_at' IS NULL);
+                AND r.record_type = l.record_type AND r.deleted_at IS NULL);
     -- PowerDNS has no record beside an alias. An older agent's full write leaves out the
     -- restored one while the other is still there: it goes out again, after the removal.
     INSERT INTO pg_temp.spatium_dns_change
@@ -402,8 +412,7 @@ BEGIN
                   FROM pg_temp.spatium_dns_change) n
           JOIN public.dns_zone z ON z.id = n.zone_id
           JOIN public.dns_record r ON r.zone_id = n.zone_id AND lower(r.name) = n.label
-               AND (r.record_type = 'CNAME') <> n.was_alias
-         WHERE to_jsonb(r) ->> 'deleted_at' IS NULL
+               AND (r.record_type = 'CNAME') <> n.was_alias AND r.deleted_at IS NULL
          GROUP BY n.created_at, n.server_id, n.zone_id, n.zone_name, n.last_serial, n.label,
                   r.record_type;
     INSERT INTO public.dns_record_op

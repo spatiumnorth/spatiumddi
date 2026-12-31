@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSRecord
+from app.models.dns import DNSIngestSnapshot, DNSRecord, DNSRecordOp, DNSView, DNSZone
 from tests._restored_dns import Agent, Site, make_site, needs_postgres_tools
 
 pytestmark = needs_postgres_tools
@@ -151,12 +151,38 @@ async def test_what_an_operator_did_to_a_clients_record_is_undone(site: Site) ->
     assert agent.a_records(ZONE)["pc1"] == "203.0.113.1"
 
 
-async def test_a_name_of_ours_stays_ours(site: Site) -> None:
+async def test_a_client_that_has_registered_again_is_left_alone(site: Site) -> None:
+    """An operator deleted its record. It has written another one, which no server has
+    reported yet."""
+    group, zone, (agent,) = await _registered(site, "powerdns")
+    dump = await site.backup()
+    await agent.clients_write(ZONE, pc4=_NOW["pc4"])
+    pc4 = await site.db.scalar(select(DNSRecord.id).where(DNSRecord.name == "pc4"))
+    await site.db.commit()
+    records = f"/api/v1/dns/groups/{group}/zones/{zone}/records"
+    resp = await site.client.delete(f"{records}/{pc4}", headers=site.headers)
+    assert resp.status_code in (200, 204), resp.text
+    await agent.sync()
+    assert "pc4" not in agent.a_records(ZONE)
+    agent.zones[ZONE][("pc4", "A")] = {"203.0.113.44"}
+
+    await site.restore(dump)
+
+    await agent.sync()
+    assert agent.a_records(ZONE)["pc4"] == "203.0.113.44"
+
+
+@pytest.mark.parametrize(
+    "ours", [("A", "192.0.2.9"), ("CNAME", f"print.{ZONE}")], ids=["", "alias"]
+)
+async def test_a_name_of_ours_stays_ours(site: Site, ours: tuple[str, str]) -> None:
     """It was deleted since the backup, and a client has registered it."""
+    rtype, value = ours
     group, (agent,) = await site.group("powerdns")
     zone = await site.dynamic_zone(group, ZONE)
-    printer = await site.add(group, zone, "printer", "192.0.2.9")
+    printer = await site.add(group, zone, "printer", value, rtype)
     await agent.sync()
+    before = await _stored(site, zone)
     dump = await site.backup()
     await site.delete(group, zone, printer)
     await agent.sync()
@@ -165,9 +191,49 @@ async def test_a_name_of_ours_stays_ours(site: Site) -> None:
 
     await site.restore(dump)
 
-    assert await _stored(site, zone) == {("printer", "A"): "192.0.2.9"}
+    assert await _stored(site, zone) == before
     await agent.sync()
-    assert agent.a_records(ZONE) == {"printer": "192.0.2.9"}
+    assert set(agent.zones[ZONE]) == {("printer", rtype)}
+
+
+@pytest.mark.parametrize("case", ["made-again", "in-another-group"])
+async def test_a_zone_that_was_made_again_or_moved_since_the_backup(site: Site, case: str) -> None:
+    """Its clients went on writing to it, under another id or on other servers."""
+    other, (there,) = await site.group("bind9")
+    group, zone, (agent,) = await _registered(site, "bind9")
+    dump = await site.backup()
+    if case == "made-again":
+        resp = await site.client.delete(
+            f"/api/v1/dns/groups/{group}/zones/{zone}?permanent=true", headers=site.headers
+        )
+        assert resp.status_code in (200, 204), resp.text
+        await site.dynamic_zone(group, ZONE)
+        there = agent
+    else:
+        await site.execute(update(DNSZone).where(DNSZone.id == zone).values(group_id=other))
+    await there.sync()
+    await there.clients_write(ZONE, pc2=None, **_NOW)
+
+    await site.restore(dump)
+
+    stored = await _stored(site, zone)
+    assert {n.rstrip("*"): a for (n, _t), a in stored.items()} == {"www": "192.0.2.1", **_NOW}
+
+
+async def test_a_zone_in_the_trash_comes_back_with_its_clients_records(site: Site) -> None:
+    """Nobody has written to it since."""
+    group, zone, _agents = await _registered(site, "bind9")
+    before = await _stored(site, zone)
+    dump = await site.backup()
+    resp = await site.client.delete(
+        f"/api/v1/dns/groups/{group}/zones/{zone}", headers=site.headers
+    )
+    assert resp.status_code in (200, 204), resp.text
+    assert await _stored(site, zone) == {}
+
+    await site.restore(dump)
+
+    assert await _stored(site, zone) == before
 
 
 async def test_a_name_taken_away_while_a_server_was_away_does_not_come_back(site: Site) -> None:
@@ -191,6 +257,32 @@ async def test_a_name_taken_away_while_a_server_was_away_does_not_come_back(site
     assert "pc4" not in {**first.a_records(ZONE), **second.a_records(ZONE)}
 
 
+async def test_a_record_of_a_view_that_the_backup_does_not_have_goes_with_it(site: Site) -> None:
+    group, zone, _agents = await _registered(site, "bind9")
+    before = await _stored(site, zone)
+    dump = await site.backup()
+    view = DNSView(group_id=group, name="guests")
+    site.db.add(view)
+    await site.db.flush()
+    tablet = {"name": "tablet", "fqdn": f"tablet.{ZONE}", "record_type": "A"}
+    site.db.add(
+        DNSRecord(
+            zone_id=zone,
+            view_id=view.id,
+            value="203.0.113.8",
+            import_source="ddns_external",
+            **tablet,
+        )
+    )
+    await site.execute(update(DNSIngestSnapshot).values(reported_at=func.now()))
+    assert ("tablet*", "A") in await _stored(site, zone)
+
+    outcome = await site.restore(dump)
+
+    assert outcome.warnings == []
+    assert await _stored(site, zone) == before
+
+
 async def test_an_archive_from_before_the_servers_reports_were_kept(site: Site) -> None:
     _group, zone, (agent,) = await _registered(site, "powerdns")
     create = (
@@ -212,3 +304,67 @@ async def test_an_archive_from_before_the_servers_reports_were_kept(site: Site) 
     assert outcome.warnings == []
     stored = await _stored(site, zone)
     assert {n.rstrip("*"): a for (n, _t), a in stored.items()} == {"www": "192.0.2.1", **_NOW}
+
+
+async def _waiting(site: Site) -> list[str]:
+    ops = (
+        await site.db.scalars(select(DNSRecordOp.op).where(DNSRecordOp.state == "pending"))
+    ).all()
+    await site.db.commit()
+    return list(ops)
+
+
+async def _take_updates(site: Site, zone: uuid.UUID, on: bool) -> None:
+    setting = update(DNSZone).where(DNSZone.id == zone).values(dynamic_update_enabled=on)
+    await site.execute(setting)
+
+
+@pytest.mark.parametrize("off_since", [True, False], ids=["", "on-all-the-time"])
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_client_updates_that_were_turned_off_since_the_backup(
+    site: Site, driver: str, off_since: bool
+) -> None:
+    """The restore turns them on again. PowerDNS's agent then keeps every name it was not
+    sent, and BIND9's has no list of ours from a zone that took no updates. So the name that
+    was added in between stayed on the servers, and came back as a client's."""
+    group, zone, (agent,) = await _registered(site, driver)
+    dump = await site.backup()
+    await agent.clients_write(ZONE, pc1="203.0.113.11", pc2=None)
+    if off_since:
+        await _take_updates(site, zone, False)
+    await site.add(group, zone, "new", "192.0.2.3")
+    await agent.sync()
+    assert set(agent.a_records(ZONE)) == {"www", "pc1", "pc3", "new"}
+
+    await site.restore(dump)
+
+    # BIND9's agent has its list otherwise, and needs no op.
+    assert await _waiting(site) == ["delete"] * (off_since or driver == "powerdns")
+    await agent.sync()
+    left = {"www": "192.0.2.1", "pc1": "203.0.113.11", "pc3": "203.0.113.3"}
+    assert agent.a_records(ZONE) == left
+    assert (await agent.read_back(ZONE))["added"] == 0
+    stored = {name.rstrip("*"): value for (name, _), value in (await _stored(site, zone)).items()}
+    assert stored == left
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_client_updates_that_were_turned_on_since_the_backup(site: Site, driver: str) -> None:
+    """The restore turns them off again, and the zone is as it was: its full write takes
+    everything else out."""
+    group, (agent,) = await site.group(driver)
+    zone = await site.zone(group, ZONE)
+    await site.add(group, zone, "www", "192.0.2.1")
+    await agent.sync()
+    dump = await site.backup()
+    await _take_updates(site, zone, True)
+    await site.add(group, zone, "new", "192.0.2.3")
+    await agent.sync()
+    assert (await agent.clients_write(ZONE, pc1="203.0.113.1"))["added"] == 1
+
+    await site.restore(dump)
+
+    assert await _waiting(site) == []
+    await agent.sync()
+    assert agent.a_records(ZONE) == {"www": "192.0.2.1"}
+    assert await _stored(site, zone) == {("www", "A"): "192.0.2.1"}
