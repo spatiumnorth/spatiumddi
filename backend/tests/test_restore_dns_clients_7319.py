@@ -446,6 +446,9 @@ async def test_the_servers_were_sent_an_older_state_in_between(
         for name, value in then.items():
             setattr(agent, name, value)
         agent.tag, agent.etag = None, None
+        if since == "changes":  # and so many after it that the serial does not tell
+            agent.serials[ZONE] += 50
+            await agent.report()
     assert (await _settled(site, zone, agent))["pc1"] == "203.0.113.1"
     await site.restore(newer)
 
