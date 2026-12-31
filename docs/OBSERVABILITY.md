@@ -1607,6 +1607,8 @@ with the time it was last seen, and *Last checked* of the tracked
 prefix is the last look that was answered (#6993). `Check BGP now`
 follows the same rule and says when RIPEstat did not answer. Every
 check asks again; only an answer of the last five minutes is used twice.
+With many prefixes the page can say that the api did not answer in time.
+The check goes on all the same: look at *Last checked*.
 Operators can `acknowledge` a detection (mutes the alert now)
 or `allowlist-origin` (appends the origin to the tracked prefix's
 allowlist so it never fires again). *Stop tracking* closes the open
@@ -1640,6 +1642,14 @@ regularly sends more than 1,000 a day to get in touch. Of one prefix it
 names at most 1,000 more-specifics. When there are more, a hijack among
 the others is not seen, and an open `more_specific` detection is not
 resolved by itself: *Stop tracking* closes it.
+
+**How fresh RIPEstat's own data is.** Who announces a part of a prefix it
+knows within minutes. Who announces the prefix itself, and what an ASN
+announces, it takes from the full tables of RIPE's collectors, and these
+come [every eight hours](https://ris.ripe.net/docs/mrt/). So a hijack of
+a part of your prefix is found by the next check, and one of the whole
+prefix not before the next table, however often you ask. The RIS Live
+consumer sees both as they happen.
 
 **Surfaces.** Per-ASN **BGP Monitoring** tab on the ASN detail page
 (tracked prefixes + detections + `Check BGP now` + acknowledge /

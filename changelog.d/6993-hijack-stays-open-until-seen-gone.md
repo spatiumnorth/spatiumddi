@@ -15,11 +15,15 @@
   tracking it: its new owner goes on announcing it, so the detection
   would stay open. A prefix that nobody announces is no longer called
   hijacked by whoever announces a wider one around it.
-- **A BGP check no longer passes off an old answer as a new one
-  (#6993).** *Check BGP now* and the scheduled check could take an answer
-  that was up to six hours old, and a hijack that had begun meanwhile was
-  not seen. They now ask RIPEstat again when the last answer is older
-  than five minutes, so it is asked more often: about 800 times a day for
-  100 prefixes at the default interval of six hours. *Allowlist* and
-  *Stop tracking* no longer wait for a check that is running, and a check
-  that fails half way keeps what it has found.
+- **A BGP check asks RIPEstat again (#6993).** *Check BGP now* and the
+  scheduled check could take an answer from memory that was up to six
+  hours old, and a hijack that had begun meanwhile was not seen. They now
+  ask again when the last answer is older than five minutes, so RIPEstat
+  is asked more often: about 800 times a day for 100 prefixes at the
+  default interval of six hours. RIPEstat itself sees a hijack of a part
+  of your prefix within minutes, and one of the whole prefix when RIPE's
+  next full table comes, every eight hours. A hijack that the optional
+  RIS Live consumer sees again now counts as seen, so it is not closed
+  because RIPEstat does not show it. *Allowlist* and *Stop tracking* no
+  longer wait for a check that is running, and a check that fails half
+  way keeps what it has found.
