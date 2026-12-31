@@ -15,7 +15,9 @@ Cross-references that need the whole pull in hand live here:
   section. A section whose subnets sit in more than one VRF (or in a VRF and
   out of any) is split into one space per VRF, ``"<section> / <vrf>"``, because
   an ``IPSpace`` has one VRF and overlapping CIDRs in different VRFs must stay
-  apart. ``single`` collapses everything into the operator's ``target_space_id``.
+  apart. Two VRFs of one name get a name of their own each, as in the NetBox
+  importer (``names.py``, #7157). ``single`` collapses everything into the
+  operator's ``target_space_id``.
 * **Block vs subnet** — phpIPAM nests subnets through ``masterSubnetId``;
   here a subnet that encloses another in the same space becomes an ``IPBlock``,
   a leaf a ``Subnet`` (the same rule as the NetBox importer, so overlapping
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import structlog
@@ -45,10 +48,10 @@ from app.services.netbox_import.canonical import (
     ImportedSpace,
     ImportedSubnet,
     ImportedVLAN,
-    ImportedVRF,
     ImportPreview,
 )
 from app.services.netbox_import.mapping import classify_prefixes
+from app.services.netbox_import.names import VRFNames
 
 from .client import PULL_CEILING, PhpipamClient, PhpipamClientError
 from .fetch import (
@@ -192,28 +195,28 @@ async def preview_phpipam_import(
             usable.append((sec_id, row, net))
 
         # ── Spaces (decided before addresses, which carry their subnet's) ──
-        vrf_names = {to_int(v.get("vrfId")): str(v.get("name") or "").strip() for v in raw_vrfs}
+        # By the names phpIPAM has, made unique among themselves: a VRF that was
+        # renamed here must not rename its spaces on the next run.
+        vrfs = [iv for v in raw_vrfs if (iv := map_vrf(v)) is not None]
+        vrf_names = {to_int(v.get("vrfId")): "" for v in raw_vrfs}
+        vrf_names |= {n.vrf.netbox_id: n.name for n in VRFNames(vrfs, source="phpipam").all}
         section_name = _section_names(sections)
         sec_vrfs: dict[int, set[int]] = {}
         for sec_id, row, _net in usable:
             sec_vrfs.setdefault(sec_id, set()).add(to_int(row.get("vrfId")) or 0)
 
-        def space_for(sec_id: int, vrf_id: int) -> tuple[str, str | None]:
-            """``(space name, vrf name to link)`` for a subnet of a section."""
+        def space_for(sec_id: int, vrf_id: int) -> str:
+            """The space name for a subnet of a section."""
             base = section_name[sec_id]
-            vrfs_here = sec_vrfs.get(sec_id, set())
-            if len(vrfs_here) <= 1:
-                vname = vrf_names.get(vrf_id) if vrf_id else None
-                return base, vname or None
-            if not vrf_id:
-                return base, None
+            if len(sec_vrfs.get(sec_id, set())) <= 1 or not vrf_id:
+                return base
             vname = vrf_names.get(vrf_id)
-            return (f"{base} / {vname}" if vname else f"{base} / VRF {vrf_id}"), vname or None
+            return f"{base} / {vname}" if vname else f"{base} / VRF {vrf_id}"
 
         def space_name_of(sec_id: int, row: dict[str, Any]) -> str | None:
             if not use_sections:
                 return None
-            return space_for(sec_id, to_int(row.get("vrfId")) or 0)[0]
+            return space_for(sec_id, to_int(row.get("vrfId")) or 0)
 
         # ── Addresses, subnet by subnet, under the ceiling ───────────
         addr_rows: list[tuple[str | None, dict[str, Any], IPNetwork]] = []
@@ -260,14 +263,14 @@ async def preview_phpipam_import(
                 f"imported (SpatiumDDI has no custom fields on {controller} rows)."
             )
 
-    # ── VRFs ─────────────────────────────────────────────────────────
-    vrfs: list[ImportedVRF] = []
+    # ── VRFs, each under a name of its own (#7157) ───────────────────
     for v in raw_vrfs:
-        iv = map_vrf(v)
-        if iv is None:
+        if not vrf_names[to_int(v.get("vrfId"))]:
             warnings.append(f"phpIPAM VRF id={v.get('vrfId')} has no name; skipped.")
-            continue
-        vrfs.append(iv)
+    names = await VRFNames.here(db, vrfs, source="phpipam")
+    warnings[:0] = names.notes()
+    vrfs = [replace(n.vrf, name=n.name) for n in names.all]
+    vrf_here = {n.vrf.netbox_id: n.name for n in names.all}
 
     # ── VLANs (one synthetic router) — dedupe on vid + name ──────────
     vlans: list[ImportedVLAN] = []
@@ -315,8 +318,11 @@ async def preview_phpipam_import(
         for sec in sections:
             sec_id = int(to_int(sec["id"]) or 0)
             for vrf_id in sorted(sec_vrfs.get(sec_id, {0})):
-                name, vname = space_for(sec_id, vrf_id)
-                add_space(name, vname, str(sec.get("description") or "").strip())
+                add_space(
+                    space_for(sec_id, vrf_id),
+                    vrf_here.get(vrf_id),
+                    str(sec.get("description") or "").strip(),
+                )
         warnings.extend(await tenant_name_warnings(db, [s.name for s in spaces]))
     elif target_space_id is None:
         warnings.append(

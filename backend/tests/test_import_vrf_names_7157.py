@@ -1,0 +1,1012 @@
+"""Each VRF of an import keeps its own networks and hosts (#7157).
+
+NetBox and phpIPAM tell VRFs apart by id. Two may have one name: every tenant
+may have its own MGMT. SpatiumDDI tells VRFs and IP spaces apart by name, and
+the importer did too, so the second MGMT was taken for the first one: its
+hosts were stored in the first one's subnet. A VRF called Global took the
+networks that are in no VRF.
+
+The NetBox half runs against ``_netbox_server`` through the importer's own
+client, from the preview to the rows in the database.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.auth import User
+from app.models.ipam import IPAddress, IPSpace, Subnet
+from app.models.vrf import VRF
+from app.services.ai.operations import get_operation
+from app.services.netbox_import.canonical import (
+    ImportedAddress,
+    ImportedSpace,
+    ImportedSubnet,
+    ImportedVRF,
+    ImportPreview,
+)
+from app.services.netbox_import.commit import CommitResult, commit_import
+from app.services.netbox_import.names import VRFNames, VRFRow
+from app.services.netbox_import.preview import preview_netbox_import
+from app.services.phpipam_import import preview as ipam_preview
+from app.services.phpipam_import.preview import preview_phpipam_import
+from tests._netbox_server import TOKEN, URL, NetBoxServer
+from tests._tenancy_helpers import bearer
+
+ACME, UMBRELLA = "65010:1", "65010:2"
+LAN = "10.232.0.0/24"
+
+
+@pytest.fixture
+def nb(monkeypatch: pytest.MonkeyPatch) -> NetBoxServer:
+    return NetBoxServer().install(monkeypatch)
+
+
+@pytest.fixture
+async def admin(db_session: AsyncSession) -> User:
+    user = User(
+        username="import-admin",
+        email="import-admin@example.com",
+        display_name="import-admin",
+        hashed_password="x",
+        is_superadmin=True,
+    )
+    db_session.add(user)
+    await db_session.commit()
+    return user
+
+
+async def _preview(db: AsyncSession, **kw: Any) -> ImportPreview:
+    return await preview_netbox_import(db, base_url=URL, token=TOKEN, **kw)
+
+
+async def _commit(
+    db: AsyncSession, admin: User, plan: ImportPreview, space_strategy: str = "per_vrf", **kw: Any
+) -> CommitResult:
+    done = await commit_import(
+        db, preview=plan, conflict_actions={}, space_strategy=space_strategy, actor=admin, **kw
+    )
+    assert done.total_failed == 0, [(e.kind, e.key, e.error) for e in done.entities if e.error]
+    return done
+
+
+async def _import(db: AsyncSession, admin: User, **kw: Any) -> ImportPreview:
+    plan = await _preview(db, **kw)
+    kw.pop("filters", None)
+    await _commit(db, admin, plan, **kw)
+    return plan
+
+
+async def _hosts(db: AsyncSession) -> dict[str, list[str]]:
+    """IP space -> the names of the hosts in it."""
+    rows = await db.execute(
+        select(IPSpace.name, IPAddress.hostname)
+        .join(Subnet, Subnet.space_id == IPSpace.id)
+        .join(IPAddress, IPAddress.subnet_id == Subnet.id)
+        .where(IPAddress.hostname.is_not(None))
+        .order_by(IPSpace.name, IPAddress.hostname)
+    )
+    out: dict[str, list[str]] = {}
+    for space, host in rows:
+        out.setdefault(space, []).append(host)
+    return out
+
+
+async def _links(db: AsyncSession) -> dict[str, str | None]:
+    """IP space -> the VRF it is linked to, as "name RD"."""
+    rows = await db.execute(
+        select(IPSpace.name, VRF.name, VRF.route_distinguisher).outerjoin(
+            VRF, VRF.id == IPSpace.vrf_id
+        )
+    )
+    return {space: name and f"{name} {rd or '-'}" for space, name, rd in rows}
+
+
+async def _vrfs(db: AsyncSession) -> dict[str, str | None]:
+    return {n: rd for n, rd in await db.execute(select(VRF.name, VRF.route_distinguisher))}
+
+
+def _two_customers(
+    nb: NetBoxServer,
+    name: str = "MGMT",
+    rds: tuple[str | None, str | None] = (ACME, UMBRELLA),
+    tenants: tuple[Any, Any] = (None, None),
+) -> list[dict[str, Any]]:
+    """Two customers' VRFs of one name, each with the same subnet and its own hosts."""
+    vrfs = [nb.vrf(name, rd, tenant=t) for rd, t in zip(rds, tenants, strict=True)]
+    for vrf, tenant, who, hosts in zip(
+        vrfs, tenants, ("acme", "umbrella"), ((10, 11), (10, 12, 13)), strict=True
+    ):
+        nb.prefix(LAN, vrf=vrf, tenant=tenant)
+        for last in hosts:
+            nb.address(f"10.232.0.{last}/24", f"{who}{last}", vrf=vrf, tenant=tenant)
+    return vrfs
+
+
+ACME_HOSTS = ["acme10", "acme11"]
+UMBRELLA_HOSTS = ["umbrella10", "umbrella12", "umbrella13"]
+
+
+# ── Two VRFs of one name ───────────────────────────────────────────────── #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rds", "second"),
+    [
+        ((ACME, UMBRELLA), "MGMT (65010:2)"),
+        # NetBox lists these two the other way round: the older VRF keeps the name.
+        (("65010:9", UMBRELLA), "MGMT (65010:2)"),
+        ((None, UMBRELLA), "MGMT (65010:2)"),
+        ((ACME, None), "MGMT (NetBox id 502)"),
+        ((None, None), "MGMT (NetBox id 502)"),
+    ],
+)
+async def test_two_vrfs_of_one_name_keep_their_hosts_apart(
+    db_session: AsyncSession,
+    admin: User,
+    nb: NetBoxServer,
+    rds: tuple[str | None, str | None],
+    second: str,
+) -> None:
+    _two_customers(nb, rds=rds)
+
+    plan = await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {"MGMT": ACME_HOSTS, second: UMBRELLA_HOSTS}
+    assert {s.name for s in plan.spaces} == {"MGMT", second, "Global"}
+    assert await _links(db_session) == {
+        "MGMT": f"MGMT {rds[0] or '-'}",
+        second: f"{second} {rds[1] or '-'}",
+        "Global": None,
+    }
+
+    # A second import finds both pairs again, and makes no third.
+    again = await _commit(db_session, admin, await _preview(db_session))
+    assert again.total_created == 0, [
+        (e.kind, e.key) for e in again.entities if e.action_taken == "created"
+    ]
+    assert await _hosts(db_session) == {"MGMT": ACME_HOSTS, second: UMBRELLA_HOSTS}
+
+
+@pytest.mark.asyncio
+async def test_vrf_names_that_differ_in_case_are_two_names(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    for name in ("mgmt", "MGMT"):
+        vrf = nb.vrf(name)
+        nb.prefix(LAN, vrf=vrf)
+        nb.address("10.232.0.10/24", f"in-{'lower' if name == 'mgmt' else 'upper'}", vrf=vrf)
+    await _import(db_session, admin)
+    assert await _hosts(db_session) == {"mgmt": ["in-lower"], "MGMT": ["in-upper"]}
+
+
+@pytest.mark.asyncio
+async def test_a_name_of_ours_that_is_taken_is_not_given_twice(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """A third VRF really is called ``MGMT (65010:2)``."""
+    third = nb.vrf(f"MGMT ({UMBRELLA})", "65010:3")
+    nb.prefix(LAN, vrf=third)
+    nb.address("10.232.0.10/24", "third10", vrf=third)
+    _, umbrella = _two_customers(nb)
+
+    await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": ["third10"],
+        f"MGMT (NetBox id {umbrella['id']})": UMBRELLA_HOSTS,
+    }
+
+
+def test_there_is_always_one_more_name() -> None:
+    names = ["MGMT", f"MGMT ({ACME})", "MGMT (NetBox id 9)", "MGMT (2)"]
+    here = [VRFRow(uuid.uuid4(), name, UMBRELLA, None) for name in names]
+    vrf = ImportedVRF(name="MGMT", rd=ACME, netbox_id=9)
+    assert [n.name for n in VRFNames([vrf], here, source="netbox").all] == ["MGMT (3)"]
+
+
+@pytest.mark.asyncio
+async def test_a_vrf_listed_twice_is_one_vrf(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """NetBox pages by offset, so a row added meanwhile can show another one twice."""
+    vrf = nb.vrf("cust-a", ACME)
+    nb.rows["ipam/vrfs"].append(vrf)
+    plan = await _import(db_session, admin)
+    assert [v.name for v in plan.vrfs] == ["cust-a"]
+    assert {s.name for s in plan.spaces} == {"cust-a", "Global"}
+
+
+# ── A VRF with the name of the space for "no VRF" ──────────────────────── #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "rd", "space"),
+    [
+        ("Global", "65010:9", "Global (65010:9)"),
+        ("Global", None, "Global (NetBox id 501)"),
+        ("GLOBAL", "65010:9", "GLOBAL"),
+    ],
+)
+async def test_a_vrf_called_global_is_not_the_global_table(
+    db_session: AsyncSession,
+    admin: User,
+    nb: NetBoxServer,
+    name: str,
+    rd: str | None,
+    space: str,
+) -> None:
+    core = nb.vrf(name, rd)
+    nb.prefix(LAN)
+    nb.address("10.232.0.10/24", "office")
+    nb.prefix(LAN, vrf=core)
+    nb.address("10.232.0.12/24", "core", vrf=core)
+    nb.aggregate("10.0.0.0/8")
+
+    plan = await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {"Global": ["office"], space: ["core"]}
+    assert await _links(db_session) == {"Global": None, space: f"{name} {rd or '-'}"}
+    assert any(repr(space) in w for w in plan.warnings) == (space != name)
+    assert (await _commit(db_session, admin, await _preview(db_session))).total_created == 0
+
+
+@pytest.mark.asyncio
+async def test_a_global_space_that_was_linked_to_that_vrf_is_for_no_vrf_again(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """An older import made one IP space of the two, with a link to the VRF."""
+    ours = VRF(name="Global", route_distinguisher="65010:9")
+    db_session.add(ours)
+    await db_session.flush()
+    db_session.add(IPSpace(name="Global", vrf_id=ours.id))
+    await db_session.commit()
+    for vrf, name in ((nb.vrf("Global", "65010:9"), "core"), (None, "office")):
+        nb.prefix(LAN, vrf=vrf)
+        nb.address("10.232.0.10/24", name, vrf=vrf)
+
+    await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {"Global": ["office"], "Global (65010:9)": ["core"]}
+
+
+@pytest.mark.asyncio
+async def test_a_vrf_without_a_name_is_not_the_global_table_either(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    nameless = nb.vrf("")
+    nb.prefix(LAN, vrf=nameless)
+    nb.address("10.232.0.10/24", "nameless", vrf=nameless)
+
+    plan = await _preview(db_session)
+    done = await commit_import(db_session, preview=plan, conflict_actions={}, actor=admin)
+
+    assert [e.error for e in done.entities if e.kind in ("subnet", "ip_address")] == [
+        f"no target space resolved for {LAN}",
+        "no target space resolved for 10.232.0.10",
+    ]
+    assert await _hosts(db_session) == {}
+
+
+# ── What the preview says ──────────────────────────────────────────────── #
+
+
+@pytest.mark.asyncio
+async def test_the_preview_says_which_names_it_makes(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    _two_customers(nb)
+    nb.vrf("lab", "65010:3")
+    nb.ip_range("10.1.0.1/24", "10.1.0.9/24")
+    space = IPSpace(name="target")
+    db_session.add(space)
+    await db_session.commit()
+
+    plan = await _preview(db_session)
+    assert plan.warnings[0] == (
+        "NetBox has 2 VRFs called 'MGMT'. Each becomes a VRF and an IP space of its own: "
+        "'MGMT' (RD 65010:1), 'MGMT (65010:2)'."
+    )
+    assert not [w for w in plan.warnings if "'lab'" in w]
+
+    # One target space takes everything, as its operator chose; the VRFs stay two.
+    plan = await _import(db_session, admin, space_strategy="single", target_space_id=space.id)
+    assert plan.warnings[0] == (
+        "NetBox has 2 VRFs called 'MGMT'. Each becomes a VRF of its own: "
+        "'MGMT' (RD 65010:1), 'MGMT (65010:2)'."
+    )
+    assert await _vrfs(db_session) == {
+        "MGMT": ACME,
+        "MGMT (65010:2)": UMBRELLA,
+        "lab": "65010:3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_hundreds_of_vrf_names_are_a_few_lines(
+    db_session: AsyncSession, nb: NetBoxServer
+) -> None:
+    for n in range(300):
+        nb.vrf("MGMT", f"65010:{n + 1}")
+    plan = await _preview(db_session)
+    assert len({s.name for s in plan.spaces}) == 301
+    assert len(plan.warnings) == 1
+    assert plan.warnings[0].startswith("NetBox has 300 VRFs called 'MGMT'.")
+    assert plan.warnings[0].endswith(" and 295 more.")
+
+    # Another install, where every name is one that is here already.
+    db_session.add_all(VRF(name=f"v{n}", route_distinguisher=f"65099:{n}") for n in range(40))
+    db_session.add_all(VRF(name=f"w{n}") for n in range(40))
+    await db_session.commit()
+    nb.rows = {}
+    for n in range(40):
+        nb.vrf(f"v{n}", f"65010:{n}")
+        nb.vrf(f"w{n}", f"65011:{n}")
+    said = (await _preview(db_session)).warnings
+    assert len(said) == 7
+    assert said[5] == "35 more VRF names are told apart in the same way."
+    assert " and 35 more. If one of them " in said[6]
+
+
+# ── The import takes one tenant at a time ──────────────────────────────── #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rds", [(ACME, UMBRELLA), (None, None)])
+async def test_a_tenant_at_a_time_keeps_them_apart_too(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, rds: tuple[str | None, str | None]
+) -> None:
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    vrfs = _two_customers(nb, rds=rds, tenants=tenants)
+    second = f"MGMT ({UMBRELLA})" if rds[1] else f"MGMT (NetBox id {vrfs[1]['id']})"
+    apart = {"MGMT": ACME_HOSTS, second: UMBRELLA_HOSTS}
+
+    await _import(db_session, admin, filters={"tenant_id": tenants[0]["id"]})
+    plan = await _import(db_session, admin, filters={"tenant_id": tenants[1]["id"]})
+
+    assert [v.name for v in plan.vrfs] == [second]
+    who = f"RD {UMBRELLA}" if rds[1] else f"NetBox id {vrfs[1]['id']}"
+    assert plan.warnings[0] == (
+        f"VRF 'MGMT' ({who}) is imported as '{second}': "
+        "SpatiumDDI has another VRF called 'MGMT'."
+    )
+    assert await _hosts(db_session) == apart
+
+    # Then everything at once: all of it is there.
+    done = await _commit(db_session, admin, await _preview(db_session))
+    assert [e.key for e in done.entities if e.action_taken == "created"] == []
+    assert await _hosts(db_session) == apart
+
+
+@pytest.mark.asyncio
+async def test_a_tenants_prefix_in_a_vrf_of_nobody_is_in_that_vrf(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """The tenant filter holds for VRFs too. Such a prefix ended up in Global."""
+    acme = nb.tenant("ACME")
+    shared = nb.vrf("shared", "65010:7", import_targets=[{"name": "65010:700"}])
+    hidden = nb.vrf("hidden", "65010:8")
+    nb.vrf("of-nobody", "65010:9")
+    for vrf, name in ((shared, "in-shared"), (hidden, "in-hidden"), (None, "in-none")):
+        nb.prefix(LAN, vrf=vrf, tenant=acme)
+        nb.address("10.232.0.10/24", name, vrf=vrf, tenant=acme)
+    # The token may not see this one: only its prefixes name it.
+    nb.rows["ipam/vrfs"].remove(hidden)
+
+    plan = await _import(db_session, admin, filters={"tenant_id": acme["id"]})
+
+    assert await _hosts(db_session) == {
+        "shared": ["in-shared"],
+        "hidden": ["in-hidden"],
+        "Global": ["in-none"],
+    }
+    # The VRF's own row says more than its prefix does of it.
+    assert [(v.name, v.rd, v.import_targets) for v in plan.vrfs] == [
+        ("shared", "65010:7", ["65010:700"]),
+        ("hidden", "65010:8", []),
+    ]
+
+
+# ── VRFs and IP spaces that are here already ───────────────────────────── #
+
+
+@pytest.mark.asyncio
+async def test_another_vrf_of_that_name_here_is_left_alone(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """One made by hand, with an RD that says it is not the one in NetBox."""
+    ours = VRF(name="MGMT", route_distinguisher="65099:1")
+    db_session.add(ours)
+    await db_session.flush()
+    db_session.add(IPSpace(name="MGMT", vrf_id=ours.id))
+    await db_session.commit()
+    _two_customers(nb)
+
+    await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {
+        f"MGMT ({ACME})": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+    assert (await _links(db_session))["MGMT"] == "MGMT 65099:1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked", [True, False])
+async def test_a_vrf_here_without_an_rd_is_still_found_by_its_name(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, linked: bool
+) -> None:
+    ours = VRF(name="cust-a")
+    db_session.add(ours)
+    await db_session.flush()
+    db_session.add(IPSpace(name="cust-a", vrf_id=ours.id if linked else None))
+    await db_session.commit()
+    vrf = nb.vrf("cust-a", ACME)
+    nb.prefix(LAN, vrf=vrf)
+    nb.address("10.232.0.10/24", "a10", vrf=vrf)
+
+    plan = await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {"cust-a": ["a10"]}
+    assert await _vrfs(db_session) == {"cust-a": None}
+    # Only the name says that the two are one, and the preview says so.
+    assert plan.warnings == [
+        "VRFs matched by name only, because they have no RD in SpatiumDDI: 'cust-a'. "
+        "If one of them is another VRF than in NetBox, give it its RD first."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_vrf_made_by_hand_stays_the_firsts(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """It has nothing but a name. The second one, alone, still finds its own."""
+    db_session.add(VRF(name="MGMT"))
+    await db_session.commit()
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, rds=(None, None), tenants=tenants)
+    await _import(db_session, admin)
+    before = await _hosts(db_session)
+    assert sorted(before.values()) == [ACME_HOSTS, UMBRELLA_HOSTS]
+
+    plan = await _preview(db_session, filters={"tenant_id": tenants[1]["id"]})
+    assert (await _commit(db_session, admin, plan)).total_created == 0
+    assert await _hosts(db_session) == before
+
+
+@pytest.mark.asyncio
+async def test_an_rd_goes_before_a_name(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """The VRF here has the name of one VRF in NetBox and the RD of the other."""
+    db_session.add(VRF(name="cust-b", route_distinguisher=ACME))
+    await db_session.commit()
+    b = nb.vrf("cust-b")
+    a = nb.vrf("cust-a", ACME)
+    for vrf in (a, b):
+        nb.prefix(LAN, vrf=vrf)
+        nb.address("10.232.0.10/24", f"in-{vrf['name']}", vrf=vrf)
+
+    await _import(db_session, admin)
+
+    second = f"cust-b (NetBox id {b['id']})"
+    assert await _hosts(db_session) == {"cust-a": ["in-cust-a"], second: ["in-cust-b"]}
+    assert await _links(db_session) == {
+        "cust-a": f"cust-b {ACME}",
+        second: f"{second} -",
+        "Global": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_rd_of_a_vrf_made_by_hand_settles_whose_it_is(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """What the preview tells a person to do about a match by name only."""
+    db_session.add(VRF(name="MGMT"))
+    await db_session.commit()
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    await _import(db_session, admin, filters={"tenant_id": tenants[0]["id"]})
+    await db_session.execute(update(VRF).values(route_distinguisher=ACME))
+    await db_session.commit()
+
+    await _import(db_session, admin, filters={"tenant_id": tenants[1]["id"]})
+
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+
+
+@pytest.mark.asyncio
+async def test_one_rd_in_two_installs_does_not_join_their_ip_spaces(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """Private RDs repeat. The VRF here is matched by RD, the IP space is not."""
+    for name in ("first", "second"):
+        nb.rows = {}
+        vrf = nb.vrf(name, ACME, id=1)
+        nb.prefix(LAN, vrf=vrf)
+        nb.address("10.232.0.10/24", f"in-{name}", vrf=vrf)
+        await _import(db_session, admin)
+    assert await _hosts(db_session) == {"first": ["in-first"], "second": ["in-second"]}
+    assert await _links(db_session) == {
+        "first": f"first {ACME}",
+        "second": f"first {ACME}",
+        "Global": None,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["MGMT", f"MGMT ({UMBRELLA})"])
+async def test_a_vrf_renamed_here_keeps_its_ip_space(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, which: str
+) -> None:
+    _two_customers(nb)
+    await _import(db_session, admin)
+    before = await _hosts(db_session)
+    await db_session.execute(update(VRF).where(VRF.name == which).values(name="Renamed here"))
+    await db_session.commit()
+
+    done = await _commit(db_session, admin, await _preview(db_session))
+
+    assert done.total_created == 0
+    assert await _hosts(db_session) == before
+
+
+@pytest.mark.asyncio
+async def test_two_vrfs_under_other_names_here_get_two_ip_spaces(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """Both are here by their RDs, so no VRF here is called MGMT, nor is an IP space."""
+    db_session.add_all(
+        VRF(name=name, route_distinguisher=rd)
+        for name, rd in (("acme", ACME), ("umbrella", UMBRELLA))
+    )
+    await db_session.commit()
+    _two_customers(nb)
+
+    await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+    assert await _vrfs(db_session) == {"acme": ACME, "umbrella": UMBRELLA}
+
+
+@pytest.mark.asyncio
+async def test_a_free_vrf_name_does_not_open_the_other_ones_ip_space(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """ACME's VRF was renamed here, its IP space was not. Then Umbrella's comes."""
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    await _import(db_session, admin, filters={"tenant_id": tenants[0]["id"]})
+    await db_session.execute(update(VRF).values(name="ACME, management"))
+    await db_session.commit()
+
+    plan = await _import(db_session, admin, filters={"tenant_id": tenants[1]["id"]})
+
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+    assert plan.warnings[0] == (
+        f"The networks of VRF 'MGMT' (RD {UMBRELLA}) go into the IP space "
+        f"'MGMT ({UMBRELLA})': the name 'MGMT' is another VRF's."
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_ip_space_made_for_the_first_is_not_the_seconds(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """An IP space made by hand carries no link, but it has the first VRF's name."""
+    db_session.add(IPSpace(name="MGMT"))
+    await db_session.commit()
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    for tenant in tenants:
+        await _import(db_session, admin, filters={"tenant_id": tenant["id"]})
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone_here_too", [False, True])
+@pytest.mark.parametrize("rds", [(ACME, UMBRELLA), (None, None)])
+async def test_the_second_does_not_move_in_when_the_first_is_gone(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    admin: User,
+    nb: NetBoxServer,
+    rds: tuple[str | None, str | None],
+    gone_here_too: bool,
+) -> None:
+    """The name is free then, but the second one has a VRF and an IP space already."""
+    first, _ = _two_customers(nb, rds=rds)
+    await _import(db_session, admin)
+    nb.rows["ipam/vrfs"].remove(first)
+    for kind in ("ipam/prefixes", "ipam/ip-addresses"):
+        nb.rows[kind] = [r for r in nb.rows[kind] if r["vrf"]["id"] != first["id"]]
+    if gone_here_too:
+        for model, url in ((IPSpace, "ipam/spaces/{}"), (VRF, "vrfs/{}?force=true")):
+            row = select(model.id).where(model.name == "MGMT")
+            row_id = (await db_session.execute(row)).scalar_one()
+            gone = await client.delete(f"/api/v1/{url.format(row_id)}", headers=bearer(admin))
+            assert gone.status_code == 204, gone.text
+    before = await _hosts(db_session)
+    assert len(before) == 2 - gone_here_too
+
+    plan = await _import(db_session, admin)
+
+    assert plan.warnings == []
+    assert await _hosts(db_session) == before
+    assert len(await _links(db_session)) == 3 - gone_here_too
+
+
+@pytest.mark.asyncio
+async def test_a_rerun_after_an_import_that_joined_them(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """The first keeps what it has, the second gets its own VRF, space and all its hosts.
+
+    What the earlier import left of the second one in the first one's subnet is
+    not told from the first one's hosts, and stays.
+    """
+    acme, _ = _two_customers(nb)
+    rows = nb.rows
+    nb.rows = {
+        "ipam/vrfs": [acme],
+        "ipam/prefixes": rows["ipam/prefixes"][:1],
+        "ipam/ip-addresses": [
+            {**r, "vrf": rows["ipam/ip-addresses"][0]["vrf"]}
+            for r in rows["ipam/ip-addresses"]
+            if r["dns_name"] != "umbrella10.example.com"
+        ],
+    }
+    await _import(db_session, admin)
+    assert await _hosts(db_session) == {"MGMT": [*ACME_HOSTS, "umbrella12", "umbrella13"]}
+
+    nb.rows = rows
+    await _import(db_session, admin)
+
+    assert await _hosts(db_session) == {
+        "MGMT": [*ACME_HOSTS, "umbrella12", "umbrella13"],
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+
+
+# ── A plan that no longer fits ─────────────────────────────────────────── #
+
+
+async def _refused(
+    db: AsyncSession, admin: User, plan: ImportPreview, name: str, **kw: Any
+) -> None:
+    before = await _hosts(db)
+    with pytest.raises(ValueError, match="Preview the import again") as refusal:
+        await commit_import(db, preview=plan, conflict_actions={}, actor=admin, **kw)
+    assert repr(name) in str(refusal.value)
+    assert await _hosts(db) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("single", [False, True])
+async def test_a_plan_made_before_the_other_import_is_refused(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, single: bool
+) -> None:
+    """Two tenants previewed side by side: both plans say MGMT."""
+    into: dict[str, Any] = {}
+    if single:
+        target = IPSpace(name="target")
+        db_session.add(target)
+        await db_session.commit()
+        into = {"space_strategy": "single", "target_space_id": target.id}
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    acme, umbrella = [
+        await _preview(db_session, filters={"tenant_id": t["id"]}, **into) for t in tenants
+    ]
+    await _commit(db_session, admin, acme, **into)
+
+    await _refused(db_session, admin, umbrella, "MGMT", **into)
+
+    await _import(db_session, admin, filters={"tenant_id": tenants[1]["id"]}, **into)
+    assert await _vrfs(db_session) == {"MGMT": ACME, f"MGMT ({UMBRELLA})": UMBRELLA}
+    if not single:
+        assert await _hosts(db_session) == {
+            "MGMT": ACME_HOSTS,
+            f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+        }
+    # The plan that was committed may be committed again: it still fits.
+    assert (await _commit(db_session, admin, acme, **into)).total_created == 0
+
+
+@pytest.mark.asyncio
+async def test_a_plan_from_before_this_release_is_refused(
+    db_session: AsyncSession, admin: User
+) -> None:
+    """One left open in a browser over the upgrade has two spaces of one name."""
+    same = [ImportedVRF(name="MGMT", rd=rd) for rd in (ACME, UMBRELLA)]
+    spaces = [ImportedSpace(name="MGMT", vrf_name="MGMT") for _ in same]
+    await _refused(
+        db_session, admin, ImportPreview(source="netbox", vrfs=same, spaces=spaces), "MGMT"
+    )
+
+    swallowed = ImportPreview(
+        source="netbox",
+        vrfs=[ImportedVRF(name="Global", rd=ACME)],
+        spaces=[
+            ImportedSpace(name="Global", vrf_name="Global"),
+            ImportedSpace(name="Global", is_default=True),
+        ],
+    )
+    await _refused(db_session, admin, swallowed, "Global")
+
+    # Nor when both VRFs are here, and the name could mean either.
+    db_session.add_all(
+        VRF(name=name, route_distinguisher=rd)
+        for name, rd in (("acme", ACME), ("umbrella", UMBRELLA))
+    )
+    await db_session.commit()
+    spaces = [ImportedSpace(name=name, vrf_name="MGMT") for name in ("one", "two")]
+    await _refused(
+        db_session, admin, ImportPreview(source="netbox", vrfs=same, spaces=spaces), "MGMT"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rd", ["65099:1", None])
+async def test_an_ip_space_that_went_to_another_vrf_is_refused(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, rd: str | None
+) -> None:
+    vrf = nb.vrf("cust-a", ACME)
+    nb.prefix(LAN, vrf=vrf)
+    nb.address("10.232.0.10/24", "a10", vrf=vrf)
+    plan = await _preview(db_session)
+    other = VRF(name="another", route_distinguisher=rd)
+    db_session.add(other)
+    await db_session.flush()
+    db_session.add(IPSpace(name="cust-a", vrf_id=other.id))
+    await db_session.commit()
+
+    await _refused(db_session, admin, plan, "cust-a")
+
+    await _import(db_session, admin)
+    assert await _hosts(db_session) == {f"cust-a ({ACME})": ["a10"]}
+
+
+@pytest.mark.asyncio
+async def test_a_plan_made_by_hand_still_goes_through(
+    db_session: AsyncSession, admin: User
+) -> None:
+    """The API takes one with no ids, no VRFs, or a VRF that is here under another name."""
+    db_session.add(VRF(name="here", route_distinguisher=ACME))
+    space = IPSpace(name="target")
+    db_session.add(space)
+    await db_session.commit()
+    plan = ImportPreview(
+        source="netbox",
+        vrfs=[ImportedVRF(name="there", rd=ACME), ImportedVRF(name="new")],
+        spaces=[ImportedSpace(name="there", vrf_name="there"), ImportedSpace(name="loose")],
+        subnets=[ImportedSubnet(network=LAN, space_name="there")],
+        addresses=[ImportedAddress(address="10.232.0.10", space_name="there", hostname="x10")],
+    )
+    await _commit(db_session, admin, plan)
+    assert await _hosts(db_session) == {"there": ["x10"]}
+    assert (await _links(db_session))["there"] == f"here {ACME}"
+
+    bare = ImportPreview(source="netbox", subnets=[ImportedSubnet(network=LAN)])
+    await _commit(db_session, admin, bare, "single", target_space_id=space.id)
+
+
+@pytest.mark.asyncio
+async def test_the_api_refuses_it_with_a_422(
+    db_session: AsyncSession, client: AsyncClient, admin: User, nb: NetBoxServer
+) -> None:
+    headers = bearer(admin)
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    api, plans = "/api/v1/ipam/import/netbox", []
+    for tenant in tenants:
+        body = {"base_url": URL, "token": TOKEN, "filters": {"tenant_id": tenant["id"]}}
+        answer = await client.post(f"{api}/preview", json=body, headers=headers)
+        assert answer.status_code == 200, answer.text
+        plans.append(answer.json())
+
+    codes = [
+        (await client.post(f"{api}/commit", json={"plan": plan}, headers=headers)).status_code
+        for plan in plans
+    ]
+
+    assert codes == [200, 422]
+    assert await _hosts(db_session) == {"MGMT": ACME_HOSTS}
+
+
+@pytest.mark.asyncio
+async def test_the_copilots_card_and_result_say_it_too(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """Its import has no preview page: what a person approves is the card."""
+    _two_customers(nb)
+    for last in range(1, 30):
+        nb.ip_range(f"10.232.0.{last}/24", f"10.232.0.{last}/24")
+    said = (await _preview(db_session)).warnings
+    assert len(said) == 30
+    op = get_operation("commit_netbox_import")
+    assert op is not None
+    args = op.args_model(base_url=URL, token=TOKEN)
+
+    card = (await op.preview(db_session, admin, args)).preview_text
+    done = await op.apply(db_session, admin, args)
+
+    assert card is not None
+    assert card.split("\n") == [
+        "Import 2 subnet(s) / 5 address(es) / 0 block(s) / 2 VRF(s) from netbox",
+        *said[:20],
+        "And 10 more warnings.",
+    ]
+    assert done["warnings"] == said[:20]
+
+
+# ── phpIPAM: the same names, the same commit ───────────────────────────── #
+
+
+class _Phpipam:
+    """Two sections; the first holds both customers, the second one of them."""
+
+    names: tuple[str, str] = ("MGMT", "MGMT")
+    rds: tuple[str, str] = (ACME, UMBRELLA)
+    mask = "24"
+    vrf_of_the_second_section = 2
+
+    def __init__(self, **_kw: Any) -> None:
+        pass
+
+    async def __aenter__(self) -> _Phpipam:
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        return None
+
+    async def get_data(self, _path: str) -> Any:
+        return None
+
+    async def get_list(self, path: str) -> list[dict[str, Any]]:
+        def subnet(row: int, vrf: int) -> dict[str, Any]:
+            lan = {"subnet": "10.232.0.0", "mask": self.mask}
+            return {"id": str(row), **lan, "vrfId": str(vrf)}
+
+        def host(name: str, last: int) -> dict[str, Any]:
+            return {"id": f"9{last}", "ip": f"10.232.0.{last}", "hostname": name, "tag": "2"}
+
+        return {
+            "/sections/": [{"id": "1", "name": "Customers"}, {"id": "2", "name": "Umbrella only"}],
+            "/vrf/": [
+                {"vrfId": str(n), "name": self.names[n - 1], "rd": self.rds[n - 1]} for n in (1, 2)
+            ],
+            "/sections/1/subnets/": [subnet(10, 1), subnet(11, 2)],
+            "/sections/2/subnets/": [subnet(20, self.vrf_of_the_second_section)],
+            "/subnets/10/addresses/": [host("acme10", 10), host("acme11", 11)],
+            "/subnets/11/addresses/": [host("umbrella10", 10), host("umbrella12", 12)],
+            "/subnets/20/addresses/": [host("umbrella20", 20)],
+        }.get(path, [])
+
+
+async def _phpipam_preview(db: AsyncSession) -> ImportPreview:
+    return await preview_phpipam_import(
+        db, base_url="https://ipam.test", app_id="spatium", token="t"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rds", "second"),
+    [((ACME, UMBRELLA), "MGMT (65010:2)"), (("", ""), "MGMT (phpIPAM id 2)")],
+)
+async def test_phpipam_keeps_two_vrfs_of_one_name_apart(
+    db_session: AsyncSession,
+    admin: User,
+    monkeypatch: pytest.MonkeyPatch,
+    rds: tuple[str, str],
+    second: str,
+) -> None:
+    monkeypatch.setattr(ipam_preview, "PhpipamClient", _Phpipam)
+    monkeypatch.setattr(_Phpipam, "rds", rds)
+
+    plan = await _phpipam_preview(db_session)
+    assert plan.warnings[0] == (
+        "phpIPAM has 2 VRFs called 'MGMT'. Each becomes a VRF of its own: "
+        + (f"'MGMT' (RD {ACME})" if rds[0] else "'MGMT' (phpIPAM id 1)")
+        + f", '{second}'."
+    )
+    await _commit(db_session, admin, plan, "per_section")
+
+    assert await _hosts(db_session) == {
+        "Customers / MGMT": ["acme10", "acme11"],
+        f"Customers / {second}": ["umbrella10", "umbrella12"],
+        "Umbrella only": ["umbrella20"],
+    }
+    links = await _links(db_session)
+    assert links["Customers / MGMT"] == f"MGMT {rds[0] or '-'}"
+    assert links[f"Customers / {second}"] == f"{second} {rds[1] or '-'}"
+    assert links["Umbrella only"] == f"{second} {rds[1] or '-'}"
+
+    again = await _phpipam_preview(db_session)
+    assert (await _commit(db_session, admin, again, "per_section")).total_created == 0
+
+    # An IP space is its section's, whatever VRF the section's subnet is in now.
+    monkeypatch.setattr(_Phpipam, "vrf_of_the_second_section", 1)
+    again = await _phpipam_preview(db_session)
+    assert (await _commit(db_session, admin, again, "per_section")).total_created == 0
+    monkeypatch.setattr(_Phpipam, "vrf_of_the_second_section", 2)
+
+    # A VRF renamed here is found by its RD, and does not rename the space.
+    await db_session.execute(update(VRF).where(VRF.name == second).values(name="Renamed here"))
+    await db_session.commit()
+    again = await _phpipam_preview(db_session)
+    assert [s.name for s in again.spaces] == [s.name for s in plan.spaces]
+    if rds[1]:
+        assert (await _commit(db_session, admin, again, "per_section")).total_created == 0
+
+
+@pytest.mark.asyncio
+async def test_phpipam_vrfs_with_one_rd_can_be_imported_again(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """phpIPAM asks no RD to be unique. The two share a VRF here, but no IP space."""
+    monkeypatch.setattr(ipam_preview, "PhpipamClient", _Phpipam)
+    monkeypatch.setattr(_Phpipam, "names", ("RED", "BLUE"))
+    monkeypatch.setattr(_Phpipam, "rds", (ACME, ACME))
+    apart = {
+        "Customers / RED": ["acme10", "acme11"],
+        "Customers / BLUE": ["umbrella10", "umbrella12"],
+        "Umbrella only": ["umbrella20"],
+    }
+    for _ in range(2):
+        done = await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+        assert await _hosts(db_session) == apart
+    assert done.total_created == 0
+
+
+@pytest.mark.asyncio
+async def test_the_copilot_says_it_of_phpipam_too(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ipam_preview, "PhpipamClient", _Phpipam)
+    op = get_operation("commit_phpipam_import")
+    assert op is not None
+    args = op.args_model(base_url="https://ipam.test", app_id="spatium", token="t")
+
+    # Nothing that can be imported: the preview knows why.
+    monkeypatch.setattr(_Phpipam, "mask", "99")
+    said = (await _phpipam_preview(db_session)).warnings
+    assert sum("is unparseable; skipped" in w for w in said) == 3
+    card = await op.preview(db_session, admin, args)
+    assert (card.ok, card.detail.split("\n")) == (
+        False,
+        ["No IPAM rows found to import from phpIPAM", *said],
+    )
+    with pytest.raises(ValueError) as refusal:
+        await op.apply(db_session, admin, args)
+    assert str(refusal.value) == card.detail
+
+    monkeypatch.setattr(_Phpipam, "mask", "24")
+    said = (await _phpipam_preview(db_session)).warnings
+    assert said[0].startswith("phpIPAM has 2 VRFs called 'MGMT'.")
+    card = await op.preview(db_session, admin, args)
+    assert (card.preview_text or "").split("\n")[1:] == said
+    assert (await op.apply(db_session, admin, args))["warnings"] == said

@@ -60,6 +60,12 @@ def _brief(obj: Any) -> dict[str, Any] | None:
     }
 
 
+def _vrf_brief(obj: Any) -> dict[str, Any] | None:
+    """:func:`_brief` of a VRF, with the route distinguisher that is in it too."""
+    brief = _brief(obj)
+    return brief and {**brief, "rd": obj.get("rd")}
+
+
 def _choice(obj: Any) -> str | None:
     """Reduce a NetBox choice ``{value, label}`` field to its ``.value``.
 
@@ -319,7 +325,7 @@ async def fetch_prefixes(
                 "id": r.get("id"),
                 "prefix": r.get("prefix"),
                 "status": _choice(r.get("status")),
-                "vrf": _brief(r.get("vrf")),
+                "vrf": _vrf_brief(r.get("vrf")),
                 "site": _normalize_scope(r),
                 "tenant": _brief(r.get("tenant")),
                 "vlan": _brief(r.get("vlan")),
@@ -387,7 +393,7 @@ async def fetch_ip_addresses(
                 "status": _choice(r.get("status")),
                 "role": _choice(r.get("role")),
                 "dns_name": r.get("dns_name") or "",
-                "vrf": _brief(r.get("vrf")),
+                "vrf": _vrf_brief(r.get("vrf")),
                 "tenant": _brief(r.get("tenant")),
                 "description": r.get("description") or "",
                 "assigned_object": _assigned_object(r.get("assigned_object")),

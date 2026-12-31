@@ -668,6 +668,32 @@ The crux decision is which IP space each prefix / address lands in:
   preview **warns** and the commit **422s** if `target_space_id` is
   missing under this strategy.
 
+**VRFs of one name.** NetBox asks only the route distinguisher (RD) of a
+VRF to be unique, so every tenant may have its own `MGMT`. SpatiumDDI
+tells VRFs and IP spaces apart by name. The oldest of such VRFs (the
+lowest NetBox id) keeps the name. Each of the others gets its RD behind
+it, `MGMT (65010:2)`, or without an RD its id, `MGMT (NetBox id 9)`, for
+the VRF and for its IP space. The same goes for a VRF whose name another
+VRF has here already, for example from the import of another tenant.
+`Global` is the IP space for what is in no VRF, so a VRF of that name
+gets an IP space such as `Global (65010:9)`. The preview says so in its
+warnings, and lists the IP spaces as they will be called.
+
+A second import finds a VRF by its RD, else by its name, and its IP space
+by the name and the link to that VRF. Rename an IP space only after the
+last import, or the next one makes it again. A VRF without an RD here is
+taken for the one of its name; the preview lists those, so that you can
+give one its RD first when it is another VRF. A plan in which a name has
+gone to another VRF since the preview is refused (422): preview again.
+
+With the tenant filter, a VRF that is not the tenant's comes along when a
+prefix or an address of the tenant is in it.
+
+An import with an older release may have joined two VRFs of one name.
+Import again: the second one gets its own VRF, IP space, subnets and
+hosts. Those of its hosts that the older release put into the first
+one's subnet stay there, and have to be deleted by hand.
+
 ### Provenance + idempotent re-run
 
 Every created (or overwritten) row is stamped `import_source="netbox"`
@@ -736,6 +762,8 @@ owner and a MAC that is not a MAC are kept in `custom_fields`
   one VRF (or in a VRF and out of any) is split: the VRF-less subnets
   stay in `<section>`, the others go to `<section> / <vrf>`, which links
   that VRF. Overlapping CIDRs in different VRFs therefore stay apart.
+  Two VRFs of one name are told apart as in the NetBox importer:
+  `<section> / MGMT` and `<section> / MGMT (65010:2)`.
   Nested sections are flattened (the preview says how many).
 - **`single`** — everything into one operator-chosen `target_space_id`.
   Preview warns, and commit refuses with 422, when it is missing.

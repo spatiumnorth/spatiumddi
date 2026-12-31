@@ -19,8 +19,9 @@ in hand lives here, not in the pure mappers:
 * **Space assignment** — ``space_strategy="per_vrf"`` synthesises one
   :class:`ImportedSpace` per VRF (linked via ``vrf_name``) plus one
   ``"Global"`` space for the vrf=null table + aggregates; each prefix /
-  address resolves its ``space_name`` from its VRF. ``space_strategy=
-  "single"`` collapses everything into the operator-chosen
+  address resolves its ``space_name`` from its VRF. Two VRFs may have one
+  name in NetBox, so ``names.py`` gives each a name of its own (#7157).
+  ``space_strategy="single"`` collapses everything into the operator-chosen
   ``target_space_id`` space and the IR carries no ``ImportedSpace`` rows
   (the committer reuses the existing target space).
 * **Block-vs-subnet decision** — :func:`classify_prefixes` runs over the
@@ -40,6 +41,7 @@ dropping it silently.
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import structlog
@@ -79,6 +81,7 @@ from .mapping import (
     map_vlan,
     map_vrf,
 )
+from .names import VRFNames
 
 logger = structlog.get_logger(__name__)
 
@@ -88,14 +91,22 @@ logger = structlog.get_logger(__name__)
 GLOBAL_SPACE_NAME = "Global"
 
 
-def _space_name_for_vrf(vrf_id: Any, vrf_id_to_name: dict[Any, str]) -> str:
-    """Resolve the IPSpace name for a prefix/address by its VRF id.
+async def _vrfs_not_listed(
+    nb: NetBoxClient, raw_vrfs: list[dict[str, Any]], rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The VRFs that ``rows`` are in and ``raw_vrfs`` does not have (#7157).
 
-    ``vrf_id=None`` (the NetBox global table) → the Global space.
+    The tenant filter holds for the VRFs too, but a tenant's prefix may be in a
+    VRF that is not the tenant's. A VRF that this token may not list is taken
+    from the short form that the prefix has of it.
     """
-    if vrf_id is None:
-        return GLOBAL_SPACE_NAME
-    return vrf_id_to_name.get(vrf_id, GLOBAL_SPACE_NAME)
+    listed = {v.get("id") for v in raw_vrfs}
+    missing = {
+        r["vrf"]["id"]: r["vrf"] for r in rows if r.get("vrf") and r["vrf"]["id"] not in listed
+    }
+    if missing:
+        missing.update({v["id"]: v for v in await fetch_vrfs(nb) if v["id"] in missing})
+    return list(missing.values())
 
 
 async def preview_netbox_import(
@@ -145,6 +156,7 @@ async def preview_netbox_import(
     within_include = filters.get("within_include")
 
     warnings: list[str] = []
+    first: list[str] = []  # of the warnings, those on where VRFs end up
 
     async with NetBoxClient(base_url=base_url, token=token, verify_tls=verify_tls) as nb:
         version = await nb.detect_version()
@@ -172,6 +184,7 @@ async def preview_netbox_import(
             status=status_filter,
             family=family_filter,
         )
+        raw_vrfs += await _vrfs_not_listed(nb, raw_vrfs, [*raw_prefixes, *raw_addresses])
         raw_vlans = await fetch_vlans(nb)
 
     # ── Pull-ceiling guard (§3.8) — committer has no per-row cap, so the
@@ -222,25 +235,25 @@ async def preview_netbox_import(
         if s.code:
             site_codes_seen.add(s.code)
 
-    # ── VRFs ────────────────────────────────────────────────────────── #
-    vrfs: list[ImportedVRF] = []
-    vrf_id_to_name: dict[Any, str] = {}
-    for v in raw_vrfs:
-        iv = map_vrf(v)
-        if iv.name:
-            vrfs.append(iv)
-            if iv.netbox_id is not None:
-                vrf_id_to_name[iv.netbox_id] = iv.name
+    # ── VRFs, each under a name of its own (#7157) ───────────────────── #
+    use_per_vrf = space_strategy == "per_vrf"
+    # By id: a row that moves while NetBox pages can be listed twice.
+    found = {iv.netbox_id: iv for iv in map(map_vrf, raw_vrfs) if iv.name}
+    names = await VRFNames.here(db, list(found.values()), source="netbox")
+    if use_per_vrf:
+        await names.name_spaces(db, reserved=GLOBAL_SPACE_NAME)
+    first += names.notes(reserved=GLOBAL_SPACE_NAME if use_per_vrf else None)
+    vrfs: list[ImportedVRF] = [replace(n.vrf, name=n.name) for n in names.all]
+    space_of_vrf: dict[Any, str] = {n.vrf.netbox_id: n.space for n in names.all}
 
     # ── Space strategy ─────────────────────────────────────────────────
     spaces: list[ImportedSpace] = []
-    use_per_vrf = space_strategy == "per_vrf"
     if use_per_vrf:
         # One IPSpace per VRF (linked via vrf_name) + a Global space.
         for iv in vrfs:
             spaces.append(
                 ImportedSpace(
-                    name=iv.name,
+                    name=space_of_vrf[iv.netbox_id],
                     vrf_name=iv.name,
                     is_default=False,
                     customer_name=iv.customer_name,
@@ -276,7 +289,9 @@ async def preview_netbox_import(
             # carry None so nothing in the IR pins a per-VRF space.
             return None
         vrf_id = vrf_brief.get("id") if isinstance(vrf_brief, dict) else None
-        return _space_name_for_vrf(vrf_id, vrf_id_to_name)
+        # ``None`` for a VRF without a name: the commit then says that it has no
+        # space for the row, where Global would take it for one in no VRF.
+        return GLOBAL_SPACE_NAME if vrf_id is None else space_of_vrf.get(vrf_id)
 
     # ── VLANs (synthetic router) — dedupe on vid + name ────────────────
     vlans: list[ImportedVLAN] = []
@@ -398,7 +413,7 @@ async def preview_netbox_import(
         subnets=subnets,
         addresses=addresses,
         conflicts=[],
-        warnings=warnings,
+        warnings=first + warnings,
     )
 
     # ── Conflict detection against the live DB (advisory; the committer
@@ -424,7 +439,7 @@ async def preview_netbox_import(
         subnets=len(subnets),
         addresses=len(addresses),
         conflicts=len(preview.conflicts),
-        warnings=len(warnings),
+        warnings=len(preview.warnings),
     )
 
     return preview

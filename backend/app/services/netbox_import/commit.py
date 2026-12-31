@@ -79,6 +79,7 @@ from app.services.router_naming import pick_unique_router_name
 from app.services.tenancy import find_space_by_name, session_scope
 
 from .canonical import (
+    SOURCE_LABELS,
     ConflictAction,
     EntityConflict,
     ImportedAddress,
@@ -87,6 +88,7 @@ from .canonical import (
     ImportedSubnet,
     ImportPreview,
 )
+from .names import check_names
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -105,13 +107,10 @@ def _src() -> str:
     return _source_var.get()
 
 
-# Operator-facing name of each source, for the synthetic router / wrapper-block
-# descriptions and the router-name collision tag.
-_SOURCE_LABELS: dict[str, str] = {"netbox": "NetBox", "phpipam": "phpIPAM"}
-
-
 def _source_label() -> str:
-    return _SOURCE_LABELS.get(_src(), _src())
+    """The source's name in the synthetic router / wrapper-block descriptions
+    and the router-name collision tag."""
+    return SOURCE_LABELS.get(_src(), _src())
 
 
 # --------------------------------------------------------------------------- #
@@ -1714,7 +1713,7 @@ async def commit_import(
     The plan's ``source`` (``netbox`` / ``phpipam``) is the label stamped on
     every row and audit row; an unknown one is refused before any write.
     """
-    if preview.source not in _SOURCE_LABELS:
+    if preview.source not in SOURCE_LABELS:
         raise ValueError(f"unknown import source {preview.source!r}")
     token = _source_var.set(preview.source)
     try:
@@ -1765,6 +1764,9 @@ async def _commit_import(
         single_space = await db.get(IPSpace, target_space_id)
         if single_space is None or single_space.deleted_at is not None:
             raise ValueError(f"target IP space {target_space_id} does not exist")
+
+    # Preflight: no name in the plan may stand for two VRFs (#7157).
+    await check_names(db, preview, space_strategy=space_strategy)
 
     # Plain values, never the ORM row: a failed entity's savepoint rollback
     # (or any rollback) expires loaded objects, and the next ``_audit`` would
