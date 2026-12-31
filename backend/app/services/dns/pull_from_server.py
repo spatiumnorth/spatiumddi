@@ -23,6 +23,7 @@ a TSIG-signed AXFR (#734), the rest over their own authenticated API.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,8 +38,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake, dns_server_channel
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
+from app.drivers.dns._damaged import damaged_value, garbled, holds_replacement, same_content
 from app.drivers.dns._txt import quote_txt, txt_value
 from app.drivers.dns.base import RecordChange, RecordData, TsigKey
+from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
 from app.services.dns.ingest import learned_record_op, server_ops_touching
 from app.services.dns.record_ops import (
@@ -58,6 +61,7 @@ from app.services.dns.tsig import (
     transfer_fallback_kwargs,
     transfer_needs_tsig,
 )
+from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 from app.services.technitium.rdata import (
     canonical_ip,
     strip_bare_authority_slash,
@@ -85,6 +89,10 @@ class PullResult:
     # still queued to the server read (#2654): mid-change, so neither side
     # is the truth yet. The next sync looks again.
     skipped_in_flight: int = 0
+    # #6168 — rows stored damaged by an earlier version, repaired from the
+    # server or removed because the right row is already there. In preview,
+    # what would be done.
+    repaired_records: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -778,6 +786,146 @@ def _not_importable(primary: Any, db_rows: list[DNSRecord], zone_name: str) -> s
     )
 
 
+@dataclass
+class _Damage:
+    """Rows of a Windows zone stored damaged (see ``_damaged_rows``)."""
+
+    # Rows to rewrite from the server record they are a copy of.
+    repairs: list[tuple[DNSRecord, RecordData]] = field(default_factory=list)
+    # Damaged copies of a value that already has its own row.
+    leftovers: list[tuple[DNSRecord, RecordData]] = field(default_factory=list)
+    # Rows left as they are and not sent: row id -> what to tell the operator.
+    held: dict[uuid.UUID, str] = field(default_factory=dict)
+
+    def row_ids(self) -> set[uuid.UUID]:
+        return {row.id for row, _ in [*self.repairs, *self.leftovers]} | set(self.held)
+
+
+def _damaged_rows(
+    server: Any,
+    rows: list[DNSRecord],
+    on_wire: list[RecordData],
+    zone_name: str,
+    in_flight: Callable[[str, str], bool] | None = None,
+) -> _Damage:
+    """Rows with no counterpart on a Windows server that are a damaged copy of
+    a record it does hold: a TXT cut to its first string (#6166), or non-ASCII
+    text read as U+FFFD or ``?`` (#6168). The rule is in
+    :mod:`app.drivers.dns._damaged`. Nothing is changed here.
+    """
+    plan = _Damage()
+    if getattr(server, "driver", None) != "windows_dns" or not getattr(
+        server, "credentials_encrypted", None
+    ):
+        return plan
+
+    def key(record: RecordData | DNSRecord) -> RecordKey:
+        return _key(record, zone_name, relative_targets=False)
+
+    wire_keys = {key(r) for r in on_wire}
+    claimed = {key(r) for r in rows} & wire_keys
+    candidates = [
+        r
+        for r in rows
+        if r.record_type.upper() in _IMPORTABLE_TYPES
+        and key(r) not in wire_keys
+        and not r.auto_generated
+        and r.ip_address_id is None
+    ]
+    for row in sorted(candidates, key=lambda r: (r.name, r.value, str(r.id))):
+        rtype = row.record_type.upper()
+        name = row.name.lower()
+        found: dict[RecordKey, RecordData] = {}
+        for wire in on_wire:
+            wire_name = wire.name.lower()
+            if wire.record_type.upper() != rtype or key(row)[3:] != key(wire)[3:]:
+                continue
+            if name != wire_name and not garbled(name, wire_name):
+                continue
+            mine, theirs = row.value, wire.value
+            if rtype != "TXT":
+                mine = _normalize_value(rtype, mine, zone_name, relative_targets=False)
+                theirs = _normalize_value(rtype, theirs, zone_name, relative_targets=False)
+            if same_content(rtype, mine, theirs):
+                if name == wire_name:
+                    continue
+            elif not damaged_value(rtype, mine, theirs):
+                continue
+            found[key(wire)] = wire
+        if not found:
+            continue
+        label = f"{row.name} {rtype}"
+        if len(found) > 1:
+            plan.held[row.id] = (
+                f"{label}: stored damaged and matches more than one record on the "
+                "server, so it was left as it is and not sent: correct or delete it"
+            )
+            continue
+        ((wire_key, wire),) = found.items()
+        if in_flight is not None and (in_flight(row.name, rtype) or in_flight(wire.name, rtype)):
+            plan.held[row.id] = (
+                f"{label}: stored damaged, and a change to this name is still queued, "
+                "so it was left as it is and not sent: sync again later"
+            )
+        elif wire_key in claimed:
+            plan.leftovers.append((row, wire))
+        else:
+            plan.repairs.append((row, wire))
+            claimed.add(wire_key)
+    return plan
+
+
+async def _repair_damaged(
+    db: AsyncSession, zone: DNSZone, plan: _Damage, *, apply: bool
+) -> list[dict[str, Any]]:
+    """Carry out ``plan``'s repairs and removals (or only describe them).
+
+    A removed row goes to Trash and no delete is sent: the server never held
+    it as a record of its own. Each change is written to the audit log.
+    """
+    report: list[dict[str, Any]] = []
+    zone_name = zone.name.rstrip(".")
+    for action, pairs in (("repaired", plan.repairs), ("removed", plan.leftovers)):
+        for row, wire in pairs:
+            old = {"name": row.name, "value": row.value}
+            new = {"name": wire.name, "value": wire.value}
+            entry = {
+                "action": action,
+                "name": wire.name,
+                "record_type": row.record_type.upper(),
+                "value": wire.value,
+                "old_name": row.name,
+                "old_value": row.value,
+            }
+            report.append(entry)
+            if not apply:
+                continue
+            row_id, label = str(row.id), f"{row.fqdn} {row.record_type.upper()}"
+            if action == "repaired":
+                row.name = wire.name
+                row.value = wire.value
+                row.fqdn = zone_name if wire.name == "@" else f"{wire.name}.{zone_name}"
+            else:
+                batch = await collect_soft_delete_batch(db, row)
+                await apply_soft_delete(db, batch, None)
+            db.add(
+                AuditLog(
+                    user_display_name="system",
+                    auth_source="system",
+                    action="update" if action == "repaired" else "delete",
+                    resource_type="dns_record",
+                    resource_id=row_id,
+                    resource_display=label,
+                    result="success",
+                    old_value=old,
+                    new_value=new if action == "repaired" else None,
+                )
+            )
+    if apply and report:
+        await db.flush()
+    return report
+
+
 async def pull_zone_from_server(
     db: AsyncSession,
     zone: DNSZone,
@@ -806,6 +954,11 @@ async def pull_zone_from_server(
     db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows}
     on_wire = without_agent_ns_glue(on_wire, primary, zone.name, db_keys)
     on_wire = without_server_apex_ns(on_wire, primary, zone.name, db_keys)
+    in_flight = (await server_ops_touching(db, zone, primary, None)).queued_at
+    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight)
+    db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
+    skip = _not_importable(primary, db_rows, zone.name)
+    repaired = await _repair_damaged(db, zone, damage, apply=apply)
 
     result = _additive_import(
         db,
@@ -815,10 +968,11 @@ async def pull_zone_from_server(
         apply=apply,
         relative_targets=rel,
         importable_types=_syncable_types(driver, _IMPORTABLE_TYPES),
-        not_importable=_not_importable(primary, db_rows, zone.name),
-        in_flight=(await server_ops_touching(db, zone, primary, None)).queued_at,
+        not_importable=skip,
+        in_flight=in_flight,
         ttl_cap=await mirror_ttl_cap(db, zone),
     )
+    result.repaired_records = repaired
     if apply and result.imported:
         await db.flush()
         await _send_imports_to_peers(db, zone, primary, result)
@@ -959,6 +1113,8 @@ async def _additive_push(
     skip_apex_ns: bool = False,
     inline_only: bool = False,
     before_send: Callable[[], Awaitable[None]] | None = None,
+    matched: set[uuid.UUID] | None = None,
+    held: dict[uuid.UUID, str] | None = None,
 ) -> PushResult:
     """For every DB row whose key isn't on the wire, send a create op via
     the driver. Errors are collected, not raised, so one bad record
@@ -979,6 +1135,7 @@ async def _additive_push(
 
     pushed_records: list[dict[str, Any]] = []
     push_errors: list[str] = []
+    held = held or {}
 
     # Build the candidate list — DB rows whose (name, type, value) isn't
     # already on the wire. Keeping this as a list (not a generator) so we
@@ -995,8 +1152,23 @@ async def _additive_push(
         # ``sync_zone_with_server``.
         if skip_apex_ns and is_apex_ns(row, zone.name):
             continue
-        if _key(row, zone.name, relative_targets=rel) in on_wire_keys:
+        if row.id in (matched or ()) or _key(row, zone.name, relative_targets=rel) in on_wire_keys:
             already_matched += 1
+            continue
+        reason = held.get(row.id)
+        if (
+            reason is None
+            and primary.driver == "windows_dns"
+            and holds_replacement(row.name, row.value)
+        ):
+            # #6168 — never sent: it is not what was ever on a server.
+            reason = (
+                f"{row.name} {rtype}: holds a character that could not be read (U+FFFD), "
+                "so it was not sent: retype or delete it"
+            )
+        if reason is not None:
+            if len(push_errors) < 10:
+                push_errors.append(reason)
             continue
         candidate_rows.append(row)
 
@@ -1189,8 +1361,21 @@ async def restore_zone_records_to_server(
                 server=str(server.id),
                 error=str(exc) or type(exc).__name__,
             )
+    damage = _damaged_rows(server, rows, on_wire, zone.name)
+    held = {
+        row.id: f"{row.name} {row.record_type}: stored damaged, so it was not sent"
+        for row, _ in [*damage.repairs, *damage.leftovers]
+    }
     return await _additive_push(
-        db, server, driver, zone, on_wire, rows, apply=True, inline_only=inline_only
+        db,
+        server,
+        driver,
+        zone,
+        on_wire,
+        rows,
+        apply=True,
+        inline_only=inline_only,
+        held={**held, **damage.held},
     )
 
 
@@ -1297,6 +1482,15 @@ async def sync_zone_with_server(
     on_wire = without_agent_ns_glue(on_wire, primary, zone.name, db_keys)
     on_wire = without_server_apex_ns(on_wire, primary, zone.name, db_keys)
 
+    in_flight = (await server_ops_touching(db, zone, primary, None)).queued_at
+    # #6168 — before the import, so a damaged row is repaired instead of
+    # being imported beside itself and then sent back to the server.
+    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight)
+    db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
+    skip = _not_importable(primary, db_rows, zone.name)
+    repaired_ids = {row.id for row, _ in damage.repairs}
+    removed_ids = {row.id for row, _ in damage.leftovers}
+    repaired = await _repair_damaged(db, zone, damage, apply=apply)
     pull_result = _additive_import(
         db,
         zone,
@@ -1305,10 +1499,11 @@ async def sync_zone_with_server(
         apply=apply,
         relative_targets=rel,
         importable_types=_syncable_types(driver, _IMPORTABLE_TYPES),
-        not_importable=_not_importable(primary, db_rows, zone.name),
-        in_flight=(await server_ops_touching(db, zone, primary, None)).queued_at,
+        not_importable=skip,
+        in_flight=in_flight,
         ttl_cap=await mirror_ttl_cap(db, zone),
     )
+    pull_result.repaired_records = repaired
     if apply and pull_result.imported:
         await db.flush()
         await _send_imports_to_peers(db, zone, primary, pull_result)
@@ -1319,10 +1514,12 @@ async def sync_zone_with_server(
         driver,
         zone,
         on_wire,
-        db_rows,
+        [r for r in db_rows if r.id not in removed_ids],
         apply=apply,
         skip_apex_ns=not read_sees_apex_ns,
         before_send=before_send,
+        matched=repaired_ids,
+        held=damage.held,
     )
 
     logger.info(

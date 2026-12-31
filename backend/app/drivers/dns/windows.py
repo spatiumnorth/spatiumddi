@@ -52,6 +52,7 @@ from app.drivers._winrm import (
     run_ps as _winrm_run_ps,
 )
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
+from app.drivers.dns._damaged import holds_replacement, reconcile, suspect
 from app.drivers.dns._windows_rrset import (
     ENCODED_TYPES,
     add_statement,
@@ -469,6 +470,14 @@ class WindowsDNSDriver(DNSDriver):
         """Record create/update/delete via ``*-DnsServerResourceRecord``."""
         creds = _load_credentials(server)
         sent = _qualified(change)
+        if not _needs_blocks(sent) and suspect(sent):
+            try:
+                checked = await self._reconcile_with_server(server, creds, sent)
+            except ValueError as exc:
+                raise RuntimeError(f"windows_dns: {exc}") from exc
+            if checked is None:
+                return
+            sent = checked
         if _needs_blocks(sent):
             (result,) = await self._apply_blocks_winrm(server, creds, [sent])
             if not result.ok:
@@ -484,6 +493,25 @@ class WindowsDNSDriver(DNSDriver):
             name=change.record.name,
             type=change.record.record_type,
         )
+
+    async def _reconcile_with_server(
+        self, server: Any, creds: dict[str, Any], change: RecordChange
+    ) -> RecordChange | None:
+        """``change`` checked against what the server holds (:mod:`._damaged`).
+
+        Used for the types the cmdlets write, when the change holds text that
+        may be damaged; the encoded types are checked against the read their
+        write already makes.
+        """
+        zone = (change.zone_name or "").rstrip(".")
+        name, rtype = _rel_name(change), change.record.record_type.upper()
+        raw = await asyncio.to_thread(_run_ps, server, creds, _ps_list_records(zone, [name]))
+        current = [
+            r
+            for r in _parse_records(raw)
+            if r.name.lower() == name.lower() and r.record_type == rtype
+        ]
+        return reconcile(change, current)
 
     async def _apply_blocks_winrm(
         self, server: Any, creds: dict[str, Any], changes: list[RecordChange]
@@ -535,7 +563,9 @@ class WindowsDNSDriver(DNSDriver):
                     )
                 new = old
                 for i in ids:
-                    new = _desired_after(changes[i], new)
+                    safe = reconcile(changes[i], old)
+                    if safe is not None:
+                        new = _desired_after(safe, new)
                 ttl = _change_ttl(changes[ids[-1]])
                 before = sorted(
                     add_statement(zone, name, r, r.ttl if r.ttl is not None else ttl) for r in old
@@ -551,6 +581,7 @@ class WindowsDNSDriver(DNSDriver):
             members = _rrset_members_or_self(change)
             keep = [m.value for m in members] if members is not None else []
             add = keep if members is not None or change.op == "delete" else [change.record.value]
+            add = [v for v in add if not holds_replacement(v)]
             drop = change.record.value if change.op == "delete" else None
             zone = (change.zone_name or "").rstrip(".")
             blocks.append(apex_ns_block(len(blocks), zone, keep, add, drop, _change_ttl(change)))
@@ -644,6 +675,20 @@ class WindowsDNSDriver(DNSDriver):
         # WinRM dispatch — chunked into single-script round trips.
         if winrm_eligible:
             creds = _load_credentials(server)
+            checked: list[tuple[int, RecordChange]] = []
+            for idx, change in winrm_eligible:
+                if suspect(change):
+                    try:
+                        safe = await self._reconcile_with_server(server, creds, change)
+                    except ValueError as exc:
+                        results[idx] = RecordChangeResult(ok=False, change=change, error=str(exc))
+                        continue
+                    if safe is None:
+                        results[idx] = RecordChangeResult(ok=True, change=change)
+                        continue
+                    change = safe
+                checked.append((idx, change))
+            winrm_eligible = checked
             chunks = _pack_record_chunks(winrm_eligible)
             total_chunks = len(chunks)
             for chunk_index, chunk in enumerate(chunks):
