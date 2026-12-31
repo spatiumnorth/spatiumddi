@@ -494,6 +494,17 @@ def _opnsense_take(
     return take
 
 
+async def _opnsense_has(client: OPNsenseClient, alias: str) -> bool:
+    """Whether the firewall has an alias of that name. One that does not know the question
+    counts as having it: blocks have to go on, and an entry stays the administrator's."""
+    try:
+        return await client.alias_exists(alias)
+    except OPNsenseClientError as exc:
+        if exc.status_code != 404:
+            raise
+        return True
+
+
 async def _opnsense_renamed(
     client: OPNsenseClient,
     here: str,
@@ -510,7 +521,7 @@ async def _opnsense_renamed(
         before = _elsewhere(push, here)
         for alias in before:
             if alias not in there:
-                there[alias] = await client.alias_exists(alias)
+                there[alias] = await _opnsense_has(client, alias)
         left = [alias for alias in before if there[alias]]
         if left != before:
             push.places = [*left, here]

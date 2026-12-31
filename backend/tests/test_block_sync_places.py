@@ -821,6 +821,51 @@ async def test_a_firewall_that_cannot_be_asked_for_an_alias_gets_its_blocks(
 
 
 @OPNSENSE
+@pytest.mark.parametrize("whose", ["the administrator's", "ours"])
+async def test_a_firewall_that_cannot_be_asked_for_the_old_alias_gets_its_blocks(
+    target: _Target, whose: str
+) -> None:
+    """The address is in the new alias already: it was there before, or the old alias does
+    not give it back. So every pass asks whether the old one is still there."""
+    target.device.refuses = {f"find {alias}": "HTTP 404" for alias in ("trial", "blocked")}
+    block = await target.block()
+    if whose == "ours":
+        target.device.refuses["trial"] = "it said no"
+    else:
+        target.device.held["blocked"].add(IP)
+    await target.arm("blocked")
+    await target.settle()
+    other = await target.block("192.0.2.69")
+    assert target.device.where("192.0.2.69") == ["blocked"]
+    assert await target.says(other) == [("pushed", None)]
+
+    target.device.refuses.pop("trial", None)
+    await target.settle()
+    assert target.device.where(IP) == ["blocked"]
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(IP) == ([] if whose == "ours" else ["blocked"])
+    assert await target.says(block) == []
+    assert (await target.row()).last_block_sync_error is None
+
+
+@OPNSENSE
+async def test_a_firewall_that_cannot_be_asked_for_the_old_alias_takes_a_disarm(
+    target: _Target,
+) -> None:
+    """The same save sets another alias, and that one has an entry of the administrator."""
+    target.device.refuses = {f"find {alias}": "HTTP 404" for alias in ("trial", "blocked")}
+    blocks = {ip: await target.block(ip) for ip in (IP, "192.0.2.69")}
+    target.device.held["blocked"].add(IP)
+    await target.disarm("blocked")
+    await target.work()
+    assert target.device.where(IP) == ["blocked"]
+    assert target.device.where("192.0.2.69") == []
+    assert [await target.says(block) for block in blocks.values()] == [[], []]
+    assert (await target.row()).last_block_sync_error is None
+
+
+@OPNSENSE
 async def test_an_empty_alias_that_the_firewall_cannot_say_a_word_on_is_left_alone(
     target: _Target,
 ) -> None:
