@@ -1,4 +1,4 @@
-"""What is sent to the model of a chat that is stored (#7003).
+"""What is sent to the model of a chat that is stored (#7003, #7004).
 
 The model is a stand-in that reads the order of the messages as the vendors
 do, and refuses what they refuse.
@@ -7,10 +7,11 @@ do, and refuses what they refuse.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.llm.base import ChatChunk, ChatMessage, ChatRequest, ToolCall
@@ -23,7 +24,9 @@ _TOOL = "list_ip_spaces"
 
 
 def _refusal(messages: Sequence[ChatMessage]) -> str | None:
-    """OpenAI's words. Anthropic refuses the same two."""
+    """OpenAI's words. Anthropic refuses the same two, and an empty answer too."""
+    if any(m.role == "assistant" and not (m.content or m.tool_calls) for m in messages):
+        return "all messages must have non-empty content"
     waiting: list[str] = []
     for m in messages:
         if m.role == "tool":
@@ -193,3 +196,168 @@ async def test_a_short_chat_is_sent_whole(
 
     assert len(history) == 1 + 9 * 4 + 2 == MAX_HISTORY_MESSAGES - 1
     assert history[1].content == "question 0"
+
+
+async def _stop_after(
+    chat: tuple[ChatOrchestrator, AIChatSession], question: str, kind: str, count: int
+) -> None:
+    """Hang up when the ``count``-th event of this ``kind`` has arrived."""
+    orchestrator, session = chat
+    events = orchestrator.stream_turn(session=session, user_text=question)
+    async for event in events:
+        count -= event.kind == kind
+        if count == 0:
+            break
+    await events.aclose()  # type: ignore[attr-defined]
+    await orchestrator.db.rollback()  # the request is over, and its session with it
+    await orchestrator.db.refresh(session)  # the next request reads the chat anew
+
+
+async def _stored(chat: tuple[ChatOrchestrator, AIChatSession]) -> list[tuple[str, str]]:
+    orchestrator, session = chat
+    rows = await orchestrator.db.execute(
+        select(AIChatMessage.role, AIChatMessage.content)
+        .where(AIChatMessage.session_id == session.id)
+        .order_by(AIChatMessage.created_at)
+    )
+    return [(role, content) for role, content in rows]
+
+
+@pytest.mark.parametrize(
+    ("kind", "count", "kept"),
+    [
+        pytest.param("tool_call", 1, 0, id="before-the-first-result"),
+        pytest.param("tool_result", 1, 1, id="after-the-first-result"),
+        pytest.param("tool_call", 3, 2, id="before-the-last-result"),
+        pytest.param("tool_result", 3, 3, id="after-the-last-result"),
+    ],
+)
+async def test_a_chat_goes_on_after_stop(
+    chat: tuple[ChatOrchestrator, AIChatSession],
+    model: _Model,
+    kind: str,
+    count: int,
+    kept: int,
+) -> None:
+    model.calls = 3
+    await _stop_after(chat, "overview", kind, count)
+    # What the page had shown is stored, and no more than that.
+    stored = await _stored(chat)
+    assert [role for role, _ in stored] == ["system", "user", "assistant", *["tool"] * kept]
+
+    for question in ("and now?", "once more"):
+        assert await _ask(chat, question) == f"Answer to {question}"
+
+    # The model sees the results there are, and is told of the others.
+    results = [m.content for m in model.sent if m.role == "tool"][:3]
+    told = ["no result" in r and "Call the tool again" in r for r in results]
+    assert told == [False] * kept + [True] * (3 - kept)
+    # That is said to the model only. The chat stays as it was.
+    assert (await _stored(chat))[: 3 + kept] == stored
+
+
+def _calls(*ids: str, text: str = "") -> AIChatMessage:
+    asked = [{"id": i, "name": _TOOL, "arguments": "{}"} for i in ids]
+    return AIChatMessage(role="assistant", content=text, tool_calls=asked)
+
+
+def _result(call: str, text: str) -> AIChatMessage:
+    return AIChatMessage(role="tool", content=text, name=_TOOL, tool_call_id=call)
+
+
+def _says(role: str, text: str) -> AIChatMessage:
+    return AIChatMessage(role=role, content=text)
+
+
+_NONE = "no result"
+
+
+@pytest.mark.parametrize(
+    ("rows", "sent"),
+    [
+        pytest.param(
+            lambda: [_says("user", "a"), _calls("1", "2"), _says("user", "b")],
+            ["a", "1 2", _NONE, _NONE, "b"],
+            id="stopped-before-the-first-result",
+        ),
+        pytest.param(
+            lambda: [_says("user", "a"), _calls("1", "2"), _result("2", "r2"), _says("user", "b")],
+            ["a", "1 2", _NONE, "r2", "b"],
+            id="one-of-two-results",
+        ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _calls("1"),
+                _says("user", "b"),
+                _calls("2"),
+                _result("1", "r1"),
+                _says("assistant", "A"),
+                _result("2", "r2"),
+                _says("assistant", "B"),
+            ],
+            ["a", "1", "r1", "b", "2", "r2", "A", "B"],
+            id="two-tabs-in-one-chat",
+        ),
+        pytest.param(
+            lambda: [_says("user", "a"), _result("9", "r9"), _says("assistant", "A")],
+            ["a", "A"],
+            id="a-result-without-a-call",
+        ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _calls("same"),
+                _says("user", "b"),
+                _calls("same", "same"),
+                _result("same", "first"),
+                _result("same", "second"),
+            ],
+            ["a", "same", _NONE, "b", "same same", "first", "second"],
+            id="a-server-that-gives-every-call-the-same-id",
+        ),
+        pytest.param(
+            lambda: [_says("user", "a"), _says("assistant", " \n"), _says("user", "b")],
+            ["a", "b"],
+            id="an-empty-answer",
+        ),
+    ],
+)
+async def test_a_broken_chat_is_sent_in_order(
+    chat: tuple[ChatOrchestrator, AIChatSession],
+    rows: Callable[[], list[AIChatMessage]],
+    sent: list[str],
+) -> None:
+    await _store(chat, rows())
+    stored = await _stored(chat)
+    orchestrator, session = chat
+
+    history = await orchestrator._load_history(session)
+
+    assert _refusal(history) is None
+    said = [m.content or " ".join(tc.id for tc in m.tool_calls) for m in history[1:]]
+    assert [_NONE if _NONE in s else s for s in said] == sent
+    assert await _stored(chat) == stored
+
+
+async def test_a_chat_in_order_is_sent_as_it_is_stored(
+    chat: tuple[ChatOrchestrator, AIChatSession],
+) -> None:
+    rows = [
+        _says("user", "a"),
+        _calls("1", "2", text="Let me look."),
+        _result("1", "r1"),
+        _result("2", "r2"),
+        _calls("3"),
+        _result("3", "r3"),
+        _says("assistant", "A"),
+    ]
+    await _store(chat, rows)
+    orchestrator, session = chat
+
+    history = await orchestrator._load_history(session)
+
+    assert [(m.role, m.content, m.tool_call_id) for m in history[1:]] == [
+        (r.role, r.content, r.tool_call_id) for r in rows
+    ]
+    assert [len(m.tool_calls) for m in history[1:]] == [0, 2, 0, 0, 1, 0, 0]

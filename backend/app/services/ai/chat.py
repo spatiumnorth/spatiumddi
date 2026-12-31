@@ -652,6 +652,55 @@ async def build_system_prompt(
     return _resolve_static_prompt(provider) + dynamic
 
 
+# ── History ───────────────────────────────────────────────────────────
+
+
+# What the model is told of a call that has no stored result.
+_NO_RESULT = json.dumps(
+    {
+        "error": "no result: the chat went on before this call was finished",
+        "hint": "Call the tool again if its result is still needed.",
+    }
+)
+
+
+def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
+    """The stored messages as every vendor takes them (#7004): behind a
+    message with tool calls comes one result for each call, before anything
+    else.
+
+    What is stored can differ. Stop, or a lost connection, leaves calls
+    without a result, and two tabs in one chat put the messages of one turn
+    between those of the other. A single such place gets every later question
+    refused, so it is mended here, for the chats that have one already too.
+    """
+    out: list[ChatMessage] = []
+    # For each message with calls, the places in ``out`` that still wait.
+    waiting: list[list[int]] = []
+    for m in msgs:
+        if m.role == "tool":
+            # The latest message that waits for this id: a server that gives
+            # its calls no id gets the name of the tool, again and again. A
+            # result that nothing waits for is left out.
+            for places in reversed(waiting):
+                place = next((p for p in places if out[p].tool_call_id == m.tool_call_id), None)
+                if place is not None:
+                    out[place] = m
+                    places.remove(place)
+                    break
+            continue
+        if m.role == "assistant" and not m.tool_calls and not m.content.strip():
+            continue  # says nothing, and Anthropic refuses it
+        out.append(m)
+        if m.tool_calls:
+            waiting.append(list(range(len(out), len(out) + len(m.tool_calls))))
+            out += [
+                ChatMessage(role="tool", content=_NO_RESULT, name=tc.name, tool_call_id=tc.id)
+                for tc in m.tool_calls
+            ]
+    return out
+
+
 # ── Orchestrator ──────────────────────────────────────────────────────
 
 
@@ -758,6 +807,7 @@ class ChatOrchestrator:
                     tool_calls=tool_calls,
                 )
             )
+        msgs = _in_order(msgs)
         # Hard cap — drop the oldest questions if too long. The vendors
         # refuse the result of a tool without the call that asked for it,
         # so go back from the cut to the question it falls into (#7003).
@@ -1201,6 +1251,9 @@ class ChatOrchestrator:
                         name=tc.name,
                     )
                 )
+                # Kept before it is shown: Stop between two calls would
+                # throw it away with the request (#7004).
+                await self.db.commit()
                 yield StreamEvent(
                     "tool_result",
                     {
