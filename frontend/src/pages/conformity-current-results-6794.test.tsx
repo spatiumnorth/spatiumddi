@@ -56,6 +56,7 @@ const row = (
 });
 
 let answer: ConformityResultPage;
+let offLastRun: string | null;
 const listResults = vi.fn();
 const updatePolicy = vi.fn(async () => policy("on", false));
 
@@ -69,7 +70,10 @@ vi.mock("@/lib/api", async () => {
     },
     conformityApi: {
       ...actual.conformityApi,
-      listPolicies: async () => [policy("on", true), policy("off", false)],
+      listPolicies: async () => [
+        policy("on", true),
+        { ...policy("off", false), last_evaluated_at: offLastRun },
+      ],
       summary: async () => ({
         overall_pass: 1,
         overall_warn: 0,
@@ -109,6 +113,7 @@ const choose = (from: HTMLElement, value: string) =>
 
 beforeEach(() => {
   answer = { items: [row(1)], total: 1 };
+  offLastRun = "2026-12-30T00:00:00Z";
   listResults.mockReset().mockImplementation(async () => answer);
 });
 afterEach(cleanup);
@@ -138,6 +143,17 @@ describe("Conformity, Latest results", () => {
     );
     choose(screen.getByLabelText("Evaluations to list"), "every");
     await says(plain);
+  });
+
+  it("does not send anybody there when no disabled policy ever ran", async () => {
+    // Every new installation: all built-in policies are off and never ran.
+    answer = { items: [], total: 0 };
+    offLastRun = null;
+    show(<ConformityPage />);
+    await screen.findByRole("option", { name: "HIPAA · Policy off" });
+    expect((await screen.findByText(/^No results match/)).textContent).toBe(
+      "No results match the current filter. Re-evaluate a policy or relax the filter.",
+    );
   });
 
   it("asks for what holds now, and says so", async () => {
@@ -287,6 +303,12 @@ describe("Dashboard, Conformity", () => {
   it("says that nothing fails once it is put right", async () => {
     answer = { items: [], total: 0 };
     show(<ConformityPanel />);
-    expect(await screen.findByText(/Nothing currently failing/)).toBeTruthy();
+    // Not "every evaluated resource is in policy": the numbers above it can
+    // count warnings, and what no check could judge (#6796).
+    expect(
+      (await screen.findByText(/Nothing currently failing/)).textContent,
+    ).toBe(
+      "Nothing currently failing. Either no policies are enabled, or nothing that was judged failed.",
+    );
   });
 });

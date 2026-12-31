@@ -439,7 +439,7 @@ export function ConformityPage() {
             somePolicyOff={
               !everyEvaluation &&
               !policyFilter &&
-              policies.some((p) => !p.enabled)
+              policies.some((p) => !p.enabled && p.last_evaluated_at !== null)
             }
           />
         </section>
@@ -665,7 +665,7 @@ function ResultsList({
   policies: ConformityPolicy[];
   /** The latest results are asked of a policy that is off: it has none. */
   offPolicyChosen: boolean;
-  /** They are asked of all policies, and one is off: it has none of its own. */
+  /** All policies are asked for, and one that is off has been evaluated. */
   somePolicyOff: boolean;
 }) {
   const policyById = useMemo(

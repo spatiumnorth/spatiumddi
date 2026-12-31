@@ -89,7 +89,8 @@ control plane is doing without standing up a separate Prometheus
   judged: pass, warn and fail. "Not applicable" is no part of it, and
   where nothing was judged a dash stands in its place (#6796). The
   number of "not applicable" results stands beside the rate. A check that
-  broke is counted there too, so a high number is worth a look.
+  broke is counted there too: choose "Not applicable" in the list of
+  results, and its row says "check raised ...".
 - **Copilot Usage** — Operator Copilot token / cost observability.
 
 Backend at `app/api/v1/admin/postgres.py` (5 endpoints) +

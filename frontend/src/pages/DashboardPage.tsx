@@ -5295,8 +5295,8 @@ export function ConformityPanel() {
         ) : failing.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-muted-foreground">
             <Check className="mx-auto mb-2 h-4 w-4 text-emerald-500" />
-            Nothing currently failing. Either no policies are enabled, or every
-            evaluated resource is in policy.
+            Nothing currently failing. Either no policies are enabled, or
+            nothing that was judged failed.
           </div>
         ) : (
           <ul className="divide-y max-h-96 overflow-auto">
