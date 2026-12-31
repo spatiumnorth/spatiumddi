@@ -512,7 +512,7 @@ An "exclude secrets" diagnostic archive blanks the leftover column along with th
 
 An "exclude secrets" archive removes every secret, not only the credentials an operator types in: the appliance CA private key, the k3s join tokens and the cluster kubeconfig, persistent pairing-code reveals, the ACME account key, and the stored digests of credentials (local password hashes, API-token, session, pairing-code and agent-token digests). Its `secrets.enc` carries no `SECRET_KEY` or `CREDENTIAL_ENCRYPTION_KEY`, only the archive metadata the passphrase check needs. Restoring one succeeds and leaves an install that regenerates what it can:
 
-- **Local sign-in.** Every local password is cleared, so sign in through an external provider or reset a password with the recipe in [Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password). API tokens and sessions no longer match anything; issue new tokens.
+- **Local sign-in.** Every local password is cleared, so sign in through an external provider or reset a password with the recipe in [Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password). API tokens and sessions no longer match anything. **Administration → API Tokens** lists the old tokens as **Cleared by a restore** (#6782). None of them can be re-enabled, so create new ones.
 - **Appliances.** The appliance CA is regenerated on the next approval, so appliances approved against the old one must be re-keyed. The supervisor re-reports the kubeconfig and the join token on its next heartbeat. Pairing codes cannot be claimed or revealed; create new ones.
 - **Agents** are refused on their next request and re-bootstrap from their pre-shared key.
 - **ACME.** The next certificate order mints a new account key and registers it with the CA.

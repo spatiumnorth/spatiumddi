@@ -48,6 +48,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core.security import SCRUBBED_DIGEST_PREFIX
 from app.services.backup import ownership
 from app.services.backup.crypto import encrypt_secrets, hint_reveals_passphrase
 from app.services.backup.sections import (
@@ -571,7 +572,7 @@ def _scrub_dump_lines(
                 if parts[i] != r"\N":
                     # Never a hex digest or a bcrypt hash, so no credential
                     # matches it; random so UNIQUE columns stay unique.
-                    parts[i] = f"scrubbed-{secrets.token_hex(16)}"
+                    parts[i] = f"{SCRUBBED_DIGEST_PREFIX}{secrets.token_hex(16)}"
             for idx, spec in jsonb_cols:
                 raw = parts[idx]
                 if raw in (r"\N", ""):

@@ -219,6 +219,50 @@ describe("API token of a disabled owner (#3431)", () => {
   });
 });
 
+describe("API token that a restore cleared (#6782)", () => {
+  async function showCleared() {
+    myPermissions.mockResolvedValue({ is_superadmin: true, grants: [] });
+    list.mockResolvedValue([
+      {
+        ...token("t-gone", "gone-token", false),
+        cleared_by_restore: true,
+        status: "revoked",
+        blocked_reason: "A restore cleared this token. Create a new token.",
+      },
+      token("t-dead", "dead-token", false),
+    ]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ApiTokensPage />
+      </QueryClientProvider>,
+    );
+    const row = (await screen.findByText("gone-token")).closest("tr");
+    return within(row as HTMLElement);
+  }
+
+  it("is told apart from one that a person revoked", async () => {
+    const row = await showCleared();
+    expect(row.getByText("Cleared by a restore").title).toMatch(
+      /Create a new token/,
+    );
+    expect(row.queryByText(/Active|Revoked/)).toBeNull();
+    const other = within(
+      screen.getByText("dead-token").closest("tr") as HTMLElement,
+    );
+    expect(other.getByText("Revoked")).toBeTruthy();
+  });
+
+  it("disables Re-enable and says what to do instead", async () => {
+    const row = await showCleared();
+    expect(row.queryByTitle("Re-enable")).toBeNull();
+    const button = row.getByTitle(/Create a new token instead/);
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
 describe("New token dialog focus (#3483)", () => {
   it("returns focus to New Token after Enter creates the token and the reveal closes", async () => {
     await show(true);

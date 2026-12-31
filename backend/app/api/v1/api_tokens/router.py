@@ -26,6 +26,8 @@ we can add them later without a migration.
 - Re-enabling an inactive token is superadmin-only and needs the
   operator step-up; so does widening a token's scopes. Renaming,
   narrowing scopes and revoking need neither.
+- A token that came back with an "Exclude secrets" archive is revoked
+  and says so (``cleared_by_restore``); it cannot be re-enabled (#6782).
 """
 
 from __future__ import annotations
@@ -138,6 +140,9 @@ class ApiTokenResponse(BaseModel):
     # True when the owner must change their password: auth refuses every call
     # with the token (403) until they do (#3784).
     owner_password_change_required: bool | None = None
+    # True when a restore of an "Exclude secrets" archive cleared the token
+    # (#6782): it is refused (401) and cannot be re-enabled.
+    cleared_by_restore: bool = False
     # The EFFECTIVE state — what the token will actually do at auth, derived
     # at serialisation (no column). "active" | "revoked" | "expired" |
     # "owner_disabled" | "password_change_required"; ``blocked_reason`` is
@@ -167,10 +172,18 @@ _BLOCKED_REASONS = {
         "refused (403) until they do."
     ),
 }
+_CLEARED_BY_RESTORE = (
+    "A restore of an Exclude secrets archive cleared this token. Create a new token."
+)
 
 
 def apply_effective_status(row: ApiTokenResponse) -> ApiTokenResponse:
     """Fill ``status`` / ``blocked_reason`` in the order auth refuses them."""
+    if row.cleared_by_restore:
+        # An install that restored it before #6782 still stores it as active.
+        row.is_active = False
+        row.status, row.blocked_reason = "revoked", _CLEARED_BY_RESTORE
+        return row
     exp = row.expires_at
     if exp is not None and exp.tzinfo is None:
         exp = exp.replace(tzinfo=UTC)
@@ -608,6 +621,16 @@ async def update_token(
             detail=(
                 "This API token has expired, so re-enabling it would not let it "
                 "authenticate. Create a new token instead."
+            ),
+        )
+    # The same for one that a restore cleared: no token matches it (#6782).
+    if reenables and token.cleared_by_restore:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "A restore of an Exclude secrets archive cleared this API token, so "
+                "re-enabling it would not let it authenticate. Create a new token "
+                "instead."
             ),
         )
     # A disabled owner's tokens are refused at auth (403) whatever is_active

@@ -337,8 +337,8 @@ def _restore_note(outcome: Any) -> str:
             "credentials: every local password and API token is cleared, so no local "
             "user can sign in until a password is reset by hand (Resetting the admin "
             "password in docs/TROUBLESHOOTING.md; on an appliance or Helm install run "
-            "it inside the api container or pod). Then enter the credentials of "
-            "integrations and auth providers again."
+            "it inside the api container or pod). Then create new API tokens, and "
+            "enter the credentials of integrations and auth providers again."
         )
     elif rewrap is None or rewrap.same_install:
         note = (

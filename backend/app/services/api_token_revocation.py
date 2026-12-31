@@ -15,14 +15,19 @@ from datetime import UTC, datetime
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import SCRUBBED_DIGEST_PREFIX
 from app.models.audit import AuditLog
 from app.models.auth import APIToken, User
 
 
 def _live_filter(now: datetime) -> list:
-    """Active and not past ``expires_at`` — the tokens that still authenticate."""
+    """Active and not past ``expires_at`` — the tokens that still authenticate.
+
+    One that a restore cleared does not, and an install that restored it before
+    #6782 still has it as active."""
     return [
         APIToken.is_active.is_(True),
+        ~APIToken.token_hash.startswith(SCRUBBED_DIGEST_PREFIX),
         or_(APIToken.expires_at.is_(None), APIToken.expires_at > now),
     ]
 

@@ -12582,6 +12582,9 @@ export interface ApiToken {
    *  its own flag says (#3431). Set by the list endpoint. */
   owner_is_active?: boolean | null;
   owner_password_change_required?: boolean | null;
+  /** True when a restore of an "Exclude secrets" archive cleared the token:
+   *  it is refused and cannot be re-enabled (#6782). Older servers omit it. */
+  cleared_by_restore?: boolean;
   /** Effective state at auth (#3784); older servers omit it. */
   status?:
     | "active"

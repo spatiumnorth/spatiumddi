@@ -224,3 +224,10 @@ def hash_refresh_token(raw: str) -> str:
 
 def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# How a value starts that an "Exclude secrets" archive holds in place of a
+# stored digest (``SCRUB_CREDENTIAL_DIGEST_COLUMNS`` in
+# :mod:`app.services.backup.rewrap`). No digest starts like this, so nothing
+# hashes to it: a token or code with one is over.
+SCRUBBED_DIGEST_PREFIX = "scrubbed-"

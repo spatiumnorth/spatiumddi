@@ -39,6 +39,9 @@ archive that holds no key leaves this install's own in place. One that holds
 keys replaces them, like the rest of the settings: a key added after the backup
 goes, and one removed since comes back. The restore's result names the keys in
 each case, because whoever removed a stolen key has to hear that it is back.
+
+An API token from an "Exclude secrets" archive (#6782) matches nothing any more
+and is written down as revoked, so that nothing counts it as a working one.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ from typing import Any
 
 import structlog
 
+from app.core.security import SCRUBBED_DIGEST_PREFIX
 from app.services.appliance.ssh import key_fingerprint
 
 logger = structlog.get_logger(__name__)
@@ -402,6 +406,21 @@ $spatium$;
 """
 
 
+# Done here and not in the archive, so that it holds for the archives made
+# before this release too. A failure must not end the restore, and there is
+# nothing to say about it: the list and the count look at the digest as well.
+_REVOKE_CLEARED_TOKENS = f"""
+DO $spatium$
+BEGIN
+    UPDATE public.api_token SET is_active = false
+     WHERE is_active AND token_hash LIKE '{SCRUBBED_DIGEST_PREFIX}%';
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END
+$spatium$;
+"""
+
+
 def replay_postlude(tables: Collection[str] | None = None) -> str:
     """SQL for the end of a replay's transaction.
 
@@ -420,6 +439,8 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
         sql += _STOP_RUNNING_UPGRADES.format(marker=_MARKER, reason=_STOPPED_RUN)
     if tables is None or "platform_settings" in tables:
         sql += _KEEP_SSH_KEYS.format(marker=_MARKER)
+    if tables is None or "api_token" in tables:
+        sql += _REVOKE_CLEARED_TOKENS
     return sql
 
 
