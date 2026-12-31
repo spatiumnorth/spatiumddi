@@ -25,7 +25,7 @@ A directory account (LDAP, OIDC, SAML, RADIUS, TACACS+) is refused: its
 password belongs to the directory. The command needs the database and nothing
 else, so it works while the api is down.
 
-Exit code: 0 done, 2 refused (nothing changed), 1 failed.
+Exit code: 0 done, 2 refused or cancelled (nothing changed), 1 failed.
 """
 
 from __future__ import annotations
@@ -33,14 +33,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import logging
 import secrets
+import signal
 import string
 import sys
+import threading
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
+import structlog
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -229,6 +233,22 @@ def generate_password(policy: PasswordPolicy) -> str:
     return "".join(chars)
 
 
+def _ask_twice() -> str:
+    # ``asyncio.run`` keeps the first Ctrl-C for the event loop, which does not
+    # run while the prompt waits: it did nothing, and the second ended in a
+    # traceback. So Python's own handler is back while the prompt is up.
+    own = threading.current_thread() is threading.main_thread()
+    before = signal.signal(signal.SIGINT, signal.default_int_handler) if own else None
+    try:
+        password = getpass.getpass("New password: ")
+        if getpass.getpass("Again: ") != password:
+            raise Refused("The two passwords differ. Nothing was changed.")
+        return password
+    finally:
+        if own:
+            signal.signal(signal.SIGINT, before)
+
+
 def _read_password(args: argparse.Namespace, policy: PasswordPolicy) -> str:
     if args.generate_password:
         return generate_password(policy)
@@ -246,9 +266,7 @@ def _read_password(args: argparse.Namespace, policy: PasswordPolicy) -> str:
                     "There is no terminal to ask for the password on. Use "
                     "--password-stdin or --generate-password."
                 )
-            password = getpass.getpass("New password: ")
-            if getpass.getpass("Again: ") != password:
-                raise Refused("The two passwords differ. Nothing was changed.")
+            password = _ask_twice()
         password.encode("utf-8")
     except (EOFError, KeyboardInterrupt):
         raise Refused("Cancelled. Nothing was changed.") from None
@@ -380,8 +398,9 @@ async def _run(args: argparse.Namespace) -> int:
         print(f"Password (shown only now): {password}")
     if outcome.tokens_left:
         print(
-            f"{outcome.tokens_left} API token(s) of this account still work. If somebody "
-            "else had access, revoke them: --revoke-api-tokens"
+            f"{outcome.tokens_left} API token(s) of this account work again once the new "
+            "password has been changed at the sign-in. If somebody else had access, revoke "
+            "them: --revoke-api-tokens"
         )
     sys.stdout.flush()
     await _finish(outcome.username)
@@ -397,6 +416,12 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         print(exc, file=sys.stderr)
         return exc.code
+    except KeyboardInterrupt:
+        print(
+            "Interrupted. Unless a result was printed above, run this again.",
+            file=sys.stderr,
+        )
+        return 130
     except Exception as exc:  # noqa: BLE001 — the message of a database error quotes its values
         print(
             f"Failed ({type(exc).__name__}). Nothing was changed. Check that the database "
@@ -406,5 +431,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _quiet_logs() -> None:
+    """The api's own log lines would come out on standard output, among the
+    words and the generated password. Errors only, and on standard error."""
+    structlog.configure(
+        wrapper_class=structlog.make_filtering_bound_logger(logging.ERROR),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+    )
+
+
 if __name__ == "__main__":
+    _quiet_logs()
     raise SystemExit(main())

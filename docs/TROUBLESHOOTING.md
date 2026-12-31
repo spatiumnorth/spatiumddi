@@ -410,6 +410,10 @@ kubectl -n <namespace> exec -it deploy/<release>-spatiumddi-api -c api -- \
   python -m app.core.recover_admin --username admin
 ```
 
+**When no api pod runs**, on the appliance or on Kubernetes, use the worker's
+pod, which has the same image: `deploy/spatium-control-spatiumddi-worker` on the
+appliance, `deploy/<release>-spatiumddi-worker` elsewhere, both without `-c api`.
+
 What it does to the account, in one step:
 
 - sets the new password, which must be changed at the next sign-in. The
@@ -419,8 +423,10 @@ What it does to the account, in one step:
   throttle for the name;
 - removes the second factor and the recovery codes, also when they can no
   longer be decrypted;
-- ends the account's open sessions. Its API tokens keep working unless you add
-  `--revoke-api-tokens`, or the account was disabled;
+- ends the account's open sessions. Its API tokens are kept, and work again once
+  you have changed the new password at the sign-in; until then they answer 403.
+  They are revoked if you add `--revoke-api-tokens`, or if the account was
+  disabled;
 - writes a `user.recovered` row to the audit log.
 
 Other cases:

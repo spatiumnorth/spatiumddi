@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import pty
+import select as io_select
+import signal
 import subprocess
 import sys
 import uuid
@@ -188,7 +192,7 @@ async def test_api_tokens_of_an_active_account_are_kept_unless_asked(
     await db_session.commit()
 
     assert await _run(monkeypatch, "--username", "admin", "--password-stdin") == 0
-    assert "1 API token(s) of this account still work" in capsys.readouterr().out
+    assert "1 API token(s) of this account work again once" in capsys.readouterr().out
     db_session.expire_all()
     assert (await db_session.execute(select(APIToken.is_active))).scalars().all() == [True]
 
@@ -342,6 +346,77 @@ async def test_in_a_terminal_it_asks_twice(
     assert await _run(monkeypatch, "--username", "admin", stdin="", tty=True) == 2
     assert await _run(monkeypatch, "--username", "admin", stdin="", tty=True) == 0
     assert (await _login(client, "admin", _NEW))[0] == 200
+
+
+def _ctrl_c_at(prompt: str, answers: int) -> tuple[int, str, str]:
+    """Run the command as an operator does, in a terminal, and interrupt it
+    once at ``prompt``, after ``answers`` passwords typed."""
+    ours, theirs = pty.openpty()
+    child = subprocess.Popen(
+        [sys.executable, "-m", "app.core.recover_admin", "--username", "admin"],
+        stdin=theirs,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "DATABASE_URL": settings.database_url},
+        start_new_session=True,
+    )
+    os.close(theirs)
+    assert child.stderr is not None and child.stdout is not None
+    said = ""
+    try:
+        for _ in range(answers):
+            said += _until(child.stderr.fileno(), "New password: ")
+            os.write(ours, f"{_NEW}\n".encode())
+        said += _until(child.stderr.fileno(), prompt)
+        child.send_signal(signal.SIGINT)
+        out, err = child.communicate(timeout=30)
+        return child.returncode, out.decode(), said + err.decode()
+    finally:
+        child.kill()
+        child.wait()
+        os.close(ours)
+
+
+def _until(fd: int, wanted: str) -> str:
+    seen = b""
+    while wanted.encode() not in seen:
+        ready, _, _ = io_select.select([fd], [], [], 60)
+        assert ready, f"no {wanted!r} within a minute: {seen!r}"
+        more = os.read(fd, 4096)
+        assert more, f"ended before {wanted!r}: {seen!r}"
+        seen += more
+    return seen.decode()
+
+
+@pytest.mark.parametrize(("prompt", "answers"), [("New password: ", 0), ("Again: ", 1)])
+async def test_one_ctrl_c_cancels(db_session: AsyncSession, prompt: str, answers: int) -> None:
+    await _user(db_session)
+
+    code, out, err = await asyncio.to_thread(_ctrl_c_at, prompt, answers)
+
+    assert (code, out) == (2, "")
+    assert "Cancelled. Nothing was changed." in err
+    assert "Traceback" not in err
+    assert verify_password(_OLD, (await _reload(db_session)).hashed_password or "")
+
+
+async def test_a_generated_password_is_not_among_log_lines(db_session: AsyncSession) -> None:
+    await _user(db_session)
+    done = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "app.core.recover_admin"]
+        + ["--username", "admin", "--generate-password"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={**os.environ, "DATABASE_URL": settings.database_url},
+    )
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] == "Recovered 'admin':"
+    assert lines[-1].startswith("Password (shown only now): ")
+    assert all(line.startswith("  ") for line in lines[1:-1]), done.stdout
 
 
 async def test_without_a_terminal_it_must_be_told_where_the_password_is(
