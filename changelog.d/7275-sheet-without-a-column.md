@@ -1,0 +1,13 @@
+### Fixed
+
+- **Importing a DNS sheet without a `view` column no longer takes the view
+  off its records (#7275).** The import of a zone's records from CSV or XLSX
+  took a column that the file does not have for an empty cell, and an empty
+  cell clears the value. So a sheet with only a few columns took the view off
+  every record it named, and names of an inside view were answered outside.
+  TTLs, comments and the priority of an MX were lost in the same way. Now a
+  record keeps what the file has no column for. To clear a value, keep the
+  column and leave the cell empty. The preview names the headings that it did
+  not read, and says how many records every view will answer. A row is refused
+  when it does not say which of several records it changes, and when the file
+  has no `view` column and only views have the name of its new record.

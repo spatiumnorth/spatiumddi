@@ -49,7 +49,8 @@ function ChangeTable({
                   {c.value}
                 </td>
                 <td className="px-2 py-0.5 text-muted-foreground">
-                  {c.view ?? ""}
+                  {c.view ??
+                    (c.changed_fields.includes("view") ? "every view" : "")}
                 </td>
                 <td className="px-2 py-0.5 text-muted-foreground">
                   {c.changed_fields.length > 0
@@ -194,9 +195,10 @@ export function ZoneSpreadsheetImportModal({
           Start from <span className="font-medium">Export CSV / XLSX</span> or
           the <span className="font-medium">template</span>. Rows with an{" "}
           <code>id</code> update that record; rows without one match by view,
-          name, type and value, or are added. Template rows marked{" "}
-          <code>EXAMPLE</code> are ignored. Records IPAM or an integration
-          manages are never changed.
+          name, type and value, or are added. A column that is not in the file
+          leaves its values as they are; an empty cell clears the value.
+          Template rows marked <code>EXAMPLE</code> are ignored. Records IPAM or
+          an integration manages are never changed.
         </p>
         <div className="space-y-1">
           <label
@@ -275,6 +277,14 @@ export function ZoneSpreadsheetImportModal({
                 ` (${preview.examples_ignored} example row${preview.examples_ignored !== 1 ? "s" : ""} ignored)`}
               .
             </div>
+            {/* #7275 — absent from an API that is not upgraded yet. */}
+            {preview.notes && preview.notes.length > 0 && (
+              <div className="space-y-1 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 break-words dark:text-amber-400">
+                {preview.notes.map((note) => (
+                  <p key={note}>{note}</p>
+                ))}
+              </div>
+            )}
             <IssueList
               label="Errors — fix these; nothing is imported while any remain"
               items={preview.errors}

@@ -28,6 +28,10 @@ Columns (``RECORD_COLUMNS``), one row per record::
 * ``managed`` — export only, ignored on import: why a row is read-only
   (``ipam``, ``pool``, ``acme``, ``ddns``, …). Blank for an operator-owned record.
 
+Only ``name``, ``type`` and ``value`` have to be there. A column the file does
+not have says nothing (#7275): a record keeps what it has in it. An empty cell
+in a column that is there means what the list above says.
+
 Match rule, per row, in this order:
 
 1. ``id`` set → that record, which must be a live record in this zone of the
@@ -35,7 +39,11 @@ Match rule, per row, in this order:
    column may change.
 2. ``id`` blank → the zone's record with the same view, name (case-insensitive),
    type and value; of several identical twins, the first one not already
-   matched. A row that matches nothing is a create.
+   matched. A row that matches nothing is a create. In a file that lacks a
+   column the row stands for each record that it describes (:func:`_share_out`):
+   without a ``view`` column, the one of every view. Where a create leaves open
+   which view it is for, and that matters, it is an error
+   (:func:`_view_left_open`).
 
 A record claimed by two rows makes the second an error. ``merge`` (default)
 never deletes; ``replace`` also deletes every record no row matched. Records an
@@ -51,8 +59,9 @@ import csv
 import io
 import uuid
 import zipfile
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import select
@@ -79,6 +88,13 @@ RECORD_COLUMNS: list[str] = [
     "managed",
 ]
 REQUIRED_COLUMNS = ("name", "type", "value")
+# What a record keeps when the file has no column for it (#7275).
+OPTIONAL_COLUMNS = ("ttl", "priority", "weight", "port", "view", "comment")
+# The numbers an MX or SRV has: with other ones it is another record.
+NUMBER_COLUMNS = {
+    "MX": frozenset({"priority"}),
+    "SRV": frozenset({"priority", "weight", "port"}),
+}
 # The ``id`` cell that marks a template example row; import ignores the row.
 EXAMPLE_MARKER = "EXAMPLE"
 # The tag key ``comment`` is stored under.
@@ -275,6 +291,17 @@ class SheetRow:
     comment: str | None = None
 
 
+class SheetRows(list[SheetRow]):
+    """The data rows, with what the header row says of the file (#7275)."""
+
+    def __init__(self, absent: Iterable[str], unknown: Iterable[str]) -> None:
+        super().__init__()
+        # The OPTIONAL_COLUMNS the file does not have.
+        self.absent = frozenset(absent)
+        # Headings, as written, that are no column of a records sheet.
+        self.unknown = list(unknown)
+
+
 def _norm_header(h: Any) -> str:
     return str(h).strip().lower().replace(" ", "_") if h is not None else ""
 
@@ -295,7 +322,7 @@ def _text(value: Any) -> str | None:
     return None if v is None else str(v)
 
 
-def _rows_from_table(headers: list[Any], data: Iterable[tuple[int, list[Any]]]) -> list[SheetRow]:
+def _rows_from_table(headers: list[Any], data: Iterable[tuple[int, list[Any]]]) -> SheetRows:
     norm = [_norm_header(h) for h in headers]
     if "record_type" in norm and "type" not in norm:
         norm = ["type" if h == "record_type" else h for h in norm]
@@ -306,7 +333,11 @@ def _rows_from_table(headers: list[Any], data: Iterable[tuple[int, list[Any]]]) 
             + ", ".join(missing)
             + f"; expected {', '.join(RECORD_COLUMNS)} (download the template)"
         )
-    out: list[SheetRow] = []
+    known = {"", *RECORD_COLUMNS}
+    out = SheetRows(
+        absent=(c for c in OPTIONAL_COLUMNS if c not in norm),
+        unknown=(str(headers[i]).strip() for i, h in enumerate(norm) if h not in known),
+    )
     for seen, (rownum, cells) in enumerate(data, start=1):
         if seen > MAX_SHEET_ROWS:
             raise SpreadsheetError(
@@ -349,7 +380,7 @@ def _decode_csv(data: bytes) -> str:
     return data.decode("utf-8-sig", errors="replace")
 
 
-def parse_csv(data: bytes) -> list[SheetRow]:
+def parse_csv(data: bytes) -> SheetRows:
     """Streamed row by row (newline handling as ``csv_text``, #1370), so the
     row caps refuse a huge file before it is all held in memory."""
     text = _decode_csv(data)
@@ -382,7 +413,7 @@ def check_xlsx_size(data: bytes) -> None:
         )
 
 
-def parse_xlsx(data: bytes) -> list[SheetRow]:
+def parse_xlsx(data: bytes) -> SheetRows:
     """The ``records`` sheet, or the first sheet when there is none.
 
     Opened with ``data_only=True``: a formula cell reads as its cached value
@@ -416,7 +447,9 @@ def parse_xlsx(data: bytes) -> list[SheetRow]:
         wb.close()
 
 
-def parse_spreadsheet(data: bytes, filename: str, content_type: str | None) -> tuple[str, list]:
+def parse_spreadsheet(
+    data: bytes, filename: str, content_type: str | None
+) -> tuple[str, SheetRows]:
     """``(format, rows)``; the format from the extension, else the MIME type."""
     name = (filename or "").lower()
     ctype = (content_type or "").lower()
@@ -482,6 +515,8 @@ class ImportPlan:
     unchanged: list[tuple[int, DNSRecord]] = field(default_factory=list)
     errors: list[RowIssue] = field(default_factory=list)
     skipped: list[RowIssue] = field(default_factory=list)
+    # What the reader should know of the file's columns, in words (#7275).
+    notes: list[str] = field(default_factory=list)
     examples_ignored: int = 0
     row_count: int = 0
 
@@ -524,27 +559,164 @@ def _issue(row: SheetRow, reason: str) -> RowIssue:
     )
 
 
+def _stored(r: DNSRecord) -> dict[str, Any]:
+    """What *r* has in each column that a file may not have."""
+    fields = canonical_record_fields(r.record_type, r.value or "", r.priority, r.weight, r.port)
+    return {
+        "ttl": r.ttl,
+        "priority": fields.priority,
+        "weight": fields.weight,
+        "port": fields.port,
+        "view": r.view_id,
+        "comment": record_comment(r),
+    }
+
+
+def _for_record(c: Candidate, r: DNSRecord, silent: frozenset[str]) -> Candidate:
+    """What the row makes of *r*, which keeps what the row says nothing about."""
+    kept = _stored(r)
+    return replace(c, **{"view_id" if f == "view" else f: kept[f] for f in silent})
+
+
+class _OpenRow:
+    """A row without an id in a file that does not have every column (#7275)."""
+
+    def __init__(self, row: SheetRow, cand: Candidate, silent: frozenset[str]) -> None:
+        self.row, self.cand, self.silent = row, cand, silent
+        numbers = NUMBER_COLUMNS.get(cand.record_type, frozenset())
+        # What it says of a record of its name, type and value: column and cell.
+        self.numbers = frozenset((f, getattr(cand, f)) for f in numbers - silent)
+        self.says = self.numbers | {(f, getattr(cand, f)) for f in {"ttl", "comment"} - silent}
+
+
+def _share_out(
+    rows: list[_OpenRow], records: list[DNSRecord]
+) -> Iterator[tuple[_OpenRow, list[DNSRecord]]]:
+    """Which of the *records* each of the *rows* stands for, none where the
+    file leaves that open. All have one name, type and value.
+
+    A row stands for each record that it describes; an MX or SRV with other
+    numbers it does not describe. An export has a row for every record, so rows
+    that are alike count once, and where they differ each stands for the records
+    that are as it says. A row with new numbers describes none: it takes the
+    first record of each view that no row describes.
+    """
+    has = {r: _stored(r).items() for r in records}
+    alike: dict[frozenset[Any], _OpenRow] = {}
+    for o in rows:
+        alike.setdefault(o.says, o)
+    fits = [(o, [r for r in records if o.numbers <= has[r]]) for o in alike.values()]
+    times = Counter(r for _, mine in fits for r in mine)
+    rest = [r for r in records if r not in times]
+    for o, mine in fits:
+        if not mine:
+            mine = list({r.view_id: r for r in reversed(rest)}.values())
+            rest = [r for r in rest if r not in mine]
+        elif any(times[r] > 1 for r in mine):
+            mine = [r for r in mine if o.says <= has[r]]
+        yield o, mine
+
+
+def _view_left_open(
+    c: Candidate, at_name: list[DNSRecord], views_by_name: dict[str, uuid.UUID]
+) -> str | None:
+    """Why the file has to say which view the new record *c* is for, or None.
+
+    Without a view a record is answered in every view. Where only views have
+    its name, or have the records of its type there, that could hand an inside
+    address to the outside (#7275).
+    """
+    scoped = [r for r in at_name if r.view_id is not None]
+    same_type = any(r.record_type == c.record_type for r in scoped)
+    if not scoped or not (same_type or len(scoped) == len(at_name)):
+        return None
+    holders = {r.view_id for r in scoped}
+    names = sorted(name for name, view_id in views_by_name.items() if view_id in holders)
+    return (
+        f"{c.name} has records in the view{'s' if len(names) > 1 else ''} {', '.join(names)}, "
+        "and the file does not say where a new one belongs; add the column view "
+        "(an empty cell is every view)"
+    )
+
+
+def _column_notes(rows: SheetRows, plan: ImportPlan, views: bool) -> list[str]:
+    """What to know of the file's columns before it is imported (#7275).
+    *views*: a record of this zone can be in one view or in all."""
+    notes = []
+    if rows.unknown:
+        columns = ", ".join(c for c in RECORD_COLUMNS if c != "managed")
+        headings = ", ".join(f'"{h}"' for h in rows.unknown)
+        notes.append(f"Columns not read: {headings}. A records sheet has {columns}.")
+    absent = [c for c in OPTIONAL_COLUMNS if c in rows.absent and (views or c != "view")]
+    if absent and (plan.updates or plan.unchanged):
+        notes.append(
+            f"Columns not in the file: {', '.join(absent)}. "
+            "The records it names keep what they have there."
+        )
+    new = sum(c.view_id is None for c in plan.creates)
+    moved = sum("view_id" in u.changed and u.candidate.view_id is None for u in plan.updates)
+    for what, n in (("New records without a view", new), ("Records that lose their view", moved)):
+        if views and n:
+            notes.append(f"{what}: {n}. Every view that serves this zone will answer them.")
+    return notes
+
+
 def plan_import(
-    rows: list[SheetRow],
+    rows: SheetRows,
     existing: list[DNSRecord],
     *,
     views_by_name: dict[str, uuid.UUID],
     mode: str,
     validate: RowValidator,
+    pinned: bool = False,
 ) -> ImportPlan:
     """Work out what importing *rows* into a zone holding *existing* does.
 
     Pure: nothing is written. *validate* is the record API's checks for one
-    row (see the module docstring for the match rule).
+    row (see the module docstring for the match rule). *pinned*: the zone is
+    served in one view only, whatever its records say.
     """
     plan = ImportPlan()
+    any_view = "view" in rows.absent
     by_id = {str(r.id): r for r in existing}
     by_key: dict[tuple[Any, ...], list[DNSRecord]] = {}
+    by_name: dict[str, list[DNSRecord]] = {}
     for r in existing:
-        by_key.setdefault(_key(r.view_id, r.name, r.record_type, r.value), []).append(r)
+        view = None if any_view else r.view_id
+        by_key.setdefault(_key(view, r.name, r.record_type, r.value), []).append(r)
+        by_name.setdefault(r.name.lower(), []).append(r)
     claimed: dict[str, int] = {}  # record id -> row number that claimed it
+    open_rows: dict[tuple[Any, ...], list[_OpenRow]] = {}  # by what they name
 
     views_lower = {k.lower(): v for k, v in views_by_name.items()}
+
+    def settle(row: SheetRow, cand: Candidate, record: DNSRecord, silent: frozenset[str]) -> None:
+        """The row stands for *record*: what it changes there."""
+        claimed[str(record.id)] = row.row
+        cand = _for_record(cand, record, silent)
+        changed = changed_fields(cand, record)
+        owner = managed_by(record)
+        if not changed:
+            plan.unchanged.append((row.row, record))
+        elif owner is not None:
+            plan.skipped.append(
+                _issue(row, f"not changed: this record is {_MANAGED_REASON[owner]}")
+            )
+        else:
+            plan.updates.append(PlannedUpdate(candidate=cand, record=record, changed=changed))
+
+    def add(o: _OpenRow) -> None:
+        """No record has the row's name, type and value: a new one, or an error."""
+        refused: Candidate | str | None = None
+        if o.cand.record_type == "SRV":
+            refused = validate(o.row, o.cand.view_id, None)  # it needs its numbers now
+        if any_view and not pinned and not isinstance(refused, str):
+            at_name = by_name.get(o.cand.name.lower(), [])
+            refused = _view_left_open(o.cand, at_name, views_by_name)
+        if isinstance(refused, str):
+            plan.errors.append(_issue(o.row, refused))
+        else:
+            plan.creates.append(o.cand)
 
     for row in rows:
         if (row.id or "").strip().upper() == EXAMPLE_MARKER:
@@ -589,15 +761,32 @@ def plan_import(
                 continue
             claimed[str(target.id)] = row.row
 
-        result = validate(row, view_id, target)
+        # An SRV is refused without its numbers. Those the file has no column
+        # for are the record's, and that is known once the row is matched: until
+        # then a 0 holds their place.
+        rtype = (row.type or (target.record_type if target is not None else "")).strip().upper()
+        zeros: dict[str, Any] = {}
+        if rtype == "SRV":
+            zeros = dict.fromkeys(rows.absent & NUMBER_COLUMNS[rtype], 0)
+        result = validate(replace(row, **zeros), view_id, target)
         if isinstance(result, str):
             plan.errors.append(_issue(row, result))
             continue
         cand = result
         cand.view_id = view_id
+        # What the row says nothing about: the columns the file does not have,
+        # less the numbers an MX or SRV value holds itself (#6797).
+        inline = canonical_record_fields(cand.record_type, row.value or "")
+        numbers = NUMBER_COLUMNS.get(cand.record_type, frozenset())
+        silent = rows.absent - {f for f in numbers if getattr(inline, f) is not None}
+
+        key = _key(view_id, cand.name, cand.record_type, cand.value)
+        if target is None and rows.absent:
+            open_rows.setdefault(key, []).append(_OpenRow(row, cand, silent))
+            continue
 
         if target is None:
-            twins = by_key.get(_key(view_id, cand.name, cand.record_type, cand.value), [])
+            twins = by_key.get(key, [])
             free = [t for t in twins if str(t.id) not in claimed]
             if twins and not free:
                 plan.errors.append(
@@ -618,22 +807,36 @@ def plan_import(
                     ),
                     free[0],
                 )
-                claimed[str(target.id)] = row.row
 
         if target is None:
             plan.creates.append(cand)
-            continue
-
-        changed = changed_fields(cand, target)
-        owner = managed_by(target)
-        if not changed:
-            plan.unchanged.append((row.row, target))
-        elif owner is not None:
-            plan.skipped.append(
-                _issue(row, f"not changed: this record is {_MANAGED_REASON[owner]}")
-            )
         else:
-            plan.updates.append(PlannedUpdate(candidate=cand, record=target, changed=changed))
+            settle(row, cand, target, silent)
+
+    for key, group in open_rows.items():
+        named = by_key.get(key, [])
+        if not named:
+            for o in group:
+                add(o)
+            continue
+        free = [r for r in named if str(r.id) not in claimed]
+        for o, mine in _share_out(group[: len(free)], free):
+            for r in mine:
+                # Two rows that change nothing may stand for one record.
+                if str(r.id) not in claimed:
+                    settle(o.row, o.cand, r, o.silent)
+            if not mine:
+                reason = (
+                    f"the zone has {len(named)} records with this name, type and value, and the "
+                    "file does not say which of them this row changes; add the column "
+                    f"{'view or id' if any_view else 'id'}"
+                )
+                plan.errors.append(_issue(o.row, reason))
+        for o in group[len(free) :]:
+            first = claimed.get(str(named[0].id), group[0].row.row)
+            reason = f"row {first} already names this record (same name, type and value)"
+            plan.errors.append(_issue(o.row, reason))
+    plan.errors.sort(key=lambda e: e.row or 0)
 
     if mode == "replace":
         for r in existing:
@@ -655,6 +858,7 @@ def plan_import(
 
     _refuse_twins(plan, existing)
     _apply_cname_rule(plan, existing)
+    plan.notes = _column_notes(rows, plan, bool(views_by_name) and not pinned)
     return plan
 
 

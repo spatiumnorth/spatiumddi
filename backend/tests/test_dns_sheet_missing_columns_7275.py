@@ -1,0 +1,475 @@
+"""#7275: a records sheet says nothing about a column it does not have.
+
+Only ``name``, ``type`` and ``value`` are required. The import read any other
+column that was not in the file as an empty cell, and an empty cell clears. So
+a sheet without a ``view`` column took the view off each record it named, and
+names of an inside view were answered outside. TTLs, comments and the priority
+of an MX went the same way.
+
+The contract: a record keeps what the file has no column for, in its own view.
+An empty cell in a column that is there still clears. Where the file would
+leave open which view a new record is for, the row is an error.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+from typing import Any
+
+import pytest
+from httpx import AsyncClient
+from openpyxl import Workbook
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.dns import DNSRecord, DNSView
+from tests.test_dns_zone_spreadsheet_2139 import ZONE, _commit, _headers, _preview, _rec, _zone
+
+ALL = "id,name,type,ttl,value,priority,weight,port,view,comment"
+REST = "ttl,priority,weight,port,view,comment"
+
+
+async def _split(db: AsyncSession) -> tuple[Any, Any, dict[str, DNSView]]:
+    """A zone with records of its own in two views, and one that every view has."""
+    grp, zone, _ = await _zone(db)
+    views = {n: DNSView(group_id=grp.id, name=n) for n in ("inside", "outside")}
+    db.add_all(views.values())
+    await db.flush()
+    inside, outside = views["inside"].id, views["outside"].id
+    db.add_all(
+        [
+            _rec(zone, "payroll", "A", "198.51.100.7", view_id=inside, ttl=300),
+            _rec(
+                zone, "www", "A", "198.51.100.80", view_id=inside, tags={"comment": "the old one"}
+            ),
+            _rec(zone, "www", "A", "203.0.113.80", view_id=outside),
+            _rec(zone, "_sip._tcp", "SRV", "sip", view_id=inside, priority=1, weight=2, port=5061),
+            _rec(zone, "@", "MX", "mail.example.com.", priority=5, ttl=600),
+        ]
+    )
+    await db.commit()
+    return grp, zone, views
+
+
+async def _state(db: AsyncSession, zone: Any) -> list[dict[str, str]]:
+    """Every record as the cells of a full sheet, ``view`` by its name."""
+    names = {v.id: v.name for v in (await db.execute(select(DNSView))).scalars()}
+    query = select(DNSRecord).where(DNSRecord.zone_id == zone.id)
+    query = query.execution_options(populate_existing=True)
+    rows = [
+        {
+            "id": r.id,
+            "name": r.name,
+            "type": r.record_type,
+            "ttl": r.ttl,
+            "value": r.value,
+            "priority": r.priority,
+            "weight": r.weight,
+            "port": r.port,
+            "view": names.get(r.view_id) if r.view_id else None,
+            "comment": (r.tags or {}).get("comment"),
+        }
+        for r in (await db.execute(query)).scalars()
+    ]
+    cells = [{k: "" if v is None else str(v) for k, v in row.items()} for row in rows]
+    return sorted(cells, key=lambda c: (c["name"], c["type"], c["value"], c["view"]))
+
+
+def _sheet(columns: str, rows: list[dict[str, str]], filename: str = "records.csv") -> bytes:
+    """The *rows* with these columns and no other."""
+    heads = columns.split(",")
+    table = [heads] + [[row.get(h.lower().rstrip("s"), "") for h in heads] for row in rows]
+    if filename.endswith(".xlsx"):
+        wb = Workbook()
+        for line in table:
+            wb.active.append(line)
+        out = io.BytesIO()
+        wb.save(out)
+        return out.getvalue()
+    buf = io.StringIO()
+    csv.writer(buf).writerows(table)
+    return buf.getvalue().encode()
+
+
+def _row(name: str, rtype: str, value: str, **cells: str) -> dict[str, str]:
+    return {"name": name, "type": rtype, "value": value, **cells}
+
+
+def _nothing_planned(p: dict[str, Any]) -> None:
+    assert [p[k] for k in ("to_create", "to_update", "to_delete", "errors")] == [[], [], [], []]
+
+
+@pytest.mark.parametrize("mode", ["merge", "replace"])
+@pytest.mark.parametrize("filename", ["records.csv", "records.xlsx"])
+@pytest.mark.parametrize(
+    "columns", ["id,name,type,value", "name,type,value", "id,name,type,value,Views"]
+)
+async def test_a_record_keeps_what_the_sheet_has_no_column_for(
+    client: AsyncClient, db_session: AsyncSession, columns: str, filename: str, mode: str
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, views = await _split(db_session)
+    # Two views with the same record: without the column their rows are alike.
+    db_session.add_all(_rec(zone, "ns1", "A", "192.0.2.53", view_id=v.id) for v in views.values())
+    await db_session.commit()
+    before = await _state(db_session, zone)
+    data = _sheet(columns, before, filename)
+
+    p = await _preview(client, h, grp, zone, data, mode=mode, filename=filename)
+    _nothing_planned(p)
+    assert len(p["unchanged"]) == len(before)
+    await _commit(client, h, grp, zone, data, mode=mode, confirm=ZONE, filename=filename)
+    assert await _state(db_session, zone) == before
+
+
+async def test_a_row_changes_what_it_says_and_no_more(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    rows = {(r["name"], r["type"], r["view"]): r for r in await _state(db_session, zone)}
+    rows["payroll", "A", "inside"]["value"] = "198.51.100.8"
+    rows["_sip._tcp", "SRV", "inside"]["name"] = "_sips._tcp"
+    # With an id the type may be left empty.
+    data = _sheet("id,name,type,value", [r | {"type": ""} for r in rows.values()])
+
+    p = await _preview(client, h, grp, zone, data)
+    assert sorted((u["name"], u["changed_fields"], u["view"]) for u in p["to_update"]) == [
+        ("_sips._tcp", ["name"], "inside"),
+        ("payroll", ["value"], "inside"),
+    ]
+    await _commit(client, h, grp, zone, data)
+    after = {(r["name"], r["type"], r["view"]): r for r in await _state(db_session, zone)}
+    assert after["payroll", "A", "inside"] == rows["payroll", "A", "inside"]
+    assert after["_sips._tcp", "SRV", "inside"] == rows["_sip._tcp", "SRV", "inside"]
+
+
+async def test_an_empty_cell_in_a_column_that_is_there_still_clears(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    rows = await _state(db_session, zone)
+    for r in rows:
+        r.update(ttl="", view="", comment="")
+    data = _sheet(ALL, rows)
+    p = await _preview(client, h, grp, zone, data)
+    changed = {(u["name"], u["value"]): u["changed_fields"] for u in p["to_update"]}
+    assert changed == {
+        ("payroll", "198.51.100.7"): ["ttl", "view"],
+        ("www", "198.51.100.80"): ["view", "comment"],
+        ("www", "203.0.113.80"): ["view"],
+        ("_sip._tcp", "sip"): ["view"],
+        ("@", "mail.example.com."): ["ttl"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("columns", "has", "rows", "after"),
+    [
+        # One row stands for the record of every view that has it.
+        ("ttl", "in/10/60 out/10/90", ["ttl=60"], "in/10/60 out/10/60"),
+        ("comment", "in/10/60 out/10/90 out/20/90", [""], "in/10/60 out/10/90 out/20/90"),
+        # An export has a row for each record. Rows that are alike are one, and
+        # where they differ each stands for the record that is as it says.
+        ("ttl", "in/10/60 out/10/60", ["ttl=90", "ttl=90"], "in/10/90 out/10/90"),
+        ("ttl", "in/10/60 out/10/90", ["ttl=90", "ttl=60"], "in/10/60 out/10/90"),
+        ("comment", "in/10/60/a out/10/60/b", ["comment=b", "comment=a"], "in/10/60/a out/10/60/b"),
+        # One of two that differ was changed. The file does not say which one.
+        ("ttl", "in/10/60 out/10/90", ["ttl=300", "ttl=60"], "2: column view or id"),
+        ("ttl,view", "in/10/60 in/20/90", ["ttl=300,view=in", "ttl=60,view=in"], "2: column id"),
+        # Another number is another record.
+        ("priority", "in/10/60 out/10/90 out/20/60", ["priority=20"], "out/20/60"),
+        # A new number is for the record, in every view, that no row describes.
+        ("priority", "in/10/60 out/20/90", ["priority=30"], "in/30/60 out/30/90"),
+        ("priority", "all/10/60 all/20/90", ["priority=30", "priority=10"], "all/10/60 all/30/90"),
+        ("priority", "all/10/60 all/20/90", ["priority=30", "priority=40"], "all/30/60 all/40/90"),
+        ("priority", "in/10/60 out/20/90", ["priority=30", "priority=40"], "3: column view or id"),
+        # A number may be in the value.
+        ("comment", "in/10/60 in/20/90", ["", "value=20 mx.example.com."], "in/10/60 in/20/90"),
+        # A row more than there are records.
+        ("ttl", "in/10/60 out/10/60", ["ttl=60"] * 3, "4: row 2 already names this record"),
+        ("ttl", "in/10/60", ["ttl=90", "ttl=60"], "3: row 2 already names this record"),
+        # A sheet with every column: one row, one record, also of two that are alike.
+        (REST, "in/10/60 in/10/60", ["ttl=60,priority=10,view=in"], "in/10/60"),
+    ],
+)
+async def test_which_records_a_row_stands_for(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    columns: str,
+    has: str,
+    rows: list[str],
+    after: str,
+) -> None:
+    """The records of one name, type and value, each as view/priority/TTL and
+    perhaps its comment, before and after a replace, or the row that is an
+    error and why."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    views = {n: DNSView(group_id=grp.id, name=n) for n in ("in", "out")}
+    db_session.add_all(views.values())
+    await db_session.flush()
+    for view, priority, ttl, *comment in (r.split("/") for r in has.split()):
+        db_session.add(
+            _rec(
+                *(zone, "eu", "MX", "mx.example.com."),
+                view_id=views[view].id if view in views else None,
+                priority=int(priority),
+                ttl=int(ttl),
+                tags={"comment": c for c in comment},
+            )
+        )
+    await db_session.commit()
+    said = [dict(c.split("=", 1) for c in row.split(",") if c) for row in rows]
+    sheet = [_row("eu", "MX", "mx.example.com.") | cells for cells in said]
+    data = _sheet(f"name,type,value,{columns}", sheet)
+
+    if after[1] == ":":
+        p = await _preview(client, h, grp, zone, data, mode="replace")
+        assert [e["row"] for e in p["errors"]] == [int(after[0])]
+        assert after[3:] in p["errors"][0]["reason"]
+        return
+    done = await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE)
+    assert done["unchanged"] + done["updated"] + done["deleted"] == len(has.split())
+    left = [
+        "/".join([r["view"] or "all", r["priority"], r["ttl"], r["comment"]]).rstrip("/")
+        for r in await _state(db_session, zone)
+    ]
+    assert sorted(left) == after.split()
+
+
+async def test_a_row_with_an_id_goes_first(client: AsyncClient, db_session: AsyncSession) -> None:
+    """In whatever order they are, a row without one cannot take its record."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    row = next(r for r in await _state(db_session, zone) if r["name"] == "payroll")
+    data = _sheet("id,name,type,value", [row | {"id": ""}, row | {"value": "198.51.100.8"}])
+    p = await _preview(client, h, grp, zone, data)
+    assert [(u["row"], u["value"]) for u in p["to_update"]] == [(3, "198.51.100.8")]
+    assert [e["row"] for e in p["errors"]] == [2]
+    assert "row 3 already names this record" in p["errors"][0]["reason"]
+
+
+async def test_a_row_with_a_view_means_that_view(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, views = await _split(db_session)
+    db_session.add_all(
+        _rec(zone, "api", "A", "192.0.2.5", view_id=v.id, ttl=60) for v in views.values()
+    )
+    await db_session.commit()
+    rows = [
+        _row("api", "A", "192.0.2.5", ttl="120", view="inside"),
+        # An empty cell is every view, whatever a view of its own has.
+        _row("payroll", "A", "198.51.100.7", ttl="300"),
+    ]
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value,ttl,view", rows))
+    assert [(u["name"], u["view"], u["changed_fields"]) for u in p["to_update"]] == [
+        ("api", "inside", ["ttl"])
+    ]
+    assert [(c["name"], c["view"]) for c in p["to_create"]] == [("payroll", None)]
+
+
+async def test_replace_deletes_what_no_row_names(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    before = await _state(db_session, zone)
+    kept = [r for r in before if r["value"] != "203.0.113.80"]
+    data = _sheet("name,type,value", kept)
+    p = await _preview(client, h, grp, zone, data, mode="replace")
+    assert [(d["name"], d["value"], d["view"]) for d in p["to_delete"]] == [
+        ("www", "203.0.113.80", "outside")
+    ]
+    await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE)
+    assert await _state(db_session, zone) == kept
+
+
+@pytest.mark.parametrize("mode", ["merge", "replace"])
+async def test_a_new_record_where_only_views_have_the_name_is_an_error(
+    client: AsyncClient, db_session: AsyncSession, mode: str
+) -> None:
+    """``payroll`` moved to another address: added for every view, the new
+    address would be answered outside, where the old one never was."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    before = await _state(db_session, zone)
+    rows = [_row("payroll", "A", "198.51.100.8"), _row("www", "AAAA", "2001:db8::80")]
+    data = _sheet("name,type,value", rows)
+
+    # The errors are in the order of the rows, whatever they are about.
+    p = await _preview(
+        client, h, grp, zone, _sheet("name,type,value", [*rows, _row("x", "A", "none")]), mode=mode
+    )
+    assert [e["row"] for e in p["errors"]] == [2, 3, 4]
+    p = await _preview(client, h, grp, zone, data, mode=mode)
+    assert p["to_create"] == []
+    reasons = {e["name"]: e["reason"] for e in p["errors"]}
+    assert set(reasons) == {"payroll", "www"}
+    assert "inside" in reasons["payroll"] and "outside" not in reasons["payroll"]
+    assert "inside, outside" in reasons["www"]
+    assert all("column view" in r for r in reasons.values())
+    await _commit(client, h, grp, zone, data, mode=mode, confirm=ZONE, expect=422)
+    assert await _state(db_session, zone) == before
+
+    # With the column there the sheet says it, and an empty cell is every view.
+    rows[1]["view"] = "outside"
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value,view", rows))
+    assert p["errors"] == []
+    assert [(c["name"], c["view"]) for c in p["to_create"]] == [
+        ("payroll", None),
+        ("www", "outside"),
+    ]
+
+
+async def test_a_new_record_beside_shared_ones(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A name that every view has takes a new record for every view, unless
+    the records of that type are split by view."""
+    h = await _headers(db_session)
+    grp, zone, views = await _split(db_session)
+    db_session.add(_rec(zone, "@", "A", "198.51.100.1", view_id=views["inside"].id))
+    await db_session.commit()
+    rows = [_row("@", "TXT", '"v=spf1 -all"'), _row("@", "A", "198.51.100.2")]
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value", rows))
+    assert [(c["record_type"], c["view"]) for c in p["to_create"]] == [("TXT", None)]
+    assert [(e["row"], e["record_type"]) for e in p["errors"]] == [(3, "A")]
+
+
+async def test_what_every_view_will_answer_is_told(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    data = _sheet("name,type,value", [_row("added", "A", "203.0.113.81")])
+    for answer in (
+        await _preview(client, h, grp, zone, data),
+        await _commit(client, h, grp, zone, data),
+    ):
+        assert answer["notes"] == [
+            "New records without a view: 1. Every view that serves this zone will answer them."
+        ]
+    rows = await _state(db_session, zone)
+    assert [r["view"] for r in rows if r["name"] == "added"] == [""]
+
+    # An empty cell means the same, for a new record and for one that had a view.
+    sheet = [
+        _row("added2", "A", "203.0.113.82"),
+        _row("added3", "A", "203.0.113.83"),
+        _row("added4", "A", "203.0.113.84", view="inside"),
+        next(r for r in rows if r["name"] == "payroll") | {"view": ""},
+    ]
+    p = await _preview(client, h, grp, zone, _sheet(ALL, sheet))
+    assert p["notes"] == [
+        "New records without a view: 2. Every view that serves this zone will answer them.",
+        "Records that lose their view: 1. Every view that serves this zone will answer them.",
+    ]
+
+
+async def test_a_pinned_zone_has_one_view_to_mean(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    view = DNSView(group_id=grp.id, name="inside")
+    db_session.add(view)
+    await db_session.flush()
+    zone.view_id = view.id
+    db_session.add(_rec(zone, "db", "A", "198.51.100.3", view_id=view.id))
+    await db_session.commit()
+    data = _sheet("name,type,value", [_row("db", "A", "198.51.100.4")])
+    p = await _preview(client, h, grp, zone, data)
+    assert p["errors"] == [] and p["notes"] == []
+    assert [c["value"] for c in p["to_create"]] == ["198.51.100.4"]
+
+
+async def test_a_heading_the_import_does_not_know_is_told(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    await db_session.commit()
+    data = b"Name,Record Type,Value,Views,managed,,Owner\nx,A,192.0.2.1,inside,,,me\n"
+    p = await _preview(client, h, grp, zone, data)
+    assert [c["name"] for c in p["to_create"]] == ["x"]
+    assert p["notes"] == [
+        'Columns not read: "Views", "Owner". A records sheet has id, name, type, ttl, value, '
+        "priority, weight, port, view, comment."
+    ]
+
+
+async def test_what_stays_is_told_and_views_only_where_there_are_some(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    db_session.add(_rec(zone, "x", "A", "192.0.2.1", ttl=60))
+    await db_session.commit()
+    data = _sheet("name,type,value,comment", [_row("x", "A", "192.0.2.1", comment="new")])
+    p = await _preview(client, h, grp, zone, data)
+    assert [u["changed_fields"] for u in p["to_update"]] == [["comment"]]
+    assert p["notes"] == [
+        "Columns not in the file: ttl, priority, weight, port. "
+        "The records it names keep what they have there."
+    ]
+
+
+async def test_numbers_of_a_new_record_the_sheet_has_no_column_for(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    await db_session.commit()
+    rows = [
+        _row("@", "MX", "mail.example.com."),
+        _row("_sip._tcp", "SRV", "sip.example.com."),
+        _row("_sips._tcp", "SRV", "1 2 5061 sip.example.com."),
+    ]
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value", rows))
+    assert [(c["record_type"], c["priority"], c["port"]) for c in p["to_create"]] == [
+        ("MX", 10, None),
+        ("SRV", 1, 5061),
+    ]
+    assert [e["row"] for e in p["errors"]] == [3]
+    assert "SRV records require priority, weight, port" in p["errors"][0]["reason"]
+
+
+@pytest.mark.parametrize("columns", ["id,name,type,value", "name,type,value"])
+async def test_a_record_from_before_a_rule_is_left_as_it_is(
+    client: AsyncClient, db_session: AsyncSession, columns: str
+) -> None:
+    """A number that is not in the file is not judged either."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    db_session.add_all(
+        [
+            _rec(zone, "a", "A", "192.0.2.1", priority=7, ttl=-1),
+            _rec(zone, "@", "MX", "30 mail.example.com.", priority=5),
+            _rec(zone, "_sip._tcp", "SRV", "sip.example.com.", priority=1),
+        ]
+    )
+    await db_session.commit()
+    p = await _preview(client, h, grp, zone, _sheet(columns, await _state(db_session, zone)))
+    _nothing_planned(p)
+    assert len(p["unchanged"]) == 3
+    # The MX is served with the 30 in its value: a row without a number keeps that.
+    p = await _preview(
+        client, h, grp, zone, _sheet("name,type,value", [_row("@", "MX", "mail.example.com.")])
+    )
+    _nothing_planned(p)
+
+
+async def test_a_number_in_the_value_is_said(client: AsyncClient, db_session: AsyncSession) -> None:
+    """#6797: an MX or SRV value may carry its numbers; no column is needed."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    rows = [_row("@", "MX", "20 mail.example.com.")]
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value", rows))
+    assert [(u["priority"], u["ttl"], u["changed_fields"]) for u in p["to_update"]] == [
+        (20, 600, ["priority"])
+    ]

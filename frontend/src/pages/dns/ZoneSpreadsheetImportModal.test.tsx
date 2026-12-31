@@ -183,6 +183,43 @@ describe("spreadsheet import modal (#2139)", () => {
     ).toBe(true);
   });
 
+  it("says in the preview what the file's columns mean (#7275)", async () => {
+    const notes = [
+      'Columns not read: "Views". A records sheet has id, name, type.',
+      "New records without a view: 1. Every view that serves this zone will answer them.",
+    ];
+    nextPreview = basePreview({ mode: "merge", to_delete: [], notes });
+    open();
+    expect(screen.getByText(/A column that is not in the file/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    for (const note of notes)
+      expect((await screen.findByText(note)).textContent).toBe(note);
+  });
+
+  it("names every view when a row takes the view off a record (#7275)", async () => {
+    const row = {
+      ...basePreview().to_delete[0],
+      op: "update" as const,
+      row: 2,
+    };
+    nextPreview = basePreview({
+      mode: "merge",
+      to_delete: [],
+      to_update: [
+        { ...row, changed_fields: ["view"] },
+        { ...row, row: 3, view: "inside", changed_fields: ["view", "ttl"] },
+        { ...row, row: 4, changed_fields: ["ttl"] },
+      ],
+    });
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByText(/Update \(3\)/);
+    const cells = screen
+      .getAllByRole("row")
+      .map((r) => r.querySelectorAll("td")[4].textContent);
+    expect(cells).toEqual(["every view", "inside", ""]);
+  });
+
   it("closes after a clean commit", async () => {
     nextPreview = basePreview({
       mode: "merge",

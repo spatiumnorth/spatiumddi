@@ -2351,9 +2351,15 @@ case-insensitive and `record_type` is accepted for `type`.
 | `ttl` | Blank when the record inherits the zone's `$TTL` | Blank = inherit |
 | `value` | The rdata, as the record API stores it | Required |
 | `priority` / `weight` / `port` | The model's structured columns: MX uses `priority`, SRV all three | As the record API: SRV needs all three, MX defaults `priority` to 10, any other type takes none |
-| `view` | The split-horizon view's name; blank renders in every view | A view of the zone's group, by name (case-insensitive) |
+| `view` | The split-horizon view's name; blank renders in every view | A view of the zone's group, by name (case-insensitive). Blank = every view |
 | `comment` | The record's `comment` tag | Stored as the `comment` tag (records have no comment column, so a `comment` tag set in the record form *is* this column; clearing the cell removes it). Never reaches a DNS server, so a comment-only change does not bump the serial or queue a record op |
 | `managed` | Why a row is read-only: `ipam`, `pool`, `tailscale`, `netbird`, `kubernetes`, `acme` (a challenge TXT), `ddns` (written into the live zone by a dynamic-update client, #641) | Ignored |
+
+**A column that is not in the file says nothing** (#7275). Only `name`, `type`
+and `value` have to be there. A record keeps what the file has no column for:
+its TTL, its numbers, its view, its comment. A blank cell in a column that is
+there clears the value, as the table says. The preview's `notes` name the
+columns that are missing and every heading that was not read (`Views`, say).
 
 CAA, TLSA, SSHFP, NAPTR, SVCB / HTTPS and the other structured types have no
 columns of their own because the model stores them as one presentation-format
@@ -2372,6 +2378,22 @@ rdata string; edit them in `value` exactly as the record form takes them
    type and value; of identical twins, the first not already matched. Anything
    else that differs (TTL, priority, weight, port, comment) is an update.
    Matching nothing makes the row a new record.
+
+**In a file that does not have every column**, a row without an `id` stands
+for every record that it describes: without a `view` column, the one of each
+view that has it. (An MX or SRV with other numbers is another record.) An
+export has a row for each record, so rows that are alike count as one. Where
+rows for one name, type and value differ, each stands for the records that are
+as it says, and a row that is as none of them is an error: the file does not
+say which record it changes. Add the column `view` or `id`.
+
+**A new record without a view** is answered in every view that serves the
+zone, as one added in the record form is, and the preview's `notes` say how
+many there are. When the file has no `view` column and only views have the
+name, or have its records of that type, the row is an error that names those
+views: a new address for an inside name would be answered outside (#7275). Add
+the column to say where it belongs. In a zone pinned to a view there is no
+such question.
 
 Two rows that resolve to one record make the second an error, and so does a
 row that would leave the zone holding the same record twice — two identical new

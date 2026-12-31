@@ -8303,6 +8303,8 @@ export interface DNSSheetImportPreview {
   unchanged: DNSSheetRecordChange[];
   errors: DNSSheetRowIssue[];
   skipped: DNSSheetRowIssue[];
+  /** What the file's columns mean for the zone, in words (#7275). */
+  notes?: string[];
 }
 
 export interface DNSSheetImportCommit {

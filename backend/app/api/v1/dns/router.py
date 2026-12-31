@@ -14566,6 +14566,9 @@ class SheetImportPreviewResponse(BaseModel):
     errors: list[SheetRowIssue]
     # Rows / records left alone on purpose, each with its reason.
     skipped: list[SheetRowIssue]
+    # #7275 — what the file's columns mean for the zone, in words: a heading
+    # that was not read, what the records keep, new records without a view.
+    notes: list[str] = Field(default_factory=list)
 
 
 class SheetImportCommitResponse(BaseModel):
@@ -14578,6 +14581,8 @@ class SheetImportCommitResponse(BaseModel):
     deleted: int
     unchanged: int
     skipped: list[SheetRowIssue] = Field(default_factory=list)
+    # As in the preview (#7275).
+    notes: list[str] = Field(default_factory=list)
     target_serial: int | None = None
     provider_warning: str | None = None
     # #6242 — see ``RecordResponse.zone_warning``.
@@ -14766,6 +14771,7 @@ async def _plan_sheet_import(
         views_by_name={v.name: v.id for v in views},
         mode=mode,
         validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
+        pinned=zone.view_id is not None,
     )
     return fmt, plan, {v.id: v.name for v in views}
 
@@ -14854,6 +14860,7 @@ async def import_zone_spreadsheet_preview(
         ],
         errors=[_sheet_issue(i) for i in plan.errors],
         skipped=[_sheet_issue(i) for i in plan.skipped],
+        notes=plan.notes,
     )
 
 
@@ -15072,6 +15079,7 @@ async def import_zone_spreadsheet_commit(
         deleted=len(plan.deletes),
         unchanged=len(plan.unchanged),
         skipped=[_sheet_issue(i) for i in plan.skipped],
+        notes=plan.notes,
         target_serial=target_serial,
         provider_warning=provider_warning,
         zone_warning=zone_warning,
