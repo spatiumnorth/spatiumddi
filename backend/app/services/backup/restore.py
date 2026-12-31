@@ -93,6 +93,7 @@ from app.services.backup.rewrap import (
     rewrap_secrets,
 )
 from app.services.backup.targets.base import PRE_RESTORE_KEEP_LAST_N, PRE_RESTORE_PREFIX
+from app.services.dns.dnssec_signers import PER_SERVER_SIGNING_DRIVERS
 from app.services.domain_refresh import forget_unanswered_dnssec
 
 logger = structlog.get_logger(__name__)
@@ -154,11 +155,8 @@ class RestoreOutcome:
     migration: MigrationOutcome | None = None
     rewrap: RewrapOutcome | None = None
     # Operator-actionable post-restore advisories that don't block
-    # the restore. Currently used to flag PowerDNS DNSSEC zones —
-    # signing keys live in the agent's LMDB volume (not in this
-    # archive), so a restored DNSSEC-enabled zone re-signs on the
-    # destination agent and produces *new* DS records the operator
-    # must re-publish to the parent registrar.
+    # the restore: the signed zones, whose private keys are not in an
+    # archive, the tables a selective restore reached, and the like.
     warnings: list[str] = field(default_factory=list)
     # Backup targets whose ``in_progress`` claim came back inside the
     # archive and was settled (#2097). Empty when none.
@@ -1085,27 +1083,25 @@ def _prune_pre_restore_safety_dumps(*, keep: Path) -> None:
 
 
 async def _collect_post_restore_warnings(db_url: str) -> list[str]:
-    """Surface operator-actionable advisories after a restore.
+    """Name the DNSSEC-signed zones whose private keys are not in the archive.
 
-    Currently flags PowerDNS DNSSEC zones (issue #127 Phase 4d):
-    DNSSEC signing keys live in the agent's LMDB volume (NOT in
-    this archive), so the destination agent will regenerate keys
-    and produce *new* DS records on its first sync. The operator
-    must re-publish those DS records to the parent registrar or
-    DNSSEC validation will fail externally. The warning includes
-    the count + a sample of zone names so the operator knows how
-    much registrar work is queued up.
+    Every engine that signs keeps its keys on the DNS server's own disk
+    (``PER_SERVER_SIGNING_DRIVERS``: BIND9, PowerDNS, Technitium, #127 Phase 4d,
+    #6583). A new or emptied server signs with new ones, and until their DS
+    records stand at the parent, validating resolvers refuse the zone. Whether a
+    server still has its keys cannot be seen from here, so the words hold for
+    both cases.
     """
     pg_env, _dbname = _pg_env_from_url(db_url)
     full_env = _pg_subprocess_env(pg_env)  # allowlisted env, not the full api env (#1572)
+    drivers = ", ".join(f"'{d}'" for d in sorted(PER_SERVER_SIGNING_DRIVERS))
+    # The count is of all of them; the names are the first ten.
     sql = (
-        "SELECT z.name FROM dns_zone z "
-        "JOIN dns_server_group g ON g.id = z.group_id "
-        "JOIN dns_server s ON s.group_id = g.id "
-        "WHERE z.dnssec_enabled = TRUE "
-        "AND z.deleted_at IS NULL "
-        "AND s.driver = 'powerdns' "
-        "GROUP BY z.name ORDER BY z.name LIMIT 11;"
+        "SELECT count(*) OVER (), z.name FROM dns_zone z "
+        "WHERE z.dnssec_enabled AND z.deleted_at IS NULL "
+        "AND EXISTS (SELECT 1 FROM dns_server s "
+        f"WHERE s.group_id = z.group_id AND s.driver IN ({drivers})) "
+        "GROUP BY z.name ORDER BY z.name LIMIT 10;"
     )
     proc = await asyncio.create_subprocess_exec(
         "psql",
@@ -1125,20 +1121,27 @@ async def _collect_post_restore_warnings(db_url: str) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    zones = [line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
-    if not zones:
+    rows = [
+        line.strip().split("|", 1)
+        for line in stdout.decode(errors="replace").splitlines()
+        if "|" in line
+    ]
+    if not rows:
         return []
-    sample = ", ".join(zones[:10])
-    suffix = f" (and {len(zones) - 10} more)" if len(zones) > 10 else ""
+    total = int(rows[0][0])
+    more = f" (and {total - len(rows)} more)" if total > len(rows) else ""
     return [
-        (
-            f"PowerDNS DNSSEC: {len(zones)} signed zone(s) restored — "
-            f"{sample}{suffix}. Signing keys live in the agent's LMDB "
-            f"volume (not in this archive), so the destination agent "
-            f"will regenerate keys on first sync and produce NEW DS "
-            f"records. Re-publish those DS records to each zone's "
-            f"parent registrar or external DNSSEC validation will fail."
-        )
+        f"DNSSEC: {total} signed zone{'' if total == 1 else 's'} restored: "
+        + ", ".join(name for _total, name in rows)
+        + more
+        + ". The private signing keys are not in a backup: each DNS server keeps its own on "
+        "its own disk. A server that still has them signs as before. A new or emptied server "
+        "makes new keys, and validating resolvers refuse the zone until its new DS records are "
+        "published at the parent. Open each zone's DNSSEC card, and publish the DS records it "
+        "shows where the parent has others. BIND9 shows those of a new key about a day after "
+        "signing; until then, taking the old DS records out at the parent lets the zone "
+        "resolve, unsigned. If the new server has another name than the old one, delete the "
+        "old one from the group first, or the card goes on showing the old DS records."
     ]
 
 
@@ -1761,14 +1764,15 @@ async def _apply_backup_restore_inner(
     if cluster.checked:
         host_warnings = [w for w in host_warnings or [] if not host_intents.is_unchecked(w)]
 
-    # Phase 4d (issue #127): scan the restored DB for PowerDNS
-    # DNSSEC-enabled zones and surface a registrar-republish
-    # advisory. Failure here is non-fatal — the data is in.
-    try:
-        post_warnings = await _collect_post_restore_warnings(db_url)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("backup_restore_warning_scan_failed", error=str(exc))
-        post_warnings = []
+    # Phase 4d (issue #127): scan the restored DB for signed zones and
+    # surface a registrar-republish advisory. Failure here is non-fatal — the
+    # data is in. A selective restore that reached no zone has nothing to say.
+    post_warnings: list[str] = []
+    if restored_tables is None or "dns_zone" in restored_tables:
+        try:
+            post_warnings = await _collect_post_restore_warnings(db_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup_restore_warning_scan_failed", error=str(exc))
 
     # #2097 — the archive holds its own run's ``in_progress`` claim. Settle
     # it now, or the target refuses Run now and sits off its schedule until

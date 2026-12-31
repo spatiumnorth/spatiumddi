@@ -244,14 +244,14 @@ SECTIONS: tuple[Section, ...] = (
             "views, ACLs, blocklists + entries + exceptions, DNS "
             "GSLB pools + members, TSIG keys, trust anchors, "
             "per-server zone-state + runtime state, server "
-            "options, record-ops queue. NOTE for PowerDNS-driver "
-            "groups: DNSSEC signing keys live in the agent's LMDB "
-            "store on its persistent volume — they are NOT inside "
-            "this archive. Restoring DNSSEC-enabled PowerDNS zones "
-            "to a fresh agent regenerates the keys and produces "
-            "new DS records, which must be re-published to the "
-            "parent registrar. The restore endpoint surfaces this "
-            "as a warning when applicable."
+            "options, record-ops queue. NOTE for signed zones: the "
+            "private DNSSEC keys are NOT inside the archive. Each DNS "
+            "server (BIND9, PowerDNS, Technitium) keeps its own on "
+            "its own disk. Restoring signed zones to a new or emptied "
+            "server produces new keys and new DS records, which must "
+            "be published at the parent (the registrar, as a rule) "
+            "before validating resolvers accept the zone. The result "
+            "of the restore names the signed zones."
         ),
         tables=(
             "dns_server_group",

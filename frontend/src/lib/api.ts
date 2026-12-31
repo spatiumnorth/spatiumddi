@@ -3362,8 +3362,8 @@ export interface BackupRestoreResponse {
   note: string;
   selective?: boolean;
   restored_sections?: string[] | null;
-  // Operator-actionable post-restore advisories (issue #127 Phase 4d) —
-  // currently surfaces the PowerDNS DNSSEC re-sign / re-publish caveat.
+  // Operator-actionable post-restore advisories (issue #127 Phase 4d): the
+  // signed zones, whose DS records may have to be published again, and others.
   warnings?: string[];
   /** Null when the restore did not touch the sessions, -1 when ending them
    *  failed. */

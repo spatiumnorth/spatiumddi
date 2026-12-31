@@ -1019,6 +1019,7 @@ A backup leaves out the rows of four sections: the logs, the scan history, the m
 |---|---|
 | DHCP daemon state | The servers' own lease files. The leases SpatiumDDI knows are in its database and so in the archive (section `leases`, volatile), as they were when it was made. |
 | DNS daemon state | All records live in DB; the BIND9 zone files are templated by the agent on apply. |
+| Private DNSSEC signing keys | Each DNS server (BIND9, PowerDNS, Technitium) makes its own and keeps them on its own disk. The database holds the public side: DS records and key status. After a restore that comes with a new or emptied DNS server, a signed zone has new keys and its new DS records must be published at the parent; the restore's result names every such zone (#6583). See [After a restore or on a new DNS server](DNS.md#after-a-restore-or-on-a-new-dns-server). |
 | DNS query log / DHCP activity log | Short-lived diagnostic data, and a record of which client asked for which name. Sectioned as `logs` (volatile). |
 | nmap scan history | Often huge, regenerable. Sectioned as `nmap_history` (volatile). |
 | Metric samples | Volatile, short retention. Sectioned as `metrics` (volatile). |

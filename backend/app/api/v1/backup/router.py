@@ -316,9 +316,8 @@ class RestoreOutcomeResponse(BaseModel):
     migration: MigrationOutcomeResponse | None = None
     rewrap: RewrapOutcomeResponse | None = None
     # Operator-actionable post-restore advisories (issue #127
-    # Phase 4d). Currently surfaces the PowerDNS DNSSEC re-sign
-    # caveat — the destination agent regenerates LMDB keys on
-    # first sync and produces new DS records.
+    # Phase 4d): the signed zones, whose private keys are not in an
+    # archive (#6583), the tables a selective restore reached, ....
     warnings: list[str] = []
     # Sessions that were live when the restore ended them; None when the
     # restore did not touch the session table, -1 when ending them failed.
