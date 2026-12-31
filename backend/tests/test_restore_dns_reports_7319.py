@@ -21,7 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.drivers.dns.base import RecordData
-from app.models.dns import DNSRecord, DNSServer, DNSServerZoneState, DNSView, DNSZone
+from app.models.dns import (
+    DNSRecord,
+    DNSRecordOp,
+    DNSServer,
+    DNSServerZoneState,
+    DNSView,
+    DNSZone,
+)
 from app.services.dns import drift as drift_mod
 from app.services.dns import pull_from_server as pfs
 from app.services.dns.record_ops import resolve_primary_server
@@ -212,6 +219,40 @@ async def test_powerdns_drops_our_names_from_a_zone_its_clients_write_to(
             "phone": "192.0.2.51",
             "laptop": "192.0.2.50",
         }
+
+
+@pytest.mark.parametrize("is_older", [False, True], ids=["", "older-agent"])
+@pytest.mark.parametrize("was", ["A", "CNAME"])
+async def test_an_address_that_became_an_alias_is_one_again(
+    site: Site, was: str, is_older: bool
+) -> None:
+    """And the other way round. PowerDNS keeps nothing beside an alias: an older agent has
+    the restored record refused as long as the other one is there. That one is taken out
+    after the full write, so the restored one goes out once more behind it. Without that
+    the name had no record at all."""
+    group, (agent,) = await site.group("powerdns")
+    agent.is_older = is_older
+    zone = await site.dynamic_zone(group, ZONE)
+    values = {"A": "192.0.2.1", "CNAME": f"web.{ZONE}"}
+    www = await site.add(group, zone, "www", values[was], was)
+    await agent.sync()
+    before = {k: v for k, v in agent.zones[ZONE].items() if k[0] == "www"}
+    assert list(before) == [("www", was)]
+    dump = await site.backup()
+    await site.delete(group, zone, www)
+    now = "CNAME" if was == "A" else "A"
+    await site.add(group, zone, "www", values[now], now)
+    await agent.sync()
+    assert ("www", now) in agent.zones[ZONE]
+
+    await site.restore(dump)
+
+    queued = select(DNSRecordOp.op, DNSRecordOp.created_at).where(DNSRecordOp.state == "pending")
+    ops = dict((await site.db.execute(queued)).tuples().all())
+    await agent.sync()
+    assert {k: v for k, v in agent.zones[ZONE].items() if k[0] == "www"} == before
+    # Also in this order where an older archive has no number for it.
+    assert ops["delete"] < ops["create"]
 
 
 async def test_a_name_on_its_way_out_is_not_taken_for_a_clients(site: Site) -> None:

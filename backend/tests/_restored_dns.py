@@ -47,6 +47,12 @@ def later(serial: int, other: int) -> bool:
     return 0 < (serial - other) % SERIAL_SPACE < 2**31
 
 
+def _beside(key: tuple[str, str], others: Iterable[tuple[str, str]]) -> bool:
+    """Whether ``others`` has a record that this one cannot stand beside. An alias stands
+    alone, and PowerDNS refuses what is put beside one."""
+    return any(n == key[0] and t != key[1] and "CNAME" in (t, key[1]) for n, t in others)
+
+
 class Agent:
     """What an agent does with what the control plane answers it: write every zone when
     the structural tag moves and when it starts, else only apply the ops, then report its
@@ -69,6 +75,9 @@ class Agent:
         self.files: dict[str, tuple[int, dict[tuple[str, str], set[str]]]] = {}
         # BIND9's list of the names it was sent, of each zone that clients write to.
         self.owned: dict[str, set[tuple[str, str]]] = {}
+        # A PowerDNS agent from before this release: in a zone that clients write to it
+        # leaves out a record that PowerDNS refuses beside the one it holds.
+        self.is_older = False
 
     async def poll(self) -> dict[str, Any] | None:
         """One config poll. None when the answer is 304 (nothing changed)."""
@@ -131,7 +140,10 @@ class Agent:
         if self.driver == "technitium":
             return sent
         ours = owned if self.driver == "bind9" and owned is not None else set()
-        return {**{k: v for k, v in held.items() if k not in ours}, **sent}
+        kept = {k: v for k, v in held.items() if k not in ours}
+        if self.is_older:
+            return {**kept, **{k: v for k, v in sent.items() if not _beside(k, kept)}}
+        return {**{k: v for k, v in kept.items() if not _beside(k, sent)}, **sent}
 
     async def clients_write(self, zone: str, **hosts: str | None) -> dict[str, Any]:
         """Its clients register an address each, or take their name away (None), and the
@@ -168,6 +180,7 @@ class Agent:
             members = [record["value"]]
         rrsets.pop(key, None)
         if members:
+            assert self.driver != "powerdns" or not _beside(key, rrsets), "it refuses that"
             rrsets[key] = set(members)
         if (ours := self.owned.get(op["zone_name"])) is not None:
             (ours.add if members else ours.discard)(key)
@@ -270,10 +283,12 @@ class Site:
     def _records(self, group_id: uuid.UUID, zone_id: uuid.UUID) -> str:
         return f"/api/v1/dns/groups/{group_id}/zones/{zone_id}/records"
 
-    async def add(self, group_id: uuid.UUID, zone_id: uuid.UUID, name: str, value: str) -> str:
+    async def add(
+        self, group_id: uuid.UUID, zone_id: uuid.UUID, name: str, value: str, rtype: str = "A"
+    ) -> str:
         resp = await self.client.post(
             self._records(group_id, zone_id),
-            json={"name": name, "record_type": "A", "value": value},
+            json={"name": name, "record_type": rtype, "value": value},
             headers=self.headers,
         )
         assert resp.status_code == 201, resp.text

@@ -368,10 +368,10 @@ BEGIN
     IF to_regclass('pg_temp.spatium_live_dns_record') IS NULL THEN
         RETURN;
     END IF;
-    CREATE TEMPORARY TABLE spatium_dns_removal ON COMMIT DROP AS
+    CREATE TEMPORARY TABLE spatium_dns_change ON COMMIT DROP AS
         SELECT DISTINCT ON (s.id, z.id, l.label, l.record_type)
-               gen_random_uuid() AS id, s.id AS server_id, z.id AS zone_id,
-               z.name AS zone_name, z.last_serial,
+               gen_random_uuid() AS id, 'delete' AS op, now() AS created_at,
+               s.id AS server_id, z.id AS zone_id, z.name AS zone_name, z.last_serial,
                jsonb_build_object('name', l.name, 'type', l.record_type, 'value', l.value,
                    'priority', l.priority, 'weight', l.weight, 'port', l.port,
                    'rrset', jsonb_build_object('members', '[]'::jsonb)) AS record
@@ -386,15 +386,35 @@ BEGIN
               WHERE r.zone_id = z.id AND lower(r.name) = l.label
                 AND r.record_type = l.record_type
                 AND to_jsonb(r) ->> 'deleted_at' IS NULL);
+    -- PowerDNS has no record beside an alias. An older agent's full write leaves out the
+    -- restored one while the other is still there: it goes out again, after the removal.
+    INSERT INTO pg_temp.spatium_dns_change
+        SELECT gen_random_uuid(), 'create', n.created_at + interval '1 microsecond',
+               n.server_id, n.zone_id, n.zone_name, n.last_serial,
+               jsonb_build_object('name', min(r.name), 'type', r.record_type,
+                   'value', min(r.value), 'rrset', jsonb_build_object(
+                       'ttl', min(coalesce(r.ttl, z.ttl)),
+                       'members', jsonb_agg(DISTINCT jsonb_strip_nulls(jsonb_build_object(
+                           'value', r.value, 'priority', r.priority, 'weight', r.weight,
+                           'port', r.port)))))
+          FROM (SELECT DISTINCT created_at, server_id, zone_id, zone_name, last_serial,
+                       lower(record ->> 'name') AS label, record ->> 'type' = 'CNAME' AS was_alias
+                  FROM pg_temp.spatium_dns_change) n
+          JOIN public.dns_zone z ON z.id = n.zone_id
+          JOIN public.dns_record r ON r.zone_id = n.zone_id AND lower(r.name) = n.label
+               AND (r.record_type = 'CNAME') <> n.was_alias
+         WHERE to_jsonb(r) ->> 'deleted_at' IS NULL
+         GROUP BY n.created_at, n.server_id, n.zone_id, n.zone_name, n.last_serial, n.label,
+                  r.record_type;
     INSERT INTO public.dns_record_op
-           (id, server_id, zone_name, op, record, target_serial, state, attempts)
-        SELECT id, server_id, zone_name, 'delete', record, last_serial, 'pending', 0
-          FROM pg_temp.spatium_dns_removal;
+           (id, server_id, zone_name, op, record, target_serial, state, attempts, created_at)
+        SELECT id, server_id, zone_name, op, record, last_serial, 'pending', 0, created_at
+          FROM pg_temp.spatium_dns_change;
     IF EXISTS (SELECT 1 FROM information_schema.columns
                 WHERE table_schema = 'public' AND table_name = 'dns_record_op'
                   AND column_name = 'zone_id') THEN
         UPDATE public.dns_record_op o SET zone_id = n.zone_id
-          FROM pg_temp.spatium_dns_removal n WHERE n.id = o.id;
+          FROM pg_temp.spatium_dns_change n WHERE n.id = o.id;
     END IF;
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING '{marker}-failed: %', SQLERRM;

@@ -3322,6 +3322,21 @@ class PowerDNSDriver(DriverBase):
                             headers=headers,
                             json={"rrsets": rrsets},
                         )
+                        if resp.status_code in _RRSET_REFUSAL_STATUSES and zone_payload.get(
+                            "update_acl"
+                        ):
+                            # Not swept (above), so a name of the bundle may
+                            # hold what cannot stand beside its record. That
+                            # goes in the same change (#7319).
+                            displaced = self._displaced_rrsets(client, headers, zone_name, rrsets)
+                            if displaced:
+                                deleted = len(displaced)
+                                rrsets = [*displaced, *rrsets]
+                                resp = client.patch(
+                                    f"{_PDNS_API_BASE}/zones/{zone_name}",
+                                    headers=headers,
+                                    json={"rrsets": rrsets},
+                                )
                         soa_landed = True
                         if resp.status_code in _RRSET_REFUSAL_STATUSES:
                             # PowerDNS applies a PATCH as one transaction, so
@@ -3538,6 +3553,41 @@ class PowerDNSDriver(DriverBase):
         when PowerDNS already served a higher serial the zone moved on from
         THAT one (#1968), and the control plane learns it from the report."""
         return getattr(self, "_op_reached", {}).get(zone_name.rstrip(".").lower())
+
+    def _displaced_rrsets(
+        self,
+        client: httpx.Client,
+        headers: dict[str, str],
+        zone_name: str,
+        rrsets: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """``DELETE`` changes for what PowerDNS holds at a name of ``rrsets``
+        and cannot keep beside its record: an alias, or anything at all where
+        the bundle has an alias (#7319).
+
+        A zone that RFC 2136 clients write to is not swept, so a name that was
+        an address and is an alias in the bundle kept its address, and
+        PowerDNS refused the alias for as long as it did. The bundle wins, as
+        it does on BIND9 (``_carried_records``). In a zone that cannot be read
+        nothing gives way, and the refusal stands."""
+        try:
+            resp = client.get(f"{_PDNS_API_BASE}/zones/{zone_name}", headers=headers)
+            current = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("powerdns_zone_read_failed", zone=zone_name, error=str(exc))
+            return []
+        if not isinstance(current, dict):
+            log.warning("powerdns_zone_read_failed", zone=zone_name, status=resp.status_code)
+            return []
+        sent: dict[str, set[str]] = {}
+        for rs in rrsets:
+            sent.setdefault(str(rs["name"]).lower(), set()).add(str(rs["type"]).upper())
+        return [
+            held
+            for held in _absent_rrsets(zone_name, rrsets, current)
+            if (types := sent.get(held["name"].lower()))
+            and (held["type"] == "CNAME" or "CNAME" in types)
+        ]
 
     def _apply_rrsets_singly(
         self,
