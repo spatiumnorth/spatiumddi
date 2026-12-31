@@ -260,19 +260,23 @@ async def count_streaming_replicas(db: AsyncSession) -> int | None:
 
     The base backup a new instance is made from streams as well (CNPG's
     ``<instance>-join``), but never says how far it has replayed. ``None`` when
-    the list cannot be read.
+    the list cannot be read, or hides the states from the app's role.
     """
     try:
         async with db.begin_nested():
-            return await db.scalar(
-                text(
-                    "SELECT count(DISTINCT application_name) FROM pg_stat_replication "
-                    "WHERE state = 'streaming' AND replay_lsn IS NOT NULL"
+            streaming, hidden = (
+                await db.execute(
+                    text(
+                        "SELECT count(DISTINCT application_name) "
+                        "FILTER (WHERE state = 'streaming' AND replay_lsn IS NOT NULL), "
+                        "bool_or(state IS NULL) FROM pg_stat_replication"
+                    )
                 )
-            )
+            ).one()
     except Exception as exc:  # noqa: BLE001 - any failure means "unknown"
         logger.info("postgres_walsenders_unreadable", error=str(exc)[:200])
         return None
+    return None if hidden else streaming
 
 
 async def read_supervisor_verdicts(db: AsyncSession, now: datetime) -> dict[str, dict[str, Any]]:

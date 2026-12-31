@@ -601,9 +601,10 @@ the reference topologies are in
   accepting writes while fewer than `number` synchronous replicas are
   available; *preferred* falls back to asynchronous instead. *Required* starts
   once a replica is Ready and streams, and asks for as many as do until there
-  are `number` of them, so a replica that is still being made, or has stopped,
-  holds no write up (#7107). What it asks for already it goes on asking for
-  when a replica goes away. The seed
+  are `number` of them, so a replica that is not there yet holds no write up
+  (#7107); until then a failover can lose commits, as without the setting. What
+  it asks for already it goes on asking for: a replica that goes away later does
+  stop writes. The seed
   supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
   later shrinks, `number` is lowered to fit and the block turns off below 2
   members, so a demote or dead-node replace never fails the chart render.

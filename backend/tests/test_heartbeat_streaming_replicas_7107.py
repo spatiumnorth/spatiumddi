@@ -31,7 +31,7 @@ async def cluster(db_session: AsyncSession) -> _Cluster:
     return cluster
 
 
-async def _walsenders(db: AsyncSession, *rows: tuple[str, str, str | None]) -> None:
+async def _walsenders(db: AsyncSession, *rows: tuple[str, str | None, str | None]) -> None:
     """The primary's list, as a temporary table that hides the real view."""
     await db.execute(
         text(
@@ -64,10 +64,13 @@ async def _walsenders(db: AsyncSession, *rows: tuple[str, str, str | None]) -> N
         ),
         # A replica that came back before its old line was gone.
         ([("pg-2", "streaming", _REPLAYS), ("pg-2", "streaming", _REPLAYS)], 1),
+        # The app's role is not in ``pg_monitor`` (``appRoleMonitor: false``, or not
+        # granted yet): it sees the names and no state. That is not known, not none.
+        ([("pg-2", None, None), ("pg-3", None, None)], None),
     ],
 )
 async def test_a_replica_counts_when_it_streams_and_replays(
-    db_session: AsyncSession, rows: list[tuple[str, str, str | None]], count: int
+    db_session: AsyncSession, rows: list[tuple[str, str | None, str | None]], count: int | None
 ) -> None:
     await _walsenders(db_session, *rows)
     assert await postgres_instances.count_streaming_replicas(db_session) == count

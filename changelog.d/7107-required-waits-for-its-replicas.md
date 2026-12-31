@@ -6,5 +6,6 @@
   minutes before it existed. Nobody could sign in or save anything in the
   meantime. This showed after a restore onto one rebuilt node, when the other
   nodes were promoted again. The same happened when *Required* was saved while a
-  replica was away. Now the database waits for no more replicas than are ready
-  and streaming.
+  replica was away. Now the database waits for a replica only once that one is
+  ready and streams. One that goes away later still stops writes, as *Required*
+  says.
