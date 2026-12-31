@@ -386,6 +386,83 @@ async def test_a_deployment_that_got_another_model_gets_its_numbers_back(
     assert (vendor.seen[-1]["max_tokens"], vendor.seen[-1]["temperature"]) == (2048, 0.3)
 
 
+_UNKNOWN = _error("Unrecognized request argument supplied: max_completion_tokens")
+_TOO_LONG = _error(
+    "This model's maximum context length is 200000 tokens. However, your messages resulted in "
+    "200001 tokens.",
+    "messages",
+    "context_length_exceeded",
+)
+
+
+@pytest.mark.parametrize("takes_a_temperature", [True, False])
+async def test_a_deployment_that_got_an_older_model_answers_at_once(
+    vendor: _Vendor, takes_a_temperature: bool
+) -> None:
+    """What the last model refused, this one wants, and it does not know the other name."""
+    await _ask(vendor)
+
+    def _older(body: dict[str, Any]) -> dict[str, Any] | None:
+        if "max_completion_tokens" in body:
+            return _UNKNOWN
+        if takes_a_temperature or "temperature" not in body:
+            return None
+        return _error("`temperature` is deprecated for this model.")
+
+    vendor.refuses = _older
+    for requests in (2 if takes_a_temperature else 3, 1, 1):
+        vendor.seen.clear()
+        assert await _ask(vendor) == _ANSWER
+        assert len(vendor.seen) == requests
+        assert vendor.seen[-1]["max_tokens"] == 2048
+        assert vendor.seen[-1].get("temperature") == (0.3 if takes_a_temperature else None)
+
+
+@pytest.mark.parametrize(("options", "requests"), [({}, 3), ({"extra_body": {"top_p": 0.9}}, 4)])
+async def test_a_400_for_another_reason_is_told_and_what_is_known_stays(
+    vendor: _Vendor, options: dict[str, Any], requests: int
+) -> None:
+    """It is the same model. The question is too long, however it is asked."""
+    await _ask(vendor, options=options)
+    asked = vendor.seen[-1]
+    vendor.refuses = lambda body: _as_openai(body) or _TOO_LONG
+    vendor.seen.clear()
+
+    with pytest.raises(BadRequestError) as told:
+        await _ask(vendor, options=options)
+
+    assert _TOO_LONG["message"] in str(told.value)
+    assert len(vendor.seen) == requests
+    # No question goes out twice.
+    assert [body for body in vendor.seen if body == asked] == [asked]
+
+    vendor.refuses = _as_openai
+    vendor.seen.clear()
+    assert await _ask(vendor, options=options) == _ANSWER
+    assert len(vendor.seen) == 1
+
+
+async def test_no_question_takes_more_than_four_requests(vendor: _Vendor) -> None:
+    """One, and one more for each field, whatever the server says."""
+    await _ask(vendor)
+    vendor.seen.clear()
+    refused = iter(("top_p", "temperature", "max_tokens"))
+
+    def _refuses(_body: dict[str, Any]) -> dict[str, Any]:
+        if len(vendor.seen) == 1:
+            return _TOO_LONG
+        field = next(refused, "seed")
+        return _error(f"Unsupported parameter: '{field}'", field, "unsupported_parameter")
+
+    vendor.refuses = _refuses
+
+    with pytest.raises(BadRequestError) as told:
+        await _ask(vendor, options={"extra_body": {"top_p": 0.9}})
+
+    assert _TOO_LONG["message"] in str(told.value)
+    assert len(vendor.seen) == 4
+
+
 async def test_the_chat_is_answered_by_a_reasoning_model(
     db_session: AsyncSession, vendor: _Vendor
 ) -> None:
