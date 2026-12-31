@@ -940,9 +940,13 @@ async def _commit_vrf(
     actor: _Actor,
     now: datetime,
     customer_id: uuid.UUID | None,
+    here: uuid.UUID | None,
 ) -> tuple[CommitEntityResult, uuid.UUID | None]:
+    """``here`` is the VRF that the check found it to be (it may have another name)."""
     key = _vrf_key(imported.name, imported.rd)
-    existing = await _find_vrf(db, imported.name, imported.rd)
+    existing = await db.get(VRF, here) if here else None
+    if existing is None:
+        existing = await _find_vrf(db, imported.name, imported.rd)
     if existing is not None:
         if action == "skip":
             return (
@@ -1766,7 +1770,7 @@ async def _commit_import(
             raise ValueError(f"target IP space {target_space_id} does not exist")
 
     # Preflight: no name in the plan may stand for two VRFs (#7157).
-    await check_names(db, preview, space_strategy=space_strategy)
+    vrfs_here = await check_names(db, preview, space_strategy=space_strategy)
 
     # Plain values, never the ORM row: a failed entity's savepoint rollback
     # (or any rollback) expires loaded objects, and the next ``_audit`` would
@@ -1827,7 +1831,13 @@ async def _commit_import(
         try:
             async with _entity_savepoint(db):
                 res, vid = await _commit_vrf(
-                    db, v, action=_action(key), actor=snap, now=now, customer_id=cust_id
+                    db,
+                    v,
+                    action=_action(key),
+                    actor=snap,
+                    now=now,
+                    customer_id=cust_id,
+                    here=vrfs_here.get(v.name),
                 )
                 if vid is not None:
                     vrf_name_to_id[v.name] = vid

@@ -565,6 +565,151 @@ async def test_a_vrf_renamed_here_keeps_its_ip_space(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("which", [0, 1])
+async def test_a_vrf_without_an_rd_renamed_here_keeps_its_ip_space_too(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, which: int
+) -> None:
+    """Its IP space has its name still, and is linked to the VRF with this NetBox id."""
+    _two_customers(nb, rds=(None, None))
+    first = await _import(db_session, admin)
+    before = await _hosts(db_session)
+    renamed = update(VRF).where(VRF.name == first.vrfs[which].name).values(name="Renamed here")
+    await db_session.execute(renamed)
+    # A new one of that name, made by hand, has less to say for itself.
+    db_session.add(VRF(name=first.vrfs[which].name))
+    await db_session.commit()
+
+    again = await _preview(db_session)
+    assert again.vrfs[which].name == "Renamed here"
+    assert (await _commit(db_session, admin, again)).total_created == 0
+
+    # The plan from before the renaming still fits, and makes no second VRF.
+    assert (await _commit(db_session, admin, first)).total_created == 0
+    assert await _hosts(db_session) == before
+
+
+@pytest.mark.asyncio
+async def test_the_id_alone_does_not_make_two_vrfs_one(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """Every NetBox counts from 1. ACME's VRF and its IP space have other names here."""
+    for who in ("acme", "umbrella"):
+        nb.rows = {}
+        vrf = nb.vrf("MGMT", id=1)
+        nb.prefix(LAN, vrf=vrf)
+        nb.address("10.232.0.10/24", who, vrf=vrf)
+        await _import(db_session, admin)
+        if who == "acme":
+            for model in (VRF, IPSpace):
+                named = update(model).where(model.name == "MGMT").values(name="ACME")
+                await db_session.execute(named)
+            await db_session.commit()
+    assert await _hosts(db_session) == {"ACME": ["acme"], "MGMT": ["umbrella"]}
+
+
+async def _give_rd(db: AsyncSession, nb: NetBoxServer, vrf: dict[str, Any], where: str) -> None:
+    """The second RD of ``cust-a``, in NetBox or here."""
+    if where == "NetBox":
+        vrf["rd"] = "65010:11"
+        for kind in ("ipam/prefixes", "ipam/ip-addresses"):
+            for row in nb.rows[kind]:
+                row["vrf"]["rd"] = "65010:11"
+    else:
+        await db.execute(update(VRF).values(route_distinguisher="65010:11"))
+        await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renamed_here", [False, True])
+@pytest.mark.parametrize(("where", "other"), [("NetBox", "SpatiumDDI"), ("SpatiumDDI", "NetBox")])
+async def test_the_preview_asks_about_a_vrf_whose_rd_was_corrected(
+    db_session: AsyncSession,
+    admin: User,
+    nb: NetBoxServer,
+    where: str,
+    other: str,
+    renamed_here: bool,
+) -> None:
+    """Two installs can have one id, so another RD keeps them apart. A person knows."""
+    vrf = nb.vrf("cust-a", ACME)
+    nb.prefix(LAN, vrf=vrf)
+    nb.address("10.232.0.10/24", "a10", vrf=vrf)
+    await _import(db_session, admin)
+    here = "Renamed here" if renamed_here else "cust-a"
+    await db_session.execute(update(VRF).values(name=here))
+    await db_session.commit()
+
+    await _give_rd(db_session, nb, vrf, where)
+    plan = await _preview(db_session)
+
+    rds = {where: "65010:11", other: ACME}
+    assert plan.warnings[-1] == (
+        f"SpatiumDDI has VRFs from NetBox with another RD: '{here}' "
+        f"({rds['SpatiumDDI']} here, {rds['NetBox']} in NetBox). "
+        "The import takes them for new ones and brings their networks again. If one of them is "
+        "the same VRF, give it the right RD on both sides and preview again."
+    )
+    assert [s.name for s in plan.spaces if s.vrf_name] == [f"cust-a ({rds['NetBox']})"]
+
+    # What it asks for works.
+    await _give_rd(db_session, nb, vrf, other)
+    assert (await _import(db_session, admin)).warnings == []
+    assert await _hosts(db_session) == {"cust-a": ["a10"]}
+
+
+@pytest.mark.asyncio
+async def test_an_rd_that_moved_to_another_vrf_is_not_asked_about(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """The VRF here is found by its RD, so it is no other one's either."""
+    old = nb.vrf("cust-a", ACME)
+    await _import(db_session, admin)
+    old["rd"] = UMBRELLA
+    nb.vrf("cust-b", ACME)
+
+    plan = await _preview(db_session)
+
+    assert plan.warnings == [
+        f"VRF 'cust-a' (RD {UMBRELLA}) is imported as 'cust-a ({UMBRELLA})': "
+        "SpatiumDDI has another VRF called 'cust-a'."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_ip_space_linked_to_another_vrf_by_hand(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    """Its link says whose it is, also where the import had made it. The preview names it."""
+    vrf = nb.vrf("cust-a")
+    nb.prefix(LAN, vrf=vrf)
+    nb.address("10.232.0.10/24", "a10", vrf=vrf)
+    await _import(db_session, admin)
+    core = VRF(name="Core")
+    db_session.add(core)
+    await db_session.flush()
+    link = update(IPSpace).where(IPSpace.name == "cust-a")
+    await db_session.execute(link.values(vrf_id=core.id))
+    await db_session.commit()
+
+    own = f"cust-a (NetBox id {vrf['id']})"
+    plan = await _preview(db_session)
+    assert plan.warnings == [
+        f"The networks of VRF 'cust-a' (NetBox id {vrf['id']}) go into the IP space '{own}': "
+        "the name 'cust-a' is another VRF's.",
+        "IP spaces with the name of a VRF are linked to another one: 'cust-a' (to VRF 'Core'). "
+        "The import makes new ones and brings the networks again. If they belong in the "
+        "one that is here, take its link off for the import and preview again.",
+    ]
+    assert [s.name for s in plan.spaces if s.vrf_name] == [own]
+
+    # What it asks for works.
+    await db_session.execute(link.values(vrf_id=None))
+    await db_session.commit()
+    done = await _commit(db_session, admin, await _preview(db_session))
+    assert done.total_created == 0
+
+
+@pytest.mark.asyncio
 async def test_two_vrfs_under_other_names_here_get_two_ip_spaces(
     db_session: AsyncSession, admin: User, nb: NetBoxServer
 ) -> None:

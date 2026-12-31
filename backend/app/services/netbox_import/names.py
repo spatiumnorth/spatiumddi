@@ -28,8 +28,9 @@ from typing import Any, NamedTuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.ipam import IPSpace
 from app.models.vrf import VRF
-from app.services.tenancy import find_space_by_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 from .canonical import SOURCE_LABELS, ImportedVRF, ImportPreview
 
@@ -62,22 +63,31 @@ def _same_vrf(vrf: ImportedVRF, row: VRFRow) -> bool | None:
 
     The RD decides before the id does: two NetBox installs count from 1 each.
     """
-    if vrf.rd and row.rd:
-        return vrf.rd == row.rd
-    if vrf.netbox_id is not None and row.source_id is not None:
-        return str(vrf.netbox_id) == str(row.source_id)
-    return None
+    return vrf.rd == row.rd if vrf.rd and row.rd else _same_id(vrf, row)
+
+
+def _same_id(vrf: ImportedVRF, row: VRFRow) -> bool | None:
+    if vrf.netbox_id is None or row.source_id is None:
+        return None
+    return str(vrf.netbox_id) == str(row.source_id)
 
 
 class VRFNames:
     """The VRFs of one import, held against the ones that are here."""
 
     def __init__(
-        self, vrfs: Iterable[ImportedVRF], rows: Iterable[VRFRow] = (), *, source: str
+        self,
+        vrfs: Iterable[ImportedVRF],
+        rows: Iterable[VRFRow] = (),
+        links: Iterable[tuple[str, uuid.UUID]] = (),
+        *,
+        source: str,
     ) -> None:
         self._label = SOURCE_LABELS[source]
         self._rows = {r.id: r for r in rows}
         self._row_called = {r.name: r for r in self._rows.values()}
+        # IP space -> the VRF that it is linked to.
+        self._row_of_space = {space: self._rows[vrf] for space, vrf in links if vrf in self._rows}
         self.all = [NamedVRF(v) for v in vrfs]
         self._oldest_first = sorted(self.all, key=lambda n: n.vrf.netbox_id or 0)
         self._find_rows()
@@ -100,6 +110,7 @@ class VRFNames:
     async def here(cls, db: AsyncSession, vrfs: list[ImportedVRF], *, source: str) -> VRFNames:
         """The names of ``vrfs`` beside the VRFs in the database."""
         rows: list[VRFRow] = []
+        links: list[tuple[str, uuid.UUID]] = []
         if vrfs:
             columns = (VRF.id, VRF.name, VRF.route_distinguisher, VRF.custom_fields)
             found = await db.execute(select(*columns).order_by(VRF.created_at, VRF.id))
@@ -107,7 +118,14 @@ class VRFNames:
                 VRFRow(row_id, name, rd, (fields or {}).get(f"{source}_id"))
                 for row_id, name, rd, fields in found
             ]
-        return cls(vrfs, rows, source=source)
+            # The IP spaces that ``find_space_by_name`` finds, all at once.
+            linked = select(IPSpace.name, IPSpace.vrf_id).where(
+                IPSpace.vrf_id.is_not(None), IPSpace.deleted_at.is_(None)
+            )
+            if session_scope(db) is None:
+                linked = linked.where(IPSpace.tenant_id.is_(None))
+            links = [(name, vrf_id) for name, vrf_id in await db.execute(linked) if vrf_id]
+        return cls(vrfs, rows, links, source=source)
 
     # ── Names ───────────────────────────────────────────────────────── #
 
@@ -131,9 +149,10 @@ class VRFNames:
     def _find_rows(self) -> None:
         """Find each VRF's own row, one row for one VRF.
 
-        By RD, then by a name where the row's RD or id says that it is the one,
-        and only then where nothing says that it is not (a VRF made by hand has
-        no id, and may have no RD).
+        By RD, then by a name where the row's RD or id says that it is the one:
+        its own name, or that of its IP space when it was renamed here. Only then
+        by its own name where nothing says that it is not (a VRF made by hand
+        has no id, and may have no RD).
         """
         by_rd: dict[str, list[VRFRow]] = {}
         for row in self._rows.values():
@@ -143,14 +162,12 @@ class VRFNames:
         def with_its_rd(vrf: ImportedVRF) -> list[VRFRow]:
             return by_rd.get(vrf.rd or "", [])
 
-        def with_its_name(vrf: ImportedVRF) -> list[VRFRow]:
-            return [self._row_called[n] for n in self._known_names(vrf) if n in self._row_called]
-
         free = set(self._rows)
         for rows_for, answer in (
             (with_its_rd, True),
-            (with_its_name, True),
-            (with_its_name, None),
+            (self._rows_called, True),
+            (self._rows_of_spaces, True),
+            (self._rows_called, None),
         ):
             for named in self._oldest_first:
                 if named.row is None:
@@ -159,6 +176,12 @@ class VRFNames:
                             named.row = row
                             free.discard(row.id)
                             break
+
+    def _rows_called(self, vrf: ImportedVRF) -> list[VRFRow]:
+        return [self._row_called[n] for n in self._known_names(vrf) if n in self._row_called]
+
+    def _rows_of_spaces(self, vrf: ImportedVRF) -> list[VRFRow]:
+        return [self._row_of_space[n] for n in self._known_names(vrf) if n in self._row_of_space]
 
     # ── IP spaces ───────────────────────────────────────────────────── #
 
@@ -201,7 +224,7 @@ class VRFNames:
         """What a person has to know of the names, before the commit.
 
         One line for each name that not every VRF of it could keep, and one for
-        the VRFs that only a name says are here already. ``reserved`` is the name
+        each kind of match that a person has to look at. ``reserved`` is the name
         given to :meth:`name_spaces`, ``None`` when the VRFs get no IP spaces.
         """
         namesakes: dict[str, list[NamedVRF]] = {}
@@ -215,11 +238,47 @@ class VRFNames:
                 out.append(note)
         if len(out) > _SHOWN:
             out[_SHOWN:] = [f"{len(out) - _SHOWN} more VRF names are told apart in the same way."]
-        by_name_only = [
-            repr(n.row.name)
-            for n in self._oldest_first
-            if n.row and n.vrf.rd and _same_vrf(n.vrf, n.row) is None
-        ]
+        return out + self._notes_to_check(spaces=reserved is not None)
+
+    def _notes_to_check(self, *, spaces: bool) -> list[str]:
+        """What only a person can tell: whether two are one VRF, or two."""
+        matched = {n.row.id for n in self.all if n.row}
+        other_rd, other_link, by_name_only = [], [], []
+        for named in self._oldest_first:
+            vrf, row = named.vrf, named.row
+            if row is None:
+                # One of its name and its id, but not of its RD. It can be the same
+                # VRF, with an RD that was corrected, or another install's.
+                for other in (*self._rows_called(vrf), *self._rows_of_spaces(vrf)):
+                    if other.id not in matched and _same_id(vrf, other):
+                        there = f"{other.rd} here, {vrf.rd} in {self._label}"
+                        other_rd.append(f"{other.name!r} ({there})")
+                        break
+                continue
+            if vrf.rd and _same_vrf(vrf, row) is None:
+                by_name_only.append(repr(row.name))
+            if spaces and named.space_is_new:
+                # It has none of its own here: somebody may have linked that to
+                # another VRF since the last import.
+                for name in self._known_names(vrf):
+                    other = self._row_of_space.get(name, row)
+                    if other.id not in matched:
+                        other_link.append(f"{name!r} (to VRF {other.name!r})")
+                        break
+        out = []
+        if other_rd:
+            out.append(
+                f"SpatiumDDI has VRFs from {self._label} with another RD: {listed(other_rd)}. "
+                f"The import takes them for new ones{' and brings their networks again' * spaces}. "
+                "If one of them is the same VRF, give it the right RD on both sides and preview "
+                "again."
+            )
+        if other_link:
+            out.append(
+                f"IP spaces with the name of a VRF are linked to another one: {listed(other_link)}. "
+                "The import makes new ones and brings the networks again. If they belong in the "
+                "one that is here, take its link off for the import and preview again."
+            )
         if by_name_only:
             out.append(
                 "VRFs matched by name only, because they have no RD in SpatiumDDI: "
@@ -266,21 +325,27 @@ def listed(items: list[str]) -> str:
 # ── The commit's check ──────────────────────────────────────────────────── #
 
 
-async def check_names(db: AsyncSession, plan: ImportPreview, *, space_strategy: str) -> None:
-    """Refuse a plan in which one name would make one VRF of two.
+async def check_names(
+    db: AsyncSession, plan: ImportPreview, *, space_strategy: str
+) -> dict[str, uuid.UUID]:
+    """The VRFs of ``plan`` that are here already, by the names it has for them.
 
-    The preview gives each a name of its own. The plan may have been made
-    before another import took one of them, or before this release.
+    Refuses a plan in which one name would make one VRF of two. The preview
+    gives each a name of its own. The plan may have been made before another
+    import took one of them, or before this release.
     """
-    if taken := await _name_taken_twice(db, plan, space_strategy):
+    names = await VRFNames.here(db, plan.vrfs, source=plan.source)
+    if taken := await _name_taken_twice(db, names, plan, space_strategy):
         raise ValueError(
             f"This plan is out of date: {taken!r} is also the name of another VRF or of its IP "
             "space, and the two would become one. Preview the import again."
         )
+    return {n.vrf.name: n.row.id for n in names.all if n.row}
 
 
-async def _name_taken_twice(db: AsyncSession, plan: ImportPreview, strategy: str) -> str | None:
-    names = await VRFNames.here(db, plan.vrfs, source=plan.source)
+async def _name_taken_twice(
+    db: AsyncSession, names: VRFNames, plan: ImportPreview, strategy: str
+) -> str | None:
     by_name: dict[str, NamedVRF] = {}
     for named in names.all:
         name = named.vrf.name
