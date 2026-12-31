@@ -652,7 +652,7 @@ Key config fields:
 | `port` | 636 (SSL) / 389 | |
 | `backup_hosts` | `[]` | List of `"host"` or `"host:port"` entries. Bracketed IPv6 (`[::1]:389`) allowed. |
 | `use_ssl` | `true` | `ldaps://` on port 636. |
-| `start_tls` | `false` | Upgrade a plain connection after bind. |
+| `start_tls` | `false` | Upgrade a plain connection to TLS before the bind; no password is sent unless that succeeds. Ignored with `use_ssl`. |
 | `bind_dn` | — | Service account DN. |
 | `user_base_dn` | — | Search base for user lookups. |
 | `user_filter` | `(&(objectClass=user)(sAMAccountName={username}))` | Must contain `{username}`. |
@@ -856,6 +856,15 @@ discovery fetch / metadata fetch; for RADIUS + TACACS+ it sends a stub
 Access-Request — a `Reject` for the bogus credentials still proves the
 server is reachable and the shared secret is correct (the MAC would not
 validate otherwise).
+
+A SAML provider with no IdP metadata URL is checked from the fields, and the
+answer names the ACS URL and entity ID that sign-in will use: built on the
+**External URL**, or on the address of the request when that is blank, as the
+SP metadata is. A provider that is not saved yet has no id, so no ACS URL is
+named for it, and an entity ID only when one was typed.
+
+The OIDC probe asks the discovery URL every time. Sign-in keeps the discovery
+document and signing keys for an hour, per provider and address.
 
 ## Provider priority
 
