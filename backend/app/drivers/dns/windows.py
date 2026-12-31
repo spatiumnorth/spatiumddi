@@ -694,7 +694,7 @@ class WindowsDNSDriver(DNSDriver):
                 final.append(entry)
         return final
 
-    async def apply_zone_change(self, server: Any, zone: Any, op: str) -> bool:
+    async def apply_zone_change(self, server: Any, zone: Any, op: str) -> bool | ZoneLeft:
         """Create / delete a zone on the Windows DC over WinRM.
 
         Only meaningful when the server has stored credentials — without
@@ -714,6 +714,7 @@ class WindowsDNSDriver(DNSDriver):
         creds = _load_credentials(server)
         script = _ps_apply_zone(zone, op)
         out = await asyncio.to_thread(_run_ps, server, creds, script)
+        left = next((ln for ln in (out or "").splitlines() if "was left on server" in ln), None)
         # #1537 — the script says when the server was already in the
         # requested state. Report that as "no change" so the caller's
         # partial-failure compensation never deletes a zone this request
@@ -727,7 +728,7 @@ class WindowsDNSDriver(DNSDriver):
             kind=getattr(zone, "kind", None),
             changed=changed,
         )
-        return changed
+        return ZoneLeft(left.strip()) if left else changed
 
     async def reload_config(self, server: Any) -> None:
         # Windows handles its own config lifecycle; nothing to do remotely.
@@ -1255,6 +1256,12 @@ _ZONE_NOOP_MARKERS = (
 )
 
 
+class ZoneLeft(str):
+    """``apply_zone_change`` found the zone and left it on the server (#6164,
+    #7388). Says why, for the answer and the audit row of the delete. Nothing
+    changed there, so a caller counts it as ``False``."""
+
+
 def zone_type_refusal(zone_type: str | None) -> str | None:
     """Why this driver cannot create a zone of ``zone_type`` (#6170).
 
@@ -1279,7 +1286,10 @@ def _ps_apply_zone(zone: Any, op: str) -> str:
     on a server that is not one.
 
     Delete uses ``Remove-DnsServerZone -Force`` so we don't stall on the
-    interactive confirmation prompt.
+    interactive confirmation prompt. It leaves a zone that is not primary on
+    the server (#6164), and, when SpatiumDDI's own zone is a forward, stub or
+    secondary one, a primary zone that holds records (#7388): that zone is not
+    the one the row stands for. An empty one, made before #6170, still goes.
     """
     name = _ps_escape_single_quoted((getattr(zone, "name", "") or "").rstrip("."))
     if not name:
@@ -1339,11 +1349,34 @@ if ($zone) {{
         # Win32 9601 from the remove itself when it vanishes between the
         # two) is a clean success — idempotent delete matches the
         # DHCP-side semantics.
+        kind = getattr(zone, "zone_type", None) or "primary"
+        own = ""
+        if kind != "primary":
+            kind = _ps_escape_single_quoted(kind)
+            # In a ``try``: ``-ErrorAction Stop`` alone does not end the script
+            # for this cmdlet, and a refused read must not pass for no records.
+            own = f"""
+$own = @()
+if ($zone -and $zone.ZoneType -eq 'Primary') {{
+    try {{
+        $own = @(Get-DnsServerResourceRecord -ZoneName '{name}' -ErrorAction Stop |
+            Where-Object {{ -not ($_.HostName -eq '@' -and @('SOA', 'NS') -contains $_.RecordType) }})
+    }} catch {{
+        if ($_.FullyQualifiedErrorId -notmatch 'WIN32 9601') {{ throw }}
+    }}
+}}"""
+        keep = (
+            f"""
+}} elseif ($own.Count -gt 0) {{
+    Write-Output ('zone ''{name}'' was left on server: it is a primary zone there with ' + $own.Count + ' record(s) of its own, and SpatiumDDI''s zone is a {kind} zone')"""
+            if own
+            else ""
+        )
         return f"""
-{probe}
+{probe}{own}
 if ($zone -and $zone.ZoneType -ne 'Primary') {{
     # #6164 — SpatiumDDI only creates primary zones, so this one is not its own.
-    Write-Output 'zone ''{name}'' was left on server: it is not a primary zone there'
+    Write-Output 'zone ''{name}'' was left on server: it is not a primary zone there'{keep}
 }} elseif ($zone) {{
     try {{
         Remove-DnsServerZone -Name '{name}' -Force -ErrorAction Stop

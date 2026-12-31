@@ -10240,6 +10240,7 @@ async def move_zone_commit(
             "delete",
             group_id=source_group_id,
             skip_server_ids=shared.keep_ids | never_made,
+            kept_notes=shared.notes,
         )
         # A create still waiting at the group the zone left is never sent: the
         # delete above drops it only for the servers it goes to (#7178).
@@ -11125,10 +11126,11 @@ async def _push_zone_to_agentless_servers(
 ) -> list[str]:
     """Push ``create`` / ``delete`` to every agentless-with-creds server.
 
-    ``kept_notes`` (delete, no ``group_id`` override): a delete leaves out the
-    servers whose provider copy another group's live zone of the same name
-    still uses (#3812); the reasons are appended here for the caller's audit
-    row and response.
+    ``kept_notes`` (delete): what was left on a server, for the caller's audit
+    row and response. A delete leaves out the servers whose provider copy
+    another group's live zone of the same name still uses (#3812; not with a
+    ``group_id`` override), and a Windows server keeps a zone that is not the
+    one deleted (#6164, #7388).
 
     ``adopt_existing_server_ids`` (create only): servers whose existing copy
     of the zone is SpatiumDDI's own, reached through the source group's server
@@ -11174,7 +11176,7 @@ async def _push_zone_to_agentless_servers(
         CloudDNSConflictError,
         CloudDNSDriverBase,
     )
-    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
+    from app.drivers.dns.windows import ZoneLeft, zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
@@ -11320,6 +11322,11 @@ async def _push_zone_to_agentless_servers(
                     raise
         else:
             result = await driver.apply_zone_change(server, zone, this_op)
+        if isinstance(result, ZoneLeft):
+            # #7388 — say what was left, and where.
+            if kept_notes is not None:
+                kept_notes.append(f"{server.name}: {result}")
+            return False
         return result is not False
 
     errors: list[str] = []
