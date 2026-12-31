@@ -604,7 +604,8 @@ def _dhcp_section(
         "from before the switch once its Windows lease has run out. The answer of **Roll "
         "back** (also kept in the plan's timeline) names these devices. For each one, either "
         "renew its address on the device, or reserve it on Windows after you have checked "
-        "that no other device has it by now:",
+        "that no other device has it by now (Windows does not refuse such an address, it "
+        "replaces the other device's lease without a word):",
         "",
         "```powershell",
         f"Get-DhcpServerv4Lease -ComputerName {ps_single_quote(ps_one_line(host))} "

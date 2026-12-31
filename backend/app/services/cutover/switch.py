@@ -736,8 +736,9 @@ def _way_back_client_steps(source_ref: str) -> list[str]:
         "Or let it keep its address: on the Windows server, check with 'Get-DhcpServerv4Lease "
         f"-ScopeId {source_ref}' that no other device has it by now, then run "
         f"'Add-DhcpServerv4Reservation -ScopeId {source_ref} -IPAddress <address> -ClientId "
-        "<MAC as aa-bb-cc-dd-ee-ff>'.",
-        "'Set-DhcpServerv4Setting -ConflictDetectionAttempts 1' makes the Windows server ping "
+        "<MAC as aa-bb-cc-dd-ee-ff>'. Windows does not refuse an address that another device "
+        "has leased: it replaces that lease without a word.",
+        "'Set-DhcpServerSetting -ConflictDetectionAttempts 1' makes the Windows server ping "
         "an address before it offers it. It does not find a device that answers no ping.",
     ]
 

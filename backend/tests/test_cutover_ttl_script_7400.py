@@ -31,17 +31,17 @@ function New-Data($h) {
     $o | Add-Member NoteProperty CimInstanceProperties $props
     $o
 }
-function New-Rec($id, $name, $type, $ttl, $data) {
+function New-Rec($id, $name, $type, $ttl, $data, $stamp = $null) {
     $o = [pscustomobject]@{
         Id = $id; HostName = $name; RecordType = $type
-        TimeToLive = (TS $ttl); RecordData = (New-Data $data)
+        TimeToLive = (TS $ttl); RecordData = (New-Data $data); Timestamp = $stamp
     }
     $o | Add-Member ScriptMethod Clone {
         $h = @{}
         foreach ($p in $this.RecordData.PSObject.Properties) {
             if ($p.Name -ne 'CimInstanceProperties') { $h[$p.Name] = $p.Value }
         }
-        New-Rec $this.Id $this.HostName $this.RecordType $this.TimeToLive.TotalSeconds $h
+        New-Rec $this.Id $this.HostName $this.RecordType $this.TimeToLive.TotalSeconds $h $this.Timestamp
     }
     $o
 }
@@ -52,7 +52,10 @@ foreach ($r in @(
     (New-Rec 3 'www' 'A' 3600 @{ IPv4Address = '192.0.2.2' }),
     (New-Rec 4 'long' 'TXT' 86400 @{ DescriptiveText = 'Ab' }),
     (New-Rec 5 'long' 'TXT' 7200 @{ DescriptiveText = 'ab' }),
-    (New-Rec 6 'short' 'A' 100 @{ IPv4Address = '192.0.2.3' })
+    (New-Rec 6 'short' 'A' 100 @{ IPv4Address = '192.0.2.3' }),
+    (New-Rec 7 'pc1' 'A' 1200 @{ IPv4Address = '192.0.2.4' } (Get-Date)),
+    (New-Rec 8 'www' 'RRSIG' 3600 @{ TypeCovered = 'A' }),
+    (New-Rec -1 '@' 'NS' 3600 @{ NameServer = 'dc01.' })
 )) { $global:db[$r.Id] = $r }
 $global:failOn = 0
 function Get-DnsServerResourceRecord {
@@ -63,12 +66,21 @@ function Get-DnsServerResourceRecord {
 function Set-DnsServerResourceRecord {
     [CmdletBinding()] param($ComputerName, $ZoneName, $OldInputObject, $NewInputObject)
     if ($NewInputObject.Id -eq $global:failOn) { throw 'the server went away' }
+    # As the real server does (checked on Windows Server 2025): it refuses its own
+    # signing records and an SOA with an older serial, and every change moves it.
+    $soa = $global:db[1]
+    if ($OldInputObject.RecordType -eq 'RRSIG' -or ($OldInputObject.RecordType -eq 'SOA' -and
+            $OldInputObject.RecordData.SerialNumber -ne $soa.RecordData.SerialNumber)) {
+        throw 'Resource record in OldInputObject not found'
+    }
+    if ($OldInputObject.Timestamp) { throw 'a dynamic record would become static' }
     $global:db[$NewInputObject.Id] = $NewInputObject.Clone()
+    $global:db[1].RecordData.SerialNumber = $soa.RecordData.SerialNumber + 1
 }
 function Step($label, $file, $failOn = 0) {
     $global:failOn = $failOn
     $said = try {
-        & ([scriptblock]::Create((Get-Content -Raw (Join-Path $PSScriptRoot $file)))) 6>&1
+        & ([scriptblock]::Create((Get-Content -Raw (Join-Path $PSScriptRoot $file)))) 3>&1 6>&1
     } catch { 'STOPPED' }
     $state = $global:db.Keys | Sort-Object | ForEach-Object {
         $r = $global:db[$_]
@@ -87,7 +99,8 @@ Step 'back' 'restore.ps1'
 Step 'back-again' 'restore.ps1'
 """
 
-_ORIGINAL = "3600/3600 3600 3600 86400 7200 100"
+# The NS (-1) comes first. The last two, dynamic and RRSIG, never change.
+_ORIGINAL = "3600 3600/3600 3600 3600 86400 7200 100 1200 3600"
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
@@ -118,13 +131,14 @@ def test_windows_ttls_come_back_exactly_after_runs_that_stopped(tmp_path: Path) 
         )
     }
 
-    lowered = "300/300 300 300 300 300 100"
-    assert steps["half"] == ("300/300 300 300 86400 7200 100", "STOPPED")
+    lowered = "300 300/300 300 300 300 300 100 1200 3600"
+    assert steps["half"] == ("300 300/300 300 300 86400 7200 100 1200 3600", "STOPPED")
     for label in ("rerun", "again"):
         assert steps[label][0] == lowered, run.stdout
         # The longest value Windows had, not the one the records have now.
         assert "Wait at least 86400 seconds" in steps[label][1]
-    assert steps["lower60"][0] == "60/60 60 60 60 60 60"
+        assert "1 dynamically registered record(s) keep their TTL, up to 1200" in steps[label][1]
+    assert steps["lower60"][0] == "60 60/60 60 60 60 60 60 1200 3600"
     assert steps["half-back"][1] == "STOPPED"
     assert steps["back"][0] == _ORIGINAL, run.stdout
     assert steps["back-again"][0] == _ORIGINAL

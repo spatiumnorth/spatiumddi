@@ -1146,6 +1146,12 @@ first values. After a full restore the file is renamed, and running the
 restore again changes nothing. Both scripts are for Windows PowerShell
 5.1, and each is pasted as one block.
 
+It leaves two kinds of record alone: those Windows makes itself to sign
+a zone, and dynamically registered ones, because setting a TTL turns such
+a record into a static one that is never scavenged again. For the second
+kind it prints how many there are and their longest TTL: resolvers can
+hold those answers that long after the switch.
+
 Both sides then need waiting out. The Windows script prints how long:
 the longest TTL that Windows handed out for the zone. SpatiumDDI's copy
 can hold other values, so its own warning speaks for its side only. The

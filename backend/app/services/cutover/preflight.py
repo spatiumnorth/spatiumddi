@@ -271,7 +271,8 @@ def windows_ttl_powershell(
     writes each old value to a file on the machine it runs on, which
     :func:`windows_ttl_restore_powershell` reads. An entry already in that file
     is never replaced, so a second run, or one that stopped half way, keeps the
-    first values. The whole script is one ``& { }`` block: pasted line by line, a
+    first values. Records of a signed zone's own making and dynamically
+    registered ones are left alone. The whole script is one ``& { }`` block: pasted line by line, a
     failed statement would not stop the ones after it.
 
     ``computer_name`` adds ``-ComputerName`` so the block can be run from an
@@ -296,7 +297,13 @@ def windows_ttl_powershell(
         + f"""
     $all = @(Get-DnsServerResourceRecord{where} -ZoneName $Zone)
     $soa = Get-DnsServerResourceRecord{where} -ZoneName $Zone -RRType SOA
-    $change = @($all | Where-Object {{ $_.RecordType -ne 'SOA' -and $_.TimeToLive -gt $NewTtl }})
+    # Not the records Windows makes itself to sign a zone, and not the dynamically
+    # registered ones: setting a TTL turns such a record into a static one, which
+    # is never scavenged again.
+    $own = 'SOA', 'RRSIG', 'DNSKEY', 'NSEC', 'NSEC3', 'NSEC3PARAM'
+    $high = @($all | Where-Object {{ $_.RecordType -notin $own -and $_.TimeToLive -gt $NewTtl }})
+    $change = @($high | Where-Object {{ -not $_.Timestamp }})
+    $dynamic = @($high | Where-Object {{ $_.Timestamp }})
 
     # 1. Write down what is there now, before anything is changed.
     $rows = @()
@@ -343,6 +350,11 @@ def windows_ttl_powershell(
         Measure-Object -Maximum).Maximum
     Write-Host ('Changed {{0}} record(s). The old values are in {{1}}' -f $change.Count, $Saved)
     Write-Host ('Wait at least {{0}} seconds before you cut over: the longest TTL Windows has handed out for this zone.' -f $longest)
+    if ($dynamic.Count) {{
+        $most = [long]($dynamic | ForEach-Object {{ $_.TimeToLive.TotalSeconds }} |
+            Measure-Object -Maximum).Maximum
+        Write-Warning ('{{0}} dynamically registered record(s) keep their TTL, up to {{1}} seconds: resolvers can hold those answers that long after the switch, and after a way back.' -f $dynamic.Count, $most)
+    }}
 }}
 """
     )
@@ -377,8 +389,14 @@ def windows_ttl_restore_powershell(zone_name: str, *, computer_name: str | None 
     foreach ($old in @(Get-DnsServerResourceRecord{where} -ZoneName $Zone)) {{
         $key = Get-RecordKey $old
         if (-not $byKey.ContainsKey($key)) {{ continue }}
+        if ($old.Timestamp) {{ continue }}  # registered dynamically since
         $row = $byKey[$key]
         [void]$byKey.Remove($key)
+        if ($old.RecordType -eq 'SOA') {{
+            # Read again: each record put back before it has moved the serial, and
+            # Windows refuses to change an SOA it no longer recognises.
+            $old = Get-DnsServerResourceRecord{where} -ZoneName $Zone -RRType SOA
+        }}
         $rec = $old.Clone()
         $rec.TimeToLive = [TimeSpan]::FromSeconds([long]$row.TTL)
         $same = $rec.TimeToLive -eq $old.TimeToLive
