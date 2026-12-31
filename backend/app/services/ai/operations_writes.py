@@ -2430,11 +2430,18 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
     return preview
 
 
-def _dhcp_preview_text(preview: Any) -> str:
+def _dhcp_preview_text(preview: Any, *, keeps_state: bool = False) -> str:
+    if keeps_state:
+        return (
+            f"Import {len(preview.scopes)} scope(s) / {preview.total_pools} pool(s) / "
+            f"{preview.total_reservations} reservation(s) from {preview.source} into the "
+            "group of a Windows server. Each scope is imported enabled or disabled as "
+            "Windows has it."
+        )
     return (
         f"Import {len(preview.scopes)} scope(s) / {preview.total_pools} pool(s) / "
         f"{preview.total_reservations} reservation(s) from {preview.source}. "
-        # #6197 — this path never enables them: Windows is still serving.
+        # #6197 — this path does not enable them: Windows is still serving.
         "New scopes are imported disabled; an operator enables each one once the "
         "source server has stopped answering for it, or uses the guided Windows cutover."
     )
@@ -2451,7 +2458,14 @@ async def _preview_commit_dhcp_import(
         return PreviewResult(ok=False, detail=str(exc))
     if not preview.scopes:
         return PreviewResult(ok=False, detail="No scopes found to import from the source")
-    return PreviewResult(ok=True, detail="ready", preview_text=_dhcp_preview_text(preview))
+    from app.services.dhcp_import import windows_group_keeps_state  # noqa: PLC0415
+
+    keeps_state = await windows_group_keeps_state(db, args.target_group_id, args.server_id)
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=_dhcp_preview_text(preview, keeps_state=keeps_state),
+    )
 
 
 async def _apply_commit_dhcp_import(

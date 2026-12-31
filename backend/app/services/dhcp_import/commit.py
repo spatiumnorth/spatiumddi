@@ -46,6 +46,7 @@ from app.models.dhcp import (
     DHCPClientClass,
     DHCPPool,
     DHCPScope,
+    DHCPServer,
     DHCPServerGroup,
     DHCPStaticAssignment,
 )
@@ -1131,6 +1132,28 @@ async def _commit_client_classes(
     return created
 
 
+async def windows_group_keeps_state(
+    db: AsyncSession, target_group_id: uuid.UUID, source_server_id: uuid.UUID | None
+) -> bool:
+    """Whether a Windows import into this group must keep each scope's state.
+
+    In a group a Windows server is in, the stored state is what the next save
+    of the scope writes to that server. Stored disabled while Windows serves
+    it, a change of the lease time would switch the scope off there. That
+    holds when the source is in the group itself, and in a group of Windows
+    servers only, where nothing starts serving because of the import.
+    """
+    rows = (
+        await db.execute(
+            select(DHCPServer.id, DHCPServer.driver).where(
+                DHCPServer.server_group_id == target_group_id
+            )
+        )
+    ).all()
+    windows = {server_id for server_id, driver in rows if driver == "windows_dhcp"}
+    return source_server_id in windows or (bool(windows) and len(windows) == len(rows))
+
+
 async def commit_import(
     db: AsyncSession,
     *,
@@ -1151,7 +1174,9 @@ async def commit_import(
     ``enable_scopes`` (#6197): whether imported scopes are enabled as the
     source has them. None picks by source: a Windows DHCP server is read
     live and is still serving, so its scopes are created disabled; a Kea or
-    ISC file keeps each scope's own state."""
+    ISC file keeps each scope's own state. A Windows server imported into its
+    own group keeps the state Windows has, whatever is asked
+    (:func:`windows_group_keeps_state`)."""
     grp = (
         await db.execute(select(DHCPServerGroup).where(DHCPServerGroup.id == target_group_id))
     ).scalar_one_or_none()
@@ -1227,6 +1252,18 @@ async def commit_import(
             )
 
     enable = preview.source != "windows_dhcp" if enable_scopes is None else enable_scopes
+    if (
+        not enable
+        and preview.source == "windows_dhcp"
+        and await windows_group_keeps_state(db, target_group_id, preview.source_server_id)
+    ):
+        enable = True
+        if enable_scopes is False:
+            warnings.append(
+                "The target group holds the Windows DHCP server, so each scope was imported "
+                "enabled or disabled as Windows has it. Stored as disabled, the next change "
+                "of a scope would switch it off on Windows."
+            )
     held_back = 0
     for parsed in preview.scopes:
         try:

@@ -44,6 +44,7 @@ from app.services.dhcp_import import (
     parse_isc_config,
     parse_kea_config,
     parse_windows_dhcp_server,
+    windows_group_keeps_state,
 )
 from app.services.dhcp_import.canonical import (
     ConflictAction,
@@ -140,6 +141,11 @@ class PreviewOut(BaseModel):
     # #6197 — what a commit does to the scopes' enabled state unless
     # ``enable_scopes`` says otherwise. Set for a live Windows pull.
     activation_note: str | None = None
+    # The server a Windows pull read, handed back on commit.
+    source_server_id: uuid.UUID | None = None
+    # True when the target group holds that server: the scopes keep the state
+    # Windows has, and ``enable_scopes`` is not used.
+    keeps_source_state: bool = False
 
 
 class ConflictDecision(BaseModel):
@@ -159,7 +165,8 @@ class CommitIn(BaseModel):
     conflict_actions: dict[str, ConflictDecision] = Field(default_factory=dict)
     # #6197 — true enables each scope as the source has it; false creates it
     # disabled (an overwritten scope then keeps its current state). Unset:
-    # false for windows_dhcp, true for kea and isc_dhcp.
+    # false for windows_dhcp, true for kea and isc_dhcp. Not used when a Windows
+    # server is imported into its own group (``plan.keeps_source_state``).
     enable_scopes: bool | None = None
 
 
@@ -248,6 +255,7 @@ def _preview_to_pydantic(p: ImportPreview) -> PreviewOut:
         total_pools=p.total_pools,
         total_reservations=p.total_reservations,
         address_family_histogram=dict(p.address_family_histogram),
+        source_server_id=p.source_server_id,
     )
 
 
@@ -284,6 +292,7 @@ def _preview_from_pydantic(o: PreviewOut) -> ImportPreview:
         total_pools=o.total_pools,
         total_reservations=o.total_reservations,
         address_family_histogram=dict(o.address_family_histogram),
+        source_server_id=o.source_server_id,
     )
 
 
@@ -554,6 +563,13 @@ async def windows_preview(
         user=current_user.display_name,
     )
     out = _preview_to_pydantic(preview)
+    out.keeps_source_state = await windows_group_keeps_state(db, body.target_group_id, server.id)
+    if out.keeps_source_state:
+        out.activation_note = (
+            "The target group holds the Windows server, so each scope is imported enabled or "
+            "disabled as Windows has it."
+        )
+        return out
     out.activation_note = (
         "Windows is still serving these scopes, so they are imported disabled. To enable "
         "them on commit, send enable_scopes=true; do that only if no client can reach "

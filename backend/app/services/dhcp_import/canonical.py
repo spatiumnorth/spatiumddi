@@ -18,6 +18,7 @@ on DHCP scopes instead of DNS zones.
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -169,6 +170,8 @@ class ImportPreview:
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    # The DHCP server row a live pull read; None for a file.
+    source_server_id: uuid.UUID | None = None
 
 
 def pool_problem(start: str, end: str, subnet_cidr: str) -> str | None:
