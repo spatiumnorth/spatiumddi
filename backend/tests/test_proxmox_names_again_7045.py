@@ -466,6 +466,33 @@ async def test_a_name_taken_out_right_after_is_not_made_twice(
     assert ("A", site.fqdn("app-1"), APP1) not in await site.names(APP1)
 
 
+@pytest.mark.asyncio
+async def test_a_name_that_a_person_takes_out_while_a_sync_runs(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The machine is not away. Its records go, and its row stays."""
+    site = await Site(client, db_session).open()
+    await site.publish(APP1, APP2)
+    others = await site.names(APP2)
+
+    async def deletes() -> None:
+        async with _TestSessionLocal() as other:
+            for record in await other.scalars(
+                select(DNSRecord)
+                .join(IPAddress, IPAddress.id == DNSRecord.ip_address_id)
+                .where(IPAddress.hostname == "app-1", IPAddress.proxmox_node_id == site.id)
+            ):
+                await other.delete(record)
+            await other.commit()
+
+    with monkeypatch.context() as patched:
+        real = pve_reconcile._apply_addresses
+        patched.setattr(pve_reconcile, "_apply_addresses", _first(real, deletes))
+        entry = await site.sync()
+    assert await site.names(APP1, APP2) == others
+    assert entry["names_withdrawn"] == [] and await site.entries("dns-sync") == []
+
+
 @pytest.mark.parametrize("who", ["another machine", "a new name", "a new card"])
 @pytest.mark.asyncio
 async def test_another_machine_at_the_address(

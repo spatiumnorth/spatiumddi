@@ -152,6 +152,7 @@ async def published_names(db: AsyncSession, own_fk: str, target_id: uuid.UUID) -
                 DNSRecord.id,
                 DNSRecord.record_type,
                 DNSRecord.zone_id,
+                IPAddress.id.label("ip_id"),
                 IPAddress.address,
                 IPAddress.mac_address,
                 IPAddress.hostname,
@@ -164,12 +165,16 @@ async def published_names(db: AsyncSession, own_fk: str, target_id: uuid.UUID) -
 
 
 async def withdrawn(db: AsyncSession, published: Sequence[Any]) -> Memory:
-    """What of ``published`` the sync has taken out of DNS since."""
+    """What of ``published`` the sync has taken out of DNS since: records that went with
+    their address. Where the address is still there, a person has deleted the record."""
     await db.flush()
     left: set[uuid.UUID] = set()
     for ids in _chunks([record.id for record in published]):
         left.update(await db.scalars(select(DNSRecord.id).where(DNSRecord.id.in_(ids))))
     gone = [record for record in published if record.id not in left]
+    for ids in _chunks({record.ip_id for record in gone}):
+        left.update(await db.scalars(select(IPAddress.id).where(IPAddress.id.in_(ids))))
+    gone = [record for record in gone if record.ip_id not in left]
     if not gone:
         return {}
     now = await _db_now(db)
