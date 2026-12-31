@@ -16,6 +16,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSIngestSnapshot, DNSRecord, DNSRecordOp, DNSView, DNSZone
+from app.models.ipam import IPBlock, IPSpace, Subnet
 from tests._restored_dns import Agent, Site, make_site, needs_postgres_tools
 
 pytestmark = needs_postgres_tools
@@ -281,6 +282,46 @@ async def test_a_record_of_a_view_that_the_backup_does_not_have_goes_with_it(sit
 
     assert outcome.warnings == []
     assert await _stored(site, zone) == before
+
+
+async def test_names_taken_away_do_not_read_all_addresses_each(site: Site) -> None:
+    """An address refers to its record and has no index for that, so PostgreSQL read the
+    whole table for each record that the restore deletes: minutes in a large network."""
+    _group, zone, (agent,) = await _registered(site, "powerdns")
+    space = IPSpace(name="guests")
+    site.db.add(space)
+    await site.db.flush()
+    block = IPBlock(space_id=space.id, network="10.9.0.0/16", name="guests")
+    site.db.add(block)
+    await site.db.flush()
+    subnet = Subnet(space_id=space.id, block_id=block.id, network="10.9.0.0/20", name="guests")
+    site.db.add(subnet)
+    await site.db.flush()
+    await site.execute(
+        text(
+            "INSERT INTO ip_address (id, subnet_id, address, status, description, custom_fields,"
+            " tags) SELECT gen_random_uuid(), :subnet, '10.9.0.0'::inet + n, 'allocated', '',"
+            " '{}', '{}' FROM generate_series(1, 2000) n"
+        ).bindparams(subnet=subnet.id)
+    )
+    await site.execute(
+        text(
+            "INSERT INTO dns_record (id, zone_id, name, fqdn, record_type, value, auto_generated,"
+            " import_source) SELECT gen_random_uuid(), :zone, 'guest' || n, '', 'A', '10.9.0.1',"
+            " false, 'ddns_external' FROM generate_series(1, 300) n"
+        ).bindparams(zone=zone)
+    )
+    dump = await site.backup()
+    assert (await agent.read_back(ZONE))["removed"] == 300
+
+    outcome = await site.restore(dump)
+
+    assert outcome.warnings == []
+    assert not any(name.startswith("guest") for name, _type in await _stored(site, zone))
+    reads = "SELECT seq_scan FROM pg_stat_user_tables WHERE relname = 'ip_address'"
+    assert await site.db.scalar(text(reads)) < 100
+    left = "SELECT count(*) FROM pg_indexes WHERE indexname LIKE 'spatium%'"
+    assert await site.db.scalar(text(left)) == 0
 
 
 async def test_an_archive_from_before_the_servers_reports_were_kept(site: Site) -> None:

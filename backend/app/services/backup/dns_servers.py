@@ -318,6 +318,11 @@ BEGIN
         RETURN;
     END IF;
     ANALYZE pg_temp.spatium_dns_heard_later;
+    -- An address refers to its record and has no index for that: PostgreSQL would read all
+    -- addresses for each record deleted here.
+    IF to_regclass('public.ip_address') IS NOT NULL THEN
+        CREATE INDEX spatium_restored_dns ON public.ip_address (dns_record_id);
+    END IF;
     DELETE FROM public.dns_record WHERE id IN (
         SELECT r.id
           FROM public.dns_record r
@@ -329,6 +334,7 @@ BEGIN
          GROUP BY r.id
         HAVING coalesce(bool_or(l.by_client), true)
                AND NOT coalesce(bool_or(l.by_client AND l.id = r.id), false));
+    DROP INDEX IF EXISTS public.spatium_restored_dns;
     INSERT INTO public.dns_record
            (id, zone_id, view_id, name, fqdn, record_type, value, ttl, priority, weight, port,
             auto_generated, import_source, created_at, modified_at)
