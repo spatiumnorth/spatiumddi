@@ -20,8 +20,9 @@ from collections.abc import Iterator
 _CHUNK_BYTES = 1024 * 1024
 
 # The first line of a dump that is neither blank nor a comment, when it is the
-# ``\restrict`` that ``pg_dump`` writes.
-_OWN_RESTRICT = re.compile(rb"\A(?:(?:--[^\n]*)?\r?\n)*(\\restrict ([A-Za-z0-9]+)\r?\n)")
+# ``\restrict`` that ``pg_dump`` writes. A comment line's ``\r`` belongs to
+# ``[^\n]*`` alone, so each line matches in one way only.
+_OWN_RESTRICT = re.compile(rb"\A(?:--[^\n]*\n|\r?\n)*(\\restrict ([A-Za-z0-9]+)\r?\n)")
 
 
 def _without_own_frame(dump: bytes) -> list[memoryview]:

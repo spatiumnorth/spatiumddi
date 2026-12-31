@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import shutil
+import signal
 import uuid
 import zipfile
 from typing import Any
@@ -21,6 +22,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.services.backup import restore
 from app.services.backup.crypto import encrypt_secrets
+from app.services.backup.psql_script import _without_own_frame
 
 pytestmark = pytest.mark.skipif(not shutil.which("psql"), reason="needs psql")
 
@@ -235,3 +237,24 @@ async def test_a_failed_destination_restore_leaves_one_without_archive_text(
     assert row.new_value["source"] == "destination"
     assert row.error_detail == "the dump did not replay (psql exit 3)"
     assert "s3cret" not in json.dumps([row.new_value, row.error_detail])
+
+
+def test_windows_line_endings_do_not_stall_the_restriction() -> None:
+    def too_slow(*_: object) -> None:
+        raise TimeoutError("reading the dump's opening lines did not finish")
+
+    dump = b"--\r\n" * 5000 + b"SELECT 1;\r\n"
+    before = signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(5)
+    try:
+        parts = _without_own_frame(dump)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    assert b"".join(parts) == dump
+
+
+def test_a_frame_after_windows_comment_lines_is_still_left_out() -> None:
+    opening = b"--\r\n-- PostgreSQL database dump\r\n--\r\n\r\n"
+    dump = opening + b"\\restrict abc123\r\nSELECT 1;\r\n\\unrestrict abc123\r\n"
+    assert b"".join(_without_own_frame(dump)) == opening + b"SELECT 1;\r\n"

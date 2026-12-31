@@ -1731,7 +1731,7 @@ async def _apply_backup_restore_inner(
     except Exception as exc:  # noqa: BLE001
         logger.warning("backup_restore_warning_scan_failed", error=str(exc))
         post_warnings = []
-    post_warnings = replay_warnings + post_warnings
+    post_warnings = [*(replay_warnings or []), *post_warnings]
 
     # #2097 — the archive holds its own run's ``in_progress`` claim. Settle
     # it now, or the target refuses Run now and sits off its schedule until
