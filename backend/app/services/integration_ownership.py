@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -270,6 +270,7 @@ def _drop_deferred_audit(session: Session, transaction: SessionTransaction) -> N
     # A rolled-back sync wrote nothing, so neither do its audit rows.
     if transaction.parent is None:
         session.info.pop(_DEFERRED_AUDIT_KEY, None)
+        session.info.pop(_IN_TRASH_KEY, None)
 
 
 async def subnet_operator_state(db: AsyncSession, subnet: Subnet, own_fk: str) -> list[str]:
@@ -345,11 +346,12 @@ async def drop_wrapper_block(
     Anything still under it keeps the block, still owned by the caller, and
     changes nothing. Kept owned rather than released, so a network that
     reappears is mirrored back into this same wrapper (it is the caller's
-    wrapper at that CIDR), and the block goes on the first tick after the
-    Trash entry is purged, instead of being left behind as an orphaned
-    "Auto-created for …" block nothing will ever remove. A subnet in the Trash
-    still restores into it. ``warnings`` gets a line while a trashed subnet is
-    what holds it, which the Trash's own retention bounds.
+    wrapper at that CIDR) once the Trash entry is restored or purged (#6963),
+    and the block goes on the first tick after it is purged, instead of being
+    left behind as an orphaned "Auto-created for …" block nothing will ever
+    remove. A subnet in the Trash still restores into it. ``warnings`` gets a
+    line while a trashed subnet is what holds it, which the Trash's own
+    retention bounds.
     """
     if own_fk not in INTEGRATION_OWNERSHIP:
         raise ValueError(f"not an integration ownership FK: {own_fk!r}")
@@ -1679,6 +1681,188 @@ async def _report_resizes(
             )
 
 
+# ── A network whose subnet is in the Trash (#6963) ────────────────────────
+#
+# A Restore is refused while a live subnet has the CIDR or overlaps it. The
+# mirrors looked at live subnets only, so the sync after somebody had deleted a
+# mirrored subnet made a bare one for the same network, and the real one, with the
+# DHCP scope, the addresses and the notes in it, could not be restored any more.
+
+_IN_TRASH_KEY = "mirror_networks_in_trash"
+
+
+async def networks_to_mirror[T](
+    db: AsyncSession,
+    own_fk: str,
+    target_id: Any,
+    space_id: Any,
+    desired: Sequence[T],
+    cidr_of: Callable[[T], str],
+    warnings: list[str],
+) -> list[T]:
+    """The networks of ``desired`` that a mirror pass writes. Every mirror that
+    makes subnets calls this before it reads the space's blocks and subnets.
+
+    Left out is a network whose subnet is in the Trash, whoever made it, so that
+    it can be restored. So is one that overlaps such a subnet or a subnet of this
+    target there, most often the same network before it changed its size at the
+    source: after the Restore the next sync follows it (#6830). One that a live
+    subnet of the target has grown to is not. Nothing of a network left out is
+    written, its addresses included, until the subnet is restored or deleted for
+    good. ``warnings`` says so, and so does the target's page
+    (:func:`_say_what_is_in_the_trash`).
+
+    New networks also wait for the next pass while the space is being changed
+    (``claim_mirror_subnets``, #6273)."""
+    from app.services.lock_order import claim_mirror_subnets  # noqa: PLC0415
+
+    # First, so that a network left out for weeks does not take the space's write
+    # lock on every sync.
+    waiting = await _networks_in_trash(
+        db, own_fk, target_id, space_id, [cidr_of(item) for item in desired]
+    )
+    if waiting:
+        warnings.append(_in_trash_message(waiting))
+        target = await db.get(ownership_target_model(own_fk), target_id)
+        if not hasattr(target, "last_sync_warning"):  # its page shows ``warnings``
+            db.info.setdefault(_IN_TRASH_KEY, {}).setdefault(target, {}).update(waiting)
+    return await claim_mirror_subnets(
+        db, space_id, [item for item in desired if cidr_of(item) not in waiting], cidr_of, warnings
+    )
+
+
+def _restorable(subnet: Any) -> Any:
+    """In the Trash, with no live subnet over it. One that has cannot be restored
+    anyway, so it keeps nothing out."""
+    live = aliased(Subnet)
+    return and_(
+        subnet.deleted_at.is_not(None),
+        not_(
+            exists_including_deleted(
+                live.space_id == subnet.space_id,
+                live.deleted_at.is_(None),
+                live.network.op("&&")(subnet.network),
+            )
+        ),
+    )
+
+
+async def _networks_in_trash(
+    db: AsyncSession, own_fk: str, target_id: Any, space_id: Any, wanted: Iterable[str]
+) -> dict[str, tuple[str, str]]:
+    """``wanted`` CIDR → the CIDR and the name of the subnet in the Trash it waits for."""
+    nets: dict[str, Any] = {}
+    for given in wanted:
+        try:
+            nets[given] = ipaddress.ip_network(given, strict=False)
+        except (ValueError, TypeError):
+            continue  # the pass reports it
+    rows = await db.execute(
+        select(Subnet.network, Subnet.name)
+        .where(
+            Subnet.space_id == space_id,
+            or_(
+                getattr(Subnet, own_fk) == target_id,
+                Subnet.network.in_({str(net) for net in nets.values()}),
+            ),
+            _restorable(Subnet),
+        )
+        .order_by(Subnet.deleted_at)
+        .execution_options(include_deleted=True)
+    )
+    # Of two at one CIDR the one deleted last.
+    trashed = {ipaddress.ip_network(str(network)): name for network, name in rows}
+    found: dict[str, tuple[str, str]] = {}
+    for given, net in nets.items():
+        if net in trashed:
+            found[given] = (str(net), trashed[net])
+            continue
+        over = [old for old in trashed if _overlapping(old, net)]
+        if over and await _has_outgrown(db, own_fk, target_id, net, nets.values()):
+            continue
+        for old in over:
+            if not await _asked_to_delete(db, own_fk, target_id, str(old), given):
+                found[given] = (str(old), trashed[old])
+                break
+    return found
+
+
+async def _has_outgrown(
+    db: AsyncSession, own_fk: str, target_id: Any, net: Any, wanted: Collection[Any]
+) -> bool:
+    """Whether ``net`` is the new size of a live subnet of this target, one that the
+    pass replaces since it holds nothing of an operator's. (Any other has that size
+    by now, :func:`follow_resized_networks`.) It must not go without ``net``."""
+    inside = await db.scalars(
+        select(Subnet.network).where(
+            getattr(Subnet, own_fk) == target_id,
+            Subnet.network.op("<<")(cast(str(net), CIDR)),
+        )
+    )
+    return any(ipaddress.ip_network(str(network)) not in wanted for network in inside)
+
+
+async def _asked_to_delete(
+    db: AsyncSession, own_fk: str, target_id: Any, old: str, new: str
+) -> bool:
+    """Whether a sync had asked for the delete of ``old``, so that it can make
+    ``new`` (:func:`_report_resizes`)."""
+    asked = exists().where(
+        AuditLog.action == RELEASE_AUDIT_ACTION,
+        AuditLog.resource_type == ownership_resource_type(own_fk),
+        AuditLog.resource_id == str(target_id),
+        AuditLog.new_value["kept"].contains([old]),
+        AuditLog.new_value["not_created"].contains([new]),
+    )
+    return bool(await db.scalar(select(asked)))
+
+
+def _in_trash_message(waiting: dict[str, tuple[str, str]]) -> str:
+    subnets = [
+        f'{cidr} ("{name}")' if name else cidr for cidr, name in dict.fromkeys(waiting.values())
+    ]
+    others = [given for given, (cidr, _) in waiting.items() if given != cidr]
+    also = f", and {_listed(others, 3)} over the same range" if others else ""
+    one = len(subnets) == 1
+    return (
+        f"{_listed(subnets, 3)} {'is' if one else 'are'} in the Trash, so this sync leaves "
+        f"{'that network' if one else 'those networks'} out{also}. Restore "
+        f"{'the' if one else 'each'} subnet (Administration, Trash) and the next sync uses it "
+        "again, or delete it there for good and the next sync makes a new one (#6963)."
+    )
+
+
+@event.listens_for(Session, "before_commit")
+def _say_what_is_in_the_trash(session: Session) -> None:
+    # On the target's page, as its ``last_sync_error``. Every mirror clears that
+    # as its last step, so this waits for the commit. A savepoint is not it.
+    if session.in_nested_transaction():
+        return
+    for target, waiting in session.info.pop(_IN_TRASH_KEY, {}).items():
+        said = (target.last_sync_error, _in_trash_message(waiting))
+        target.last_sync_error = " ".join(text for text in said if text)
+
+
+async def blocks_in_trash_with_subnets(db: AsyncSession, space_id: Any) -> set[str]:
+    """The CIDRs of the blocks in the Trash with a subnet in them that can still be
+    restored. A new block there would stop the Restore of both (#6963)."""
+    held = aliased(Subnet)
+    found = await db.scalars(
+        select(IPBlock.network)
+        .where(
+            IPBlock.space_id == space_id,
+            IPBlock.deleted_at.is_not(None),
+            exists_including_deleted(
+                held.space_id == IPBlock.space_id,
+                held.network.op("<<=")(IPBlock.network),
+                _restorable(held),
+            ),
+        )
+        .execution_options(include_deleted=True)
+    )
+    return {str(network) for network in found}
+
+
 __all__ = [
     "ACME_RECORD_TAG",
     "RELEASE_AUDIT_ACTION",
@@ -1700,7 +1884,9 @@ __all__ = [
     "owned_subnets_in_space",
     "ownership_target_model",
     "drop_wrapper_block",
+    "blocks_in_trash_with_subnets",
     "follow_resized_networks",
+    "networks_to_mirror",
     "ResizePlan",
     "gateway_changed",
     "release_outside_space",

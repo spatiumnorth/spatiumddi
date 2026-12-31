@@ -68,10 +68,12 @@ from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
+    blocks_in_trash_with_subnets,
     drop_wrapper_block,
     follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -80,7 +82,6 @@ from app.services.integration_ownership import (
     retire_vanished_subnet,
 )
 from app.services.ipam.utilization import counts_toward_utilization
-from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -428,8 +429,14 @@ async def _apply_blocks_and_subnets(
         resize=allow_delete,
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, endpoint.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "cloud_endpoint_id",
+        endpoint.id,
+        endpoint.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == endpoint.ipam_space_id)))
@@ -445,6 +452,7 @@ async def _apply_blocks_and_subnets(
     # If an enclosing block exists we nest beneath it rather than creating
     # a same-CIDR duplicate.
     desired_block_cidrs: set[str] = set()
+    in_trash = await blocks_in_trash_with_subnets(db, endpoint.ipam_space_id)  # #6963
     for d in desired_blocks:
         if d.network in existing_networks:
             # Already present (operator-curated, foreign, or ours). If it's
@@ -456,6 +464,8 @@ async def _apply_blocks_and_subnets(
                     owned.name = d.name
                 if owned.description != d.description:
                     owned.description = d.description
+            continue
+        if d.network in in_trash:
             continue
         enclosing = _find_enclosing_operator_block(blocks, d.network, endpoint.id)
         if enclosing is not None:

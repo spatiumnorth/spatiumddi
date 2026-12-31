@@ -57,6 +57,7 @@ from app.services.integration_ownership import (
     follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -66,7 +67,6 @@ from app.services.integration_ownership import (
     unowned_subnets_at,
 )
 from app.services.ipam.utilization import counts_toward_utilization
-from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -328,8 +328,14 @@ async def _apply_blocks_and_subnets(
         summary=summary,
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, host.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "docker_host_id",
+        host.id,
+        host.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == host.ipam_space_id)))

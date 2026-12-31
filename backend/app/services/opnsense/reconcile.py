@@ -50,6 +50,7 @@ from app.services.integration_ownership import (
     follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owning_integration,
@@ -63,7 +64,6 @@ from app.services.ipam.mirror_rows import (
     without_freed_rows,
 )
 from app.services.ipam.utilization import counts_toward_utilization
-from app.services.lock_order import claim_mirror_subnets
 from app.services.opnsense.client import (
     OPNsenseClient,
     OPNsenseClientError,
@@ -350,8 +350,14 @@ async def _apply_blocks_and_subnets(
         summary=summary,
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, router.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "opnsense_router_id",
+        router.id,
+        router.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == router.ipam_space_id)))
