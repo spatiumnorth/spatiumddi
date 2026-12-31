@@ -118,9 +118,9 @@ async def _check_redirect(response: httpx.Response) -> None:
     https look like. A read may be served from elsewhere, as some servers do;
     :meth:`WebDAVDestination.download` looks at what came.
 
-    httpx sends the password along from port 80 to 443 of one host and
-    nowhere else. A 401 without it is no word on the password, so it says
-    which address to type.
+    httpx sends the password along within one scheme, host and port, and
+    from port 80 to 443 of one host. A 401 without it is no word on the
+    password, so it says which address to type.
     """
     request = response.request
     if response.status_code == 401 and "authorization" not in request.headers:
