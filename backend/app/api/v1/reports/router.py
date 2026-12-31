@@ -36,6 +36,7 @@ from app.models.audit import AuditLog
 from app.models.ipam import IPAddress, Subnet
 from app.models.logs import DNSQueryLogEntry
 from app.models.ownership import Customer
+from app.services.ipam.utilization import counts_toward_utilization
 from app.tasks.prune_logs import DEFAULT_RETENTION_HOURS
 
 router = APIRouter()
@@ -139,6 +140,9 @@ async def compute_top_subnets(db: AsyncSession, *, limit: int = TOP_N) -> list[T
 async def compute_top_owners(db: AsyncSession, *, limit: int = TOP_N) -> list[TopOwnerRow]:
     """Customers ranked by the count of IPs whose subnet they own.
 
+    Only rows that count toward a subnet's ``allocated_ips`` are counted
+    (#6810): not the network / broadcast placeholders or ``available`` rows.
+
     ``IPAddress`` has no direct owner FK — ownership lives on
     ``Subnet.customer_id``. We join IP → Subnet, group by the owning
     Customer, and bucket every IP whose subnet has no customer into a
@@ -155,6 +159,7 @@ async def compute_top_owners(db: AsyncSession, *, limit: int = TOP_N) -> list[To
         .select_from(IPAddress)
         .join(Subnet, IPAddress.subnet_id == Subnet.id)
         .join(Customer, Subnet.customer_id == Customer.id)
+        .where(counts_toward_utilization())
         .where(Subnet.deleted_at.is_(None))
         .where(Customer.deleted_at.is_(None))
         .group_by(Customer.id, Customer.name)
@@ -173,6 +178,7 @@ async def compute_top_owners(db: AsyncSession, *, limit: int = TOP_N) -> list[To
             Customer,
             (Subnet.customer_id == Customer.id) & (Customer.deleted_at.is_(None)),
         )
+        .where(counts_toward_utilization())
         .where(Subnet.deleted_at.is_(None))
         .where(Customer.id.is_(None))
     )
