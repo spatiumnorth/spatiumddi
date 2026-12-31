@@ -26,6 +26,7 @@ Credential dict shape (decrypted from ``DNSServer.credentials_encrypted``)::
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -60,6 +61,10 @@ _ROWS_PER_PAGE = 200
 # round-trips as "let the provider decide" rather than a literal value, and
 # omit ``ttl`` from writes when None so the API applies its default.
 _TTL_DEFAULT = 1800
+
+
+# The types whose ``data`` is a host name, which must end in a dot (#7118).
+_HOST_DATA_TYPES = frozenset({"CNAME", "MX", "NS", "SRV", "PTR"})
 
 
 def _is_not_found(response: Any) -> bool:
@@ -278,6 +283,44 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
         return frozenset(str(r["id"]) for r in rows if r.get("id"))
 
     # ── Record writes ───────────────────────────────────────────────────
+    @staticmethod
+    def _absolute_target(record: RecordData, zone_fqdn: str) -> RecordData:
+        """``record`` with its host name as DigitalOcean takes it: ending in a
+        dot (#7118). A name with a dot in it is complete as given, a single
+        label is a name in the zone (#1794), and ``@`` stays."""
+        value = (record.value or "").strip()
+        if (
+            record.record_type.upper() not in _HOST_DATA_TYPES
+            or not value
+            or value == "@"
+            or value.endswith(".")
+            or len(value.split()) != 1
+        ):
+            return record
+        absolute = f"{value}." if "." in value else f"{value}.{zone_fqdn}"
+        return replace(record, value=absolute)
+
+    def _absolute_change(self, change: RecordChange) -> RecordChange:
+        """The change with every host name absolute, so the write, and the
+        match of the rows DigitalOcean holds (it gives names back without the
+        dot, in full), read one spelling."""
+        zone_fqdn = normalize_fqdn(change.zone_name)
+        rrset = change.rrset
+        if rrset is not None:
+            rrset = replace(
+                rrset,
+                members=tuple(
+                    replace(
+                        m,
+                        value=self._absolute_target(
+                            replace(change.record, value=m.value), zone_fqdn
+                        ).value,
+                    )
+                    for m in rrset.members
+                ),
+            )
+        return replace(change, record=self._absolute_target(change.record, zone_fqdn), rrset=rrset)
+
     def _record_payload(self, change: RecordChange) -> dict[str, Any]:
         rec = change.record
         payload: dict[str, Any] = {
@@ -362,7 +405,7 @@ class DigitalOceanDNSDriver(RowDNSDriverBase):
         token = self._token(creds)
         handle = self._zone_handle(normalize_fqdn(change.zone_name))
         async with self._client(token) as client:
-            await self._apply_rows(client, handle, change)
+            await self._apply_rows(client, handle, self._absolute_change(change))
 
     # ── Zone writes ─────────────────────────────────────────────────────
     async def _apply_zone(

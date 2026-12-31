@@ -280,6 +280,21 @@ class CloudDNSDriverBase(DNSDriver):
             return None
         return f"{self.name}:{account}" if account else None
 
+    # ── What the provider holds and SpatiumDDI does not write ───────────
+    async def delete_refusals(
+        self, server: Any, zone_name: str, records: list[RecordData]
+    ) -> list[str | None]:
+        """Why each record cannot be deleted at the provider, or None (#7082).
+
+        Asked before a record leaves SpatiumDDI, so a refused one stays listed.
+        A provider with nothing it refuses to delete answers without a call.
+        """
+        return [None] * len(records)
+
+    def stored_record_name(self, name: str) -> str:
+        """A stored record name in the form the provider's reads return it."""
+        return name
+
     # ── Credential handling ─────────────────────────────────────────────
     def _load_credentials(self, server: Any) -> dict[str, Any]:
         """Decrypt the provider credential dict from the server row.

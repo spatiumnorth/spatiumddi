@@ -75,6 +75,8 @@ Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](
 
 **Add DNS server** also offers four cloud-hosted authoritative-DNS providers as driver choices: **Cloudflare**, **Amazon Route 53**, **Azure DNS**, and **Google Cloud DNS**. Once added, their zones and records are managed exactly like a local BIND9 / PowerDNS / Technitium zone — same Zones / Records / group surfaces, same CRUD — but the control plane drives the provider's REST/SDK API directly instead of an agent (an *agentless* driver, the same shape as Windows DNS Path B). A cloud DNS server lives in a normal `DNSServerGroup`; credentials are a provider-specific dict (Cloudflare API token, Route 53 access keys, an Azure service-principal triple + subscription / resource group, or a GCP service-account JSON + project id) entered in the Add DNS server modal and Fernet-encrypted in `DNSServer.credentials_encrypted`.
 
+**Aliases and routing policies.** A Route 53 or Azure DNS alias, and a Route 53 weighted, latency, failover, geolocation or multivalue record, is read-only here. Adding a record at the name of an alias keeps the alias and reports that the record was not published. Deleting or editing a Route 53 alias or routing-policy record is refused and the record stays listed; change it at the provider. Azure aliases are not listed.
+
 **Values added at the provider's console.** Cloudflare, DigitalOcean, Linode and Vultr keep one row per value. When SpatiumDDI adds or changes a record there, by hand or through IPAM, it removes any other value at the same name and type that it does not hold itself (the provider's own apex name servers excepted). Deleting a record removes only that value. To keep a value made at the provider, bring it in with **Sync with Servers** (§12) before the next change; the zone's Drift lists such values as extra on the server.
 
 The modal renders a per-driver **in-modal setup guide** for the required credential fields and a **Test** button that does a cheap auth + list-zones probe before save. No cloud driver advertises *online* DNSSEC sign/unsign — cloud DNSSEC is a provider-level zone toggle, not the per-record online signing SpatiumDDI's `dnssec_sign`/`unsign` ops model, so those operations stay gated to BIND9 / PowerDNS (#29 follow-up). Full per-driver internals (credential shapes, capability matrix, per-provider wrinkles) are in [DNS_DRIVERS.md §4A](../drivers/DNS_DRIVERS.md).
@@ -2510,7 +2512,7 @@ The UI surfaces per-server results with zones-imported / zones-pushed / errors, 
 
 **Technitium's own apex NS is not imported (#1696, #1809).** The agentless `technitium_api` pull returns the NS Technitium writes at the apex of every primary zone it creates; Sync leaves it out and drift does not list it as extra. An apex NS the zone really holds in SpatiumDDI is still compared like any other record, and an NS below the apex (a delegation) is always handled normally.
 
-**Name targets are read the way the driver reads them (#1794).** A CNAME / DNAME / NS / PTR / MX / SRV / NAPTR / SVCB / HTTPS target with no trailing dot is relative to the zone on BIND9, Technitium (both drivers) and Windows without WinRM credentials, so `a.b` means `a.b.<zone>.`; on the cloud drivers and Windows over WinRM the name is taken as given, so `a.b` is already absolute. A single label (`host1`) means a name in the zone on every driver; over WinRM the Windows driver writes it out in full ([#6162](https://github.com/spatiumnorth/spatiumddi/issues/6162)). Drift and sync compare on that reading, so neither reports a false difference nor imports a duplicate. An earlier version published a single label at the root (`host1.`): the drift report shows it, and **Sync with Servers** replaces it with the name in the zone instead of importing it as a second value.
+**Name targets are read the way the driver reads them (#1794).** A CNAME / DNAME / NS / PTR / MX / SRV / NAPTR / SVCB / HTTPS target with no trailing dot is relative to the zone on BIND9, Technitium (both drivers) and Windows without WinRM credentials, so `a.b` means `a.b.<zone>.`; on the cloud drivers and Windows over WinRM the name is taken as given, so `a.b` is already absolute. DigitalOcean takes a host name only with its final dot, so the driver adds it to a CNAME, MX, NS, SRV or PTR target as it writes ([#7118](https://github.com/spatiumnorth/spatiumddi/issues/7118)). A single label (`host1`) means a name in the zone on every driver; over WinRM the Windows driver writes it out in full ([#6162](https://github.com/spatiumnorth/spatiumddi/issues/6162)). Drift and sync compare on that reading, so neither reports a false difference nor imports a duplicate. An earlier version published a single label at the root (`host1.`): the drift report shows it, and **Sync with Servers** replaces it with the name in the zone instead of importing it as a second value.
 
 **Apex NS (#1857).** An agent-managed BIND9 or Technitium server serves the zone's own apex NS rows as its NS set, so drift reads the apex NS from it and compares the two: an NS set changed on the server, or an NS change the agent has not applied, shows as drift. When the zone has no apex NS rows, the NS set the server answers with (its Primary NS or placeholder, or a provider's name servers) is its own and is not reported. When the read carries no apex NS at all (an operator's own BIND9, Windows over a zone transfer), the stored rows are left out, since they would otherwise read "missing on server" forever. NS records below the apex are always compared. Import and Sync with Servers never read the apex NS. Sync's push set follows the same rule (#1893): a stored apex NS is left out of the push to a server whose read carries no apex NS, instead of being pushed again on every run (on agent-managed BIND9 that push failed for want of a TSIG key each time); a provider read that does carry the apex NS is compared like any record. The apex NS an import brings in is covered in MIGRATION.md (#1892).
 
@@ -2902,8 +2904,25 @@ holds only PTRs.
 > **This is not a load balancer.** DNS is cached client-side, so a
 > member dropping out doesn't take effect until the pool `ttl`
 > expires — clients may keep hitting a dead / distant box for up to
-> `ttl` seconds. Keep the TTL short (default 30 s). See the
-> **TTL-race caveat** below.
+> `ttl` seconds. Keep the TTL short (default 30 s, or 60 s where a
+> provider asks for it, below). See the **TTL-race caveat** below.
+
+**A hosted provider's lowest TTL
+([#7074](https://github.com/spatiumnorth/spatiumddi/issues/7074)).** A
+pool's records are written by the health check, so the TTL is checked when
+the pool is made or its TTL changed, against every server of the group:
+
+| Provider | Lowest TTL a pool can have |
+| --- | --- |
+| Hetzner | 60 (less is refused, 422) |
+| Cloudflare | 30 is accepted for Enterprise zones; every other plan takes 60 or more and refuses the records |
+| DigitalOcean | 30 |
+
+A pool made without a TTL gets 30, or 60 when the group has a Cloudflare or
+Hetzner server. A pool stored with a TTL its provider refuses keeps its
+members and can still be edited; the pool shows `ttl_warning` until the TTL
+is raised, and it publishes then. A member the provider did not take reads
+`publish_error` with the provider's words and is not counted as live.
 
 **Pools fail open on a stopped health checker
 ([#2312](https://github.com/spatiumnorth/spatiumddi/issues/2312)).** A

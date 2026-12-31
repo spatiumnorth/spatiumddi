@@ -69,7 +69,12 @@ from app.services.dns.view_expectation import (
     read_other_views,
     view_expectation,
 )
-from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
+from app.services.soft_delete import (
+    SoftDeleteBatch,
+    add_to_batch,
+    apply_soft_delete,
+    collect_soft_delete_batch,
+)
 from app.services.technitium.rdata import (
     canonical_ip,
     strip_bare_authority_slash,
@@ -97,6 +102,9 @@ class PullResult:
     # still queued to the server read (#2654): mid-change, so neither side
     # is the truth yet. The next sync looks again.
     skipped_in_flight: int = 0
+    # Rows renamed or trashed because they were stored under a provider's
+    # escaped name (#7077). A change to commit, like an import.
+    repaired: int = 0
     # #6168 — rows stored damaged by an earlier version, repaired from the
     # server or removed because the right row is already there. In preview,
     # what would be done.
@@ -1529,6 +1537,98 @@ async def fetch_wire(wire: WireRead) -> None:
         )
 
 
+async def _repair_escaped_names(
+    db: AsyncSession,
+    zone: DNSZone,
+    driver: Any,
+    db_rows: list[DNSRecord],
+    *,
+    apply: bool,
+    relative_targets: bool,
+) -> tuple[list[DNSRecord], set[RecordKey], int]:
+    """Bring rows stored under a provider's escaped name to the real name (#7077).
+
+    Older releases read a Route 53 wildcard back as ``\\052`` and Sync stored it
+    under that name, beside the ``*`` row where there was one. Such a row is
+    renamed, or moved to the Trash when the same record is already listed under
+    the real name. Nothing is sent to the provider for it. A preview changes
+    nothing and reports as if it had been done.
+
+    Returns the rows to sync, the keys a preview must count as held, and how
+    many rows were changed.
+    """
+    decode = getattr(driver, "stored_record_name", None)
+    if decode is None:
+        return db_rows, set(), 0
+    escaped = [r for r in db_rows if decode(r.name) != r.name]
+    if not escaped:
+        return db_rows, set(), 0
+
+    def _identity(row: DNSRecord, name: str) -> tuple[Any, ...]:
+        data = RecordData(
+            name=name,
+            record_type=row.record_type,
+            value=row.value,
+            priority=row.priority,
+            weight=row.weight,
+            port=row.port,
+        )
+        return (row.view_id, *_key(data, zone.name, relative_targets=relative_targets))
+
+    escaped_ids = {r.id for r in escaped}
+    rows = [r for r in db_rows if r.id not in escaped_ids]
+    held = {_identity(r, r.name) for r in rows}
+    preview_keys: set[RecordKey] = set()
+    batch = SoftDeleteBatch(batch_id=uuid.uuid4())
+    for row in escaped:
+        old_name, old_fqdn = row.name, row.fqdn
+        name = decode(old_name)
+        identity = _identity(row, name)
+        duplicate = identity in held
+        held.add(identity)
+        if not apply:
+            preview_keys.add(identity[1:])
+            continue
+        if duplicate:
+            await add_to_batch(db, batch, row)
+            continue
+        row.name = name
+        row.fqdn = zone.name.rstrip(".") if name == "@" else f"{name}.{zone.name.rstrip('.')}"
+        rows.append(row)
+        db.add(
+            AuditLog(
+                user_display_name="<system>",
+                auth_source="system",
+                action="update",
+                resource_type="dns_record",
+                resource_id=str(row.id),
+                resource_display=row.fqdn,
+                changed_fields=["name"],
+                old_value={"name": old_name, "fqdn": old_fqdn},
+                new_value={"name": name, "fqdn": row.fqdn},
+                result="success",
+            )
+        )
+    if batch.rows:
+        await apply_soft_delete(db, batch, None)
+        for item in batch.rows:
+            db.add(
+                AuditLog(
+                    user_display_name="<system>",
+                    auth_source="system",
+                    action="soft_delete",
+                    resource_type=item.resource_type,
+                    resource_id=str(item.obj.id),
+                    resource_display=item.display,
+                    old_value=batch.audit_old_value(item),
+                    result="success",
+                )
+            )
+    if apply:
+        await db.flush()
+    return rows, preview_keys, len(escaped) if apply else 0
+
+
 async def sync_zone_with_server(
     db: AsyncSession,
     zone: DNSZone,
@@ -1573,7 +1673,10 @@ async def sync_zone_with_server(
     db_rows_res = await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
     db_rows = list(db_rows_res.scalars().all())
     rel = targets_are_relative(primary)
-    db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows}
+    db_rows, held_keys, repaired = await _repair_escaped_names(
+        db, zone, driver, db_rows, apply=apply, relative_targets=rel
+    )
+    db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows} | held_keys
     # #1893 — a read that carries no apex NS at all (the AXFR helper drops it
     # by design) cannot tell whether the server has the stored one, so every
     # run read it as missing and pushed it again (on agent-managed BIND9 the
@@ -1597,7 +1700,7 @@ async def sync_zone_with_server(
     skip = _not_importable(primary, db_rows, zone.name)
     repaired_ids = {row.id for row, _ in damage.repairs}
     removed_ids = {row.id for row, _ in damage.leftovers}
-    repaired = await _repair_damaged(db, zone, damage, apply=apply)
+    damaged_repaired = await _repair_damaged(db, zone, damage, apply=apply)
     pull_result = _additive_import(
         db,
         zone,
@@ -1610,7 +1713,8 @@ async def sync_zone_with_server(
         in_flight=in_flight,
         ttl_cap=await mirror_ttl_cap(db, zone),
     )
-    pull_result.repaired_records = repaired
+    pull_result.repaired = repaired
+    pull_result.repaired_records = damaged_repaired
     if apply and pull_result.imported:
         await db.flush()
         await _send_imports_to_peers(db, zone, primary, pull_result)

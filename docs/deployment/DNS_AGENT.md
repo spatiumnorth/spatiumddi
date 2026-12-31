@@ -748,7 +748,7 @@ before (and every in-memory buffer was lost on an agent restart besides).
 | Streams | DNS: `query_log`, `metrics`. (DHCP: `dhcp_log`, `lease_events`, `metrics`, `mac_sightings`, `fingerprints`, `ra_observations`, `discover_rates` — see [`DHCP.md`](../features/DHCP.md).) |
 | `AGENT_SPOOL_ENABLED` | Default `true`. `false` restores the pre-#1077 drop behaviour — kept for the negative control in tests, not as a tuning knob. |
 | `AGENT_SPOOL_MAX_BYTES` | Default `268435456` (256 MiB), shared across the agent's streams by fixed weights. At the cap the **oldest** batches are trimmed and counted. Keep it well under the agent state volume (the Helm chart's `storage.agentState` defaults to 1 Gi, and PowerDNS also keeps `pdns.log` in that directory). |
-| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. |
+| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. Raising it brings back no older log lines, as the control plane refuses lines past its own retention. Raised past that retention plus 2 days, or set to `0` (no limit), a batch replayed later than that can store its blocklist (RPZ) hits a second time. |
 
 **Ordering.** A live batch never overtakes the backlog: while anything is
 spooled, new batches queue behind it. Drain stops at the first failure so a
@@ -761,7 +761,8 @@ the batch in flight when the control plane went away — committed, but its
 response lost — is answered `{"status": "ok", "duplicate": true}` on replay
 and inserts nothing. This matters most for metrics, which accumulate per
 bucket: an undeduplicated replay would double a minute of traffic. Receipts
-are kept 35 days (pruned by the hourly log sweep). A body without `batch_id`
+are kept 35 days, those of log batches for the log retention (at least 24 h)
+plus 2 days (pruned by the hourly log sweep). A body without `batch_id`
 (a pre-#1077 agent) is ingested exactly as before. A 4xx that is not about
 auth or rate-limiting is a verdict on the batch, so that one batch is dropped
 rather than jamming everything queued behind it. A batch that keeps drawing a

@@ -12517,7 +12517,7 @@ export function ZonesTab({
           <td colSpan={7} className="py-0.5">
             <button
               type="button"
-              className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/70 hover:text-foreground disabled:cursor-default disabled:hover:text-muted-foreground/70"
+              className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/70 hover:text-foreground disabled:cursor-default disabled:opacity-100 disabled:hover:text-muted-foreground/70"
               style={{ paddingLeft: indent }}
               aria-expanded={open}
               disabled={filterActive}

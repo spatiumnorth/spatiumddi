@@ -602,3 +602,51 @@ def test_capabilities_shape() -> None:
     assert "CAA" in caps["record_types"]
     assert "SVCB" not in caps["record_types"]
     assert "HTTPS" not in caps["record_types"]
+
+
+# ── #7118: host names go out with the final dot ─────────────────────────
+@pytest.mark.parametrize(
+    "rtype,typed,sent",
+    [
+        ("CNAME", "shops.example.net", "shops.example.net."),
+        ("MX", "mail.example.net", "mail.example.net."),
+        ("NS", "ns1.example.net.", "ns1.example.net."),
+        ("SRV", "host1", "host1.example.com."),
+        ("PTR", "host.example.net", "host.example.net."),
+        ("CNAME", "@", "@"),
+        ("TXT", "v=spf1", "v=spf1"),
+        ("A", "1.2.3.4", "1.2.3.4"),
+    ],
+)
+async def test_host_names_are_written_absolute(
+    monkeypatch: pytest.MonkeyPatch, rtype: str, typed: str, sent: str
+) -> None:
+    fake = _FakeClient(
+        {"get": [_FakeResponse(200, _records([]))], "post": [_FakeResponse(201, {})]}
+    )
+    driver = _patch_client(monkeypatch, fake)
+    record = RecordData(name="shop", record_type=rtype, value=typed, ttl=300)
+    await driver._apply_record(_Server(), _CREDS, RecordChange("create", "example.com.", record, 1))
+    assert fake.calls[-1]["json"]["data"] == sent
+
+
+@pytest.mark.parametrize(
+    "stored,held",
+    [
+        # DigitalOcean gives names back in full and without the dot.
+        ("shops.example.net", "shops.example.net"),
+        ("shops.example.net.", "shops.example.net"),
+        ("host1", "host1.example.com"),
+    ],
+)
+async def test_a_delete_finds_the_row_the_provider_holds(
+    monkeypatch: pytest.MonkeyPatch, stored: str, held: str
+) -> None:
+    row = {"id": 7, "name": "shop", "type": "CNAME", "data": held, "ttl": 300}
+    fake = _FakeClient(
+        {"get": [_FakeResponse(200, _records([row]))], "delete": [_FakeResponse(204, {})]}
+    )
+    driver = _patch_client(monkeypatch, fake)
+    record = RecordData(name="shop", record_type="CNAME", value=stored, ttl=300)
+    await driver._apply_record(_Server(), _CREDS, RecordChange("delete", "example.com.", record, 1))
+    assert fake.calls[-1]["path"] == "/domains/example.com/records/7"

@@ -822,7 +822,8 @@ function ScopeModalForm({
               className={inputCls}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              required
+              // A scope may have no name, as an imported one does (#6730).
+              required={!editing}
             />
           </Field>
           {/* Group — pin as a read-only pill when the parent already

@@ -22,8 +22,8 @@ delivered / dead ``event_outbox``, applied / superseded / failed
 ``dns_record_op``, and acked / failed ``dhcp_config_op``. The hash-chained, append-only log of
 mutations (#73, non-negotiable #4) is deliberately NOT pruned.
 
-Also retires agent ingest receipts (#1077) older than
-``RECEIPT_RETENTION_DAYS``. They are replay-dedupe state for the same
+Also retires agent ingest receipts (#1077): those of the log streams a few
+days after the log window, the others after ``RECEIPT_RETENTION_DAYS``. They are replay-dedupe state for the same
 agent pushes these logs arrive by, so their retention lives with the rest
 of agent-shipped data. Every delete here is a plain age cutoff, so the
 task is safe to retry (non-negotiable #9).
@@ -50,7 +50,11 @@ from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.event_subscription import EventOutbox
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.models.settings import PlatformSettings
-from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS, prune_receipts
+from app.services.agents.ingest_receipt import (
+    RECEIPT_RETENTION_DAYS,
+    expired_receipts_delete,
+    log_receipt_retention,
+)
 from app.services.dns.agentless_held import ZONE_CREATE
 
 logger = structlog.get_logger(__name__)
@@ -229,15 +233,14 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
                 ),
             ),
         ),
+        "agent_ingest_receipt_removed": await _prune_table(
+            db,
+            "agent_ingest_receipt",
+            lambda: expired_receipts_delete(
+                now=now, log_retention_hours=retention_hours, batch_size=BATCH_SIZE
+            ),
+        ),
     }
-    try:
-        receipts_removed = await prune_receipts(db)
-        await db.commit()
-    except Exception as exc:
-        await db.rollback()
-        logger.error("log_prune_table_failed", table="agent_ingest_receipt", error=repr(exc))
-        receipts_removed = FAILED
-    counts["agent_ingest_receipt_removed"] = receipts_removed
     failed = [k.removesuffix("_removed") for k, v in counts.items() if v == FAILED]
     return {
         **counts,
@@ -245,6 +248,9 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
         "retention_hours": retention_hours,
         "rpz_retention_days": RPZ_HIT_RETENTION_DAYS,
         "receipt_retention_days": RECEIPT_RETENTION_DAYS,
+        "log_receipt_retention_hours": int(
+            log_receipt_retention(retention_hours).total_seconds() // 3600
+        ),
         "terminal_ok_retention_days": TERMINAL_OK_RETENTION_DAYS,
         "terminal_failed_retention_days": TERMINAL_FAILED_RETENTION_DAYS,
     }

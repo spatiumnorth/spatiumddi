@@ -31,6 +31,8 @@ Checks shipped in Phase A:
   ``/var`` is the shared persistent partition. The agent snapshots the database
   automatically, but recovering means restoring that snapshot, not just
   redeploying the old image — so say so before Start. Warn-only. See #638.
+* ``check_stored_secrets`` — a stored secret no longer opens with this
+  install's key (the appliance CA key above all). Warn-only. See #7259.
 * ``check_pre_upgrade_backup`` — the upgrade migrates the database on the
   persistent ``/var``, and the release being left cannot start on it
   afterwards, so a slot rollback alone is not a way back. Warns when no
@@ -77,8 +79,10 @@ from app.models.appliance import (
 )
 from app.models.dhcp import HA_MODES, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer
+from app.services import secrets_health
 from app.services.appliance import var_disk
 from app.services.appliance.ownership import k8s_node_name, orchestrated_server_condition
+from app.services.encrypted_health import SAMPLE_LIMIT
 from app.services.upgrades import kubeapi_retry, mutex
 
 logger = structlog.get_logger(__name__)
@@ -919,6 +923,58 @@ def check_quorum(retry_budget_s: float = 0.0) -> PreflightResult:
     )
 
 
+async def check_stored_secrets() -> PreflightResult:
+    """Warn when stored secrets cannot be read with this install's key (#7259).
+
+    Never ``fail``: the upgrade neither causes nor repairs it, and blocking
+    could strand an install on a release that cannot regenerate its CA.
+    ``detail`` carries counts only, because the preflight is readable without
+    superadmin; the names are in the console warning.
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            report = await secrets_health.run_check(db)
+    except Exception as e:  # noqa: BLE001 — a preflight row, not a 500
+        logger.warning("preflight_stored_secrets_failed", error_class=type(e).__name__)
+        report = secrets_health.SecretsHealth(state="failed")
+    partial = (
+        f" Only the first {SAMPLE_LIMIT} rows of {', '.join(report.truncated)} were checked."
+        if report.truncated
+        else ""
+    )
+    detail: dict[str, Any] = {
+        "affected": report.affected,
+        "appliance_ca": report.appliance_ca,
+        "truncated": report.truncated,
+    }
+    if report.state == "failed":
+        return PreflightResult(
+            name="stored_secrets",
+            level="warn",
+            message="Could not check whether the stored secrets can still be read.",
+            detail=detail,
+        )
+    if report.state == "affected":
+        count = f"{report.affected} stored secret(s) cannot be read with this install's key."
+        if report.appliance_ca:
+            count = (
+                "THE APPLIANCE CA KEY CANNOT BE READ: regenerate the appliance CA "
+                f"in Fleet before upgrading. {count}"
+            )
+        return PreflightResult(
+            name="stored_secrets",
+            level="warn",
+            message=f"{count} A superadmin sees which in the console warning.{partial}",
+            detail=detail,
+        )
+    return PreflightResult(
+        name="stored_secrets",
+        level="ok",
+        message=f"Every stored secret checked can be read.{partial}",
+        detail=detail,
+    )
+
+
 # ── Aggregator ─────────────────────────────────────────────────────────
 
 
@@ -1051,6 +1107,7 @@ async def _run_all(
         await check_powerdns_lmdb_migration(),
         await check_etcd_snapshot_freshness(),
         await check_pre_upgrade_backup(),
+        await check_stored_secrets(),
     ]
     levels = {r.level for r in results}
     if "fail" in levels:

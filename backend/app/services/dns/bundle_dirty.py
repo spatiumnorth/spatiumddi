@@ -582,15 +582,16 @@ async def mark_integration_dns_released(
     ``DNSZone`` / ``DNSRecord`` carry CASCADE FKs to the Kubernetes cluster,
     Tailscale tenant and NetBird instance that own them, so deleting the target
     removes them in the database — the listener never sees an ORM delete and the
-    stored bundle would stay "current", with every agent still serving the
-    names. The reconcilers retract these rows with ORM ``db.delete`` and no
-    ``DNSRecordOp`` (bundle-dirty is the delivery path), so this does the
-    equivalent: collect the groups of the owned zones and of the zones holding
-    owned records, mark them in the caller's transaction, and wake their
-    agents. It also prunes the owned zones' ids from IPAM (#3443), since the
-    cascade removes them where ``prune_zone_ids`` cannot see it. Call it BEFORE ``db.delete(target)``; ``own_fk`` is the shared
-    column name (``kubernetes_cluster_id`` / ``tailscale_tenant_id`` /
-    ``netbird_instance_id``).
+    stored bundle would stay "current". The record ops the delete owes the
+    servers are queued separately
+    (``mirror_record_ops.queue_target_record_deletes``, #7141). This covers what
+    reaches them by bundle, the zones that go with the target: collect the groups
+    of the owned zones and of the zones holding owned records, mark them in the
+    caller's transaction, and wake their agents. It also prunes the owned zones'
+    ids from IPAM (#3443), since the cascade removes them where
+    ``prune_zone_ids`` cannot see it. Call it BEFORE ``db.delete(target)``;
+    ``own_fk`` is the shared column name (``kubernetes_cluster_id`` /
+    ``tailscale_tenant_id`` / ``netbird_instance_id``).
     """
     from app.core.agent_wake import collect_wake, dns_group_channel
 
