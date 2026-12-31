@@ -213,8 +213,8 @@ def operator_hint(category: str) -> str:
             "whose kubelet is down removes nothing, #1804). Check "
             "PodDisruptionBudgets, per-pod status and the node's Ready "
             "condition. If the step's error names the API server instead, check "
-            "k3s on the control-plane nodes (#7151). Once unblocked, abort + "
-            "plan a fresh run (drain doesn't auto-retry mid-run). "
+            "k3s on the control-plane nodes (#7151). The run has ended: once "
+            "unblocked, plan a fresh one (drain doesn't auto-retry). "
             "The new slot is already staged and armed for this node's next "
             "boot (#1463), so an unplanned reboot boots it."
         )
@@ -251,8 +251,10 @@ def operator_hint(category: str) -> str:
     if category == CATEGORY_SUPERVISOR_FAILED:
         return (
             "Supervisor reported the slot apply failed (dd / firstboot exit "
-            "non-zero). Check spatium-upgrade-slot.log on the node; the slot "
-            "image may be corrupt or the partition layout incompatible."
+            "non-zero). Open the node under Appliance → Fleet → Appliances and "
+            "read 'Show upgrade log', or /var/log/spatiumddi/slot-upgrade.log "
+            "on the node; the slot image may be corrupt or the partition layout "
+            "incompatible."
         )
     if category == CATEGORY_CONVERGENCE_TIMEOUT:
         return (
@@ -262,9 +264,16 @@ def operator_hint(category: str) -> str:
         )
     if category == CATEGORY_CHART_BUMP:
         return (
-            "Every node committed the new slot but the post-loop chart bump "
-            "failed (Deployment rollout / migrate Job). Forward-fix: helm "
-            "rollback the chart, debug, re-apply the bump."
+            "Every node committed the new slot but the application rollout that "
+            "follows failed; the run's error names what. The appliance has no "
+            "helm command, k3s applies the charts: on a control-plane node read "
+            "``sudo k3s kubectl -n spatium get pods,jobs`` and ``sudo k3s "
+            "kubectl -n kube-system logs job/helm-install-spatium-control``, and "
+            "fix the cause. A failed migrate Job is not run again by itself: "
+            "once that helm-install job has finished, ``sudo k3s kubectl -n "
+            "kube-system delete job helm-install-spatium-control`` makes k3s "
+            "apply the chart again. If the chart could not be read or written, "
+            "check k3s and plan the upgrade again."
         )
     if category == CATEGORY_MIRROR_NOT_READY:
         return (
@@ -289,8 +298,10 @@ def operator_hint(category: str) -> str:
             "to false."
         )
     return (
-        "Check progress.per_node[<node>].error in the run detail + decide "
-        "between forward-fix (rerun) and dead-node replacement (#272 Ph9)."
+        "Read the run's error (Appliance → Fleet → Rolling Upgrade, or "
+        "last_error in the run detail), which names the failed step. Fix that "
+        "cause; a node that cannot be repaired is replaced (evict + re-pair, "
+        "#272 Ph9)."
     )
 
 
