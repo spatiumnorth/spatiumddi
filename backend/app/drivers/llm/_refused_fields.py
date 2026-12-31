@@ -51,15 +51,15 @@ async def open_stream(client: AsyncOpenAI, question: dict[str, Any]) -> AsyncStr
     """``client.chat.completions.create(**question)``, asked again without each
     field that the model refuses. Every other error is raised as it is.
 
-    When the first try, made from memory, gets such an error, the name may have
-    another model by now. So the question is asked as if for the first time.
+    When a question made from memory gets such an error, the name may have
+    another model by now. So it is asked once more, as if for the first time.
     """
     key = (str(client.base_url), question["model"])
     since, remembered = _known.get(key, (0.0, frozenset()))
     if monotonic() - since >= _KEEP_SECONDS:
         remembered = frozenset()
     refused, asked = remembered, 0
-    doubt: BadRequestError | None = None  # what the first try from memory got
+    doubt: BadRequestError | None = None  # what the question from memory got
     while True:
         sent = _without(question, refused)
         asked += 1
@@ -71,7 +71,7 @@ async def open_stream(client: AsyncOpenAI, question: dict[str, Any]) -> AsyncStr
                 # Once for each field at most: what was refused is not sent again.
                 refused |= {field}
                 logger.info("llm_field_refused", model=key[1], field=field, instead=_INSTEAD[field])
-            elif refused and refused == remembered:
+            elif remembered and doubt is None:
                 doubt, refused = exc, frozenset()
                 logger.info("llm_refused_fields_doubted", model=key[1])
                 continue

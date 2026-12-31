@@ -418,6 +418,29 @@ async def test_a_deployment_that_got_an_older_model_answers_at_once(
         assert vendor.seen[-1].get("temperature") == (0.3 if takes_a_temperature else None)
 
 
+async def test_a_deployment_that_got_a_model_with_another_refusal_answers_at_once(
+    vendor: _Vendor,
+) -> None:
+    """It names the temperature first, and then the name of the limit that the
+    last model wanted."""
+    vendor.refuses = lambda body: _as_openai({**body, "temperature": 1})
+    assert await _ask(vendor) == _ANSWER
+    assert vendor.seen[-1]["temperature"] == 0.3
+
+    def _other(body: dict[str, Any]) -> dict[str, Any] | None:
+        if "temperature" in body:
+            return _error("`temperature` is deprecated for this model.")
+        return _UNKNOWN if "max_completion_tokens" in body else None
+
+    vendor.refuses = _other
+    for requests in (4, 1, 1):
+        vendor.seen.clear()
+        assert await _ask(vendor) == _ANSWER
+        assert len(vendor.seen) == requests
+        assert vendor.seen[-1]["max_tokens"] == 2048
+        assert "temperature" not in vendor.seen[-1]
+
+
 @pytest.mark.parametrize(("options", "requests"), [({}, 3), ({"extra_body": {"top_p": 0.9}}, 4)])
 async def test_a_400_for_another_reason_is_told_and_what_is_known_stays(
     vendor: _Vendor, options: dict[str, Any], requests: int
