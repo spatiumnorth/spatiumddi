@@ -156,9 +156,7 @@ function StaticModalForm({
       const found = names?.length ? names : null;
       setTakeover(lines);
       setShared(found);
-      setError(
-        lines || found ? "" : errMsg(e, "Conflict or validation error"),
-      );
+      setError(lines || found ? "" : errMsg(e, "Conflict or validation error"));
     },
   });
 

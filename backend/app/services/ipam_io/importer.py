@@ -1439,6 +1439,7 @@ async def _import_name_warnings(
     """
     from app.api.v1.ipam.router import _may_be_told_address, _resolve_effective_zone
     from app.core.permissions import user_has_permission
+    from app.services.dns.sync_check import NO_DNS_STATUSES
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     default_zone = await _resolve_effective_zone(db, subnet)
@@ -1471,15 +1472,26 @@ async def _import_name_warnings(
         if not hostname or hostname == "gateway":
             continue
         ip = existing.get(canonical)
+        if ip is not None and (
+            strategy != "overwrite" or (ip.hostname or "").lower() == hostname.lower()
+        ):
+            continue
+        # A row the commit refuses, or writes without DNS (#6621), shares nothing.
+        if _sync_only_refusal(canonical, fields, ip) is not None:
+            continue
+        if (fields.get("status") or (ip.status if ip else None)) in NO_DNS_STATUSES:
+            continue
         if ip is None:
             if _boundary_host_refusal(subnet, canonical, fields) is not None:
                 continue
             row_zone, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
             if zone_err is not None:
                 continue
+            if await _other_tenant_name(db, subnet, fields, None, row_zone) is not None:
+                continue
             zone_id = row_zone or default_zone
         else:
-            if strategy != "overwrite" or (ip.hostname or "").lower() == hostname.lower():
+            if await _other_tenant_name(db, subnet, fields, ip, None) is not None:
                 continue
             zone_id = ip.forward_zone_id if ip.forward_zone_id in live_zones else default_zone
         if zone_id is not None:

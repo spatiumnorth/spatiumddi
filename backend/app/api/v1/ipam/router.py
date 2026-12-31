@@ -2260,7 +2260,7 @@ async def _may_be_told_address(
     ``_caller_sees_ip`` answers for the token's owner; a token bound to other
     subnets is not told this one's addresses.
     """
-    return token_scope_allows(user, "subnet", ip.subnet_id) and await _caller_sees_ip(
+    return token_scope_allows(user, "subnet", ip.subnet_id, "read") and await _caller_sees_ip(
         db, user, ip, cache
     )
 
@@ -4137,6 +4137,8 @@ async def _publish_host_record(
     ttl: int | None,
 ) -> tuple[DNSRecord, Any]:
     """Write one IPAM-authored host record and queue its create op."""
+    # #6541 — a signed zone takes a TTL only up to what named loads.
+    ttl = await capped_ttl(db, zone, ttl)
     record = DNSRecord(
         zone_id=zone.id,
         name=owner,
@@ -4711,7 +4713,7 @@ async def _sync_dns_record(
                 if (forward_rtype, desired_zone_id) in skip_create:
                     continue  # #2471 — the operator unticked this record
                 new_rec, op = await _publish_host_record(
-                    db, ip, target_zone, owner, forward_rtype, zone_ttl
+                    db, ip, target_zone, owner, forward_rtype, ttl
                 )
                 if is_primary_zone:
                     ip.dns_record_id = new_rec.id
