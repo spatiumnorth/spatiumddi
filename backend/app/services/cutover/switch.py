@@ -56,6 +56,7 @@ from app.models.cutover import CutoverEvent, CutoverItem, CutoverPlan
 from app.models.dhcp import DHCPScope, DHCPServer
 from app.models.dns import DNSZone
 from app.services.cutover.canonical import BLOCKER_POOL_CLASS_UNAVAILABLE, Blocker, blocking
+from app.services.dhcp.windows_write_mark import note_writing, writing_now
 from app.services.dhcp.windows_writethrough import WindowsPushError
 
 logger = structlog.get_logger(__name__)
@@ -398,6 +399,7 @@ async def _cutover_dhcp(
             [Blocker(BLOCKER_POOL_CLASS_UNAVAILABLE, "block", msg) for msg in problems],
         )
 
+    await note_writing(db, [source_server])  # #7443, until the commit below
     try:
         await driver.set_scope_state(source_server, ref, active=False)
     except Exception as exc:
@@ -496,7 +498,9 @@ async def _cutover_dhcp(
         restored = False
         if not managed_was_active:
             try:
-                await driver.set_scope_state(source_server, ref, active=True)
+                # #7443 — the transaction that noted the write may have failed.
+                async with writing_now(db, [source_server]):
+                    await driver.set_scope_state(source_server, ref, active=True)
                 restored = True
                 logger.warning(
                     "cutover_dhcp_compensated",
@@ -706,7 +710,9 @@ async def _rollback_dhcp(
         await flush_collected_wakes()
 
     try:
-        await driver.set_scope_state(source_server, ref, active=True)
+        # #7443 — the commit above ended the transaction.
+        async with writing_now(db, [source_server]):
+            await driver.set_scope_state(source_server, ref, active=True)
     except Exception as exc:
         # The managed scope is down and Windows did not come back up. Re-activate
         # the managed side so *something* serves the subnet, then surface the

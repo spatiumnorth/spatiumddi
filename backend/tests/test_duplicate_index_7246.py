@@ -25,6 +25,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from app.core.schema_check import expected_alembic_head
 from app.services.backup import restore
 from tests.test_selective_restore_app_role_1693 import _archive, _pg_dump, _restore
 
@@ -321,7 +322,8 @@ async def test_a_backup_from_before_the_change_restores(
     assert not _DROPPED & await _indexes(live)
     assert _TWINS <= await _indexes(live)
     version = [r[0] for r in await _fetch(live, "SELECT version_num FROM alembic_version")]
-    assert version == [_DROP]
+    head, _ = expected_alembic_head()
+    assert version == [head]
     # The triggers of #7245 are there and record a change.
     revisions = "SELECT revision FROM dns_blocklist_revision"
     was = {r[0] for r in await _fetch(live, revisions)}

@@ -2646,6 +2646,12 @@ A scope that an earlier release wrote without a pool keeps handing out the whole
 
 A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
 
+### 15.5b A sync while SpatiumDDI is writing
+
+A save reaches Windows one cmdlet at a time. A lease pull, manual or periodic, never merges what it read from a server while SpatiumDDI was writing to it (#7443): if a write was under way when the read began, or began before the pull had merged it, the pull changes nothing. **Sync Leases** then answers 409 and says so, and the periodic pull tries again at its next run. A save never waits for a pull. Writes are noted in PostgreSQL, so this holds across API pods and the worker, and a writer that dies leaves nothing locked. A change made on the Windows server itself is not covered by this: it comes in at the next pull as before.
+
+If a save failed and could not be undone, do what its message says before the next sync, which deletes here what the server no longer holds. For a scope the save was creating: delete the half-made scope on Windows, then click **Save**.
+
 ### 15.6 What is not written to Windows
 
 There is no config push: Windows DHCP has no whole-config entry point. Scopes (with their options), pools, exclusions, reservations and MAC blocks are written one object at a time; the scope / pool / static endpoints write through before committing (`services.dhcp.windows_writethrough`). Client classes and policies are not rendered to Windows.

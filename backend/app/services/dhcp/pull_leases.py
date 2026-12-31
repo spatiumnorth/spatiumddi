@@ -110,6 +110,7 @@ from app.services.dhcp.windows_failover import (
     record_failover_observation,
     record_scope_observation,
 )
+from app.services.dhcp.windows_write_mark import WriteMark, read_write_mark, written_since
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import lock_lease_rows, lock_mirror_rows, lock_zones_for_addresses
@@ -185,6 +186,8 @@ class PullLeasesResult:
     # Sync) holds its lock, so this one did nothing. Not an error: the other
     # pull is doing the work.
     busy: bool = False
+    # #7443 — busy because SpatiumDDI wrote to the server while it was read.
+    server_written: bool = False
     # #2262 — surplus ``dhcp_lease`` rows for one address deleted by this pull
     # (left behind by overlapping pulls before they were serialised).
     duplicates_removed: int = 0
@@ -344,6 +347,33 @@ class WireRead:
     lease_error: Exception | None = None
     errors: list[str] = field(default_factory=list)
     fatal: bool = False
+    # #7443 — taken before the reads. Without it nothing may be written.
+    write_mark: WriteMark | None = None
+
+
+@dataclass
+class _MergeGuard:
+    """The savepoint a merge runs in, so that it can be taken back (#7443)."""
+
+    mark: WriteMark | None = None
+    savepoint: Any = None
+
+    async def settle(self, db: AsyncSession) -> bool:
+        """Keep the merge, or take it back when a write overlapped it."""
+        if self.savepoint is None or self.mark is None:
+            return True
+        # A write that began after the read, a delete for one (#6657), may
+        # have committed while the merge ran.
+        if await written_since(db, self.mark):
+            await self.savepoint.rollback()
+            return False
+        await self.savepoint.commit()
+        return True
+
+
+def _server_written(server_id: Any) -> PullLeasesResult:
+    logger.info("dhcp_pull_leases_server_being_written", server=str(server_id))
+    return PullLeasesResult(busy=True, server_written=True)
 
 
 async def read_wire(server: DHCPServer, snapshot_at: datetime, *, apply: bool = True) -> WireRead:
@@ -394,6 +424,7 @@ async def read_wire_bounded(
     sem: asyncio.Semaphore,
     claim_token_out: dict[Any, str | None],
     timeout_s: float,
+    write_mark: WriteMark,
 ) -> WireRead | None:
     """One server's reads under the pass claim, a concurrency cap and a deadline (#5008).
 
@@ -422,6 +453,7 @@ async def read_wire_bounded(
     except BaseException:
         await _release_pass(server_id, token)
         raise
+    wire.write_mark = write_mark
     claim_token_out[server_id] = token
     return wire
 
@@ -491,6 +523,9 @@ async def pull_leases_from_server(
     pass claim whose token it passes as ``claim_token``; the pull then does no
     driver read and releases that claim when done. It needs
     ``release_txn_for_wire`` (the write phase re-takes the pull lock).
+
+    A write-through to the server that overlaps the reads or the merge makes
+    the pull ``busy`` with nothing changed (#7443, ``windows_write_mark``).
     """
     server_id = server.id
     if apply and release_txn_for_wire and prefetched is None:
@@ -501,6 +536,7 @@ async def pull_leases_from_server(
         if not claimed:
             logger.info("dhcp_pull_leases_server_busy", server=str(server_id))
             return PullLeasesResult(busy=True)
+    guard = _MergeGuard()
     try:
         result = await _pull_leases_core(
             db,
@@ -508,7 +544,16 @@ async def pull_leases_from_server(
             apply=apply,
             release_txn_for_wire=release_txn_for_wire,
             prefetched=prefetched,
+            guard=guard,
         )
+        if not await guard.settle(db):
+            # The rollback expired what the merge had touched.
+            await db.refresh(server)
+            result = _server_written(server_id)
+    except BaseException:
+        if guard.savepoint is not None and guard.savepoint.is_active:
+            await guard.savepoint.rollback()
+        raise
     finally:
         await _release_pass(server_id, claim_token)
     if apply and not result.busy and is_agentless(server.driver):
@@ -531,6 +576,7 @@ async def _pull_leases_core(
     apply: bool = True,
     release_txn_for_wire: bool = False,
     prefetched: WireRead | None = None,
+    guard: _MergeGuard | None = None,
 ) -> PullLeasesResult:
     """Poll ``server`` for active leases and reconcile into the DB.
 
@@ -600,10 +646,12 @@ async def _pull_leases_core(
         wire_read = prefetched
         read_driver = prefetched.read_driver
         snapshot_at = prefetched.snapshot_at
+        mark = prefetched.write_mark
         if wire_read.fatal:
             result.errors.extend(wire_read.errors)
             return result
     else:
+        mark = await read_write_mark(db, server.id) if apply else None
         snapshot_at = (await db.execute(select(func.clock_timestamp()))).scalar_one()
         if apply and release_txn_for_wire:
             await db.commit()  # releases the pull lock; re-taken below
@@ -632,6 +680,14 @@ async def _pull_leases_core(
             result.busy = True
             logger.info("dhcp_pull_leases_server_changed", server=str(server.id))
             return result
+
+    # #7443 — never merge what was read while SpatiumDDI was writing.
+    if apply:
+        if mark is None or await written_since(db, mark):
+            return _server_written(server.id)
+        if guard is not None:
+            guard.mark = mark
+            guard.savepoint = await db.begin_nested()
 
     subnets = await _load_subnet_cache(db)
     # #6200 — the same network in several IP spaces: decided once, before
