@@ -1733,7 +1733,7 @@ async def agent_goodbye(
     db: DB,
     authorization: str | None = Header(default=None),
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
-    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_any_agent),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
 ) -> None:
     """The agent was told to stop (#7429). Noted on the server's row, where it
     lets the new engine of an open Fleet engine switch register at once; with
