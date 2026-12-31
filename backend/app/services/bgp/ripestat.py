@@ -15,7 +15,8 @@ Endpoints we touch:
 * ``as-overview`` — AS holder + announced count + RIR.
 
 All endpoints are wrapped through
-:mod:`app.services.bgp.cache` with a 6 h TTL. Failures are
+:mod:`app.services.bgp.cache` with a 6 h TTL; ``max_age`` is for a
+caller that needs a newer answer (the hijack monitor). Failures are
 surfaced as a soft ``{"available": False, "error": "..."}``
 shape rather than HTTP 500 — operators behind tight egress get a
 useful message instead of a crashed page.
@@ -40,7 +41,13 @@ _USER_AGENT = "SpatiumDDI/0.1 (+https://github.com/spatiumnorth/spatiumddi; bgp-
 _TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=10.0)
 
 
-async def _fetch(endpoint: str, resource: str, *, needs: str | None = None) -> dict[str, Any]:
+async def _fetch(
+    endpoint: str,
+    resource: str,
+    *,
+    needs: str | None = None,
+    max_age: int = RIPESTAT_TTL_SECONDS,
+) -> dict[str, Any]:
     """Hit ``stat.ripe.net/data/<endpoint>/data.json?resource=<resource>``.
 
     Cached. On any HTTP / network failure returns ``{"available":
@@ -50,9 +57,11 @@ async def _fetch(endpoint: str, resource: str, *, needs: str | None = None) -> d
     ``needs`` names the list the caller asks for. A 200 that says anything
     but ``ok``, or that has no such list, is no answer either (#6993): read
     as an empty list it would say that nobody announces the prefix.
+
+    ``max_age``: the oldest answer, in seconds, that will do.
     """
     cache_key = f"{endpoint}|{resource}"
-    cached = cache_get("ripestat", cache_key, RIPESTAT_TTL_SECONDS)
+    cached = cache_get("ripestat", cache_key, max_age)
     if cached is not None:
         return cached
 
@@ -100,7 +109,9 @@ async def _fetch(endpoint: str, resource: str, *, needs: str | None = None) -> d
     return payload
 
 
-async def fetch_announced_prefixes(asn: int) -> dict[str, Any]:
+async def fetch_announced_prefixes(
+    asn: int, *, max_age: int = RIPESTAT_TTL_SECONDS
+) -> dict[str, Any]:
     """Prefixes currently announced by ``AS<asn>``.
 
     Returns a normalised shape::
@@ -117,7 +128,7 @@ async def fetch_announced_prefixes(asn: int) -> dict[str, Any]:
           "ipv6_count": 18,
         }
     """
-    raw = await _fetch("announced-prefixes", f"AS{asn}", needs="prefixes")
+    raw = await _fetch("announced-prefixes", f"AS{asn}", needs="prefixes", max_age=max_age)
     if not raw.get("available"):
         return {"available": False, "asn": asn, "error": raw.get("error", "unavailable")}
     data = raw.get("data") or {}
@@ -157,7 +168,9 @@ async def fetch_announced_prefixes(asn: int) -> dict[str, Any]:
     }
 
 
-async def fetch_prefix_overview(resource: str) -> dict[str, Any]:
+async def fetch_prefix_overview(
+    resource: str, *, max_age: int = RIPESTAT_TTL_SECONDS
+) -> dict[str, Any]:
     """Origin AS + metadata for an IP or CIDR.
 
     Normalised shape::
@@ -171,7 +184,7 @@ async def fetch_prefix_overview(resource: str) -> dict[str, Any]:
           "block": {"resource": "8.0.0.0/9", "desc": "..."},
         }
     """
-    raw = await _fetch("prefix-overview", resource, needs="asns")
+    raw = await _fetch("prefix-overview", resource, needs="asns", max_age=max_age)
     if not raw.get("available"):
         return {
             "available": False,
@@ -236,7 +249,9 @@ async def fetch_routing_history(resource: str) -> dict[str, Any]:
     return {"available": True, "resource": resource, "events": events}
 
 
-async def fetch_related_prefixes(resource: str) -> dict[str, Any]:
+async def fetch_related_prefixes(
+    resource: str, *, max_age: int = RIPESTAT_TTL_SECONDS
+) -> dict[str, Any]:
     """RIPEstat ``related-prefixes`` — more/less-specific + overlapping
     prefixes seen in the routing table for ``resource``, each with the
     origin AS currently announcing it.
@@ -257,7 +272,7 @@ async def fetch_related_prefixes(resource: str) -> dict[str, Any]:
     slice of a tracked prefix announced by an unexpected origin wins BGP
     longest-match and blackholes / intercepts the traffic.
     """
-    raw = await _fetch("related-prefixes", resource, needs="prefixes")
+    raw = await _fetch("related-prefixes", resource, needs="prefixes", max_age=max_age)
     if not raw.get("available"):
         return {
             "available": False,

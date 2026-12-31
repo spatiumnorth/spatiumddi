@@ -17,6 +17,10 @@ depends on). It:
    A detection whose announcement an answer about that prefix no longer
    shows, and that is older than the delist window, is resolved with it.
 
+Each AS and each prefix is committed by itself (#6993): no row stays locked
+while RIPEstat is asked about the next one, and a pass that dies keeps what
+it has found.
+
 The detection table is the latch/dedup state — an ongoing announcement
 keeps one open row and fires exactly one ``AlertEvent`` via the standard
 alert evaluator. Idempotent: re-running before anything is due is a
@@ -92,29 +96,33 @@ async def _run_poll() -> dict[str, Any]:
         # Present-with-zero-due → skip; absent (no prefixes) → default due.
         refresh_due_by_asn: dict[Any, bool] = {asn_id: due > 0 for asn_id, due in due_gate}
 
-        public_asns = (await db.execute(select(ASN).where(ASN.kind == "public"))).scalars().all()
+        public_asns = (
+            await db.execute(select(ASN.id, ASN.number).where(ASN.kind == "public"))
+        ).all()
         prefixes_added = 0
         refreshed = 0
-        for asn_row in public_asns:
-            if not refresh_due_by_asn.get(asn_row.id, True):
+        for asn_id, asn_number in public_asns:
+            if not refresh_due_by_asn.get(asn_id, True):
                 continue
             try:
+                asn_row = await db.get_one(ASN, asn_id)
                 refresh = await refresh_tracked_prefixes_for_asn(db, asn_row, now=now)
+                await db.commit()
                 prefixes_added += refresh.added
                 refreshed += 1
             except Exception as exc:  # noqa: BLE001 — one bad AS shouldn't poison the sweep
+                await db.rollback()
                 logger.warning(
                     "bgp_tracked_prefix_refresh_failed",
-                    asn=int(asn_row.number),
+                    asn=int(asn_number),
                     error=str(exc),
                 )
-        await db.flush()
 
         # (2) evaluate due, enabled tracked prefixes.
-        due_rows = (
+        due_ids = (
             (
                 await db.execute(
-                    select(BGPTrackedPrefix)
+                    select(BGPTrackedPrefix.id)
                     .where(
                         BGPTrackedPrefix.enabled.is_(True),
                         or_(
@@ -134,19 +142,32 @@ async def _run_poll() -> dict[str, Any]:
         opened = 0
         resolved = 0
         errors = 0
-        for tracked in due_rows:
+        for prefix_id in due_ids:
+            tracked = await db.get(BGPTrackedPrefix, prefix_id)
+            if tracked is None:
+                continue
+            prefix = str(tracked.prefix)
             try:
                 summary = await evaluate_tracked_prefix(db, tracked, now=now)
+                if summary is not None:
+                    tracked.next_check_at = next_check_at
+                await db.commit()
             except Exception as exc:  # noqa: BLE001
+                await db.rollback()
                 errors += 1
                 logger.warning(
                     "bgp_prefix_evaluate_failed",
-                    prefix=str(tracked.prefix),
+                    prefix=prefix,
                     error=str(exc),
                 )
                 # Still push next_check_at forward so a persistently
                 # failing prefix doesn't monopolise every pass.
-                tracked.next_check_at = next_check_at
+                tracked = await db.get(BGPTrackedPrefix, prefix_id)
+                if tracked is not None:
+                    tracked.next_check_at = next_check_at
+                await db.commit()
+                continue
+            if summary is None:
                 continue
             evaluated += 1
             opened += summary["opened"]
@@ -155,9 +176,6 @@ async def _run_poll() -> dict[str, Any]:
             # delist window ``last_seen_at`` alone would clear the alert of
             # an ONGOING hijack (#6993).
             resolved += summary["resolved"]
-            tracked.next_check_at = next_check_at
-
-        await db.commit()
 
         logger.info(
             "bgp_hijack_poll_completed",

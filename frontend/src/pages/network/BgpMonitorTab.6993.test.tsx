@@ -1,8 +1,8 @@
 /**
  * @vitest-environment jsdom
  *
- * #6993: a BGP check that RIPEstat did not answer says so, and Stop tracking
- * says what it closes.
+ * #6993: a BGP check that RIPEstat did not answer says so, Stop tracking says
+ * what it closes, and an open detection says when it is the way out.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,7 +14,11 @@ import {
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-import type { BGPRefreshResult, BGPTrackedPrefix } from "@/lib/api";
+import type {
+  BGPHijackDetection,
+  BGPRefreshResult,
+  BGPTrackedPrefix,
+} from "@/lib/api";
 
 const api = {
   listTrackedPrefixes: vi.fn(),
@@ -68,9 +72,31 @@ const result = (over: Partial<BGPRefreshResult>): BGPRefreshResult => ({
   ...over,
 });
 
+const detection = (resolved_at: string | null): BGPHijackDetection => ({
+  id: "d-1",
+  asn_id: "asn-1",
+  tracked_prefix_id: "192.0.2.0/24",
+  tracked_prefix: "192.0.2.0/24",
+  observed_prefix: "192.0.2.0/24",
+  expected_origin_asn: 64500,
+  observed_origin_asn: 64511,
+  detection_kind: "prefix_hijack",
+  rpki_status: "unknown",
+  severity: "warning",
+  source: "ripestat_poll",
+  first_seen_at: "2026-12-01T00:00:00Z",
+  last_seen_at: "2026-12-30T00:00:00Z",
+  resolved_at,
+  acknowledged: false,
+  detail: null,
+  notes: "",
+});
+
+let hijacks: BGPHijackDetection[] = [];
+
 function show(...prefixes: BGPTrackedPrefix[]) {
   api.listTrackedPrefixes.mockResolvedValue(prefixes);
-  api.listHijacks.mockResolvedValue([]);
+  api.listHijacks.mockResolvedValue(hijacks);
   render(
     <QueryClientProvider
       client={
@@ -85,6 +111,7 @@ function show(...prefixes: BGPTrackedPrefix[]) {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  hijacks = [];
 });
 
 const check = () =>
@@ -116,6 +143,24 @@ describe("Check BGP now (#6993)", () => {
   });
 });
 
+describe("a check that fails half way (#6993)", () => {
+  it("shows what was stored before, and its error goes with the next one", async () => {
+    show(tracked("192.0.2.0/24", "announced"));
+    await screen.findByText(/No hijack detections/);
+    api.refreshBgp.mockRejectedValue({});
+    api.listHijacks.mockResolvedValue([detection(null)]);
+    check();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "BGP check failed",
+    );
+    expect(await screen.findByText("active")).toBeTruthy();
+
+    api.refreshBgp.mockResolvedValue(result({}));
+    check();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+});
+
 describe("the first check of an ASN (#6994)", () => {
   it("does not say that it announces nothing when nobody answered", async () => {
     show();
@@ -128,6 +173,24 @@ describe("the first check of an ASN (#6994)", () => {
     expect((await screen.findByRole("status")).textContent).toBe(
       "RIPEstat did not say which prefixes this ASN announces, so some may be missing below.",
     );
+  });
+});
+
+describe("a detection of a prefix that has a new owner (#6993)", () => {
+  // Its announcement never ends, so no answer of RIPEstat ends the detection.
+  const wayOut = /The prefix is no longer yours\? Stop tracking it\./;
+
+  it("says what ends it while it is open", async () => {
+    hijacks = [detection(null)];
+    show(tracked("192.0.2.0/24", "announced"));
+    expect(await screen.findByText(wayOut)).toBeTruthy();
+  });
+
+  it("says nothing once every detection is resolved", async () => {
+    hijacks = [detection("2026-12-31T00:00:00Z")];
+    show(tracked("192.0.2.0/24", "announced"));
+    expect(await screen.findByText("resolved")).toBeTruthy();
+    expect(screen.queryByText(wayOut)).toBeNull();
   });
 });
 

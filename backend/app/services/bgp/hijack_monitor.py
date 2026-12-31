@@ -59,6 +59,15 @@ RPKI_VALID = "valid"
 # missed RIPEstat sample doesn't flap the alert.
 DEFAULT_DELIST_WINDOW = timedelta(hours=12)
 
+# The monitor says what is announced now, so it takes no answer from the
+# process's memory that is older than this (#6993). Not zero: two presses of
+# "Check BGP now" in a row are one question to RIPEstat.
+MAX_ANSWER_AGE_SECONDS = 5 * 60
+
+# RIPEstat sends at most this many more-specific prefixes of one prefix, and
+# does not say that it has left some out.
+RELATED_PREFIXES_CAP = 1000
+
 # Defensive per-pass caps so a badly-configured (huge) tracked-prefix
 # set can't fan out to thousands of external calls / detection rows.
 MAX_PREFIXES_PER_ASN = 256
@@ -321,7 +330,7 @@ async def evaluate_tracked_prefix(
     *,
     now: datetime,
     source: str = "ripestat_poll",
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Fetch the current announcements of one tracked prefix, record
     detections for every unexpected origin, and resolve those whose
     announcement is gone.
@@ -331,7 +340,10 @@ async def evaluate_tracked_prefix(
 
     A question that got no answer changes nothing (#6993). Returns a
     per-prefix summary for the caller's counters + audit; ``unavailable``
-    when either question got none.
+    when either question got none. ``None``: somebody stopped tracking the
+    prefix while RIPEstat was asked.
+
+    The row is locked from the answers on, so commit before the next prefix.
     """
     # Late import so the service module doesn't hard-depend on httpx at
     # import time (keeps the alert evaluator import light).
@@ -340,13 +352,30 @@ async def evaluate_tracked_prefix(
         fetch_related_prefixes,
     )
 
+    # Both questions first, with nothing locked: they can take half a minute.
+    prefix = str(tracked.prefix)
+    overview = await fetch_prefix_overview(prefix, max_age=MAX_ANSWER_AGE_SECONDS)
+    related = await fetch_related_prefixes(prefix, max_age=MAX_ANSWER_AGE_SECONDS)
+
+    # Then the row as it is now. Another check, or a person who allows an
+    # origin or stops tracking, comes before this one or after it.
+    row = await db.scalar(
+        select(BGPTrackedPrefix)
+        .where(BGPTrackedPrefix.id == tracked.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return None
+    tracked = row
+
     allowed = expected_origin_set(tracked)
     opened = 0
     observed_origins: list[int] = []
+    # The kinds whose open detections the answers may close.
     answered: set[str] = set()
 
     # ── exact-prefix hijack ───────────────────────────────────────────
-    overview = await fetch_prefix_overview(str(tracked.prefix))
     if overview.get("available"):
         answered.add(KIND_PREFIX_HIJACK)
         # An answer for the wider prefix around ours means that nobody
@@ -381,14 +410,14 @@ async def evaluate_tracked_prefix(
                 opened += 1
 
     # ── more-specific (sub-prefix) hijack ─────────────────────────────
-    related = await fetch_related_prefixes(str(tracked.prefix))
     if related.get("available"):
-        answered.add(KIND_MORE_SPECIFIC)
         tracked_net = _parse_net(str(tracked.prefix))
+        listed = 0
         for entry in related.get("prefixes") or []:
             rel = (entry.get("relationship") or "").lower()
             if "more specific" not in rel:
                 continue
+            listed += 1
             sub_prefix = entry.get("prefix")
             origin = entry.get("origin_asn")
             if not sub_prefix or origin is None:
@@ -426,8 +455,12 @@ async def evaluate_tracked_prefix(
             if was_opened:
                 opened += 1
 
+        # A list that was cut does not say what is gone.
+        if listed < RELATED_PREFIXES_CAP:
+            answered.add(KIND_MORE_SPECIFIC)
+
     resolved = await resolve_stale_detections(db, tracked, answered=answered, now=now)
-    unavailable = answered != {KIND_PREFIX_HIJACK, KIND_MORE_SPECIFIC}
+    unavailable = not (overview.get("available") and related.get("available"))
     if KIND_PREFIX_HIJACK in answered:
         tracked.last_seen_origins = sorted(set(observed_origins))
     if not unavailable:
@@ -487,7 +520,7 @@ async def refresh_tracked_prefixes_for_asn(
             roa_prefixes.add(str(net))
 
     announced_prefixes: set[str] = set()
-    ann = await fetch_announced_prefixes(int(asn.number))
+    ann = await fetch_announced_prefixes(int(asn.number), max_age=MAX_ANSWER_AGE_SECONDS)
     answered = bool(ann.get("available"))
     if answered:
         for entry in ann.get("prefixes") or []:

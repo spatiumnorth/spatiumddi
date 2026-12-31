@@ -93,8 +93,10 @@ export function BgpMonitorTab({
 
   const refreshM = useMutation({
     mutationFn: () => asnsApi.refreshBgp(asnId),
-    onSuccess: invalidate,
+    onMutate: () => setErr(null),
     onError: (e) => setErr(errMsg(e, "BGP check failed")),
+    // #6993 — a check that fails keeps what it had found until then.
+    onSettled: invalidate,
   });
 
   const addM = useMutation({
@@ -304,6 +306,12 @@ export function BgpMonitorTab({
             </table>
           )}
         </div>
+        {hijacks.some((h) => !h.resolved_at) && (
+          <p className="mt-2 text-xs text-muted-foreground">
+            A detection stays open until RIPEstat shows that the announcement is
+            gone. The prefix is no longer yours? Stop tracking it.
+          </p>
+        )}
       </section>
 
       {/* Tracked prefixes */}

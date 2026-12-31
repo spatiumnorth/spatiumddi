@@ -119,10 +119,10 @@ async def test_evaluate_opens_detection_on_unexpected_origin(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64999, "holder": "EVIL"}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -148,14 +148,14 @@ async def test_evaluate_skips_expected_and_allowlisted_origins(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24", allowed=[64501])
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         # Both the expected origin and an allowlisted extra origin.
         return {
             "available": True,
             "asns": [{"asn": 64500}, {"asn": 64501}],
         }
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -183,10 +183,10 @@ async def test_evaluate_invalid_gets_critical_severity(
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
     await db_session.flush()
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64999}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -207,11 +207,11 @@ async def test_evaluate_detects_more_specific(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         # Exact prefix announced correctly by us.
         return {"available": True, "asns": [{"asn": 64500}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {
             "available": True,
             "prefixes": [
@@ -249,10 +249,10 @@ async def test_latch_dedup_and_resolve(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64999}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -273,7 +273,7 @@ async def test_latch_dedup_and_resolve(
 
     # Now the announcement delists — an answer without it, past the
     # delist window.
-    async def _gone(resource: str) -> dict:
+    async def _gone(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64500}]}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _gone)
@@ -524,13 +524,13 @@ async def test_poll_refresh_gated_by_cadence(
     await _enable_bgp(db_session)
     await db_session.commit()
 
-    async def _announced(number: int) -> dict:
+    async def _announced(number: int, **_: int) -> dict:
         return {"available": True, "prefixes": [{"prefix": "192.0.2.0/24"}]}
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64500}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_announced_prefixes", _announced)
@@ -592,10 +592,10 @@ async def test_poll_does_not_resolve_when_unavailable(
     det_id = det.id
 
     # RIPEstat soft outage — everything comes back unavailable.
-    async def _unavail(resource: str) -> dict:
+    async def _unavail(resource: str, **_: int) -> dict:
         return {"available": False}
 
-    async def _announced(number: int) -> dict:
+    async def _announced(number: int, **_: int) -> dict:
         return {"available": False}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _unavail)
@@ -643,13 +643,13 @@ async def test_poll_resolves_when_available_and_delisted(
     det_id = det.id
 
     # Available, but the hijacker origin is gone (only the legit origin).
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64500}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
-    async def _announced(number: int) -> dict:
+    async def _announced(number: int, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)

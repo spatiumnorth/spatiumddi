@@ -2,22 +2,28 @@
 
 RIPEstat is answered at the HTTP level, in the shape of the real one, so what
 counts as an answer is tested with it. ``Clock.later`` lets hours pass for the
-detections and runs the hourly poll, as in a real outage.
+detections and for the memory of the process, and runs the hourly poll, as in a
+real outage.
 """
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import uuid
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
+from app.db import task_session
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN, ASNRpkiRoa
 from app.models.audit import AuditLog
@@ -25,14 +31,18 @@ from app.models.auth import User
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.settings import PlatformSettings
 from app.services import alerts as alerts_svc
+from app.services.ai import operations_writes as copilot
 from app.services.bgp import cache, ripestat
 from app.services.bgp import hijack_monitor as hm
 from app.tasks import bgp_hijack_poll as poll_mod
 
 pytestmark = pytest.mark.asyncio
 
+# The package's own ``router`` attribute shadows the module of that name.
+asns_routes = importlib.import_module("app.api.v1.asns.router")
+
 OURS, STRANGER, PROVIDER = 64500, 64511, 64510
-P, OTHER = "192.0.2.0/25", "192.0.2.128/25"
+P, OTHER, PLAIN = "192.0.2.0/25", "192.0.2.128/25", "203.0.113.0/24"
 
 
 class RipeStat:
@@ -42,6 +52,8 @@ class RipeStat:
         self.answers: dict[tuple[str, str], Any] = {}
         self.silent: set[str] = set()
         self.asked: list[tuple[str, str]] = []
+        # What happens elsewhere while a question is out.
+        self.meanwhile: Callable[[str, str], Awaitable[None]] | None = None
 
     def announces(self, asn: int, *prefixes: str) -> None:
         self.answers["announced-prefixes", f"AS{asn}"] = {
@@ -65,10 +77,12 @@ class RipeStat:
             ]
         }
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    async def answer(self, request: httpx.Request) -> httpx.Response:
         call = request.url.path.split("/")[2]
         resource = request.url.params["resource"]
         self.asked.append((call, resource))
+        if self.meanwhile is not None:
+            await self.meanwhile(call, resource)
         if {"*", call, resource} & self.silent:
             raise httpx.ReadTimeout("no answer", request=request)
         empty = {"asns": []} if call == "prefix-overview" else {"prefixes": []}
@@ -84,7 +98,7 @@ def ripe(monkeypatch: pytest.MonkeyPatch) -> RipeStat:
     real = httpx.AsyncClient
 
     def _client(**kwargs: Any) -> httpx.AsyncClient:
-        return real(transport=httpx.MockTransport(stat), **kwargs)
+        return real(transport=httpx.MockTransport(stat.answer), **kwargs)
 
     monkeypatch.setattr(ripestat.httpx, "AsyncClient", _client)
     cache.clear()
@@ -98,8 +112,9 @@ class Clock:
     def __init__(self, db: AsyncSession, asn_id: uuid.UUID) -> None:
         self.db, self.asn_id = db, asn_id
 
-    async def pass_hours(self, hours: int) -> None:
-        cache.clear()
+    async def pass_hours(self, hours: float) -> None:
+        for key, (at, answer) in list(cache._cache.items()):
+            cache._cache[key] = (at - hours * 3600, answer)
         await self.db.execute(update(BGPTrackedPrefix).values(next_check_at=None))
         await self.db.execute(
             update(BGPHijackDetection)
@@ -108,7 +123,7 @@ class Clock:
         )
         await self.db.commit()
 
-    async def later(self, hours: int = 0, times: int = 1) -> dict[str, Any]:
+    async def later(self, hours: float = 0, times: int = 1) -> dict[str, Any]:
         """``hours`` pass, then the hourly poll runs; ``times`` over."""
         for _ in range(times):
             await self.pass_hours(hours)
@@ -199,7 +214,8 @@ async def test_a_hijack_that_displaced_our_announcement_stays_open(
     event = (await db_session.execute(select(AlertEvent))).scalars().one()
     assert event.resolved_at is None
 
-    # Then he is gone too, and answers for more than twelve hours have shown it.
+    # Then the stranger is gone too, and answers for more than twelve hours
+    # have shown it.
     assert (await clock.tracked())[P].last_seen_origins == [STRANGER]
     ripe.routed(P)
     await clock.later(6)
@@ -283,7 +299,7 @@ async def test_check_bgp_now_without_an_answer_closes_nothing(
     assert await clock.open() == [HIJACK]
     assert (await clock.tracked())[P].last_checked_at == looked
 
-    # The same press with an answer: he is gone, and it is over.
+    # The same press with an answer: the stranger is gone, and it is over.
     ripe.silent = set()
     ripe.routed(P, OURS)
     r = await client.post(url, headers=headers)
@@ -379,19 +395,352 @@ async def test_stop_tracking_closes_what_nobody_looks_at_any_more(
     assert await clock.open() == others
 
 
-async def test_a_cached_answer_is_never_older_than_the_last_sighting() -> None:
-    """An answer may come from the cache. One that closes a detection has to be
-    newer than the last look that saw the announcement."""
-    assert timedelta(seconds=cache.RIPESTAT_TTL_SECONDS) < hm.DEFAULT_DELIST_WINDOW
+# ── #6993: "last checked: just now" means that somebody has asked now ─
+
+
+async def test_a_check_asks_again_although_the_process_remembers(
+    ripe: RipeStat, clock: Clock, client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """All is well at the first press. Five minutes later a stranger announces
+    the prefix, and five more minutes later somebody presses again."""
+    check = await _button(clock, client)
+    ripe.announces(OURS, P)
+    ripe.routed(P, OURS)
+    assert (await check())["detections_opened"] == 0
+    asked = len(ripe.asked)
+    # Two presses in a row are one question.
+    await check()
+    assert len(ripe.asked) == asked
+
+    ripe.routed(P, OURS, STRANGER)
+    await clock.pass_hours(1 / 6)
+    assert (await check())["detections_opened"] == 1
+    assert len(ripe.asked) == 2 * asked
+    # RIPEstat falls silent: that is what the next press says.
+    ripe.silent = {"*"}
+    await clock.pass_hours(1 / 6)
+    after = await check()
+    assert (after["announced_list_answered"], after["prefixes_unanswered"]) == (False, 1)
+
+
+async def test_the_footprint_page_keeps_its_six_hours(ripe: RipeStat, clock: Clock) -> None:
+    """It shows what a prefix looked like lately. The monitor's question that
+    got no answer does not take that away from it."""
+    ripe.announces(OURS, P)
+    ripe.routed(P, OURS)
+    await clock.later()
+    ripe.silent = {"*"}
+    await clock.later(1)
+    asked = len(ripe.asked)
+    assert (await ripestat.fetch_prefix_overview(P))["available"] is True
+    assert (await ripestat.fetch_announced_prefixes(OURS))["available"] is True
+    assert len(ripe.asked) == asked
+    await clock.pass_hours(6)
+    assert (await ripestat.fetch_prefix_overview(P))["available"] is False
+
+
+@pytest.mark.parametrize(("listed", "left"), [(999, 0), (1000, 1)])
+async def test_a_list_that_ripestat_cuts_closes_nothing(
+    ripe: RipeStat, clock: Clock, listed: int, left: int
+) -> None:
+    """It sends 1,000 more specific prefixes at most, and does not say so. One
+    that is not among them may still be announced."""
+    wide, taken = "10.0.0.0/8", "10.255.0.0/16"
+    ripe.announces(OURS, wide)
+    ripe.routed(wide, OURS)
+    ripe.inside(wide, (taken, STRANGER))
+    await clock.later()
+    assert await clock.open() == [(taken, STRANGER, hm.KIND_MORE_SPECIFIC)]
+
+    ripe.inside(wide, *((f"10.{n // 256}.{n % 256}.0/24", OURS) for n in range(listed)))
+    looked = (await clock.tracked())[wide].last_checked_at
+    await clock.later(6, times=3)
+    assert len(await clock.open()) == left
+    # RIPEstat did answer, so the prefix was looked at.
+    assert (await clock.tracked())[wide].last_checked_at > looked
+
+
+# ── #6993: a check takes minutes, and nobody waits for it ─────────────
+
+
+async def _button(clock: Clock, client: AsyncClient) -> Callable[[], Awaitable[dict[str, Any]]]:
+    """ "Check BGP now". It runs in the api, the hourly check in a worker."""
+    headers = await _admin(clock.db)
+
+    async def press() -> dict[str, Any]:
+        r = await client.post(f"/api/v1/asns/{clock.asn_id}/refresh-bgp", headers=headers)
+        assert r.status_code == 200, r.text
+        return dict(r.json())
+
+    return press
+
+
+async def _somebody(route: Callable[..., Awaitable[Any]], row_id: uuid.UUID) -> None:
+    """A person uses a route while a check runs, so over a second session."""
+    async with task_session() as db:
+        user = (await db.execute(select(User))).scalars().first()
+        await route(row_id, db=db, user=user)
+
+
+def _roa(asn_id: uuid.UUID, prefix: str) -> ASNRpkiRoa:
+    return ASNRpkiRoa(
+        asn_id=asn_id, prefix=prefix, max_length=25, trust_anchor="ripe", state="valid"
+    )
+
+
+BOTH_WAYS = pytest.mark.parametrize("by", ["hourly", "button"])
+
+
+@BOTH_WAYS
+async def test_no_row_is_held_while_ripestat_is_asked(
+    ripe: RipeStat, clock: Clock, client: AsyncClient, db_session: AsyncSession, by: str
+) -> None:
+    """One question can take ten seconds, and a check asks hundreds. Whoever
+    allows an origin or stops tracking a prefix meanwhile does not wait."""
+    await _hijacked(ripe, clock, OTHER, PLAIN)
+    check = poll_mod._run_poll if by == "hourly" else await _button(clock, client)
+    # A second AS, and a ROA for each prefix, so there is something to write
+    # for every one of them, and before the next list is asked for.
+    db_session.add(ASN(number=64496, name="second", kind="public", registry="ripe"))
+    db_session.add_all(_roa(clock.asn_id, prefix) for prefix in (P, OTHER, PLAIN))
+    await clock.pass_hours(6)
+    held: list[tuple[str, str, str]] = []
+
+    async def write_everything(call: str, resource: str) -> None:
+        async with task_session() as db:
+            for model in (BGPTrackedPrefix, BGPHijackDetection):
+                try:
+                    await db.execute(select(model.id).with_for_update(nowait=True))
+                except DBAPIError:
+                    held.append((model.__tablename__, call, resource))
+                await db.rollback()
+
+    ripe.meanwhile = write_everything
+    assert (await check())["prefixes_evaluated"] == 3
+    assert held == []
+
+
+async def test_the_button_and_the_hourly_check_at_once(
+    ripe: RipeStat,
+    clock: Clock,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both see the same stranger in the same moment. Neither waits for the
+    other for longer than it writes, and there is one detection."""
+    ripe.announces(OURS, P, OTHER, PLAIN)
+    for prefix in (P, OTHER, PLAIN):
+        ripe.routed(prefix, OURS)
+    await clock.later()
+    press = await _button(clock, client)
+    ripe.routed(P, OURS, STRANGER)
+    await clock.pass_hours(6)
+    # Two processes: neither has the memory of the other.
+    monkeypatch.setattr(ripestat, "cache_get", lambda *_args: None)
+    both = asyncio.Barrier(2)
+
+    async def meet(call: str, resource: str) -> None:
+        if (call, resource) == ("related-prefixes", P):
+            await both.wait()
+
+    ripe.meanwhile = meet
+    async with asyncio.timeout(30):
+        polled, pressed = await asyncio.gather(poll_mod._run_poll(), press())
+    assert (polled["prefixes_evaluated"], polled["errors"]) == (3, 0)
+    assert (pressed["prefixes_evaluated"], pressed["prefixes_unanswered"]) == (3, 0)
+    assert polled["detections_opened"] + pressed["detections_opened"] == 1
+    assert await clock.open() == [HIJACK]
+
+
+@BOTH_WAYS
+@pytest.mark.parametrize("moment", ["before its turn", "it asks", "it writes"])
+async def test_stop_tracking_during_a_check_is_the_last_word(
+    ripe: RipeStat,
+    clock: Clock,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    by: str,
+    moment: str,
+) -> None:
+    """The check would find a stranger on the prefix. It opens nothing that
+    nobody would look at again, and goes on with the others."""
+    ripe.announces(OURS, OTHER)
+    ripe.routed(OTHER, OURS)
+    db_session.add(
+        BGPTrackedPrefix(
+            asn_id=clock.asn_id,
+            prefix=P,
+            expected_origin_asn=OURS,
+            source="manual",
+            enabled=True,
+            # Due, and after the other one, which was never looked at.
+            next_check_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+    )
+    await db_session.commit()
+    check = poll_mod._run_poll if by == "hourly" else await _button(clock, client)
+    if by == "hourly":
+        await _admin(db_session)
+    row = (await clock.tracked())[P]
+    ripe.routed(P, OURS, STRANGER)
+    stopped: list[asyncio.Task[None]] = []
+
+    async def stop() -> None:
+        stopped.append(asyncio.create_task(_somebody(asns_routes.delete_tracked_prefix, row.id)))
+        # Done, or waiting for the check to finish with this row.
+        await asyncio.wait(stopped, timeout=1)
+
+    if moment != "it writes":
+        about = P if moment == "it asks" else OTHER
+
+        async def on_question(call: str, resource: str) -> None:
+            if (call, resource) == ("prefix-overview", about):
+                await stop()
+
+        ripe.meanwhile = on_question
+    else:
+        real = hm.derive_rpki_status
+
+        async def on_write(*args: Any) -> str:
+            await stop()
+            return await real(*args)
+
+        monkeypatch.setattr(hm, "derive_rpki_status", on_write)
+
+    result = await check()
+    assert result.get("errors", 0) == 0
+    await asyncio.gather(*stopped)
+    assert len(stopped) == 1
+    db_session.expire_all()
+    assert await clock.open() == []
+    tracked = await clock.tracked()
+    assert set(tracked) == {OTHER}
+    assert tracked[OTHER].last_checked_at is not None
+
+
+async def test_an_origin_allowed_during_a_check_is_allowed(
+    ripe: RipeStat, clock: Clock, db_session: AsyncSession
+) -> None:
+    await _hijacked(ripe, clock)
+    await _admin(db_session)
+    detection = (await db_session.execute(select(BGPHijackDetection))).scalars().one()
+    ripe.inside(P, ("192.0.2.64/26", STRANGER))
+
+    async def allow(call: str, resource: str) -> None:
+        if call == "related-prefixes":
+            await _somebody(asns_routes.allowlist_bgp_hijack_origin, detection.id)
+
+    ripe.meanwhile = allow
+    assert (await clock.later(6))["errors"] == 0
+    assert (await clock.tracked())[P].allowed_origins == [STRANGER]
+    assert await clock.open() == [HIJACK]
+
+
+async def _allow_by_copilot(row_id: uuid.UUID, *, db: AsyncSession, user: User) -> None:
+    args = copilot.AllowlistBgpOriginArgs(detection_id=row_id)
+    await copilot._apply_allowlist_bgp_origin(db, user, args)
+
+
+@pytest.mark.parametrize("allow", [asns_routes.allowlist_bgp_hijack_origin, _allow_by_copilot])
+async def test_two_origins_allowed_at_once_are_both_allowed(
+    ripe: RipeStat,
+    clock: Clock,
+    db_session: AsyncSession,
+    allow: Callable[..., Awaitable[Any]],
+) -> None:
+    await _hijacked(ripe, clock)
+    await _admin(db_session)
+    detection = (await db_session.execute(select(BGPHijackDetection))).scalars().one()
+    row_id = (await clock.tracked())[P].id
+    async with task_session() as db:
+        row = await db.get_one(BGPTrackedPrefix, row_id, with_for_update=True)
+        second = asyncio.create_task(_somebody(allow, detection.id))
+        await asyncio.wait([second], timeout=1)
+        row.allowed_origins = [PROVIDER]
+        await db.commit()
+    await second
+    db_session.expire_all()
+    assert (await clock.tracked())[P].allowed_origins == [PROVIDER, STRANGER]
+
+
+@BOTH_WAYS
+async def test_a_check_that_fails_on_one_prefix_keeps_the_others(
+    ripe: RipeStat,
+    clock: Clock,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    by: str,
+) -> None:
+    """The database refuses something for the second of three prefixes."""
+    prefixes = (P, OTHER, PLAIN)
+    ripe.announces(OURS, *prefixes)
+    for prefix in prefixes:
+        ripe.routed(prefix, OURS, STRANGER)
+    headers = await _admin(db_session)
+    real, looks = hm.open_detections, []
+
+    async def refuses(db: AsyncSession, tracked: BGPTrackedPrefix) -> Any:
+        looks.append(str(tracked.prefix))
+        if len(looks) == 2:
+            await db.execute(text("SELECT 1/0"))
+        return await real(db, tracked)
+
+    monkeypatch.setattr(hm, "open_detections", refuses)
+    start = datetime.now(UTC)
+    if by == "hourly":
+        result = await clock.later()
+        assert (result["prefixes_evaluated"], result["errors"]) == (2, 1)
+        kept = {looks[0], looks[2]}
+    else:
+        # The person sees an error, and the log has what was done before it.
+        r = await client.post(f"/api/v1/asns/{clock.asn_id}/refresh-bgp", headers=headers)
+        assert r.status_code >= 400
+        kept = {looks[0]}
+        log = select(AuditLog).where(AuditLog.action == "refresh_bgp")
+        entry = (await db_session.execute(log)).scalars().one()
+        assert (entry.result, entry.user_display_name) == ("error", "Admin")
+        assert entry.new_value is not None
+        assert entry.new_value["prefixes_added"] == 3
+        assert entry.new_value["prefixes_evaluated"] == 1
+        assert entry.new_value["detections_opened"] == 1
+    db_session.expire_all()
+    assert {p for p, _origin, _kind in await clock.open()} == kept
+    rows = await clock.tracked()
+    assert {p for p, r in rows.items() if r.last_checked_at} == kept
+    if by == "hourly":
+        # The one that failed waits for its next turn like the others.
+        assert all(r.next_check_at and r.next_check_at > start for r in rows.values())
+
+
+async def test_an_as_that_fails_does_not_stop_the_others(
+    ripe: RipeStat, clock: Clock, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    second = ASN(number=64496, name="second", kind="public", registry="ripe")
+    db_session.add(second)
+    ripe.announces(OURS, P)
+    ripe.announces(64496, OTHER)
+    ripe.routed(OTHER, 64496, STRANGER)
+    real = poll_mod.refresh_tracked_prefixes_for_asn
+
+    async def refuses(db: AsyncSession, asn: ASN, **kw: Any) -> Any:
+        if asn.number == OURS:
+            await db.execute(text("SELECT 1/0"))
+        return await real(db, asn, **kw)
+
+    monkeypatch.setattr(poll_mod, "refresh_tracked_prefixes_for_asn", refuses)
+    result = await clock.later()
+    assert (result["asns_refreshed"], result["prefixes_evaluated"]) == (1, 1)
+    assert await clock.open() == [(OTHER, STRANGER, hm.KIND_PREFIX_HIJACK)]
 
 
 # ── #6994: no answer changes nothing, and a person's word stays ───────
 
-PLAIN = "203.0.113.0/24"
-
 
 async def _allowed(ripe: RipeStat, clock: Clock, client: AsyncClient, db: AsyncSession) -> None:
-    """The second origin is a scrubbing provider: somebody allows him for ``P``.
+    """The second origin is a scrubbing provider: somebody allows it for ``P``.
     ``OTHER`` and ``PLAIN`` are ours too, and only RIPEstat's list names them."""
     await _hijacked(ripe, clock, OTHER, PLAIN)
     detection = (await db.execute(select(BGPHijackDetection))).scalars().one()
@@ -439,7 +788,7 @@ async def test_a_list_that_does_not_come_deletes_nothing(
     db_session.expire_all()
     assert await rows() == {**before, third: ("roa", [])}
 
-    # He is back, and nobody calls him a hijacker; somebody else is caught.
+    # The provider is back, and nobody calls it a hijacker; somebody else is caught.
     ripe.silent = set()
     ripe.routed(P, OURS, STRANGER, PROVIDER)
     await clock.later(6)

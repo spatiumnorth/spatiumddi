@@ -1605,11 +1605,17 @@ rules. Without an answer (a timeout, an error, monitoring switched off)
 nothing is resolved, however long it lasts: the detection stays open
 with the time it was last seen, and *Last checked* of the tracked
 prefix is the last look that was answered (#6993). `Check BGP now`
-follows the same rule and says when RIPEstat did not answer.
+follows the same rule and says when RIPEstat did not answer. Every
+check asks again; only an answer of the last five minutes is used twice.
 Operators can `acknowledge` a detection (mutes the alert now)
 or `allowlist-origin` (appends the origin to the tracked prefix's
 allowlist so it never fires again). *Stop tracking* closes the open
 detections of the prefix, because nothing looks at it any more.
+
+**The prefix is no longer yours? Stop tracking it.** Its new owner goes
+on announcing it, so no answer will ever end the detection. While a ROA
+of yours or RIPEstat's list still names the prefix, the next check tracks
+it again. The list covers the last two weeks.
 
 **Worker model — two delivery paths.** The **periodic RIPEstat poll**
 (`app.tasks.bgp_hijack_poll.poll_bgp_hijacks`, beat-fired hourly) is
@@ -1624,6 +1630,16 @@ An **optional RIS Live WebSocket consumer**
 tracked prefixes and writes into the **same** detection table via the
 **same** `app.services.bgp.hijack_monitor` helpers, so it never
 becomes load-bearing. The feature works fully without it.
+
+**What RIPEstat is asked.** One question for each ASN that is due and two
+for each of its prefixes, one after the other. For 100 prefixes of one
+ASN that is about 800 questions a day at the default interval, and about
+4,800 when it is set to 1 h. RIPEstat sets no limit, but
+[asks](https://stat.ripe.net/docs/data-api/ripestat-data-api) whoever
+regularly sends more than 1,000 a day to get in touch. Of one prefix it
+names at most 1,000 more-specifics. When there are more, a hijack among
+the others is not seen, and an open `more_specific` detection is not
+resolved by itself: *Stop tracking* closes it.
 
 **Surfaces.** Per-ASN **BGP Monitoring** tab on the ASN detail page
 (tracked prefixes + detections + `Check BGP now` + acknowledge /

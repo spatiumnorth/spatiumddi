@@ -1111,7 +1111,9 @@ async def delete_tracked_prefix(prefix_id: uuid.UUID, db: DB, user: CurrentUser)
     from app.models.bgp_monitor import BGPTrackedPrefix  # noqa: PLC0415
     from app.services.bgp.hijack_monitor import open_detections  # noqa: PLC0415
 
-    row = await db.get(BGPTrackedPrefix, prefix_id)
+    # Locked before its detections are read: a check that is just writing about
+    # this prefix is waited for, and what it opened is closed here too.
+    row = await db.get(BGPTrackedPrefix, prefix_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="tracked prefix not found")
     display = str(row.prefix)
@@ -1201,7 +1203,8 @@ async def allowlist_bgp_hijack_origin(
         raise HTTPException(status_code=404, detail="detection not found")
 
     if row.tracked_prefix_id is not None:
-        tracked = await db.get(BGPTrackedPrefix, row.tracked_prefix_id)
+        # Locked: somebody else may be allowing another origin for it.
+        tracked = await db.get(BGPTrackedPrefix, row.tracked_prefix_id, with_for_update=True)
         if tracked is not None:
             allowed = list(tracked.allowed_origins or [])
             if int(row.observed_origin_asn) not in allowed:
@@ -1258,6 +1261,8 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
     if asn.kind == "private":
         raise HTTPException(status_code=400, detail="private ASN — no public routing presence")
 
+    # Each step is committed by itself (#6993), so no row stays locked while
+    # RIPEstat is asked for the next one: that takes minutes for a long list.
     now = _dt.now(_UTC)
     refresh = await refresh_tracked_prefixes_for_asn(db, asn, now=now)
     await db.flush()
@@ -1274,45 +1279,51 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         .scalars()
         .all()
     )
-    evaluated = 0
-    unanswered = 0
-    opened = 0
-    resolved = 0
-    for tracked in rows:
-        summary = await evaluate_tracked_prefix(db, tracked, now=now)
-        evaluated += 1
-        unanswered += int(summary["unavailable"])
-        opened += summary["opened"]
-        resolved += summary["resolved"]
-        tracked.next_check_at = now
-
-    write_audit(
-        db,
-        user=user,
-        action="refresh_bgp",
-        resource_type="asn",
-        resource_id=str(asn_id),
-        resource_display=f"AS{asn.number}",
-        new_value={
-            "announced_list_answered": refresh.announced_answered,
-            "prefixes_added": refresh.added,
-            "prefixes_evaluated": evaluated,
-            "prefixes_unanswered": unanswered,
-            "detections_opened": opened,
-            "detections_resolved": resolved,
-        },
-    )
     await db.commit()
-    return RefreshBgpResult(
+
+    done = RefreshBgpResult(
         asn_id=asn_id,
         asn_number=int(asn.number),
         announced_list_answered=refresh.announced_answered,
         prefixes_added=refresh.added,
-        prefixes_evaluated=evaluated,
-        prefixes_unanswered=unanswered,
-        detections_opened=opened,
-        detections_resolved=resolved,
+        prefixes_evaluated=0,
+        prefixes_unanswered=0,
+        detections_opened=0,
+        detections_resolved=0,
     )
+
+    async def _log(result: str) -> None:
+        write_audit(
+            db,
+            user=user,
+            action="refresh_bgp",
+            resource_type="asn",
+            resource_id=str(asn_id),
+            resource_display=f"AS{done.asn_number}",
+            new_value=done.model_dump(exclude={"asn_id", "asn_number"}),
+            result=result,
+        )
+        await db.commit()
+
+    try:
+        for tracked in rows:
+            summary = await evaluate_tracked_prefix(db, tracked, now=now)
+            if summary is None:
+                continue
+            tracked.next_check_at = now
+            await db.commit()
+            done.prefixes_evaluated += 1
+            done.prefixes_unanswered += int(summary["unavailable"])
+            done.detections_opened += summary["opened"]
+            done.detections_resolved += summary["resolved"]
+    except Exception:
+        # What was written before the failure stays, so the log has it.
+        await db.rollback()
+        await db.refresh(user)
+        await _log("error")
+        raise
+    await _log("success")
+    return done
 
 
 __all__ = ["router"]
