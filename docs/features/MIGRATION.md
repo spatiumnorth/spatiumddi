@@ -642,6 +642,11 @@ either. The preview leaves these addresses out of the plan and says how many
 there are, prefix by prefix. To import them too, make a subnet for them in
 that block, or a prefix for them in NetBox, and import again.
 
+The preview does not foresee one more case: a prefix that overlaps another
+subnet that is here already, such as a `/24` over your own `/25`. The commit
+refuses the prefix and names the subnet. It also refuses the addresses of the
+prefix that are not in that subnet, though the preview has counted them.
+
 ### Flow — test → preview → commit
 
 1. **Test connection.** `POST …/test-connection` probes
@@ -703,19 +708,48 @@ gets an IP space such as `Global (65010:9)`. The preview says so in its
 warnings, and lists the IP spaces as they will be called.
 
 A second import finds a VRF by its RD, else by its name, and its IP space
-by the name and the link to that VRF. Rename an IP space only after the
-last import, or the next one makes it again. A VRF without an RD here is
-taken for the one of its name; the preview lists those, so that you can
-give one its RD first when it is another VRF. A plan in which a name has
-gone to another VRF since the preview is refused (422): preview again.
+by the name and the link to that VRF. What it does with something that was
+changed since the last import:
+
+- **A VRF that was renamed here** is found by its RD. Without one it is
+  found by its IP space, as long as that has the old name, and by its id in
+  NetBox. Nothing comes twice.
+- **A VRF that has another RD here than in NetBox** is taken for a new one,
+  and its networks come again under a longer name. That is right for two
+  VRFs, and wrong when the RD was corrected on one side. So the preview
+  lists such VRFs with both RDs. If it is one VRF, give it the right RD on
+  both sides and preview again.
+- **An IP space that was linked to another VRF here** is left alone. The
+  networks go into a new one, and the preview says so. If they belong in the
+  one that is here, take its link off for the import.
+- **An IP space that was renamed here** is made again. Rename one only after
+  the last import.
+
+Where neither an RD nor an id can tell, a VRF is taken for the one of its
+name. The preview lists those too, with what to do first when one of them is
+another VRF.
+
+A plan in which a name has gone to another VRF since the preview is refused
+(422): preview again. When that happens during the commit, because two people
+import at the same time, that VRF fails with its IP space and its networks,
+and the next preview gives it a name of its own.
 
 With the tenant filter, a VRF that is not the tenant's comes along when a
 prefix or an address of the tenant is in it.
 
-An import with an older release may have joined two VRFs of one name.
-Import again: the second one gets its own VRF, IP space, subnets and
-hosts. Those of its hosts that the older release put into the first
-one's subnet stay there, and have to be deleted by hand.
+**After an import with an older release** that joined two VRFs of one name,
+import again: the second one gets its own VRF, IP space, subnets and hosts.
+An import deletes nothing, so look for these and put them right by hand:
+
+- The IP space that the two shared. It still has the subnets, blocks and
+  hosts of both. Delete those of the VRF that has a new one now.
+- The networks of a VRF called `Global`. They stay in the IP space `Global`,
+  and come a second time in that VRF's own. `Global` also stays linked to
+  the VRF: take the link off.
+- After an import with the tenant filter, networks in `Global` that belong
+  to a VRF which is not the tenant's. They come again in that VRF's IP space.
+- phpIPAM: a section that has only the second VRF. Its IP space stays linked
+  to the first one, so link it to the second.
 
 ### Provenance + idempotent re-run
 

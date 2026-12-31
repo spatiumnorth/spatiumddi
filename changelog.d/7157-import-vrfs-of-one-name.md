@@ -9,7 +9,10 @@
   networks of a VRF called `Global` are no longer mixed with those that are
   in no VRF, and with the tenant filter a prefix in a VRF that is not the
   tenant's no longer ends up in `Global`. After an earlier import that
-  joined two VRFs, import again: the second one gets its own IP space. The
-  hosts it left in the first one's subnet have to be deleted by hand. When
-  the Copilot imports, its proposal and its result now show the preview's
-  warnings too.
+  joined two VRFs, import again: the second one gets its own IP space. An
+  import deletes nothing, so the subnets, blocks and hosts that the
+  earlier one put into the wrong IP space stay there until you delete them.
+  The migration guide says what to look for. A VRF that has another route
+  distinguisher here than in NetBox or phpIPAM is taken for another VRF,
+  and the preview says what to do when it is not. When the Copilot
+  imports, its proposal and its result now show the preview's warnings too.

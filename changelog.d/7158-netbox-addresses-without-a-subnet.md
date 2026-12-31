@@ -6,4 +6,6 @@
   in it were counted by the preview and then failed one by one at the
   commit. The preview now leaves them out of the plan, says how many there
   are for each prefix, and what to do to import them too. The same goes
-  for addresses that are in no prefix at all.
+  for addresses that are in no prefix at all. It still counts the
+  addresses of a prefix that overlaps another subnet you have already. The
+  commit refuses such a prefix and names that subnet.
