@@ -90,7 +90,9 @@ class CloudInstance:
 
     id: str
     name: str
-    running: bool
+    # ``None``: the provider did not tell the power state. Not the same as
+    # stopped (#7007): only a machine that is known to be stopped is left out.
+    running: bool | None
     nics: tuple[CloudNic, ...] = ()
     region: str | None = None
 
@@ -132,6 +134,9 @@ class CloudInventory:
     # still upserts what it got but MUST skip the absence-delete pass, or a
     # partial read would mass-delete rows for the missing scope.
     failed_scopes: list[str] = field(default_factory=list)
+    # #7007 — questions the provider refused although everything that exists
+    # was read, so what is absent is still gone. The page shows these.
+    unanswered: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

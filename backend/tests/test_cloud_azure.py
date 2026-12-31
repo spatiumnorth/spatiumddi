@@ -182,19 +182,19 @@ class _StubNetworkClient:
 class _StubComputeClient:
     def __init__(self, *, running: bool = True) -> None:
         self._running = running
-        self.virtual_machines = SimpleNamespace(
-            list_all=lambda: [_vm()],
-            instance_view=self._instance_view,
-        )
+        self.virtual_machines = SimpleNamespace(list_all=self._vms)
 
-    def _instance_view(self, resource_group: str, name: str) -> SimpleNamespace:
+    def _vms(self, *, status_only: str | None = None) -> list[SimpleNamespace]:
+        if status_only != "true":
+            return [_vm()]
         code = "PowerState/running" if self._running else "PowerState/deallocated"
-        return SimpleNamespace(
+        view = SimpleNamespace(
             statuses=[
                 SimpleNamespace(code="ProvisioningState/succeeded"),
                 SimpleNamespace(code=code),
             ]
         )
+        return [SimpleNamespace(id=_VM_ID, instance_view=view)]
 
 
 def _make_connector(
@@ -374,13 +374,3 @@ async def test_probe_no_subscriptions_returns_not_ok() -> None:
     assert result.ok is False
     # Falls back to tenant_id for the account_id when no subscription set.
     assert result.account_id == "tenant-1"
-
-
-def test_rg_from_id_extracts_resource_group() -> None:
-    rid = (
-        "/subscriptions/sub-1/resourceGroups/MyRG/providers/"
-        "Microsoft.Compute/virtualMachines/vm1"
-    )
-    assert AzureConnector._rg_from_id(rid) == "MyRG"
-    assert AzureConnector._rg_from_id(None) is None
-    assert AzureConnector._rg_from_id("/subscriptions/sub-1") is None

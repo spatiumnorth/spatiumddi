@@ -180,6 +180,25 @@ def _first_usable_host(cidr: str) -> str | None:
     return str(net.network_address + 1)
 
 
+_POWER_STATE = {
+    True: "(running)",
+    False: "(stopped)",
+    None: "(power state not known)",
+}
+
+
+def _still_describes(have: str, want: str) -> bool:
+    """Is ``have`` ``want``, or ``want`` with the power state that was last told?
+
+    A state that is not told this time has not changed (#7007).
+    """
+    unknown = _POWER_STATE[None]
+    return have == want or (
+        unknown in want
+        and have in (want.replace(unknown, _POWER_STATE[told], 1) for told in (True, False))
+    )
+
+
 def _find_enclosing_operator_block(
     blocks: list[IPBlock], cidr: str, endpoint_id: Any
 ) -> IPBlock | None:
@@ -344,9 +363,7 @@ def _compute_desired(
     # for want of an enclosing subnet — that's expected).
     addresses: list[_DesiredAddress] = []
     for inst in inv.instances:
-        desc = (
-            f"{endpoint.provider} instance {inst.name} ({'running' if inst.running else 'stopped'})"
-        )
+        desc = f"{endpoint.provider} instance {inst.name} {_POWER_STATE[inst.running]}"
         for nic in inst.nics:
             if nic.private_ip:
                 addresses.append(
@@ -737,7 +754,7 @@ async def _apply_addresses(
                 if (row.hostname or "") != d.hostname:
                     row.hostname = d.hostname
                     changed = True
-                if (row.description or "") != d.description:
+                if not _still_describes(row.description or "", d.description):
                     row.description = d.description
                     changed = True
                 if d.mac and (row.mac_address or "") != d.mac.lower():
@@ -806,6 +823,7 @@ def _build_discovery_payload(
     counters = {
         "instances_total": len(inv.instances),
         "instances_running": 0,
+        "instances_state_unknown": 0,
         "instances_mirrored": 0,
         "instances_no_subnet": 0,
         "instances_no_nic": 0,
@@ -813,6 +831,8 @@ def _build_discovery_payload(
     for inst in inv.instances:
         if inst.running:
             counters["instances_running"] += 1
+        elif inst.running is None:
+            counters["instances_state_unknown"] += 1
         nic_count = len(inst.nics)
         mirrored = sum(1 for nic in inst.nics if nic.private_ip and _in_a_subnet(nic.private_ip))
 
@@ -982,12 +1002,12 @@ async def reconcile_endpoint(db: AsyncSession, endpoint: CloudEndpoint) -> Recon
     # On a partial pull, record the failed scopes so the operator sees the
     # mirror is incomplete (and the interval backoff treats it as an error)
     # rather than a misleading green "last sync OK".
+    problems = list(inv.unanswered)
     if inv.failed_scopes:
         partial_msg = "partial pull — absence-delete skipped for: " + ", ".join(inv.failed_scopes)
-        endpoint.last_sync_error = partial_msg
+        problems.insert(0, partial_msg)
         summary.warnings.append(partial_msg)
-    else:
-        endpoint.last_sync_error = None
+    endpoint.last_sync_error = "; ".join(problems) or None
     endpoint.provider_account_id = inv.account_id
     endpoint.network_count = summary.network_count
     endpoint.instance_count = summary.instance_count

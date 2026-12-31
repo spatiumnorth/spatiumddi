@@ -453,7 +453,7 @@ Per-endpoint config (`CloudEndpoint` rows):
 | `public_space_id` | Optional. A separate space for `cloud-public` / `cloud-lb` IPs. NULL keeps them in `ipam_space_id`. |
 | `dns_group_id` | Optional. Held for future cloud-DNS surfacing; unused by the infra mirror today. |
 | `mirror_load_balancers` | Default `true`. Mirror load-balancer frontend IPs as `cloud-lb` rows. |
-| `mirror_stopped_instances` | Default `false` — only running instances land in IPAM. On keeps stopped / deallocated instances too (capacity-planning views). |
+| `mirror_stopped_instances` | Default `false` — instances the provider reports as not running are left out. On keeps stopped / deallocated instances too (capacity-planning views). |
 | `sync_interval_seconds` | Default `300`. Floor `60`. Cloud APIs are slower + rate-limited, so the cadence is deliberately longer than the 30 s shared default. Swept by `sweep_cloud_endpoints` on a 30 s beat tick. |
 
 ### Mirror semantics
@@ -462,6 +462,7 @@ Per-endpoint config (`CloudEndpoint` rows):
 - **GCP networks carry no CIDR of their own** — a GCP VPC is a global CIDR-less container and the addressing lives entirely on its (regional) subnetworks. For those the reconciler creates one block per distinct subnet CIDR, and the subnet nests directly inside its same-CIDR block. No supernet is speculatively invented.
 - **Subnets** → one `Subnet` each, enclosed by the network's block. Cloud subnets are routed overlays: they are created with `kubernetes_semantics=True` so the IPAM tree suppresses the LAN-specific network / broadcast / gateway placeholder rows (same as Kubernetes pod-CIDR / Tailnet subnets). The gateway defaults to the first usable host (`x.x.x.1`) unless the provider reports one.
 - **Instance NICs** → `IPAddress` with `status="cloud-instance"`, hostname = instance name, MAC from the NIC when the provider exposes it (AWS / Azure do; GCP does not). A NIC's public IP, if present, also yields a `cloud-public` row.
+- **Power state not told** (Azure): Azure tells the power states of a subscription's VMs in an answer of its own. When it does not tell one (too many requests, a role that may not read it, an answer without it), the VM is mirrored like a running one and nothing is deleted. Its row keeps the state that was last told; a new row says `(power state not known)`. A question that Azure refuses is shown under **Last sync**, unless `mirror_stopped_instances` is on. A stopped VM can come in during such a sync; it leaves with the next one that is told its state. AWS and GCP report the state with the instance itself.
 - **Standalone public / Elastic / external IPs** → `IPAddress` with `status="cloud-public"`.
 - **Load-balancer frontends** (when `mirror_load_balancers`) → `IPAddress` with `status="cloud-lb"`. AWS NLBs expose static frontend IPs; AWS ALBs + classic ELBs are DNS-name-only (their public IPs float) so they are skipped with a warning.
 - **Public + LB IPs are usually out-of-band /32s.** A `cloud-public` / `cloud-lb` row only materialises when an enclosing **mirrored** subnet exists (in `public_space_id` when set, else `ipam_space_id`). IPs that fall outside every mirrored subnet are counted under `skipped_no_subnet` — a documented limitation, not an error.
@@ -508,7 +509,7 @@ Paste the whole `key.json` contents into **Service account JSON** and the projec
 
 ### Discovery modal
 
-The reconciler writes a `last_discovery` JSONB snapshot on every successful sync — category counters (networks / subnets / public IPs / load balancers totals, instances running / mirrored / no-subnet / no-NIC) plus a per-instance diagnostic list categorising each instance as `mirrored`, `no_subnet` (its private IP isn't enclosed by any mirrored subnet — check the VPC subnet was discovered in this region), or `no_nic`. Same shape + magnifier-icon button as the Proxmox Discovery modal. Disabled until the endpoint has synced at least once.
+The reconciler writes a `last_discovery` JSONB snapshot on every successful sync — category counters (networks / subnets / public IPs / load balancers totals, instances running / state unknown / mirrored / no-subnet / no-NIC) plus a per-instance diagnostic list categorising each instance as `mirrored`, `no_subnet` (its private IP isn't enclosed by any mirrored subnet — check the VPC subnet was discovered in this region), or `no_nic`. Same shape + magnifier-icon button as the Proxmox Discovery modal. Disabled until the endpoint has synced at least once.
 
 ### Delete semantics
 
