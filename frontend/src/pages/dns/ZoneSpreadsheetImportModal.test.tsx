@@ -158,6 +158,16 @@ describe("spreadsheet import modal (#2139)", () => {
     ).toBe(true);
   });
 
+  it("shows an error of the whole file as one, not as a record's (#7275)", async () => {
+    const reason = "this import would open the whole zone to views that";
+    const none = { row: null, name: null, record_type: null, value: null };
+    nextPreview = basePreview({ errors: [{ ...none, reason }] });
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const item = await screen.findByRole("listitem");
+    expect(item.textContent).toBe(`File: ${reason}`);
+  });
+
   it("keeps the modal open to show a provider warning (#1538)", async () => {
     nextPreview = basePreview({
       mode: "merge",

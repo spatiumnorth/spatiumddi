@@ -89,7 +89,7 @@ function IssueList({
         {items.map((s, i) => (
           <li key={i} className="break-all">
             <span className="font-medium">
-              {s.row != null ? `Row ${s.row}` : "Record"}
+              {s.row != null ? `Row ${s.row}` : s.name ? "Record" : "File"}
             </span>
             {s.name ? ` (${s.name} ${s.record_type ?? ""})` : ""}: {s.reason}
           </li>

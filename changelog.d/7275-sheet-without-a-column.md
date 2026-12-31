@@ -8,8 +8,10 @@
   TTLs, comments and the priority of an MX were lost in the same way. Now a
   record keeps what the file has no column for. To clear a value, keep the
   column and leave the cell empty. The preview names the headings that it did
-  not read, and says how many records every view will answer. A row is refused
-  when it leaves open which of several records it changes. So is one in a file
-  without a `view` column that leaves open which view its new record is for,
-  because only views have that name. A file is not refused for a TTL that it
-  does not change.
+  not read, says how many records every view will answer, and names the views
+  that start or stop to answer the whole zone. A row is refused when it leaves
+  open which of several records it changes. So is one in a file without a
+  `view` column that leaves open which view its new record is for, because only
+  views have that name, and so is a replace without that column that would open
+  the whole zone to another view. A file is not refused for a TTL that it does
+  not change.

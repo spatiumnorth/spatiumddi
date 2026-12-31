@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSPool, DNSPoolMember, DNSRecord, DNSView
+from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.tsig import zone_holding_views
 from tests.test_dns_zone_spreadsheet_2139 import ZONE, _commit, _headers, _preview, _rec, _zone
 
@@ -372,19 +373,21 @@ async def test_what_every_view_will_answer_is_told(
     ]
 
 
+@pytest.mark.parametrize("mode", ["merge", "replace"])
 async def test_a_pinned_zone_has_one_view_to_mean(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, mode: str
 ) -> None:
+    """Also when a replace deletes the only record that names the view."""
     h = await _headers(db_session)
     grp, zone, _ = await _zone(db_session)
     view = DNSView(group_id=grp.id, name="inside")
-    db_session.add(view)
+    db_session.add_all([view, DNSView(group_id=grp.id, name="outside")])
     await db_session.flush()
     zone.view_id = view.id
     db_session.add(_rec(zone, "db", "A", "198.51.100.3", view_id=view.id))
     await db_session.commit()
     data = _sheet("name,type,value", [_row("db", "A", "198.51.100.4")])
-    p = await _preview(client, h, grp, zone, data)
+    p = await _preview(client, h, grp, zone, data, mode=mode)
     assert p["errors"] == [] and p["notes"] == []
     assert [c["value"] for c in p["to_create"]] == ["198.51.100.4"]
 
@@ -426,6 +429,11 @@ async def test_the_one_view_that_is_left_has_to_have_the_name(
     assert [(e["name"], "the view outside," in e["reason"]) for e in p["errors"]] == [
         ("shop", True)
     ]
+    # There is no question for a name that ``inside`` has.
+    data = _sheet("name,type,value", [*kept, _row("payroll", "A", "198.51.100.8")])
+    p = await _preview(client, h, grp, zone, data, mode="replace")
+    assert p["errors"] == []
+    assert [c["value"] for c in p["to_create"]] == ["198.51.100.8"]
 
 
 @pytest.mark.parametrize("pinned", [False, True])
@@ -453,6 +461,122 @@ async def test_the_views_of_a_geo_pool_serve_the_zone_too(
     data = _sheet("name,type,value", [_row("db", "A", "198.51.100.4")])
     p = await _preview(client, h, grp, zone, data)
     assert [(e["row"], "view inside" in e["reason"]) for e in p["errors"]] == [(2, True)]
+
+
+async def _one_scoped(db: AsyncSession) -> tuple[Any, Any, dict[str, DNSView]]:
+    """``vault`` alone keeps the whole zone in ``inside``. The record that a
+    client registered there does not decide where the zone is served."""
+    grp, zone, _ = await _zone(db)
+    views = {n: DNSView(group_id=grp.id, name=n) for n in ("inside", "outside")}
+    db.add_all(views.values())
+    await db.flush()
+    inside = views["inside"].id
+    db.add_all(
+        [
+            _rec(zone, "vault", "A", "198.51.100.3", view_id=inside),
+            _rec(zone, "srv1", "A", "198.51.100.11"),
+            _rec(zone, "srv2", "A", "198.51.100.12"),
+            _rec(
+                *(zone, "pc1", "A", "198.51.100.13"),
+                view_id=inside,
+                import_source=EXTERNAL_IMPORT_SOURCE,
+            ),
+        ]
+    )
+    await db.commit()
+    assert [v["name"] for v in await zone_holding_views(db, zone)] == ["inside"]
+    return grp, zone, views
+
+
+OPENS = (
+    "Views that start to answer this zone: outside. Each will answer the whole zone, "
+    "except records that are in another view."
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "notes"),
+    [
+        (
+            "merge",
+            [
+                "Records that lose their view: 1. "
+                "Every view that serves this zone will answer them.",
+                OPENS,
+            ],
+        ),
+        ("replace", [OPENS]),
+    ],
+)
+async def test_a_view_that_gets_the_whole_zone_is_told(
+    client: AsyncClient, db_session: AsyncSession, mode: str, notes: list[str]
+) -> None:
+    """One record loses its view, or is deleted: every name is answered outside."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _one_scoped(db_session)
+    rows = await _state(db_session, zone)
+    vault = next(r for r in rows if r["name"] == "vault")
+    if mode == "merge":
+        vault["view"] = ""
+    else:
+        rows.remove(vault)
+    data = _sheet(ALL, rows)
+    assert (await _preview(client, h, grp, zone, data, mode=mode))["notes"] == notes
+    done = await _commit(client, h, grp, zone, data, mode=mode, confirm=ZONE)
+    assert done["notes"] == notes
+    served = [v["name"] for v in await zone_holding_views(db_session, zone)]
+    assert served == ["inside", "outside"]
+
+
+@pytest.mark.parametrize("names", [["srv1", "srv2"], ["new1", "new2"]])
+async def test_a_sheet_without_a_view_column_opens_the_zone_to_no_view(
+    client: AsyncClient, db_session: AsyncSession, names: list[str]
+) -> None:
+    """A replace that leaves out ``vault`` would answer the rest outside, the
+    names it has and the ones that are new."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _one_scoped(db_session)
+    before = await _state(db_session, zone)
+    rows = [_row(n, "A", f"198.51.100.1{i}") for i, n in enumerate(names, start=1)]
+    data = _sheet("name,type,value", rows)
+    p = await _preview(client, h, grp, zone, data, mode="replace")
+    assert [(e["row"], e["name"]) for e in p["errors"]] == [(None, None)]
+    reason = p["errors"][0]["reason"]
+    assert "whole zone" in reason and "(outside)" in reason and "column view" in reason
+    await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE, expect=422)
+    assert await _state(db_session, zone) == before
+    # It opens nothing when it deletes nothing, or when a row that is wrong is
+    # the reason why it would delete ``vault``.
+    assert (await _preview(client, h, grp, zone, data))["errors"] == []
+    wrong = _sheet("name,type,value", [*rows, _row("vault", "A", "none")])
+    p = await _preview(client, h, grp, zone, wrong, mode="replace")
+    assert [e["row"] for e in p["errors"]] == [4]
+
+    # With the column there the sheet says it.
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value,view", rows), mode="replace")
+    assert p["errors"] == [] and p["notes"][-1] == OPENS
+
+
+async def test_a_view_that_loses_the_whole_zone_is_told(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    grp, zone, _ = await _one_scoped(db_session)
+    rows = await _state(db_session, zone)
+    vault = next(r for r in rows if r["name"] == "vault")
+    await _commit(client, h, grp, zone, _sheet(ALL, [vault | {"view": ""}]))
+    served = [v["name"] for v in await zone_holding_views(db_session, zone)]
+    assert served == ["inside", "outside"]
+
+    stops = ["Views that stop answering this zone: outside."]
+    assert (await _preview(client, h, grp, zone, _sheet(ALL, [vault])))["notes"] == stops
+    new = _sheet("name,type,value,view", [_row("new", "A", "198.51.100.9", view="inside")])
+    assert (await _preview(client, h, grp, zone, new))["notes"] == stops
+    # A row that is skipped changes nothing: ``srv1`` has an address in every view.
+    row = _row("srv1", "CNAME", "x.example.com.", view="inside")
+    p = await _preview(client, h, grp, zone, _sheet("name,type,value,view", [row]))
+    assert [s["row"] for s in p["skipped"]] == [2]
+    assert [n for n in p["notes"] if n.startswith("Views")] == []
 
 
 async def test_a_heading_the_import_does_not_know_is_told(

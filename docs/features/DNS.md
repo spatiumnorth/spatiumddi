@@ -2397,6 +2397,15 @@ alone will serve the zone and has the name itself: the zone is pinned to it,
 its records name no other, or the group has no other. Geo views (§17) count,
 as they answer every record without a view.
 
+**A few rows can open or close the whole zone to a view,** because a zone that
+is not pinned is served in the views that its records name, and in every view
+when they name none (§2). An import that deletes the last record with a view,
+or takes its view off, opens the zone to every view. One that adds the first
+record with a view closes it to the others. The preview's `notes` name the
+views that start or stop to answer the zone. A file without a `view` column
+does not say that the zone is to be opened: such a replace is refused, by an
+error without a row number.
+
 Two rows that resolve to one record make the second an error, and so does a
 row that would leave the zone holding the same record twice — two identical new
 rows, or an edit that turns one record into a copy of another — as the record

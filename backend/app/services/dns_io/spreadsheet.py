@@ -668,6 +668,34 @@ def _column_notes(rows: SheetRows, plan: ImportPlan, views: bool) -> list[str]:
     return notes
 
 
+def _apply_view_rule(
+    plan: ImportPlan, before: list[dict[str, Any]], after: list[dict[str, Any]], any_view: bool
+) -> None:
+    """Say which views start or stop to answer the whole zone (#7275).
+
+    A zone that is not pinned is served in the views that its records name, and
+    in every view when they name none. So one record can open the zone to a view
+    or close it. A file without a ``view`` column does not say that a view is to
+    be opened: that is an error of the file, not of a row.
+    """
+    starts = ", ".join(v["name"] for v in after if v not in before)
+    stops = ", ".join(v["name"] for v in before if v not in after)
+    if starts and any_view:
+        reason = (
+            "this import would open the whole zone to views that do not answer it today "
+            f"({starts}), and the file does not say that this is meant; add the column view "
+            "(an empty cell is every view)"
+        )
+        plan.errors.append(RowIssue(row=None, reason=reason))
+    elif starts:
+        plan.notes.append(
+            f"Views that start to answer this zone: {starts}. Each will answer the whole zone, "
+            "except records that are in another view."
+        )
+    if stops:
+        plan.notes.append(f"Views that stop answering this zone: {stops}.")
+
+
 def plan_import(
     rows: SheetRows,
     existing: list[DNSRecord],
@@ -877,6 +905,8 @@ def plan_import(
     _refuse_twins(plan, existing)
     _apply_cname_rule(plan, existing)
     plan.notes = _column_notes(rows, plan, bool(views_by_name) and zone_view_id is None)
+    if not plan.errors:  # else a record is among the deletes because its row is wrong
+        _apply_view_rule(plan, serving(ImportPlan()), serving(plan), any_view)
     return plan
 
 
