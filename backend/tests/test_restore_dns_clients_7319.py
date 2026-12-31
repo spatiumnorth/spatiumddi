@@ -8,6 +8,7 @@ What the clients wrote is not: nobody would tell them to write it again.
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,19 @@ async def test_a_backup_that_heard_the_clients_later_brings_its_own(site: Site) 
     assert ("pc2*", "A") in await _stored(site, zone)
     await site.restore(newer)
     assert await _stored(site, zone) == now
+
+
+async def test_a_new_database_knows_only_what_the_backup_has(site: Site) -> None:
+    _group, zone, _agents = await _registered(site, "powerdns")
+    before = await _stored(site, zone)
+    dump = await site.backup()
+    await site.execute(text("DROP SCHEMA public CASCADE"))
+    await site.execute(text("CREATE SCHEMA public"))
+
+    outcome = await site.restore(dump)
+
+    assert "DNS servers" not in " ".join(outcome.warnings)
+    assert await _stored(site, zone) == before
 
 
 async def test_what_an_operator_did_to_a_clients_record_is_undone(site: Site) -> None:
@@ -237,25 +251,33 @@ async def test_a_zone_in_the_trash_comes_back_with_its_clients_records(site: Sit
     assert await _stored(site, zone) == before
 
 
-async def test_a_name_taken_away_while_a_server_was_away_does_not_come_back(site: Site) -> None:
-    """Two servers: the client wrote to the first one, and the second has yet to hear of
-    it. What each of them reported last is how SpatiumDDI tells an old name from a new one."""
-    _group, zone, (first, second) = await _registered(site, "bind9", "bind9")
+@pytest.mark.parametrize("away", [1, 0], ids=["the-other", "the-one-it-wrote-to"])
+async def test_a_name_taken_away_while_a_server_was_away_does_not_come_back(
+    site: Site, away: int
+) -> None:
+    """Two servers. The client wrote its name to the first one, and SpatiumDDI told the
+    second. One of them is away when the client takes the name away again. What each of them
+    reported last is how SpatiumDDI tells an old name from a new one."""
+    _group, zone, agents = await _registered(site, "bind9", "bind9")
     dump = await site.backup()
-    await first.clients_write(ZONE, pc4=_NOW["pc4"])
-    await second.sync()
-    await second.read_back(ZONE)
-    assert second.a_records(ZONE)["pc4"] == _NOW["pc4"]
-    await first.clients_write(ZONE, pc4=None)
+    await agents[0].clients_write(ZONE, pc4=_NOW["pc4"])
+    await agents[1].sync()
+    await agents[1].read_back(ZONE)
+    assert all(a.a_records(ZONE)["pc4"] == _NOW["pc4"] for a in agents)
+    # Not a minute ago, when it could still have been our own change that came and went.
+    then = func.now() - timedelta(hours=1)
+    await site.execute(update(DNSRecordOp).values(applied_at=then))
+    await agents[1 - away].clients_write(ZONE, pc4=None)
+    assert ("pc4*", "A") not in await _stored(site, zone)
 
     await site.restore(dump)
 
     for _ in range(2):
-        for agent in (first, second):
+        for agent in agents:
             await agent.sync()
             await agent.read_back(ZONE)
     assert ("pc4*", "A") not in await _stored(site, zone)
-    assert "pc4" not in {**first.a_records(ZONE), **second.a_records(ZONE)}
+    assert not any("pc4" in agent.a_records(ZONE) for agent in agents)
 
 
 async def test_a_record_of_a_view_that_the_backup_does_not_have_goes_with_it(site: Site) -> None:
@@ -431,3 +453,24 @@ async def test_client_updates_that_were_turned_on_since_the_backup(site: Site, d
     await agent.sync()
     assert agent.a_records(ZONE) == {"www": "192.0.2.1"}
     assert await _stored(site, zone) == {("www", "A"): "192.0.2.1"}
+
+
+async def test_a_zone_that_was_in_the_trash_at_the_backup_is_there_again(site: Site) -> None:
+    """As it was then: without what its clients wrote since. And nothing is asked of a server
+    about a zone that it does not serve any more."""
+    group, (agent,) = await site.group("powerdns")
+    zone = await site.dynamic_zone(group, ZONE)
+    trash = update(DNSZone).where(DNSZone.id == zone)
+    await site.execute(trash.values(deleted_at=func.now()))
+    dump = await site.backup()
+    await site.execute(trash.values(deleted_at=None))
+    await site.add(group, zone, "new", "192.0.2.3")
+    await agent.sync()
+    assert (await agent.clients_write(ZONE, pc1="203.0.113.1"))["added"] == 1
+
+    await site.restore(dump)
+
+    assert await _stored(site, zone) == {}
+    assert await _waiting(site) == []
+    await agent.sync()
+    assert ZONE not in agent.zones
