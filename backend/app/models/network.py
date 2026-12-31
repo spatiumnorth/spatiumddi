@@ -62,7 +62,6 @@ class NetworkDevice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "network_device"
     __table_args__ = (
         UniqueConstraint("name", name="uq_network_device_name"),
-        Index("ix_network_device_name", "name"),
         Index("ix_network_device_next_poll_at", "next_poll_at"),
     )
 

@@ -606,12 +606,22 @@ class CloudDNSDriverBase(DNSDriver):
         )
         return False
 
+    #: Added to a zone delete that fails after SpatiumDDI's records were
+    #: taken out to make way for it (#7306).
+    records_gone_note = (
+        "SpatiumDDI's records had already been removed from the zone there. To "
+        "publish them again, restore the zone from the Trash if it is in it, then "
+        "use Sync with Servers."
+    )
+
+    # Route 53 and Google, which do not delete a zone that holds records, ask
+    # this too, before they empty it (#7306).
     def _refuse_unmanaged_delete(
         self,
         zone_name: str,
         live: list[RecordData],
         managed_records: list[RecordData] | None,
-    ) -> None:
+    ) -> list[RecordData]:
         """Refuse a zone delete that would destroy records SpatiumDDI does not
         have. These providers delete a zone with everything in it."""
         foreign = unmanaged_records(live, zone_name, managed_records or [], self.legacy_txt_strings)
@@ -624,6 +634,7 @@ class CloudDNSDriverBase(DNSDriver):
                 f"not manage ({shown}), so it was left in place. Remove those records at "
                 "the provider (or import them), then retry."
             )
+        return records_in_zone(live, zone_name)
 
     # ── Zone / record reads (import + drift sync) ───────────────────────
     async def pull_zones_from_server(self, server: Any) -> list[dict[str, Any]]:

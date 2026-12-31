@@ -488,6 +488,13 @@ class RecordChangeResult:
     ok: bool
     change: RecordChange
     error: str | None = None
+    # The driver will not write this change as it stands: retrying it later
+    # could only put an old value back, so it is not retried.
+    refused: bool = False
+
+
+class RecordChangeRefused(RuntimeError):
+    """``apply_record_change``'s form of ``RecordChangeResult.refused``."""
 
 
 # ── Driver abstract base ──────────────────────────────────────────────────

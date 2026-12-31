@@ -43,6 +43,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.drivers._winrm import ps_error_text
+from app.drivers.dns._damaged import holds_replacement
 from app.models.acme import ACMEAccount
 from app.models.dns import (
     DNSAcl,
@@ -377,6 +378,7 @@ async def _unread_source_refusal(
     """
     from app.drivers.dns import get_driver  # noqa: PLC0415
     from app.services.dns.pull_from_server import (  # noqa: PLC0415
+        _damaged_rows,
         _key,
         _not_importable,
         targets_are_relative,
@@ -412,7 +414,18 @@ async def _unread_source_refusal(
                 if _key(r, zone.name, relative_targets=rel) not in known
             }
         )
+        damage = _damaged_rows(server, rows, on_wire, zone.name)
+        stale = damage.row_ids()
+        damaged = sorted(
+            {
+                f"{r.name} {r.record_type}"
+                for r in rows
+                if r.id in stale or holds_replacement(r.name, r.value)
+            }
+        )
         parts = []
+        if damaged:
+            parts.append(f"{_named(damaged)} (stored damaged: run Sync with Servers first)")
         if missing:
             parts.append(f"{_named(missing)} (not in SpatiumDDI yet: run Sync with Servers first)")
         if unread:
@@ -1191,11 +1204,9 @@ async def _reverse_zone_subnets_left_behind(
 async def _count_pending_ops(db: AsyncSession, zone: DNSZone) -> int:
     """Live record ops queued for this zone against the OLD group's servers.
 
-    Keyed by ``(server_id, zone_name)`` rather than by zone id — that is
-    how ``DNSRecordOp`` is shaped — so it is scoped to the source group's
-    servers. Within the group it is name-scoped, which under split-horizon
-    also counts a sibling view's same-named zone: see
-    ``record_ops.queued_zone_ops_where`` for why that is accepted (#964).
+    Scoped to the source group's servers and to this zone's own ops; another
+    view's same-named zone keeps its own (#7274, see
+    ``record_ops.queued_zone_ops_where``).
     """
     return await count_queued_zone_ops(db, zone, zone.group_id)
 

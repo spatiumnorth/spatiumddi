@@ -124,7 +124,11 @@ _MAX_ERROR = 2000
 #   name is left out. Unchanged for every group without one.
 # 22: a blocklist row whose last label is one policy zones read as a trigger
 #   (``rpz-ip`` and its kin) is left out. Unchanged for every group without one.
-RENDERER_REVISION = 22
+# 23: an ACL or list that a left-out zone-index entry would widen ships as
+#   ``none``. Unchanged for every group without one.
+# 24: an address in a list that matches clients ships without its zone index
+#   instead of being left out, so 23 is only for text that is no address.
+RENDERER_REVISION = 24
 
 
 def _serves(revision: int | None) -> bool:
