@@ -881,6 +881,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 | Endpoint | Direction | Cadence |
 |---|---|---|
 | `POST /dns/agents/heartbeat` | agent → CP | every 30 s (jittered ±3 s) |
+| `POST /dns/agents/goodbye` | agent → CP | once, when the agent is told to stop (§2, engine switch) |
 | `GET  /dns/agents/config` | agent → CP | continuous long-poll |
 | `POST /dns/agents/ops/{op_id}/ack` | agent → CP | piggybacked on heartbeat; separate endpoint reserved for out-of-band recovery |
 | `POST /dns/agents/admin/rendered-config`, `POST /dns/agents/admin/rndc-status` | admin UI → CP → agent | pull-through for rendered config / `rndc status` |

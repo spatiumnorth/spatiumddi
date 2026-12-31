@@ -6266,6 +6266,11 @@ async def update_appliance_roles(
             retired_servers = dns_move.retired
             moved_servers.extend(dns_move.moved)
             row.assigned_dns_group_id = dns_group.id
+    elif body.roles is not None:
+        # #7429 — a roles-only save can return to the previous engine too.
+        from app.services.appliance.dns_group_move import restore_running_engine
+
+        await restore_running_engine(db, row, current_user)
     # #1858 — a Technitium appliance must not be pointed at a group holding a
     # key Technitium cannot use. (Catalog zones are no longer refused here:
     # the agent-managed driver supports them, #1766.) The own-server move
