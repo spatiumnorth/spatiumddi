@@ -52,7 +52,7 @@ from app.drivers._winrm import (
     run_ps as _winrm_run_ps,
 )
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
-from app.drivers.dns._damaged import holds_replacement, reconcile, suspect
+from app.drivers.dns._damaged import DamagedRefusal, holds_replacement, reconcile, suspect
 from app.drivers.dns._windows_rrset import (
     ENCODED_TYPES,
     add_statement,
@@ -68,6 +68,7 @@ from app.drivers.dns.base import (
     DynamicUpdateCaps,
     EffectiveBlocklistData,
     RecordChange,
+    RecordChangeRefused,
     RecordChangeResult,
     RecordData,
     RRsetMember,
@@ -473,15 +474,16 @@ class WindowsDNSDriver(DNSDriver):
         if not _needs_blocks(sent) and suspect(sent):
             try:
                 checked = await self._reconcile_with_server(server, creds, sent)
-            except ValueError as exc:
-                raise RuntimeError(f"windows_dns: {exc}") from exc
+            except DamagedRefusal as exc:
+                raise RecordChangeRefused(f"windows_dns: {exc}") from exc
             if checked is None:
                 return
             sent = checked
         if _needs_blocks(sent):
             (result,) = await self._apply_blocks_winrm(server, creds, [sent])
             if not result.ok:
-                raise RuntimeError(f"windows_dns: {result.error}")
+                error = RecordChangeRefused if result.refused else RuntimeError
+                raise error(f"windows_dns: {result.error}")
         else:
             await asyncio.to_thread(_run_ps, server, creds, _PS_WRITE_LOCK + _ps_apply_record(sent))
         logger.info(
@@ -524,6 +526,7 @@ class WindowsDNSDriver(DNSDriver):
         written once, as the set they add up to.
         """
         errors: dict[int, str] = {}
+        refused: set[int] = set()
         groups: dict[tuple[str, str, str], list[int]] = {}
         apex: list[int] = []
         for i, change in enumerate(changes):
@@ -576,6 +579,8 @@ class WindowsDNSDriver(DNSDriver):
                 covers.append(ids)
             except (ValueError, dns.exception.DNSException) as exc:
                 errors.update(dict.fromkeys(ids, str(exc)))
+                if isinstance(exc, DamagedRefusal):
+                    refused.update(ids)
         for i in apex:
             change = changes[i]
             members = _rrset_members_or_self(change)
@@ -597,7 +602,9 @@ class WindowsDNSDriver(DNSDriver):
                 if not outcome.ok:
                     errors.update(dict.fromkeys(covers[j], outcome.error or "write failed"))
         return [
-            RecordChangeResult(ok=i not in errors, change=c, error=errors.get(i))
+            RecordChangeResult(
+                ok=i not in errors, change=c, error=errors.get(i), refused=i in refused
+            )
             for i, c in enumerate(changes)
         ]
 
@@ -680,8 +687,10 @@ class WindowsDNSDriver(DNSDriver):
                 if suspect(change):
                     try:
                         safe = await self._reconcile_with_server(server, creds, change)
-                    except ValueError as exc:
-                        results[idx] = RecordChangeResult(ok=False, change=change, error=str(exc))
+                    except DamagedRefusal as exc:
+                        results[idx] = RecordChangeResult(
+                            ok=False, change=change, error=str(exc), refused=True
+                        )
                         continue
                     if safe is None:
                         results[idx] = RecordChangeResult(ok=True, change=change)
