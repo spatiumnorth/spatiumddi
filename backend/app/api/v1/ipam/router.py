@@ -818,8 +818,9 @@ async def _assert_no_block_overlap(
                     detail=(
                         f"Block {network} cannot be restored at the top level: its range is "
                         f"now inside live block {sibling_net}, and a restore does not "
-                        f"re-parent a block. Move, resize or delete block {sibling_net} "
-                        "first, then restore this one."
+                        f"re-parent a block. Move block {sibling_net} to another IP space, "
+                        "or delete it (which takes everything in it to the Trash), "
+                        "then restore this one."
                     ),
                 )
             raise HTTPException(
