@@ -381,6 +381,7 @@ async def test_a_zone_that_was_deleted_by_mistake(
     last_report = select(DNSIngestSnapshot.reported_at)
     heard = await site.db.scalar(last_report)
     dump = await site.backup()
+    await agent.read_back(ZONE)  # its server goes on reporting them until then
     resp = await site.client.delete(
         f"/api/v1/dns/groups/{group}/zones/{zone}" + "?permanent=true" * (not trash),
         headers=site.headers,
@@ -949,8 +950,11 @@ async def _another_machine(site: Site) -> None:
 
 @pytest.mark.parametrize("driver", ["bind9", "powerdns"])
 async def test_a_client_that_has_one_more_address_keeps_both(site: Site, driver: str) -> None:
-    """Where the backup's records stand, too: it is one name."""
+    """Where the backup's records stand, too: it is one name. It has had the first one since long
+    before the backup."""
     _group, zone, (agent,) = await _registered(site, driver)
+    await site.a_week_passes()
+    await agent.read_back(ZONE)
     dump = await site.backup()
     await _another_machine(site)
     agent.zones[ZONE][("pc1", "A")] = {"203.0.113.1", "203.0.113.77"}
@@ -1056,6 +1060,13 @@ _OLDER = _a(9)
         ),
         pytest.param(
             _BOTH,
+            [_a(1, "internal"), _a(2, "external")],
+            [_a(3)],
+            [_a(3)],
+            id="one-in-each-view-and-a-later-one-in-none",
+        ),
+        pytest.param(
+            _BOTH,
             [_a(1), _a(2, "internal")],
             [_a(1, "internal")],
             [_a(1), _a(2, "internal")],
@@ -1131,9 +1142,10 @@ async def test_a_client_whose_name_is_an_alias_since(site: Site) -> None:
     }
 
 
+@pytest.mark.parametrize("times", [1, 2], ids=["", "and-of-a-second-one"])
 @pytest.mark.parametrize("driver", ["bind9", "powerdns"])
 async def test_a_client_that_registers_again_before_its_server_hears_of_the_restore(
-    site: Site, driver: str
+    site: Site, driver: str, times: int
 ) -> None:
     """Its old name is not in the backup, and the server is told to drop both its addresses.
     It is away then, and the client registers again, with another one."""
@@ -1151,8 +1163,9 @@ async def test_a_client_that_registers_again_before_its_server_hears_of_the_rest
     if driver == "bind9":  # as if a client had written the name after the last full write
         agent.owned[ZONE].discard(("pc7", "A"))
 
-    await site.restore(dump)
-    assert await _waiting(site) == ["delete", "delete"]
+    for _ in range(times):
+        await site.restore(dump)
+        assert await _waiting(site) == ["delete", "delete"]
     agent.zones[ZONE][("pc7", "A")] |= {"203.0.113.222"}
 
     assert (await _settled(site, zone, agent))["pc7"] == "203.0.113.222"
