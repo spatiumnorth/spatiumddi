@@ -2051,6 +2051,12 @@ export function DnsCutoverCard({
                   text={shown.source_side_instructions}
                 />
               )}
+              {shown.source_side_restore_instructions && (
+                <CopyBlock
+                  label="To put the Windows TTLs back later (a separate script)"
+                  text={shown.source_side_restore_instructions}
+                />
+              )}
 
               {shown.records.length > 0 && (
                 <div className="overflow-x-auto rounded-md border bg-background">

@@ -35,7 +35,9 @@ that same live zone.) Instead ``TTLPreflightPlan.source_side_instructions``
 carries a copy-pasteable PowerShell block for the operator to run there, and
 the runbook repeats it. A TTL drop applied to only one side is worse than none
 at all — it looks done and buys nothing — so the instructions are part of every
-preview and apply response, not an optional extra.
+preview and apply response, not an optional extra. Its way back,
+``source_side_restore_instructions``, is a second block and never the same one:
+pasting both at once would undo the drop.
 
 Neither :func:`apply_ttl_preflight` nor :func:`restore_ttl_preflight` commits;
 the caller owns the transaction.
@@ -212,10 +214,46 @@ async def _load_records(db: AsyncSession, zone: DNSZone) -> list[DNSRecord]:
     )
 
 
+#: Both scripts name a record the same way: owner, type and data. A record is
+#: never recognised by the TTL it has now, which the first script changes. The
+#: SOA goes by owner and type only, its data holds the serial number.
+_PS_RECORD_KEY = r"""
+    function Get-RecordKey($r) {
+        $data = ''
+        if ($r.RecordType -ne 'SOA') {
+            $data = ($r.RecordData.CimInstanceProperties | Sort-Object Name |
+                ForEach-Object { '{0}={1}' -f $_.Name, ($_.Value -join ',') }) -join ';'
+        }
+        '{0}|{1}|{2}' -f $r.HostName, $r.RecordType, $data
+    }
+"""
+
+
+def _ttl_script_head(zone_name: str, computer_name: str | None) -> tuple[str, str, str, str]:
+    """``(label, param, where, variables)`` shared by the two Windows scripts.
+
+    One line each: the values also appear in ``#`` comments, where a line break
+    would end the comment and start a statement.
+    """
+    label = ps_one_line(zone_name).strip().rstrip(".")
+    variables = []
+    where = ""
+    if computer_name is not None:
+        where = " -ComputerName $Server"
+        variables.append(f"    $Server = '{ps_single_quote_escape(ps_one_line(computer_name))}'")
+    variables += [
+        f"    $Zone   = '{ps_single_quote_escape(label)}'",
+        "    $Dir    = Join-Path $env:ProgramData 'SpatiumDDI'",
+        "    $Saved  = Join-Path $Dir ('ttl-before-cutover_' + "
+        "($Zone -replace '[\\\\/:*?\"<>|]', '_') + '.csv')",
+    ]
+    on = "" if computer_name is None else f" on {ps_one_line(computer_name)}"
+    return label, on, where, "\n".join(variables)
+
+
 def windows_ttl_powershell(
     zone_name: str,
     target_ttl: int,
-    current_zone_ttl: int,
     *,
     computer_name: str | None = None,
 ) -> str:
@@ -227,61 +265,140 @@ def windows_ttl_powershell(
     two subtly different versions of the same command has been handed a bug. So
     :mod:`app.services.cutover.runbook` calls this rather than keeping a copy.
 
+    It takes no "current TTL": what Windows hands out is not what SpatiumDDI's
+    copy says (and reads as already lowered after the pre-flight), so the script
+    reads the records and prints the wait itself. Before it changes anything it
+    writes each old value to a file on the machine it runs on, which
+    :func:`windows_ttl_restore_powershell` reads. An entry already in that file
+    is never replaced, so a second run, or one that stopped half way, keeps the
+    first values. The whole script is one ``& { }`` block: pasted line by line, a
+    failed statement would not stop the ones after it.
+
     ``computer_name`` adds ``-ComputerName`` so the block can be run from an
     admin workstation instead of on the server itself; omit it for the
-    run-it-on-the-box form.
+    run-it-on-the-box form. Windows PowerShell 5.1.
     """
-    # One line each: both values also appear in a ``#`` comment below, where a
-    # line break would end the comment and start a statement.
-    label = ps_one_line(zone_name).strip().rstrip(".")
-    if computer_name is not None:
-        computer_name = ps_one_line(computer_name)
-    escaped = ps_single_quote_escape(label)
-    where = "" if computer_name is None else " -ComputerName $Server"
-    server_line = (
-        "" if computer_name is None else f"$Server = '{ps_single_quote_escape(computer_name)}'\n"
-    )
-    ran_on = (
-        f"# Run on the Windows DNS server that is still authoritative for {label},"
-        if computer_name is None
-        else f"# Lower the Windows-side TTLs for {label} on {computer_name}."
-    )
-    return f"""{ran_on}
-# in an elevated PowerShell session, BEFORE the cutover window.
+    label, on, where, variables = _ttl_script_head(zone_name, computer_name)
+    return (
+        f"""# Lower the Windows-side TTLs for {label}{on}.
+# Run in an elevated PowerShell session, BEFORE the cutover window.
 #
 # These are the TTLs resolvers are caching right now, so lowering them here is
-# what actually shortens a rollback. Lowering only the SpatiumDDI side changes
-# nothing until after the switch has already happened.
-#
-# Allow at least the CURRENT TTL ({current_zone_ttl}s) to pass after running
-# this, so every cached copy of the old value has expired before you cut over.
+# what actually shortens a rollback. The old values are written to a file first,
+# and the restore script reads that file: run both on the same machine. Running
+# this again is safe: a value already in the file is kept.
+& {{
+    $ErrorActionPreference = 'Stop'
+{variables}
+    $NewTtl = [TimeSpan]::FromSeconds({target_ttl})
+"""
+        + _PS_RECORD_KEY
+        + f"""
+    $all = @(Get-DnsServerResourceRecord{where} -ZoneName $Zone)
+    $soa = Get-DnsServerResourceRecord{where} -ZoneName $Zone -RRType SOA
+    $change = @($all | Where-Object {{ $_.RecordType -ne 'SOA' -and $_.TimeToLive -gt $NewTtl }})
 
-{server_line}$Zone   = '{escaped}'
-$NewTtl = [TimeSpan]::FromSeconds({target_ttl})
+    # 1. Write down what is there now, before anything is changed.
+    $rows = @()
+    if (Test-Path -LiteralPath $Saved) {{ $rows = @(Import-Csv -LiteralPath $Saved) }}
+    $known = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($row in $rows) {{ [void]$known.Add($row.Key) }}
+    foreach ($r in @($soa) + $change) {{
+        $key = Get-RecordKey $r
+        if ($known.Add($key)) {{
+            $minimum = ''
+            if ($r.RecordType -eq 'SOA') {{
+                $minimum = [long]$r.RecordData.MinimumTimeToLive.TotalSeconds
+            }}
+            $rows += [pscustomobject]@{{
+                Key = $key; Name = $r.HostName; Type = $r.RecordType
+                TTL = [long]$r.TimeToLive.TotalSeconds; Minimum = $minimum
+            }}
+        }}
+    }}
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    $rows | Export-Csv -LiteralPath ($Saved + '.new') -NoTypeInformation -Encoding UTF8
+    Move-Item -LiteralPath ($Saved + '.new') -Destination $Saved -Force
 
-# 1. SOA — the zone default, and the negative-caching TTL. MinimumTimeToLive
-#    governs how long a resolver remembers an NXDOMAIN from the old server,
-#    which is exactly the failure mode a rollback has to clear.
-$soa = Get-DnsServerResourceRecord{where} -ZoneName $Zone -RRType SOA
-$new = $soa.Clone()
-$new.TimeToLive = $NewTtl
-$new.RecordData.MinimumTimeToLive = $NewTtl
-Set-DnsServerResourceRecord{where} -ZoneName $Zone -OldInputObject $soa -NewInputObject $new -Force
-
-# 2. Every other record currently above the target.
-Get-DnsServerResourceRecord{where} -ZoneName $Zone |
-    Where-Object {{ $_.RecordType -ne 'SOA' -and $_.TimeToLive -gt $NewTtl }} |
-    ForEach-Object {{
-        $old = $_
-        $rec = $_.Clone()
-        $rec.TimeToLive = $NewTtl
-        Set-DnsServerResourceRecord{where} -ZoneName $Zone `
-            -OldInputObject $old -NewInputObject $rec -Force
+    # 2. SOA — the zone default, and the negative-caching TTL. MinimumTimeToLive
+    #    governs how long a resolver remembers an NXDOMAIN from the old server,
+    #    which is exactly the failure mode a rollback has to clear.
+    if ($soa.TimeToLive -gt $NewTtl -or $soa.RecordData.MinimumTimeToLive -gt $NewTtl) {{
+        $new = $soa.Clone()
+        if ($new.TimeToLive -gt $NewTtl) {{ $new.TimeToLive = $NewTtl }}
+        if ($new.RecordData.MinimumTimeToLive -gt $NewTtl) {{
+            $new.RecordData.MinimumTimeToLive = $NewTtl
+        }}
+        Set-DnsServerResourceRecord{where} -ZoneName $Zone -OldInputObject $soa -NewInputObject $new
     }}
 
-# To put it back after the migration is finished (or abandoned), re-run the
-# same block with $NewTtl = [TimeSpan]::FromSeconds({current_zone_ttl}).
+    # 3. Every other record above the target.
+    foreach ($old in $change) {{
+        $rec = $old.Clone()
+        $rec.TimeToLive = $NewTtl
+        Set-DnsServerResourceRecord{where} -ZoneName $Zone -OldInputObject $old -NewInputObject $rec
+    }}
+
+    $longest = ($rows | ForEach-Object {{ [long]$_.TTL; [long]$_.Minimum }} |
+        Measure-Object -Maximum).Maximum
+    Write-Host ('Changed {{0}} record(s). The old values are in {{1}}' -f $change.Count, $Saved)
+    Write-Host ('Wait at least {{0}} seconds before you cut over: the longest TTL Windows has handed out for this zone.' -f $longest)
+}}
 """
+    )
+
+
+def windows_ttl_restore_powershell(zone_name: str, *, computer_name: str | None = None) -> str:
+    """The way back for :func:`windows_ttl_powershell`, read from its file.
+
+    Each record gets the TTL the file holds for it, whatever it has now. The
+    file is renamed only after a full pass, so a run that stopped half way can
+    be run again, and a run after that finds no file and changes nothing.
+    """
+    label, on, where, variables = _ttl_script_head(zone_name, computer_name)
+    return (
+        f"""# Put the Windows-side TTLs of {label}{on} back.
+# Run in an elevated PowerShell session on the machine that ran the script that
+# lowered them, after a rollback or when the migration is finished.
+& {{
+    $ErrorActionPreference = 'Stop'
+{variables}
+"""
+        + _PS_RECORD_KEY
+        + f"""
+    if (-not (Test-Path -LiteralPath $Saved)) {{
+        Write-Host ('Nothing to put back: there is no {{0}}' -f $Saved)
+        return
+    }}
+    $byKey = [System.Collections.Generic.Dictionary[string,object]]::new()
+    foreach ($row in @(Import-Csv -LiteralPath $Saved)) {{ $byKey[$row.Key] = $row }}
+
+    $done = 0
+    foreach ($old in @(Get-DnsServerResourceRecord{where} -ZoneName $Zone)) {{
+        $key = Get-RecordKey $old
+        if (-not $byKey.ContainsKey($key)) {{ continue }}
+        $row = $byKey[$key]
+        [void]$byKey.Remove($key)
+        $rec = $old.Clone()
+        $rec.TimeToLive = [TimeSpan]::FromSeconds([long]$row.TTL)
+        $same = $rec.TimeToLive -eq $old.TimeToLive
+        if ($old.RecordType -eq 'SOA') {{
+            $minimum = [TimeSpan]::FromSeconds([long]$row.Minimum)
+            $same = $same -and $old.RecordData.MinimumTimeToLive -eq $minimum
+            $rec.RecordData.MinimumTimeToLive = $minimum
+        }}
+        if ($same) {{ continue }}
+        Set-DnsServerResourceRecord{where} -ZoneName $Zone -OldInputObject $old -NewInputObject $rec
+        $done++
+    }}
+    foreach ($row in $byKey.Values) {{
+        Write-Warning ('Gone or changed since, left alone: {{0}} {{1}}' -f $row.Name, $row.Type)
+    }}
+    Move-Item -LiteralPath $Saved -Destination ($Saved + '.restored-' + (Get-Date -Format yyyyMMddHHmmss))
+    Write-Host ('Put back {{0}} record(s).' -f $done)
+}}
+"""
+    )
 
 
 def _build_plan(zone: DNSZone, records: list[DNSRecord], target_ttl: int) -> TTLPreflightPlan:
@@ -307,16 +424,18 @@ def _build_plan(zone: DNSZone, records: list[DNSRecord], target_ttl: int) -> TTL
             for r in changed
         ],
         unchanged=len(records) - len(changed),
-        source_side_instructions=windows_ttl_powershell(zone.name, target_ttl, zone_current["ttl"]),
+        source_side_instructions=windows_ttl_powershell(zone.name, target_ttl),
+        source_side_restore_instructions=windows_ttl_restore_powershell(zone.name),
     )
 
     # The single most common way to get no benefit from this step: run it an
     # hour before the window, when the value being replaced has an hour of
     # cache lifetime left. Say the number rather than "plan ahead".
+    longest = max(zone_current["ttl"], zone_current["minimum"], *[r.ttl or 0 for r in records], 0)
     plan.warnings.append(
-        f"Resolvers may keep serving the previous values for up to "
-        f"{zone_current['ttl']}s. Apply this at least that long before the "
-        f"cutover window, on both sides."
+        f"Resolvers may keep serving the previous values for up to {longest}s from "
+        "SpatiumDDI's copy. Windows may hand out other TTLs: its script prints the "
+        "longest one it read. Apply both, then wait that long before the cutover window."
     )
     if zone_current["ttl"] <= target_ttl and not changed:
         plan.warnings.append(
@@ -515,4 +634,5 @@ __all__ = [
     "restore_ttl_preflight",
     "validate_target_ttl",
     "windows_ttl_powershell",
+    "windows_ttl_restore_powershell",
 ]

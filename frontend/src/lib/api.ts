@@ -9372,6 +9372,8 @@ export interface CutoverTTLPreflightPlan {
   // PowerShell the operator runs on the Windows side — SpatiumDDI never
   // writes TTLs there, and an unexplained one-sided drop is worse than none.
   source_side_instructions: string;
+  // Its way back, a separate script so that one paste cannot run both.
+  source_side_restore_instructions: string;
 }
 
 export interface CutoverLeaseEntry {

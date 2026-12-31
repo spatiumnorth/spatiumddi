@@ -253,6 +253,8 @@ def _dns_rollback_instructions(zone: DNSZone) -> list[str]:
         "(or at the registrar).",
         "Revert the conditional forwarder / stub zone on every recursive resolver you changed.",
         "Revert any DHCP option 6 (dns-servers) values changed for the switch.",
+        f"If you lowered the TTLs of {name} on the Windows server, put them back with the "
+        "restore script of the runbook, unless you will try the switch again soon.",
     ]
 
 

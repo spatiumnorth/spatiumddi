@@ -1128,10 +1128,20 @@ snapshot, so a restore always returns the true pre-migration values.
 > done and buys nothing, which is why the instructions are part of
 > every response rather than an optional extra.
 
-Both sides then need waiting out. The preview warns with the real
-number: resolvers may keep serving the previous values for up to the
-zone's *current* TTL, so the drop has to happen at least that long
-before the window.
+The Windows script writes each record's old TTL to a file under
+`%ProgramData%\SpatiumDDI` on the machine that runs it, before it
+changes anything. The way back is a second script
+(`source_side_restore_instructions`) that reads that file, so it does
+not depend on the TTL a record has now. A value already in the file is
+never replaced: a second run, or one that stopped half way, keeps the
+first values. After a full restore the file is renamed, and running the
+restore again changes nothing. Both scripts are for Windows PowerShell
+5.1, and each is pasted as one block.
+
+Both sides then need waiting out. The Windows script prints how long:
+the longest TTL that Windows handed out for the zone. SpatiumDDI's copy
+can hold other values, so its own warning speaks for its side only. The
+drop has to happen at least that long before the window.
 
 ### Phase 3b — DHCP lease handover
 

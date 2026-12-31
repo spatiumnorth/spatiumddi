@@ -33,7 +33,10 @@ from typing import Any, NamedTuple
 from app.drivers._winrm import ps_one_line, ps_single_quote
 from app.models.cutover import CutoverItem, CutoverPlan
 from app.services.cutover.canonical import ParityReport
-from app.services.cutover.preflight import windows_ttl_powershell
+from app.services.cutover.preflight import (
+    windows_ttl_powershell,
+    windows_ttl_restore_powershell,
+)
 
 #: Used when an item has no TTL evidence at all — matches ``DNSZone.ttl``'s
 #: model default, so it is the value a freshly-created zone really carries.
@@ -328,7 +331,11 @@ def _parity_block(facts: dict[str, Any] | None) -> list[str]:
     return out
 
 
-def _ps_lower_ttls(host: str, zone: str, ttl: int, current_ttl: int) -> list[str]:
+def _fence(block: str) -> list[str]:
+    return ["```powershell", *block.rstrip("\n").split("\n"), "```", ""]
+
+
+def _ps_lower_ttls(host: str, zone: str, ttl: int) -> list[str]:
     """Fence the canonical Windows-side TTL script for the runbook.
 
     The script itself lives in :func:`app.services.cutover.preflight.windows_ttl_powershell`
@@ -336,8 +343,11 @@ def _ps_lower_ttls(host: str, zone: str, ttl: int, current_ttl: int) -> list[str
     every pre-flight preview and apply, and handing an operator two subtly
     different versions of the same step is how one of them ends up wrong.
     """
-    block = windows_ttl_powershell(zone, ttl, current_ttl, computer_name=host)
-    return ["```powershell", *block.rstrip("\n").split("\n"), "```", ""]
+    return _fence(windows_ttl_powershell(zone, ttl, computer_name=host))
+
+
+def _ps_restore_ttls(host: str, zone: str) -> list[str]:
+    return _fence(windows_ttl_restore_powershell(zone, computer_name=host))
 
 
 def _ps_disable_scavenging(host: str, zone: str) -> list[str]:
@@ -433,23 +443,16 @@ def _dns_section(
         "now, and lowering only our side buys nothing.",
         "",
     ]
-    out += _ps_lower_ttls(host, zone, ttls.target, ttls.recovery)
-    if ttls.lowered:
-        step5 = (
-            "5. Confirm the short TTL is actually being served before you rely on it — "
-            f"`dig +noall +answer {zone} SOA` against both sides should show {ttls.target}. "
-            "A cache that fetched an answer just before step 4 still holds the old value "
-            "until that older TTL elapses."
-        )
-    else:
-        step5 = (
-            f"5. Wait out the **old** TTL ({_humanise(ttls.recovery)}) before continuing. "
-            "Caches that fetched an answer just before step 4 keep it for the old "
-            f"duration; until that has elapsed, the {_humanise(ttls.target)} recovery "
-            "time below is not real yet."
-        )
+    out += _ps_lower_ttls(host, zone, ttls.target)
     out += [
-        step5,
+        (
+            "5. Wait out the **old** TTL before continuing: it is the number that the script "
+            "of step 4 prints, read from Windows, and SpatiumDDI's copy of the zone can hold "
+            "another one. Caches that fetched an answer just before step 4 keep it for that "
+            f"long; until it has passed, a {_humanise(ttls.target)} recovery time is not "
+            f"real. Then `dig +noall +answer {zone} SOA` against both sides should show a "
+            f"TTL of {ttls.target} at most."
+        ),
         (
             "6. Run the shadow comparison and confirm the managed servers answer identically "
             "to Windows for real production query names."
@@ -481,9 +484,14 @@ def _dns_section(
         "#### Rollback",
         "",
         "1. Revert the delegation / forwarder change made in step 1 of the switch.",
-        "2. Restore the TTLs from the snapshot (the item's **Restore TTLs** action).",
+        "2. Restore the TTLs from the snapshot (the item's **Restore TTLs** action). That "
+        "restores SpatiumDDI's copy only.",
+        "3. Put the Windows-side TTLs back with the block below, on the machine that ran "
+        "step 4 of the pre-flight. It reads the file that step wrote. If you will try the "
+        "switch again soon, leave them low.",
         "",
     ]
+    out += _ps_restore_ttls(host, zone)
     if ttls.lowered:
         applied_at = (
             item.ttl_lowered_at.strftime("%Y-%m-%d %H:%M UTC")
