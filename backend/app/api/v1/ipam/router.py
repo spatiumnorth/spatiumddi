@@ -10202,6 +10202,7 @@ async def resize_subnet_preview(
         subnet,
         body.new_cidr,
         move_gateway_to_first_usable=body.move_gateway_to_first_usable,
+        current_user=current_user,
     )
     refusal = await _resize_parent_refusal(db, current_user, subnet.block_id)
     if refusal is not None:
@@ -10952,6 +10953,7 @@ async def merge_subnet_preview(
         subnet,
         body.sibling_subnet_ids,
         name_wake_schedules=await may_name_wake_schedules(db, current_user),
+        current_user=current_user,
     )
     return MergeSubnetPreviewResponse(
         merged_cidr=preview.merged_cidr,
@@ -14326,8 +14328,10 @@ async def _build_bulk_allocate_candidates(
             select(IPAddress.hostname).where(
                 func.lower(IPAddress.hostname).in_(host_set),
                 IPAddress.forward_zone_id == effective_zone,
-                # A free ``available`` row's leftover name is not a taken one.
+                # A free ``available`` row's leftover name is not a taken one,
                 holds_address(),
+                # nor is the name of an address whose subnet is in the Trash (#6966).
+                live_subnet_clause(),
             )
         )
         taken_hosts = {h.lower() for (h,) in rows.all() if h}

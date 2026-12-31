@@ -943,6 +943,32 @@ checksum/agent-keys: {{ $keys | join "|" | sha256sum | quote }}
 {{- end -}}
 
 {{/*
+#7123: a pod-template annotation for Redis and for everybody who logs in there
+(api, worker, beat): another redis.auth.password changes it, so the apply that
+brings it restarts them. They read the password when they start, and without
+this the old one stayed in use, and let everybody in who knew it.
+The hash is over the password AND the install's secret key: whoever may list
+pods sees it, and a short password can be guessed from a hash of its own.
+No annotation, so a restart by hand, when this render cannot see a long secret
+key (helm template and GitOps without auth.secretKey, and the first install
+when the chart makes the key), and with redis.auth.existingSecret, whose
+password the chart does not see.
+*/}}
+{{- define "spatiumddi.redisPasswordChecksum" -}}
+{{- $auth := .Values.redis.auth -}}
+{{- if and .Values.redis.enabled $auth.enabled $auth.password (not $auth.existingSecret) -}}
+{{- $key := ternary "" (toString (.Values.auth.secretKey | default "")) (not (empty .Values.auth.existingSecret)) -}}
+{{- if not $key -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace (include "spatiumddi.appSecretName" .) -}}
+{{- $key = index ($secret.data | default dict) "secret-key" | default "" | b64dec -}}
+{{- end -}}
+{{- if ge (len $key) 32 -}}
+checksum/redis-password: {{ printf "%s|%s" $key (toString $auth.password) | sha256sum | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 #3208 — resources of the ``wait-for-*`` init containers (``initContainers.
 resources``). ``alembic`` in the wait-for-migrate loop imports the whole app's
 model tree, so the memory limit leaves room for that.

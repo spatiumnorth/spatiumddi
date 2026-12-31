@@ -90,7 +90,7 @@ from app.services.dhcp.sync_notes import (
 )
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
-from app.services.integration_claim import WAS_FREE
+from app.services.integration_claim import MIRROR_CUSTOM_FIELDS, WAS_FREE
 from app.services.integration_ownership import MIRROR_STATUSES, owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
@@ -854,15 +854,23 @@ async def upsert_ipam_for_static(
                     continue
                 await _give_back(db, old, subnet_row, state, user=user, audits=new_audits)
                 continue
-            # The same device moved: what releasing owes it moves too.
+            # The same device moved: what releasing owes it moves too. Not a
+            # mirrored row's (#6909): no integration owns the new address, so
+            # given back there the host would stay for good. The sync writes it
+            # at the old address again.
+            record = (
+                prior
+                if prior is not None and prior.get("address") == norm_ip(str(old.address))
+                else None
+            )
             if (
                 taken is None
-                and prior is not None
-                and prior.get("same_device")
-                and prior.get("address") == norm_ip(str(old.address))
+                and record is not None
+                and record.get("same_device")
+                and not _was_mirrored(record)
                 and (created or row.status in ("available", "orphan"))
             ):
-                taken = {**prior, "address": norm_ip(ip_str)}
+                taken = {**record, "address": norm_ip(ip_str)}
             # A move: the values left behind are replaced by the reservation's.
             overwritten.append(address_state(old))
             # The reservation's E911 location binding moves to its new
@@ -882,6 +890,7 @@ async def upsert_ipam_for_static(
                 await _keep_vacated_row(db, old, user=user, audits=new_audits)
                 continue
             handover = await _release_moved_row(db, old, st, user=user, audits=new_audits)
+            _leave_mirror_values(st, record)
             if handover is not None:
                 handovers.append(handover)
         else:
@@ -1125,6 +1134,32 @@ def _is_gateway(subnet: Subnet, address: str) -> bool:
     return subnet.gateway is not None and norm_ip(str(subnet.gateway)) == norm_ip(address)
 
 
+def _was_mirrored(record: dict[str, Any]) -> bool:
+    """Was ``record`` taken from a row a sync wrote? The takeover locks only a
+    mirrored row nothing had locked; one a person had locked before has a
+    mirror's status."""
+    return bool(record.get(_LOCKED_AT_KEY)) or record.get("status") in MIRROR_STATUSES
+
+
+def _leave_mirror_values(st: DHCPStaticAssignment, record: dict[str, Any] | None) -> None:
+    """Keep what a sync wrote on the address a reservation left out of what moves
+    with it (#6909): the mirrored description, unless a person has changed it,
+    and the mirror's own custom fields."""
+    snapshot = dict(st.ipam_metadata_snapshot or {})
+    if (
+        record is not None
+        and _was_mirrored(record)
+        and not record.get(_NOT_RECORDED_KEY)
+        and snapshot.get("description") == record.get(_MIRROR_DESCRIPTION_KEY)
+    ):
+        snapshot.pop("description", None)
+    held = snapshot.get("custom_fields") or {}
+    mirrored = {k for keys in MIRROR_CUSTOM_FIELDS.values() if keys[0] in held for k in keys}
+    if mirrored:
+        snapshot["custom_fields"] = {k: v for k, v in held.items() if k not in mirrored}
+    st.ipam_metadata_snapshot = snapshot or None
+
+
 def _state_to_give_back(
     st: DHCPStaticAssignment | None,
     row: IPAddress,
@@ -1149,13 +1184,7 @@ def _state_to_give_back(
     # #6870 — a mirrored row whose source went while it was reserved has nothing
     # to go back to: the sync would have deleted it. Text somebody typed on it
     # meanwhile stays, the host that is gone does not come back with it (#6908).
-    # The takeover locks only a row that nobody else had; one a person had
-    # locked before has a mirror's status to show that its host has gone.
-    if (
-        before is not None
-        and owning_integration(row) is None
-        and (before.get(_LOCKED_AT_KEY) or before.get("status") in MIRROR_STATUSES)
-    ):
+    if before is not None and owning_integration(row) is None and _was_mirrored(before):
         before = None
     if before is not None and before.get(_NOT_RECORDED_KEY):
         before = None

@@ -316,6 +316,7 @@ celery_app = SpatiumCelery(
         "app.tasks.tls_certs",
         "app.tasks.dnsbl_sweep",
         "app.tasks.schema_check",
+        "app.tasks.secrets_health",
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
         "app.tasks.agent_bundles",
@@ -415,6 +416,7 @@ celery_app.conf.update(
         "app.tasks.acme.*": {"queue": "default"},
         "app.tasks.tls_certs.*": {"queue": "default"},
         "app.tasks.schema_check.*": {"queue": "default"},
+        "app.tasks.secrets_health.*": {"queue": "default"},
         "app.tasks.wol_scheduler.*": {"queue": "default"},
         "app.tasks.wol_calendar.*": {"queue": "default"},
         # #1200 — these five had no route, and ``task_default_queue`` is
@@ -438,6 +440,12 @@ celery_app.conf.update(
         "app.tasks.dhcp_agent_bundles.*": {"queue": "bundles"},
     },
     beat_schedule={
+        # #7259 — every 10 min, find stored secrets this install's keys no
+        # longer open, for the console warning.
+        "stored-secrets-check": {
+            "task": "app.tasks.secrets_health.check_stored_secrets",
+            "schedule": schedule(run_every=600.0),
+        },
         # #1111 — every 30 s, enqueue a render for any enabled agent-based
         # DNS server whose newest stored bundle is behind its dirty
         # sequence (or absent). The mutating transaction already enqueued

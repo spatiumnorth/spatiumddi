@@ -11,12 +11,16 @@ and what was written to Redis in that minute was gone.
 A master with that password and one without any both take ``AUTH default <password>``. A copy sends
 it when its ``redis.conf`` has ``masteruser`` too.
 
+#7123: another password restarts Redis and everybody who logs in there. They read it when they
+start. The chart changed the Secret alone, so nothing restarted, and the old password stayed in use.
+
 HOW TO RUN (from the repo root):
     python3 -m pytest appliance/tests/test_chart_redis_password.py -v
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import socket
@@ -123,3 +127,61 @@ def test_with_two_real_servers(tmp_path):
         for server in running.values():
             server.terminate()
             server.wait(20)
+
+
+# #7123
+CHECKSUM = "checksum/redis-password"
+KEY = "k" * 64
+READERS = {"redis", "api", "worker", "beat"}
+
+
+def _annotations(password: str = PASSWORD, *sets: str, kind: str = "sentinel",
+                 key: str = KEY) -> dict[str, dict[str, str]]:
+    """The annotations of every pod template, by component."""
+    values = [f"redis.kind={kind}", "redis.auth.enabled=true", f"redis.auth.password={password}",
+              f"auth.secretKey={key}", *sets]
+    out = subprocess.run(["helm", "template", "rel", str(CHART),
+                          *(arg for value in values for arg in ("--set", value))],
+                         capture_output=True, text=True, check=True).stdout
+    return {d["metadata"]["labels"]["app.kubernetes.io/component"]:
+            d["spec"]["template"]["metadata"].get("annotations") or {}
+            for d in yaml.safe_load_all(out) if d and d["kind"] in ("Deployment", "StatefulSet")}
+
+
+@needs_helm
+@pytest.mark.parametrize("kind", ["sentinel", "standalone"])
+def test_another_password_restarts_redis_and_all_who_log_in_there(kind):
+    before, same, after = (_annotations(p, kind=kind) for p in ("one", "one", "two"))
+    assert before == same and READERS < set(before)
+    assert {name for name in before if before[name] != after[name]} == READERS
+
+
+@needs_helm
+def test_a_short_password_cannot_be_guessed_from_the_hash():
+    """Whoever may list pods sees it, so the install's secret key is hashed with the password."""
+    (one,), (other,) = ({a[CHECKSUM] for name, a in _annotations(key=key).items()
+                         if name in READERS} for key in (KEY, "j" * 64))
+    assert one != other
+    assert hashlib.sha256(PASSWORD.encode()).hexdigest() not in (one, other)
+
+
+@needs_helm
+@pytest.mark.parametrize("password,sets,key", [
+    ("", (), KEY),
+    (PASSWORD, ("redis.auth.enabled=false",), KEY),
+    (PASSWORD, ("redis.auth.existingSecret=mine",), KEY),
+    (PASSWORD, (), ""),
+    (PASSWORD, (), "tooshort"),
+    (PASSWORD, ("auth.existingSecret=mine",), KEY),
+], ids=["generated", "no-password", "own-secret", "no-key", "short-key", "key-not-in-use"])
+def test_no_hash_is_shown_that_can_be_guessed_or_is_of_something_else(password, sets, key):
+    """A render without a cluster cannot look a secret key up (``helm template``)."""
+    assert not any(CHECKSUM in a for a in _annotations(password, *sets, key=key).values())
+
+
+@needs_helm
+def test_an_operators_annotations_stay():
+    found = _annotations(PASSWORD, *(f"{name}.podAnnotations.mine=x" for name in
+                                     ("api", "worker", "beat")))
+    for name in ("api", "worker", "beat"):
+        assert found[name]["mine"] == "x" and CHECKSUM in found[name]

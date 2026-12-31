@@ -150,7 +150,7 @@ AXFR_TSIG_DRIVERS: frozenset[str] = frozenset({"bind9", "technitium"})
 # default", and Cloudflare reads 1 as "automatic". Sources (checked
 # 2026-10-28): Cloudflare 60-86400, 30 on Enterprise (the gate uses 30 so an
 # Enterprise account is not refused — below 60 on another plan the provider
-# still refuses); Azure 1-2147483647; DigitalOcean 30 minimum; Hetzner 60
+# still refuses; DNS pools say so, #7074, ``services/dns/pool_publish``); Azure 1-2147483647; DigitalOcean 30 minimum; Hetzner 60
 # minimum. Linode also ROUNDS any value outside its fixed set (300, 3600, ...)
 # to the nearest one, which this range does not express.
 PROVIDER_TTL_RANGES: dict[str, tuple[int, int | None]] = {
@@ -163,8 +163,11 @@ PROVIDER_TTL_RANGES: dict[str, tuple[int, int | None]] = {
 }
 
 
-def ttl_refusal(driver_name: str, ttl: int | None) -> str | None:
-    """Why ``driver_name`` cannot publish ``ttl`` exactly, or None if it can."""
+def ttl_refusal(driver_name: str, ttl: int | None, *, can_be_empty: bool = True) -> str | None:
+    """Why ``driver_name`` cannot publish ``ttl`` exactly, or None if it can.
+
+    ``can_be_empty`` is False where the TTL cannot be left out (a DNS pool).
+    """
     if ttl is None:
         return None
     bounds = PROVIDER_TTL_RANGES.get(driver_name)
@@ -174,10 +177,12 @@ def ttl_refusal(driver_name: str, ttl: int | None) -> str | None:
     if ttl >= lo and (hi is None or ttl <= hi):
         return None
     span = f"{lo}-{hi}" if hi is not None else f"{lo} or more"
-    return (
-        f"TTL {ttl} cannot be published on {driver_name}: it accepts {span} seconds. "
+    remedy = (
         "Choose a TTL in that range, or leave the TTL empty to use the provider's default."
+        if can_be_empty
+        else "Choose a TTL in that range."
     )
+    return f"TTL {ttl} cannot be published on {driver_name}: it accepts {span} seconds. {remedy}"
 
 
 def is_agentless(driver_name: str) -> bool:

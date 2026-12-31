@@ -1414,6 +1414,14 @@ when it is back later than that. Only a pod that is back 25 to 55 seconds after 
 loss, so shortly before the next vote, waits for that in `Init`, for 30 seconds at
 the most, and follows the new master.
 
+**A sentinel that stood still (#7153).** When a sentinel stands still for more than
+two seconds, on a busy machine for instance, it only watches for the next 30, and the
+others cannot choose without it. When the 30 seconds are over, they do, if they have
+not found the pod of the old master again by then. That can take them 20 seconds after
+its start. So a pod that would start as the master with less time left than that waits
+in `Init` until 5 seconds after the end, for 25 seconds at the most, and follows the
+new master.
+
 **Hard-power-loss hardening (#590).** Redis here is cache + Celery
 broker; Postgres is the store of record. Three changes make a single
 node's abrupt power loss survivable:

@@ -362,6 +362,37 @@ session alone doesn't prove and an SSO account has no local password.
   password-less external-auth users supply just the current TOTP code).
   The action lands in the audit log (`action="mfa.disabled"`) and the
   user can re-enrol from scratch.
+- **Reset by a superadmin (#7260)**: for someone who lost their
+  authenticator and recovery codes. **Users** → the *Reset second factor*
+  button on an account with MFA on, or
+  `POST /users/{id}/reset-mfa` (`204`). It removes the authenticator
+  secret, the recovery codes, any unfinished enrolment and the MFA
+  wrong-code budget, ends the user's sessions as an admin password reset
+  does, and writes a `user.mfa_reset` audit row (no secrets). API tokens
+  keep working, and a sign-in lockout is cleared separately (*Clear
+  lockout*).
+  - Superadmin only, and always behind the caller's own step-up
+    (`stepup_password`, or `stepup_totp_code` for an account without a
+    password). A role that grants user management is not enough. An API
+    token needs write scope and the owner's step-up.
+  - Not for your own account (`400`): turn it off under Account, which
+    asks for a current code.
+  - Works for external accounts too (their authenticator is only used to
+    re-confirm), and for disabled ones, which stay disabled. An account
+    with nothing to remove answers `409` and writes no audit row.
+  - There is no platform setting that requires a second factor, so after a
+    reset a local user signs in with the password alone. What still needs
+    one (the step-up of an account without a password) asks for a new
+    enrolment, behind the usual step-up.
+  - The two-person approval module does not cover it (it covers deletes
+    and feature modules), and the Operator Copilot has no tool for it.
+  - If no superadmin can sign in, do it on the host: see
+    [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
+- **A stored factor that can no longer be decrypted** (the install's
+  encryption key changed) answers `409` at sign-in, disable and code
+  regeneration, naming the reset above, the host recipe and restoring the
+  previous key. It counts as no failed attempt. Recovery codes are under
+  the same key.
 - **Re-confirming sensitive reveals (#408)**: the secret-reveal
   endpoints (agent keys / SNMP community / appliance kubeconfig / pairing
   codes / block-sync and firewall-feed secrets) re-verify the operator right
@@ -621,7 +652,7 @@ Key config fields:
 | `port` | 636 (SSL) / 389 | |
 | `backup_hosts` | `[]` | List of `"host"` or `"host:port"` entries. Bracketed IPv6 (`[::1]:389`) allowed. |
 | `use_ssl` | `true` | `ldaps://` on port 636. |
-| `start_tls` | `false` | Upgrade a plain connection after bind. |
+| `start_tls` | `false` | Upgrade a plain connection to TLS before the bind; no password is sent unless that succeeds. Ignored with `use_ssl`. |
 | `bind_dn` | — | Service account DN. |
 | `user_base_dn` | — | Search base for user lookups. |
 | `user_filter` | `(&(objectClass=user)(sAMAccountName={username}))` | Must contain `{username}`. |
@@ -825,6 +856,15 @@ discovery fetch / metadata fetch; for RADIUS + TACACS+ it sends a stub
 Access-Request — a `Reject` for the bogus credentials still proves the
 server is reachable and the shared secret is correct (the MAC would not
 validate otherwise).
+
+A SAML provider with no IdP metadata URL is checked from the fields, and the
+answer names the ACS URL and entity ID that sign-in will use: built on the
+**External URL**, or on the address of the request when that is blank, as the
+SP metadata is. A provider that is not saved yet has no id, so no ACS URL is
+named for it, and an entity ID only when one was typed.
+
+The OIDC probe asks the discovery URL every time. Sign-in keeps the discovery
+document and signing keys for an hour, per provider and address.
 
 ## Provider priority
 

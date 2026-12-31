@@ -41,13 +41,20 @@ from __future__ import annotations
 
 from typing import Any
 
+from kombu.exceptions import OperationalError as BrokerOperationalError
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.exc import TimeoutError as SAPoolTimeoutError
 
 from app.core.db_transient import is_transient_db_error
 
-# The #1087 classes, answered 503 from any origin, as they have been since.
-DEPENDENCY_DOWN_CLASSES = (TimeoutError, ConnectionError, SAPoolTimeoutError)
+# The #1087 classes, answered 503 from any origin, as they have been since, and
+# what a route gets whose Celery task cannot be sent (#7150).
+DEPENDENCY_DOWN_CLASSES = (
+    TimeoutError,
+    ConnectionError,
+    SAPoolTimeoutError,
+    BrokerOperationalError,
+)
 
 _INVALIDATED_MARKER = "can't reconnect until invalid"
 

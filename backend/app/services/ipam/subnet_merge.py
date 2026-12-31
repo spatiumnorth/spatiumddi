@@ -26,6 +26,9 @@ Constraints (re-checked at commit):
    we 409 — V1 doesn't auto-pick a survivor.
 7. **No DHCP scope on a subnet that's also losing pools.** Out of
    scope — the constraint above (single survivor) catches this.
+8. **No DHCP overlap in a server group.** The merged CIDR may not overlap
+   another active scope of the surviving (active) scope's group, in any IP
+   space (#844, #7270).
 
 Side-effects on commit:
 
@@ -69,6 +72,7 @@ from app.models.dhcp import (
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
+from app.services.dhcp.scope_overlap import resize_overlap_refusals
 from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
@@ -348,6 +352,7 @@ async def preview_subnet_merge(
     sibling_subnet_ids: list[uuid.UUID],
     *,
     name_wake_schedules: bool = False,
+    current_user: Any | None = None,
 ) -> SubnetMergePreview:
     """Pure read; surfaces every reason commit would fail.
 
@@ -529,6 +534,15 @@ async def preview_subnet_merge(
             )
         )
 
+    # The surviving scope widens to the merged CIDR (#7270).
+    if merged is not None:
+        conflicts.extend(
+            MergeConflict(type="dhcp_scope_overlap", detail=d)
+            for d in await resize_overlap_refusals(
+                db, [s.id for s in sources], str(merged), user=current_user
+            )
+        )
+
     # A scope in the Trash on a source is not carried (the soft-delete
     # filter hides it above), so the source's delete would take it by the
     # FK cascade with its pools and reservations, past any Restore (#5131).
@@ -622,7 +636,7 @@ async def commit_subnet_merge(
             status_code=423,
         )
 
-    preview = await preview_subnet_merge(db, target, sibling_subnet_ids)
+    preview = await preview_subnet_merge(db, target, sibling_subnet_ids, current_user=current_user)
     if preview.conflicts or preview.merged_cidr is None:
         msg = "Merge blocked"
         if preview.conflicts:

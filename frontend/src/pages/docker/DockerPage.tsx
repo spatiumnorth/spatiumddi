@@ -791,7 +791,9 @@ function HostModal({
               <span>Include stopped containers</span>
               <p className="text-[11px] text-muted-foreground/70">
                 Requires Mirror container IPs. By default only Running
-                containers land in IPAM.
+                containers land in IPAM. A stopped container has an address to
+                show only if it was fixed by hand (<code>--ip</code> or{" "}
+                <code>ipv4_address</code>, likewise for IPv6).
               </p>
             </div>
           </label>

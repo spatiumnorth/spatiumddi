@@ -96,16 +96,16 @@ Per-host config (`DockerHost` rows):
 | `ipam_space_id` | Required |
 | `dns_group_id` | Optional |
 | `mirror_containers` | Default off |
-| `include_default_networks` | Default false — skip `bridge` / `host` / `none` / `docker_gwbridge` / `ingress` |
-| `include_stopped_containers` | Default false |
+| `include_default_networks` | Default false — skip `bridge` / `host` / `none` / `docker_gwbridge` / `ingress`, and the container addresses on them |
+| `include_stopped_containers` | Default false. A stopped container is mirrored only at an address fixed by hand (`IPAMConfig`); the engine names no other |
 
-Swarm overlay networks are **always skipped** regardless of the toggle — they're cluster-wide and mirroring them from every node would duplicate rows.
+Swarm overlay networks are **always skipped** regardless of the toggle — they're cluster-wide and mirroring them from every node would duplicate rows. Container addresses on them are skipped too.
 
 ### Mirror semantics
 
 - **Networks** with a CIDR → `Subnet` (nested under the enclosing block, or the auto-created RFC 1918 supernet if none exists).
 - **Network gateway** → one `reserved`-status `IPAddress` per subnet, so the subnet looks like a normal LAN.
-- **Containers** (opt-in) → `IPAddress` per `(container × connected network)` with `status="docker-container"`. Hostname comes from either:
+- **Containers** (opt-in) → `IPAddress` per `(container × mirrored network × address)`, IPv4 and IPv6, with `status="docker-container"`. Hostname comes from either:
   - `com.docker.compose.project` + `com.docker.compose.service` labels → `<project>.<service>`, or
   - Container name (when Compose labels are absent).
 

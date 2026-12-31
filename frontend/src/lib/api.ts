@@ -2887,6 +2887,8 @@ export interface AppUser {
   /** #1355 — the flag OR a wildcard role; resetting such an account's
    *  password needs the caller's step-up. */
   is_effective_superadmin?: boolean;
+  /** Whether the account has an authenticator on (#7260). */
+  totp_enabled?: boolean;
   /** Live API tokens the account holds (#1359); absent when unknown. */
   api_token_count?: number | null;
 }
@@ -2951,6 +2953,10 @@ export const usersApi = {
     api
       .post<ApiTokenOutcome>(`/users/${id}/revoke-api-tokens`)
       .then((r) => r.data),
+  /** Remove another user's second factor and end their sessions (#7260).
+   *  Superadmin, with the caller's own step-up. */
+  resetMfa: (id: string, stepUp: StepUp) =>
+    api.post(`/users/${id}/reset-mfa`, stepUp),
   /** Clear lockout state on a user account (issue #71). */
   unlock: (id: string) => api.post(`/users/${id}/unlock`),
   /** Link an external account to its provider (#1235). Clears the stored
@@ -4093,7 +4099,35 @@ export interface InternalErrorStats {
   noisy_unacked: number;
 }
 
+/** A stored value this install's key no longer opens (#7259). Never the
+ * value itself. */
+export interface UnreadableSecret {
+  kind: string;
+  /** Empty for the one-of-a-kind rows (the appliance CA, platform settings). */
+  name: string;
+  field: string;
+  remedy: string;
+  appliance_ca: boolean;
+}
+
+export interface SecretsHealth {
+  /** ``failed``: the check did not run, so nothing is known. */
+  state: "ok" | "affected" | "failed";
+  checked_at: string | null;
+  affected: number;
+  items: UnreadableSecret[];
+  appliance_ca: boolean;
+  /** ``table.column`` with more rows than were checked. */
+  truncated: string[];
+}
+
 export const diagnosticsApi = {
+  secretsHealth: () =>
+    api.get<SecretsHealth>("/diagnostics/secrets-health").then((r) => r.data),
+  checkSecretsHealth: () =>
+    api
+      .post<SecretsHealth>("/diagnostics/secrets-health/check")
+      .then((r) => r.data),
   list: (params?: {
     service?: string;
     acknowledged?: "yes" | "no";
@@ -6223,6 +6257,9 @@ export interface DNSPoolMember {
    *  address on an A pool, or IPv4 on AAAA): a row saved before #5333. It is
    *  never served; fix the address or remove the member. */
   family_mismatch?: boolean;
+  /** The DNS provider did not take this address, so it is not served whatever
+   *  its check says: "<server>: <the provider's words>" (#7074). */
+  publish_error?: string | null;
   consecutive_failures: number;
   consecutive_successes: number;
   created_at: string;
@@ -6260,6 +6297,8 @@ export interface DNSPool {
   next_check_at: string | null;
   last_checked_at: string | null;
   members: DNSPoolMember[];
+  /** A server of the group refuses, or may refuse, the pool's TTL (#7074). */
+  ttl_warning?: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -6285,6 +6324,7 @@ export interface DNSPoolListEntry {
   healthy_count: number;
   enabled_count: number;
   live_count: number;
+  ttl_warning?: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -8845,7 +8885,7 @@ export interface DHCPImportedScope {
   options: Record<string, unknown>;
   pools: DHCPImportedPool[];
   reservations: DHCPImportedReservation[];
-  ddns_enabled: boolean;
+  ddns_enabled: boolean | null;
   ddns_hostname_policy: string;
   v6_address_mode: string;
   skipped_options: Record<string, unknown>;

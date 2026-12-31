@@ -6659,11 +6659,12 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
     groups = await _block_target_groups(db, args)
     if not groups:
         return PreviewResult(ok=False, detail="No DHCP server groups to block in")
+    # Per address: an HA pair reports each lease once per member (#6889).
     active = (
         await db.execute(
-            select(func.count())
-            .select_from(DHCPLease)
-            .where(DHCPLease.mac_address == args.mac_address, DHCPLease.state == "active")
+            select(func.count(func.distinct(DHCPLease.ip_address))).where(
+                DHCPLease.mac_address == args.mac_address, DHCPLease.state == "active"
+            )
         )
     ).scalar_one()
     warn = f" Note: {active} active lease(s) currently held by this MAC." if active else ""

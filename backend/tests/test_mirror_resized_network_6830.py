@@ -597,6 +597,36 @@ async def test_partial_cloud_pull_makes_no_subnet_over_one_it_cannot_retire(
 
 
 @pytest.mark.asyncio
+async def test_unifi_resize_over_another_spaces_scope_is_left_alone(
+    db_session: AsyncSession,
+) -> None:
+    """#7270: the grown range would take the server group's other scope off the
+    server, so the sync keeps the subnet and says why."""
+    db = db_session
+    m = await Unifi.make(db)
+    await m.sync(db, SMALL, ["192.168.30.2"])
+    scope_id = await _scope(db, (await _subnets(db, m.space_id))["192.168.30.0/24"].id)
+    group_id = (await db.get(DHCPScope, scope_id)).group_id
+    other = IPSpace(name=f"other-{uuid.uuid4().hex[:6]}", description="")
+    db.add(other)
+    await db.flush()
+    block = IPBlock(space_id=other.id, network="192.168.0.0/16", name="b")
+    db.add(block)
+    await db.flush()
+    neighbour = Subnet(space_id=other.id, block_id=block.id, network="192.168.31.0/24", name="n")
+    db.add(neighbour)
+    await db.flush()
+    db.add(DHCPScope(group_id=group_id, subnet_id=neighbour.id, name="theirs"))
+    await db.commit()
+
+    summary = await m.sync(db, LARGE, ["192.168.30.2", "192.168.31.7"])
+
+    assert list(await _subnets(db, m.space_id)) == ["192.168.30.0/24"]
+    [warning] = summary.warnings
+    assert "not resized" in warning and "192.168.31.0/24" in warning, warning
+
+
+@pytest.mark.asyncio
 async def test_a_resize_by_a_sync_wakes_the_dhcp_server(db_session: AsyncSession) -> None:
     """A sync runs in a worker, outside a request's wake collector."""
     db = db_session

@@ -497,11 +497,10 @@ async def preview_subnet_split(
     # FK is to scope, not subnet, and the scope rebinds), but operators
     # should know.
     if scope_rows:
+        # An HA pair reports each lease once per member (#6889).
         active_leases = (
             await db.scalar(
-                select(func.count())
-                .select_from(DHCPLease)
-                .where(
+                select(func.count(func.distinct(DHCPLease.ip_address))).where(
                     DHCPLease.scope_id.in_([s.id for s in scope_rows]),
                     DHCPLease.state == "active",
                 )
