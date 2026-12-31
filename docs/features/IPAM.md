@@ -2184,6 +2184,9 @@ POST requires ``write`` on subnet / ip_block):
   parent. A silent recursive resize is how a network tree gets a hole
   punched through it.
 - No overlap with siblings or cousins anywhere in the same ``IPSpace``.
+- Subnet resize and merge: the new range may not overlap another active DHCP
+  scope in a server group the subnet's active scope is in, in any IP space
+  (see DHCP.md section 16). Deactivate or delete one of the two scopes first.
 - Block resize: every descendant block + subnet must still fit inside
   the new CIDR. Mathematically redundant given rule 2 but re-checked.
 - ``space_id`` is invariant — resize never moves a resource across spaces.
