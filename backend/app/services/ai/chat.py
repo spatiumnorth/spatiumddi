@@ -64,6 +64,7 @@ from app.services.ai.tools import (
     ToolPermissionDenied,
     effective_tool_names,
     is_rate_limit_refusal,
+    with_limit_note,
 )
 
 logger = structlog.get_logger(__name__)
@@ -1179,8 +1180,11 @@ class ChatOrchestrator:
                         user=self.user,
                         effective=enabled_tools,
                     )
-                    result_text = json.dumps(result, default=str)
                     is_error = is_rate_limit_refusal(result)
+                    note = REGISTRY.limit_note(tc.name, raw_args, result)
+                    if note is not None:
+                        result = with_limit_note(result, note)
+                    result_text = json.dumps(result, default=str)
                 except ToolNotFound:
                     # Smaller open-weight models (gemma, llama-3-8b, etc.)
                     # sometimes hallucinate a generic-sounding name like

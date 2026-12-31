@@ -49,6 +49,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 ## MCP integration
 
 - **MCP HTTP endpoint** at `/api/v1/ai/mcp` exposes the full read-only tool set so external MCP clients (Claude Desktop, Cursor, Cline, Continue.dev) can drop SpatiumDDI in as a tool source — no Copilot UI required
+- **The answer of a tool** — its first text part is the tool's result as JSON. A list that stops at its limit has a second text part that says so (see [Reliability + safety](#reliability--safety))
 
 ## Chat surface
 
@@ -66,6 +67,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 - **Tool-not-found auto-correction** — when the model hallucinates a tool name, the error response includes the full list of real tool names + a hint, so the next iteration self-corrects rather than giving up
 - **Long chats** — the model is sent the newest 40 messages of a chat, from the beginning of the question that the oldest of them belongs to. A tool call and its result are never cut apart; what was said before is not sent
 - **Stop in the middle** — after Stop, a closed tab or a lost connection the chat goes on with the next question. The tool results that were there are kept, and the model is told of each call that has none
+- **Lists that stop at their limit** — when a tool gives as many rows as its limit allows, its answer says that there may be more, and to ask with a higher limit or a narrower filter: in the chat as `limit_note` before the rows, over MCP as a second text part. A tool that gives the whole number itself (`total`, `capped`, `truncated`) or a "top N" has no such note
 - **Scope rules in the system prompt** — Copilot is explicitly *not* a general-purpose coding assistant; refuses code-generation requests outside narrow platform-config contexts
 - **Audit everything** — every tool call, every Apply, every chat turn writes through to the append-only audit log
 

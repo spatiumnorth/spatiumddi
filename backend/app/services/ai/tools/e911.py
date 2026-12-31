@@ -460,6 +460,7 @@ async def find_e911_resolutions(
     category="network",
     module=_MODULE,
     default_enabled=False,
+    tells_when_cut=True,  # a count, no rows
 )
 async def count_e911_resolutions(
     db: AsyncSession, user: User, args: FindE911ResolutionsArgs

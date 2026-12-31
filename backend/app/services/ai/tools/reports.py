@@ -66,6 +66,7 @@ class FindTopSubnetsArgs(BaseModel):
     category=_CATEGORY,
     writes=False,
     default_enabled=True,
+    tells_when_cut=True,  # a ranking
 )
 async def find_top_subnets_by_utilization(
     db: AsyncSession, user: User, args: FindTopSubnetsArgs  # noqa: ARG001 — read-only
@@ -97,6 +98,7 @@ class FindTopOwnersArgs(BaseModel):
     category=_CATEGORY,
     writes=False,
     default_enabled=True,
+    tells_when_cut=True,  # a ranking
 )
 async def find_top_owners_by_ip_count(
     db: AsyncSession, user: User, args: FindTopOwnersArgs
@@ -141,6 +143,7 @@ class FindTopModifiedResourcesArgs(BaseModel):
     category=_CATEGORY,
     writes=False,
     default_enabled=True,
+    tells_when_cut=True,  # a ranking
 )
 async def find_top_modified_resources(
     db: AsyncSession, user: User, args: FindTopModifiedResourcesArgs  # noqa: ARG001 — read-only
@@ -171,6 +174,7 @@ class FindTopDNSClientsArgs(BaseModel):
     category=_CATEGORY,
     writes=False,
     default_enabled=True,
+    tells_when_cut=True,  # a ranking
 )
 async def find_top_dns_clients(
     db: AsyncSession, user: User, args: FindTopDNSClientsArgs  # noqa: ARG001 — read-only

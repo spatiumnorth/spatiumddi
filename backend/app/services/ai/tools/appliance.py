@@ -352,6 +352,7 @@ class FindApplianceStorageArgs(BaseModel):
     args_model=FindApplianceStorageArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_storage(
     db: AsyncSession, user: User, args: FindApplianceStorageArgs
@@ -454,6 +455,7 @@ class FindApplianceDiskHealthArgs(BaseModel):
     args_model=FindApplianceDiskHealthArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_disk_health(
     db: AsyncSession, user: User, args: FindApplianceDiskHealthArgs
@@ -544,6 +546,7 @@ class FindApplianceRemovableArgs(BaseModel):
     args_model=FindApplianceRemovableArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_removable(
     db: AsyncSession, user: User, args: FindApplianceRemovableArgs
@@ -645,6 +648,7 @@ class FindApplianceNetworkInterfacesArgs(BaseModel):
     args_model=FindApplianceNetworkInterfacesArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_network_interfaces(
     db: AsyncSession, user: User, args: FindApplianceNetworkInterfacesArgs
