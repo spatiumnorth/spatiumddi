@@ -1554,7 +1554,8 @@ async def _retract_zone_removed_mid_dispatch(
                 server=str(server.id),
                 driver=server.driver,
                 zone=name,
-                changed=changed is not False,
+                # Text means that the zone was left there (``ZoneLeft``).
+                changed=changed is not False and not isinstance(changed, str),
             )
     except Exception as exc:  # noqa: BLE001 — the dispatch itself already finished
         logger.warning(
