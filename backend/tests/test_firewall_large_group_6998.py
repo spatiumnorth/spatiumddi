@@ -9,11 +9,12 @@ of the firewall is mirrored, and its page says what is missing and why.
 from __future__ import annotations
 
 import hashlib
+import uuid
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,9 +22,14 @@ import app.models  # noqa: F401  every table
 from app.models.audit import AuditLog
 from app.models.base import Base
 from app.models.fortinet import FortinetFirewall
-from app.models.ipam import IPAddress, NATMapping
+from app.models.ipam import IPAddress, IPSpace, NATMapping, Subnet
 from app.models.panos import FirewallObject
 from app.services import firewall_mirror
+from app.services.audit_chain import _AUDIT_CHAIN_LOCK_KEY
+from app.services.fortinet import client as fortinet
+from app.services.fortinet import reconcile as fortinet_reconcile
+from app.services.fortinet.reconcile import reconcile_firewall
+from tests import test_fortinet_reconcile
 from tests.conftest import _test_engine, _TestSessionLocal
 from tests.firewall_mirror_helpers import Firewall, every_firewall, firewall
 
@@ -339,3 +345,56 @@ def test_no_index_is_on_a_text_without_a_limit() -> None:
         if isinstance(column.type, sa.String) and column.type.length is None
     ]
     assert found == []
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["nothing refused", "one refused"])
+@pytest.mark.asyncio
+async def test_the_audit_rows_of_a_sync_wait_for_its_commit(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, refused: bool
+) -> None:
+    """The mirror puts off the audit row about an address it had to keep, and
+    the Integrations dashboard reads it. The end of a savepoint is no commit: a
+    row written then has the lock of the audit log before the subnets and the
+    zones are written (#3389), and it goes when an entry is refused."""
+    space = IPSpace(name=f"fw-{uuid.uuid4().hex[:8]}", description="")
+    db_session.add(space)
+    await db_session.flush()
+    target = await test_fortinet_reconcile._make_fw(
+        db_session, space, mirror_interfaces=True, mirror_dhcp_leases=True
+    )
+    await db_session.commit()
+    objects = [fortinet._FortiAddressObject("web", "host", "10.40.1.10/32", "", [])]
+    if refused:
+        objects.append(fortinet._FortiAddressObject("n" * 300, "fqdn", "a.example", "", []))
+
+    async def sync(network: str, objects: list[Any]) -> Any:
+        lan = fortinet._FortiInterface("lan", network, "10.40.1.1", "")
+        told = test_fortinet_reconcile._FakeClient(objects=objects, interfaces=[lan])
+        with test_fortinet_reconcile._patch(told):
+            return await reconcile_firewall(db_session, target)
+
+    assert (await sync("10.40.1.0/24", [])).ok
+    subnet_id = await db_session.scalar(select(Subnet.id).filter_by(space_id=space.id))
+    db_session.add(IPAddress(subnet_id=subnet_id, address="10.40.1.200", status="allocated"))
+    await db_session.commit()
+
+    write_subnets = fortinet_reconcile.apply_subnets
+    free: list[bool] = []
+
+    async def note(*args: Any, **kwargs: Any) -> None:
+        async with _TestSessionLocal() as other:
+            asked = text("SELECT pg_try_advisory_xact_lock(:key)")
+            free.append(bool(await other.scalar(asked, {"key": _AUDIT_CHAIN_LOCK_KEY})))
+        await write_subnets(*args, **kwargs)
+
+    monkeypatch.setattr(fortinet_reconcile, "apply_subnets", note)
+    summary = await sync("10.40.1.0/25", objects)
+
+    assert summary.ok and len(summary.left_out) == refused
+    assert free == [True]
+    entries = await db_session.scalars(
+        select(AuditLog).filter_by(
+            action="integration.release_outside_space", resource_id=str(target.id)
+        )
+    )
+    assert len(entries.all()) == 1
