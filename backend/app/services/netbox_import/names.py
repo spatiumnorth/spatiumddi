@@ -333,6 +333,23 @@ def listed(items: list[str]) -> str:
 # ── The commit's check ──────────────────────────────────────────────────── #
 
 
+class PlanOutOfDate(ValueError):
+    """One name of the plan would make one VRF, or one IP space, of two."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"This plan is out of date: {name!r} is also the name of another VRF or of its IP "
+            "space, and the two would become one. Preview the import again."
+        )
+
+
+def is_another(vrf: ImportedVRF, here: VRF, *, source: str) -> bool:
+    """Whether ``here`` is certainly not ``vrf``, whatever its name is."""
+    source_id = (here.custom_fields or {}).get(f"{source}_id")
+    row = VRFRow(here.id, here.name, here.route_distinguisher, source_id)
+    return _same_vrf(vrf, row) is False
+
+
 async def check_names(
     db: AsyncSession, plan: ImportPreview, *, space_strategy: str
 ) -> dict[str, uuid.UUID]:
@@ -344,10 +361,7 @@ async def check_names(
     """
     names = await VRFNames.here(db, plan.vrfs, source=plan.source)
     if taken := await _name_taken_twice(db, names, plan, space_strategy):
-        raise ValueError(
-            f"This plan is out of date: {taken!r} is also the name of another VRF or of its IP "
-            "space, and the two would become one. Preview the import again."
-        )
+        raise PlanOutOfDate(taken)
     return {n.vrf.name: n.row.id for n in names.all if n.row}
 
 

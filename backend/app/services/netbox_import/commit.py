@@ -61,6 +61,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import sanitize_hostname
@@ -86,9 +87,10 @@ from .canonical import (
     ImportedBlock,
     ImportedCustomField,
     ImportedSubnet,
+    ImportedVRF,
     ImportPreview,
 )
-from .names import check_names
+from .names import PlanOutOfDate, check_names, is_another
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -932,6 +934,22 @@ async def _commit_site(
     return CommitEntityResult(kind="site", key=key, action_taken="created", entity_id=str(row.id))
 
 
+async def _vrf_here(
+    db: AsyncSession, imported: ImportedVRF, here: uuid.UUID | None = None
+) -> VRF | None:
+    """The VRF that ``imported`` is already: ``here``, or one made since the check.
+
+    Another import may be running beside this one, and take the name for a VRF
+    of its own.
+    """
+    if here and (row := await db.get(VRF, here)):
+        return row
+    row = await _find_vrf(db, imported.name, imported.rd)
+    if row is not None and is_another(imported, row, source=_src()):
+        raise PlanOutOfDate(imported.name)
+    return row
+
+
 async def _commit_vrf(
     db: AsyncSession,
     imported: Any,
@@ -944,9 +962,7 @@ async def _commit_vrf(
 ) -> tuple[CommitEntityResult, uuid.UUID | None]:
     """``here`` is the VRF that the check found it to be (it may have another name)."""
     key = _vrf_key(imported.name, imported.rd)
-    existing = await db.get(VRF, here) if here else None
-    if existing is None:
-        existing = await _find_vrf(db, imported.name, imported.rd)
+    existing = await _vrf_here(db, imported, here)
     if existing is not None:
         if action == "skip":
             return (
@@ -991,8 +1007,16 @@ async def _commit_vrf(
         import_source=_src(),
         imported_at=now,
     )
-    db.add(row)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(row)
+    except IntegrityError:
+        # The other import was quicker by a moment, so look again.
+        if await _vrf_here(db, imported) is None:
+            raise
+        return await _commit_vrf(
+            db, imported, action=action, actor=actor, now=now, customer_id=customer_id, here=None
+        )
     _audit(
         db,
         actor=actor,
@@ -1018,10 +1042,13 @@ async def _commit_space(
     now: datetime,
     vrf_id: uuid.UUID | None,
     customer_id: uuid.UUID | None,
+    of_one_vrf: bool,
 ) -> tuple[CommitEntityResult, uuid.UUID]:
     key = _space_key(imported.name)
     existing = await find_space_by_name(db, imported.name)
     if existing is not None:
+        if of_one_vrf and vrf_id and existing.vrf_id not in (None, vrf_id):
+            raise PlanOutOfDate(imported.name)
         # Reuse an existing space — never trample it. Link the VRF /
         # customer only if the existing row has none, and only stamp
         # provenance if the operator chose overwrite.
@@ -1825,6 +1852,7 @@ async def _commit_import(
 
     # ── 3. VRFs ───────────────────────────────────────────────────────
     vrf_name_to_id: dict[str, uuid.UUID] = {}
+    names_taken: set[str] = set()  # by another import, since the check above
     for v in preview.vrfs:
         key = _vrf_key(v.name, v.rd)
         cust_id = customer_name_to_id.get(v.customer_name) if v.customer_name else None
@@ -1842,6 +1870,8 @@ async def _commit_import(
                 if vid is not None:
                     vrf_name_to_id[v.name] = vid
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, PlanOutOfDate):
+                names_taken.add(v.name)
             res = CommitEntityResult(kind="vrf", key=key, action_taken="failed", error=str(exc))
         result.entities.append(res)
 
@@ -1852,7 +1882,10 @@ async def _commit_import(
             key = _space_key(sp.name)
             vrf_id = vrf_name_to_id.get(sp.vrf_name) if sp.vrf_name else None
             cust_id = customer_name_to_id.get(sp.customer_name) if sp.customer_name else None
+            of_one_vrf = space_strategy == "per_vrf"
             try:
+                if of_one_vrf and sp.vrf_name in names_taken:
+                    raise PlanOutOfDate(sp.name)
                 async with _entity_savepoint(db):
                     res, sid = await _commit_space(
                         db,
@@ -1862,6 +1895,7 @@ async def _commit_import(
                         now=now,
                         vrf_id=vrf_id,
                         customer_id=cust_id,
+                        of_one_vrf=of_one_vrf,
                     )
                     space_name_to_id[sp.name] = sid
             except Exception as exc:  # noqa: BLE001

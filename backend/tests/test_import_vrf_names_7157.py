@@ -24,6 +24,7 @@ from app.models.auth import User
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.vrf import VRF
 from app.services.ai.operations import get_operation
+from app.services.netbox_import import commit as importer
 from app.services.netbox_import.canonical import (
     ImportedAddress,
     ImportedSpace,
@@ -38,6 +39,7 @@ from app.services.phpipam_import import preview as ipam_preview
 from app.services.phpipam_import.preview import preview_phpipam_import
 from tests._netbox_server import TOKEN, URL, NetBoxServer
 from tests._tenancy_helpers import bearer
+from tests.conftest import _TestSessionLocal
 
 ACME, UMBRELLA = "65010:1", "65010:2"
 LAN = "10.232.0.0/24"
@@ -1041,6 +1043,107 @@ async def test_the_copilots_card_and_result_say_it_too(
         "And 10 more warnings.",
     ]
     assert done["warnings"] == said[:20]
+
+
+# ── Two commits side by side ───────────────────────────────────────────── #
+
+
+def _overtake(mp: pytest.MonkeyPatch, step: str, admin: User, plan: ImportPreview) -> None:
+    """Another session commits all of ``plan`` while the next commit is at ``step``."""
+    real = getattr(importer, step)
+
+    async def overtaken(*args: Any, **kw: Any) -> Any:
+        mp.setattr(importer, step, real)
+        done = await real(*args, **kw)
+        async with _TestSessionLocal() as other:
+            await _commit(other, admin, plan)
+        return done
+
+    mp.setattr(importer, step, overtaken)
+
+
+async def _late(db: AsyncSession, admin: User, plan: ImportPreview, *kinds: str) -> None:
+    """Commit ``plan`` after all. What would have joined the other import has failed."""
+    done = await commit_import(db, preview=plan, conflict_actions={}, actor=admin)
+    assert await _hosts(db) == {"MGMT": ACME_HOSTS}
+    failed = {e.kind: e.error or "" for e in done.entities if e.action_taken == "failed"}
+    assert set(failed) == {*kinds, "subnet", "ip_address"}
+    assert all("Preview the import again" in failed[kind] for kind in kinds), failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["_commit_customer", "_find_vrf"])
+@pytest.mark.parametrize("rds", [(ACME, UMBRELLA), (None, None)])
+async def test_two_tenants_committed_at_once_stay_two(
+    db_session: AsyncSession,
+    admin: User,
+    nb: NetBoxServer,
+    monkeypatch: pytest.MonkeyPatch,
+    rds: tuple[str | None, str | None],
+    step: str,
+) -> None:
+    """The names are checked at the start, and the other import takes one after that."""
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    vrfs = _two_customers(nb, rds=rds, tenants=tenants)
+    acme, umbrella = [await _preview(db_session, filters={"tenant_id": t["id"]}) for t in tenants]
+    _overtake(monkeypatch, step, admin, acme)
+
+    await _late(db_session, admin, umbrella, "vrf", "ip_space")
+
+    await _import(db_session, admin, filters={"tenant_id": tenants[1]["id"]})
+    second = f"MGMT ({rds[1] or 'NetBox id ' + str(vrfs[1]['id'])})"
+    assert await _hosts(db_session) == {"MGMT": ACME_HOSTS, second: UMBRELLA_HOSTS}
+
+
+@pytest.mark.asyncio
+async def test_an_ip_space_that_is_made_during_the_commit_is_not_shared(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both VRFs are here under other names, and both plans make the IP space MGMT."""
+    db_session.add_all(
+        VRF(name=name, route_distinguisher=rd)
+        for name, rd in (("acme", ACME), ("umbrella", UMBRELLA))
+    )
+    await db_session.commit()
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    acme, umbrella = [await _preview(db_session, filters={"tenant_id": t["id"]}) for t in tenants]
+    _overtake(monkeypatch, "_commit_customer", admin, acme)
+
+    await _late(db_session, admin, umbrella, "ip_space")
+
+    await _import(db_session, admin, filters={"tenant_id": tenants[1]["id"]})
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+
+
+@pytest.mark.asyncio
+async def test_one_plan_committed_twice_at_once_is_one_import(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_customers(nb)
+    plan = await _preview(db_session)
+    _overtake(monkeypatch, "_find_vrf", admin, plan)
+    assert (await _commit(db_session, admin, plan)).total_created == 0
+    assert await _hosts(db_session) == {
+        "MGMT": ACME_HOSTS,
+        f"MGMT ({UMBRELLA})": UMBRELLA_HOSTS,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_vrf_that_fails_for_another_reason_keeps_its_networks(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer
+) -> None:
+    vrf = nb.vrf("cust-a", "6" * 65)  # longer than an RD can be here
+    nb.prefix(LAN, vrf=vrf)
+    nb.address("10.232.0.10/24", "a10", vrf=vrf)
+    plan = await _preview(db_session)
+    done = await commit_import(db_session, preview=plan, conflict_actions={}, actor=admin)
+    assert [e.kind for e in done.entities if e.action_taken == "failed"] == ["vrf"]
+    assert await _hosts(db_session) == {"cust-a": ["a10"]}
 
 
 # ── phpIPAM: the same names, the same commit ───────────────────────────── #
