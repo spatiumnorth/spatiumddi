@@ -55,6 +55,7 @@ from app.db import task_connect_args
 from app.drivers.dns import AGENTLESS_DRIVERS
 from app.services.dns.agentless_held import ZONE_DELETE
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE
+from app.services.dns.record_ops import QUEUED_OP_STATES
 from app.services.dns.rrset import RRSET_OPS
 from app.services.dns.serial import SERIAL_MODULUS
 from app.services.dns.server_resync import RESYNC_EPOCH
@@ -73,6 +74,8 @@ def _sql_list(values: Collection[str]) -> str:
 
 
 _HAS_AGENT = f"driver NOT IN {_sql_list(AGENTLESS_DRIVERS)}"
+
+_QUEUED = f"state IN {_sql_list(QUEUED_OP_STATES)}"
 
 _TODAY = "to_char(now() AT TIME ZONE 'UTC', 'YYYYMMDD')::bigint * 100"
 
@@ -134,7 +137,7 @@ BEGIN
            AND z.group_id IN (SELECT group_id FROM public.dns_server WHERE driver = 'powerdns');
     CREATE TEMPORARY TABLE spatium_live_dns_op ON COMMIT DROP AS
         SELECT o.id FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
-         WHERE o.state IN ('pending', 'in_flight') AND NOT (s.{_HAS_AGENT});
+         WHERE o.{_QUEUED} AND NOT (s.{_HAS_AGENT});
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING '{_MARKER}-failed: %', SQLERRM;
 END
@@ -249,7 +252,7 @@ BEGIN
     END IF;
     CREATE TEMPORARY TABLE IF NOT EXISTS spatium_live_dns_op (id uuid) ON COMMIT DROP;
     DELETE FROM public.dns_record_op o USING public.dns_server s
-     WHERE s.id = o.server_id AND o.state IN ('pending', 'in_flight') AND o.op IN {dropped}
+     WHERE s.id = o.server_id AND o.{queued} AND o.op IN {dropped}
        AND (s.{has_agent}
             OR NOT EXISTS (SELECT 1 FROM pg_temp.spatium_live_dns_op l WHERE l.id = o.id));
     IF to_regclass('pg_temp.spatium_live_dns_rrset') IS NULL THEN
@@ -339,6 +342,7 @@ def _fill(block: str) -> str:
     for name, value in {
         "marker": _MARKER,
         "has_agent": _HAS_AGENT,
+        "queued": _QUEUED,
         "columns": ", ".join(f"('{c}', $e${e}$e$)" for c, e in _SERVER_COLUMNS.items()),
         "ahead": _ahead("l.serial", "r.serial"),
         "today": _TODAY,
