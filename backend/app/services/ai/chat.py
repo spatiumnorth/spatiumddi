@@ -667,10 +667,27 @@ _NO_RESULT = json.dumps(
 _NO_ANSWER = "(no answer)"
 
 
+def _yes_no_question(msgs: list[ChatMessage]) -> str:
+    """What the Copilot asked with ``ask_yes_no`` when that ended the turn
+    (#120), or nothing. The operator's next message is the answer to it."""
+    for m in reversed(msgs):
+        if m.role != "tool":
+            break
+        if m.name == "ask_yes_no":
+            try:
+                asked = json.loads(m.content)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(asked, dict) and asked.get("kind") == "yes_no_question":
+                return str(asked.get("question") or "").strip()
+    return ""
+
+
 def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
     """The stored messages as every vendor takes them (#7004): behind a
     message with tool calls comes one result for each call, before anything
-    else, and between two questions one answer that says something.
+    else, and between two questions one answer that says something. When the
+    turn ended with a yes or no question, that is the question.
 
     What is stored can differ. Stop, a lost connection or an error leaves
     calls without a result and questions without an answer. A model can answer
@@ -698,10 +715,10 @@ def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
         # here is a question, a result or an answer.
         last = out[-1].role if out else None
         if m.role == "user" and last in ("user", "tool"):
-            out.append(ChatMessage(role="assistant", content=_NO_ANSWER))
+            out.append(ChatMessage(role="assistant", content=_yes_no_question(out) or _NO_ANSWER))
         elif m.role == "assistant":
             if last == "assistant":  # the other tab's, which came in between
-                said = [t for t in (out.pop().content, m.content) if t.strip()]
+                said = [t for t in (out.pop().content, m.content) if t.strip() and t != _NO_ANSWER]
                 m = replace(m, content="\n\n".join(said))
             if not m.content.strip():  # Anthropic takes no blanks, nor beside a call
                 m = replace(m, content="" if m.tool_calls else _NO_ANSWER)
@@ -826,12 +843,15 @@ class ChatOrchestrator:
         # refuse the result of a tool without the call that asked for it,
         # so go back from the cut to the question it falls into (#7003).
         # On to the next one would leave nothing of a question that fills
-        # the cap by itself.
+        # the cap by itself. A "Yes" says nothing without what it answers,
+        # so that one goes along, but not a whole chain of them.
         if len(msgs) > MAX_HISTORY_MESSAGES:
             head = [m for m in msgs if m.role == "system"][:1]
-            start = len(msgs) - (MAX_HISTORY_MESSAGES - len(head))
-            while start > 0 and msgs[start].role != "user":
-                start -= 1
+            cut = len(msgs) - (MAX_HISTORY_MESSAGES - len(head))
+            questions = [n for n, m in enumerate(msgs[: cut + 1]) if m.role == "user"]
+            start = questions.pop() if questions else 0
+            if questions and _yes_no_question(msgs[: start - 1]):
+                start = questions.pop()
             msgs = head + [m for m in msgs[start:] if m.role != "system"]
         return msgs
 

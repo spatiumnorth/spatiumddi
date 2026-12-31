@@ -6,6 +6,7 @@ do, and refuses what they refuse.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -287,13 +288,13 @@ async def test_a_chat_goes_on_after_a_question_without_an_answer(
     assert (await _stored(chat))[: len(stored)] == stored
 
 
-def _calls(*ids: str, text: str = "") -> AIChatMessage:
-    asked = [{"id": i, "name": _TOOL, "arguments": "{}"} for i in ids]
+def _calls(*ids: str, text: str = "", tool: str = _TOOL) -> AIChatMessage:
+    asked = [{"id": i, "name": tool, "arguments": "{}"} for i in ids]
     return AIChatMessage(role="assistant", content=text, tool_calls=asked)
 
 
-def _result(call: str, text: str) -> AIChatMessage:
-    return AIChatMessage(role="tool", content=text, name=_TOOL, tool_call_id=call)
+def _result(call: str, text: str, tool: str = _TOOL) -> AIChatMessage:
+    return AIChatMessage(role="tool", content=text, name=tool, tool_call_id=call)
 
 
 def _says(role: str, text: str) -> AIChatMessage:
@@ -301,6 +302,7 @@ def _says(role: str, text: str) -> AIChatMessage:
 
 
 _NONE, _SILENCE = "no result", "(no answer)"
+_YES_NO, _SHALL_I = "ask_yes_no", "Shall I list the addresses that look unused?"
 
 
 @pytest.mark.parametrize(
@@ -392,6 +394,22 @@ _NONE, _SILENCE = "no result", "(no answer)"
             ["a", _SILENCE, "b", _SILENCE, "c"],
             id="questions-that-got-an-error",
         ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _says("user", "b"),
+                _says("assistant", ""),
+                _says("assistant", "B"),
+                _says("user", "c"),
+            ],
+            ["a", _SILENCE, "b", "B", "c"],
+            id="an-empty-answer-before-the-other-tabs",
+        ),
+        pytest.param(
+            lambda: [_says("user", "a"), _calls("1", tool=_YES_NO), _says("user", "b")],
+            ["a", "1", _NONE, _SILENCE, "b"],
+            id="stopped-before-the-yes-or-no-question",
+        ),
     ],
 )
 async def test_a_broken_chat_is_sent_in_order(
@@ -432,3 +450,62 @@ async def test_a_chat_in_order_is_sent_as_it_is_stored(
         (r.role, r.content, r.tool_call_id) for r in rows
     ]
     assert [len(m.tool_calls) for m in history[1:]] == [0, 2, 0, 0, 1, 0, 0]
+
+
+@pytest.mark.parametrize("beside", [[], [_TOOL]], ids=["alone", "beside-another-call"])
+async def test_the_model_reads_what_the_operator_says_yes_to(
+    chat: tuple[ChatOrchestrator, AIChatSession],
+    model: _Model,
+    monkeypatch: pytest.MonkeyPatch,
+    beside: list[str],
+) -> None:
+    """``ask_yes_no`` ends the turn, and the next message is the answer (#120)."""
+
+    async def asks(_request: ChatRequest) -> AsyncIterator[ChatChunk]:
+        yield ChatChunk(tool_call_delta=ToolCall("1", _YES_NO, json.dumps({"question": _SHALL_I})))
+        for n, name in enumerate(beside, 2):
+            yield ChatChunk(tool_call_delta=ToolCall(str(n), name, "{}"))
+        yield ChatChunk(finish_reason="tool_calls")
+
+    with monkeypatch.context() as once:
+        once.setattr(model, "chat", asks)
+        await _ask(chat, "clean up")
+    stored = await _stored(chat)
+    assert [role for role, _ in stored[1:]] == [
+        "user",
+        "assistant",
+        "tool",
+        *["tool"] * len(beside),
+    ]
+
+    model.calls = 0
+    assert await _ask(chat, "Yes") == "Answer to Yes"
+
+    assert [(m.role, m.content) for m in model.sent[-2:]] == [
+        ("assistant", _SHALL_I),
+        ("user", "Yes"),
+    ]
+    assert (await _stored(chat))[: len(stored)] == stored
+
+
+@pytest.mark.parametrize("before", [1, 2, 12])
+async def test_a_long_answer_to_a_yes_keeps_the_question(
+    chat: tuple[ChatOrchestrator, AIChatSession], before: int
+) -> None:
+    """The cut falls behind the last "Yes" of ``before``. That one is sent with
+    what it answers, and not the whole chain of them."""
+    rows = [_says("user", "clean up")]
+    for n in range(before):
+        asked = json.dumps({"kind": "yes_no_question", "question": f"Subnet {n}?"})
+        rows += [_calls("1", tool=_YES_NO), _result("1", asked, tool=_YES_NO)]
+        rows.append(_says("user", f"Yes to {n}"))
+    await _store(chat, [*rows, *_question("", rounds=5, calls=10)[1:]])
+    orchestrator, session = chat
+
+    history = await orchestrator._load_history(session)
+
+    assert _refusal(history) is None
+    spoken = [m.content for m in history[1:7] if m.role != "tool" and m.content]
+    last = before - 1
+    begin = "clean up" if last == 0 else f"Yes to {last - 1}"
+    assert spoken == [begin, f"Subnet {last}?", f"Yes to {last}"]
