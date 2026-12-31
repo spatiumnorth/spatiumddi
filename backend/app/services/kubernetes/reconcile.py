@@ -56,7 +56,11 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.kubernetes import KubernetesCluster
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
-from app.services.dns.record_ops import retract_address_dns
+from app.services.dns.mirror_record_ops import (
+    MirrorRecordChanges,
+    queue_mirror_record_changes,
+)
+from app.services.dns.record_ops import record_op_payload, retract_address_dns
 from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
@@ -792,8 +796,10 @@ async def _apply_records(
             continue
         desired_map[key] = d
 
+    changes = MirrorRecordChanges()
     for key, row in current.items():
         if key not in desired_map:
+            changes.delete(row)
             await db.delete(row)
             summary.records_deleted += 1
 
@@ -806,6 +812,7 @@ async def _apply_records(
         full_fqdn = d.fqdn.rstrip(".").lower() + "."
         if key in current:
             row = current[key]
+            old_zone_id, old = row.zone_id, record_op_payload(row)
             changed = False
             if row.zone_id != zone.id:
                 row.zone_id = zone.id
@@ -827,6 +834,17 @@ async def _apply_records(
                 changed = True
             if changed:
                 summary.records_updated += 1
+                new = record_op_payload(row)
+                if (old_zone_id, old["name"].lower(), old["type"]) != (
+                    zone.id,
+                    label.lower(),
+                    d.record_type,
+                ):
+                    # Another zone, name or type: the old one has to go.
+                    changes.deletes.append((old_zone_id, old))
+                    changes.creates.append(row)
+                elif new != old:
+                    changes.updates.append(row)
         else:
             # #1561: never insert beside a non-owned record at this
             # name (operator A, another cluster's record, a CNAME) —
@@ -846,19 +864,21 @@ async def _apply_records(
                     f"this cluster; skipping insert"
                 )
                 continue
-            db.add(
-                DNSRecord(
-                    zone_id=zone.id,
-                    name=label,
-                    fqdn=full_fqdn,
-                    record_type=d.record_type,
-                    value=d.value,
-                    ttl=d.ttl,
-                    auto_generated=True,
-                    kubernetes_cluster_id=cluster.id,
-                )
+            row = DNSRecord(
+                zone_id=zone.id,
+                name=label,
+                fqdn=full_fqdn,
+                record_type=d.record_type,
+                value=d.value,
+                ttl=d.ttl,
+                auto_generated=True,
+                kubernetes_cluster_id=cluster.id,
             )
+            db.add(row)
+            changes.creates.append(row)
             summary.records_created += 1
+
+    await queue_mirror_record_changes(db, changes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────
