@@ -113,7 +113,14 @@ from app.services.appliance.slot_image_target import (
     desired_slot_image_url,
     stamp_desired_slot_image,
 )
-from app.services.upgrades import chart_bump, lb_exclusion, preflight, redis_master, safety
+from app.services.upgrades import (
+    chart_bump,
+    lb_exclusion,
+    mutex,
+    preflight,
+    redis_master,
+    safety,
+)
 
 # The classifier moved to kubeapi_retry (#2767) so the plan path shares it.
 from app.services.upgrades.kubeapi_retry import (
@@ -122,6 +129,7 @@ from app.services.upgrades.kubeapi_retry import (
     _kubeapi_forbidden,
     _kubeapi_transient,
     read_with_retry,
+    request_deadline,
 )
 
 logger = structlog.get_logger(__name__)
@@ -216,6 +224,13 @@ _DB_MAX_OUTAGES_PER_STEP = 3
 KUBEAPI_RETRY_STEPS: frozenset[StepName] = frozenset({"cnpg_maintenance_on", "cordon", "uncordon"})
 KUBEAPI_RETRY_BUDGET_S = 300.0
 _KUBEAPI_RETRY_INTERVAL_S = 15.0
+
+# #7249 — giving a node back after a failed step is tried again as well: the API
+# server that was away when the step failed is often still away right after it. The
+# cordon and the maintenance window share this time. It is short because the run says
+# that it failed only after it. A try that has begun is finished, and nothing rests on
+# the exact end: each try looks first whether the Lease is still the run's.
+RELEASE_RETRY_BUDGET_S = 60.0
 
 
 @dataclass
@@ -425,6 +440,10 @@ async def _wait_control_plane_ready(
     an empty result means the selector or namespace is wrong; reporting it
     as "skipped" would turn the gate off without anyone noticing. Other
     kubeapi errors (5xx, unreachable) keep polling until ``timeout_s``.
+
+    #7249 — a 403 is final after ``FORBIDDEN_RETRIES`` more polls, counted over
+    the whole wait: an API server that has just started gives one for a moment
+    (#7149).
     """
     if not release:
         return True, {"control_plane_wait": "skipped: no release"}
@@ -433,6 +452,7 @@ async def _wait_control_plane_ready(
     selector = control_plane_selector(release)
     deadline = time.monotonic() + timeout_s
     last = "not read yet"
+    forbidden = 0
     while True:
         try:
             status, items = k8s.list_deployments(selector, namespace=namespace)
@@ -457,6 +477,9 @@ async def _wait_control_plane_ready(
             if not pending:
                 return True, {"control_plane_deployments": len(items)}
             last = "; ".join(pending)
+        elif status == 403 and forbidden < FORBIDDEN_RETRIES:
+            forbidden += 1
+            last = f"kubeapi status {status}"
         elif status in (401, 403, 404):
             logger.error(
                 "upgrade_control_plane_list_refused",
@@ -1545,6 +1568,41 @@ async def _step_uncordon(
 # ── Compensation: release the node after a failure ───────────────────
 
 
+async def _release_write(
+    what: str,
+    write: Callable[[], tuple[bool, str | None]],
+    *,
+    lease_holder: str | None,
+    landed: Callable[[], bool] | None = None,
+) -> str | None:
+    """One write of ``_step_release_node``, tried again after a passing answer by
+    the rule of the other steps (#7249). None once it is done, else why it is not.
+
+    Every try first makes sure that the run still holds the upgrade Lease: the step
+    that failed may have waited for longer than the Lease lives, and another drive
+    may have the node by now. A second try first asks ``landed`` whether the one
+    before got through and only its answer was lost."""
+    sent = False
+
+    def _try() -> tuple[int, None]:
+        nonlocal sent
+        if lease_holder is not None:
+            mutex.confirm_held(lease_holder)
+        if sent and landed is not None and landed():
+            return 200, None
+        sent = True
+        ok, error = write()
+        if not ok:
+            raise k8s.KubeapiUnavailableError(error or f"{what} failed")
+        return 200, None
+
+    try:
+        await read_with_retry(_try, what=what)
+    except (k8s.KubeapiUnavailableError, mutex.LeaseLostError) as exc:
+        return str(exc)
+    return None
+
+
 async def _step_release_node(
     node_name: str,
     cluster_name: str,
@@ -1552,6 +1610,7 @@ async def _step_release_node(
     *,
     clear_window: bool,
     uncordon_skip_reason: str | None = None,
+    lease_holder: str | None = None,
 ) -> StepResult:
     """Compensating step for #1542 — best-effort release of a node
     whose upgrade failed once this run had started holding it.
@@ -1570,37 +1629,57 @@ async def _step_release_node(
     the window already set), or the node was already unschedulable before
     the upgrade cordoned it, so uncordoning would undo an operator's
     cordon. The window clear still runs.
+
+    #7249 — both are tried again while the API server does not answer, for
+    ``RELEASE_RETRY_BUDGET_S`` together, and only while ``lease_holder``, the
+    drive of this run, holds the upgrade Lease (``_release_write``). No second
+    uncordon goes to a node that is schedulable again, so a cordon that somebody
+    sets after that stays.
     """
     step = StepResult(
         name="release_node",
         started_at=_now_iso(),
         detail={"node": node_name, "cluster": cluster_name},
     )
+    clear_window = clear_window and bool(cluster_name)
+
+    def _uncordoned() -> bool:
+        status, node = k8s.get_node(node_name)
+        if node is None:
+            raise k8s.KubeapiUnavailableError(f"kubeapi status {status}: read of node {node_name}")
+        return not (node.get("spec") or {}).get("unschedulable")
+
     done: dict[str, Any] = {}
-    if uncordon_skip_reason is not None:
-        done["uncordon_skipped"] = uncordon_skip_reason
-    else:
-        ok, err = k8s.uncordon_node(node_name)
-        if not ok:
-            # The window clear is not attempted after a failed uncordon, so
-            # a window this run set is still on as well (#1542).
-            stuck = ["cordon"] + (["maintenance_window"] if clear_window and cluster_name else [])
-            return step.finish(
-                False,
-                error=f"compensating uncordon failed: {err}",
-                uncordon_ok=False,
-                stuck=stuck,
+    with request_deadline(RELEASE_RETRY_BUDGET_S):
+        if uncordon_skip_reason is not None:
+            done["uncordon_skipped"] = uncordon_skip_reason
+        else:
+            err = await _release_write(
+                "uncordon",
+                lambda: k8s.uncordon_node(node_name),
+                lease_holder=lease_holder,
+                landed=_uncordoned,
             )
-        done["uncordon_ok"] = True
-    if not (clear_window and cluster_name):
-        return step.finish(True, maintenance_window_clear_skipped=True, **done)
-    ok, err = k8s.patch_cnpg_maintenance_window(
-        cluster_name,
-        in_progress=False,
-        reuse_pvc=True,
-        namespace=namespace,
-    )
-    if not ok:
+            if err is not None:
+                # The window clear is not attempted after a failed uncordon, so
+                # a window this run set is still on as well (#1542).
+                return step.finish(
+                    False,
+                    error=f"compensating uncordon failed: {err}",
+                    uncordon_ok=False,
+                    stuck=["cordon"] + (["maintenance_window"] if clear_window else []),
+                )
+            done["uncordon_ok"] = True
+        if not clear_window:
+            return step.finish(True, maintenance_window_clear_skipped=True, **done)
+        err = await _release_write(
+            "maintenance_window_clear",
+            lambda: k8s.patch_cnpg_maintenance_window(
+                cluster_name, in_progress=False, reuse_pvc=True, namespace=namespace
+            ),
+            lease_holder=lease_holder,
+        )
+    if err is not None:
         prefix = "uncordon ok, " if done.get("uncordon_ok") else ""
         return step.finish(
             False,
@@ -1725,7 +1804,8 @@ async def single_node_upgrade(
         start_step: skip-ahead-to. Useful for resume + tests.
         lease_holder: identity holding the upgrade lease for this run, so
             the per-node preflight does not count that lease as another
-            upgrade in flight.
+            upgrade in flight, and the release of a failed node stops once
+            the lease is no longer this run's (#7249).
         mirror_deployment: the slot-image mirror Deployment that serves an
             uploaded image; defaults to the default release's
             (``slot_image_mirror_deployment``).
@@ -1847,6 +1927,7 @@ async def single_node_upgrade(
                     cnpg_namespace,
                     clear_window=window_set,
                     uncordon_skip_reason=skip,
+                    lease_holder=lease_holder,
                 )
             except Exception as exc:  # noqa: BLE001 — never mask the real failure
                 # The compensation is best-effort: an exception here must
