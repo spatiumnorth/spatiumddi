@@ -520,33 +520,41 @@ async def test_a_machine_that_was_renamed_after_it_was_published(
     assert ("A", site.fqdn("app-one"), APP1) in await site.names(APP1)
 
 
+@pytest.mark.parametrize("ticked", ["A", "PTR"])
 @pytest.mark.asyncio
 async def test_a_machine_of_which_only_one_record_was_renamed(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, ticked: str
 ) -> None:
-    """Somebody ticked the name on the DNS page, and not the PTR."""
+    """Somebody ticked only the name on the DNS page, or only the PTR. That one
+    does not come back without the name it says."""
     site = await Site(client, db_session).open()
     await site.publish(APP1)
     site.pve.machines["app-one"] = site.pve.machines.pop("app-1")
     await site.sync()
     base = f"{API}/spaces/{site.node.ipam_space_id}/dns-sync"
     shown = (await client.get(f"{base}/preview", headers=site.headers)).json()["mismatched"]
-    (record,) = [m["record_id"] for m in shown if m["record_type"] == "A"]
+    (record,) = [m["record_id"] for m in shown if m["record_type"] == ticked]
     answer = await client.post(
         f"{base}/commit", headers=site.headers, json={"update_record_ids": [record]}
     )
     assert answer.status_code == 200 and answer.json()["updated"] == 1, answer.text
-    name = ("A", site.fqdn("app-one"), APP1)
-    pointer = ("PTR", "21.144.59.10.in-addr.arpa", site.fqdn("app-1"))
+    named, points = ("app-one", "app-1") if ticked == "A" else ("app-1", "app-one")
+    name = ("A", site.fqdn(named), APP1)
+    pointer = ("PTR", "21.144.59.10.in-addr.arpa", site.fqdn(points))
     assert await site.names(APP1) == {name, pointer}
 
     site.pve.stopped = {"app-one"}
-    assert (await site.sync())["names_withdrawn"] == [f"app-one ({APP1})"]
+    assert (await site.sync())["names_withdrawn"] == [f"{named} ({APP1})"]
     site.pve.stopped = set()
     await site.sync()
-    assert await site.names(APP1) == {name}
     (said,) = await site.entries("dns-sync")
-    assert said == {"published_again": [f"app-one ({APP1})"], "not_published": []}
+    if ticked == "A":
+        assert await site.names(APP1) == {name}
+        assert said == {"published_again": [f"app-one ({APP1})"], "not_published": []}
+    else:
+        assert await site.names(APP1) == set()
+        why = f"app-1 ({APP1}): its name in IPAM is app-one now"
+        assert said == {"published_again": [], "not_published": [why]}
 
 
 @pytest.mark.parametrize("who", ["another machine", "a new name", "a new card"])

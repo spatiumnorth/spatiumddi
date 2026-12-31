@@ -765,11 +765,13 @@ async def test_a_vpc_block_with_nothing_to_restore_is_made_again(
     db_session: AsyncSession, person: Person
 ) -> None:
     """Its subnet's network has a live subnet made by hand by then. One that can be
-    restored is in another IP space."""
+    restored went with a block of another IP space."""
     db = db_session
     source, other = await _cloud(db), await _unifi(db)
     await db.commit()
-    await person.deletes(await person.makes(other.space_id, NET))
+    elsewhere = await person.makes_block(other.space_id, VPC)
+    await person.makes(other.space_id, NET, elsewhere)
+    await person.deletes(elsewhere, "ip_block")
     await source.sync()
     await person.deletes((await _blocks(db, source.space_id))[VPC], "ip_block")
     by_hand = await person.makes(source.space_id, NET)
