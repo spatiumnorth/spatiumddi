@@ -177,6 +177,17 @@ async def test_the_answer_does_not_ask_for_the_file_to_be_removed(receiver: _Rec
     assert "remove it" not in answer["detail"]
 
 
+async def test_the_answer_says_that_a_rule_by_number_counts_the_file(
+    receiver: _Receiver,
+) -> None:
+    """Where the newest seven files are kept, each test pushes one archive out."""
+    answer = await driver.test_connection(config=_config(receiver))
+    assert "keeps a number of files or versions counts it like an archive" in answer["detail"]
+    assert answer["detail"].endswith("so use a rule by age.")
+    assert "in the way" not in answer["detail"]
+
+
 def test_the_form_says_that_each_test_leaves_a_file() -> None:
     [notice] = [f.description or "" for f in driver.config_fields if f.type == "notice"]
     assert "Each connection test leaves one more file of 16 bytes there" in notice
+    assert "keeps a number of files or versions counts these files like archives" in notice

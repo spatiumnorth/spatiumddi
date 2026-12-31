@@ -27,7 +27,9 @@ front, so the form says them rather than leaving them to be discovered:
   Nexus task, an S3 lifecycle rule.
 * **Each connection test leaves a file**, under a name of its own,
   because some receivers never write over a file: Gitea's registry and
-  a Nexus repository as its form makes it refuse that (#7139).
+  a Nexus repository as its form makes it refuse that (#7139). A rule
+  of the receiver that keeps the newest few files counts these too, and
+  then each test costs an archive; one that goes by age does not.
 
 Pair it with a second, readable destination if the archives need to be
 verifiable — which they do.
@@ -217,8 +219,10 @@ class HttpsPutDestination(BackupDestination):
                 "reads UNVERIFIED, not healthy. Retention is the receiver's job "
                 "(an Artifactory cleanup policy, a Nexus task, an S3 lifecycle "
                 "rule). Each connection test leaves one more file of 16 bytes there, "
-                "with a name that starts with spatiumddi-test. Pair it with a "
-                "readable destination if the archives need to be verifiable."
+                "with a name that starts with spatiumddi-test. A rule that keeps a "
+                "number of files or versions counts these files like archives, so use "
+                "one that goes by age. Pair it with a readable destination if the "
+                "archives need to be verifiable."
             ),
         ),
         ConfigFieldSpec(
@@ -566,6 +570,7 @@ class HttpsPutDestination(BackupDestination):
             "detail": (
                 f"{method} to {safe_url(url)} returned {resp.status_code}. This destination cannot "
                 f"delete, so the 16-byte test file {probe_name!r} stays on the receiver, one more "
-                "with each test. It is never in the way of an archive."
+                "with each test. A rule there that keeps a number of files or versions counts it "
+                "like an archive, so use a rule by age."
             ),
         }
