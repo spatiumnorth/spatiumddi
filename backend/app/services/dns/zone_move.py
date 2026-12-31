@@ -1191,11 +1191,9 @@ async def _reverse_zone_subnets_left_behind(
 async def _count_pending_ops(db: AsyncSession, zone: DNSZone) -> int:
     """Live record ops queued for this zone against the OLD group's servers.
 
-    Keyed by ``(server_id, zone_name)`` rather than by zone id — that is
-    how ``DNSRecordOp`` is shaped — so it is scoped to the source group's
-    servers. Within the group it is name-scoped, which under split-horizon
-    also counts a sibling view's same-named zone: see
-    ``record_ops.queued_zone_ops_where`` for why that is accepted (#964).
+    Scoped to the source group's servers and to this zone's own ops; another
+    view's same-named zone keeps its own (#7274, see
+    ``record_ops.queued_zone_ops_where``).
     """
     return await count_queued_zone_ops(db, zone, zone.group_id)
 
