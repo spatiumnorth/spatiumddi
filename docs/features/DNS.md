@@ -3208,7 +3208,10 @@ so control-plane record ops keep flowing.
 
 - `DNSZone.dynamic_update_enabled` (bool, default false) — the master
   gate. Off ⇒ only the internal loopback writer is authorized (today's
-  behaviour).
+  behaviour). That is BIND9 and PowerDNS: a Windows DNS zone keeps its own
+  setting, which the domain's computers use, until it is told to refuse every
+  update (`windows_updates: "refuse_all"`, the dialog's box unticked). The
+  dialog shows the server's setting (§19.2, #7389).
 - `dns_zone_update_acl` — one row per authorized writer, ordered by `seq`
   (first-match). Each row identifies a writer by *either* `tsig_key_id`
   (FK → `dns_tsig_key`) *or* `ip_cidr`; a `CHECK (num_nonnulls(...) = 1)`
@@ -3247,7 +3250,8 @@ entry is UDP-spoofable → recommend TSIG).
   `dynamic_update_enabled` + resolved `tsig_key_name`s + standing warnings +
   an opaque `version` (hash of the stored flag and ordered entries).
 - `PUT /dns/groups/{gid}/zones/{zid}/update-acl` — full ordered replace
-  (optionally flips `dynamic_update_enabled` in the same call). Superadmin;
+  (optionally flips `dynamic_update_enabled` in the same call, and for Windows
+  DNS takes `windows_updates`: `allow` or `refuse_all`). Superadmin;
   every mutation is audited; validation runs the driver capability gate.
   Send the `version` you read as `expected_version`: if the stored ACL has
   changed since, the call answers 409 (`ACL_VERSION_CONFLICT`) and changes

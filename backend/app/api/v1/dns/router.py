@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import structlog
 from fastapi import (
@@ -102,7 +102,7 @@ from app.core.stored_secret_guard import (
     winrm_port,
 )
 from app.core.update_nulls import apply_clear_list, changed_keys, resolve_update_changes
-from app.drivers._winrm import validate_transport, winrm_settings_diff
+from app.drivers._winrm import ps_error_text, validate_transport, winrm_settings_diff
 from app.drivers.dns import _DRIVERS as _DNS_DRIVERS
 from app.drivers.dns import (
     CREDENTIALED_DNS_DRIVERS,
@@ -8822,6 +8822,32 @@ class ZoneUpdateAclReplace(BaseModel):
     # from GET / a previous PUT. A mismatch against the stored ACL answers
     # 409 and changes nothing. Omitted = replace unconditionally.
     expected_version: str | None = None
+    # #7389 — what to write on a Windows DNS server's own zone setting.
+    # ``refuse_all`` sets it to None: the computers and domain controllers of
+    # the domain can then no longer register their names in the zone. Nothing
+    # else ever writes None; ``dynamic_update_enabled: false`` alone leaves
+    # the server's setting as it is.
+    windows_updates: Literal["allow", "refuse_all"] | None = None
+
+    @model_validator(mode="after")
+    def _windows_updates_sets_flag(self) -> ZoneUpdateAclReplace:
+        if self.windows_updates is not None:
+            enabled = self.windows_updates == "allow"
+            if self.dynamic_update_enabled not in (None, enabled):
+                raise ValueError(
+                    f"windows_updates={self.windows_updates!r} contradicts "
+                    f"dynamic_update_enabled={self.dynamic_update_enabled}"
+                )
+            self.dynamic_update_enabled = enabled
+        return self
+
+
+class WindowsDynamicUpdateOut(BaseModel):
+    """One Windows DNS server's own dynamic-update setting of the zone."""
+
+    server_name: str
+    mode: Literal["none", "secure", "nonsecure_and_secure"] | None = None
+    error: str | None = None
 
 
 class ZoneUpdateAclResponse(BaseModel):
@@ -8834,6 +8860,43 @@ class ZoneUpdateAclResponse(BaseModel):
     entries: list[UpdateAclEntryOut]
     # Non-fatal warnings from the driver (e.g. "IP entries are UDP-spoofable").
     warnings: list[str] = Field(default_factory=list)
+    # #7389 — read from each Windows DNS server of the group.
+    windows_servers: list[WindowsDynamicUpdateOut] = Field(default_factory=list)
+
+
+async def _windows_update_states(
+    db: DB, group_id: uuid.UUID, zone: DNSZone
+) -> list[WindowsDynamicUpdateOut]:
+    """What the zone's ``DynamicUpdate`` is on each Windows server (#7389). The
+    stored flag says what SpatiumDDI was asked, not what the server does."""
+    from app.services.cutover.readiness import normalize_dynamic_update  # noqa: PLC0415
+
+    if zone.zone_type != "primary":
+        return []
+    servers = (
+        await db.scalars(
+            select(DNSServer)
+            .where(DNSServer.group_id == group_id, DNSServer.driver == "windows_dns")
+            .order_by(DNSServer.name)
+        )
+    ).all()
+    drv: Any = get_driver("windows_dns")
+
+    async def _read(server: DNSServer) -> WindowsDynamicUpdateOut:
+        out = WindowsDynamicUpdateOut(server_name=server.name)
+        if server.credentials_encrypted is None:
+            out.error = "No WinRM credentials: SpatiumDDI cannot read or change its setting."
+        elif not server.is_enabled:
+            out.error = "The server is turned off."
+        else:
+            try:
+                raw = await drv.read_dynamic_update_mode(server, zone.name)
+                out.mode = cast(Any, normalize_dynamic_update(raw))
+            except Exception as exc:  # noqa: BLE001 — shown, never fails the read
+                out.error = f"Could not be read: {ps_error_text(str(exc), 200)}"
+        return out
+
+    return list(await asyncio.gather(*(_read(s) for s in servers)))
 
 
 def _acl_version(enabled: bool, entries: list[UpdateAclEntryOut]) -> str:
@@ -9050,18 +9113,35 @@ async def get_zone_update_acl(
         caps=_caps_out(caps),
         entries=entries,
         warnings=sorted(set(warnings)),
+        windows_servers=await _windows_update_states(db, group_id, zone),
     )
 
 
 async def _push_windows_dynamic_update(
-    db: DB, group_id: uuid.UUID, zone: DNSZone, enabled: bool, has_ip: bool
+    db: DB,
+    group_id: uuid.UUID,
+    zone: DNSZone,
+    enabled: bool,
+    has_ip: bool,
+    *,
+    was_enabled: bool,
+    had_ip: bool,
+    asked: str | None = None,
 ) -> list[str]:
     """Push the mapped Windows ``-DynamicUpdate`` enum to every Windows-driver
     server in the group over WinRM (issue #641). Windows is agentless, so the
     coarse zone enum (None/Secure/NonsecureAndSecure) is pushed here rather
     than via the config bundle. Best-effort — returns warnings, never raises.
+
+    #7389 — the server has a setting of its own (Secure on a domain, which its
+    computers register through), so it is written only when this save changes
+    what SpatiumDDI asks of it, and ``None`` only for ``asked="refuse_all"``.
+    Switched off otherwise, the server is left alone; except where SpatiumDDI
+    had opened it to any client for an address entry, which is taken back.
+    ``Nonsecure and secure`` that SpatiumDDI did not set is never narrowed.
     """
     from app.drivers.dns.windows import windows_dynamic_update_mode  # noqa: PLC0415
+    from app.services.cutover.readiness import normalize_dynamic_update  # noqa: PLC0415
 
     servers = (
         (
@@ -9078,15 +9158,46 @@ async def _push_windows_dynamic_update(
     )
     if not servers:
         return []
-    mode = windows_dynamic_update_mode(enabled, has_ip)
-    drv = get_driver("windows_dns")
+    mode: str | None = windows_dynamic_update_mode(enabled, has_ip)
+    closing = False
+    if asked != "refuse_all":
+        if not enabled:
+            closing = was_enabled and had_ip
+            mode = "Secure" if closing else None
+        elif asked is None and was_enabled and had_ip == has_ip:
+            return []
+    drv: Any = get_driver("windows_dns")
     warnings: list[str] = []
     for s in servers:
+        target = mode
         try:
-            await drv.apply_dynamic_update_mode(s, zone.name, mode)
+            if target == "Secure" and (closing or not had_ip):
+                current = await drv.read_dynamic_update_mode(s, zone.name)
+                opened = normalize_dynamic_update(current) == "nonsecure_and_secure"
+                # Closing takes back only what is open; switching on leaves a
+                # server alone that already takes more than Secure does.
+                if opened != closing:
+                    target = None
+            if target is not None:
+                await drv.apply_dynamic_update_mode(s, zone.name, target)
         except Exception as exc:  # noqa: BLE001 — WinRM push is best-effort
             warnings.append(
-                f"Windows server {s.name!r}: could not set DynamicUpdate={mode} ({exc})"
+                f"Windows server {s.name!r}: could not set DynamicUpdate={target} ({exc})"
+                + (". It may still accept updates from ANY client." if closing else "")
+            )
+            continue
+        if target is None:
+            if not enabled:
+                warnings.append(
+                    f"Windows server {s.name!r} was not changed: it keeps its own dynamic "
+                    "update setting, which may accept updates from the computers of its domain. "
+                    'To refuse every update there, send windows_updates="refuse_all".'
+                )
+        elif target == "None":
+            warnings.append(
+                f"Windows server {s.name!r} now refuses all dynamic updates of this zone: "
+                "computers and domain controllers of the domain can no longer register their "
+                "names in it."
             )
     if mode == "NonsecureAndSecure":
         warnings.append(
@@ -9275,14 +9386,21 @@ async def replace_zone_update_acl(
         and body.dynamic_update_enabled != zone.dynamic_update_enabled
     ):
         changed_fields.append("dynamic_update_enabled")
+    # #7389 — asked of the servers, so it is a change whatever is stored.
+    if body.windows_updates is not None:
+        changed_fields.append("windows_dynamic_update")
     # Validate before the no-op shortcut so an unchanged save is refused as it
     # always was, bar a stored conflict (#4569), which only a change refuses.
     await _validate_update_acl_body(
         db, group_id, zone, body, tolerate_conflict="update_acl" not in changed_fields
     )
     if not changed_fields:
+        # Ends the ACL lock: the read below asks the Windows servers.
+        await db.commit()
         return await get_zone_update_acl(group_id, zone_id, db, current_user)
 
+    was_enabled = zone.dynamic_update_enabled
+    had_ip = any(e.match_kind == "ip" for e in old_entries)
     driver_names, warnings = await _replace_update_acl_rows(
         db, group_id, zone, body, tolerate_conflict="update_acl" not in changed_fields
     )
@@ -9312,6 +9430,9 @@ async def replace_zone_update_acl(
         zone,
         zone.dynamic_update_enabled,
         any(e.match_kind == "ip" for e in body.entries),
+        was_enabled=was_enabled,
+        had_ip=had_ip,
+        asked=body.windows_updates,
     )
 
     caps = _effective_dynamic_update_caps(driver_names)
@@ -9324,6 +9445,7 @@ async def replace_zone_update_acl(
         caps=_caps_out(caps),
         entries=new_entries,
         warnings=sorted(set(warnings + win_warnings)),
+        windows_servers=await _windows_update_states(db, group_id, zone),
     )
 
 

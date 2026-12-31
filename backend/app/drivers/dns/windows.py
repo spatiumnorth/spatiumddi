@@ -85,7 +85,8 @@ def windows_dynamic_update_mode(enabled: bool, has_ip_entry: bool) -> str:
     Windows DNS can't express a per-client ACL (issue #641) — it only has a
     three-way zone enum. So we degrade coarsely:
 
-    * disabled                → ``None`` (reject all dynamic updates)
+    * disabled                → ``None`` (reject all dynamic updates; only
+      written when the operator asks for that in so many words, #7389)
     * enabled, TSIG/secure    → ``Secure`` (AD GSS-TSIG only)
     * enabled, any IP entry   → ``NonsecureAndSecure`` — Windows accepts
       *any* nonsecure client, NOT just the operator's CIDR, so the caller
@@ -837,6 +838,20 @@ class WindowsDNSDriver(DNSDriver):
             supports_per_type=False,
             coarse_enum_only=True,
         )
+
+    async def read_dynamic_update_mode(self, server: Any, zone_name: str) -> Any:
+        """The zone's ``DynamicUpdate`` value as the server has it (#7389):
+        a name or a number, depending on the PowerShell build."""
+        if not getattr(server, "credentials_encrypted", None):
+            raise RuntimeError("windows_dns.read_dynamic_update_mode requires WinRM credentials")
+        creds = _load_credentials(server)
+        name = _ps_escape_single_quoted((zone_name or "").rstrip("."))
+        script = (
+            f"Get-DnsServerZone -Name '{name}' -ErrorAction Stop "
+            "| Select-Object DynamicUpdate | ConvertTo-Json -Compress"
+        )
+        out = await asyncio.to_thread(_run_ps, server, creds, script)
+        return json.loads(out)["DynamicUpdate"]
 
     async def apply_dynamic_update_mode(self, server: Any, zone_name: str, mode: str) -> None:
         """Set a zone's Windows ``-DynamicUpdate`` mode over WinRM (issue #641).

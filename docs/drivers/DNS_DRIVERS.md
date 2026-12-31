@@ -1546,9 +1546,19 @@ maps the ACL coarsely (`windows_dynamic_update_mode`):
 
 | ACL state | Windows enum |
 |---|---|
-| disabled | `None` |
+| switched off (`windows_updates: "refuse_all"`) | `None` |
+| `dynamic_update_enabled` false, nothing else said | left as the server has it |
 | enabled, TSIG-only | `Secure` (AD GSS-TSIG) |
 | enabled, any IP entry | `NonsecureAndSecure` **+ loud warning** |
+
+A Windows zone has a setting of its own, `Secure` on a domain, which the
+domain's computers and controllers register through. So it is written only when
+a save changes what SpatiumDDI asks of it, and `None` only for
+`windows_updates: "refuse_all"` (#7389). The one exception to "left as it is":
+switching updates off after an IP entry had opened the zone to
+`NonsecureAndSecure` sets it back to `Secure`. A `NonsecureAndSecure` that
+SpatiumDDI did not set is never narrowed to `Secure`. `GET .../update-acl` reads each
+server's setting (`windows_servers`).
 
 `NonsecureAndSecure` accepts **any** nonsecure client, not just the
 operator's CIDR — Windows can't restrict by source, so the API returns a

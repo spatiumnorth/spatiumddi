@@ -58,6 +58,21 @@ function wireEntry(r: UpdateAclEntryInput): UpdateAclEntryInput {
   };
 }
 
+const WINDOWS_MODES: Record<string, string> = {
+  none: "None: every dynamic update is refused",
+  secure: "Secure: the computers of the domain register here",
+  nonsecure_and_secure: "Nonsecure and secure: any client may send updates",
+};
+
+// What the box shows: on a Windows zone what the servers have (#7389), and the
+// stored flag where none of them could be read.
+function shownEnabled(acl: ZoneUpdateAcl): boolean {
+  const modes = (acl.windows_servers ?? []).flatMap((s) => s.mode ?? []);
+  return modes.length
+    ? modes.some((m) => m !== "none")
+    : acl.dynamic_update_enabled;
+}
+
 // The ACL is read fresh on open (#3379): the save replaces the whole set, so
 // seeding from a cached read would delete an entry added elsewhere since.
 export function DynamicUpdateAclModal(props: AclModalProps) {
@@ -90,7 +105,7 @@ function DynamicUpdateAclForm({
   const rowKey = useRef(0);
   const nextKey = () => (rowKey.current += 1);
 
-  const [enabled, setEnabled] = useState(acl.dynamic_update_enabled);
+  const [enabled, setEnabled] = useState(() => shownEnabled(acl));
   const seedRows = (from: ZoneUpdateAcl): Row[] =>
     from.entries.map((e) => ({
       _key: nextKey(),
@@ -113,6 +128,9 @@ function DynamicUpdateAclForm({
     queryKey: ["dns-tsig-keys", groupId],
     queryFn: () => dnsApi.listTSIGKeys(groupId),
   });
+
+  const windows = acl.driver_names.includes("windows_dns");
+  const switched = enabled !== shownEnabled(stored);
 
   const caps = acl.caps;
   const supported = caps?.supported ?? false;
@@ -140,7 +158,7 @@ function DynamicUpdateAclForm({
     mutationFn: async () => {
       const entries = rows.map(wireEntry);
       const unchanged =
-        enabled === stored.dynamic_update_enabled &&
+        !switched &&
         JSON.stringify(entries) ===
           JSON.stringify(stored.entries.map(wireEntry));
       // Nothing changed against the fresh read: send nothing (#3379).
@@ -151,8 +169,10 @@ function DynamicUpdateAclForm({
       // replace, so they always go.
       return dnsApi.replaceZoneUpdateAcl(groupId, zoneId, {
         expected_version: stored.version,
-        ...(enabled !== stored.dynamic_update_enabled
-          ? { dynamic_update_enabled: enabled }
+        ...(switched ? { dynamic_update_enabled: enabled } : {}),
+        // Only a box the operator moved writes a Windows server's setting.
+        ...(switched && windows
+          ? { windows_updates: enabled ? "allow" : "refuse_all" }
           : {}),
         entries,
       });
@@ -168,6 +188,7 @@ function DynamicUpdateAclForm({
         return;
       }
       setStored(data);
+      setEnabled(shownEnabled(data));
       qc.setQueryData(["dns-zone-update-acl", groupId, zoneId], data);
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
       qc.invalidateQueries({ queryKey: ["dns-records", zoneId] });
@@ -185,7 +206,7 @@ function DynamicUpdateAclForm({
     saveMut.reset();
     setConflict(false);
     setStored(fresh);
-    setEnabled(fresh.dynamic_update_enabled);
+    setEnabled(shownEnabled(fresh));
     setRows(seedRows(fresh));
     qc.setQueryData(["dns-zone-update-acl", groupId, zoneId], fresh);
   };
@@ -243,6 +264,28 @@ function DynamicUpdateAclForm({
               <span>Accept dynamic updates on this zone</span>
             </label>
 
+            {(stored.windows_servers ?? []).length > 0 && (
+              <ul className="space-y-0.5 text-xs text-muted-foreground">
+                {stored.windows_servers?.map((s) => (
+                  <li key={s.server_name}>
+                    <span className="font-mono">{s.server_name}</span>:{" "}
+                    {s.mode ? WINDOWS_MODES[s.mode] : (s.error ?? "unknown")}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {windows && switched && !enabled && (
+              <div
+                role="alert"
+                className="rounded border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive"
+              >
+                Saving sets this zone to None on Windows DNS: computers and
+                domain controllers of the domain can no longer register their
+                names in this zone.
+              </div>
+            )}
+
             {supported && (
               <>
                 <div className="flex items-center justify-between">
@@ -256,8 +299,9 @@ function DynamicUpdateAclForm({
 
                 {rows.length === 0 && (
                   <p className="text-xs text-muted-foreground italic">
-                    No entries — only SpatiumDDI's internal loopback writer is
-                    authorized.
+                    {windows
+                      ? "No entries. Windows DNS keeps one setting for the whole zone, shown above."
+                      : "No entries — only SpatiumDDI's internal loopback writer is authorized."}
                   </p>
                 )}
 
