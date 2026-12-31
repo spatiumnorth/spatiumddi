@@ -252,8 +252,9 @@ async def _begin_pass(db: AsyncSession, target: _Target, wait: float | None = No
 async def _load_pushes(
     db: AsyncSession, target_kind: str, target_id: uuid.UUID, here: str | None = None
 ) -> dict[uuid.UUID, NetworkBlockPush]:
-    """Existing push rows for this target, keyed by ``block_id``. ``here``: see
-    ``_set_here``."""
+    """Existing push rows for this target, keyed by ``block_id``. A pass gives ``here``,
+    the place that is set now: it goes on the rows of a worker of the version before.
+    OPNsense does not: ``_note_first`` does it there, once the alias was found."""
     rows = (
         (
             await db.execute(
@@ -268,17 +269,10 @@ async def _load_pushes(
         .scalars()
         .all()
     )
-    pushes = {r.block_id: r for r in rows}
-    if here is not None:
-        _set_here(pushes, here)
-    return pushes
-
-
-def _set_here(pushes: dict[uuid.UUID, NetworkBlockPush], here: str) -> None:
-    """The place that is set now goes on the rows of a worker of the version before."""
-    for push in pushes.values():
-        if push.places is None and push.last_pushed_at is not None:
-            push.places = [here]
+    for r in rows:
+        if here is not None and r.places is None and r.last_pushed_at is not None:
+            r.places = [here]
+    return {r.block_id: r for r in rows}
 
 
 # ── Where a value is on the device (#6990) ───────────────────────────
@@ -606,7 +600,6 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
     try:
         async with _opnsense_client(router) as client:
             on_device, held = await _opnsense_read(client, alias)
-            _set_here(pushes, alias)
             await _opnsense_renamed(client, alias, held, pushes, block_by_id)
             if await _note_first(db, "opnsense", router.id, active_blocks, pushes, alias, held):
                 return await reconcile_opnsense(db, router)  # from the start, in a new turn

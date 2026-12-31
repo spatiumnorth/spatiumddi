@@ -961,10 +961,11 @@ def _alias_routes(content: Any) -> Any:
 async def test_alias_content_is_what_the_settings_of_the_alias_hold() -> None:
     """An option list: every entry is selected, and the other aliases are on offer. An
     alias of networks keeps one address with its mask, and its table lists it without. A
-    host name is no address."""
+    host name is no address, and what is only on offer is not in the alias."""
     kept = ["192.0.2.5", "192.0.2.6/32", "2001:DB8::5/128", "198.51.100.0/24", "fw.example.test"]
     content = {text: {"value": text, "selected": 1} for text in kept}
     content["bogons"] = {"value": "bogons", "selected": 0, "description": "Bogon networks"}
+    content["192.0.2.7"] = {"value": "192.0.2.7", "selected": 0}
     client = _client_with_handler(_alias_routes(content))
     assert await client.alias_content("blocked") == {
         "192.0.2.5",
