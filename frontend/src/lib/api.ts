@@ -5998,6 +5998,8 @@ export interface DNSZoneSyncItem {
   /** The pushed records are queued for background delivery (#3817). */
   queued_for_agent?: boolean;
   error: string | null;
+  /** Rows stored damaged that were repaired or removed (#6168). */
+  repaired?: number;
 }
 
 export interface DNSServerSyncResult {
@@ -8191,6 +8193,14 @@ export const dnsApi = {
           record_type: string;
           value: string;
           ttl: number | null;
+        }[];
+        repaired_records?: {
+          action: "repaired" | "removed";
+          name: string;
+          record_type: string;
+          value: string;
+          old_name: string;
+          old_value: string;
         }[];
         push_candidates: number;
         push_skipped_matching: number;

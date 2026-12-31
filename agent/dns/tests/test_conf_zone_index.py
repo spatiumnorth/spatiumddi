@@ -86,12 +86,12 @@ def test_no_file_holds_the_trailing_text(tmp_path: Path, bad: str) -> None:
     assert "fd00::1" in zones
     assert f"forwarders {{ {ZONED}; 192.0.2.1; }};" in conf
     assert f"masters {{ {ZONED}; }};" in conf
-    assert "allow-query { none; };" in conf
-    assert "allow-recursion { none; };" in conf
-    assert 'acl "office" { none; };' in conf
+    assert "allow-query { fe80::1; };" in conf
+    assert "allow-recursion { fe80::1; };" in conf
+    assert 'acl "office" { fe80::1; };' in conf
 
 
-def test_a_view_list_that_empties_matches_nobody(tmp_path: Path) -> None:
+def test_a_view_list_matches_the_address_alone(tmp_path: Path) -> None:
     bundle = _bundle(BAD[0])
     bundle["zones"] = [_zone("v.test.", view_name="v")]
     bundle["views"] = [
@@ -108,8 +108,8 @@ def test_a_view_list_that_empties_matches_nobody(tmp_path: Path) -> None:
     # The agent's own health key stays; no operator address is left.
     matched = [ln.strip() for ln in conf.splitlines() if ln.startswith("    match-")]
     assert matched == [
-        'match-clients { key "spatium-health-1"; none; };',
-        'match-destinations { key "spatium-health-1"; none; };',
+        'match-clients { key "spatium-health-1"; fe80::1; };',
+        'match-destinations { key "spatium-health-1"; fe80::1; };',
     ]
 
 
