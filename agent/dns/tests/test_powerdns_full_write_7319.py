@@ -123,6 +123,27 @@ def test_a_name_that_changed_its_type_is_served_as_restored(
     ], "in one transaction, so the name always has a record"
 
 
+def test_what_does_not_stand_in_the_way_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client can have an address of its own at one of our names, and no server may have
+    reported it yet. An alias at another name is no reason to take it away."""
+    fake = _Pdns()
+    _install(monkeypatch, fake)
+    drv = _driver(tmp_path)
+    ours = (LAPTOP, "A", "192.0.2.20")
+    drv._reconcile_zones("k", [_zone(ZONE, 5, ADDRESS, ours)])
+    fake.zones[ZONE]["rrsets"][(LAPTOP, "AAAA")] = ["2001:db8::99"]  # a client's own update
+
+    drv._reconcile_zones("k", [_zone(ZONE, 6, ALIAS, ours)])
+
+    assert fake.zones[ZONE]["rrsets"] == {
+        (WWW, "CNAME"): [ALIAS[2]],
+        (LAPTOP, "A"): [ours[2]],
+        (LAPTOP, "AAAA"): ["2001:db8::99"],
+    }
+
+
 def test_a_zone_that_clients_write_to_is_read_only_when_it_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
