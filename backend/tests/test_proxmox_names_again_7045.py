@@ -9,14 +9,15 @@ published through the API, as a person does it.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 from structlog.testing import capture_logs
@@ -27,9 +28,11 @@ from app.models.feature_module import FeatureModule
 from app.models.ipam import IPAddress, IPSpace
 from app.models.proxmox import ProxmoxNode
 from app.services import withdrawn_names
+from app.services.audit_chain import lock_audit_chain
 from app.services.feature_modules import invalidate_cache
+from app.services.proxmox import reconcile as pve_reconcile
 from app.tasks import ipam_dns_sync
-from tests.conftest import _test_engine
+from tests.conftest import _test_engine, _TestSessionLocal
 from tests.test_dhcp_static_readdress_live_lease import _superadmin_token
 from tests.test_proxmox_unread_6989 import Cluster, _endpoint, _rows, _sync
 from tests.test_subnet_trash_retracts_dns_1906 import _dns
@@ -56,6 +59,7 @@ class Site:
 
     async def open(self, **options: Any) -> Site:
         self.node = await _endpoint(self.db, **options)
+        self.id = self.node.id
         group, self.server, self.zone = await _dns(self.db)
         space = await self.db.get(IPSpace, self.node.ipam_space_id)
         assert space is not None
@@ -69,6 +73,15 @@ class Site:
         """One sync. Returns its audit entry."""
         await _sync(self.db, self.node, self.pve)
         return (await self.entries("proxmox.reconcile"))[-1]
+
+    async def sync_elsewhere(self, *stopped: str) -> None:
+        """A sync by another worker, which sees these machines stopped."""
+        mine, self.pve.stopped = self.pve.stopped, set(stopped)
+        async with _TestSessionLocal() as other:
+            node = await other.get(ProxmoxNode, self.id)
+            assert node is not None
+            await _sync(other, node, self.pve)
+        self.pve.stopped = mine
 
     async def entries(self, action: str) -> list[dict[str, Any]]:
         found = await self.db.scalars(
@@ -240,6 +253,171 @@ async def test_a_network_that_was_gone_with_its_machine(
     site.pve.bridges["pve2"]["vmbr1"], site.pve.machines["db-1"] = bridge, machine
     await site.sync()
     assert await site.names(DB1) == before
+
+
+# ── Two syncs of one endpoint ──────────────────────────────────────────
+#
+# The sweep starts every 30 seconds, whether the last one is done or not, and it
+# reads its endpoints' rows at its start. "Sync Now" can run beside it as well.
+
+
+def _first(real: Callable[..., Awaitable[Any]], then: Callable[[], Awaitable[None]]) -> Any:
+    """``real``, and before its first call ``then``."""
+    done: list[bool] = []
+
+    async def both(*args: Any, **kwargs: Any) -> Any:
+        if not done:
+            done.append(True)
+            await then()
+        return await real(*args, **kwargs)
+
+    return both
+
+
+@pytest.mark.parametrize("overtaken", ["before it asks Proxmox", "while it asks"])
+@pytest.mark.asyncio
+async def test_a_sync_that_began_earlier_keeps_what_another_has_withdrawn(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    overtaken: str,
+) -> None:
+    site = await Site(client, db_session).open()
+    await site.publish(APP1, DB1)
+    before = await site.names(APP1, DB1)
+
+    async def other() -> None:
+        await site.sync_elsewhere("app-1")
+
+    site.pve.stopped = {"app-1", "db-1"}
+    with monkeypatch.context() as patched:
+        if overtaken == "while it asks":
+            real = pve_reconcile.hold_unread
+            patched.setattr(pve_reconcile, "hold_unread", _first(real, other))
+        else:
+            await other()
+        entry = await site.sync()
+    assert entry["names_withdrawn"] == [f"db-1 ({DB1})"]
+    assert set(await site.remembered()) == {APP1, DB1}
+
+    site.pve.stopped = set()
+    await site.sync()
+    assert await site.names(APP1, DB1) == before
+    assert await site.remembered() == {}
+
+
+@pytest.mark.parametrize("sees_stopped", ["db-1", "app-1"])
+@pytest.mark.asyncio
+async def test_another_sync_while_a_name_is_published(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    sees_stopped: str,
+) -> None:
+    """The commit after the publishing changes the memory too. The other sync either
+    takes another name out, and has published app-1 itself by then, which is said once.
+    Or it had asked while app-1 was stopped, and takes its row away again."""
+    site = await Site(client, db_session).open()
+    await site.publish(APP1, DB1)
+    before = await site.names(APP1, DB1)
+    site.pve.stopped = {"app-1"}
+    await site.sync()
+
+    async def other() -> None:
+        await site.sync_elsewhere(sees_stopped)
+
+    site.pve.stopped = set()
+    with monkeypatch.context() as patched:
+        patched.setattr(withdrawn_names, "_plan", _first(withdrawn_names._plan, other))
+        await site.sync()
+    said = await site.entries("dns-sync")
+    if sees_stopped == "db-1":
+        assert set(await site.remembered()) == {DB1}
+        assert said == [{"published_again": [f"app-1 ({APP1})"], "not_published": []}]
+    else:
+        assert set(await site.remembered()) == {APP1} and said == []
+
+    await site.sync()
+    assert await site.names(APP1, DB1) == before
+    assert await site.remembered() == {}
+
+
+@pytest.mark.asyncio
+async def test_a_name_that_another_sync_has_refused(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While this one publishes in one subnet, the other looks at both."""
+    site = await Site(client, db_session).open()
+    await site.publish(APP1, DB1)
+    site.pve.stopped = {"app-1", "db-1"}
+    await site.sync()
+    names, real, first = {APP1: "app-1", DB1: "db-1"}, withdrawn_names._publish, []
+
+    async def publish(db: AsyncSession, subnet_id: Any, batch: Any, part: Any) -> Any:
+        if not first:
+            first.extend(part.values())
+            (other,) = set(names) - set(first)
+            await _put_record(site, names[other])
+            await site.sync_elsewhere()
+        return await real(db, subnet_id, batch, part)
+
+    site.pve.stopped = set()
+    monkeypatch.setattr(withdrawn_names, "_publish", publish)
+    with capture_logs() as log:
+        await site.sync()
+    assert "withdrawn_names_not_published" not in {entry["event"] for entry in log}
+    (said,) = await site.entries("dns-sync")
+    assert said["published_again"] == [f"{names[first[0]]} ({first[0]})"]
+    assert len(said["not_published"]) == 1
+    assert await site.remembered() == {}
+
+
+@pytest.mark.parametrize("step", ["withdraws", "publishes"])
+@pytest.mark.asyncio
+async def test_beside_an_edit_of_the_endpoint_and_another_sync(
+    client: AsyncClient, db_session: AsyncSession, step: str
+) -> None:
+    """An edit takes the audit log's lock and then the endpoint's row, so the sync has
+    to as well. A sync that has made an address holds the row's key to its end."""
+    site = await Site(client, db_session).open()
+    await site.publish(APP1, DB1)
+    before = await site.names(APP1, DB1)
+    site.pve.stopped = {"app-1"}
+    if step == "publishes":
+        await site.sync()
+        site.pve.stopped = set()
+    subnet_id = (await _rows(db_session, site.node))[APP2].subnet_id
+    await db_session.commit()
+
+    async with _TestSessionLocal() as edit, _TestSessionLocal() as another:
+        another.add(IPAddress(subnet_id=subnet_id, address="10.59.144.99", proxmox_node_id=site.id))
+        await another.flush()
+        await lock_audit_chain(edit)
+        sync = asyncio.create_task(site.sync())
+        for _ in range(200):
+            await asyncio.sleep(0.05)
+            waits = await edit.scalar(
+                text(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+                    " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                )
+            )
+            if waits:
+                break
+        assert waits == 1 and not sync.done()
+        await edit.execute(text("SET LOCAL lock_timeout = '3s'"))
+        await edit.execute(
+            text("UPDATE proxmox_node SET description = 'edited' WHERE id = :id"), {"id": site.id}
+        )
+        await edit.commit()
+        await asyncio.wait_for(sync, 30)
+        await another.rollback()
+    if step == "withdraws":
+        assert set(await site.remembered()) == {APP1}
+        site.pve.stopped = set()
+        await site.sync()
+    assert await site.names(APP1, DB1) == before
+    assert await site.remembered() == {}
 
 
 # ── What stays out of DNS ──────────────────────────────────────────────

@@ -46,8 +46,6 @@ class Held:
     hosts: list[tuple[str, str]] = field(default_factory=list)
     #: The new ``last_discovery["read"]``.
     read: dict[str, Any] = field(default_factory=dict)
-    #: The names withdrawn from DNS until now (``services.withdrawn_names``).
-    names: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _address(value: Any) -> str:
@@ -248,7 +246,6 @@ async def hold_unread(
             held.networks.discard(cidr)
 
     held.read = {"nodes": nodes, "guests": machines, "sdn": sdn}
-    held.names = before.get("names") or {}
     return held
 
 

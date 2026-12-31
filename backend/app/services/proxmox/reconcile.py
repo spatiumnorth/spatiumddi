@@ -77,6 +77,7 @@ from app.services.withdrawn_names import (
     labels,
     publish_again,
     published_names,
+    remembered,
     sort_out,
     withdrawn,
 )
@@ -1337,23 +1338,20 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     else:
         await _apply_addresses(db, node, desired_addresses + offline_hosts, summary, held.addresses)
 
+    discovery = _build_discovery_payload(
+        all_guests, desired_subnets, desired_addresses, sdn_vnets, sdn_subnets
+    )
     # #7045: a machine that was away for a sync gets its name back.
     gone = await withdrawn(db, published)
-    names, back = await sort_out(db, "proxmox_node_id", node.id, {**held.names, **gone})
+    known = {**await remembered(db, ProxmoxNode, node.id), **gone}
+    names, back = await sort_out(db, "proxmox_node_id", node.id, known)
 
     node.last_synced_at = datetime.now(UTC)
     node.last_sync_error = None
     node.pve_version = summary.pve_version
     node.cluster_name = summary.cluster_name
     node.node_count = summary.node_count
-    node.last_discovery = _build_discovery_payload(
-        all_guests, desired_subnets, desired_addresses, sdn_vnets, sdn_subnets
-    )
-    discovery = node.last_discovery
-    discovery["read"] = {**held.read, "names": names}
-
-    def remember(memory: dict[str, dict[str, Any]]) -> None:
-        node.last_discovery = {**discovery, "read": {**held.read, "names": memory}}
+    node.last_discovery = {**discovery, "read": {**held.read, "names": names}}
 
     db.add(
         AuditLog(
@@ -1409,9 +1407,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
         addresses_deleted=summary.addresses_deleted,
         names_withdrawn=len(gone),
     )
-    await publish_again(
-        db, node, resource_type="proxmox_node", memory=names, back=back, store=remember
-    )
+    await publish_again(db, node, resource_type="proxmox_node", memory=names, back=back)
     return summary
 
 

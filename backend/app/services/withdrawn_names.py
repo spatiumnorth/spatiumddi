@@ -19,19 +19,21 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import exists, func, select, tuple_
+from sqlalchemy import cast, exists, func, literal_column, select, tuple_, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collecting_wakes
 from app.models.audit import AuditLog
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress, Subnet
+from app.services.audit_chain import lock_audit_chain
 from app.services.feature_modules import is_module_enabled
 
 logger = structlog.get_logger(__name__)
@@ -65,17 +67,81 @@ def _mac(value: Any) -> str | None:
     return str(value).lower() if value else None
 
 
+def _chunks[T](items: Collection[T]) -> Iterator[list[T]]:
+    """``items`` for ``IN``: the driver takes 32,767 values in one statement."""
+    asked = list(items)
+    for at in range(0, len(asked), _CHUNK):
+        yield asked[at : at + _CHUNK]
+
+
+def _label(address: str, entry: Mapping[str, Any]) -> str:
+    return f"{entry['name']} ({address})"
+
+
+def _listed(names: Sequence[str]) -> list[str]:
+    """``names`` for an audit entry, shortened when there are very many."""
+    more = len(names) - _LISTED
+    return [*names[:_LISTED], *([f"and {more} more"] if more > 0 else [])]
+
+
 def labels(memory: Mapping[str, Mapping[str, Any]]) -> list[str]:
     """The names in ``memory`` for an audit entry."""
-    shown = [f"{entry['name']} ({address})" for address, entry in memory.items()]
-    more = len(shown) - _LISTED
-    return shown[:_LISTED] + ([f"and {more} more"] if more > 0 else [])
+    return _listed([_label(address, entry) for address, entry in memory.items()])
 
 
 async def _db_now(db: AsyncSession) -> str:
     """The database's clock, which also dates the records."""
     now: datetime = (await db.execute(select(func.clock_timestamp()))).scalar_one()
     return now.isoformat()
+
+
+async def remembered(db: AsyncSession, model: Any, target_id: uuid.UUID) -> Memory:
+    """The memory on the target's row as it is now, the row locked to the commit.
+
+    Never the one that this sync read at its start: the sweep starts every 30
+    seconds whether the last one is done or not, so another sync of the same target
+    may have written it since. The locks are those of an audited edit of the target,
+    in its order: the audit log's, then the row, whose key stays free for the other
+    sync's new addresses. So call it after the last write to a zone (#3503)."""
+    await db.flush()
+    await lock_audit_chain(db)
+    names = await db.scalar(
+        select(model.last_discovery["read", "names"])
+        .where(model.id == target_id)
+        .with_for_update(key_share=True)
+    )
+    return dict(names or {})
+
+
+async def _take_out(
+    db: AsyncSession,
+    model: Any,
+    target_id: uuid.UUID,
+    addresses: Collection[str],
+    made: Collection[str] = (),
+) -> tuple[Memory, Memory]:
+    """Forget ``addresses``, uncommitted. Returns what was remembered of them, which is
+    nothing of one that another sync has seen to, and what is left.
+
+    ``made`` are names that this transaction has published. Another address of the same
+    machine may come a sync later: those records are no reason against its name."""
+    left = await remembered(db, model, target_id)
+    taken = {address: left.pop(address) for address in addresses if address in left}
+    now = await _db_now(db)
+    left = {
+        a: {**e, "clear_until": now} if e["name"].lower() in made else e for a, e in left.items()
+    }
+    await db.execute(
+        update(model)
+        .where(model.id == target_id)
+        .values(
+            last_discovery=func.jsonb_set(
+                model.last_discovery, literal_column("'{read,names}'"), cast(left, JSONB)
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return taken, left
 
 
 async def published_names(db: AsyncSession, own_fk: str, target_id: uuid.UUID) -> Sequence[Any]:
@@ -100,12 +166,9 @@ async def published_names(db: AsyncSession, own_fk: str, target_id: uuid.UUID) -
 async def withdrawn(db: AsyncSession, published: Sequence[Any]) -> Memory:
     """What of ``published`` the sync has taken out of DNS since."""
     await db.flush()
-    ids = [record.id for record in published]
     left: set[uuid.UUID] = set()
-    for at in range(0, len(ids), _CHUNK):
-        left.update(
-            await db.scalars(select(DNSRecord.id).where(DNSRecord.id.in_(ids[at : at + _CHUNK])))
-        )
+    for ids in _chunks([record.id for record in published]):
+        left.update(await db.scalars(select(DNSRecord.id).where(DNSRecord.id.in_(ids))))
     gone = [record for record in published if record.id not in left]
     if not gone:
         return {}
@@ -141,8 +204,7 @@ async def sort_out(
     oldest = datetime.now(UTC) - REMEMBERED_FOR
     kept = {a: e for a, e in memory.items() if datetime.fromisoformat(e["at"]) > oldest}
     back: dict[str, Back] = {}
-    asked = list(kept)
-    for at in range(0, len(asked), _CHUNK):
+    for asked in _chunks(kept):
         rows = await db.execute(
             select(
                 IPAddress.id,
@@ -157,7 +219,7 @@ async def sort_out(
             .join(Subnet, Subnet.id == IPAddress.subnet_id)
             .where(
                 getattr(IPAddress, own_fk) == target_id,
-                IPAddress.address.in_(asked[at : at + _CHUNK]),
+                IPAddress.address.in_(asked),
             )
         )
         for row in rows:
@@ -175,14 +237,31 @@ async def sort_out(
     return kept, back
 
 
+async def _published(db: AsyncSession, ip_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, bool]:
+    """Whether each address has a record. One whose row is gone by now is not in it."""
+    has = exists().where(DNSRecord.ip_address_id == IPAddress.id, *_PUBLISHED)
+    found: dict[uuid.UUID, bool] = {}
+    for ids in _chunks(ip_ids):
+        rows = await db.execute(select(IPAddress.id, has).where(IPAddress.id.in_(ids)))
+        found.update((ip_id, published) for ip_id, published in rows)
+    return found
+
+
 async def _plan(
     db: AsyncSession, subnet_id: uuid.UUID, addresses: Mapping[uuid.UUID, str], memory: Memory
 ) -> tuple[list[Any], dict[str, str]]:
     """What "Sync DNS" would create for ``addresses`` in the subnet, and of that only the
-    records that were withdrawn: a unit per address, and why the others get none."""
+    records that were withdrawn: a unit per address, and why the others get none. Neither
+    for one that is away again, or has its name by now: that is for the next sync."""
     from app.services.dns.sync_check import compute_subnet_dns_drift  # noqa: PLC0415
     from app.tasks.ipam_dns_sync import _Unit  # noqa: PLC0415
 
+    now = await _published(db, addresses)
+    addresses = {
+        ip_id: address
+        for ip_id, address in addresses.items()
+        if address in memory and now.get(ip_id) is False
+    }
     units: list[Any] = []
     refused: dict[str, str] = {}
     report = await compute_subnet_dns_drift(db, subnet_id)
@@ -237,14 +316,13 @@ async def _last_made(
     db: AsyncSession, items: Sequence[Any]
 ) -> dict[tuple[uuid.UUID, str], datetime]:
     """When the youngest record under each item's name was made, whoever's it is."""
-    names = sorted({_key(m) for m in items})
     found: dict[tuple[uuid.UUID, str], datetime] = {}
-    for at in range(0, len(names), _CHUNK):
+    for names in _chunks(sorted({_key(m) for m in items})):
         name = func.lower(DNSRecord.name)
         for zone_id, owner, made in await db.execute(
             select(DNSRecord.zone_id, name, func.max(DNSRecord.created_at))
             .where(
-                tuple_(DNSRecord.zone_id, name).in_(names[at : at + _CHUNK]),
+                tuple_(DNSRecord.zone_id, name).in_(names),
                 DNSRecord.record_type.in_(("A", "AAAA", "CNAME", "PTR")),
             )
             .group_by(DNSRecord.zone_id, name)
@@ -260,28 +338,27 @@ async def publish_again(
     resource_type: str,
     memory: Memory,
     back: Mapping[str, Back],
-    store: Callable[[Memory], None],
 ) -> None:
     """Publish what was withdrawn from the addresses in ``back``. Commits.
 
     Called after the sync has committed, and never fails it. The plan, the
-    locks and the batches are those of the scheduled IPAM to DNS sync. ``store``
-    puts what is left of the memory on ``target`` in the same transaction as
-    each batch, so a name that a person removes right after is not published a
-    second time. A batch that fails stays in the memory, for the next sync.
+    locks and the batches are those of the scheduled IPAM to DNS sync. A batch
+    leaves the memory in its own transaction, so a name that a person removes
+    right after is not published a second time. A batch that fails stays in the
+    memory, for the next sync.
     """
     from app.tasks.ipam_dns_sync import SYNC_BATCH_SIZE, _first_line  # noqa: PLC0415
 
     if not back or not await is_module_enabled(db, "core.dns"):
         return
-    target_id, target_name = target.id, target.name
+    model, target_id, target_name = type(target), target.id, target.name
     subnets: dict[uuid.UUID, dict[uuid.UUID, str]] = {}
     for address, one in back.items():
         subnets.setdefault(one.subnet_id, {})[one.ip_id] = address
 
-    left = dict(memory)
-    done: Memory = {}
-    refused: dict[str, str] = {}
+    left = memory
+    done: list[str] = []
+    refused: list[str] = []
     failed = False
 
     async def note(exc: Exception) -> None:
@@ -298,37 +375,33 @@ async def publish_again(
     for subnet_id, addresses in subnets.items():
         try:
             units, why = await _plan(db, subnet_id, addresses, left)
+            taken: Memory = {}
+            if why:
+                taken, left = await _take_out(db, model, target_id, why)
             await db.commit()
         except Exception as exc:  # noqa: BLE001 (the sync itself is committed)
             await note(exc)
             continue
-        refused.update(why)
+        refused += [f"{_label(address, entry)}: {why[address]}" for address, entry in taken.items()]
         for at in range(0, len(units), SYNC_BATCH_SIZE):
             batch = units[at : at + SYNC_BATCH_SIZE]
             part = {u.create_ip_ids[0]: addresses[u.create_ip_ids[0]] for u in batch}
-            names = {left[address]["name"].lower() for address in part.values()}
+            names = {left[address]["name"].lower() for address in part.values() if address in left}
             try:
                 async with collecting_wakes():
-                    why = await _publish(db, subnet_id, batch, part)
-                    # Another address of the same machine may come a sync later:
-                    # the records just made are no reason against its name.
-                    now = await _db_now(db)
-                    after = {
-                        a: {**e, "clear_until": now} if e["name"].lower() in names else e
-                        for a, e in left.items()
-                        if a not in part.values()
-                    }
-                    store(after)
+                    said = await _publish(db, subnet_id, batch, part)
+                    taken, left = await _take_out(db, model, target_id, said, names)
                     await db.commit()
             except Exception as exc:  # noqa: BLE001 (as above, and the next batch goes on)
                 await note(exc)
                 continue
-            refused.update(why)
-            done.update({a: left[a] for a in part.values() if a not in why})
-            left = after
+            for address, entry in taken.items():
+                if said[address] is None:
+                    done.append(_label(address, entry))
+                else:
+                    refused.append(f"{_label(address, entry)}: {said[address]}")
 
     if done or refused:
-        store({a: e for a, e in left.items() if a not in refused})
         db.add(
             AuditLog(
                 user_display_name="system",
@@ -338,13 +411,7 @@ async def publish_again(
                 resource_id=str(target_id),
                 resource_display=target_name,
                 result="success",
-                new_value={
-                    "published_again": labels(done),
-                    "not_published": [
-                        f"{memory[address]['name']} ({address}): {reason}"
-                        for address, reason in list(refused.items())[:_LISTED]
-                    ],
-                },
+                new_value={"published_again": _listed(done), "not_published": _listed(refused)},
             )
         )
         await db.commit()
@@ -354,22 +421,17 @@ async def publish_again(
 
 async def _publish(
     db: AsyncSession, subnet_id: uuid.UUID, batch: list[Any], part: Mapping[uuid.UUID, str]
-) -> dict[str, str]:
-    """Publish one batch, uncommitted. Returns the addresses that got no record, with why."""
+) -> dict[str, str | None]:
+    """Publish one batch, uncommitted. Returns the addresses, each with None or with why it
+    has no record. One whose row is gone by now is not in it."""
     from app.tasks.ipam_dns_sync import _sync_batch  # noqa: PLC0415
 
     errors: list[str] = []
     await _sync_batch(db, subnet_id, batch, errors=errors)
     said = dict(error.split(": ", 1) for error in errors if ": " in error)
-    have = set(
-        await db.scalars(
-            select(DNSRecord.ip_address_id).where(DNSRecord.ip_address_id.in_(part), *_PUBLISHED)
-        )
-    )
     return {
-        address: said.get(address, "IPAM did not publish it")
-        for ip_id, address in part.items()
-        if ip_id not in have
+        part[ip_id]: None if published else said.get(part[ip_id], "IPAM did not publish it")
+        for ip_id, published in (await _published(db, part)).items()
     }
 
 
@@ -380,6 +442,7 @@ __all__ = [
     "labels",
     "publish_again",
     "published_names",
+    "remembered",
     "sort_out",
     "withdrawn",
 ]
