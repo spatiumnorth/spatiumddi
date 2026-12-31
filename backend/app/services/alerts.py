@@ -5020,7 +5020,10 @@ async def _matching_dnssec_multi_signer_subjects(
     agent DNS server (#1762). Critical: it is an outage for validating
     resolvers, not an early warning. Auto-resolves when the zone is unsigned
     or the group is back to one server."""
-    from app.services.dns.dnssec_signers import multi_signer_zones  # noqa: PLC0415
+    from app.services.dns.dnssec_signers import (  # noqa: PLC0415
+        UNSIGN_ORDER,
+        multi_signer_zones,
+    )
 
     matches: list[tuple[str, str, str, str | None]] = []
     for zone, n in await multi_signer_zones(db):
@@ -5034,7 +5037,7 @@ async def _matching_dnssec_multi_signer_subjects(
                     f"published at the parent matches at most one of them, so validating "
                     f"resolvers that reach another server get SERVFAIL. Keep one server in "
                     f"the group (delete or move the others; disabling a server does not "
-                    f"stop it serving the zone), or unsign the zone."
+                    f"stop it serving the zone), or unsign the zone. {UNSIGN_ORDER}"
                 ),
                 "critical",
             )

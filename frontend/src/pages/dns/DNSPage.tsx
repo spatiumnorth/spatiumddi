@@ -2835,6 +2835,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
  * via the mutation's onError. Operators get the message inline rather
  * than the button being mysteriously absent.
  */
+// #7391 — the order that keeps a zone answering. SpatiumDDI does not look at
+// the parent zone, so every text that says "unsign" says this instead.
+const UNSIGN_ORDER =
+  "Before unsigning, remove the DS record at the parent (registrar) and wait for its TTL to run out: with a DS and no signatures, validating resolvers answer SERVFAIL for every name in the zone.";
+
 function DnssecCard({
   groupId,
   zoneId,
@@ -2853,6 +2858,7 @@ function DnssecCard({
   const [error, setError] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [policyId, setPolicyId] = useState<string>("");
+  const [confirmUnsign, setConfirmUnsign] = useState(false);
   // #1861 — the zone is editable by a DNS Editor, but DNSSEC signing and key
   // management stay superadmin-only (the sign / unsign / rollover routes).
   const { isSuperadmin } = usePermissions();
@@ -2897,6 +2903,7 @@ function DnssecCard({
     mutationFn: () => dnsApi.unsignZoneDnssec(groupId, zoneId),
     onSuccess: () => {
       setError(null);
+      setConfirmUnsign(false);
       invalidate();
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Unsign failed")),
@@ -2921,6 +2928,7 @@ function DnssecCard({
 
   const enabled = info.data?.dnssec_enabled ?? initiallyEnabled;
   const dsRecords = info.data?.dnssec_ds_records ?? [];
+  const unsignedDs = info.data?.unsigned_ds_records ?? [];
   const syncedAt = info.data?.dnssec_synced_at ?? null;
   const dsChangedAt = info.data?.dnssec_ds_changed_at ?? null;
   const keys = info.data?.keys ?? [];
@@ -2960,8 +2968,8 @@ function DnssecCard({
           below matches at most one of them and validating resolvers get
           SERVFAIL from the others. Keep a single DNS server in the group
           (delete or move the others — disabling a server does not stop it
-          serving the zone), or unsign the zone. Re-signing is refused until
-          then.
+          serving the zone), or unsign the zone. {UNSIGN_ORDER} Re-signing is
+          refused until then.
         </div>
       )}
       {info.data?.unapplied_warning && (
@@ -3038,8 +3046,11 @@ function DnssecCard({
               )}
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => unsignMut.mutate()}
+                disabled={busy || info.isLoading}
+                onClick={() => {
+                  setError(null);
+                  setConfirmUnsign(true);
+                }}
                 className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs text-destructive hover:bg-destructive/20 disabled:opacity-50"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
               >
@@ -3081,10 +3092,80 @@ function DnssecCard({
         </div>
       </div>
 
-      {error && (
+      {error && !confirmUnsign && (
         <FormError className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5">
           {error}
         </FormError>
+      )}
+
+      <ConfirmModal
+        open={confirmUnsign}
+        title={`Unsign ${zoneName.replace(/\.$/, "")}`}
+        tone="destructive"
+        autoFocusCancel
+        confirmLabel="Unsign"
+        loading={unsignMut.isPending}
+        error={error}
+        requireCheckboxLabel="The parent zone holds no DS record for this zone, or I removed it and its TTL has run out."
+        onConfirm={() => unsignMut.mutate()}
+        onClose={() => {
+          setError(null);
+          setConfirmUnsign(false);
+        }}
+        message={
+          <div className="space-y-2">
+            <p>{UNSIGN_ORDER}</p>
+            <p>SpatiumDDI does not look at the parent zone.</p>
+            {dsRecords.length > 0 ? (
+              <>
+                <p>The DS records of this zone&apos;s keys:</p>
+                <ul className="space-y-1">
+                  {dsRecords.map((ds, idx) => (
+                    <li key={idx}>
+                      <code className="break-all font-mono text-[11px]">
+                        {ds}
+                      </code>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <p>
+                No DS records are reported for this zone here. A DS published
+                earlier, or for a zone signed elsewhere, can still be at the
+                parent.
+              </p>
+            )}
+          </div>
+        }
+      />
+
+      {!enabled && unsignedDs.length > 0 && (
+        <div>
+          <div className="mb-1 text-xs text-muted-foreground">
+            DS records the zone had when it was unsigned. None of them may stay
+            at the parent: remove any that is still there.
+          </div>
+          <ul className="space-y-1">
+            {unsignedDs.map((ds, idx) => (
+              <li
+                key={idx}
+                className="flex items-center gap-2 rounded border bg-background px-2 py-1.5"
+              >
+                <code className="flex-1 break-all font-mono text-[11px]">
+                  {ds}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => copyDs(idx, ds)}
+                  className="shrink-0 rounded border px-2 py-0.5 text-[10px] hover:bg-accent"
+                >
+                  {copiedIdx === idx ? "Copied" : "Copy"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {enabled && keys.length > 0 && (
@@ -4802,7 +4883,7 @@ export function MoveZoneModal({
                 <code>{preview.dnssec_unsupported_drivers.join(", ")}</code>,
                 which cannot sign. It would keep reporting as signed while being
                 served unsigned. Unsign it first, or pick a BIND9 / PowerDNS
-                group.
+                group. {UNSIGN_ORDER}
               </div>
             )}
             {preview.technitium_api_refusal && (
@@ -5534,7 +5615,7 @@ export function ZoneDetailView({
             {zone.dnssec_multi_signer && (
               <span
                 className="inline-flex items-center rounded px-1.5 py-0.5 text-xs bg-destructive/15 text-destructive"
-                title="This zone is DNSSEC-signed on a group with more than one DNS server. Each server signs it with its own keys, so the DS published at the parent matches at most one of them and validating resolvers get SERVFAIL from the others. Keep one server in the group (disabling a server does not stop it serving the zone), or unsign the zone."
+                title={`This zone is DNSSEC-signed on a group with more than one DNS server. Each server signs it with its own keys, so the DS published at the parent matches at most one of them and validating resolvers get SERVFAIL from the others. Keep one server in the group (disabling a server does not stop it serving the zone), or unsign the zone. ${UNSIGN_ORDER}`}
               >
                 DNSSEC: multiple signers
               </span>

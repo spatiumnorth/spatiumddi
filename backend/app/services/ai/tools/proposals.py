@@ -823,8 +823,9 @@ async def propose_sign_zone_dnssec(
     permission=("write", "dns_zone"),
     description=(
         "Prepare a DNSSEC-unsign proposal. Pass group_id + zone_id. "
-        "Clears keys + DS; validating resolvers SERVFAIL until the "
-        "parent DS is removed. Operator clicks Approve."
+        "Clears keys + DS. The DS record at the parent (registrar) has to be "
+        "removed, and its TTL run out, BEFORE this is approved, or validating "
+        "resolvers answer SERVFAIL. Operator clicks Approve."
     ),
     args_model=UnsignZoneDNSSECArgs,
     writes=False,

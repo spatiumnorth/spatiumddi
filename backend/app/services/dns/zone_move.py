@@ -63,7 +63,12 @@ from app.models.dns import (
 )
 from app.models.ipam import Subnet
 from app.services.dns import dnssec_policy_support, technitium_api_scope
-from app.services.dns.dnssec_signers import SIGNING_DRIVERS, lock_group, signing_server_count
+from app.services.dns.dnssec_signers import (
+    SIGNING_DRIVERS,
+    UNSIGN_ORDER,
+    lock_group,
+    signing_server_count,
+)
 from app.services.dns.named_conf_validation import is_name_reference, key_reference
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE, build_geo_steering
 from app.services.dns.record_ops import (
@@ -1266,7 +1271,7 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             plan.warnings.append(
                 f"The target group has {plan.dnssec_target_signers} DNS servers, each of which "
                 f"would sign this zone with its own keys. The move is refused until the zone "
-                f"is unsigned or the target has a single DNS server (#1762)."
+                f"is unsigned or the target has a single DNS server (#1762). {UNSIGN_ORDER}"
             )
 
     if plan.acl_keys_lost:
@@ -1387,7 +1392,7 @@ async def commit_move(
             f"This zone is DNSSEC-signed and '{target_group.name}' runs "
             f"{plan.dnssec_unsupported_drivers}, which cannot sign. The zone would keep "
             f"reporting as signed while being served unsigned. Unsign it first, or pick a "
-            f"group running one of {sorted(DNSSEC_SIGN_DRIVERS)}.",
+            f"group running one of {sorted(DNSSEC_SIGN_DRIVERS)}. {UNSIGN_ORDER}",
             status_code=422,
         )
     if plan.tsig_algorithm_refusal:
@@ -1418,7 +1423,8 @@ async def commit_move(
             f"This zone is DNSSEC-signed and '{target_group.name}' has "
             f"{plan.dnssec_target_signers} DNS servers; each would sign it with its own "
             f"keys, so resolvers would see DNSKEYs the published DS does not match "
-            f"(#1762). Unsign it first, or pick a group with a single DNS server.",
+            f"(#1762). Unsign it first, or pick a group with a single DNS server. "
+            f"{UNSIGN_ORDER}",
             status_code=422,
         )
     if plan.acl_names_lost:

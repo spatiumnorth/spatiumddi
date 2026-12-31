@@ -7377,6 +7377,8 @@ export interface ZoneDnssecInfo {
   dnssec_policy_id: string | null;
   dnssec_ds_records: string[];
   dnssec_synced_at: string | null;
+  /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
+  unsigned_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;

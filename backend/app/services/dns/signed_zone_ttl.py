@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.models.dns import DNSRecord, DNSServer, DNSZone
+from app.services.dns.dnssec_signers import UNSIGN_ORDER
 
 #: named's ``max-zone-ttl`` for every policy the agent renders, in seconds.
 SIGNED_ZONE_TTL_MAX = 86400
@@ -70,7 +71,8 @@ def record_refusal_text(zone_name: str, name: str, rtype: str, ttl: int) -> str:
         f"The zone {zone_name} is DNSSEC-signed, and BIND9 does not load a signed zone "
         f"that holds a TTL over {SIGNED_ZONE_TTL_MAX} seconds (one day): the {rtype} "
         f"record {fqdn} has a TTL of {ttl}. Give it a TTL of {SIGNED_ZONE_TTL_MAX} or "
-        "less, or turn DNSSEC off for the zone first."
+        "less, or turn DNSSEC off for the zone first. "
+        f"{UNSIGN_ORDER}"
     )
 
 

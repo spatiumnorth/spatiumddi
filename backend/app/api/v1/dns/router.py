@@ -8583,6 +8583,7 @@ async def update_zone(
     # (before mutating, so an incompatible group refuses the whole update);
     # the OFF direction is deliberately ungated — see _flip_dnssec_off.
     dnssec_flip: str | None = None
+    unsign_old_value: dict[str, Any] | None = None
     if "dnssec_enabled" in changes and changes["dnssec_enabled"] != zone.dnssec_enabled:
         dnssec_flip = "dnssec_sign" if changes["dnssec_enabled"] else "dnssec_unsign"
         if dnssec_flip == "dnssec_sign":
@@ -8677,7 +8678,7 @@ async def update_zone(
     if dnssec_flip == "dnssec_sign":
         await enqueue_dnssec_op(db, zone, "dnssec_sign")
     elif dnssec_flip == "dnssec_unsign":
-        await _flip_dnssec_off(db, zone)
+        unsign_old_value = await _flip_dnssec_off(db, zone)
     # #3389: write the zone row before the audit row, so this request takes
     # the zone row before the audit-chain lock, as every record writer does.
     # Left for the commit, this UPDATE ran after the lock and deadlocked with
@@ -8710,6 +8711,7 @@ async def update_zone(
             resource_id=str(zone.id),
             resource_display=zone.name,
             changed_fields=changed_keys(before, changes),
+            old_value=unsign_old_value,
             result="success",
         )
     )
@@ -9587,6 +9589,9 @@ class ZoneDNSSECInfo(BaseModel):
     # regenerated or rolled its keys), so it has to be published at the
     # parent again. None for the first DS after signing.
     dnssec_ds_changed_at: datetime | None = None
+    # #7391 — for an unsigned zone, the DS set it had when last unsigned: what
+    # to look for, and remove, at the parent.
+    unsigned_ds_records: list[str] = []
     keys: list[DNSSECKeyState] = []
     # #1762 — the zone is signed and its group has more than one DNS server,
     # each signing with its own keys; ``signing_servers`` is that count.
@@ -9699,6 +9704,7 @@ async def get_zone_dnssec_info(
     return ZoneDNSSECInfo.model_validate(
         {
             "dnssec_ds_changed_at": await dnssec_signers.ds_changed_at(db, zone),
+            "unsigned_ds_records": await dnssec_signers.unsigned_ds_records(db, zone),
             "dnssec_multi_signer": bool(zone.dnssec_enabled) and signers > 1,
             "signing_servers": signers,
             "signing_unmanaged": unmanaged,
@@ -9771,8 +9777,12 @@ class DNSSECSignRequest(BaseModel):
     policy_id: uuid.UUID | None = None
 
 
-async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
+async def _flip_dnssec_off(db: DB, zone: DNSZone) -> dict[str, Any]:
     """Turn DNSSEC off for a zone: flag, cached key state, driver-side op.
+
+    Returns the ``old_value`` the caller puts on its audit row: the DS set this
+    clears, so it stays readable for the registrar (#7391). The parent zone is
+    not asked, so nothing here refuses on a published DS.
 
     Deliberately UNGATED (#811 review): a flip-off on a group whose drivers
     could never have signed has nothing to unsign on the wire, and gating it
@@ -9788,6 +9798,9 @@ async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
     Copilot's unsign apply, so their choreography (flag + DS/key cleanup +
     conditional enqueue) cannot drift apart.
     """
+    old_value = {
+        dnssec_signers.UNSIGNED_DS_AUDIT_KEY: [str(d) for d in zone.dnssec_ds_records or []]
+    }
     zone.dnssec_enabled = False
     # Clear cached DS + per-key state now — the BIND9 agent only reports
     # signed zones, so it won't send a keys=[] report to clear these.
@@ -9796,6 +9809,7 @@ async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
     drivers = {d for d in res.scalars().all() if d}
     if drivers and drivers <= _DRIVER_GATED_OPERATIONS["dnssec_unsign"]:
         await enqueue_dnssec_op(db, zone, "dnssec_unsign")
+    return old_value
 
 
 @router.post("/groups/{group_id}/zones/{zone_id}/dnssec/sign", response_model=ZoneResponse)
@@ -9864,20 +9878,23 @@ async def unsign_zone_dnssec(
     db: DB,
     current_user: SuperAdmin,
 ) -> ZoneResponse:
-    """Disable PowerDNS DNSSEC signing for the zone (issue #127, Phase 3c).
+    """Disable DNSSEC signing for the zone (issue #127, Phase 3c).
+
+    Remove the zone's DS record at the parent (registrar) and wait for its TTL
+    first. The call does not ask the parent and does not refuse on it (#7391);
+    the DS set it clears is kept on the audit row and in ``dnssec/info``.
 
     Mirrors :func:`sign_zone_dnssec`, minus the driver gate: turning the
     flag OFF is allowed on any group (see :func:`_flip_dnssec_off` — a hard
     gate here would leave pre-#811 flagged-but-unsignable zones with no API
     remediation). On signing-capable groups the agent deletes the
     cryptokeys via REST, removes the ``PRESIGNED`` metadata, and the zone
-    reverts to unsigned answers. Operators with a parent registrar still
-    pointing at the old DS record will see SERVFAIL on validating
-    resolvers — this endpoint does NOT walk the parent zone for them.
+    reverts to unsigned answers. A parent that still holds the old DS makes
+    validating resolvers answer SERVFAIL.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
     _reject_if_synthesised_zone(zone, "dnssec_unsign")
-    await _flip_dnssec_off(db, zone)
+    old_value = await _flip_dnssec_off(db, zone)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -9887,6 +9904,7 @@ async def unsign_zone_dnssec(
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=zone.name,
+            old_value=old_value,
             result="success",
         )
     )

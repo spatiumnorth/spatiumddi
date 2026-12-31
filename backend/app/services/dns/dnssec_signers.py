@@ -278,12 +278,50 @@ def sign_refusal_message(group_name_or_id: object, servers: int) -> str:
     )
 
 
+#: #7391 — unsigning a zone whose DS is still at the parent takes it offline for
+#: validating resolvers, so every text that sends an operator to "unsign" says
+#: the order. SpatiumDDI does not ask the parent: it cannot tell whether a DS is
+#: there, so nothing refuses on it.
+UNSIGN_ORDER = (
+    "Before unsigning a zone, remove its DS record at the parent (registrar) and "
+    "wait for that record's TTL to run out: with a DS and no signatures, "
+    "validating resolvers answer SERVFAIL for every name in the zone."
+)
+
+#: Key in an unsign audit row's ``old_value``: the DS set the zone had, which the
+#: unsign clears from the zone row (#7391).
+UNSIGNED_DS_AUDIT_KEY = "dnssec_ds_records"
+
+
+async def unsigned_ds_records(db: AsyncSession, zone: DNSZone) -> list[str]:
+    """The DS set the zone had when it was last unsigned; empty while signed.
+
+    Read from the newest audit row of an unsign, so the person can still find
+    the record to remove at the registrar after the act (#7391).
+    """
+    if zone.dnssec_enabled:
+        return []
+    old = await db.scalar(
+        select(AuditLog.old_value)
+        .where(
+            AuditLog.resource_type == "dns_zone",
+            AuditLog.resource_id == str(zone.id),
+            AuditLog.action.in_(("dnssec_unsign", "update")),
+            AuditLog.old_value.has_key(UNSIGNED_DS_AUDIT_KEY),
+        )
+        .order_by(AuditLog.timestamp.desc())
+        .limit(1)
+    )
+    return [str(d) for d in (old or {}).get(UNSIGNED_DS_AUDIT_KEY) or []]
+
+
 def add_server_refusal_message(group_name: str, signed: int) -> str:
     return (
         f"Group {group_name!r} has {signed} DNSSEC-signed zone(s) and already has a DNS "
         f"server. A second server would sign them with its own keys, or serve them "
         f"unsigned (a disabled server still serves them), so the DS published at the parent would not match it. "
-        f"Unsign the zones first, use another group, or wait for shared DNSSEC keys."
+        f"Unsign the zones first, use another group, or wait for shared DNSSEC keys. "
+        f"{UNSIGN_ORDER}"
     )
 
 
@@ -292,7 +330,8 @@ def register_warning_message(group_name: str, server_name: str, signed: int, n: 
         f"DNS agent {server_name!r} registered into group {group_name!r}, which holds "
         f"{signed} DNSSEC-signed zone(s); the group now has {n} servers each signing with "
         f"its own keys, so resolvers that reach a server whose keys the published DS does "
-        f"not match will SERVFAIL. Move the agent to another group (or unsign the zones)."
+        f"not match will SERVFAIL. Move the agent to another group (or unsign the zones). "
+        f"{UNSIGN_ORDER}"
     )
 
 
