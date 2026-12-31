@@ -24,6 +24,9 @@ Why write-through per object (instead of a bundle push):
     ``Add/Set/Remove-DhcpServerv4*`` per user action. That keeps the
     blast radius of any failure scoped to the object being edited.
 
+A scope write also owns the whole-range exclusion that stands for "no
+dynamic pool" (#7385).
+
 **Atomicity caveat (#426).** A reservation *relocation* (MAC change, or
 an IP-only change — Windows can't move a reservation's IP via ``Set-``)
 is a remove-then-add: two separate cmdlets. If the add fails after the
@@ -305,7 +308,7 @@ def _split_collapses(
     scope_id: str,
     *,
     new_range: tuple[str, str] | None = None,
-    drop_exclusion: tuple[str, str] | None = None,
+    drop_exclusions: Sequence[tuple[str, str]] = (),
     add_exclusion: tuple[str, str] | None = None,
 ) -> bool:
     """Would this write make a split scope's halves overlap?
@@ -320,14 +323,16 @@ def _split_collapses(
     """
     if serving.verdict is not Verdict.SPLIT_SCOPE:
         return False
-    drop = (norm_ip(drop_exclusion[0]), norm_ip(drop_exclusion[1])) if drop_exclusion else None
+    drop = {(norm_ip(a), norm_ip(b)) for a, b in drop_exclusions}
     unit_ranges: list[list[tuple[int, int]]] = []
     for unit in serving.units:
         merged: list[tuple[int, int]] = []
         for holder in unit:
             obs = probes[holder.member.server_id]["scopes"][scope_id]
             start, end = new_range or (obs["start_ip"], obs["end_ip"])
-            exclusions = [(a, b) for a, b in obs["exclusions"] if (norm_ip(a), norm_ip(b)) != drop]
+            exclusions = [
+                (a, b) for a, b in obs["exclusions"] if (norm_ip(a), norm_ip(b)) not in drop
+            ]
             if add_exclusion is not None:
                 exclusions.append(add_exclusion)
             ranges = effective_ranges(start, end, exclusions)
@@ -365,6 +370,8 @@ async def _plan_scope_upsert(
     *,
     new_range: tuple[str, str],
     placement: WindowsPlacement | None = None,
+    widens: bool = True,
+    drop_exclusions: Sequence[tuple[str, str]] = (),
 ) -> ScopePlan:
     """Which Windows members a scope write goes to, and whether each may create it.
 
@@ -405,7 +412,11 @@ async def _plan_scope_upsert(
             holders=[h.member.name for h in serving.holders],
         )
 
-    if _split_collapses(serving, probes, scope_id, new_range=new_range):
+    # A scope with no dynamic pool is excluded as a whole, so writing it can
+    # only take addresses away.
+    if widens and _split_collapses(
+        serving, probes, scope_id, new_range=new_range, drop_exclusions=drop_exclusions
+    ):
         _refuse_split_collapse(net, serving, f"set the range {new_range[0]}–{new_range[1]}")
 
     return ScopePlan([(by_id[h.member.server_id], False) for h in serving.holders])
@@ -615,19 +626,25 @@ async def _scope_cidr(db: AsyncSession, scope: DHCPScope) -> ipaddress._BaseNetw
         raise WindowsPushError(f"Invalid subnet CIDR on scope {scope.id}: {exc}") from exc
 
 
-async def _scope_range(
-    db: AsyncSession, scope: DHCPScope, net: ipaddress._BaseNetwork
-) -> tuple[str, str]:
-    """Derive the Windows scope Start/End range."""
-    pools_res = await db.execute(
-        select(DHCPPool).where(
-            DHCPPool.scope_id == scope.id,
-            DHCPPool.pool_type == "dynamic",
-        )
-    )
-    dynamic_pools = list(pools_res.scalars().all())
+async def _scope_pools(
+    db: AsyncSession, scope: DHCPScope, exclude_pool_ids: set[uuid.UUID] | None = None
+) -> list[DHCPPool]:
+    """The scope's pools, less any that are being deleted."""
+    res = await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope.id))
+    return [p for p in res.scalars().all() if p.id not in (exclude_pool_ids or set())]
+
+
+def _scope_range(pools: Sequence[DHCPPool], net: ipaddress._BaseNetwork) -> tuple[str, str, bool]:
+    """The Windows scope's Start/End range, and whether all of it is excluded.
+
+    Windows has one range per scope and hands out all of it. Without a dynamic
+    pool the range is the whole subnet, so that a reservation can be anywhere
+    in it, and the range is excluded as a whole (#7385): Windows then serves
+    the reservations and gives out no other address.
+    """
+    dynamic_pools = [p for p in pools if p.pool_type == "dynamic"]
     if len(dynamic_pools) == 1:
-        return str(dynamic_pools[0].start_ip), str(dynamic_pools[0].end_ip)
+        return str(dynamic_pools[0].start_ip), str(dynamic_pools[0].end_ip), False
     if len(dynamic_pools) > 1:
         raise WindowsPushError(
             "Windows DHCP supports only one dynamic range per scope. "
@@ -637,7 +654,30 @@ async def _scope_range(
     hosts = list(net.hosts())
     if not hosts:
         raise WindowsPushError(f"Subnet {net} has no usable host range")
-    return str(hosts[0]), str(hosts[-1])
+    return str(hosts[0]), str(hosts[-1]), True
+
+
+def _split_exclusions(
+    pools: Sequence[DHCPPool], start: str, end: str
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """The excluded pools that lie in ``start``-``end`` (as ``"<start> <end>"``),
+    and those that do not.
+
+    One outside the range takes nothing away there and Windows may not take it,
+    so it is sent after the scope and a refusal of it fails nothing.
+    """
+    lo, hi = ipaddress.ip_address(start), ipaddress.ip_address(end)
+    within: list[str] = []
+    outside: list[tuple[str, str]] = []
+    for p in pools:
+        if p.pool_type != "excluded":
+            continue
+        first, last = str(p.start_ip), str(p.end_ip)
+        if lo <= ipaddress.ip_address(first) and ipaddress.ip_address(last) <= hi:
+            within.append(f"{first} {last}")
+        else:
+            outside.append((first, last))
+    return sorted(within), sorted(outside)
 
 
 async def push_scope_upsert(
@@ -646,6 +686,8 @@ async def push_scope_upsert(
     *,
     adopt_existing: bool = False,
     placement: WindowsPlacement | None = None,
+    exclude_pool_ids: set[uuid.UUID] | None = None,
+    drop_exclusions: Sequence[tuple[str, str]] = (),
 ) -> None:
     """Push a scope create/update to the agentless members of the scope's group.
 
@@ -663,10 +705,15 @@ async def push_scope_upsert(
     written create-or-update; two or more are probed, and only the members
     that already hold the scope are written, update-only. ``placement``
     decides where a scope no member holds yet goes (``WindowsPlacement``).
+
+    ``exclude_pool_ids`` are pools being
+    deleted; ``drop_exclusions`` are ranges that stopped being excluded.
     """
     # Cloud/REST members first — independent of, and not gated by, the Windows
     # early-return below (a cloud-only group has no Windows members).
-    await push_cloud_scope_upsert(db, scope, adopt_existing=adopt_existing)
+    await push_cloud_scope_upsert(
+        db, scope, adopt_existing=adopt_existing, exclude_pool_ids=exclude_pool_ids
+    )
 
     win_servers = await _windows_servers_for_group(db, scope.group_id)
     if not win_servers:
@@ -678,15 +725,39 @@ async def push_scope_upsert(
         scope.options = {k: v for k, v in scope.options.items() if k != "opt-51"}
 
     net = await _scope_cidr(db, scope)
-    start, end = await _scope_range(db, scope, net)
+    pools = await _scope_pools(db, scope, exclude_pool_ids)
+    start, end, serves_none = _scope_range(pools, net)
+    hosts = list(net.hosts())
+    block = f"{hosts[0]} {hosts[-1]}"
+    keep, outside = ([], []) if serves_none else _split_exclusions(pools, start, end)
     plan = await _plan_scope_upsert(
-        scope, net, win_servers, new_range=(start, end), placement=placement
+        scope,
+        net,
+        win_servers,
+        new_range=(start, end),
+        placement=placement,
+        widens=not serves_none,
+        drop_exclusions=[(str(hosts[0]), str(hosts[-1])), *drop_exclusions],
     )
     create = {server.id: missing for server, missing in plan.targets}
     scope_id = str(net.network_address)
     lease_seconds = int(scope.lease_time or 86400)
+    # Which members had the whole-range exclusion of a scope with no dynamic
+    # pool when they were first read, before any write.
+    blanketed: set[Any] = set()
+    seen: set[Any] = set()
 
     async def _write(server: DHCPServer) -> None:
+        exclusions: dict[str, Any]
+        if serves_none:
+            exclusions = {"exact": True, "want": [block]}
+        else:
+            exclusions = {
+                "exact": False,
+                "block": block,
+                "want": keep,
+                "drop": [f"{a} {b}" for a, b in drop_exclusions],
+            }
         applied = await get_driver(server.driver).apply_scope(  # type: ignore[attr-defined]
             server,
             scope_id=scope_id,
@@ -699,6 +770,7 @@ async def push_scope_upsert(
             is_active=bool(scope.is_active),
             options=canonical_domain_options(scope.options),
             create_if_missing=create[server.id],
+            exclusions=exclusions,
         )
         if applied is False:
             # The probe saw it on this member seconds ago. Re-creating it here
@@ -709,6 +781,20 @@ async def push_scope_upsert(
                 f"try again.",
                 status_code=409,
             )
+        if server.id in blanketed:
+            for first, last in outside:
+                try:
+                    await get_driver(server.driver).apply_exclusion(  # type: ignore[attr-defined]
+                        server, scope_id=scope_id, start_ip=first, end_ip=last
+                    )
+                except Exception as exc:  # noqa: BLE001 — it changes nothing there
+                    logger.warning(
+                        "windows_dhcp_exclusion_outside_range_refused",
+                        scope=str(scope.id),
+                        server=str(server.id),
+                        range=f"{first}-{last}",
+                        error=str(exc),
+                    )
 
     async def _read(server: DHCPServer) -> Any:
         state = await get_driver(server.driver).read_scope_state(server, scope_id)  # type: ignore[attr-defined]
@@ -716,6 +802,10 @@ async def push_scope_upsert(
         # gets the stored one, so that is what "as before" means here.
         if state.get("present") and not state.get("lease"):
             state["lease"] = lease_seconds
+        if server.id not in seen:
+            seen.add(server.id)
+            if block in state.get("exclusions", []):
+                blanketed.add(server.id)
         return state
 
     async def _restore(server: DHCPServer, state: Any) -> None:
@@ -930,13 +1020,12 @@ async def push_scope_restore(db: AsyncSession, scope: DHCPScope) -> None:
         )
         return
 
-    pools = (
-        (await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope.id))).scalars().all()
-    )
+    pools = await _scope_pools(db, scope)
+    has_range = any(p.pool_type == "dynamic" for p in pools)
     for pool in pools:
-        if pool.pool_type == "dynamic":
-            # Already covered — a dynamic range is a scope property on Windows
-            # and push_scope_upsert re-applied it.
+        if pool.pool_type == "dynamic" or (pool.pool_type == "excluded" and not has_range):
+            # Already covered by push_scope_upsert: a dynamic range is a scope
+            # property on Windows, and without one the whole range is excluded.
             continue
         try:
             await push_pool_change(db, pool, action="create")
@@ -982,12 +1071,15 @@ async def push_pool_change(
     action: str,
     prev_start: str | None = None,
     prev_end: str | None = None,
+    prev_type: str | None = None,
 ) -> None:
     """Push a pool create/update/delete to the Windows members that hold the scope.
 
     * ``dynamic`` pool → scope StartRange/EndRange; push via apply_scope.
     * ``excluded`` pool → exclusion range; push via apply_exclusion /
       remove_exclusion.
+    * a change of type, or any pool of a scope with no dynamic pool → the
+      scope is pushed, which sets the range and the exclusions (#7385).
     * ``reserved`` pool → Windows has no direct equivalent. Refuse.
     """
     scope = await db.get(DHCPScope, pool.scope_id)
@@ -1025,8 +1117,17 @@ async def push_pool_change(
 
     # Dynamic pools → the Start/End range is a scope property on Windows, so
     # re-push the scope (member planning, #1110, happens inside).
-    if pool.pool_type == "dynamic":
-        await push_scope_upsert(db, scope)
+    gone = {pool.id} if action == "delete" else None
+    retyped = action == "update" and prev_type is not None and prev_type != pool.pool_type
+    has_range = any(p.pool_type == "dynamic" for p in await _scope_pools(db, scope, gone))
+    if pool.pool_type == "dynamic" or retyped or not has_range:
+        was_excluded = retyped and prev_type == "excluded" and prev_start and prev_end
+        await push_scope_upsert(
+            db,
+            scope,
+            exclude_pool_ids=gone,
+            drop_exclusions=[(str(prev_start), str(prev_end))] if was_excluded else [],
+        )
         return
 
     # Removing (or moving) an exclusion widens every holder's range, which on
@@ -1046,7 +1147,9 @@ async def push_pool_change(
             else (str(prev_start), str(prev_end))
         )
         added = None if action == "delete" else (str(pool.start_ip), str(pool.end_ip))
-        if _split_collapses(serving, probes, scope_id, drop_exclusion=dropped, add_exclusion=added):
+        if _split_collapses(
+            serving, probes, scope_id, drop_exclusions=[dropped], add_exclusion=added
+        ):
             _refuse_split_collapse(
                 net,
                 serving,

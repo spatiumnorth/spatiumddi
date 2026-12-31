@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import re
 from collections.abc import Sequence
@@ -362,6 +363,31 @@ foreach ($sid in $want) {{
 # hold different scopes, and ``run_ps`` turns every non-zero exit into the
 # same RuntimeError as a genuine failure.
 _ABSENT_TOKEN = "SPDDI-SCOPE-ABSENT"
+
+# The two halves of ``apply_scope``'s exclusion change, around the scope write.
+# ``$first`` is the state the scope is written with: off while ranges change.
+_PS_EXCLUSIONS_CHANGE = r"""$first = $state
+$ex = $data.ex
+$have = @()
+if ($present) { $have = @(Get-DhcpServerv4ExclusionRange -ScopeId $scopeId | ForEach-Object { "$($_.StartRange) $($_.EndRange)" }) }
+$want = @($ex.want | Where-Object { $_ })
+$drop = @($ex.drop)
+if ($ex.exact -or $have -contains $ex.block) { $drop = $have } else { $want = @() }
+$del = @($have | Where-Object { $drop -contains $_ -and $want -notcontains $_ })
+$add = @($want | Where-Object { $have -notcontains $_ })
+if ($del.Count + $add.Count) {
+    $first = 'InActive'
+    if ($present) { Set-DhcpServerv4Scope -ScopeId $scopeId -State InActive }
+}
+foreach ($r in $del) {
+    $a, $b = $r.Split(' ')
+    Remove-DhcpServerv4ExclusionRange -ScopeId $scopeId -StartRange $a -EndRange $b
+}"""
+_PS_EXCLUSIONS_FINISH = r"""foreach ($r in $add) {
+    $a, $b = $r.Split(' ')
+    Add-DhcpServerv4ExclusionRange -ScopeId $scopeId -StartRange $a -EndRange $b
+}
+if ($first -ne $state) { Set-DhcpServerv4Scope -ScopeId $scopeId -State $state }"""
 
 # The existence check those writes share. Enumerated, never
 # ``Get-DhcpServerv4Scope -ScopeId`` under ``SilentlyContinue`` — that returns
@@ -976,6 +1002,7 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         is_active: bool,
         options: dict[str, Any],
         create_if_missing: bool = True,
+        exclusions: dict[str, Any] | None = None,
     ) -> bool:
         """Create or update a scope on Windows DHCP. Returns whether it applied.
 
@@ -992,11 +1019,23 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         scope already lives on another member, uncoordinated with this one.
         The check sits in the same script as the write, so a plan made from a
         probe a few seconds old still cannot create what it did not intend to.
+
+        ``exclusions`` changes the scope's exclusion ranges with the same
+        write (#7385, #7386), each range a ``"<start> <end>"`` string. With
+        ``exact`` they end up being ``want``. Without it, ``drop`` is removed,
+        unless the scope has ``block`` (the whole-range exclusion of a scope
+        with no dynamic pool): then all of them are replaced by ``want``.
+        While they change the scope is switched off, so that it never hands
+        out an address between the two cmdlets.
         """
         id_options = _options_by_id(options)
-        payload_b64 = base64.b64encode(json.dumps({"options": id_options}).encode("utf-8")).decode(
-            "ascii"
-        )
+        payload: dict[str, Any] = {"options": id_options}
+        if exclusions is not None:
+            payload["ex"] = exclusions
+        payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+        change, finish, first = "", "", "$state"
+        if exclusions is not None:
+            change, finish, first = _PS_EXCLUSIONS_CHANGE, _PS_EXCLUSIONS_FINISH, "$first"
         state = "Active" if is_active else "InActive"
         create = "$true" if create_if_missing else "$false"
         # Comments for the script stay out here: it is one command line with a
@@ -1021,15 +1060,17 @@ $data       = $payload | ConvertFrom-Json
 if (-not $present -and -not {create}) {{
     '{_ABSENT_TOKEN}'
 }} else {{
+{change}
 if ($present) {{
     Set-DhcpServerv4Scope -ScopeId $scopeId -Name $name -Description $desc `
-        -LeaseDuration $lease -State $state `
+        -LeaseDuration $lease -State {first} `
         -StartRange $startRange -EndRange $endRange
 }} else {{
     Add-DhcpServerv4Scope -Name $name -Description $desc `
         -StartRange $startRange -EndRange $endRange `
-        -SubnetMask $mask -LeaseDuration $lease -State $state
+        -SubnetMask $mask -LeaseDuration $lease -State {first}
 }}
+{finish}
 
 # Reconcile option values — #426: set-then-prune (NOT wipe-then-set), so a
 # failure mid-reconcile under $ErrorActionPreference='Stop' can never leave
@@ -1263,9 +1304,13 @@ if ($o.present) {{
     $o.name = [string]$s.Name; $o.description = [string]$s.Description
     $o.lease = [long]$s.LeaseDuration.TotalSeconds; $o.state = [string]$s.State
     $o.options = $opts
+    $o.exclusions = @(Get-DhcpServerv4ExclusionRange -ScopeId $scopeId | ForEach-Object {{ "$($_.StartRange) $($_.EndRange)" }})
 }}
 {_PS_EMIT}"""
-        return await self._read_json(server, script)
+        state = await self._read_json(server, script)
+        if "exclusions" in state:
+            state["exclusions"] = sorted(_as_list(state["exclusions"]))
+        return state
 
     async def restore_scope_state(
         self, server: Any, *, scope_id: str, state: dict[str, Any]
@@ -1291,6 +1336,9 @@ if ($o.present) {{
             is_active=str(state["state"]).lower() == "active",
             options={f"opt-{k}": v for k, v in (state.get("options") or {}).items()},
             create_if_missing=False,
+            exclusions=(
+                {"exact": True, "want": state["exclusions"]} if "exclusions" in state else None
+            ),
         )
         if unlimited:
             creds = _load_credentials(server)
@@ -1828,8 +1876,6 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
     ``_OPTION_ID_TO_NAME``; unmapped IDs become ``opt-<id>`` so they're
     not silently dropped.
     """
-    import ipaddress  # noqa: PLC0415
-
     text = (raw or "").strip()
     if not text:
         return []
@@ -1858,9 +1904,13 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
         pools: list[dict[str, Any]] = []
         start = item.get("start_range")
         end = item.get("end_range")
-        if start and end:
+        # #7385 — a range that is excluded as a whole hands out nothing: it is
+        # how a scope with no dynamic pool is written. Neither the range nor
+        # that exclusion is a pool.
+        serves_none = _excluded_whole(start, end, item.get("exclusions") or [])
+        if start and end and not serves_none:
             pools.append({"start_ip": start, "end_ip": end, "pool_type": "dynamic"})
-        for ex in item.get("exclusions") or []:
+        for ex in [] if serves_none else item.get("exclusions") or []:
             if ex.get("start_ip") and ex.get("end_ip"):
                 pools.append(
                     {
@@ -1911,6 +1961,7 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
                 "is_active": (item.get("state") or "").lower() == "active",
                 "options": options,
                 "pools": pools,
+                "serves_none": serves_none,
                 "statics": statics,
                 "non_mac_statics": non_mac_statics,
                 # Did the enumeration behind each list actually succeed? (#620)
@@ -1923,6 +1974,19 @@ def _parse_scopes(raw: str) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def _excluded_whole(start: Any, end: Any, exclusions: list[dict[str, Any]]) -> bool:
+    """Whether one exclusion covers the scope's whole range."""
+    try:
+        first, last = ipaddress.IPv4Address(start), ipaddress.IPv4Address(end)
+        return any(
+            ipaddress.IPv4Address(ex["start_ip"]) <= first
+            and ipaddress.IPv4Address(ex["end_ip"]) >= last
+            for ex in exclusions
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -1964,8 +2028,6 @@ def _opt_bool(value: Any) -> bool | None:
 
 
 def _canonical_scope_id(value: Any) -> str | None:
-    import ipaddress  # noqa: PLC0415
-
     try:
         return str(ipaddress.IPv4Address(str(value).strip()))
     except (ValueError, TypeError):
