@@ -283,6 +283,27 @@ async def test_a_scan_that_waits_runs_or_has_ended_is_left_alone(
     assert (scan.status, scan.error_message) == (status, None)
 
 
+@pytest.mark.asyncio
+async def test_a_scan_that_somebody_is_cancelling_is_not_waited_for(
+    db_session: AsyncSession,
+) -> None:
+    """The bulk cancel of the Nmap page locks one scan after the other. A task
+    that has the one and waits for the other would end in a deadlock with it."""
+    lost = [await _add(db_session, "queued", 72 * _H) for _ in range(3)]
+    async with task_session() as person:
+        row = await person.get(NmapScan, lost[1], with_for_update=True)
+        assert row is not None
+        task = asyncio.create_task(_run_task(GIVE_UP))
+        done, _ = await asyncio.wait({task}, timeout=10)
+        row.status = "cancelled"
+        await person.commit()
+    await task
+
+    assert done and task.result() == {"ended": 2}
+    ended = {scan.id: scan.status for scan in await _scans(db_session)}
+    assert [ended[i] for i in lost] == ["failed", "cancelled", "failed"]
+
+
 def test_no_subnet_scan_waits_as_long_for_its_turn() -> None:
     from app.services.nmap.jobs import GIVE_UP_AFTER
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.celery_dispatch import dispatch
@@ -61,12 +61,20 @@ async def send_scan_job(db: AsyncSession, scan: NmapScan) -> bool:
 async def end_lost_scans(db: AsyncSession) -> int:
     """End every scan that has waited, or run, for more than two days."""
     now = datetime.now(UTC)
-    ended = await db.execute(
-        update(NmapScan)
+    # The bulk cancel of the Nmap page locks one scan after the other. This does
+    # not wait for a scan that somebody has locked, so the two cannot lock each
+    # other out. The next hour's run looks at such a scan again.
+    lost = (
+        select(NmapScan.id)
         .where(
             NmapScan.status.in_(OPEN_STATUSES),
             func.coalesce(NmapScan.started_at, NmapScan.created_at) < now - GIVE_UP_AFTER,
         )
+        .with_for_update(skip_locked=True)
+    )
+    ended = await db.execute(
+        update(NmapScan)
+        .where(NmapScan.id.in_(lost))
         .values(status="failed", error_message=_GIVEN_UP, finished_at=now)
         .returning(NmapScan.id)
     )

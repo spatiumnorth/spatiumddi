@@ -9,6 +9,6 @@
   lease whose scan cannot be sent leaves nothing behind, and its next
   renewal asks again. The nmap page and the Copilot say that the scan was
   not started, instead of leaving it queued. And every hour the scans
-  that have had no result for two days are ended with the reason: a
-  subnet that is full of such scans today is free again within an hour of
-  the upgrade.
+  that have had no result for two days are ended with the reason. So a
+  subnet whose places are full of scans older than that is free again
+  within an hour of the upgrade.
