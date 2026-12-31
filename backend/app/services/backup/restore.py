@@ -62,7 +62,13 @@ import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
 from app.services import forward_status
-from app.services.backup import appliance_identity, cluster_nodes, host_intents, ownership
+from app.services.backup import (
+    appliance_identity,
+    cluster_nodes,
+    dns_servers,
+    host_intents,
+    ownership,
+)
 from app.services.backup.archive import (
     BackupArchiveError,
     _pg_env_from_url,
@@ -380,6 +386,8 @@ _CLEAR_PUBLIC_SCHEMA_SQL = (
     + _LOCK_PUBLIC_TABLES_SQL
     # #6256 — read the live cluster membership while it is still there.
     + host_intents.CAPTURE_LIVE_MEMBERSHIP
+    # #7319 — and what the DNS servers serve.
+    + dns_servers.capture()
     + _DROP_PUBLIC_SCHEMA_SQL
 )
 
@@ -674,6 +682,16 @@ async def _replay_clean(
     return report
 
 
+def _settle(tables: list[str] | None = None) -> str:
+    """What every replay ends with: the restored rows that describe hosts and DNS
+    servers, brought in line with the ones there are (#6151, #6256, #7319)."""
+    return host_intents.replay_postlude(tables) + dns_servers.replay_postlude(tables)
+
+
+def _replay_warnings(report: str) -> list[str]:
+    return host_intents.restore_warnings(report) + dns_servers.restore_warnings(report)
+
+
 async def _run_psql(script: bytes | Path, db_url: str) -> list[str]:
     """Replay a plain-format (Phase 1) dump over a cleared schema (#1363).
 
@@ -688,8 +706,8 @@ async def _run_psql(script: bytes | Path, db_url: str) -> list[str]:
         for chunk in restricted_script(dump):
             yield chunk
 
-    report = await _replay_clean(framed(), db_url, postlude=host_intents.replay_postlude())
-    return host_intents.restore_warnings(report)
+    report = await _replay_clean(framed(), db_url, postlude=_settle())
+    return _replay_warnings(report)
 
 
 async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
@@ -723,15 +741,13 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
             yield chunk
 
     try:
-        report = await _replay_clean(
-            script(), db_url, producer=producer, postlude=host_intents.replay_postlude()
-        )
+        report = await _replay_clean(script(), db_url, producer=producer, postlude=_settle())
     finally:
         # _replay_clean reaps the producer on every path it owns; this covers
         # a failure before it gets that far (terminating connections, starting
         # psql), which would otherwise leave pg_restore blocked on a full pipe.
         await _stop(producer)
-    return host_intents.restore_warnings(report)
+    return _replay_warnings(report)
 
 
 # #1693 — the foreign keys of the tables a selective restore reloads are set
@@ -910,6 +926,7 @@ def _selective_prelude(tables: list[str]) -> str:
         + _REFUSE_A_WIDER_CASCADE_SQL.format(tables=array)
         # #6256 — as in a full restore, read before the rows go.
         + (host_intents.CAPTURE_LIVE_MEMBERSHIP if "appliance" in tables else "")
+        + dns_servers.capture(tables)
         + f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE;\n"
         + _SET_ASIDE_FOREIGN_KEYS_SQL.format(tables=array)
         # An archive taken before a contract migration still names the
@@ -988,13 +1005,13 @@ async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]
             db_url,
             producer=producer,
             prelude=_selective_prelude(tables),
-            postlude=_selective_postlude(tables) + host_intents.replay_postlude(tables),
+            postlude=_selective_postlude(tables) + _settle(tables),
         )
     finally:
         # As in _run_pg_restore: reap the producer on a failure before the
         # replay owned it.
         await _stop(producer)
-    return host_intents.restore_warnings(report)
+    return _replay_warnings(report)
 
 
 async def _write_pre_restore_safety_dump(db) -> str | None:
@@ -1665,6 +1682,10 @@ async def _apply_backup_restore_inner(
     except Exception as exc:  # noqa: BLE001
         logger.error("backup_restore_unmapped_columns_drop_failed", error=str(exc))
 
+    # #7319 — an archive older than the number that makes a DNS server write its
+    # zones again could not be given one by the replay.
+    dns_server_warnings = await dns_servers.settle_after_upgrade(db_url, restored_tables)
+
     # #6255 — an older archive stores "unsigned" for domains nothing had
     # looked up. Non-fatal; a put-back restores an older schema.
     if not put_back and (restored_tables is None or "domain" in restored_tables):
@@ -1823,6 +1844,7 @@ async def _apply_backup_restore_inner(
     # #6151 — what the replay found pending in the archive and dropped. The
     # ``or []`` is for tests that stand a replay in with a stub.
     post_warnings.extend(host_warnings or [])
+    post_warnings.extend(dns_server_warnings)
     post_warnings.extend(cluster.warnings)
 
     # Say plainly that the restore reached past the ticked sections.

@@ -136,6 +136,7 @@ from app.services.dns.server_move import (
     group_view_names,
     views_unsupported_drivers,
 )
+from app.services.dns.server_resync import resync_stamp
 from app.services.dns.soa_timers import (
     AGENT_FEATURES_HEADER,
     reconcile_soa_timers,
@@ -760,6 +761,9 @@ async def agent_register(
             is_primary=not has_primary,
             # ``notes`` is the operator's field; the agent never writes it.
             agent_version=_reported_agent_version(body.version),
+            # #7319 — the agent may hold zones from another row, one that a restore
+            # of an older backup took away. Its first bundle has to differ from them.
+            zone_resync_seq=resync_stamp(),
         )
         pending_approval = require_approval
         db.add(server)
@@ -815,6 +819,7 @@ async def agent_register(
             server.agent_version = reported
         if server.agent_id is None:
             server.agent_id = uuid.UUID(body.agent_id) if body.agent_id else uuid.uuid4()
+            server.zone_resync_seq = resync_stamp()  # as for a new row
         elif (
             appliance is not None and body.agent_id and server.agent_id != uuid.UUID(body.agent_id)
         ):

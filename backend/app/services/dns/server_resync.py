@@ -64,10 +64,25 @@ from app.services.lock_order import lock_zone_rows
 # BIND9 via loopback AXFR, PowerDNS via its REST API). Technitium has none.
 INGEST_DRIVERS = frozenset({"bind9", "powerdns"})
 
+# Where ``resync_stamp`` counts from. The column is a 32-bit integer, which holds the
+# seconds from here until 2094.
+RESYNC_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+
 # How long a re-enabled server's re-render waits for its ingest reports: two
 # 180 s sweeps plus the agent's 30 s start delay and the transfer time of a
 # sweep over many zones. Past it the re-render goes ahead without them.
 RESYNC_INGEST_WAIT = timedelta(minutes=7)
+
+
+def resync_stamp() -> int:
+    """A ``zone_resync_seq`` that no agent has been sent yet (#7319).
+
+    For a server whose earlier number is not known, because its row is new here or
+    comes from a backup: an agent may hold a bundle with any small number, and one
+    that is sent the same number again keeps the zones it has. The numbers before
+    were counted up from 0 or are the time of an earlier stamp, so the time now is
+    past them."""
+    return int((datetime.now(UTC) - RESYNC_EPOCH).total_seconds())
 
 
 async def force_zone_resync(db: AsyncSession, server: DNSServer) -> int:

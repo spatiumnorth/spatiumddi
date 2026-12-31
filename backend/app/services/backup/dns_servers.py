@@ -1,0 +1,303 @@
+"""Bring every DNS server to the restored records (#7319).
+
+An agent writes its zones again only when the structural tag of its bundle moves.
+In a group without views neither the records nor the serial are part of that tag:
+a change reaches the server as a queued op. A restore replaces the rows and queues
+nothing, so an agent was told that nothing had changed, and its server went on
+serving the records from before the restore.
+
+So the replay settles the DNS servers itself, in its own transaction: nothing reads
+the restored rows before they are settled, and a restore that is cut short leaves
+nothing half done. It reads the live rows before it clears them (:func:`capture`),
+and :func:`replay_postlude`:
+
+* makes every agent write all its zones once. ``dns_server.zone_resync_seq`` is part
+  of the tag, but one more than the archive's copy of it can be the number the agent
+  holds already. It takes the time instead (:func:`.server_resync.resync_stamp`). A
+  bundle stored in the archive is not served again;
+* moves each zone's serial past the highest one it was served at, so that a secondary
+  follows the restored zone instead of keeping its newer copy. Where nobody here can
+  know that one, it goes far past the one it knows: for a zone deleted since the
+  backup, one whose clients write to it, and every zone of a restore on another install;
+* drops the changes still queued for those servers. The full write has every restored
+  record, and a queued op would put an older one on top of it.
+
+A server that is away at the time finds all of it at its next poll. Servers without an
+agent have no bundle, and their zones keep the serial they have: nothing would ever
+report a new one.
+
+The rows are the archive's, in the archive's schema. An archive older than
+``zone_resync_seq`` is settled after the schema upgrade
+(:func:`settle_after_upgrade`).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Collection
+
+import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.db import task_connect_args
+from app.drivers.dns import AGENTLESS_DRIVERS
+from app.services.dns.rrset import RRSET_OPS
+from app.services.dns.serial import SERIAL_MODULUS
+from app.services.dns.server_resync import RESYNC_EPOCH
+
+logger = structlog.get_logger(__name__)
+
+# A restore that reloads none of these leaves what every server serves as it is.
+_SERVED_TABLES = frozenset({"dns_server", "dns_zone", "dns_record"})
+
+_MARKER = "spatium-restored-dns"
+_REPORT_RE = re.compile(_MARKER + r"-(failed): (.*)")
+
+
+def _sql_list(values: Collection[str]) -> str:
+    return "(" + ", ".join(f"'{v}'" for v in sorted(values)) + ")"
+
+
+_HAS_AGENT = f"driver NOT IN {_sql_list(AGENTLESS_DRIVERS)}"
+
+_TODAY = "to_char(now() AT TIME ZONE 'UTC', 'YYYYMMDD')::bigint * 100"
+
+# How far past ours a reported serial is believed, or past today's number, as when an
+# agent reports one (``agents._SERIAL_ADOPT_HEADROOM``).
+_BELIEVED_AHEAD = 1_000_000
+
+# How far to go past the serial we know when the zone can have been served at a later
+# one: more changes than it has had since.
+_MISSED_CHANGES = 100_000
+
+
+def _ahead(serial: str, of: str) -> str:
+    """How far ``serial`` is past ``of``: later when it is above 0 and below 2^31
+    (RFC 1982)."""
+    return f"((({serial}) - ({of})) % {SERIAL_MODULUS} + {SERIAL_MODULUS}) % {SERIAL_MODULUS}"
+
+
+# A zone's serial here is the latest one it is known to be served at: ours, or what a
+# server last reported past it (a signed zone, a client's own updates).
+_CAPTURE = f"""
+DO $spatium$
+BEGIN
+    IF to_regclass('public.dns_server') IS NULL OR to_regclass('public.dns_zone') IS NULL THEN
+        RETURN;  -- a new database: nothing was served from it
+    END IF;
+    CREATE TEMPORARY TABLE spatium_live_dns_server ON COMMIT DROP AS
+        SELECT s.id, (to_jsonb(s) ->> 'zone_resync_seq')::bigint AS zone_resync_seq,
+               (to_jsonb(s) ->> 'bundle_dirty_seq')::bigint AS bundle_dirty_seq
+          FROM public.dns_server s;
+    CREATE TEMPORARY TABLE spatium_live_dns_zone ON COMMIT DROP AS
+        SELECT z.id, z.group_id, lower(rtrim(z.name, '.')) AS name,
+               z.dynamic_update_enabled AS by_clients,
+               z.group_id IN (SELECT group_id FROM public.dns_server
+                               WHERE {_HAS_AGENT}) AS by_agent,
+               (z.last_serial + coalesce(max(r.ahead) FILTER (
+                   WHERE r.ahead < {2**31}
+                     AND (r.ahead <= {_BELIEVED_AHEAD}
+                          OR r.current_serial <= {_TODAY} + {_BELIEVED_AHEAD})
+               ), 0)) % {SERIAL_MODULUS} AS serial
+          FROM public.dns_zone z
+          LEFT JOIN LATERAL (
+              SELECT st.current_serial, {_ahead("st.current_serial", "z.last_serial")} AS ahead
+                FROM public.dns_server_zone_state st
+               WHERE st.zone_id = z.id
+          ) r ON true
+         GROUP BY z.id;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{_MARKER}-failed: %', SQLERRM;
+END
+$spatium$;
+"""
+
+# What each column of an agent server's row becomes: ``s`` is the restored row, ``l``
+# the live one. An older archive's table does not have them all.
+_SERVER_COLUMNS = {
+    "zone_resync_seq": (
+        "GREATEST(s.zone_resync_seq, l.zone_resync_seq, extract(epoch FROM "
+        f"now() - timestamptz '{RESYNC_EPOCH.isoformat()}')::bigint) + 1"
+    ),
+    "zone_resync_pending_since": "NULL",
+    # Past both, so that neither a bundle stored in the archive nor one still being
+    # rendered from the live rows is taken for the restored one.
+    "bundle_dirty_seq": "GREATEST(s.bundle_dirty_seq, l.bundle_dirty_seq) + 1",
+    "bundle_dirty_at": "now()",
+    "bundle_watermark": "NULL",
+    # Nothing has been sent from the restored rows yet.
+    "last_config_etag": "NULL",
+}
+
+_SETTLE_SERVERS = """
+DO $spatium$
+DECLARE
+    assignments text;
+BEGIN
+    CREATE TEMPORARY TABLE IF NOT EXISTS spatium_live_dns_server (
+        id uuid, zone_resync_seq bigint, bundle_dirty_seq bigint
+    ) ON COMMIT DROP;
+    SELECT string_agg(format('%I = %s', c.column_name, v.expression), ', ') INTO assignments
+      FROM information_schema.columns c
+      JOIN (VALUES {columns}) AS v (col, expression) ON v.col = c.column_name
+     WHERE c.table_schema = 'public' AND c.table_name = 'dns_server';
+    IF assignments IS NOT NULL THEN
+        EXECUTE 'UPDATE public.dns_server AS t SET ' || assignments
+             || ' FROM public.dns_server s'
+             || ' LEFT JOIN pg_temp.spatium_live_dns_server l ON l.id = s.id'
+             || $q$ WHERE s.id = t.id AND s.{has_agent}$q$;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-failed: %', SQLERRM;
+END
+$spatium$;
+"""
+
+# The number after the later of the archive's and the live one, as
+# ``serial.compute_next_serial`` counts. A zone is looked up by its name as well: one
+# deleted and made again since the backup has another id, and is served under this name.
+# A group whose first agent server was added since the backup has none in the archive,
+# but that server serves its zones, and registers again.
+_SETTLE_SERIALS = """
+DO $spatium$
+BEGIN
+    IF to_regclass('public.dns_zone') IS NULL THEN
+        RETURN;
+    END IF;
+    CREATE TEMPORARY TABLE IF NOT EXISTS spatium_live_dns_zone (
+        id uuid, group_id uuid, name text, by_clients boolean, by_agent boolean, serial bigint
+    ) ON COMMIT DROP;
+    CREATE TEMPORARY TABLE spatium_dns_serial ON COMMIT DROP AS
+        WITH restored AS (
+            SELECT id, group_id, lower(rtrim(name, '.')) AS name, last_serial::bigint AS serial
+              FROM public.dns_zone
+             WHERE zone_type = 'primary'
+               AND group_id IN (SELECT group_id FROM public.dns_server WHERE {has_agent}
+                                UNION
+                                SELECT group_id FROM pg_temp.spatium_live_dns_zone
+                                 WHERE by_agent)
+        ), served AS (
+            SELECT r.id, l.by_clients, {ahead} AS ahead
+              FROM restored r JOIN pg_temp.spatium_live_dns_zone l ON l.id = r.id
+            UNION ALL
+            SELECT r.id, l.by_clients, {ahead}
+              FROM restored r JOIN pg_temp.spatium_live_dns_zone l USING (group_id, name)
+        ), known AS (
+            SELECT r.id, count(s.id) > 0 AND NOT bool_or(s.by_clients) AS is_known,
+                   (r.serial + coalesce(max(s.ahead) FILTER (WHERE s.ahead < 2147483648), 0))
+                   % {modulus} AS serial
+              FROM restored r LEFT JOIN served s ON s.id = r.id
+             GROUP BY r.id, r.serial
+        )
+        SELECT id, (GREATEST({today}, serial + 1)
+                    + CASE WHEN is_known THEN 0 ELSE {missed} END) % {modulus} AS serial
+          FROM known;
+    IF EXISTS (SELECT 1 FROM pg_temp.spatium_dns_serial WHERE serial > 2147483647)
+       AND EXISTS (
+           SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'dns_zone'
+              AND column_name = 'last_serial' AND data_type = 'integer') THEN
+        -- An archive from before the upgrade that does the same.
+        ALTER TABLE public.dns_zone ALTER COLUMN last_serial TYPE bigint;
+    END IF;
+    -- Never 0, which stands for a zone without a number.
+    UPDATE public.dns_zone z SET last_serial = GREATEST(n.serial, 1)
+      FROM pg_temp.spatium_dns_serial n WHERE n.id = z.id;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-failed: %', SQLERRM;
+END
+$spatium$;
+"""
+
+# Signing and unsigning stay: they say what the restored zone says. A key rollover is
+# done once, and it was asked for before the backup.
+_SETTLE_QUEUE = """
+DO $spatium$
+BEGIN
+    IF to_regclass('public.dns_record_op') IS NOT NULL THEN
+        DELETE FROM public.dns_record_op o USING public.dns_server s
+         WHERE s.id = o.server_id AND s.{has_agent}
+           AND o.state IN ('pending', 'in_flight') AND o.op IN {dropped};
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-failed: %', SQLERRM;
+END
+$spatium$;
+"""
+
+
+def _fill(block: str) -> str:
+    # ``replace``, not ``format``: the blocks have their own ``%`` and quoting.
+    for name, value in {
+        "marker": _MARKER,
+        "has_agent": _HAS_AGENT,
+        "columns": ", ".join(f"('{c}', $e${e}$e$)" for c, e in _SERVER_COLUMNS.items()),
+        "ahead": _ahead("l.serial", "r.serial"),
+        "today": _TODAY,
+        "missed": str(_MISSED_CHANGES),
+        "modulus": str(SERIAL_MODULUS),
+        "dropped": _sql_list({*RRSET_OPS, "dnssec_rollover"}),
+    }.items():
+        block = block.replace("{" + name + "}", value)
+    return block
+
+
+def _reloads_what_is_served(tables: Collection[str] | None) -> bool:
+    return tables is None or not _SERVED_TABLES.isdisjoint(tables)
+
+
+def capture(tables: Collection[str] | None = None) -> str:
+    """SQL for after a replay has locked the tables and before it clears them.
+
+    ``tables`` is what a selective restore reloads, None for a full one, here and in
+    :func:`replay_postlude`."""
+    return _CAPTURE if _reloads_what_is_served(tables) else ""
+
+
+def replay_postlude(tables: Collection[str] | None = None) -> str:
+    """SQL for the end of a replay's transaction."""
+    if not _reloads_what_is_served(tables):
+        return ""
+    return _fill(_SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE)
+
+
+async def settle_after_upgrade(db_url: str, tables: Collection[str] | None = None) -> list[str]:
+    """Settle the servers an older archive had no ``zone_resync_seq`` for.
+
+    The column is there now, and 0 says that the replay did not set it. Does nothing
+    when the replay did. Returns the warning for the restore's answer, if any."""
+    if not _reloads_what_is_served(tables):
+        return []
+    unsettled = text(
+        f"SELECT count(*) FROM public.dns_server WHERE {_HAS_AGENT} AND zone_resync_seq = 0"
+    )
+    engine = create_async_engine(db_url, poolclass=NullPool, connect_args=task_connect_args())
+    try:
+        async with engine.begin() as conn:
+            if await conn.scalar(unsettled):
+                await conn.exec_driver_sql(_fill(_SETTLE_SERVERS))
+                if await conn.scalar(unsettled):
+                    return [_not_settled("a server still has no new number")]
+    except Exception as exc:  # noqa: BLE001 — the data is in; say so
+        return [_not_settled(str(exc))]
+    finally:
+        await engine.dispose()
+    return []
+
+
+def _not_settled(why: str) -> str:
+    logger.error("backup_restore_dns_servers_not_settled", error=why)
+    return (
+        f"Could not have the DNS servers write the restored records ({why}). One may go on "
+        "serving the records from before the restore: restart the DNS agent of each "
+        "server, and compare a zone on its Drift tab."
+    )
+
+
+def restore_warnings(replay_stderr: str) -> list[str]:
+    """What the restore answer says about :func:`replay_postlude`, read off the
+    replay's stderr. Empty when all went well."""
+    failed = [m.group(2).strip() for m in _REPORT_RE.finditer(replay_stderr)]
+    return [_not_settled("; ".join(failed))] if failed else []
