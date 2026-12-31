@@ -438,43 +438,64 @@ def _opnsense_client(router: OPNsenseRouter) -> OPNsenseClient:
     )
 
 
+async def _opnsense_held(client: OPNsenseClient, alias: str, listed: set[str]) -> set[str] | None:
+    """What an alias holds, None when the firewall has no alias of that name.
+
+    That one lists as empty, and so does an alias that is switched off, or that the
+    firewall could not read. Then the settings of the alias count (#6991)."""
+    if listed:
+        return listed
+    try:
+        return await client.alias_content(alias)
+    except OPNsenseClientError as exc:
+        if exc.status_code != 404:
+            raise
+        return listed  # it does not know the question, and blocks have to go on
+
+
 async def _opnsense_read(client: OPNsenseClient, alias: str) -> tuple[set[str], set[str]]:
     """What the alias that is set lists, and what it holds.
 
-    An empty list says little: the alias can be switched off, and a name that the firewall
-    does not have lists as empty too. Then the name is wrong, or the alias was renamed on
-    one side so far, and nothing on record counts for it (#6991)."""
+    When the firewall has no such alias, the name is wrong, or the alias was renamed on
+    one side so far. Nothing on record may change for that."""
     listed = set(await client.alias_list_addresses(alias))
-    held = listed or await client.alias_content(alias)
+    held = await _opnsense_held(client, alias, listed)
     if held is None:
         raise OPNsenseClientError(f"the firewall has no alias {alias}")
     return listed, held
 
 
 async def _opnsense_members(client: OPNsenseClient, alias: str) -> set[str] | None:
-    """What an alias lists. None when the firewall does not have it any more."""
+    """What an alias holds, None when the firewall does not have it any more."""
     try:
         listed = set(await client.alias_list_addresses(alias))
     except OPNsenseClientError as exc:
         if exc.status_code == 404:
             return None
         raise
-    return listed if listed or await client.alias_exists(alias) else None
+    return await _opnsense_held(client, alias, listed)
 
 
 def _opnsense_take(
     client: OPNsenseClient, here: str, members: dict[str, set[str] | None], taken: list[str]
 ) -> _Take:
-    """``members``: what each alias lists, read once."""
+    """``members``: what each alias holds, read once."""
 
     async def take(alias: str, address: str) -> None:
         if alias not in members:
             members[alias] = await _opnsense_members(client, alias)
-        listed = members[alias]
-        # An address of ours can be in an alias that lists as empty, see ``_opnsense_read``.
-        if listed is not None and (address in listed or not listed):
+        held = members[alias]
+        if held is None:
+            return
+        if address in held:
             await client.alias_delete_address(alias, address)
             taken.append(_named(address, alias, here))
+        elif not held:  # empty, as far as the firewall can say: sent all the same, to be safe
+            try:
+                await client.alias_delete_address(alias, address)
+            except OPNsenseClientError as exc:
+                if _unanswered(exc):
+                    raise
 
     return take
 
@@ -589,7 +610,7 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
             await _opnsense_renamed(client, alias, held, pushes, block_by_id)
             if await _note_first(db, "opnsense", router.id, active_blocks, pushes, alias, held):
                 return await reconcile_opnsense(db, router)  # from the start, in a new turn
-            take = _opnsense_take(client, alias, {alias: on_device}, removed_vals)
+            take = _opnsense_take(client, alias, {alias: held}, removed_vals)
 
             # Lift blocks that are no longer active (or whose row is gone).
             await _lift(db, summary, _to_lift(pushes, block_by_id, now), alias, take, _ALIAS)

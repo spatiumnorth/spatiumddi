@@ -95,6 +95,7 @@ class _OPNsense(_Device):
         super().__init__()
         self.asked: list[str] = []
         self.off: set[str] = set()  # aliases that are switched off: they list as empty
+        self.bare: set[str] = set()  # aliases whose settings hold no addresses
 
     def rename(self, old: str, new: str) -> None:
         """On the firewall. What the alias holds goes along, and the old name is gone."""
@@ -107,9 +108,12 @@ class _OPNsense(_Device):
 
     async def alias_content(self, alias: str) -> set[str] | None:
         self.asked.append(alias)
-        if f"find {alias}" in self.refuses:
-            raise OPNsenseClientError(self.refuses[f"find {alias}"], status_code=500)
-        return None if alias in self.gone else set(self.held[alias])
+        answer = self.refuses.get(f"find {alias}")
+        if answer:
+            raise OPNsenseClientError(answer, status_code=int(answer[5:]))
+        if alias in self.gone:
+            return None
+        return set() if alias in self.bare else set(self.held[alias])
 
     async def alias_list_addresses(self, alias: str) -> list[str]:
         if alias in self.gone:
@@ -562,6 +566,24 @@ async def test_a_disarm_that_breaks_is_said_on_the_target(
 
 
 @pytest.mark.parametrize("target", ["unifi"], indirect=True)
+async def test_a_lift_without_an_answer_does_not_hold_up_the_other_blocks(
+    target: _Target,
+) -> None:
+    """In a pass, that is. A disarm has nothing else to do."""
+    block = await target.block()
+
+    async def away(site: str, mac: str) -> None:
+        raise UnifiClientError("timed out") from httpx.ReadTimeout("timed out")
+
+    target.device.unblock_client = away
+    await target._call("DELETE", f"/blocks/{block}")
+    second = await target.block("02:57:80:00:17:02")
+    assert await target.says(second) == [("pushed", None)]
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "timed out" in error
+
+
+@pytest.mark.parametrize("target", ["unifi"], indirect=True)
 @pytest.mark.parametrize("then", ["the next pass", "another site"])
 async def test_a_client_whose_block_was_not_answered_in_time_is_on_record(
     target: _Target, then: str
@@ -781,6 +803,39 @@ async def test_a_block_that_is_made_under_a_wrong_name_leaves_an_older_entry(
 
 
 @OPNSENSE
+async def test_a_firewall_that_cannot_be_asked_for_an_alias_gets_its_blocks(
+    target: _Target,
+) -> None:
+    """It answers 404 to the question itself. Blocks come and go there as before."""
+    target.device.refuses = {f"find {alias}": "HTTP 404" for alias in ("trial", "blocked")}
+    block = await target.block()
+    assert target.device.where(IP) == ["trial"]
+    assert await target.says(block) == [("pushed", None)]
+    await target.arm("blocked")
+    await target.settle()
+    assert target.device.where(IP) == ["blocked"]
+    await target.lift(block)
+    assert target.device.where(IP) == []
+    assert await target.says(block) == []
+    assert (await target.row()).last_block_sync_error is None
+
+
+@OPNSENSE
+async def test_an_empty_alias_that_the_firewall_cannot_say_a_word_on_is_left_alone(
+    target: _Target,
+) -> None:
+    """Any other answer than a 404 may come from a firewall that is only starting."""
+    target.device.refuses["find trial"] = "HTTP 503"
+    block = await target.block()
+    assert target.device.did == []
+    assert await target.says(block) == []
+    assert (await target.row()).last_block_sync_error == "HTTP 503"
+    target.device.refuses.clear()
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+
+
+@OPNSENSE
 async def test_a_row_without_a_place_gets_none_from_a_wrong_name(target: _Target) -> None:
     """A worker of the version before has pushed it."""
     block = await target.block()
@@ -824,13 +879,16 @@ async def test_a_disarm_names_an_alias_that_the_firewall_does_not_have(target: _
 
 
 @OPNSENSE
+@pytest.mark.parametrize("bare", [False, True], ids=["in its settings", "only in its table"])
 @pytest.mark.parametrize("by", ["lift", "disarm", "another name"])
 async def test_an_address_is_taken_out_of_an_alias_that_lists_as_empty(
-    target: _Target, by: str
+    target: _Target, by: str, bare: bool
 ) -> None:
     """It is switched off, or the firewall could not read it. The address is still in it."""
     block = await target.block()
     target.device.off.add("trial")
+    if bare:
+        target.device.bare.add("trial")
     if by == "lift":
         await target.lift(block)
     elif by == "disarm":
@@ -842,6 +900,22 @@ async def test_an_address_is_taken_out_of_an_alias_that_lists_as_empty(
     target.device.off.clear()
     assert target.device.where(IP) == (["blocked"] if by == "another name" else [])
     assert await target.says(block) == ([("pushed", None)] if by == "another name" else [])
+
+
+@OPNSENSE
+async def test_an_address_of_ours_is_sent_again_while_its_alias_lists_as_empty(
+    target: _Target,
+) -> None:
+    """Somebody has emptied the table by hand, and the settings still have the address."""
+    target.device.held["trial"].add("192.0.2.69")
+    theirs, ours = await target.block("192.0.2.69"), await target.block()
+    target.device.off.add("trial")
+    target.device.did.clear()
+    await target.settle()
+    assert target.device.did == ["put trial", "reload"]
+    for block, older in ((theirs, True), (ours, False)):
+        assert await target.says(block) == [("pushed", None)]
+        assert [p["there_before"] for p in await target.pushes(block)] == [older]
 
 
 @OPNSENSE

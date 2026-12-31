@@ -1069,7 +1069,7 @@ class OPNsenseClient:
         content = item.get("content") if isinstance(item, dict) else None
         if not isinstance(content, dict):
             return set()
-        chosen = [k for k, v in content.items() if isinstance(v, dict) and v.get("selected")]
+        chosen = [k for k, v in content.items() if isinstance(v, dict) and v.get("selected") == 1]
         return {_alias_entry(text) for text in chosen if text}
 
     async def alias_add_address(self, alias: str, address: str) -> None:
