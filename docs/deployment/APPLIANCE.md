@@ -5110,6 +5110,10 @@ so a first-time operator never gets stuck looking for the upload.
    moved (if it is there; writes to Redis wait a few seconds, #7033) → drain →
    `spatium-upgrade-slot apply` → set-next-boot → reboot →
    health-gate → DaemonSet-ready gate → uncordon → settle pause.
+   While the API server does not answer, cordon, drain and uncordon ask
+   it again for up to five minutes. The drain does not take that time
+   from the two minutes the pods have to leave the node, and an error
+   that comes of it names the API server (#7151).
 7. Live progress streams into the Plan banner (per-node state pills
    + ETA). Halt / Resume / Abort buttons exposed.
    A Halt or Abort takes effect when the node in flight ends: the drive
