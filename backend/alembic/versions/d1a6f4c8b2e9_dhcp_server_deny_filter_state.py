@@ -13,7 +13,7 @@ Disabled and expired blocks count too: they have a row, and their entry was
 never removed.
 
 Revision ID: d1a6f4c8b2e9
-Revises: e3a7c5d91f24
+Revises: b7d4e1a93c52
 Create Date: 2026-12-22
 """
 
@@ -23,7 +23,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "d1a6f4c8b2e9"
-down_revision = "e3a7c5d91f24"
+down_revision = "b7d4e1a93c52"
 branch_labels = None
 depends_on = None
 
