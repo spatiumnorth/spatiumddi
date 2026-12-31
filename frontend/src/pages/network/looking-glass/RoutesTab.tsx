@@ -196,6 +196,18 @@ export function RoutesTab({
     staleTime: 30_000,
   });
   const peers = peersQ.data ?? [];
+  // The routes of a peer whose collector does not report are not withdrawn:
+  // nobody saw them go. The list says that they are the last ones reported.
+  // (A state that was itself reported as "unknown" is no such case.)
+  const unseen = peers
+    .filter(
+      (p) =>
+        p.enabled &&
+        p.session_state === "unknown" &&
+        p.last_reported_state !== "unknown" &&
+        (!applied.peerId || p.id === applied.peerId),
+    )
+    .map((p) => p.name);
 
   // One shared cached query for the well-known community catalog — avoids
   // an N+1 per-row lookup (mirrors the CustomerChip precedent).
@@ -337,6 +349,18 @@ export function RoutesTab({
         <FormError className="text-sm text-destructive">
           {errMsg(error, "Failed to load routes.")}
         </FormError>
+      )}
+
+      {unseen.length > 0 && (
+        <p
+          role="status"
+          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        >
+          Routes of {unseen.slice(0, 3).join(", ")}
+          {unseen.length > 3 && ` and ${unseen.length - 3} more`} are shown as
+          last reported: {unseen.length === 1 ? "its" : "their"} collector does
+          not report.
+        </p>
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">

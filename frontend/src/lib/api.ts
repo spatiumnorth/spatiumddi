@@ -20283,14 +20283,16 @@ export type BGPLGAddressFamily =
   | "vpnv4"
   | "vpnv6";
 
-// idle | connect | active | opensent | openconfirm | established (GoBGP FSM).
+// idle | connect | active | opensent | openconfirm | established (GoBGP FSM),
+// or unknown while the session's collector does not report.
 export type BGPLGSessionState =
   | "idle"
   | "connect"
   | "active"
   | "opensent"
   | "openconfirm"
-  | "established";
+  | "established"
+  | "unknown";
 
 export type BGPLGRpkiStatus = "valid" | "invalid" | "unknown";
 
@@ -20374,6 +20376,8 @@ export interface BGPLGPeer {
   description: string;
   // Runtime state (collector-reported via heartbeat).
   session_state: BGPLGSessionState;
+  /** What the collector reported last; null while it has not reported. */
+  last_reported_state: string | null;
   uptime_started_at: string | null;
   prefixes_received: number;
   prefixes_accepted: number;
@@ -20393,11 +20397,14 @@ export interface BGPLGSession {
   collector_id: string;
   collector_name: string;
   collector_status: string;
+  collector_enabled: boolean;
+  collector_last_seen_at: string | null;
   local_asn: number;
   peer_asn: number;
   peer_address: string;
   enabled: boolean;
   session_state: BGPLGSessionState;
+  last_reported_state: string | null;
   uptime_started_at: string | null;
   prefixes_received: number;
   prefixes_accepted: number;
@@ -20486,6 +20493,8 @@ export interface BGPLGDashboardSummary {
   peers_total: number;
   peers_established: number;
   peers_down: number;
+  /** Their collector does not report, so nobody sees the session. */
+  peers_unknown: number;
   routes_rpki_invalid: number;
   routes_flapping: number;
 }
@@ -20523,6 +20532,7 @@ export interface BGPLGPeerDetailCollector {
   host: string | null;
   status: string;
   last_seen_ip: string | null;
+  last_seen_at: string | null;
   agent_version: string | null;
   enabled: boolean;
 }

@@ -26,6 +26,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Field, errMsg, humanDuration, humanTime, inputCls } from "../_shared";
 import { PeerDetailModal } from "./PeerDetailModal";
+import { whyUnknown } from "./unknown-session";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -40,6 +41,7 @@ export const STATE_COLOR: Partial<Record<BGPLGSessionState, string>> = {
   opensent: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
   openconfirm: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
   idle: "bg-rose-500/15 text-rose-700 dark:text-rose-400",
+  // "unknown" takes the fallback: nobody sees the session, so neither colour.
 };
 export const FALLBACK_STATE_COLOR =
   "bg-zinc-100 text-zinc-700 dark:bg-zinc-500/15 dark:text-zinc-300";
@@ -180,6 +182,17 @@ export function SessionsTab({
                       ),
                     )
                   : null;
+              const why =
+                s.session_state === "unknown" &&
+                whyUnknown(
+                  {
+                    name: s.collector_name,
+                    status: s.collector_status,
+                    enabled: s.collector_enabled,
+                    last_seen_at: s.collector_last_seen_at,
+                  },
+                  s.last_reported_state,
+                );
               return (
                 <tr
                   key={s.peer_id}
@@ -217,6 +230,11 @@ export function SessionsTab({
                       <span className="ml-1 text-[10px] text-muted-foreground">
                         (disabled)
                       </span>
+                    )}
+                    {why && (
+                      <div className="mt-1 max-w-[16rem] text-[10px] text-muted-foreground">
+                        {why}
+                      </div>
                     )}
                   </td>
                   <td className="px-3 py-2 align-top text-muted-foreground">

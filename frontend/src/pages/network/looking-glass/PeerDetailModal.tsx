@@ -17,6 +17,7 @@ import { BgpRouteMiniTable } from "@/components/network/bgp-route-table";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { errMsg, humanDuration, humanTime } from "../_shared";
 import { FALLBACK_STATE_COLOR, STATE_COLOR } from "./SessionsTab";
+import { whyUnknown } from "./unknown-session";
 
 const AF_LABELS: Partial<Record<BGPLGAddressFamily, string>> = {
   "ipv4-unicast": "IPv4 unicast",
@@ -260,11 +261,13 @@ export function PeerDetailModal({
               </span>
             </div>
             <div className="text-xs text-muted-foreground">
-              {uptimeSeconds != null
-                ? `Up for ${humanDuration(uptimeSeconds)}`
-                : peer.down_since
-                  ? `Down since ${humanTime(peer.down_since)}`
-                  : "Not established"}
+              {(peer.session_state === "unknown" &&
+                whyUnknown(d.collector, peer.last_reported_state)) ||
+                (uptimeSeconds != null
+                  ? `Up for ${humanDuration(uptimeSeconds)}`
+                  : peer.down_since
+                    ? `Down since ${humanTime(peer.down_since)}`
+                    : "Not established")}
             </div>
           </div>
           <HeaderButton
@@ -356,8 +359,13 @@ export function PeerDetailModal({
                     )}
                   />
                   {d.collector.status}
+                  {!d.collector.enabled && " (disabled)"}
                 </span>
               }
+            />
+            <StatRow
+              label="Last contact"
+              value={humanTime(d.collector.last_seen_at)}
             />
             <StatRow
               label="Last-seen IP"

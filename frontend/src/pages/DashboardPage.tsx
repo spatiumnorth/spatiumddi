@@ -1446,7 +1446,7 @@ function SubnetDecomCard() {
 
 // ── Looking Glass health card ────────────────────────────────────────────────
 
-function LookingGlassHealthCard() {
+export function LookingGlassHealthCard() {
   const { enabled, ready } = useFeatureModules();
   const moduleOn = ready && enabled("network.looking_glass");
   // Add Peer on the Looking Glass page is a write on bgp_lg_peer (#4116).
@@ -1525,6 +1525,14 @@ function LookingGlassHealthCard() {
                 <span className="inline-block h-1.5 w-1.5 rounded-full bg-red-500" />
                 <span className="text-red-600 dark:text-red-400">
                   {data.peers_down} down
+                </span>
+              </span>
+            )}
+            {data.peers_unknown > 0 && (
+              <span className="flex items-center gap-1 text-[11px]">
+                <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-500" />
+                <span className="text-amber-700 dark:text-amber-400">
+                  {data.peers_unknown} unknown (collector does not report)
                 </span>
               </span>
             )}

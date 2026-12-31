@@ -279,6 +279,20 @@ shows the peer transition to **Established** (green) within a few seconds, its
 prefix counters climb, and the *Routes* tab fills with the prefixes the router
 advertised — each origin ASN and community clickable back into SpatiumDDI.
 
+### When a collector does not report
+
+Only the collector sees its sessions. After three minutes without a heartbeat it
+is marked `unreachable`, and its sessions turn **Unknown**: not up, and not down
+either. The *Sessions* tab and the peer dialog say why, and what was reported
+last. The Dashboard card counts these sessions by themselves. The *Routes* tab
+says whose routes are the last ones reported: none is withdrawn, for nobody saw
+them go. The sessions of a collector that is disabled are Unknown as well.
+
+With the alert rule *BGP Looking Glass session down* enabled, a collector that
+stays away for two more minutes raises one alert. It names the sessions that were
+Established and ends when the collector reports again. A disabled collector
+raises none.
+
 ## Relationship to two adjacent BGP surfaces (don't conflate)
 
 - **[#527 BGP prefix-hijack monitoring](../OBSERVABILITY.md#91a-bgp-prefix-hijack-monitoring-527)**

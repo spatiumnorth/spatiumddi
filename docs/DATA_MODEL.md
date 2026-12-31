@@ -331,7 +331,7 @@ core. Files:
 | `BGPPeering` | `bgp_peering` | peer / customer / provider / sibling relationships |
 | `BGPCommunity` | `bgp_community` | well-known + per-AS community catalog |
 | `LookingGlassCollector` | `looking_glass_collector` | BGP Looking Glass — receive-only GoBGP collector daemon (#566); agent-registered like `DNSServer`; `appliance_id` (`CASCADE`) |
-| `BGPLGPeer` | `bgp_lg_peer` | configured receive-only BGP session; `collector_id` (`CASCADE`); Fernet TCP-MD5 (`md5_password_encrypted`); `max_prefixes` cap + collector-reported runtime state (`session_state` / `down_since`) |
+| `BGPLGPeer` | `bgp_lg_peer` | configured receive-only BGP session; `collector_id` (`CASCADE`); Fernet TCP-MD5 (`md5_password_encrypted`); `max_prefixes` cap + collector-reported runtime state (`session_state` / `down_since`; the state is the last one reported, and the API gives `unknown` while the collector does not report) |
 | `BGPLGRoute` | `bgp_lg_route` | learned Adj-RIB-In route; absence-reconcile sets `withdrawn_at` (never hard-delete); identity `(peer, prefix, next_hop, route_distinguisher)`; `matched_*_id` IPAM/ASN/VRF links (`SET NULL`); `rpki_status` |
 | `VRF` | `vrf` | routing/forwarding domain; optional `asn_id` (`SET NULL`) |
 | `Domain` | `domain` | registered domain (registrar / expiry / NS / DNSSEC) — distinct from `DNSZone` |
