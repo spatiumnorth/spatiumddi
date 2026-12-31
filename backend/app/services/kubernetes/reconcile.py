@@ -453,6 +453,7 @@ async def _apply_blocks_and_subnets(
         desired_subnets,
         lambda d: d.network,
         summary.warnings,
+        plan.hold,
     )
     # Load every block in the space so we can do enclosing lookups.
     block_rows = (

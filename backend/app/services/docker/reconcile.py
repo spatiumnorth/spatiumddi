@@ -336,6 +336,7 @@ async def _apply_blocks_and_subnets(
         desired_subnets,
         lambda d: d.network,
         summary.warnings,
+        plan.hold,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == host.ipam_space_id)))

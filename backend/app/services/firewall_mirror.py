@@ -472,6 +472,7 @@ async def apply_subnets(
         desired_subnets,
         lambda ms: ms.cidr,
         summary.warnings,
+        plan.hold,
     )
     guard = other_ownership_fks(owner)
     all_subnets = (

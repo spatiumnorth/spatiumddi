@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 import structlog
 from fastapi import HTTPException
@@ -1691,6 +1691,14 @@ async def _report_resizes(
 _IN_TRASH_KEY = "mirror_networks_in_trash"
 
 
+class _Trashed(NamedTuple):
+    """The subnet in the Trash that a network waits for."""
+
+    network: str
+    name: str
+    subnet_id: uuid.UUID
+
+
 async def networks_to_mirror[T](
     db: AsyncSession,
     own_fk: str,
@@ -1699,6 +1707,7 @@ async def networks_to_mirror[T](
     desired: Sequence[T],
     cidr_of: Callable[[T], str],
     warnings: list[str],
+    hold: set[uuid.UUID] | None = None,
 ) -> list[T]:
     """The networks of ``desired`` that a mirror pass writes. Every mirror that
     makes subnets calls this before it reads the space's blocks and subnets.
@@ -1712,6 +1721,10 @@ async def networks_to_mirror[T](
     good. ``warnings`` says so, and so does the target's page
     (:func:`_say_what_is_in_the_trash`).
 
+    The subnets waited for are added to ``hold``, which the pass must not retire
+    (:class:`ResizePlan`): one that is restored while it runs is live by then, and
+    its network is not among those returned.
+
     New networks also wait for the next pass while the space is being changed
     (``claim_mirror_subnets``, #6273)."""
     from app.services.lock_order import claim_mirror_subnets  # noqa: PLC0415
@@ -1722,6 +1735,8 @@ async def networks_to_mirror[T](
         db, own_fk, target_id, space_id, [cidr_of(item) for item in desired]
     )
     if waiting:
+        if hold is not None:
+            hold.update(row.subnet_id for row in waiting.values())
         warnings.append(_in_trash_message(waiting))
         target = await db.get(ownership_target_model(own_fk), target_id)
         if not hasattr(target, "last_sync_warning"):  # its page shows ``warnings``
@@ -1749,8 +1764,8 @@ def _restorable(subnet: Any) -> Any:
 
 async def _networks_in_trash(
     db: AsyncSession, own_fk: str, target_id: Any, space_id: Any, wanted: Iterable[str]
-) -> dict[str, tuple[str, str]]:
-    """``wanted`` CIDR → the CIDR and the name of the subnet in the Trash it waits for."""
+) -> dict[str, _Trashed]:
+    """``wanted`` CIDR → the subnet in the Trash it waits for."""
     nets: dict[str, Any] = {}
     for given in wanted:
         try:
@@ -1758,7 +1773,7 @@ async def _networks_in_trash(
         except (ValueError, TypeError):
             continue  # the pass reports it
     rows = await db.execute(
-        select(Subnet.network, Subnet.name)
+        select(Subnet.network, Subnet.name, Subnet.id)
         .where(
             Subnet.space_id == space_id,
             or_(
@@ -1771,18 +1786,21 @@ async def _networks_in_trash(
         .execution_options(include_deleted=True)
     )
     # Of two at one CIDR the one deleted last.
-    trashed = {ipaddress.ip_network(str(network)): name for network, name in rows}
-    found: dict[str, tuple[str, str]] = {}
+    trashed = {
+        ipaddress.ip_network(str(network)): _Trashed(str(network), name, subnet_id)
+        for network, name, subnet_id in rows
+    }
+    found: dict[str, _Trashed] = {}
     for given, net in nets.items():
         if net in trashed:
-            found[given] = (str(net), trashed[net])
+            found[given] = trashed[net]
             continue
         over = [old for old in trashed if _overlapping(old, net)]
         if over and await _has_outgrown(db, own_fk, target_id, net, nets.values()):
             continue
         for old in over:
             if not await _asked_to_delete(db, own_fk, target_id, str(old), given):
-                found[given] = (str(old), trashed[old])
+                found[given] = trashed[old]
                 break
     return found
 
@@ -1817,11 +1835,12 @@ async def _asked_to_delete(
     return bool(await db.scalar(select(asked)))
 
 
-def _in_trash_message(waiting: dict[str, tuple[str, str]]) -> str:
+def _in_trash_message(waiting: dict[str, _Trashed]) -> str:
     subnets = [
-        f'{cidr} ("{name}")' if name else cidr for cidr, name in dict.fromkeys(waiting.values())
+        f'{row.network} ("{row.name}")' if row.name else row.network
+        for row in dict.fromkeys(waiting.values())
     ]
-    others = [given for given, (cidr, _) in waiting.items() if given != cidr]
+    others = [given for given, row in waiting.items() if given != row.network]
     also = f", and {_listed(others, 3)} over the same range" if others else ""
     one = len(subnets) == 1
     return (

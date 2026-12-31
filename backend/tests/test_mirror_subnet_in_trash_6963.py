@@ -35,7 +35,7 @@ from app.services.cloud.reconcile import reconcile_endpoint
 from app.services.docker.reconcile import reconcile_host
 from app.services.fortinet.client import _FortiInterface, _FortiLease
 from app.services.fortinet.reconcile import reconcile_firewall as fortinet_reconcile
-from app.services.integration_ownership import networks_to_mirror
+from app.services.integration_ownership import networks_to_mirror, owning_integration
 from app.services.kubernetes.client import _K8sPod
 from app.services.kubernetes.reconcile import reconcile_cluster
 from app.services.meraki.client import _MerakiNetwork, _MerakiReservation, _MerakiVlan
@@ -46,6 +46,7 @@ from app.services.panos.client import _PANInterface, _PANLease
 from app.services.panos.reconcile import reconcile_firewall as panos_reconcile
 from app.services.proxmox.client import _ProxmoxNetworkIface, _ProxmoxNicDef
 from app.services.proxmox.reconcile import reconcile_node
+from app.services.soft_delete import restore_batch
 from tests import conftest
 from tests import test_cloud_reconcile as cloud_t
 from tests import test_docker_reconcile as docker_t
@@ -412,6 +413,49 @@ async def test_a_mirrored_subnet_comes_back_from_the_trash(
     assert await _blocks(db, source.space_id) == blocks
     assert (await _row(db, source.space_id, source.seen)).subnet_id == now[source.network].id
     assert source.mine not in await _addresses(db, source.space_id)
+
+
+@pytest.mark.parametrize("notes", [True, False], ids=["with notes", "without"])
+@pytest.mark.parametrize("make", SOURCES, ids=lambda make: make.__name__.strip("_"))
+@pytest.mark.asyncio
+async def test_a_restore_while_a_sync_runs(
+    db_session: AsyncSession,
+    person: Person,
+    monkeypatch: pytest.MonkeyPatch,
+    make: Callable[[AsyncSession], Awaitable[Source]],
+    notes: bool,
+) -> None:
+    """The sync has left the network out by then. It keeps the subnet all the same, and
+    what is in it: it looked like one whose network had left the source."""
+    db = db_session
+    source = await make(db)
+    await db.commit()
+    await source.sync()
+    sid = (await _subnets(db, source.space_id))[source.network].id
+    if notes:
+        await person.reserves(sid, source.mine)
+    await person.deletes(sid)
+    real, restored = lock_order.claim_mirror_subnets, []
+
+    async def after_the_look(*args: Any, **kwargs: Any) -> Any:
+        if not restored:
+            async with conftest._TestSessionLocal() as other:
+                subnet = await other.get(Subnet, sid, execution_options={"include_deleted": True})
+                assert subnet is not None and subnet.deletion_batch_id is not None
+                await restore_batch(other, subnet.deletion_batch_id)
+                await other.commit()
+                restored.append(await _addresses(other, source.space_id))
+        return await real(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(lock_order, "claim_mirror_subnets", after_the_look)
+        assert (await source.run(await source.read())).ok and restored
+    for _ in range(2):
+        db.expire_all()
+        now = (await _subnets(db, source.space_id))[source.network]
+        assert now.id == sid and owning_integration(now)
+        assert restored[0].items() <= (await _addresses(db, source.space_id)).items()
+        assert await source.sync() == []
 
 
 def test_no_mirror_goes_around_it() -> None:
