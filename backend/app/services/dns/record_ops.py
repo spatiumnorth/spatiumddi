@@ -1893,7 +1893,9 @@ async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid
     return {s.id for s in await _agentless_zone_targets(db, zone.group_id)} - ours
 
 
-async def provision_zone_at_agentless_servers(db: AsyncSession, zone: DNSZone) -> bool:
+async def provision_zone_at_agentless_servers(
+    db: AsyncSession, zone: DNSZone, *, read_from: uuid.UUID | None = None
+) -> bool:
     """Have a zone this transaction auto-created reach its group's agentless
     servers (#1932). Returns whether a provider create was queued.
 
@@ -1907,6 +1909,9 @@ async def provision_zone_at_agentless_servers(db: AsyncSession, zone: DNSZone) -
     still-marked zone first, and a create that fails holds its ops back with
     that error rather than letting them fail "no such zone". Agent-managed
     groups are untouched: the bundle carries their zones.
+
+    ``read_from`` (an import): the server the zone was just read from. It has
+    the zone, so nothing is created there (#7114).
     """
     targets = await _agentless_zone_targets(db, zone.group_id)
     if not targets:
@@ -1916,10 +1921,17 @@ async def provision_zone_at_agentless_servers(db: AsyncSession, zone: DNSZone) -
     # is owed to it: a marker would be retried, and reported, for good.
     if zone.zone_type != "primary" and all(t.driver == "windows_dns" for t in targets):
         return False
+    # Technitium is left to the create: the zone's apex is written after it.
+    have_it = [
+        t.id for t in targets if t.id == read_from and t.driver != technitium_api_apex.DRIVER
+    ]
+    if len(have_it) == len(targets):
+        return False
     # The grace leaves the first attempt to the committing process, as for
     # its record ops; the sweep picks the zone up if that process dies.
     zone.agentless_create_due_at = datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE
     await db.flush()
+    await agentless_held.note_in_place(db, zone, have_it)
     note_zone_provision(db, zone.id)
     _defer_unit(db, _AgentlessUnit(server_id=None, op_rows=[], batched=False, zone_id=zone.id))
     return True

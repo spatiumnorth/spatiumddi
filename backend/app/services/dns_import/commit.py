@@ -474,7 +474,15 @@ async def _create_zone_at(
     # gets the zone when it is created there; a row alone leaves the record
     # ops below failing "no such zone" or landing in an enclosing zone. Queued
     # for after the commit, ahead of those ops. No-op for agent-managed groups.
-    await provision_zone_at_agentless_servers(db, zone)
+    # #7114 — the server the zone was just read from has it already (under the
+    # same name), and is not asked to create it.
+    await provision_zone_at_agentless_servers(
+        db,
+        zone,
+        read_from=(
+            source_server_id if target_name == _normalize_fqdn(parsed.name).lower() else None
+        ),
+    )
 
     record_rows, skipped_records = await _build_records_for_zone(
         db,
