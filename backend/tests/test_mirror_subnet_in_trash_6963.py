@@ -797,8 +797,9 @@ def _reports(source: Source, monkeypatch: pytest.MonkeyPatch, *cidrs: str) -> No
 async def test_a_new_network_waits_for_its_block(
     db_session: AsyncSession, person: Person, make: Callable[[AsyncSession], Awaitable[Source]]
 ) -> None:
-    """The block is in the Trash with another subnet in it. The mirror would make a new
-    one for the network, and that would stop the Restore of both."""
+    """The block is in the Trash with another subnet in it, and an empty block for the
+    network itself. The mirror would make a new one for the network, and that would
+    stop the Restore of all three."""
     db = db_session
     source = await make(db)
     await db.commit()
@@ -810,6 +811,7 @@ async def test_a_new_network_waits_for_its_block(
     block = await person.makes_block(source.space_id, wide)
     inside = f"{wide.split('.')[0]}.17.0.0/24"
     other = await person.makes(source.space_id, inside, block)
+    await person.makes_block(source.space_id, source.network, block)
     await person.deletes(block, "ip_block")
     for _ in range(2):
         [said] = await source.sync()
