@@ -677,12 +677,19 @@ If it has not, or elsewhere, rebuild that one instance from the primary. Only th
 copy that is named, never the primary:
 
 ```bash
-# k3s appliance; <n> is the stuck instance's number, not the primary's.
-kubectl -n spatium cnpg destroy <cluster> <n>
-# or, without the plugin: delete its PVC, then its pod. --wait=false, because
-# the claim is only removed once the pod that uses it is gone.
+# <n> is the stuck instance's number, not the primary's. Delete its PVC, then
+# its pod. --wait=false, because the claim is only removed once the pod that
+# uses it is gone.
 kubectl -n spatium delete pvc <cluster>-<n> --wait=false
 kubectl -n spatium delete pod <cluster>-<n>
+```
+
+Where CNPG's kubectl plugin is installed (it is not on the appliance), this does
+the same. kubectl takes no option before the name of a plugin, so the namespace
+stands at the end:
+
+```bash
+kubectl cnpg destroy <cluster> <n> -n <namespace>
 ```
 
 CNPG joins a fresh copy from the primary. Do one instance at a time and wait for it

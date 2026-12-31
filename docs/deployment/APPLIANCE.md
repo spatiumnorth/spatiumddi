@@ -694,9 +694,9 @@ the reference topologies are in
     (`supervisor.heartbeat.postgres_slot_state_unknown`, once per reason). While it runs, the database row on the
     cluster-health page reads `degraded` (`readyInstances` below
     `instances`, or the copy named as not streaming). The manual equivalent
-    is `kubectl cnpg destroy <cluster> <n>`, or deleting the instance's PVC
-    (`--wait=false`) and then its pod; only for the copy that is named, never
-    the primary.
+    is to delete the instance's PVC (`--wait=false`) and then its pod; only for
+    the copy that is named, never the primary. The commands are in
+    TROUBLESHOOTING.md, "A Postgres standby is `lost` and never rejoins".
   - **Two copies on the same timeline number (#7044).** When all nodes are
     shut down and started minutes apart, two copies can each be promoted to
     the same new timeline, at different points. The former primary's
