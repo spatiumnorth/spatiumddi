@@ -64,7 +64,7 @@ class DHCPServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "dhcp_server_group"
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # mode: load-balancing | hot-standby (only rendered when the group has >= 2 Kea peers)
     mode: Mapped[str] = mapped_column(String(20), nullable=False, default="hot-standby")
