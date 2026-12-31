@@ -3345,6 +3345,9 @@ export interface BackupManifest {
   hostname?: string;
   created_at?: string;
   included_sections?: string[];
+  /** Sections whose rows the archive does not hold (#6582). Absent from an
+   *  archive of an older release, which held everything. */
+  excluded_sections?: string[];
   secret_passphrase_hint?: string;
   /** Written by an Exclude-secrets build (#5433). */
   secrets_excluded?: boolean;
@@ -3380,6 +3383,9 @@ export interface BackupSection {
   description: string;
   table_count: number;
   volatile: boolean;
+  /** A backup leaves this section's rows out unless it is made with them
+   *  (#6582). Absent from an older server. */
+  left_out?: boolean;
   selectable: boolean;
   /** Tables of OTHER sections a selective restore of this one also
    *  replaces from the archive (FK cascade, #4333). Absent from an older
@@ -3409,6 +3415,10 @@ export interface BackupManifestPreviewResponse {
    *  (#5433). Absent from an older server; the manifest carries the same
    *  flag. */
   secrets_excluded?: boolean;
+  /** Keys of the sections this archive has no rows of: empty after a full
+   *  restore, and refused on their own (#6582). Absent from an older
+   *  server. */
+  left_out_sections?: string[];
 }
 
 /** The operator step-up: a local account's password, or an authenticator
@@ -3439,12 +3449,16 @@ export const backupApi = {
     excludeSecrets: boolean = false,
     /** Needed unless ``excludeSecrets``: the archive carries the keys. */
     stepUp?: StepUpFields,
+    /** With the logs, metric samples and scan history a backup leaves out
+     *  (#6582). */
+    whole: boolean = false,
   ): Promise<void> => {
     const fd = new FormData();
     fd.append("passphrase", passphrase);
     fd.append("passphrase_hint", passphraseHint);
     if (excludeSecrets) fd.append("exclude_secrets", "true");
     else appendStepUp(fd, stepUp);
+    if (whole) fd.append("whole", "true");
     let res;
     try {
       res = await api.post<Blob>("/backup/create-and-download", fd, {

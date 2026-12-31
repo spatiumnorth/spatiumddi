@@ -69,8 +69,10 @@ from app.services.backup.archive import (
     _pg_subprocess_env,
     build_backup_archive,
     extract_archive_members,
+    left_out_sections,
 )
 from app.services.backup.crypto import BackupCryptoError, decrypt_secrets
+from app.services.backup.custom_script import _stop, custom_script, empty_pointers_sql
 from app.services.backup.legacy_columns import (
     disabled_since,
     disabled_warning,
@@ -235,11 +237,12 @@ async def _terminate_other_db_connections(pg_env: dict[str, str]) -> None:
 # every table, view, sequence, standalone type and routine in ``public``
 # except an extension's members — ``CREATE EXTENSION IF NOT EXISTS`` in the
 # dump is then a no-op, and no extension needs re-creating (pg_trgm, #879, is
-# optional and may not be creatable by this role). Backups dump the whole
-# database with no exclusions, so nothing dropped here is lost: the archive
-# recreates everything that should exist. Names are captured as text up
-# front, because a CASCADE drop removes later rows' objects and a regclass of
-# a dropped oid renders as a bare number.
+# optional and may not be creatable by this role). The archive holds every
+# table, so everything dropped here that should exist is made again. The rows
+# are too, but for the sections a backup leaves out (the logs, the metric
+# samples, the ingest receipts, the nmap history), which start empty (#6582).
+# Names are captured as text up front, because a CASCADE drop removes later
+# rows' objects and a regclass of a dropped oid renders as a bare number.
 #
 # Before that block, ``_LOCK_PUBLIC_TABLES_SQL`` takes every table at once. The
 # drops lock as they go, and every lock is held to the end of the transaction,
@@ -393,20 +396,6 @@ def _error_excerpt(stderr: str, limit: int = 1500) -> str:
     if idx != -1:
         stderr = stderr[stderr.rfind("\n", 0, idx) + 1 :]
     return stderr[:limit]
-
-
-async def _stop(proc: asyncio.subprocess.Process) -> None:
-    """Kill ``proc`` if it is running, and reap it.
-
-    Its stdout is drained first: ``Process.wait()`` returns only once every
-    pipe has closed, and a killed producer's stdout still holds output
-    nobody will read, so without the drain the wait never returns.
-    """
-    if proc.returncode is None:
-        proc.kill()
-    if proc.stdout is not None:
-        await proc.stdout.read()
-    await proc.wait()
 
 
 # The command tags of the statements that end a transaction, as ``psql`` prints
@@ -699,38 +688,26 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
     :func:`_replay_clean` applies it after clearing the schema, in one
     transaction (#1363). ``--clean`` is gone: everything it would drop is
     already gone, and it never dropped what mattered — the tables the archive
-    does not contain. ``--no-owner`` + ``--no-acl`` strip role/grant clauses
-    (matched to pg_dump's flags). The same transaction ends by dropping the
-    archive's one-time host requests and keeping the live install's cluster
-    membership (:mod:`.host_intents`, #6151, #6256).
+    does not contain. Between the rows and the constraints, what points at a
+    row the archive leaves out is emptied (:mod:`.custom_script`, #6582). The
+    same transaction ends by dropping the archive's one-time host requests and
+    keeping the live install's cluster membership (:mod:`.host_intents`,
+    #6151, #6256).
     """
-    producer = await asyncio.create_subprocess_exec(
-        "pg_restore",
-        "--no-owner",
-        "--no-acl",
-        "--file=-",
-        str(dump_path),
-        # Script mode never connects, so it gets no connection credentials.
-        env=_pg_subprocess_env({}),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout = producer.stdout
-    assert stdout is not None
-
-    async def script():
-        while chunk := await stdout.read(_REPLAY_CHUNK_BYTES):
-            yield chunk
-
+    script = custom_script(dump_path)
     try:
-        report = await _replay_clean(
-            script(), db_url, producer=producer, postlude=host_intents.replay_postlude()
-        )
+        report = await _replay_clean(script, db_url, postlude=host_intents.replay_postlude())
+    except BackupArchiveError as exc:
+        # ``pg_restore`` failed: raised out of the script, so psql was killed
+        # before it was given the COMMIT.
+        raise BackupRestoreError(
+            f"{exc}; nothing was applied",
+            audit_reason=str(exc).partition(":")[0],
+        ) from exc
     finally:
-        # _replay_clean reaps the producer on every path it owns; this covers
-        # a failure before it gets that far (terminating connections, starting
-        # psql), which would otherwise leave pg_restore blocked on a full pipe.
-        await _stop(producer)
+        # Stops a pg_restore the replay left unread: psql gave up early, or
+        # never started.
+        await script.aclose()
     return host_intents.restore_warnings(report)
 
 
@@ -921,12 +898,15 @@ def _selective_prelude(tables: list[str]) -> str:
 
 def _selective_postlude(tables: list[str]) -> str:
     """What a selective replay runs after the archive's rows, before its one
-    transaction commits: put the foreign keys back, which checks every row
-    loaded (:data:`_PUT_BACK_FOREIGN_KEYS_SQL`), then set each sequence the
-    reloaded tables own past their rows
+    transaction commits: empty what points at a row the archive leaves out
+    (:func:`.custom_script.empty_pointers_sql`), put the foreign keys back,
+    which checks every row loaded (:data:`_PUT_BACK_FOREIGN_KEYS_SQL`), then
+    set each sequence the reloaded tables own past their rows
     (:data:`_PUT_SEQUENCES_PAST_THEIR_ROWS_SQL`)."""
-    return _PUT_BACK_FOREIGN_KEYS_SQL + _PUT_SEQUENCES_PAST_THEIR_ROWS_SQL.format(
-        tables=_sql_text_array(tables)
+    return (
+        empty_pointers_sql()
+        + _PUT_BACK_FOREIGN_KEYS_SQL
+        + _PUT_SEQUENCES_PAST_THEIR_ROWS_SQL.format(tables=_sql_text_array(tables))
     )
 
 
@@ -1047,6 +1027,7 @@ async def _write_pre_restore_safety_dump(db) -> str | None:
             db,
             passphrase="pre-restore-safety",
             passphrase_hint="auto pre-restore safety dump (issue #117 Phase 1a)",
+            whole=True,
         )
         fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
@@ -1453,6 +1434,7 @@ async def _apply_backup_restore_inner(
     # invalid selective attempt paid for a safety dump and a pool cycle
     # and got refused anyway.
     selective = bool(sections)
+    left_out = left_out_sections(manifest)
     if selective and dump_format != "custom":
         raise BackupRestoreError(
             "selective restore needs an archive whose database dump is in "
@@ -1467,6 +1449,17 @@ async def _apply_backup_restore_inner(
             raise BackupRestoreError(
                 f"unknown section keys: {unknown_sections}. Call GET /backup/sections "
                 "for the catalog."
+            )
+        # #6582 — a backup leaves some sections out. Restored on its own, such
+        # a section would be emptied here and filled with nothing.
+        absent = [k for k in left_out if k in (sections or [])]
+        if absent:
+            raise BackupRestoreError(
+                "this archive does not hold "
+                + ", ".join(SECTIONS_BY_KEY[k].label for k in absent)
+                + ": a backup leaves these out unless it is asked for a whole one, so "
+                "restoring them from it would only empty them here. Leave them out of "
+                "the selection, or use an archive that holds them."
             )
 
     # Phase 3: pre-restore safety dump. Soft-fails — if the api
@@ -1505,6 +1498,7 @@ async def _apply_backup_restore_inner(
     restored_sections: list[str] | None = None
     restored_tables: list[str] | None = None
     cascade_widened: list[str] = []
+    emptied: list[str] = []
     # The appliance registry is replaced by a full restore, and by a selective
     # one whose TRUNCATE ... CASCADE reaches it. Capture the live rows first
     # so the running supervisor stays known to the restored database (#4677).
@@ -1553,6 +1547,10 @@ async def _apply_backup_restore_inner(
             # append the widened set; pg_restore resolves its own
             # dependency order, so this only affects readability.
             restored_tables = selected_tables + cascade_widened
+            # #6582 — what the archive has no rows of is emptied, not restored.
+            absent_tables = set(tables_for_sections(left_out))
+            emptied = [t for t in cascade_widened if t in absent_tables]
+            cascade_widened = [t for t in cascade_widened if t not in absent_tables]
             if cascade_widened:
                 logger.info(
                     "backup_restore_cascade_widened",
@@ -1837,6 +1835,17 @@ async def _apply_backup_restore_inner(
             + ", ".join(cascade_widened[:12])
             + (f", and {len(cascade_widened) - 12} more" if len(cascade_widened) > 12 else "")
             + "."
+        )
+    if emptied:
+        post_warnings.append(
+            "The selective restore also reached "
+            + ", ".join(emptied)
+            + ". The archive does not hold their rows, so they are empty now"
+            + (
+                ". The pre-restore safety dump has the ones this install had."
+                if pre_restore_path
+                else "."
+            )
         )
 
     # A half-migrated credential store is the one restore outcome an

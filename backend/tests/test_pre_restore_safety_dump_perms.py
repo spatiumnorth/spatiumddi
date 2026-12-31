@@ -21,7 +21,7 @@ def _every_dump_is_ours(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ownership, "tag_of", lambda _name: "ours")
 
 
-async def _fake_build(db, *, passphrase, passphrase_hint):
+async def _fake_build(db, *, passphrase, passphrase_hint, whole):
     return b"zipbytes", "x.zip"
 
 

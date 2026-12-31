@@ -50,6 +50,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.services.backup import ownership
 from app.services.backup.crypto import encrypt_secrets, hint_reveals_passphrase
+from app.services.backup.sections import (
+    SECTIONS,
+    SECTIONS_BY_KEY,
+    left_out_section_keys,
+    pointers_into_left_out,
+    tables_for_sections,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -127,7 +134,14 @@ def _pg_subprocess_env(pg_env: dict[str, str]) -> dict[str, str]:
 # ── Archive building ───────────────────────────────────────────────────
 
 
-async def _run_pg_dump(out_path: Path, *, snapshot_id: str | None = None) -> None:
+def _leave_out_options(tables: Iterable[str]) -> list[str]:
+    """``pg_dump`` keeps these tables and leaves out their rows (#6582)."""
+    return [f"--exclude-table-data=public.{table}" for table in tables]
+
+
+async def _run_pg_dump(
+    out_path: Path, *, snapshot_id: str | None = None, leave_out: Iterable[str] = ()
+) -> None:
     """Invoke ``pg_dump --format=custom --no-owner --no-privileges``
     against the configured database, writing to ``out_path``.
 
@@ -150,6 +164,8 @@ async def _run_pg_dump(out_path: Path, *, snapshot_id: str | None = None) -> Non
     NULLs encrypted columns inside a REPEATABLE READ tx, exports
     a snapshot, hands it here, then ROLLBACKs after the dump
     completes so the live DB never observes the NULLed state.
+
+    ``leave_out`` names tables whose rows are not dumped; the tables are.
     """
     pg_env, _dbname = _pg_env_from_url(str(settings.database_url))
     full_env = _pg_subprocess_env(pg_env)
@@ -164,6 +180,7 @@ async def _run_pg_dump(out_path: Path, *, snapshot_id: str | None = None) -> Non
         # archive's own DROPs never reached tables a later
         # migration added), and selective restore must not carry
         # a global cleanup at all.
+        *_leave_out_options(leave_out),
         f"--file={out_path}",
     ]
     if snapshot_id:
@@ -271,6 +288,23 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             "  again or re-enter the affected credentials.\n"
             "  Same-install restores (the same keys) need no rewrap.\n"
         )
+    left_out_note = ""
+    if left_out := left_out_sections(manifest):
+        left_out_note = (
+            "\nLeft out:\n"
+            "  This archive has no rows of these. They start empty after a restore:\n"
+            + "".join(f"    {SECTIONS_BY_KEY[key].label}\n" for key in left_out)
+        )
+        if dump_format == "custom":
+            # The restore does this itself (:mod:`.custom_script`).
+            left_out_note += (
+                "  Loading database.dump by hand with pg_restore needs this statement\n"
+                "  between --section=data and --section=post-data:\n"
+                + "".join(
+                    f"    UPDATE {table} SET {column} = NULL;\n"
+                    for table, column, _gone, _key in pointers_into_left_out()
+                )
+            )
     return f"""SpatiumDDI backup — {manifest.get("created_at", "(unknown time)")}
 
 This archive contains a snapshot of one SpatiumDDI install:
@@ -289,10 +323,10 @@ go to Administration -> Backup, on the Manual tab click "Restore from file",
 upload this zip, supply your passphrase, type the confirmation phrase,
 and click Apply. Restoring overwrites the destination install's data.
 
-{secrets_note}"""
+{secrets_note}{left_out_note}"""
 
 
-async def _run_pg_dump_plain(out_path: Path) -> None:
+async def _run_pg_dump_plain(out_path: Path, *, leave_out: Iterable[str] = ()) -> None:
     """Plain-format variant of :func:`_run_pg_dump` used by the
     exclude-secrets diagnostic mode (Phase 3). Writes SQL text so
     the caller can rewrite encrypted columns to empty bytes
@@ -310,6 +344,7 @@ async def _run_pg_dump_plain(out_path: Path) -> None:
         "--no-owner",
         "--no-privileges",
         "--quote-all-identifiers",
+        *_leave_out_options(leave_out),
         f"--file={out_path}",
     ]
     proc = await asyncio.create_subprocess_exec(
@@ -378,7 +413,7 @@ def _scrub_dump_text(dump_text: str) -> str:
     return "".join(_scrub_dump_lines(io.StringIO(dump_text, newline="\n")))
 
 
-def _scrub_dump_file(source: Path, target: Path) -> None:
+def _scrub_dump_file(source: Path, target: Path, emptied: Iterable[tuple[str, str]] = ()) -> None:
     """:func:`_scrub_dump_lines` from one file to another, a line at a time, so
     the memory it takes does not grow with the dump (#6585).
 
@@ -389,10 +424,12 @@ def _scrub_dump_file(source: Path, target: Path) -> None:
         source.open(encoding="utf-8", newline="\n") as lines,
         target.open("w", encoding="utf-8", newline="\n") as out,
     ):
-        out.writelines(_scrub_dump_lines(lines))
+        out.writelines(_scrub_dump_lines(lines, emptied))
 
 
-def _scrub_dump_lines(lines: Iterable[str]) -> Iterator[str]:
+def _scrub_dump_lines(
+    lines: Iterable[str], emptied: Iterable[tuple[str, str]] = ()
+) -> Iterator[str]:
     """Walk a plain-format pg_dump and replace REDACTABLE Fernet-encrypted
     values with an empty placeholder — both the ``LargeBinary`` columns and
     the JSONB-embedded secrets registered in ``JSONB_ENCRYPTED_FIELDS``
@@ -410,6 +447,9 @@ def _scrub_dump_lines(lines: Iterable[str]) -> Iterator[str]:
 
     A credential kept in clear inside an address or a config field
     (``PLAIN_CREDENTIAL_VALUES``) is masked, the host left readable.
+
+    ``emptied`` names ``(table, column)`` pairs to write as NULL as well: the
+    columns that point at rows this dump leaves out (#6582).
 
     Inside a ``COPY public.foo (col1, col2, ...) FROM stdin;`` →
     ``\\.`` block, columns are tab-separated and bytea values are
@@ -457,7 +497,7 @@ def _scrub_dump_lines(lines: Iterable[str]) -> Iterator[str]:
     null_by_table: dict[str, set[str]] = {}
     for table, column in LEGACY_PLAINTEXT_SECRET_COLUMNS:
         null_by_table.setdefault(table, set()).add(column)
-    for table, column in SCRUB_NULLED_ENCRYPTED_COLUMNS:
+    for table, column in (*SCRUB_NULLED_ENCRYPTED_COLUMNS, *emptied):
         null_by_table.setdefault(table, set()).add(column)
     unmatchable_by_table: dict[str, set[str]] = {}
     for (table, column), mode in SCRUB_CREDENTIAL_DIGEST_COLUMNS.items():
@@ -577,6 +617,7 @@ async def build_backup_archive(
     manifest_extra: dict[str, Any] | None = None,
     out_path: Path | None = None,
     omit_keys: bool = False,
+    whole: bool = False,
 ) -> tuple[bytes, str]:
     """Build a complete backup zip in memory and return
     ``(archive_bytes, suggested_filename)``.
@@ -617,6 +658,13 @@ async def build_backup_archive(
     dump stays whole (unlike ``exclude_secrets``, which scrubs it): for an
     archive whose passphrase is not a secret, restored onto the install that
     wrote it, where the rows decrypt under the key already in place.
+
+    A backup leaves out the rows of the sections that say so (the query and
+    activity logs, the metric samples, the agent ingest receipts, the nmap
+    history; :func:`.sections.left_out_section_keys`), so they start empty
+    after a restore (#6582). ``whole`` leaves nothing out: for an operator who
+    asks for it, and for the copies the product makes to put this same install
+    back (the pre-restore safety dump, the pre-upgrade snapshot).
     """
     if not passphrase:
         raise BackupArchiveError("passphrase is required to build a backup")
@@ -656,6 +704,9 @@ async def build_backup_archive(
     # giving up custom-format on this path is fine.
     dump_format = "plain" if exclude_secrets else "custom"
 
+    left_out = [] if whole else left_out_section_keys()
+    leave_out = tables_for_sections(left_out)
+
     manifest: dict[str, Any] = {
         "format": "spatiumddi-backup",
         # Phase 2a bumps to ``format_version: 2`` because the dump
@@ -674,10 +725,12 @@ async def build_backup_archive(
         "schema_version": schema_head,
         "hostname": hostname,
         "created_at": created_at.isoformat(),
-        # Phase 2 will narrow this when operators tick "exclude
-        # diagnostic sections" on backup; for now we still include
-        # every persistent section.
-        "included_sections": ["all_persistent"],
+        # The sections (:mod:`.sections`) whose rows are in the dump, and
+        # those it leaves out (#6582). A release before that wrote
+        # ``["all_persistent"]`` and no ``excluded_sections``, and held
+        # everything.
+        "included_sections": [s.key for s in SECTIONS if s.key not in left_out],
+        "excluded_sections": left_out,
         "secret_passphrase_hint": (passphrase_hint or "").strip()[:200],
         # Phase 3: when set, every secret was scrubbed at dump time
         # (see ``_scrub_dump_text``) and secrets.enc carries no keys.
@@ -732,9 +785,13 @@ async def build_backup_archive(
             # the secret values replaced, a line at a time and in a thread
             # (#6585). Live DB is never touched.
             raw_path = Path(tmpdir) / "database.raw.sql"
-            await _run_pg_dump_plain(raw_path)
+            await _run_pg_dump_plain(raw_path, leave_out=leave_out)
             dump_path = Path(tmpdir) / "database.sql"
-            await asyncio.to_thread(_scrub_dump_file, raw_path, dump_path)
+            # What points at a row that is left out is emptied on the same
+            # pass. In a custom dump, which cannot be edited, the restore
+            # does it (:mod:`.custom_script`).
+            emptied = [(p[0], p[1]) for p in pointers_into_left_out()] if left_out else []
+            await asyncio.to_thread(_scrub_dump_file, raw_path, dump_path, emptied)
             raw_path.unlink()
             dump_member = "database.sql"
         else:
@@ -742,7 +799,7 @@ async def build_backup_archive(
             # format). The restore-side reader still falls back on
             # ``database.sql`` for Phase 1 archives.
             dump_path = Path(tmpdir) / "database.dump"
-            await _run_pg_dump(dump_path)
+            await _run_pg_dump(dump_path, leave_out=leave_out)
             dump_member = "database.dump"
         # Building the zip in memory (unless ``out_path`` is given) keeps the StreamingResponse
         # path simple — install sizes that legitimately need
@@ -769,6 +826,7 @@ async def build_backup_archive(
         bytes=archive_size,
         hostname=hostname,
         schema_version=schema_head,
+        left_out=left_out,
     )
     return archive_bytes, filename
 
@@ -814,6 +872,14 @@ def read_backup_manifest(archive_bytes: bytes) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise BackupArchiveError("manifest.json is not a JSON object")
     return manifest
+
+
+def left_out_sections(manifest: dict[str, Any]) -> list[str]:
+    """The sections whose rows this archive does not hold (#6582), in the
+    catalogue's order. Empty for an archive of an older release, which held
+    everything and said nothing."""
+    said = manifest.get("excluded_sections")
+    return [s.key for s in SECTIONS if s.key in said] if isinstance(said, list) else []
 
 
 def resolve_dump_format(manifest: dict[str, Any], names: set[str]) -> str | None:
@@ -921,6 +987,9 @@ def manifest_preview_payload(archive_bytes: bytes) -> dict[str, Any]:
         # in to (password hashes, sessions and token digests are scrubbed),
         # so the console confirms it before Apply (#5433).
         "secrets_excluded": bool(manifest.get("secrets_excluded")),
+        # Sections this archive has no rows of (#6582): empty after a full
+        # restore, and nothing to restore on their own.
+        "left_out_sections": left_out_sections(manifest),
     }
 
 

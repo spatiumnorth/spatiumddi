@@ -47,6 +47,7 @@ from app.services.backup import (
     apply_backup_restore,
     build_backup_archive,
 )
+from app.services.backup.archive import left_out_sections
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
 from app.services.backup.restore_audit import record_failed_restore
 from app.services.backup.sections import SECTIONS, SECTIONS_BY_KEY, also_restored_by_section
@@ -93,6 +94,10 @@ class BackupSection(BaseModel):
     #: Volatile sections (caches, transient metrics) restore cleanly but are
     #: rarely worth including — flagged so the UI can default them off.
     volatile: bool
+    #: True when a backup leaves this section's rows out unless it is made with
+    #: ``whole`` (#6582). Whether one archive holds them is in its preview
+    #: (``left_out_sections``).
+    left_out: bool
     #: False for sections that must always be included; the UI renders those
     #: as fixed rather than as an unticked checkbox.
     selectable: bool
@@ -107,9 +112,9 @@ class BackupSectionCatalog(BaseModel):
 
 @router.get("/sections", response_model=BackupSectionCatalog)
 async def list_backup_sections(current_user: SuperAdmin) -> BackupSectionCatalog:
-    """Catalog of backup sections (issue #117 Phase 2a). Drives
-    the upcoming selective-backup + selective-restore checkboxes —
-    operators tick which sections to include / apply.
+    """Catalog of backup sections (issue #117 Phase 2a). Drives the
+    selective-restore checkboxes, and says which sections a backup leaves
+    out (``left_out``).
     """
     return BackupSectionCatalog(
         sections=[
@@ -119,6 +124,7 @@ async def list_backup_sections(current_user: SuperAdmin) -> BackupSectionCatalog
                 description=s.description,
                 table_count=len(s.tables),
                 volatile=s.volatile,
+                left_out=s.left_out,
                 selectable=s.selectable,
                 also_restores=[
                     BackupSectionReach(
@@ -148,6 +154,7 @@ async def create_and_download_backup(
     passphrase: str = Form(..., min_length=8, max_length=512),
     passphrase_hint: str = Form(default="", max_length=200),
     exclude_secrets: bool = Form(default=False),
+    whole: bool = Form(default=False),
     stepup_password: str | None = Form(default=None),
     stepup_totp_code: str | None = Form(default=None),
 ) -> StreamingResponse:
@@ -165,6 +172,10 @@ async def create_and_download_backup(
     inside an address or header line is masked, the host kept.
     Restoring such an archive yields an install with empty credential
     fields and masked addresses; the operator re-enters them by hand.
+
+    The archive leaves out the DNS query log, the DHCP activity log, the
+    metric samples, the agent ingest receipts and the nmap scan history, so
+    they start empty after a restore. ``whole`` includes them.
 
     Unless ``exclude_secrets`` is set, the archive carries the install's own
     keys, so it needs the operator step-up: ``stepup_password``, or
@@ -199,6 +210,7 @@ async def create_and_download_backup(
             passphrase=passphrase,
             passphrase_hint=passphrase_hint,
             exclude_secrets=exclude_secrets,
+            whole=whole,
         )
     except BackupArchiveError as exc:
         logger.warning("backup_create_failed", error=str(exc))
@@ -218,6 +230,7 @@ async def create_and_download_backup(
                 "bytes": len(archive_bytes),
                 "passphrase_hint": passphrase_hint or None,
                 "secrets_excluded": exclude_secrets,
+                "whole": whole,
                 **({"stepup_method": method} if method else {}),
             },
         )
@@ -349,6 +362,16 @@ def _restore_note(outcome: Any) -> str:
             f"could not be decrypted with either the source or "
             f"destination key. Those credentials must be re-entered "
             f"manually — see the failures list below."
+        )
+
+    # #6582 — no advisory: nothing to do about it, and every restore has it. A
+    # selective one says which tables it reached in its warnings.
+    empty = left_out_sections(outcome.manifest)
+    if empty and not outcome.selective:
+        note += (
+            " The archive has no rows of these, so they start empty: "
+            + ", ".join(SECTIONS_BY_KEY[key].label for key in empty)
+            + "."
         )
 
     # Migration commentary is appended after the rewrap copy so

@@ -2,8 +2,8 @@
 
 Maps every table in the schema to a logical section. Used by:
 
-* The backup endpoint — operators tick which sections to include
-  in a partial / "diagnostic" backup (Phase 2b).
+* The archive builder: a backup leaves out the rows of the ``left_out``
+  sections unless it is asked for a whole one (#6582).
 * The restore endpoint — operators tick which sections to apply,
   leaving the rest untouched (selective restore — Phase 2b).
 * Future factory-reset feature — the same catalog drives "wipe
@@ -28,11 +28,12 @@ Design notes:
   Operators want to think in terms of "DNS" / "DHCP" / "IPAM",
   not 70 individual tables. Internal grouping inside a section
   doesn't matter — the catalog just declares membership.
-* ``volatile = True`` sections are excluded from a default backup
-  but can be opted into for a "diagnostic" snapshot. These are
-  things like DHCP leases (re-syncs on next agent poll), the
-  query/activity logs (short retention), nmap scan history
-  (regenerable), and metric samples.
+* ``volatile = True`` sections are short-lived or come back by
+  themselves; a selective restore starts with them unticked.
+  ``left_out = True`` ones among them (the query and activity logs,
+  the metric samples, the agent ingest receipts, the nmap history)
+  are also not in a backup: it holds their tables, empty. DHCP
+  leases and captured exceptions are volatile and in every backup.
 * ``alembic_version``, ``oui_vendor`` and ``tld_registry_snapshot`` are
   platform-housekeeping tables — they live in their own
   ``platform_internal`` section.
@@ -53,11 +54,13 @@ class Section:
     label: str
     description: str
     tables: tuple[str, ...]
-    #: True when this section's data is regenerable / short-lived
-    #: and can be safely excluded from a backup or restore. The
-    #: default backup excludes volatile sections; operators tick
-    #: them on for a diagnostic snapshot.
+    #: True when this section's data is regenerable / short-lived.
+    #: A selective restore starts with it unticked.
     volatile: bool = False
+    #: True when a backup leaves this section's rows out unless it is
+    #: asked for a whole one (#6582). The description says so with the
+    #: word "Excluded", and a test holds the two together.
+    left_out: bool = False
     #: Whether the section is selectable independently of the
     #: rest. Some sections (``platform_internal`` — alembic head,
     #: OUI cache) only make sense as part of a full restore so we
@@ -409,8 +412,8 @@ SECTIONS: tuple[Section, ...] = (
         label="Diagnostics (captured exceptions)",
         description=(
             "Captured uncaught Python exceptions (issue #123). "
-            "Self-managed via daily prune; safe to skip on a "
-            "diagnostic-snapshot backup."
+            "Self-managed via daily prune; in every backup, and safe "
+            "to leave out of a restore."
         ),
         tables=("internal_error",),
         volatile=True,
@@ -422,10 +425,11 @@ SECTIONS: tuple[Section, ...] = (
             "Short-retention diagnostic logs — DNS query log + "
             "DHCP Kea activity log. Volatile by design (24 h "
             "retention via prune sweep). Excluded from default "
-            "backup; tick to include for a diagnostic snapshot."
+            "backup; a box on the Manual tab includes them."
         ),
         tables=("dns_query_log_entry", "dhcp_log_entry"),
         volatile=True,
+        left_out=True,
     ),
     Section(
         key="dns_threat",
@@ -448,11 +452,13 @@ SECTIONS: tuple[Section, ...] = (
         description=(
             "Per-server timeseries used by the dashboard charts. "
             "Volatile (7 d retention). Excluded from default "
-            "backup; restoring this only matters when you need "
-            "historical chart data after a disaster recovery."
+            "backup; a box on the Manual tab includes them, which only "
+            "matters when you need historical chart data after a "
+            "disaster recovery."
         ),
         tables=("dns_metric_sample", "dhcp_metric_sample", "dhcp_discover_rate"),
         volatile=True,
+        left_out=True,
     ),
     Section(
         key="agent_ingest_receipts",
@@ -470,15 +476,15 @@ SECTIONS: tuple[Section, ...] = (
         ),
         tables=("agent_ingest_receipt",),
         volatile=True,
+        left_out=True,
     ),
     Section(
         key="leases",
         label="DHCP leases + history",
         description=(
             "Live lease table + lease-history audit. Volatile — "
-            "Kea + Windows DHCP agents re-populate on next poll, "
-            "so excluding this gives you a smaller archive without "
-            "losing real state."
+            "Kea + Windows DHCP agents re-populate on next poll. "
+            "In every backup, as of the moment it was made."
         ),
         tables=("dhcp_lease", "dhcp_lease_history"),
         volatile=True,
@@ -489,10 +495,11 @@ SECTIONS: tuple[Section, ...] = (
         description=(
             "Stored nmap scan results. Often huge on installs that "
             "schedule periodic sweeps; regenerable on demand. "
-            "Excluded by default."
+            "Excluded by default; a box on the Manual tab includes it."
         ),
         tables=("nmap_scan",),
         volatile=True,
+        left_out=True,
     ),
     Section(
         key="platform_internal",
@@ -641,8 +648,34 @@ def assert_catalog_covers_models(known_tables: set[str]) -> list[str]:
     return missing
 
 
-def default_backup_section_keys() -> list[str]:
-    """Section keys included by default when no explicit selection
-    is supplied. Skips ``volatile=True`` sections.
+def left_out_section_keys() -> list[str]:
+    """The sections whose rows a backup leaves out unless it is asked for a
+    whole one (#6582)."""
+    return [s.key for s in SECTIONS if s.left_out]
+
+
+def left_out_tables() -> list[str]:
+    return tables_for_sections(left_out_section_keys())
+
+
+def pointers_into_left_out() -> list[tuple[str, str, str, str]]:
+    """``(table, column, left-out table, the column it points at)`` for every
+    foreign key from a table a backup holds into one whose rows it leaves out.
+
+    One today: ``ip_address.last_profile_scan_id`` into ``nmap_scan``. Such a
+    value has nothing to point at when the archive is put back, and the key
+    would be refused, the whole restore with it, so the column is emptied:
+    in the dump where that is plain SQL (:mod:`.archive`), else while it is
+    replayed (:mod:`.custom_script`). Read off the models, so a key added
+    later is covered; a test holds that every such column may be NULL.
     """
-    return [s.key for s in SECTIONS if not s.volatile]
+    from app.models.base import Base  # noqa: PLC0415
+
+    gone = set(left_out_tables())
+    return sorted(
+        (table.name, fk.parent.name, fk.column.table.name, fk.column.name)
+        for table in Base.metadata.tables.values()
+        if table.name not in gone
+        for fk in table.foreign_keys
+        if fk.column.table.name in gone
+    )

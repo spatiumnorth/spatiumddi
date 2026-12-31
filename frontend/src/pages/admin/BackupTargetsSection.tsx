@@ -784,7 +784,7 @@ function DownloadArchiveModal({
       >
         <p className="break-all font-mono text-xs">{filename}</p>
         <StepUpSection
-          reason="A stored backup holds the whole install, its keys included. Confirm it is you."
+          reason="A stored backup holds the install's data and its keys. Confirm it is you."
           password={password}
           onPassword={setPassword}
           totp={totp}
@@ -1135,6 +1135,7 @@ function RestoreFromArchiveModal({
             selected={sections}
             onChange={setSections}
             selectiveDisabledReason={selectiveDisabledReason}
+            leftOut={previewQ.data?.left_out_sections}
           />
           <Field label="Passphrase" required>
             <input

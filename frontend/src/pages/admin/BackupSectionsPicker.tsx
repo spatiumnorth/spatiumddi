@@ -8,6 +8,8 @@ import { backupApi, type BackupSection } from "@/lib/api";
 import { reachOutsideSelection } from "./backupSelectiveReach";
 import { countNoun } from "@/lib/count-noun";
 
+const NONE: string[] = [];
+
 /**
  * Shared section-checklist for both restore flows (issue #117
  * Phase 2b). Reads the catalog from ``GET /backup/sections`` and
@@ -32,7 +34,8 @@ import { countNoun } from "@/lib/count-noun";
  * which sections to apply. ``platform_internal`` is rendered as
  * forced-on (the schema head + OUI cache always ride along) and
  * ``volatile`` sections are unticked by default but operators can
- * still tick them.
+ * still tick them. A section the archive does not hold (``leftOut``)
+ * cannot be ticked, and a full restore is said to empty it (#6582).
  */
 export function BackupSectionsPicker({
   mode,
@@ -40,6 +43,7 @@ export function BackupSectionsPicker({
   selected,
   onChange,
   selectiveDisabledReason,
+  leftOut = NONE,
 }: {
   mode: "full" | "selective";
   onModeChange: (m: "full" | "selective") => void;
@@ -48,6 +52,9 @@ export function BackupSectionsPicker({
   /** When set, the Selective option is disabled and this says why
    *  (#2222) — e.g. the archive's dump format is not known yet. */
   selectiveDisabledReason?: string | null;
+  /** Keys of the sections the archive has no rows of
+   *  (``left_out_sections`` of its preview). */
+  leftOut?: string[];
 }) {
   const sectionsQ = useQuery({
     queryKey: ["backup-sections"],
@@ -62,10 +69,17 @@ export function BackupSectionsPicker({
     if (mode !== "selective") return;
     if (!sectionsQ.data || selected.length > 0) return;
     const defaults = sectionsQ.data
-      .filter((s) => s.selectable && !s.volatile)
+      .filter((s) => s.selectable && !s.volatile && !leftOut.includes(s.key))
       .map((s) => s.key);
     onChange(defaults);
-  }, [mode, sectionsQ.data, selected.length, onChange]);
+  }, [mode, sectionsQ.data, selected.length, onChange, leftOut]);
+
+  // The selection outlives the archive it was made for: another file may
+  // not hold a section that is ticked.
+  useEffect(() => {
+    const held = selected.filter((k) => !leftOut.includes(k));
+    if (held.length < selected.length) onChange(held);
+  }, [selected, leftOut, onChange]);
 
   function toggle(key: string) {
     if (selected.includes(key)) {
@@ -76,6 +90,9 @@ export function BackupSectionsPicker({
   }
 
   const reach = reachOutsideSelection(sectionsQ.data ?? [], selected);
+  const leftOutLabels = leftOut.map(
+    (key) => sectionsQ.data?.find((s) => s.key === key)?.label ?? key,
+  );
 
   return (
     <div className="rounded-md border bg-muted/20 p-3">
@@ -97,6 +114,12 @@ export function BackupSectionsPicker({
           <span>
             <strong>Full restore</strong> — overwrite every table on this
             install with the archive&rsquo;s contents.
+            {mode === "full" && leftOutLabels.length > 0 && (
+              <span className="mt-0.5 block text-[11px] text-amber-700 dark:text-amber-300">
+                Not in this archive, so empty on this install after the restore:{" "}
+                {leftOutLabels.join(", ")}.
+              </span>
+            )}
           </span>
         </label>
         <label
@@ -142,6 +165,8 @@ export function BackupSectionsPicker({
                   {reach.map((r) => (
                     <li key={r.key}>
                       <strong>{r.label}</strong>: {r.tables.join(", ")}
+                      {leftOut.includes(r.key) &&
+                        " (not in this archive: empty after the restore)"}
                     </li>
                   ))}
                 </ul>
@@ -166,7 +191,7 @@ export function BackupSectionsPicker({
                 <li
                   key={s.key}
                   className={`rounded border px-2 py-1.5 text-xs ${
-                    !s.selectable
+                    !s.selectable || leftOut.includes(s.key)
                       ? "border-dashed bg-muted/30"
                       : "bg-background"
                   }`}
@@ -175,7 +200,7 @@ export function BackupSectionsPicker({
                     <input
                       type="checkbox"
                       checked={!s.selectable || selected.includes(s.key)}
-                      disabled={!s.selectable}
+                      disabled={!s.selectable || leftOut.includes(s.key)}
                       onChange={() => toggle(s.key)}
                       className="mt-0.5"
                     />
@@ -193,6 +218,11 @@ export function BackupSectionsPicker({
                         {!s.selectable && (
                           <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-400">
                             always
+                          </span>
+                        )}
+                        {leftOut.includes(s.key) && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400">
+                            not in this archive
                           </span>
                         )}
                       </span>

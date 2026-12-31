@@ -334,7 +334,7 @@ async def test_two_safety_dumps_in_one_second_do_not_collide(tmp_path, monkeypat
     """Same-second restores used to share one filename, the second
     overwriting the first's rollback copy via an overwriting write."""
 
-    async def _fake_build(db, *, passphrase, passphrase_hint):
+    async def _fake_build(db, *, passphrase, passphrase_hint, whole):
         return b"zipbytes", "x.zip"
 
     monkeypatch.setattr(restore, "PRE_RESTORE_DIR", tmp_path)

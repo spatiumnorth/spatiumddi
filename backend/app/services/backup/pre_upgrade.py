@@ -209,6 +209,7 @@ async def _take(directory: Path, doc: dict[str, Any]) -> dict[str, Any]:
                 passphrase=PASSPHRASE,
                 passphrase_hint="auto pre-upgrade snapshot (see #5101)",
                 omit_keys=True,
+                whole=True,
                 manifest_extra={"pre_upgrade": doc},
                 out_path=tmp,
             )

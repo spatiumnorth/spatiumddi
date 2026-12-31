@@ -49,7 +49,7 @@ import secrets as secrets_mod
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -74,6 +74,7 @@ from app.services.backup.archive import (
     extract_archive_members,
 )
 from app.services.backup.crypto import BackupCryptoError, decrypt_secrets
+from app.services.backup.custom_script import custom_script
 from app.services.backup.psql_script import restricted_script
 from app.services.backup.restore import SUPPORTED_FORMAT_VERSIONS
 from app.services.backup.targets import (
@@ -93,7 +94,6 @@ SCRATCH_DB_PREFIX = "spatiumddi_drill_"
 # restore path uses. The maintenance statements (CREATE / DROP
 # DATABASE) are fast and get a much tighter bound.
 _REPLAY_TIMEOUT_SECONDS = 30 * 60
-_REPLAY_CHUNK_BYTES = 64 * 1024
 _MAINTENANCE_TIMEOUT_SECONDS = 120
 # Fetching the archive off the destination is unbounded by the driver
 # (an S3 pull over a slow WAN can run long), so the drill bounds it
@@ -993,35 +993,18 @@ async def _feed_replay(
     await on_connected()
 
     errors = asyncio.ensure_future(stderr.read())
-    producer: asyncio.subprocess.Process | None = None
-    producer_errors: asyncio.Future[bytes] | None = None
 
-    async def script() -> AsyncIterator[bytes]:
-        if producer is None or producer.stdout is None:
-            for chunk in restricted_script(db_bytes):
-                yield chunk
-            return
-        while chunk := await producer.stdout.read(_REPLAY_CHUNK_BYTES):
+    async def plain_script() -> AsyncGenerator[bytes, None]:
+        for chunk in restricted_script(db_bytes):
             yield chunk
 
+    # The restore's own script for a custom-format dump, so that an archive
+    # the restore takes is not reported as broken here (#6582).
+    script = custom_script(dump_path) if dump_path is not None else plain_script()
     try:
-        if dump_path is not None:
-            producer = await asyncio.create_subprocess_exec(
-                "pg_restore",
-                "--no-owner",
-                "--no-acl",
-                "--file=-",
-                str(dump_path),
-                env=_pg_subprocess_env({}),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            procs.append(producer)
-            assert producer.stderr is not None
-            producer_errors = asyncio.ensure_future(producer.stderr.read())
         complete = True
         try:
-            async for chunk in script():
+            async for chunk in script:
                 # Once psql has exited, writes are dropped without an error.
                 if psql.returncode is not None or stdin.is_closing():
                     complete = False
@@ -1030,11 +1013,6 @@ async def _feed_replay(
                 await stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             complete = False
-        if complete and producer is not None and producer_errors is not None:
-            await producer.wait()
-            if producer.returncode != 0:
-                msg = (await producer_errors).decode(errors="replace")[:1500]
-                raise BackupArchiveError(f"pg_restore failed (exit {producer.returncode}): {msg}")
         stdin.close()
         await psql.wait()
         if psql.returncode != 0 or not complete:
@@ -1042,8 +1020,7 @@ async def _feed_replay(
             raise BackupArchiveError(f"replay failed (exit {psql.returncode}): {msg}")
     finally:
         errors.cancel()
-        if producer_errors is not None:
-            producer_errors.cancel()
+        await script.aclose()
 
 
 # ── assertions ────────────────────────────────────────────────────────
