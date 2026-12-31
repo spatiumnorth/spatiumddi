@@ -5139,7 +5139,10 @@ so a first-time operator never gets stuck looking for the upload.
    state it warns "could not verify" and the run may proceed. The chart
    makes the role a member of `pg_monitor` through CNPG's
    `managed.roles` so the check can measure lag; CNPG reverts a GRANT
-   made by hand, #1445, #4610), `disk_headroom` (each
+   made by hand, #1445, #4610), `database_copies` (every copy of the
+   database is Ready and follows the primary; one that is missing or
+   stuck fails and is named, because the run waits for all of them at
+   each node, #7069), `disk_headroom` (each
    node's reported `/var`; a missing or stale report warns; a node
    already on the target stages nothing and is named instead of
    judged), `mirror_disk_headroom` (mirror PVC; skipped if not

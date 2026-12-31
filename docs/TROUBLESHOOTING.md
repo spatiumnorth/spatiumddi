@@ -650,6 +650,8 @@ a standby that falls further behind than that loses its slot (`wal_status =
 lost`) and can never catch up by streaming. A former primary whose `pg_rewind`
 needs WAL that is gone loops the same way. CNPG retries both for ever, and the
 cluster-health database row reads `degraded` (`readyInstances` below `instances`).
+A rolling upgrade is refused for as long: `database_copies` in its pre-flight list
+names the copy (#7069).
 
 A copy can also be stuck while its slot reads `reserved` and its pod is Ready:
 after all nodes were down, two copies may each have been promoted to the same
