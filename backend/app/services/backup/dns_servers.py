@@ -77,6 +77,12 @@ _HAS_AGENT = f"driver NOT IN {_sql_list(AGENTLESS_DRIVERS)}"
 
 _QUEUED = f"state IN {_sql_list(QUEUED_OP_STATES)}"
 
+# An older archive's zones take no client updates, and have no column that says so.
+_TAKES_UPDATES = (
+    "EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.dns_zone')"
+    " AND attname = 'dynamic_update_enabled' AND NOT attisdropped)"
+)
+
 _TODAY = "to_char(now() AT TIME ZONE 'UTC', 'YYYYMMDD')::bigint * 100"
 
 # How far past ours a reported serial is believed, or past today's number, as when an
@@ -290,7 +296,7 @@ _SETTLE_CLIENTS = """
 DO $spatium$
 BEGIN
     IF to_regclass('public.dns_record') IS NULL
-       OR to_regclass('pg_temp.spatium_live_dns_record') IS NULL THEN
+       OR to_regclass('pg_temp.spatium_live_dns_record') IS NULL OR NOT {takes_updates} THEN
         RETURN;
     END IF;
     CREATE TEMPORARY TABLE spatium_archived_dns_report (
@@ -302,17 +308,21 @@ BEGIN
     END IF;
     -- A zone that was made again since has another id, one that was moved another group.
     CREATE TEMPORARY TABLE spatium_dns_heard_later ON COMMIT DROP AS
+        WITH restored AS (
+            SELECT id, group_id, view_id, lower(rtrim(name, '.')) AS name FROM public.dns_zone
+             WHERE dynamic_update_enabled AND deleted_at IS NULL
+        ), known AS (
+            SELECT z.id, l.id AS live_id, l.heard_at
+              FROM restored z JOIN pg_temp.spatium_live_dns_zone l
+                ON l.group_id = z.group_id AND l.name = z.name
+                   AND l.view_id IS NOT DISTINCT FROM z.view_id
+            UNION ALL
+            SELECT z.id, l.id, l.heard_at
+              FROM restored z JOIN pg_temp.spatium_live_dns_zone l ON l.id = z.id
+        )
         SELECT DISTINCT ON (z.id) z.id, z.live_id
-          FROM (SELECT z.id, l.id AS live_id, l.heard_at, to_jsonb(z) AS zone
-                  FROM public.dns_zone z JOIN pg_temp.spatium_live_dns_zone l
-                    ON l.group_id = z.group_id AND l.name = lower(rtrim(z.name, '.'))
-                       AND l.view_id IS NOT DISTINCT FROM z.view_id
-                UNION ALL
-                SELECT z.id, l.id, l.heard_at, to_jsonb(z)
-                  FROM public.dns_zone z JOIN pg_temp.spatium_live_dns_zone l ON l.id = z.id) z
-          LEFT JOIN pg_temp.spatium_archived_dns_report a ON a.zone_id = z.id
-         WHERE z.zone ->> 'dynamic_update_enabled' = 'true' AND z.zone ->> 'deleted_at' IS NULL
-           AND z.heard_at >= coalesce(a.heard_at, z.heard_at)
+          FROM known z LEFT JOIN pg_temp.spatium_archived_dns_report a ON a.zone_id = z.id
+         WHERE z.heard_at >= coalesce(a.heard_at, z.heard_at)
          ORDER BY z.id, z.live_id = z.id;
     IF NOT EXISTS (SELECT 1 FROM pg_temp.spatium_dns_heard_later) THEN
         RETURN;
@@ -385,9 +395,7 @@ BEGIN
      WHERE s.id = o.server_id AND o.{queued} AND o.op IN {dropped}
        AND (s.{has_agent}
             OR NOT EXISTS (SELECT 1 FROM pg_temp.spatium_live_dns_op l WHERE l.id = o.id));
-    IF to_regclass('pg_temp.spatium_live_dns_record') IS NULL OR NOT EXISTS (
-        SELECT 1 FROM public.dns_zone z
-         WHERE to_jsonb(z) ->> 'dynamic_update_enabled' = 'true') THEN
+    IF to_regclass('pg_temp.spatium_live_dns_record') IS NULL OR NOT {takes_updates} THEN
         RETURN;
     END IF;
     CREATE TEMPORARY TABLE spatium_dns_change ON COMMIT DROP AS
@@ -404,7 +412,7 @@ BEGIN
           JOIN public.dns_server s
             ON s.group_id = z.group_id
                AND (s.driver = 'powerdns' OR s.driver = 'bind9' AND NOT l.took_updates)
-               AND s.id = coalesce(l.server_id, s.id)
+               AND (l.server_id IS NULL OR l.server_id = s.id)
          WHERE l.is_served AND NOT l.by_client
            AND NOT (l.label = '@' AND l.record_type = 'NS')
            AND NOT EXISTS (
@@ -504,6 +512,7 @@ def _fill(block: str) -> str:
         "marker": _MARKER,
         "has_agent": _HAS_AGENT,
         "queued": _QUEUED,
+        "takes_updates": _TAKES_UPDATES,
         "columns": ", ".join(f"('{c}', $e${e}$e$)" for c, e in _SERVER_COLUMNS.items()),
         "ahead": _ahead("l.serial", "r.serial"),
         "today": _TODAY,

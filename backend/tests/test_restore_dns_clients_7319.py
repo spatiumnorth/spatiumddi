@@ -347,6 +347,28 @@ async def test_an_archive_from_before_the_servers_reports_were_kept(site: Site) 
     assert {n.rstrip("*"): a for (n, _t), a in stored.items()} == {"www": "192.0.2.1", **_NOW}
 
 
+async def test_an_archive_from_before_zones_took_client_updates(site: Site) -> None:
+    group, (agent,) = await site.group("powerdns")
+    zone = await site.zone(group, "corp.example")
+    www = await site.add(group, zone, "www", "192.0.2.1")
+    column = "ALTER TABLE dns_zone {} COLUMN dynamic_update_enabled"
+    add = column.format("ADD") + " boolean NOT NULL DEFAULT false"
+    await site.execute(text(column.format("DROP")))
+    dump = await site.backup()
+    await site.execute(text(add))
+    await site.change(group, zone, www, "192.0.2.99")
+    await agent.sync()
+
+    async def upgrade() -> None:
+        await site.execute(text(add))
+
+    outcome = await site.restore(dump, upgrade=upgrade)
+
+    assert outcome.warnings == []
+    await agent.sync()
+    assert agent.a_records(ZONE) == {"www": "192.0.2.1"}
+
+
 async def _waiting(site: Site) -> list[str]:
     ops = (
         await site.db.scalars(select(DNSRecordOp.op).where(DNSRecordOp.state == "pending"))
