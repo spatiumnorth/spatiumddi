@@ -48,6 +48,7 @@ from app.models.audit import AuditLog
 from app.models.ipam import IPAddress
 from app.services.dhcp.normalize import norm_mac
 from app.services.integration_ownership import (
+    ID_CHUNK,
     INTEGRATION_OWNERSHIP,
     MIRROR_STATUSES,
     address_registry_ref,
@@ -433,11 +434,12 @@ async def release_vanished(
 
     unlocked = [r.id for r in rows if r.user_modified_at is None]
     kept: set[uuid.UUID] = set()
-    if unlocked:
-        kept = set(
+    for start in range(0, len(unlocked), ID_CHUNK):
+        kept.update(
             await db.scalars(
                 select(IPAddress.id).where(
-                    IPAddress.id.in_(unlocked), kept_content(own_fk, lease_mirror=lease_mirror)
+                    IPAddress.id.in_(unlocked[start : start + ID_CHUNK]),
+                    kept_content(own_fk, lease_mirror=lease_mirror),
                 )
             )
         )

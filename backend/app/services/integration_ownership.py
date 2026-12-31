@@ -57,6 +57,9 @@ from app.models.ipam import (
 
 logger = structlog.get_logger(__name__)
 
+#: How many ids or addresses one statement gets. PostgreSQL takes 32,767.
+ID_CHUNK = 5000
+
 # Ownership FK → the integration's name, as block-sync targets and the
 # block-move blockers report it.
 INTEGRATION_OWNERSHIP: dict[str, str] = {
@@ -750,13 +753,14 @@ async def addresses_in_space(
     """Every row at one of ``addresses`` inside ``space_ids`` — the adoption
     candidates for a reconciler. Rows at the same address in any OTHER space
     are not returned, so they cannot be claimed, moved or deleted."""
-    addrs = list(addresses)
-    if not addrs:
-        return []
-    stmt = scope_addresses_to_space(select(IPAddress), space_ids).where(
-        IPAddress.address.in_(addrs)
-    )
-    return list((await db.execute(stmt)).scalars().all())
+    addrs = list(dict.fromkeys(addresses))
+    rows: list[IPAddress] = []
+    for start in range(0, len(addrs), ID_CHUNK):
+        stmt = scope_addresses_to_space(select(IPAddress), space_ids).where(
+            IPAddress.address.in_(addrs[start : start + ID_CHUNK])
+        )
+        rows.extend((await db.execute(stmt)).scalars())
+    return rows
 
 
 def ownership_target_model(own_fk: str) -> Any:

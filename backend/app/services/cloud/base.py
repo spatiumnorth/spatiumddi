@@ -77,11 +77,17 @@ class CloudSubnet:
 
 @dataclass(frozen=True)
 class CloudNic:
-    """One network interface on a :class:`CloudInstance`."""
+    """One private address of a :class:`CloudInstance`, with its card's MAC.
+
+    A card with several addresses is reported once for each of them.
+    """
 
     private_ip: str
     public_ip: str | None = None
     mac: str | None = None
+    # ``False`` for an address beside the card's own one. It is mirrored
+    # without the instance's name: on EKS these are the pods' (#7008).
+    primary: bool = True
 
 
 @dataclass(frozen=True)
