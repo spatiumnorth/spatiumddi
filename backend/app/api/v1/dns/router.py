@@ -113,7 +113,12 @@ from app.drivers.dns import (
     supports_topology_pull,
     ttl_refusal,
 )
-from app.drivers.dns.base import DynamicUpdateCaps, UpdateAclConflictError, UpdateAclEntry
+from app.drivers.dns.base import (
+    DynamicUpdateCaps,
+    RecordData,
+    UpdateAclConflictError,
+    UpdateAclEntry,
+)
 from app.drivers.dns.windows import test_winrm_credentials
 from app.models.appliance import ApplianceCertificate
 from app.models.audit import AuditLog
@@ -11169,7 +11174,6 @@ async def _push_zone_to_agentless_servers(
         CloudDNSConflictError,
         CloudDNSDriverBase,
     )
-    from app.drivers.dns.base import RecordData  # noqa: PLC0415
     from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
@@ -11680,7 +11684,6 @@ async def _managed_zone_records(db: DB, zone: DNSZone) -> list[Any]:
     """The zone's DB records as driver ``RecordData`` — the set a cloud
     driver may remove when it empties a zone before deleting it (#1607).
     ``include_deleted`` because the trash purge works on soft-deleted rows."""
-    from app.drivers.dns.base import RecordData  # noqa: PLC0415
 
     rec_res = await db.execute(
         select(DNSRecord)
@@ -12288,8 +12291,17 @@ async def update_record(
     db: DB,
     current_user: CurrentUser,
 ) -> DNSRecord:
-    record = await _require_record(group_id, zone_id, record_id, db, lock=True)
     _enforce_zone_token_scope(current_user, zone_id, "write")
+    # #7082 — nor an edit of a record the provider will not delete: the row
+    # would read as changed while the provider kept it, and a later delete
+    # would not find it. Asked before the locks: it is a call to the provider.
+    sent = body.model_dump(exclude_unset=True)
+    fields = ("name", "value", "ttl", "priority", "weight", "port")
+    edit: dict[str, Any] = {k: sent[k] for k in fields if k in sent}
+    refused = await _provider_delete_refusals(db, group_id, zone_id, [record_id], edit=edit)
+    if refused:
+        raise HTTPException(status_code=422, detail=refused[record_id])
+    record = await _require_record(group_id, zone_id, record_id, db, lock=True)
     _reject_if_synthesised_record(record, "edit")
     zone = await db.get(DNSZone, record.zone_id)
     if zone is not None:
@@ -12536,6 +12548,90 @@ async def update_record(
     return record
 
 
+async def _provider_delete_refusals(
+    db: AsyncSession,
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    record_ids: Sequence[uuid.UUID],
+    *,
+    edit: dict[str, Any] | None = None,
+) -> dict[uuid.UUID, str]:
+    """The records of ``record_ids`` the zone's hosted provider will not delete,
+    each with why (#7082). Asked before anything is deleted or locked, so a
+    refused record stays listed.
+
+    ``edit`` is the body of a record edit: a row it would leave as it is, is not
+    asked about.
+
+    A provider that cannot be asked refuses nothing here: the delete is queued,
+    and the driver refuses it when it is sent.
+    """
+    zone = (
+        await db.execute(
+            select(DNSZone.name, DNSZone.group_id).where(
+                DNSZone.id == zone_id, DNSZone.group_id == group_id
+            )
+        )
+    ).one_or_none()
+    if zone is None:
+        return {}
+    # Columns, not rows: nothing stale is left in the session for the locked
+    # read that follows.
+    rows = (
+        await db.execute(
+            select(
+                DNSRecord.id,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+                DNSRecord.ttl,
+                DNSRecord.priority,
+                DNSRecord.weight,
+                DNSRecord.port,
+            ).where(DNSRecord.zone_id == zone_id, DNSRecord.id.in_(list(record_ids)))
+        )
+    ).all()
+    if edit is not None:
+        rows = [r for r in rows if any(getattr(r, k) != v for k, v in edit.items())]
+    if not rows:
+        return {}
+    server = await resolve_primary_server(db, zone)  # type: ignore[arg-type]
+    if server is None or agentless_held.held_reason(server) is not None:
+        return {}
+    ask = getattr(_DNS_DRIVERS.get(server.driver), "delete_refusals", None)
+    if ask is None:
+        return {}
+    records = []
+    for row in rows:
+        fields = canonical_record_fields(
+            row.record_type, row.value, row.priority, row.weight, row.port
+        )
+        records.append(
+            RecordData(
+                name=row.name,
+                record_type=row.record_type,
+                value=fields.value,
+                ttl=row.ttl,
+                priority=fields.priority,
+                weight=fields.weight,
+                port=fields.port,
+            )
+        )
+    try:
+        reasons = await get_driver(server.driver).delete_refusals(  # type: ignore[attr-defined]
+            server, zone.name, records
+        )
+    except Exception as exc:  # noqa: BLE001 — the queued op reports it
+        logger.warning(
+            "dns_delete_refusal_check_failed",
+            zone=zone.name,
+            server=str(server.id),
+            error=str(exc),
+        )
+        return {}
+    return {row.id: reason for row, reason in zip(rows, reasons, strict=True) if reason}
+
+
 @router.delete("/groups/{group_id}/zones/{zone_id}/records/{record_id}", status_code=204)
 async def delete_record(
     group_id: uuid.UUID,
@@ -12555,7 +12651,16 @@ async def delete_record(
     the record keeps resolving until — and past — the 30-day purge. Agent-based
     BIND9 / PowerDNS also converge via the bundle drop; the enqueued op is an
     idempotent delete there. Restore re-pushes ``create`` (admin/trash.py).
+
+    A record the provider will not delete (a Route 53 alias or routing-policy
+    record) is a 422 and stays (#7082).
     """
+    _enforce_zone_token_scope(current_user, zone_id, "delete")
+    if permanent:
+        ensure_superadmin(current_user)
+    refused = await _provider_delete_refusals(db, group_id, zone_id, [record_id])
+    if refused:
+        raise HTTPException(status_code=422, detail=refused[record_id])
     if permanent:
         # #3691: the delete nulls ``ip_address.dns_record_id`` (ON DELETE SET
         # NULL), which locks those rows; they come before the zone row, as a
@@ -12567,7 +12672,6 @@ async def delete_record(
         )
     else:
         record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id, "delete")
     _reject_if_synthesised_record(record, "delete")
 
     # Zone + field snapshot captured before the soft-delete stamp so both paths
@@ -12622,8 +12726,6 @@ async def delete_record(
             )
         await db.commit()
         return
-
-    ensure_superadmin(current_user)
 
     await db.delete(record)
     await _check_render()
@@ -13192,6 +13294,12 @@ async def bulk_delete_records(
     if not body.record_ids:
         return BulkDeleteRecordsResponse(deleted=0, skipped=[])
 
+    _enforce_zone_token_scope(current_user, zone_id, "read")
+    if permanent:
+        ensure_superadmin(current_user)
+    # #7082 — asked before the zone is locked: it is a call to the provider.
+    refused = await _provider_delete_refusals(db, group_id, zone_id, body.record_ids)
+
     if permanent:
         # #3691 — see delete_record: the addresses linked to the records first.
         zone = await lock_addresses_before(
@@ -13201,10 +13309,6 @@ async def bulk_delete_records(
         )
     else:
         zone = await _require_zone(group_id, zone_id, db, current_user, lock="write")
-    if permanent:
-        # Gate BEFORE any wire op is enqueued: a 403 must leave nothing queued
-        # for the agent.
-        ensure_superadmin(current_user)
 
     res = await db.execute(select(DNSRecord).where(DNSRecord.id.in_(body.record_ids)))
     records = list(res.scalars().all())
@@ -13229,6 +13333,9 @@ async def bulk_delete_records(
             _reject_if_synthesised_record(rec, "delete")
         except HTTPException as exc:
             skipped.append({"record_id": str(rid), "reason": str(exc.detail)})
+            continue
+        if rid in refused:
+            skipped.append({"record_id": str(rid), "reason": refused[rid]})
             continue
         targets.append(rec)
 
@@ -14279,7 +14386,12 @@ async def sync_zone_with_server_endpoint(
             ),
         ) from exc
 
-    if body.apply and (result.pull.imported or result.push.pushed or result.push.push_errors):
+    if body.apply and (
+        result.pull.imported
+        or result.pull.repaired
+        or result.push.pushed
+        or result.push.push_errors
+    ):
         db.add(
             AuditLog(
                 user_id=current_user.id,
