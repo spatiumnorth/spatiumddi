@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -32,7 +33,7 @@ from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.settings import PlatformSettings
 from app.services import alerts as alerts_svc
 from app.services.ai import operations_writes as copilot
-from app.services.bgp import cache, ripestat
+from app.services.bgp import cache, ripestat, ris_live
 from app.services.bgp import hijack_monitor as hm
 from app.tasks import bgp_hijack_poll as poll_mod
 
@@ -255,6 +256,27 @@ async def test_an_answer_for_another_prefix_closes_nothing(ripe: RipeStat, clock
     ripe.silent = set()
     ripe.routed(P, OURS)
     assert (await clock.later(6))["detections_resolved"] == 1
+    assert await clock.open() == []
+
+
+async def test_a_stranger_that_only_ris_live_still_sees_keeps_it_open(
+    ripe: RipeStat, clock: Clock
+) -> None:
+    """RIPEstat's own table can be hours old, or too few of its peers have the route."""
+    await _hijacked(ripe, clock)
+    ripe.routed(P, OURS)
+    index = await ris_live._load_tracked_index()
+    seen = {"type": "UPDATE", "path": [PROVIDER, STRANGER], "announcements": [{"prefixes": [P]}]}
+    for _ in range(3):
+        await clock.pass_hours(6)
+        # The same detection, not one more.
+        message = json.dumps({"type": "ris_message", "data": seen})
+        assert await ris_live._handle_message(message, index) == 0
+        await clock.later()
+        assert await clock.open() == [HIJACK]
+
+    # RIS Live does not see it any more either.
+    await clock.later(6, times=3)
     assert await clock.open() == []
 
 
