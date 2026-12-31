@@ -75,6 +75,7 @@ from app.services.agents.container_oom import (
 )
 from app.services.agents.daemon_state import apply_reported_daemon_state
 from app.services.agents.ingest_receipt import (
+    QUERY_LOG_STREAM,
     BatchId,
     IngestAck,
     claim_batch,
@@ -2706,7 +2707,7 @@ async def agent_query_log_entries(
 
     server, _ = auth
     if not await claim_batch(
-        db, server_id=server.id, batch_id=body.batch_id, stream="dns.query_log"
+        db, server_id=server.id, batch_id=body.batch_id, stream=QUERY_LOG_STREAM
     ):
         return duplicate_response(inserted=0)
     if server.driver == "powerdns":
