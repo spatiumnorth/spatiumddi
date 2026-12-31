@@ -26,6 +26,7 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
@@ -36,6 +37,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.types import UserDefinedType
 
 from app.config import settings
+from app.core.address_text import parse_address
 from app.core.crypto import decrypt_str
 from app.drivers.dns.base import TsigKey
 from app.models.appliance import ApplianceCertificate
@@ -229,6 +231,12 @@ def _rpz_hash_value(hasher: Any) -> str:
     return "sha256:" + hasher.hexdigest()
 
 
+@lru_cache(maxsize=32)
+def _log_sinkhole_dropped(value: str) -> None:
+    """Once per value: a list repeats its address on every entry."""
+    logger.warning("dns_bundle_sinkhole_dropped_zone_index", value=value)
+
+
 def _entry_dict(
     domain: str,
     action: str,
@@ -253,11 +261,16 @@ def _entry_dict(
         "is_wildcard": is_wildcard,
     }
     if block_mode == "sinkhole" and sinkhole_ip:
-        out["sinkhole_ip"] = sinkhole_ip
+        if "%" in sinkhole_ip:
+            _log_sinkhole_dropped(sinkhole_ip[:80])
+        else:
+            out["sinkhole_ip"] = sinkhole_ip
     return out
 
 
-def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
+def _safe_acls_block(
+    acls: Sequence[Any], zone_losses: dict[str, bool] | None = None
+) -> list[dict[str, Any]]:
     """Assemble the bundle's ``acls`` block so that it always renders.
 
     Validation on the ACL endpoints (#899) guards what an operator types
@@ -282,6 +295,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
     long-poll. An exception here is not a failed edit, it is every agent in
     the group getting a 500 on every poll, forever, with no way to fix it
     from the UI — strictly worse than the inert-config bug being fixed.
+
+    ``zone_losses`` is filled with each ACL that lost an entry to a zone index:
+    name -> whether one of them was negated (:func:`_deny_zone_losses`).
     """
     prepared: list[dict[str, Any]] = []
     for acl in acls:
@@ -310,6 +326,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
                     value=e.value,
                     error=str(exc),
                 )
+                if zone_losses is not None and "%" in str(e.value):
+                    negated = bool(e.negate) or str(e.value).strip().startswith("!")
+                    zone_losses[name] = zone_losses.get(name, False) or negated
                 continue
             entries.append({"value": e.value, "negate": e.negate})
         prepared.append({"id": str(acl.id), "name": name, "entries": entries})
@@ -339,6 +358,37 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
         return sorted(prepared, key=lambda a: a["name"])
 
 
+def _deny_zone_losses(acls: list[dict[str, Any]], losses: dict[str, bool]) -> frozenset[str]:
+    """Empty every ACL that would admit more for an entry left out over its
+    zone index, and return the ACLs that no longer match all they did.
+
+    An ACL that lost a negated entry admits more, so it ships empty (``none``).
+    So does one that negates an ACL which lost any entry, and every ACL citing
+    a losing one is losing too. ``acls`` is edited in place. Each ACL is added
+    once, so a reference cycle ends.
+    """
+    lost = set(losses)
+    emptied = {name for name, negated in losses.items() if negated}
+    grew = True
+    while grew:
+        grew = False
+        for acl in acls:
+            for entry in acl["entries"]:
+                text = str(entry["value"]).strip()
+                if is_name_reference(text) not in lost:
+                    continue
+                if (entry.get("negate") or text.startswith("!")) and acl["name"] not in emptied:
+                    emptied.add(acl["name"])
+                    grew = True
+                if acl["name"] not in lost:
+                    lost.add(acl["name"])
+                    grew = True
+    for acl in acls:
+        if acl["name"] in emptied:
+            acl["entries"] = []
+    return frozenset(lost)
+
+
 def _key_name_norm(name: str) -> str:
     """A TSIG key name as BIND compares it: a DNS name, so case-insensitive
     and absolute (``Foo`` / ``foo.`` are one key)."""
@@ -350,6 +400,41 @@ def _key_name_norm(name: str) -> str:
 _Bind9RefusedPrefixes = Literal["keep", "network", "drop"]
 
 
+def _zone_index_ok(text: str) -> bool:
+    """Whether a ``masters`` / ``forwarders`` / ``also-notify`` entry may ship.
+
+    Only the zone index is judged: an entry without one is as it was. These
+    name servers to talk to, so a link-local address may carry an interface
+    name (``address_text``); anything else after a ``%`` leaves the entry out.
+    """
+    if "%" not in text:
+        return True
+    tokens = text.split()
+    if not tokens or any("%" in t for t in tokens[1:]):
+        return False
+    try:
+        parse_address(tokens[0].partition("@")[0], zone_ok=True)
+    except ValueError:
+        return False
+    # Nothing may follow but ``port <n>`` / ``key <name>``.
+    rest = tokens[1:]
+    return not rest or (len(rest) % 2 == 0 and set(rest[::2]) <= {"port", "key"})
+
+
+def _drop_bad_server_entries(elements: Any, *, where: str) -> Any:
+    """``elements`` without any server entry whose zone index is not usable.
+    Returns the original object when nothing is dropped (ETag unchanged)."""
+    if not isinstance(elements, list):
+        return elements
+    kept = []
+    for el in elements:
+        if _zone_index_ok(str(el)):
+            kept.append(el)
+        else:
+            logger.warning("dns_bundle_entry_dropped_zone_index", where=where, value=str(el)[:80])
+    return elements if len(kept) == len(elements) else kept
+
+
 def _drop_undefined_key_refs(
     elements: Any,
     known_keys: frozenset[str],
@@ -358,6 +443,7 @@ def _drop_undefined_key_refs(
     known_acls: frozenset[str] | None = None,
     deny_if_emptied: bool = False,
     bind9_refused_prefixes: _Bind9RefusedPrefixes = "keep",
+    lost_acls: frozenset[str] = frozenset(),
 ) -> Any:
     """``elements`` without any citation the bundle does not define (#2282, #2283).
 
@@ -387,6 +473,10 @@ def _drop_undefined_key_refs(
     ACL entries are not either, since an entry-less ACL already renders
     ``{ none; }``.
 
+    ``lost_acls`` names the ACLs left short over a zone index
+    (:func:`_deny_zone_losses`): an access list that negates one would admit
+    more, so it is ``["none"]``.
+
     ``bind9_refused_prefixes`` is what to do with a prefix BIND 9 refuses
     (#2695): one with host bits set (``10.0.0.5/24``) or a mask where the
     length goes (``10.0.0.0/255.255.255.0``). The API refuses both now, but a
@@ -410,6 +500,12 @@ def _drop_undefined_key_refs(
     """
     if not isinstance(elements, list):
         return elements
+    if deny_if_emptied and any(
+        str(el).strip().startswith("!") and is_name_reference(str(el)) in lost_acls
+        for el in elements
+    ):
+        logger.warning("dns_bundle_list_denied_zone_index", where=where)
+        return ["none"]
     kept = []
     widened = False
     rewritten = False
@@ -418,7 +514,18 @@ def _drop_undefined_key_refs(
         name = key_reference(text)
         acl = is_name_reference(text) if known_acls is not None else None
         network = bind9_refused_prefix(text) if bind9_refused_prefixes != "keep" else None
-        if name is not None and _key_name_norm(name) not in known_keys:
+        # A list that matches clients (an ACL's entries too) takes no zone
+        # index; ``also-notify`` names servers. A prefix shipped as its
+        # network below has already lost the index with its host bits.
+        names_servers = where.startswith(("options.", "zone:")) and where.endswith("also_notify")
+        zoned = (
+            "%" in text
+            and not (names_servers and _zone_index_ok(text))
+            and not (bind9_refused_prefixes == "network" and network and "%" not in str(network))
+        )
+        if zoned:
+            logger.warning("dns_bundle_entry_dropped_zone_index", where=where, value=text[:80])
+        elif name is not None and _key_name_norm(name) not in known_keys:
             logger.warning("dns_bundle_entry_dropped_undefined_key", where=where, key=name)
         elif acl is not None and known_acls is not None and acl not in known_acls:
             logger.warning("dns_bundle_entry_dropped_undefined_acl", where=where, acl=acl)
@@ -580,6 +687,14 @@ def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[s
     """
     kept: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
+        if entry.get("match_kind") == "ip" and "%" in str(entry.get("ip_cidr") or ""):
+            # A source address goes into ``allow-update`` as it stands.
+            logger.warning(
+                "dns_update_acl_entry_dropped_zone_index",
+                zone_id=str(zone_id),
+                value=str(entry.get("ip_cidr"))[:80],
+            )
+            continue
         if entry.get("match_kind") != "tsig_key" or not entry.get("tsig_key_name"):
             # Never reaches an ``update-policy`` rule (the agent skips it), so
             # its fields cannot break the config — and dropping a ``deny``
@@ -1875,7 +1990,8 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # into ``acl "<name>" { … };`` stanzas; before this the block carried
     # ``{id, name}`` only, so an ACL was inert config and any reference to
     # one was an undefined symbol that failed the entire bundle.
-    acls_block = _safe_acls_block(acls)
+    zone_losses: dict[str, bool] = {}
+    acls_block = _safe_acls_block(acls, zone_losses)
 
     # #2282 / #2283 — never ship a ``key <name>`` or ACL name the bundle does
     # not define. Access lists that empty out become ``none``, not "inherit".
@@ -1898,7 +2014,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             )
             if value:
                 entries.append({**e, "value": value[0]})
+            elif "%" in str(e["value"]):
+                # A prefix only a BIND9 server is shipped as its network.
+                negated = bool(e.get("negate")) or str(e["value"]).strip().startswith("!")
+                zone_losses[a["name"]] = zone_losses.get(a["name"], False) or negated
         a["entries"] = entries
+    lost_acls = _deny_zone_losses(acls_block, zone_losses)
     for ve in views_block:
         for f in ("match_clients", "match_destinations", "allow_query", "allow_query_cache"):
             ve[f] = _drop_undefined_key_refs(
@@ -1908,6 +2029,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=True,
                 bind9_refused_prefixes=refused,
+                lost_acls=lost_acls,
             )
     for f in (*ADDRESS_MATCH_LIST_OPTIONS, "also_notify"):
         if f in options_block:
@@ -1918,9 +2040,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
                 bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                lost_acls=lost_acls,
             )
 
+    if "forwarders" in options_block:
+        options_block["forwarders"] = _drop_bad_server_entries(
+            options_block["forwarders"], where="options.forwarders"
+        )
+
     def _drop_zone_refs(zp: dict[str, Any]) -> dict[str, Any]:
+        for f in ("masters", "forwarders"):
+            if f in zp:
+                zp[f] = _drop_bad_server_entries(zp[f], where=f"zone:{zp['name']}.{f}")
         for f in ("allow_query", "allow_transfer", "also_notify"):
             zp[f] = _drop_undefined_key_refs(
                 zp.get(f),
@@ -1929,6 +2060,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
                 bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                lost_acls=lost_acls,
             )
         return zp
 
