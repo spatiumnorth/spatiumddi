@@ -4099,7 +4099,35 @@ export interface InternalErrorStats {
   noisy_unacked: number;
 }
 
+/** A stored value this install's key no longer opens (#7259). Never the
+ * value itself. */
+export interface UnreadableSecret {
+  kind: string;
+  /** Empty for the one-of-a-kind rows (the appliance CA, platform settings). */
+  name: string;
+  field: string;
+  remedy: string;
+  appliance_ca: boolean;
+}
+
+export interface SecretsHealth {
+  /** ``failed``: the check did not run, so nothing is known. */
+  state: "ok" | "affected" | "failed";
+  checked_at: string | null;
+  affected: number;
+  items: UnreadableSecret[];
+  appliance_ca: boolean;
+  /** ``table.column`` with more rows than were checked. */
+  truncated: string[];
+}
+
 export const diagnosticsApi = {
+  secretsHealth: () =>
+    api.get<SecretsHealth>("/diagnostics/secrets-health").then((r) => r.data),
+  checkSecretsHealth: () =>
+    api
+      .post<SecretsHealth>("/diagnostics/secrets-health/check")
+      .then((r) => r.data),
   list: (params?: {
     service?: string;
     acknowledged?: "yes" | "no";
