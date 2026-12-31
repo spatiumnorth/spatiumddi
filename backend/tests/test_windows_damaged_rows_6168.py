@@ -24,6 +24,7 @@ from app.drivers.dns._damaged import txt_text
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
+from app.services.dns import pull_from_server as pull
 from app.services.dns.pull_from_server import (
     pull_zone_from_server,
     restore_zone_records_to_server,
@@ -393,3 +394,37 @@ async def test_a_zone_move_is_refused_while_rows_are_damaged(
     refusal = await _unread_source_refusal(db_session, zone, ids)
     assert refusal is not None
     assert "stored damaged" in refusal
+
+
+def test_a_large_zone_is_not_compared_pair_by_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    count = 20_000
+    rows = [
+        DNSRecord(id=uuid.uuid4(), name=f"db{i}", record_type=rtype, value=value)
+        for i, (rtype, value) in enumerate(
+            [("A", "10.0.0.1"), ("TXT", "mine"), ("CNAME", "b?cher.example.")] * (count // 3)
+        )
+    ]
+    rows.append(DNSRecord(id=uuid.uuid4(), name="town", record_type="TXT", value=CAFE_FFFD))
+    rows.append(DNSRecord(id=uuid.uuid4(), name="b\ufffdcher", record_type="A", value="10.1.1.5"))
+    wire = [
+        RecordData(name=f"w{i}", record_type=rtype, value=value)
+        for i, (rtype, value) in enumerate(
+            [("A", "10.0.0.2"), ("TXT", "theirs"), ("CNAME", "other.example.")] * (count // 3)
+        )
+    ]
+    wire.append(RecordData(name="town", record_type="TXT", value=CAFE))
+    wire.append(RecordData(name="bücher", record_type="A", value="10.1.1.5"))
+    calls = 0
+    real = pull._key
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pull, "_key", counting)
+    plan = pull._damaged_rows(
+        SimpleNamespace(**vars(SERVER), driver="windows_dns"), rows, wire, ZONE
+    )
+    assert sorted(w.name for _, w in plan.repairs) == ["bücher", "town"]
+    assert calls <= len(rows) + len(wire)

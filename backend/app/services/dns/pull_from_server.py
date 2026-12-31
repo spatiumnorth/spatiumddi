@@ -840,36 +840,56 @@ def _damaged_rows(
     def key(record: RecordData | DNSRecord) -> RecordKey:
         return _key(record, zone_name, relative_targets=False)
 
-    wire_keys = {key(r) for r in on_wire}
-    claimed = {key(r) for r in rows} & wire_keys
+    def unreadable(text: str) -> bool:
+        return "\ufffd" in text or "?" in text
+
+    # Each key is computed once, and a row is compared only with the records at
+    # its own name; only an unreadable NAME is looked for under other names. A
+    # zone may hold tens of thousands of both.
+    wire_keys: set[RecordKey] = set()
+    at_name: dict[tuple[str, str], list[tuple[RecordKey, RecordData]]] = {}
+    for record in on_wire:
+        record_key = key(record)
+        wire_keys.add(record_key)
+        spot = (record.record_type.upper(), record.name.lower())
+        at_name.setdefault(spot, []).append((record_key, record))
+    accented: dict[str, list[str]] = {}
+    for rtype, name in at_name:
+        if not name.isascii():
+            accented.setdefault(rtype, []).append(name)
+
+    row_keys = [(r, key(r)) for r in rows]
+    claimed = {k for _, k in row_keys} & wire_keys
     candidates = [
-        r
-        for r in rows
+        (r, k)
+        for r, k in row_keys
         if r.record_type.upper() in _IMPORTABLE_TYPES
-        and key(r) not in wire_keys
+        and k not in wire_keys
         and not r.auto_generated
         and r.ip_address_id is None
     ]
-    for row in sorted(candidates, key=lambda r: (r.name, r.value, str(r.id))):
+    for row, row_key in sorted(candidates, key=lambda c: (c[0].name, c[0].value, str(c[0].id))):
         rtype = row.record_type.upper()
         name = row.name.lower()
+        names = [name]
+        if unreadable(name):
+            names += [n for n in accented.get(rtype, []) if n != name and garbled(name, n)]
+        elif rtype != "TXT" and not unreadable(row.value):
+            continue
         found: dict[RecordKey, RecordData] = {}
-        for wire in on_wire:
-            wire_name = wire.name.lower()
-            if wire.record_type.upper() != rtype or key(row)[3:] != key(wire)[3:]:
-                continue
-            if name != wire_name and not garbled(name, wire_name):
-                continue
-            mine, theirs = row.value, wire.value
-            if rtype != "TXT":
-                mine = _normalize_value(rtype, mine, zone_name, relative_targets=False)
-                theirs = _normalize_value(rtype, theirs, zone_name, relative_targets=False)
-            if same_content(rtype, mine, theirs):
-                if name == wire_name:
+        for wire_name in names:
+            for wire_key, wire in at_name.get((rtype, wire_name), ()):
+                if row_key[3:] != wire_key[3:]:
                     continue
-            elif not damaged_value(rtype, mine, theirs):
-                continue
-            found[key(wire)] = wire
+                # A TXT is compared as stored, anything else as ``_key`` reads it.
+                mine = row.value if rtype == "TXT" else row_key[2]
+                theirs = wire.value if rtype == "TXT" else wire_key[2]
+                if same_content(rtype, mine, theirs):
+                    if name == wire_name:
+                        continue
+                elif not damaged_value(rtype, mine, theirs):
+                    continue
+                found[wire_key] = wire
         if not found:
             continue
         label = f"{row.name} {rtype}"

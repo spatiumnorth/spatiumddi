@@ -4254,6 +4254,8 @@ class ZoneSyncItem(BaseModel):
     push_errors: list[str]
     queued_for_agent: bool = False
     error: str | None = None
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired: int = 0
 
 
 class SyncFromServerResponse(BaseModel):
@@ -4610,6 +4612,7 @@ async def _sync_single_server(
                 ZoneSyncItem(
                     zone=zone_name.rstrip("."),
                     imported=result.pull.imported,
+                    repaired=len(result.pull.repaired_records),
                     pushed=result.push.pushed,
                     server_records=result.pull.server_records,
                     push_errors=result.push.push_errors,
