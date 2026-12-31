@@ -8845,7 +8845,7 @@ export interface DHCPImportedScope {
   options: Record<string, unknown>;
   pools: DHCPImportedPool[];
   reservations: DHCPImportedReservation[];
-  ddns_enabled: boolean;
+  ddns_enabled: boolean | null;
   ddns_hostname_policy: string;
   v6_address_mode: string;
   skipped_options: Record<string, unknown>;
