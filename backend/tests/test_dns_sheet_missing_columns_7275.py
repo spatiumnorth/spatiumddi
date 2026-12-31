@@ -207,7 +207,7 @@ async def test_which_records_a_row_stands_for(
 ) -> None:
     """The records of one name, type and value, each as view/priority/TTL and
     perhaps its comment, before and after a replace, or the row that is an
-    error and why."""
+    error and why. Each view has one more record, so it goes on to answer."""
     h = await _headers(db_session)
     grp, zone, _ = await _zone(db_session)
     views = {n: DNSView(group_id=grp.id, name=n) for n in ("in", "out")}
@@ -223,9 +223,11 @@ async def test_which_records_a_row_stands_for(
                 tags={"comment": c for c in comment},
             )
         )
+    db_session.add_all(_rec(zone, n, "TXT", '"x"', view_id=v.id) for n, v in views.items())
     await db_session.commit()
     said = [dict(c.split("=", 1) for c in row.split(",") if c) for row in rows]
     sheet = [_row("eu", "MX", "mx.example.com.") | cells for cells in said]
+    sheet += [_row(n, "TXT", '"x"', view=n) for n in views]
     data = _sheet(f"name,type,value,{columns}", sheet)
 
     if after[1] == ":":
@@ -234,10 +236,11 @@ async def test_which_records_a_row_stands_for(
         assert after[3:] in p["errors"][0]["reason"]
         return
     done = await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE)
-    assert done["unchanged"] + done["updated"] + done["deleted"] == len(has.split())
+    assert done["unchanged"] + done["updated"] + done["deleted"] == len(has.split()) + len(views)
     left = [
         "/".join([r["view"] or "all", r["priority"], r["ttl"], r["comment"]]).rstrip("/")
         for r in await _state(db_session, zone)
+        if r["name"] == "eu"
     ]
     assert sorted(left) == after.split()
 
@@ -281,11 +284,11 @@ async def test_replace_deletes_what_no_row_names(
     h = await _headers(db_session)
     grp, zone, _ = await _split(db_session)
     before = await _state(db_session, zone)
-    kept = [r for r in before if r["value"] != "203.0.113.80"]
+    kept = [r for r in before if r["value"] != "198.51.100.80"]
     data = _sheet("name,type,value", kept)
     p = await _preview(client, h, grp, zone, data, mode="replace")
     assert [(d["name"], d["value"], d["view"]) for d in p["to_delete"]] == [
-        ("www", "203.0.113.80", "outside")
+        ("www", "198.51.100.80", "inside")
     ]
     await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE)
     assert await _state(db_session, zone) == kept
@@ -411,12 +414,12 @@ async def test_where_one_view_serves_the_zone_there_is_no_question(
 
 
 @pytest.mark.parametrize("beside", [[], [_row("shop", "TXT", '"x"', view="inside")]])
-async def test_the_one_view_that_is_left_has_to_have_the_name(
+async def test_a_view_that_would_be_left_alone_is_no_answer(
     client: AsyncClient, db_session: AsyncSession, beside: list[dict[str, str]]
 ) -> None:
-    """A replace that deletes the last record of ``outside`` leaves the zone in
-    ``inside`` alone. That does not have the address of ``shop``, or no more
-    than a record of another type there."""
+    """A replace that deletes the last record of ``outside`` would leave the
+    zone in ``inside`` alone. That does not have the address of ``shop``, or no
+    more than a record of another type there."""
     h = await _headers(db_session)
     grp, zone, _ = await _split(db_session)
     kept = [_row("payroll", "A", "198.51.100.7", view="inside"), *beside]
@@ -429,11 +432,56 @@ async def test_the_one_view_that_is_left_has_to_have_the_name(
     assert [(e["name"], "the view outside," in e["reason"]) for e in p["errors"]] == [
         ("shop", True)
     ]
-    # There is no question for a name that ``inside`` has.
+    # Nor is it for a name that ``inside`` has: both views answer the zone today.
     data = _sheet("name,type,value", [*kept, _row("payroll", "A", "198.51.100.8")])
     p = await _preview(client, h, grp, zone, data, mode="replace")
-    assert p["errors"] == []
-    assert [c["value"] for c in p["to_create"]] == ["198.51.100.8"]
+    assert [(e["name"], "the view inside," in e["reason"]) for e in p["errors"]] == [
+        ("payroll", True)
+    ]
+
+
+async def _www_in_two_views(db: AsyncSession) -> tuple[Any, Any]:
+    """``www`` has an address in each view, and no other record has a view."""
+    grp, zone, _ = await _zone(db)
+    views = {n: DNSView(group_id=grp.id, name=n) for n in ("inside", "outside")}
+    db.add_all(views.values())
+    await db.flush()
+    db.add_all(
+        [
+            _rec(zone, "www", "A", "198.51.100.80", view_id=views["inside"].id),
+            _rec(zone, "www", "A", "203.0.113.80", view_id=views["outside"].id),
+            _rec(zone, "mail", "A", "203.0.113.25"),
+        ]
+    )
+    await db.commit()
+    return grp, zone
+
+
+@pytest.mark.parametrize("step", ["preview", "commit"])
+@pytest.mark.parametrize(
+    ("side", "value"), [("inside", "198.51.100.81"), ("outside", "203.0.113.81")]
+)
+async def test_a_name_that_two_views_have_is_asked_for_when_one_is_left(
+    client: AsyncClient, db_session: AsyncSession, side: str, value: str, step: str
+) -> None:
+    """The file changes one of the two addresses, so a replace deletes the old
+    one and the other view alone would serve the zone. That has the name, but
+    never had this address."""
+    h = await _headers(db_session)
+    grp, zone = await _www_in_two_views(db_session)
+    before = await _state(db_session, zone)
+    rows = [r | {"value": value} if r["view"] == side else r for r in before]
+    data = _sheet("name,type,value", rows)
+    if step == "preview":
+        p = await _preview(client, h, grp, zone, data, mode="replace")
+        assert [(e["name"], "views inside, outside," in e["reason"]) for e in p["errors"]] == [
+            ("www", True)
+        ]
+        return
+    await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE, expect=422)
+    assert await _state(db_session, zone) == before
+    served = [v["name"] for v in await zone_holding_views(db_session, zone)]
+    assert served == ["inside", "outside"]
 
 
 @pytest.mark.parametrize("pinned", [False, True])
@@ -543,6 +591,7 @@ async def test_a_sheet_without_a_view_column_opens_the_zone_to_no_view(
     assert [(e["row"], e["name"]) for e in p["errors"]] == [(None, None)]
     reason = p["errors"][0]["reason"]
     assert "whole zone" in reason and "(outside)" in reason and "column view" in reason
+    assert "deletes vault A 198.51.100.3, " in reason
     await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE, expect=422)
     assert await _state(db_session, zone) == before
     # It opens nothing when it deletes nothing, or when a row that is wrong is
@@ -555,6 +604,49 @@ async def test_a_sheet_without_a_view_column_opens_the_zone_to_no_view(
     # With the column there the sheet says it.
     p = await _preview(client, h, grp, zone, _sheet("name,type,value,view", rows), mode="replace")
     assert p["errors"] == [] and p["notes"][-1] == OPENS
+
+
+@pytest.mark.parametrize("step", ["preview", "commit"])
+@pytest.mark.parametrize(
+    ("more", "deletes"),
+    [
+        (0, "deletes www A 203.0.113.80, and"),
+        (4, "deletes www A 203.0.113.80, x0 A 203.0.113.90, x1 A 203.0.113.91 and 2 more, and"),
+    ],
+)
+async def test_a_sheet_without_a_view_column_closes_the_zone_to_no_view(
+    client: AsyncClient, db_session: AsyncSession, more: int, deletes: str, step: str
+) -> None:
+    """A replace that leaves out what ``outside`` has of its own: nobody there
+    would get an answer for any name of the zone, ``mail`` among them."""
+    h = await _headers(db_session)
+    grp, zone = await _www_in_two_views(db_session)
+    before = await _state(db_session, zone)
+    outside = next(r for r in before if r["view"] == "outside")
+    extra = [outside | {"id": "", "name": f"x{i}", "value": f"203.0.113.9{i}"} for i in range(more)]
+    if extra:
+        await _commit(client, h, grp, zone, _sheet("name,type,value,view", extra))
+        before = await _state(db_session, zone)
+    kept = [r for r in before if r["view"] != "outside"]
+    data = _sheet("name,type,value", kept)
+    if step == "preview":
+        p = await _preview(client, h, grp, zone, data, mode="replace")
+        assert [(e["row"], e["name"]) for e in p["errors"]] == [(None, None)]
+        reason = p["errors"][0]["reason"]
+        assert "close the whole zone" in reason and "(outside)" in reason
+        assert deletes in reason and "column view" in reason
+        return
+    await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE, expect=422)
+    assert await _state(db_session, zone) == before
+    served = [v["name"] for v in await zone_holding_views(db_session, zone)]
+    assert served == ["inside", "outside"]
+
+    # With the column there the sheet says it.
+    data = _sheet("name,type,value,view", kept)
+    done = await _commit(client, h, grp, zone, data, mode="replace", confirm=ZONE)
+    assert done["notes"][-1] == "Views that stop answering this zone: outside."
+    assert await _state(db_session, zone) == kept
+    assert [v["name"] for v in await zone_holding_views(db_session, zone)] == ["inside"]
 
 
 async def test_a_view_that_loses_the_whole_zone_is_told(

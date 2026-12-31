@@ -629,14 +629,14 @@ def _view_left_open(
     Without a view a record is answered in every view that serves the zone
     (*serving*). Where only views have its name, or have the records of its
     type there, that could hand an inside address to the outside (#7275). It
-    cannot when one view alone serves the zone and has them itself.
+    cannot when one view alone serves the zone and no other view has them.
     """
     scoped = [r for r in at_name if r.view_id is not None]
     same_type = [r for r in scoped if r.record_type == c.record_type]
     if not scoped or not (same_type or len(scoped) == len(at_name)):
         return None
     holders = {r.view_id for r in same_type or scoped}
-    if len(serving) == 1 and serving[0]["id"] in holders:
+    if len(serving) == 1 and holders == {serving[0]["id"]}:
         return None
     names = sorted(name for name, view_id in views_by_name.items() if view_id in holders)
     return (
@@ -675,19 +675,29 @@ def _apply_view_rule(
 
     A zone that is not pinned is served in the views that its records name, and
     in every view when they name none. So one record can open the zone to a view
-    or close it. A file without a ``view`` column does not say that a view is to
-    be opened: that is an error of the file, not of a row.
+    or close it. A file without a ``view`` column does not say that this is
+    meant: then it is an error, of the file and not of a row.
     """
     starts = ", ".join(v["name"] for v in after if v not in before)
     stops = ", ".join(v["name"] for v in before if v not in after)
-    if starts and any_view:
+    if any_view and (starts or stops):
+        would = (
+            f"open the whole zone to views that do not answer it today ({starts})"
+            if starts
+            else f"close the whole zone to views that answer it today ({stops})"
+        )
+        # A record that the file names keeps its view, so the deletes do this.
+        views = [v["id"] for v in before if starts or v not in after]
+        last = [f"{r.name} {r.record_type} {r.value}" for r in plan.deletes if r.view_id in views]
+        more = f" and {len(last) - 3} more" if len(last) > 3 else ""
         reason = (
-            "this import would open the whole zone to views that do not answer it today "
-            f"({starts}), and the file does not say that this is meant; add the column view "
+            f"this import would {would}, because it deletes {', '.join(last[:3])}{more}, "
+            "and the file does not say that this is meant; add the column view "
             "(an empty cell is every view)"
         )
         plan.errors.append(RowIssue(row=None, reason=reason))
-    elif starts:
+        return
+    if starts:
         plan.notes.append(
             f"Views that start to answer this zone: {starts}. Each will answer the whole zone, "
             "except records that are in another view."
@@ -887,15 +897,14 @@ def plan_import(
                 continue
             plan.deletes.append(r)
 
-    # Which views will serve the zone is known once the deletes are.
-    left = serving(plan)
+    served = serving(ImportPlan())  # as it is today
     for o in new:
         refused: Candidate | str | None = None
         if o.cand.record_type == "SRV":
             refused = validate(o.row, o.cand.view_id, None)  # it needs its numbers now
         if any_view and not isinstance(refused, str):
             at_name = by_name.get(o.cand.name.lower(), [])
-            refused = _view_left_open(o.cand, at_name, views_by_name, left)
+            refused = _view_left_open(o.cand, at_name, views_by_name, served)
         if isinstance(refused, str):
             plan.errors.append(_issue(o.row, refused))
         else:
@@ -906,7 +915,7 @@ def plan_import(
     _apply_cname_rule(plan, existing)
     plan.notes = _column_notes(rows, plan, bool(views_by_name) and zone_view_id is None)
     if not plan.errors:  # else a record is among the deletes because its row is wrong
-        _apply_view_rule(plan, serving(ImportPlan()), serving(plan), any_view)
+        _apply_view_rule(plan, served, serving(plan), any_view)
     return plan
 
 
