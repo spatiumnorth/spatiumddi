@@ -163,6 +163,7 @@ from app.services.ipam.custom_field_rules import (
     is_empty_value,
     validate_custom_field_values,
 )
+from app.services.ipam.free_space import free_networks as _free_networks
 from app.services.ipam.gateway_rules import gateway_problem
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.hung_records import kept_through_trash_clause
@@ -5205,44 +5206,6 @@ async def _sync_dns_record(
                         db, rev_zone, "update", ptr_name, "PTR", record.value, record.ttl
                     )
     return True
-
-
-def _free_networks(
-    block_network: str, child_networks: list[str]
-) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    """Every free CIDR inside ``block_network``, sorted by address, uncapped.
-
-    One sweep over the children sorted by address (O(n log n + output)): merge
-    the occupied intervals, then split each gap into its maximal aligned CIDRs.
-    The earlier repeated ``address_exclude`` was O(children x pieces), which
-    for a few thousand children in a /8 or an IPv6 /16 ran for minutes. Same
-    set and order of ranges as that algorithm (pinned by a fuzz test).
-    """
-    block = ipaddress.ip_network(block_network, strict=False)
-    lo = int(block.network_address)
-    hi = int(block.broadcast_address)
-    version = block.version
-    spans: list[tuple[int, int]] = []
-    for raw in child_networks:
-        child = ipaddress.ip_network(raw, strict=False)
-        if child.version != version:
-            continue
-        c_lo, c_hi = int(child.network_address), int(child.broadcast_address)
-        if c_hi < lo or c_lo > hi:
-            continue
-        spans.append((max(c_lo, lo), min(c_hi, hi)))
-    spans.sort()
-
-    addr = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
-    out: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    cursor = lo  # first address not yet known to be occupied
-    for s_lo, s_hi in spans:
-        if s_lo > cursor:
-            out.extend(ipaddress.summarize_address_range(addr(cursor), addr(s_lo - 1)))
-        cursor = max(cursor, s_hi + 1)
-    if cursor <= hi:
-        out.extend(ipaddress.summarize_address_range(addr(cursor), addr(hi)))
-    return out
 
 
 def _compute_free_cidrs(
