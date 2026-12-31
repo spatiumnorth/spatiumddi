@@ -2680,7 +2680,9 @@ rule here has been surfaced to an operator, not just silently logged.
   config at load on a duplicate prefix — an outage for every scope on
   the group. Creating or *activating* a scope whose subnet overlaps
   another active scope's subnet in the same group is refused. `409` at
-  `backend/app/api/v1/dhcp/scopes.py`; the bundle build additionally
+  `backend/app/api/v1/dhcp/scopes.py`. IPAM's Resize and Merge refuse a
+  new range that would bring about the same overlap (a conflict in the
+  preview, `409` at commit). The bundle build additionally
   drops any raced-in duplicate (oldest scope wins, logged as
   `dhcp_bundle_duplicate_prefix_dropped`) so a bad combination can never
   reach an agent. **Overlapping IP spaces need a separate DHCP server

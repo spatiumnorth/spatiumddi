@@ -25,6 +25,9 @@ tree may have changed between preview and commit):
 6. **Block resize: children must still fit.** Mathematically redundant
    (old ⊂ new ⇒ children ⊂ new) but re-checked as a belt-and-braces.
 7. **Space immutable.** ``space_id`` never changes during a resize.
+8. **No DHCP overlap in a server group** (subnets). The new CIDR may not
+   overlap another active scope of a group an active scope of this subnet is
+   in, in any IP space (#844, #7270).
 
 Side-effects committed atomically with the CIDR change:
 
@@ -92,6 +95,7 @@ from app.models.dhcp import (
 )
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress, IPBlock, Subnet
+from app.services.dhcp.scope_overlap import resize_overlap_refusals
 from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
@@ -670,6 +674,7 @@ async def preview_subnet_resize(
     new_cidr: str,
     *,
     move_gateway_to_first_usable: bool = False,
+    current_user: Any | None = None,
 ) -> SubnetResizePreview:
     """Compute the blast radius of resizing ``subnet`` to ``new_cidr``.
 
@@ -765,6 +770,12 @@ async def preview_subnet_resize(
             for d in await hold_conflicts(db, subnet.space_id, canonical_new)
         )
         conflicts.extend(await _parent_containment_conflicts_subnet(db, subnet, new_net))
+        conflicts.extend(
+            ResizeConflict(type="dhcp_scope_overlap", detail=d)
+            for d in await resize_overlap_refusals(
+                db, [subnet.id], canonical_new, user=current_user
+            )
+        )
         conflicts.extend(
             ResizeConflict(
                 type="host_on_new_boundary", detail=d.replace(" first.", " before resizing.")
@@ -1238,6 +1249,9 @@ async def commit_subnet_resize(
     parent_conflicts = await _parent_containment_conflicts_subnet(db, subnet, new_net)
     if parent_conflicts:
         raise ResizeError(parent_conflicts[0].detail, status_code=422)
+    unserved = await resize_overlap_refusals(db, [subnet.id], canonical_new, user=current_user)
+    if unserved:
+        raise ResizeError(" ".join(unserved), status_code=409)
     # Only a boundary the resize moves onto a host is refused: a host already
     # on the old network address (skip_auto_addresses, or an IPv6 subnet from
     # before #506) stays where it was when the network address does not move.

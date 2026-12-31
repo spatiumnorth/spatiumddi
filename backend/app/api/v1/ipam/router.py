@@ -10202,6 +10202,7 @@ async def resize_subnet_preview(
         subnet,
         body.new_cidr,
         move_gateway_to_first_usable=body.move_gateway_to_first_usable,
+        current_user=current_user,
     )
     refusal = await _resize_parent_refusal(db, current_user, subnet.block_id)
     if refusal is not None:
@@ -10952,6 +10953,7 @@ async def merge_subnet_preview(
         subnet,
         body.sibling_subnet_ids,
         name_wake_schedules=await may_name_wake_schedules(db, current_user),
+        current_user=current_user,
     )
     return MergeSubnetPreviewResponse(
         merged_cidr=preview.merged_cidr,
