@@ -9,7 +9,8 @@ in DNS: IPAM read right again, and DNS answered NXDOMAIN until somebody pressed
 So a sync remembers what it withdrew, in the mirror's own JSON memory, and
 publishes it again when the same machine is back: the same address, MAC and
 host name. Only what was withdrawn is published, so a name that nobody had
-published, or that a person took out of DNS, stays out. Nothing is published
+published, or that a person took out of DNS, stays out. That includes the new
+name of a machine that was renamed after it was published. Nothing is published
 where another machine has the address by then, or where the name was given to
 something else meanwhile. A memory ends when it is used, when another machine
 is at the address, and after :data:`REMEMBERED_FOR`.
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -45,7 +46,8 @@ REMEMBERED_FOR = timedelta(days=30)
 _LISTED = 50
 _CHUNK = 5000
 
-#: address → ``{"name", "mac", "records": [[type, zone id]], "at", "clear_until"}``.
+#: address → ``{"machine", "mac", "name", "records": [[type, zone id, name]], "at",
+#: "clear_until"}``. ``machine`` is the host name in IPAM, and ``name`` what DNS had.
 #: ``at`` is when the records were withdrawn. A record that somebody made under
 #: the name after ``clear_until`` has taken it.
 Memory = dict[str, dict[str, Any]]
@@ -72,6 +74,15 @@ def _chunks[T](items: Collection[T]) -> Iterator[list[T]]:
     asked = list(items)
     for at in range(0, len(asked), _CHUNK):
         yield asked[at : at + _CHUNK]
+
+
+def _said(kind: str, name: str, value: str) -> str:
+    """The machine's name in a record: a PTR has it as its value."""
+    return (value if kind == "PTR" else name).rstrip(".").lower()
+
+
+def _names(entry: Mapping[str, Any]) -> set[str]:
+    return {name for *_, name in entry["records"]}
 
 
 def _label(address: str, entry: Mapping[str, Any]) -> str:
@@ -118,7 +129,7 @@ async def _take_out(
     model: Any,
     target_id: uuid.UUID,
     addresses: Collection[str],
-    made: Collection[str] = (),
+    made: Set[str] = frozenset(),
 ) -> tuple[Memory, Memory]:
     """Forget ``addresses``, uncommitted. Returns what was remembered of them, which is
     nothing of one that another sync has seen to, and what is left.
@@ -128,9 +139,7 @@ async def _take_out(
     left = await remembered(db, model, target_id)
     taken = {address: left.pop(address) for address in addresses if address in left}
     now = await _db_now(db)
-    left = {
-        a: {**e, "clear_until": now} if e["name"].lower() in made else e for a, e in left.items()
-    }
+    left = {a: {**e, "clear_until": now} if _names(e) & made else e for a, e in left.items()}
     await db.execute(
         update(model)
         .where(model.id == target_id)
@@ -152,6 +161,8 @@ async def published_names(db: AsyncSession, own_fk: str, target_id: uuid.UUID) -
                 DNSRecord.id,
                 DNSRecord.record_type,
                 DNSRecord.zone_id,
+                DNSRecord.name,
+                DNSRecord.value,
                 IPAddress.id.label("ip_id"),
                 IPAddress.address,
                 IPAddress.mac_address,
@@ -180,17 +191,21 @@ async def withdrawn(db: AsyncSession, published: Sequence[Any]) -> Memory:
     now = await _db_now(db)
     found: Memory = {}
     for record in gone:
+        name = _said(record.record_type, record.name, record.value)
         entry = found.setdefault(
             _address(record.address),
             {
-                "name": record.hostname or "",
+                "machine": record.hostname or "",
                 "mac": _mac(record.mac_address),
+                "name": name,
                 "records": [],
                 "at": now,
                 "clear_until": now,
             },
         )
-        entry["records"].append([record.record_type, str(record.zone_id)])
+        if record.record_type != "PTR":
+            entry["name"] = name
+        entry["records"].append([record.record_type, str(record.zone_id), name])
     return found
 
 
@@ -232,7 +247,8 @@ async def sort_out(
             entry = kept.get(address)
             if entry is None:
                 continue
-            same = (row.hostname or "", _mac(row.mac_address)) == (entry["name"], entry["mac"])
+            machine = entry.get("machine"), entry.get("mac")
+            same = (row.hostname or "", _mac(row.mac_address)) == machine
             if same and not row.published:
                 back[address] = Back(row.id, row.subnet_id)
             else:
@@ -278,22 +294,31 @@ async def _plan(
 
     wanted: dict[uuid.UUID, list[Any]] = {}
     for ip_id, address in addresses.items():
-        had = {(kind, zone) for kind, zone in memory[address]["records"]}
-        hosts = [
-            m
-            for m in missing.get(ip_id, [])
-            if m.record_type != "PTR" and (m.record_type, str(m.zone_id)) in had
-        ]
-        # A PTR has one zone, by its address, and goes with the name it says.
-        pointers = [m for m in missing.get(ip_id, []) if m.record_type == "PTR"]
-        if not any(kind == "PTR" for kind, _ in had) or (
-            not hosts and any(kind != "PTR" for kind, _ in had)
-        ):
-            pointers = []
-        if hosts or pointers:
-            wanted[ip_id] = [*hosts, *pointers]
+        had = memory[address]["records"]
+        only_ptr = all(kind == "PTR" for kind, *_ in had)
+        items: list[Any] = []
+        renamed = ""
+        for m in missing.get(ip_id, []):
+            # A PTR has one zone, by its address, which can have been made again since.
+            names = {
+                name
+                for kind, zone, name in had
+                if kind == m.record_type and (kind == "PTR" or zone == str(m.zone_id))
+            }
+            name = _said(m.record_type, m.expected_name, m.expected_value)
+            if name in names:
+                items.append(m)
+            elif names and (only_ptr or m.record_type != "PTR"):
+                renamed = renamed or name
+        # A PTR goes with the name it says.
+        if items and (only_ptr or any(m.record_type != "PTR" for m in items)):
+            wanted[ip_id] = items
+        elif ip_id in blocked:
+            refused[address] = blocked[ip_id]
+        elif renamed:
+            refused[address] = f"its name in IPAM is {renamed} now"
         else:
-            refused[address] = blocked.get(ip_id) or "its zone or DNS settings have changed since"
+            refused[address] = "its zone or DNS settings have changed since"
 
     taken = await _last_made(db, [m for items in wanted.values() for m in items])
     for ip_id, items in wanted.items():
@@ -391,7 +416,7 @@ async def publish_again(
         for at in range(0, len(units), SYNC_BATCH_SIZE):
             batch = units[at : at + SYNC_BATCH_SIZE]
             part = {u.create_ip_ids[0]: addresses[u.create_ip_ids[0]] for u in batch}
-            names = {left[address]["name"].lower() for address in part.values() if address in left}
+            names = {name for a in part.values() if a in left for name in _names(left[a])}
             try:
                 async with collecting_wakes():
                     said = await _publish(db, subnet_id, batch, part)

@@ -493,6 +493,62 @@ async def test_a_name_that_a_person_takes_out_while_a_sync_runs(
     assert entry["names_withdrawn"] == [] and await site.entries("dns-sync") == []
 
 
+@pytest.mark.parametrize("ticked", ["both", "PTR"])
+@pytest.mark.asyncio
+async def test_a_machine_that_was_renamed_after_it_was_published(
+    client: AsyncClient, db_session: AsyncSession, ticked: str
+) -> None:
+    """The new name reached IPAM only, and nobody had published that one."""
+    site = await Site(client, db_session).open()
+    await site.publish(APP1, without=lambda m: ticked not in ("both", m["record_type"]))
+    before = await site.names(APP1)
+    had, has = ("app-1", "app-one") if ticked == "both" else map(site.fqdn, ("app-1", "app-one"))
+    site.pve.machines["app-one"] = site.pve.machines.pop("app-1")
+    await site.sync()
+    assert await site.names(APP1) == before
+    site.pve.stopped = {"app-one"}
+    entry = await site.sync()
+    assert entry["names_withdrawn"] == [f"{had} ({APP1})"]
+
+    site.pve.stopped = set()
+    await site.sync()
+    assert await site.names(APP1) == set() and await site.remembered() == {}
+    (said,) = await site.entries("dns-sync")
+    why = f"{had} ({APP1}): its name in IPAM is {has} now"
+    assert said == {"published_again": [], "not_published": [why]}
+    await site.publish(APP1)  # a person can
+    assert ("A", site.fqdn("app-one"), APP1) in await site.names(APP1)
+
+
+@pytest.mark.asyncio
+async def test_a_machine_of_which_only_one_record_was_renamed(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Somebody ticked the name on the DNS page, and not the PTR."""
+    site = await Site(client, db_session).open()
+    await site.publish(APP1)
+    site.pve.machines["app-one"] = site.pve.machines.pop("app-1")
+    await site.sync()
+    base = f"{API}/spaces/{site.node.ipam_space_id}/dns-sync"
+    shown = (await client.get(f"{base}/preview", headers=site.headers)).json()["mismatched"]
+    (record,) = [m["record_id"] for m in shown if m["record_type"] == "A"]
+    answer = await client.post(
+        f"{base}/commit", headers=site.headers, json={"update_record_ids": [record]}
+    )
+    assert answer.status_code == 200 and answer.json()["updated"] == 1, answer.text
+    name = ("A", site.fqdn("app-one"), APP1)
+    pointer = ("PTR", "21.144.59.10.in-addr.arpa", site.fqdn("app-1"))
+    assert await site.names(APP1) == {name, pointer}
+
+    site.pve.stopped = {"app-one"}
+    assert (await site.sync())["names_withdrawn"] == [f"app-one ({APP1})"]
+    site.pve.stopped = set()
+    await site.sync()
+    assert await site.names(APP1) == {name}
+    (said,) = await site.entries("dns-sync")
+    assert said == {"published_again": [f"app-one ({APP1})"], "not_published": []}
+
+
 @pytest.mark.parametrize("who", ["another machine", "a new name", "a new card"])
 @pytest.mark.asyncio
 async def test_another_machine_at_the_address(
