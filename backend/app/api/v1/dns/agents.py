@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB
@@ -136,7 +136,7 @@ from app.services.dns.server_move import (
     group_view_names,
     views_unsupported_drivers,
 )
-from app.services.dns.server_resync import resync_stamp
+from app.services.dns.server_resync import awaits_restored_zones, resync_stamp
 from app.services.dns.soa_timers import (
     AGENT_FEATURES_HEADER,
     reconcile_soa_timers,
@@ -1837,9 +1837,15 @@ async def _bind9_group_floor(
         served = [serial]
         for p in peers:
             st = states.get((p.id, zone_id))
-            if st is None or zone.modified_at is None or st.reported_at <= zone.modified_at:
+            theirs = st.reported_serial if st is not None else None
+            if (
+                st is None
+                or theirs is None
+                or zone.modified_at is None
+                or st.reported_at <= zone.modified_at
+            ):
                 break
-            served.append(int(st.current_serial))
+            served.append(theirs)
         else:
             if all(_serial_ahead(s, ours) for s in served):
                 out[zone_id] = (ours + min((s - ours) % 2**32 for s in served)) % 2**32
@@ -1938,12 +1944,35 @@ async def agent_zone_state(
     # report reads that copy ``behind`` for good after its next change. Drop
     # it: with no stored serial the report falls back to the records.
     if ambiguous_zone_ids:
-        await db.execute(
-            sa_delete(DNSServerZoneState).where(
-                DNSServerZoneState.server_id == server.id,
-                DNSServerZoneState.zone_id.in_(ambiguous_zone_ids),
-            )
+        stale = sa_delete(DNSServerZoneState).where(
+            DNSServerZoneState.server_id == server.id,
+            DNSServerZoneState.zone_id.in_(ambiguous_zone_ids),
         )
+        if server.last_config_etag is None:
+            # #7319 — not yet sent the restored copies: they stay awaited (below).
+            stale = stale.where(not_(DNSServerZoneState.is_awaited()))
+        await db.execute(stale)
+
+    # #7319 — after a restore, what the server served before it wrote the restored
+    # zones says nothing about them: not that it is in sync, and not a serial to
+    # adopt. It has written one when it was sent the restored rows and serves the
+    # serial the restore awaits, or a later one.
+    awaited = await db.scalars(
+        select(DNSServerZoneState).where(
+            DNSServerZoneState.server_id == server.id, DNSServerZoneState.is_awaited()
+        )
+    )
+    early = [
+        st.zone_id
+        for st in awaited
+        if st.zone_id in serial_by_zone
+        and (
+            server.last_config_etag is None
+            or _serial_ahead(st.awaited_serial or 0, serial_by_zone[st.zone_id])
+        )
+    ]
+    for zone_id in early:
+        del serial_by_zone[zone_id]
 
     # #1968 — a PowerDNS server never serves a serial below the one it already
     # held (the agent floors it), so after the upgrade to a build that owns the
@@ -2072,15 +2101,19 @@ async def agent_zone_state(
             row.current_serial = serial
             row.reported_at = now
 
-    if unknown or ambiguous:
+    if unknown or ambiguous or early:
         logger.info(
             "dns_agent_zone_state_skipped",
             server=str(server.id),
             unknown=sorted(set(unknown))[:20],
             ambiguous=sorted(set(ambiguous))[:20],
+            from_before_a_restore=len(early),
         )
     await db.commit()
-    return {"updated": len(serial_by_zone), "skipped": len(unknown) + len(ambiguous)}
+    return {
+        "updated": len(serial_by_zone),
+        "skipped": len(unknown) + len(ambiguous) + len(early),
+    }
 
 
 class SecondaryStateEntry(BaseModel):
@@ -2324,6 +2357,10 @@ async def agent_ingested_records(
         return {"zone": zone_name, "skipped": skipped}
     if not zone.dynamic_update_enabled:
         return {"zone": zone_name, "skipped": "dynamic_update_disabled"}
+    if await awaits_restored_zones(db, server.id, zone.id):
+        # #7319 — it still serves the zone from before the restore, and would bring
+        # those records back. Its report after it wrote the restored one counts.
+        return {"zone": zone_name, "skipped": "awaiting_restored_zone"}
     report_view_id, stamp_view = await _ingest_report_view(db, server, zone, body.view_name)
 
     incoming = [

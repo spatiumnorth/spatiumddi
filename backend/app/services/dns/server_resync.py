@@ -56,7 +56,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import is_agentless
-from app.models.dns import DNSIngestSnapshot, DNSServer, DNSZone
+from app.models.dns import DNSIngestSnapshot, DNSServer, DNSServerZoneState, DNSZone
 from app.services.dns.agent_config import retire_queued_ops
 from app.services.lock_order import lock_zone_rows
 
@@ -83,6 +83,20 @@ def resync_stamp() -> int:
     were counted up from 0 or are the time of an earlier stamp, so the time now is
     past them."""
     return int((datetime.now(UTC) - RESYNC_EPOCH).total_seconds())
+
+
+async def awaits_restored_zones(
+    db: AsyncSession, server_id: uuid.UUID, zone_id: uuid.UUID | None = None
+) -> bool:
+    """Whether the server has yet to say that it serves the zones as the last restore
+    left them (#7319), or this one of them. Until it has, a copy read from it is from
+    before the restore, and what is in it must not get back into the database."""
+    query = select(DNSServerZoneState.id).where(
+        DNSServerZoneState.server_id == server_id, DNSServerZoneState.is_awaited()
+    )
+    if zone_id is not None:
+        query = query.where(DNSServerZoneState.zone_id == zone_id)
+    return await db.scalar(query.limit(1)) is not None
 
 
 async def force_zone_resync(db: AsyncSession, server: DNSServer) -> int:
@@ -147,6 +161,9 @@ async def resync_after_reenable(db: AsyncSession, server: DNSServer) -> int:
     has_dynamic = (
         server.driver in INGEST_DRIVERS
         and (await db.execute(_dynamic_zones_query(server.group_id).limit(1))).first() is not None
+        # #7319 — turned off since before a restore: its reports are not taken until it
+        # has written the restored zones, so there is none to wait for.
+        and not await awaits_restored_zones(db, server.id)
     )
     if has_dynamic:
         server.zone_resync_pending_since = datetime.now(UTC)

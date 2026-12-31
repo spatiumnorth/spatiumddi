@@ -53,8 +53,16 @@ _AUDIT_DETAIL_LEN = 300
 
 def _primary_signature(primary: DNSServer) -> tuple[Any, ...]:
     """What a transfer from ``primary`` depends on; a change while the transfer
-    ran voids its result."""
-    return (primary.id, primary.driver, primary.host, primary.port, primary.group_id)
+    ran voids its result. ``zone_resync_seq`` changes with a restore (#7319), and
+    what was read before one must not be imported after it."""
+    return (
+        primary.id,
+        primary.driver,
+        primary.host,
+        primary.port,
+        primary.group_id,
+        primary.zone_resync_seq,
+    )
 
 
 async def _sync_one_zone(

@@ -20,7 +20,11 @@ and :func:`replay_postlude`:
   know that one, it goes far past the one it knows: for a zone deleted since the
   backup, one whose clients write to it, and every zone of a restore on another install;
 * drops the changes still queued for those servers. The full write has every restored
-  record, and a queued op would put an older one on top of it.
+  record, and a queued op would put an older one on top of it;
+* forgets the serials the servers reported, and notes for each agent server and zone
+  the one it is awaited at (``DNSServerZoneState``). Until a server reports it, the
+  console does not call the zone in sync, and nothing it still serves from before is
+  read back into the database.
 
 A server that is away at the time finds all of it at its next poll. Servers without an
 agent have no bundle, and their zones keep the serial they have: nothing would ever
@@ -105,7 +109,7 @@ BEGIN
           LEFT JOIN LATERAL (
               SELECT st.current_serial, {_ahead("st.current_serial", "z.last_serial")} AS ahead
                 FROM public.dns_server_zone_state st
-               WHERE st.zone_id = z.id
+               WHERE st.zone_id = z.id AND st.current_serial >= 0
           ) r ON true
          GROUP BY z.id;
 EXCEPTION WHEN OTHERS THEN
@@ -228,6 +232,27 @@ $spatium$;
 """
 
 
+# An agentless server has a row only where its zone was read back: "not reported" until
+# that happens again is the truth about it.
+_SETTLE_REPORTS = """
+DO $spatium$
+BEGIN
+    IF to_regclass('public.dns_server_zone_state') IS NULL THEN
+        RETURN;
+    END IF;
+    DELETE FROM public.dns_server_zone_state;
+    INSERT INTO public.dns_server_zone_state (id, server_id, zone_id, current_serial)
+        SELECT gen_random_uuid(), s.id, z.id, -z.last_serial
+          FROM public.dns_server s JOIN public.dns_zone z ON z.group_id = s.group_id
+         WHERE s.{has_agent} AND z.zone_type = 'primary' AND z.last_serial > 0
+           AND to_jsonb(z) ->> 'deleted_at' IS NULL;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-failed: %', SQLERRM;
+END
+$spatium$;
+"""
+
+
 def _fill(block: str) -> str:
     # ``replace``, not ``format``: the blocks have their own ``%`` and quoting.
     for name, value in {
@@ -260,7 +285,7 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
     """SQL for the end of a replay's transaction."""
     if not _reloads_what_is_served(tables):
         return ""
-    return _fill(_SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE)
+    return _fill(_SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE + _SETTLE_REPORTS)
 
 
 async def settle_after_upgrade(db_url: str, tables: Collection[str] | None = None) -> list[str]:

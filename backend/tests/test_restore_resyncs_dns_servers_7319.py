@@ -163,31 +163,32 @@ async def test_a_bundle_from_before_the_restore_is_not_served_again(site: Site) 
 
 
 # The day, as a serial counts it.
-def _first_of_today() -> int:
-    return int(datetime.now(UTC).strftime("%Y%m%d")) * 100
+def _first_of_today(days_on: int = 0) -> int:
+    return int((datetime.now(UTC) + timedelta(days=days_on)).strftime("%Y%m%d")) * 100
 
 
-_TODAY = _first_of_today()
+# Past today's number also when the day turns while the tests run.
+_SOON = _first_of_today(days_on=2)
 _TOP = SERIAL_SPACE - 1
 
 
 @pytest.mark.parametrize(
     ("archived", "live", "reported", "restored"),
     [
-        (2026010100, 2026010105, None, _TODAY),
-        (_TODAY + 1, _TODAY + 40, None, _TODAY + 41),
+        (2026010100, 2026010105, None, None),  # today's first
+        (_SOON + 1, _SOON + 40, None, _SOON + 41),
         # A signed zone, or one its clients write to, is served past our number.
-        (_TODAY + 1, _TODAY + 2, _TODAY + 77, _TODAY + 78),
-        (_TODAY + 1, _TODAY + 9, _TODAY + 2, _TODAY + 10),
+        (_SOON + 1, _SOON + 2, _SOON + 77, _SOON + 78),
+        (_SOON + 1, _SOON + 9, _SOON + 2, _SOON + 10),
         # A server numbered the zone by the day before we did.
-        (1, 5, _TODAY + 30, _TODAY + 31),
+        (1, 5, _SOON + 30, _SOON + 31),
         # A number that is wrong rather than ahead.
-        (_TODAY + 1, _TODAY + 2, _TODAY + 5_000_000, _TODAY + 3),
+        (_SOON + 1, _SOON + 2, _SOON + 5_000_000, _SOON + 3),
         # The backup is the later one (another install's).
-        (_TODAY + 50, _TODAY + 2, None, _TODAY + 51),
+        (_SOON + 50, _SOON + 2, None, _SOON + 51),
         # Past the largest 32-bit number, a serial starts again.
         (_TOP - 5, _TOP - 1, None, _TOP),
-        (_TOP - 5, _TOP - 1, 3, _TODAY),
+        (_TOP - 5, _TOP - 1, 3, None),
         (_TOP - 5, _TOP, None, 1),
     ],
     ids=(
@@ -196,7 +197,7 @@ _TOP = SERIAL_SPACE - 1
     ).split(),
 )
 async def test_the_restored_zone_is_later_than_any_copy_of_it(
-    site: Site, archived: int, live: int, reported: int | None, restored: int
+    site: Site, archived: int, live: int, reported: int | None, restored: int | None
 ) -> None:
     group, (agent,) = await site.group("bind9")
     zone = await site.zone(group, "corp.example")
@@ -210,10 +211,24 @@ async def test_the_restored_zone_is_later_than_any_copy_of_it(
         )
         await site.db.commit()
 
+    today = {_first_of_today()}
+    await site.restore(dump)
+    today.add(_first_of_today())
+
+    assert await site.last_serial(zone) in (today if restored is None else {restored})
+
+
+async def test_a_second_restore_before_the_servers_reported(site: Site) -> None:
+    """The serial a server is awaited at is not one that it serves."""
+    _group, zone, (agent,), dump = await changed_since_the_backup(site, "bind9")
+    await site.restore(dump)
+    once = await site.last_serial(zone)
+
     await site.restore(dump)
 
-    # The day may turn while the test runs: today's first number is then the next one.
-    assert await site.last_serial(zone) in (restored, restored + 100 * (restored == _TODAY))
+    assert await site.last_serial(zone) in (once + 1, _first_of_today())
+    await agent.sync()
+    assert agent.a_records("corp.example.") == ARCHIVED
 
 
 async def test_a_zone_made_again_or_renamed_since_the_backup_is_later_too(site: Site) -> None:
@@ -223,28 +238,30 @@ async def test_a_zone_made_again_or_renamed_since_the_backup_is_later_too(site: 
     made_again = await site.zone(group, "corp.example")
     renamed = await site.zone(group, "first.example")
     trashed = await site.zone(group, "old.example")
-    await site.execute(update(DNSZone).values(last_serial=_TODAY + 1))
+    await site.execute(update(DNSZone).values(last_serial=_SOON + 1))
     await site.execute(
         update(DNSZone).where(DNSZone.id == trashed).values(deleted_at=datetime.now(UTC))
     )
     dump = await site.backup()
     await site.execute(delete(DNSZone).where(DNSZone.id == made_again))
     again = await site.zone(group, "Corp.Example")
-    await site.execute(update(DNSZone).where(DNSZone.id == again).values(last_serial=_TODAY + 60))
+    await site.execute(update(DNSZone).where(DNSZone.id == again).values(last_serial=_SOON + 60))
     await site.execute(
         update(DNSZone)
         .where(DNSZone.id == renamed)
-        .values(name="second.example.", last_serial=_TODAY + 30)
+        .values(name="second.example.", last_serial=_SOON + 30)
     )
     await site.execute(
-        text(f"UPDATE dns_zone SET last_serial = {_TODAY + 7} WHERE deleted_at IS NOT NULL")
+        text(f"UPDATE dns_zone SET last_serial = {_SOON + 7} WHERE deleted_at IS NOT NULL")
     )
 
     await site.restore(dump)
 
-    assert await site.last_serial(made_again) == _TODAY + 61
-    assert await site.last_serial(renamed) == _TODAY + 31
-    assert await site.last_serial(trashed) == _TODAY + 8
+    assert await site.last_serial(made_again) == _SOON + 61
+    assert await site.last_serial(renamed) == _SOON + 31
+    assert await site.last_serial(trashed) == _SOON + 8
+    # No server serves the one in the trash, so none is waited for.
+    assert set(await site.db.scalars(select(DNSServerZoneState.zone_id))) == {made_again, renamed}
 
 
 async def test_a_serial_that_can_have_moved_on_unseen_is_left_far_behind(site: Site) -> None:
@@ -253,17 +270,17 @@ async def test_a_serial_that_can_have_moved_on_unseen_is_left_far_behind(site: S
     group, _agents = await site.group("powerdns")
     by_clients = await site.dynamic_zone(group, "dyn.example")
     deleted = await site.zone(group, "gone.example")
-    await site.execute(update(DNSZone).values(last_serial=_TODAY + 1))
+    await site.execute(update(DNSZone).values(last_serial=_SOON + 1))
     dump = await site.backup()
     await site.execute(
-        update(DNSZone).where(DNSZone.id == by_clients).values(last_serial=_TODAY + 9)
+        update(DNSZone).where(DNSZone.id == by_clients).values(last_serial=_SOON + 9)
     )
     await site.execute(delete(DNSZone).where(DNSZone.id == deleted))
 
     await site.restore(dump)
 
-    assert await site.last_serial(by_clients) == _TODAY + 10 + 100_000
-    assert await site.last_serial(deleted) == _TODAY + 2 + 100_000
+    assert await site.last_serial(by_clients) == _SOON + 10 + 100_000
+    assert await site.last_serial(deleted) == _SOON + 2 + 100_000
 
 
 async def test_a_zone_without_an_agent_server_keeps_its_serial(site: Site) -> None:
@@ -394,9 +411,11 @@ async def test_an_older_archive_is_settled_after_the_schema_upgrade(site: Site) 
     outcome = await site.restore(dump, upgrade=add_the_column)
 
     assert outcome.warnings == []
+    assert not (await site.sync_pill(group, zone))["in_sync"]
     await agent.sync()
     assert agent.a_records("corp.example.") == {"www": "192.0.2.1"}
     assert later(agent.serials["corp.example."], before)
+    assert (await site.sync_pill(group, zone))["in_sync"]
 
 
 @pytest.mark.parametrize(
