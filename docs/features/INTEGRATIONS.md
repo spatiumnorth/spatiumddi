@@ -433,7 +433,7 @@ The admin page at `/unifi` ships a copy-paste guide (expand **Setup guide** when
 
 ### Discovery modal
 
-The reconciler writes a `last_discovery` JSONB snapshot on every successful sync — a per-site rollup (`site_total`, `network_total` / `network_mirrored`, `client_total` / `client_mirrored`, `addresses_skipped_no_subnet`) plus a per-site row list (networks / mirrored / clients per site). Same magnifier-icon-button shape as the Proxmox / Cloud Discovery modals; disabled until the controller has synced at least once.
+The reconciler writes a `last_discovery` JSONB snapshot on every successful sync — a per-site rollup (`site_total`, `network_total` / `network_mirrored`, `client_total` / `client_mirrored`, `addresses_skipped_no_subnet`) plus a per-site row list (networks / mirrored / clients per site). Same magnifier-icon-button shape as the Proxmox Discovery modal; disabled until the controller has synced at least once.
 
 ---
 
@@ -510,9 +510,9 @@ gcloud iam service-accounts keys create key.json \
 
 Paste the whole `key.json` contents into **Service account JSON** and the project id(s) into **Project IDs** (required).
 
-### Discovery modal
+### Last discovery
 
-The reconciler writes a `last_discovery` JSONB snapshot on every successful sync — category counters (networks / subnets / public IPs / load balancers totals, instances running / state unknown / mirrored / no-subnet / no-NIC) plus a per-instance diagnostic list categorising each instance as `mirrored`, `no_subnet` (its private IP isn't enclosed by any mirrored subnet — check the VPC subnet was discovered in this region), or `no_nic`. Same shape + magnifier-icon button as the Proxmox Discovery modal. Disabled until the endpoint has synced at least once.
+The reconciler writes a `last_discovery` JSONB snapshot on every successful sync — category counters (networks / subnets / public IPs / load balancers totals, instances running / state unknown / mirrored / no-subnet / no-NIC) plus a per-instance diagnostic list categorising each instance as `mirrored`, `no_subnet` (its private IP isn't enclosed by any mirrored subnet — check the VPC subnet was discovered in this region), or `no_nic`. The Cloud page has no window for it: read it in the answer of the API, as `last_discovery` of the endpoint in `GET /api/v1/cloud/endpoints`.
 
 ### Delete semantics
 
