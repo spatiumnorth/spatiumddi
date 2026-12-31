@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import undefer
@@ -27,7 +27,7 @@ from app.models.dns import (
     DNSServerZoneState,
     DNSZone,
 )
-from app.services.backup import dns_servers
+from app.services.backup import dns_servers, restore
 from app.services.dns.server_resync import force_overdue_resyncs, resync_stamp
 from tests._restored_dns import (
     ARCHIVED,
@@ -332,6 +332,44 @@ async def test_only_what_the_restored_records_do_not_say_stays_queued(site: Site
     kept = {op for op, state in rows if state != "applied"}
     assert kept == {"dnssec_sign", "dnssec_unsign"}
     assert {op for op, state in rows if state == "applied"} == set(ops)
+
+
+async def test_two_thousand_zones_that_clients_write_to_are_settled_in_seconds(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The replay reads tables that it has only just loaded, and PostgreSQL has not looked at
+    them yet. It compared every noted name with every record then, which took 50 s here and
+    minutes in a larger estate, with every table locked."""
+    group, _agents = await site.group("powerdns")
+    await site.execute(
+        text(
+            "INSERT INTO dns_zone (id, group_id, name, zone_type, kind, ttl, refresh, retry,"
+            " expire, minimum, primary_ns, admin_email, is_auto_generated, dnssec_enabled,"
+            " last_serial, dynamic_update_enabled) SELECT gen_random_uuid(), :group,"
+            " 'site' || n || '.example.', 'primary', 'forward', 3600, 86400, 7200, 3600000,"
+            " 3600, '', '', false, false, 1, true FROM generate_series(1, 2000) n"
+        ).bindparams(group=group)
+    )
+    records = (
+        "INSERT INTO dns_record (id, zone_id, name, fqdn, record_type, value, auto_generated)"
+        " SELECT gen_random_uuid(), z.id, 'host' || n, '', 'A', '192.0.2.1', false"
+        " FROM dns_zone z, generate_series({}) n"
+    )
+    await site.execute(text(records.format("1, 50")))
+    dump = await site.backup()
+    await site.execute(text(records.format("51, 51")))
+    await site.execute(text("ANALYZE"))
+    plain = restore._pg_subprocess_env
+
+    def ten_seconds_a_statement(pg_env: dict[str, str]) -> dict[str, str]:
+        return {**plain(pg_env), "PGOPTIONS": "-c statement_timeout=10s"}
+
+    monkeypatch.setattr(restore, "_pg_subprocess_env", ten_seconds_a_statement)
+
+    outcome = await site.restore(dump)
+
+    assert outcome.warnings == []
+    assert await site.db.scalar(select(func.count()).select_from(DNSRecordOp)) == 2000
 
 
 async def test_a_restore_of_other_sections_that_brings_records_back(site: Site) -> None:

@@ -144,6 +144,29 @@ END
 $spatium$;
 """
 
+# PostgreSQL has not looked at the tables that the replay has just loaded, nor at what was
+# noted before. It guessed, and compared each noted name with every record: 50 s for 2,000
+# zones, with every table locked. When this fails, the steps after it are slow, not wrong.
+_LOOK_AT_THE_TABLES = """
+DO $spatium$
+DECLARE
+    loaded regclass;
+BEGIN
+    FOR loaded IN
+        SELECT c.oid FROM pg_class c
+         WHERE c.relkind = 'r'
+           AND (c.relnamespace = pg_my_temp_schema()
+                OR c.relnamespace = 'public'::regnamespace
+                   AND c.relname IN ('dns_server', 'dns_zone', 'dns_record', 'dns_record_op'))
+    LOOP
+        EXECUTE format('ANALYZE %s', loaded);
+    END LOOP;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'no statistics for the DNS servers of the restore: %', SQLERRM;
+END
+$spatium$;
+"""
+
 # What each column of an agent server's row becomes: ``s`` is the restored row, ``l``
 # the live one. An older archive's table does not have them all.
 _SERVER_COLUMNS = {
@@ -370,7 +393,9 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
     """SQL for the end of a replay's transaction."""
     if not _reloads_what_is_served(tables):
         return ""
-    return _fill(_SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE + _SETTLE_REPORTS + _SETTLE_SYNC)
+    return _LOOK_AT_THE_TABLES + _fill(
+        _SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE + _SETTLE_REPORTS + _SETTLE_SYNC
+    )
 
 
 async def after_upgrade(db_url: str, tables: Collection[str] | None = None) -> list[str]:
