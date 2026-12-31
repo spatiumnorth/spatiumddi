@@ -2492,7 +2492,9 @@ advisory locks held through commit:
   Service layer in `app.services.ipam.free_space`.
 
 - `POST /ipam/subnets/{id}/split/preview` + `/commit` — break a
-  subnet into 2^k aligned children at a longer prefix. Preview
+  subnet into 2^k aligned children at a longer prefix, at most 1,024
+  of them in one split (a /16 into /26, an IPv6 /48 into /58); more is
+  refused, in the preview and the commit, before any is made. Preview
   reports the prospective children + any IP-address conflicts
   (rows that wouldn't fit cleanly into one child or the other);
   commit refuses if the typed CIDR doesn't match. A host sitting on

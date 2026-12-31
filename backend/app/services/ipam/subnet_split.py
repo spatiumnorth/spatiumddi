@@ -11,8 +11,10 @@ Design rules the commit path enforces:
    and ``≤ 30`` for v4 / ``≤ 126`` for v6 (we don't split into PtP /31s
    or /127s automatically — operators who want that should make the
    subnet themselves).
-2. **Same address family.** Output children inherit the parent's family.
-3. **Children inherit the parent's metadata.** ``vlan_id`` /
+2. **A bounded number of children.** At most ``MAX_SPLIT_CHILDREN``,
+   refused before any list of them is made.
+3. **Same address family.** Output children inherit the parent's family.
+4. **Children inherit the parent's metadata.** ``vlan_id`` /
    ``vxlan_id`` / ``vlan_ref_id`` / ``custom_fields`` / ``tags`` /
    DDNS / DHCP / DNS group settings / ``router_zone_id`` / ``status``,
    plus the compliance / discovery / ownership settings in
@@ -20,22 +22,22 @@ Design rules the commit path enforces:
    scope, internet-facing, role, do-not-probe, kind, customer, site …).
    ``name`` / ``description`` are not inherited — children get an
    empty name (operator can rename).
-4. **Default-named placeholder rows are recreated at child boundaries.**
+5. **Default-named placeholder rows are recreated at child boundaries.**
    The ``network`` / ``broadcast`` rows that ``POST /ipam/subnets``
    normally inserts are deleted on the parent and re-emitted on each
    child. Renamed / DNS-bearing rows survive verbatim and get
    reattached to whichever child contains the IP — operator intent
    wins (e.g. an ``anycast-vip`` row at the old broadcast).
-5. **DHCP scopes attach cleanly.** A scope on the parent subnet may
+6. **DHCP scopes attach cleanly.** A scope on the parent subnet may
    either be wholly contained in exactly one child (great — re-bind)
    or straddle a child boundary. The latter is a conflict; we don't
    silently slice a scope into two. Pools / exclusions / statics
    follow the scope they belong to (and their boundaries are checked
    against the child boundaries before commit).
-6. **DNS zone bindings carry over.** ``SubnetDomain`` rows on the
+7. **DNS zone bindings carry over.** ``SubnetDomain`` rows on the
    parent are duplicated onto each child so each child keeps the
    same primary + additional zones.
-7. **Parent is deleted last.** All child rows must commit before the
+8. **Parent is deleted last.** All child rows must commit before the
    parent's ``ondelete=RESTRICT`` references go away.
 
 This module is reused by the ``/subnets/{subnet_id}/split/preview`` and
@@ -94,6 +96,20 @@ _LOCK_NS_SPLIT = 0x49504D33  # "IPM3"
 
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+# The most subnets one split makes (#7444). The list of them, the preview's
+# rows and the commit all grow with this number, and the commit writes each
+# child under the audit-chain lock, which every other write waits for.
+# Measured on empty IPv6 subnets (6-core x86, Postgres beside it):
+#   children   preview            commit    answer of the preview
+#     1,024    0.1 s              5 s       0.2 MB
+#     4,096    0.2 s              20 s      0.9 MB
+#    65,536    1.8 s              -         14 MB
+# A million was enough to get the API killed for its memory. The web server
+# gives a request 60 s and an appliance is slower than that machine, so the
+# limit is 1,024 (a /16 into /26, an IPv6 /48 into /58), which is also what one
+# bulk allocation takes.
+MAX_SPLIT_CHILDREN = 1024
 
 
 @dataclass
@@ -156,6 +172,12 @@ def _parse_cidr(value: str, *, label: str) -> IPNetwork:
         raise SplitError(f"Invalid CIDR for {label}: {value}", status_code=422) from exc
 
 
+def longest_split_prefix(parent: IPNetwork) -> int:
+    """The longest new prefix length Split accepts for ``parent``."""
+    deepest = 30 if parent.version == 4 else 126
+    return min(deepest, parent.prefixlen + MAX_SPLIT_CHILDREN.bit_length() - 1)
+
+
 def _validate_split(parent: IPNetwork, new_prefix: int) -> None:
     if new_prefix <= parent.prefixlen:
         raise SplitError(
@@ -176,9 +198,20 @@ def _validate_split(parent: IPNetwork, new_prefix: int) -> None:
                 "new_prefix_length must be ≤ 126 for IPv6.",
                 status_code=422,
             )
+    # Counted, not listed: a /64 into /126 is 2^62 of them (#7444).
+    count = 1 << (new_prefix - parent.prefixlen)
+    if count > MAX_SPLIT_CHILDREN:
+        raise SplitError(
+            f"Splitting a /{parent.prefixlen} into /{new_prefix} parts would make "
+            f"too many subnets: {count:,}. One split makes at most "
+            f"{MAX_SPLIT_CHILDREN:,}. The longest new prefix length for this subnet is "
+            f"/{longest_split_prefix(parent)}.",
+            status_code=422,
+        )
 
 
 def _children_of(parent: IPNetwork, new_prefix: int) -> list[IPNetwork]:
+    """Every child, in address order. Only after ``_validate_split``."""
     return list(parent.subnets(new_prefix=new_prefix))
 
 

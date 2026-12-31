@@ -696,6 +696,28 @@ describe("Split subnet", () => {
   });
 });
 
+describe("Split subnet over the limit (#7444)", () => {
+  const large = { id: "n2", network: "2001:db8::/64" } as never;
+  const prefix = () => field("New child prefix length");
+
+  it("names the number and the limit and does not offer Preview", async () => {
+    await show(<SplitSubnetModal subnet={large} onClose={() => {}} />);
+    await change(prefix(), "126");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "too many subnets: 4,611,686,018,427,387,904. One split makes at most 1,024",
+    );
+    expect(screen.getByRole("alert").textContent).toContain("is /74.");
+    expect(button("Preview")).toHaveProperty("disabled", true);
+  });
+
+  it("offers Preview at the limit", async () => {
+    await show(<SplitSubnetModal subnet={large} onClose={() => {}} />);
+    await change(prefix(), "74");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(button("Preview")).toHaveProperty("disabled", false);
+  });
+});
+
 describe("Merge subnet", () => {
   const merged = {
     merged_cidr: "10.0.0.0/23",

@@ -398,6 +398,9 @@ export function FindFreeModal({
   );
 }
 
+/** The most subnets one split makes (`subnet_split.MAX_SPLIT_CHILDREN`). */
+const MAX_SPLIT_CHILDREN = 1024;
+
 // ── SplitSubnetModal ──────────────────────────────────────────────────────
 
 export function SplitSubnetModal({
@@ -419,6 +422,17 @@ export function SplitSubnetModal({
   );
   const [confirmText, setConfirmText] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  // #7444 — the server refuses more than MAX_SPLIT_CHILDREN new subnets; say
+  // so before Preview can be pressed. Counted as a BigInt: 2^62 is past what
+  // a number holds exactly.
+  const longestPrefix = Math.min(
+    subnet.network.includes(":") ? 126 : 30,
+    currentPrefix + Math.log2(MAX_SPLIT_CHILDREN),
+  );
+  const childCount =
+    BigInt(1) << BigInt(Math.max(0, Math.trunc(newPrefix - currentPrefix)));
+  const tooMany = childCount > BigInt(MAX_SPLIT_CHILDREN);
 
   // #6913 — the preview lasts only while the prefix length stays as it was.
   const settings = { new_prefix_length: newPrefix };
@@ -480,7 +494,7 @@ export function SplitSubnetModal({
           <button
             type="button"
             onClick={() => previewMut.mutate(beginPreview())}
-            disabled={previewMut.isPending}
+            disabled={previewMut.isPending || tooMany}
             className="rounded border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}
@@ -515,7 +529,7 @@ export function SplitSubnetModal({
             id="subnet-ops-modals-new-child-prefix-length"
             type="number"
             min={currentPrefix + 1}
-            max={subnet.network.includes(":") ? 126 : 30}
+            max={longestPrefix}
             value={newPrefix}
             onChange={(e) =>
               setNewPrefix(Number(e.target.value) || currentPrefix + 1)
@@ -526,10 +540,21 @@ export function SplitSubnetModal({
         <div className="space-y-1 text-xs text-muted-foreground">
           <p>
             Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
-            {2 ** (newPrefix - currentPrefix)}
+            {tooMany
+              ? childCount.toLocaleString("en-US")
+              : 2 ** (newPrefix - currentPrefix)}
           </p>
         </div>
       </div>
+
+      {tooMany && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          Splitting a /{currentPrefix} into /{newPrefix} parts would make too
+          many subnets: {childCount.toLocaleString("en-US")}. One split makes at
+          most {MAX_SPLIT_CHILDREN.toLocaleString("en-US")}. The longest new
+          prefix length for this subnet is /{longestPrefix}.
+        </p>
+      )}
 
       {error && (
         <FormError className="rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">
