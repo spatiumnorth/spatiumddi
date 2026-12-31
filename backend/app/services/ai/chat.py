@@ -703,8 +703,8 @@ def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
             if last == "assistant":  # the other tab's, which came in between
                 said = [t for t in (out.pop().content, m.content) if t.strip()]
                 m = replace(m, content="\n\n".join(said))
-            if not m.tool_calls and not m.content.strip():
-                m = replace(m, content=_NO_ANSWER)
+            if not m.content.strip():  # Anthropic takes no blanks, nor beside a call
+                m = replace(m, content="" if m.tool_calls else _NO_ANSWER)
         out.append(m)
         if m.tool_calls:
             waiting.append(list(range(len(out), len(out) + len(m.tool_calls))))

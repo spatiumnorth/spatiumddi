@@ -28,6 +28,8 @@ def _refusal(messages: Sequence[ChatMessage]) -> str | None:
     The chat templates of Mistral and Gemma want question and answer in turn."""
     if any(m.role == "assistant" and not (m.content or m.tool_calls) for m in messages):
         return "all messages must have non-empty content"
+    if any(m.content and not m.content.strip() for m in messages):
+        return "text content blocks must contain non-whitespace text"
     turns = [m.role for m in messages if m.role in ("user", "assistant") and not m.tool_calls]
     if any(role != ("assistant" if n % 2 else "user") for n, role in enumerate(turns)):
         return "conversation roles must alternate user/assistant/user/assistant/..."
@@ -363,6 +365,16 @@ _NONE, _SILENCE = "no result", "(no answer)"
             lambda: [_says("user", "a"), _says("assistant", " \n"), _says("user", "b")],
             ["a", _SILENCE, "b"],
             id="an-empty-answer",
+        ),
+        pytest.param(
+            lambda: [
+                _says("user", "a"),
+                _calls("1", text=" \n"),
+                _result("1", "r1"),
+                _says("assistant", "A"),
+            ],
+            ["a", "1", "r1", "A"],
+            id="blanks-beside-a-call",
         ),
         pytest.param(
             lambda: [
