@@ -157,6 +157,10 @@ spec:
     metadata:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
+      {{- with (include "spatiumddi.redisPasswordChecksum" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.redis.hostUsers "conflict" false "workload" "redis" "why" "") | nindent 6 }}
       {{- with (include "spatiumddi.priorityClassName" (dict "component" .Values.redis.priorityClassName "fallback" (.Values.global).priorityClassName)) }}

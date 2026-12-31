@@ -1351,8 +1351,10 @@ redis:
   aofLoadCorruptTailMaxBytes: 16777216
   auth:
     enabled: false               # internal cluster traffic; flip to true if shared
-    password: ""                 # empty → generated on first install when auth.enabled=true
-    existingSecret: ""           # external secret with key `redis-password`
+    password: ""                 # empty → generated on first install when auth.enabled=true.
+                                 # Another one restarts Redis, the api, worker and beat (#7123)
+    existingSecret: ""           # external secret with key `redis-password`. Restart the four by
+                                 # hand after it has changed, the chart does not see that
     # #6907 — lets the appliance's supervisor read that one Secret (generated or
     # yours). It asks the Sentinels which copy is the master, and with a password on
     # Redis they want it too. The appliance's firstboot sets this; elsewhere there is

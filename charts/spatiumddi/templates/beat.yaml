@@ -45,9 +45,15 @@ spec:
     metadata:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
-      {{- with .Values.beat.podAnnotations }}
+      {{- $redisPassword := include "spatiumddi.redisPasswordChecksum" . }}
+      {{- if or $redisPassword .Values.beat.podAnnotations }}
       annotations:
+        {{- with $redisPassword }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.beat.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.beat.hostUsers "conflict" (false) "workload" "beat" "why" "") | nindent 6 }}

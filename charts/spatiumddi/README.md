@@ -528,6 +528,19 @@ helm upgrade ddi oci://ghcr.io/spatiumnorth/charts/spatiumddi \
   --namespace spatiumddi --reset-then-reuse-values
 ```
 
+### Changing the Redis password (#7123)
+
+Another `redis.auth.password` restarts Redis, the api, the worker and beat, and
+so does setting the first one or taking `redis.auth` away. With `redis.kind:
+sentinel` nothing that is written to Redis meanwhile is lost. The chart does not
+see what is in a Secret of your own (`redis.auth.existingSecret`), and each pod
+reads it when it starts. So restart them by hand after you have changed it:
+
+```bash
+kubectl -n spatiumddi rollout restart statefulset/<release>-redis \
+  deployment/<release>-api deployment/<release>-worker deployment/<release>-beat
+```
+
 ### The api's replica count under the autoscaler (#3111)
 
 While the autoscaler is on, the chart renders no replica count for the api.

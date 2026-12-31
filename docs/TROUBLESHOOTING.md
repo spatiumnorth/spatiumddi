@@ -1258,11 +1258,11 @@ another master in the meantime is gone.
 ## A copy of Redis follows another copy
 
 With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
-`k8s/ha/redis-sentinel.yaml`), after a password was set while it ran on a release before 1.1.2
-(#7110), or after one was changed or taken away on any release (#7123). All Redis pods are `Running`
-and `Ready`, and all Sentinels name the same master. But the master has one copy instead of two, and
-the other one follows that copy. While the one in the middle is away, the master has no copy at all,
-and the Sentinels cannot make another one the master (`NOGOODSLAVE`).
+`k8s/ha/redis-sentinel.yaml`), after a password was set, changed or taken away while it ran on a
+release before 1.1.2 (#7110, #7123). All Redis pods are `Running` and `Ready`, and all Sentinels
+name the same master. But the master has one copy instead of two, and the other one follows that
+copy. While the one in the middle is away, the master has no copy at all, and the Sentinels cannot
+make another one the master (`NOGOODSLAVE`).
 
 Ask each copy whom it follows (without `-a <password>` when Redis has none):
 
