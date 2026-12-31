@@ -271,9 +271,10 @@ async def claim_address(
     if not ours and row.unnamed_cloud_secondary:
         # This source knows whose address it is, and the cloud mirror does not
         # (#7008). The sync writes the host onto the row, without the lock.
+        # Asked first, so that the row is written once: there can be thousands.
+        await _note_content(db, row, own_fk)
         row.cloud_endpoint_id = row.mac_address = None
         setattr(row, own_fk, target_id)
-        await _note_content(db, row, own_fk)
         return set()
     if not ours:
         setattr(row, own_fk, target_id)
