@@ -39,8 +39,10 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import socket
 import ssl
 from datetime import UTC, datetime
+from ftplib import FTP, FTP_TLS
 from typing import Any
 
 import structlog
@@ -65,6 +67,36 @@ _MODES = {"ftp", "ftps_explicit", "ftps_implicit"}
 # Same generous budget as the SCP driver — FTP servers vary wildly
 # in latency, particularly older NAS gear.
 _FTP_TIMEOUT = 60
+
+
+class _FtpsClient(FTP_TLS):
+    """FTP over TLS whose data connections resume the control connection's
+    TLS session (#6580).
+
+    FTP opens a second connection for every listing and every file. Many
+    servers take it only when it resumes the session of the first one, which
+    proves that both come from the same client (RFC 4217, 10.2): vsftpd and
+    ProFTPD do so unless they are told otherwise. ``ftplib`` starts a new
+    session each time and has no option for it. A server that keeps no
+    sessions answers with a full handshake, as before.
+
+    With TLS 1.3 a session comes after the handshake, with the server's next
+    answers, so it is read here and not when the client connects. A server may
+    take it only once. That is enough: every operation of this driver has a
+    control connection of its own and makes one transfer on it.
+
+    Implicit FTPS starts TLS before the greeting (#6579); a ``connect`` that
+    does so belongs in this class too.
+    """
+
+    def ntransfercmd(
+        self, cmd: str, rest: int | str | None = None
+    ) -> tuple[socket.socket, int | None]:
+        # FTP's own, not FTP_TLS's, which would do the handshake without the
+        # session. ``_connect`` always asks for protected data (``PROT P``).
+        conn, size = FTP.ntransfercmd(self, cmd, rest)
+        session = self.sock.session if isinstance(self.sock, ssl.SSLSocket) else None
+        return self.context.wrap_socket(conn, server_hostname=self.host, session=session), size
 
 
 class FtpDestination(BackupDestination):
@@ -152,8 +184,6 @@ class FtpDestination(BackupDestination):
         """Build + return an open ``ftplib.FTP`` (or ``FTP_TLS``)
         client. Caller closes via ``client.quit()`` / ``close()``.
         """
-        from ftplib import FTP, FTP_TLS  # noqa: PLC0415
-
         mode = (config.get("mode") or "ftp").strip().lower()
         verify = (config.get("verify_tls") or "true").strip().lower() != "false"
         host = config["host"]
@@ -178,7 +208,7 @@ class FtpDestination(BackupDestination):
 
         try:
             if mode == "ftps_implicit":
-                client = FTP_TLS(context=ctx, timeout=_FTP_TIMEOUT)
+                client = _FtpsClient(context=ctx, timeout=_FTP_TIMEOUT)
                 # Implicit-mode TLS wraps the control connection
                 # before any FTP commands. ftplib's FTP_TLS doesn't
                 # do this on its own; we have to wrap the socket
@@ -198,7 +228,7 @@ class FtpDestination(BackupDestination):
                 client.login(config["username"], config["password"])
                 client.prot_p()
             elif mode == "ftps_explicit":
-                client = FTP_TLS(context=ctx, timeout=_FTP_TIMEOUT)
+                client = _FtpsClient(context=ctx, timeout=_FTP_TIMEOUT)
                 client.connect(host=host, port=port)
                 client.login(config["username"], config["password"])
                 client.prot_p()
