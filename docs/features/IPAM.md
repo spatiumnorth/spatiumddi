@@ -949,8 +949,11 @@ the variables of one host.
   `10.0.0.5_Branch_2`, or `2001-db8--5_Branch_2` for IPv6, as `--limit` would
   end the name at a colon. If that is taken too, the id of the address follows.
 - **The address that was created first has the first choice.** So a new host
-  takes no name away, and an edit moves none unless it changes the hostname.
-  When a host is deleted, the next one that wants its name gets it.
+  takes no name away, and an edit moves none unless it changes the hostname or
+  gives the address up.
+- **An address that is given up has the last choice:** one that is deleted (an
+  orphan, §14.8), deprecated or available. It keeps its hostname in IPAM, so
+  when a host has moved, its new address gets the name.
 
 ### DNS Zone Import / Export
 

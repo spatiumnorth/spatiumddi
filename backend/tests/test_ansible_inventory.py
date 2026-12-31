@@ -320,6 +320,39 @@ async def test_a_new_host_takes_no_name_away(client: AsyncClient, db_session: As
     assert after["10.231.77.2"] == ("10.231.77.2", "A")
 
 
+@pytest.mark.parametrize("given_up", ["delete", "orphan", "deprecated", "available"])
+async def test_a_host_that_moved_keeps_its_name(
+    client: AsyncClient, db_session: AsyncSession, given_up: str
+) -> None:
+    """The new address is added and the old one given up. IPAM keeps the old
+    row with its hostname, but a play for the host is not for that address."""
+    h = await _headers(db_session)
+    old, new = [(await _site(client, h, s, ("10.231.77.3", "web1")))[0] for s in ("Old", "New")]
+    await _aged(db_session, old, new)
+    names = _named(await _inventory(client, h))
+    assert names["web1"][1] == "Old"
+
+    if given_up == "delete":
+        r = await client.delete(f"/api/v1/ipam/addresses/{old}", headers=h)
+    else:
+        r = await client.put(f"/api/v1/ipam/addresses/{old}", json={"status": given_up}, headers=h)
+    assert r.status_code in (200, 204), r.text
+    names = _named(await _inventory(client, h))
+    assert {k: v[1] for k, v in names.items() if v[0] == "10.231.77.3"} == {
+        "web1": "New",
+        "10.231.77.3": "Old",
+    }
+
+    # And so when it is the address that both are called by.
+    await db_session.execute(update(IPAddress).values(hostname=None))
+    await db_session.commit()
+    names = _named(await _inventory(client, h))
+    assert {k: v[1] for k, v in names.items() if v[0] == "10.231.77.3"} == {
+        "10.231.77.3": "New",
+        "10.231.77.3_Old": "Old",
+    }
+
+
 async def test_spaces_whose_names_read_the_same_keep_every_host(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

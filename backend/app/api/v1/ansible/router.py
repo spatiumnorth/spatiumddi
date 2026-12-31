@@ -50,6 +50,10 @@ _LARGE_INVENTORY_WARN = 50_000
 # auto-creates), not manageable hosts — never emit them as Ansible hosts.
 _NON_HOST_STATUSES = frozenset({"network", "broadcast"})
 
+# An address that no host has any more. IPAM keeps the row with its hostname:
+# Delete makes it an orphan. It has the last choice of a name (#6680).
+_GIVEN_UP_STATUSES = frozenset({"orphan", "deprecated", "available"})
+
 _INVALID_GROUP_CHARS = re.compile(r"[^A-Za-z0-9_]+")
 # Not in a host's name: blanks, and what ``--limit`` reads as a pattern.
 _INVALID_HOST_CHARS = re.compile(r"[^\w.-]+")
@@ -106,15 +110,21 @@ async def ansible_inventory(
     already, it is named by its IP address, and when that is taken too, as IP
     spaces can overlap, by its IP address and the name of its space
     (``10.0.0.5_Branch_2``). The address that was created first has the first
-    choice, so a new host takes no name away. The network and broadcast
-    addresses of a subnet are not listed.
+    choice, so a new host takes no name away. One that is deleted (an orphan),
+    deprecated or available has the last. The network and broadcast addresses
+    of a subnet are not listed.
     """
     # #3537: an address whose subnet is in the Trash is not a host.
     # The order decides who has a name that several want (#6680).
     query = (
         select(IPAddress)
         .where(live_subnet_clause(), IPAddress.status.not_in(_NON_HOST_STATUSES))
-        .order_by(IPAddress.created_at, IPAddress.address, IPAddress.id)
+        .order_by(
+            IPAddress.status.in_(_GIVEN_UP_STATUSES),
+            IPAddress.created_at,
+            IPAddress.address,
+            IPAddress.id,
+        )
     )
     addresses = (await db.execute(query)).scalars().all()
     if len(addresses) >= _LARGE_INVENTORY_WARN:
