@@ -1010,6 +1010,7 @@ async def _commit_vrf(
     try:
         async with db.begin_nested():
             db.add(row)
+            await db.flush()
     except IntegrityError:
         # The other import was quicker by a moment, so look again.
         if await _vrf_here(db, imported) is None:
