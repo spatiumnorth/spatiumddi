@@ -8,9 +8,11 @@ serves, not what was sent to it.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import uuid
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.dns import agents as agents_api
 from app.config import settings
 from app.core.crypto import encrypt_str
+from app.models.audit import AuditLog
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
 from app.services.backup import restore
 from app.services.backup.migrations import MigrationOutcome
@@ -53,6 +56,11 @@ def _beside(key: tuple[str, str], others: Iterable[tuple[str, str]]) -> bool:
     return any(n == key[0] and t != key[1] and "CNAME" in (t, key[1]) for n, t in others)
 
 
+def _fingerprint(agent_id: uuid.UUID | None) -> str:
+    """What an agent makes of the id in its state volume, and registers with."""
+    return hashlib.sha256(str(agent_id).encode()).hexdigest()
+
+
 class Agent:
     """What an agent does with what the control plane answers it: write every zone when
     the structural tag moves and when it starts, else only apply the ops, then report its
@@ -61,7 +69,7 @@ class Agent:
     def __init__(self, client: AsyncClient, server: DNSServer) -> None:
         token, _exp = mint_agent_token(str(server.id), str(server.agent_id), "fp")
         self.client = client
-        self.server_id = server.id
+        self.server_id, self.agent_id = server.id, server.agent_id
         self.driver = server.driver
         self.headers = {"Authorization": f"Bearer {token}"}
         self.etag: str | None = None
@@ -78,6 +86,24 @@ class Agent:
         # A PowerDNS agent from before this release: in a zone that clients write to it
         # leaves out a record that PowerDNS refuses beside the one it holds.
         self.is_older = False
+
+    async def register(self, group: str, name: str) -> None:
+        """When it starts for the first time, or its token is refused. It is a new server,
+        or takes over the one of that name."""
+        resp = await self.client.post(
+            "/api/v1/dns/agents/register",
+            json={
+                "hostname": name,
+                "driver": self.driver,
+                "group_name": group,
+                "agent_id": str(self.agent_id),
+                "fingerprint": _fingerprint(self.agent_id),
+            },
+            headers={"X-DNS-Agent-Key": "psk"},
+        )
+        assert resp.status_code == 200, resp.text
+        self.server_id = uuid.UUID(resp.json()["server_id"])
+        self.headers = {"Authorization": f"Bearer {resp.json()['agent_token']}"}
 
     async def poll(self) -> dict[str, Any] | None:
         """One config poll. None when the answer is 304 (nothing changed)."""
@@ -152,10 +178,13 @@ class Agent:
             self.zones[zone].pop((name, "A"), None)
             if address:
                 self.zones[zone][(name, "A")] = {address}
+        self.serials[zone] += 1
+        await self.report()
         return await self.read_back(zone)
 
     async def read_back(self, zone: str) -> dict[str, Any]:
-        return await self.ingest(zone, *self.a_records(zone).items())
+        held = [(name, vs) for (name, rtype), vs in self.zones[zone].items() if rtype == "A"]
+        return await self.ingest(zone, *((name, value) for name, vs in held for value in vs))
 
     async def ingest(self, zone: str, *records: tuple[str, str]) -> dict[str, Any]:
         """The report of the records its clients wrote themselves (name, address)."""
@@ -175,13 +204,15 @@ class Agent:
     async def _apply_op(self, op: dict[str, Any]) -> None:
         rrsets, record = self.zones.setdefault(op["zone_name"], {}), op["record"]
         key = (record["name"], record["type"])
-        members = [m["value"] for m in (record.get("rrset") or {}).get("members", [])]
+        members = {m["value"] for m in (record.get("rrset") or {}).get("members", [])}
         if not members and op["op"] != "delete":
-            members = [record["value"]]
-        rrsets.pop(key, None)
+            members = {record["value"]}
+        held = rrsets.pop(key, set())
+        if (action := record.get("rrset_action")) in ("add", "delete_value"):
+            members = held | members if action == "add" else held - {record["value"]}
         if members:
             assert self.driver != "powerdns" or not _beside(key, rrsets), "it refuses that"
-            rrsets[key] = set(members)
+            rrsets[key] = members
         if (ours := self.owned.get(op["zone_name"])) is not None:
             (ours.add if members else ours.discard)(key)
         self.serials[op["zone_name"]] = op["target_serial"]
@@ -248,6 +279,7 @@ class Site:
         return group.id, agents
 
     async def server(self, group_id: uuid.UUID, driver: str, *, primary: bool = False) -> Agent:
+        agent_id = uuid.uuid4()
         server = DNSServer(
             group_id=group_id,
             driver=driver,
@@ -256,12 +288,17 @@ class Site:
             is_primary=primary,
             is_enabled=True,
             status="active",
-            agent_id=uuid.uuid4(),
+            agent_id=agent_id,
+            agent_fingerprint=_fingerprint(agent_id),
             agent_reports_served_serials=True,
         )
         self.db.add(server)
         await self.db.flush()
         return Agent(self.client, server)
+
+    def machine(self, driver: str) -> Agent:
+        """A DNS server that SpatiumDDI has not heard of yet."""
+        return Agent(self.client, DNSServer(id=uuid.uuid4(), agent_id=uuid.uuid4(), driver=driver))
 
     async def zone(self, group_id: uuid.UUID, name: str, **fields: Any) -> uuid.UUID:
         resp = await self.client.post(
@@ -321,6 +358,7 @@ class Site:
         sections: Iterable[str] = (),
         put_back: bool = False,
         upgrade: Any = None,
+        ago: timedelta = timedelta(),
     ) -> restore.RestoreOutcome:
         """The restore an operator starts, over the database the api is using."""
         manifest = {"format_version": next(iter(restore.SUPPORTED_FORMAT_VERSIONS))}
@@ -346,7 +384,7 @@ class Site:
         patch(restore, "maybe_upgrade_after_restore", up_to_date)
         patch(restore, "rewrap_secrets", rewrapped)
         await self.db.close()
-        return await restore.apply_backup_restore(
+        outcome = await restore.apply_backup_restore(
             self.db,
             db_url=_URL,
             archive_bytes=b"zip",
@@ -355,6 +393,27 @@ class Site:
             sections=list(sections) or None,
             put_back=put_back,
         )
+        if not put_back:
+            await self.audit("success", ago)
+        return outcome
+
+    async def audit(self, result: str, ago: timedelta = timedelta()) -> None:
+        """The route's row about a restore: done, or refused for a wrong password."""
+        of = {"resource_type": "platform", "resource_id": "backup", "resource_display": "backup"}
+        who = {"user_display_name": "admin", "timestamp": datetime.now(UTC) - ago}
+        self.db.add(AuditLog(action="backup_restored", result=result, **who, **of))
+        await self.db.commit()
+
+    async def a_week_passes(self) -> None:
+        """What the clients wrote and the servers said so far was a week ago."""
+        for table, column in (
+            ("dns_record", "created_at"),
+            ("dns_ingest_snapshot", "reported_at"),
+            ("dns_server", "last_seen_at"),
+        ):
+            week = f"UPDATE {table} SET {column} = {column} - interval '7 days'"
+            await self.db.execute(text(week))
+        await self.db.commit()
 
     async def server_id(self, group_id: uuid.UUID) -> uuid.UUID:
         found = await self.db.scalar(select(DNSServer.id).where(DNSServer.group_id == group_id))
@@ -392,6 +451,7 @@ def make_site(
     client: AsyncClient, db: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp: Path
 ) -> Site:
     monkeypatch.setattr(agents_api, "LONGPOLL_TIMEOUT_SECONDS", 0)
+    monkeypatch.setenv("DNS_AGENT_KEY", "psk")
     # No worker runs here: the api renders a bundle that is missing or behind itself.
     monkeypatch.setattr(settings, "dns_agent_bundle_inline_fallback", True)
     monkeypatch.setattr(settings, "dns_agent_bundle_inline_fallback_after_seconds", 0)

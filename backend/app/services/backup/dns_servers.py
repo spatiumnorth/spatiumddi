@@ -54,6 +54,7 @@ from sqlalchemy.pool import NullPool
 from app.db import task_connect_args
 from app.drivers.dns import AGENTLESS_DRIVERS
 from app.services.dns.agentless_held import ZONE_DELETE
+from app.services.dns.ingest import OP_ATTRIBUTION_SLACK
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.record_ops import QUEUED_OP_STATES
 from app.services.dns.rrset import RRSET_OPS
@@ -101,10 +102,10 @@ def _ahead(serial: str, of: str) -> str:
 
 
 # A zone's serial here is the latest one it is known to be served at: ours, or what a
-# server last reported past it (a signed zone, a client's own updates). ``heard_at`` is when
-# a server last reported what its clients wrote. Their records are noted with ours, and with
-# those that an operator moved to the trash. A zone counts whether it takes client updates now
-# or not, as the restored one may.
+# server last reported past it (a signed zone, a client's own updates). ``restored_at`` is
+# when a backup was restored here last; a refused password has the same action. The records
+# of clients are noted with ours, and with those that an operator moved to the trash. A zone
+# counts whether it takes client updates now or not, as the restored one may.
 _CAPTURE = f"""
 DO $spatium$
 BEGIN
@@ -112,15 +113,16 @@ BEGIN
         RETURN;  -- a new database: nothing was served from it
     END IF;
     CREATE TEMPORARY TABLE spatium_live_dns_server ON COMMIT DROP AS
-        SELECT s.id, (to_jsonb(s) ->> 'zone_resync_seq')::bigint AS zone_resync_seq,
+        SELECT s.id, NULLIF(to_jsonb(s) ->> 'agent_fingerprint', '') AS machine,
+               (to_jsonb(s) ->> 'zone_resync_seq')::bigint AS zone_resync_seq,
                (to_jsonb(s) ->> 'bundle_dirty_seq')::bigint AS bundle_dirty_seq
           FROM public.dns_server s;
     CREATE TEMPORARY TABLE spatium_live_dns_zone ON COMMIT DROP AS
         SELECT z.id, z.group_id, z.view_id, lower(rtrim(z.name, '.')) AS name,
                z.dynamic_update_enabled AS by_clients,
-               CASE WHEN z.deleted_at IS NULL THEN (
-                   SELECT max(p.reported_at) FROM public.dns_ingest_snapshot p
-                    WHERE p.zone_id = z.id) END AS heard_at,
+               z.deleted_at IS NULL AS is_served,
+               (SELECT max("timestamp") FROM public.audit_log
+                 WHERE action = 'backup_restored' AND result = 'success') AS restored_at,
                z.group_id IN (SELECT group_id FROM public.dns_server
                                WHERE {_HAS_AGENT}) AS by_agent,
                (z.last_serial + coalesce(max(r.ahead) FILTER (
@@ -144,7 +146,8 @@ BEGIN
                r.priority, r.weight, r.port, r.created_at, r.modified_at,
                r.deleted_at IS NULL AS is_served,
                r.deleted_at IS NULL
-                   AND r.import_source IS NOT DISTINCT FROM '{EXTERNAL_IMPORT_SOURCE}' AS by_client
+                   AND r.import_source IS NOT DISTINCT FROM '{EXTERNAL_IMPORT_SOURCE}' AS by_client,
+               false AS one_value
           FROM public.dns_zone z JOIN public.dns_record r ON r.zone_id = z.id
          WHERE z.deleted_at IS NULL
            AND (r.deleted_at IS NULL OR r.import_source = '{EXTERNAL_IMPORT_SOURCE}')
@@ -153,10 +156,11 @@ BEGIN
     -- A server that was away has a name that was deleted meanwhile, until it is told.
     INSERT INTO pg_temp.spatium_live_dns_record
            (server_id, group_id, zone, took_updates, name, label, record_type, value, is_served,
-            by_client)
+            by_client, one_value)
         SELECT s.id, s.group_id, lower(rtrim(o.zone_name, '.')), z.dynamic_update_enabled,
                o.record ->> 'name', lower(o.record ->> 'name'), o.record ->> 'type',
-               o.record ->> 'value', true, false
+               o.record ->> 'value', true, false,
+               o.record ->> 'rrset_action' IS NOT DISTINCT FROM 'delete_value'
           FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
           LEFT JOIN public.dns_zone z ON z.id = o.zone_id
          WHERE s.driver IN {_sql_list(INGEST_DRIVERS)} AND o.{_QUEUED} AND o.op = 'delete';
@@ -290,10 +294,14 @@ $spatium$;
 """
 
 # What the clients of a zone wrote is only a copy of what its servers have, as they last
-# reported it. The archive's copy is older, unless the wrong backup was restored before this
-# one. So the later copy counts, with the report that each server made last. A record that is
-# only in the archive was taken away by its client. One that an operator deleted is in the
-# trash instead, or has one of ours in its place: that is undone, like any other change.
+# reported it. When a server that had reported to the backup has reported again since, its
+# later copy counts: a name that is only in the archive was taken away by its client. That
+# is so for the same machine only, and as long as nobody put an older state in between, as
+# the server reports what it was sent. Another machine, a zone that was made again and one in
+# the trash do not say why they lack a name. There the archive's records stand, but for the
+# names that a client has written since: such a name counts with all its values. A record
+# that an operator deleted is in the trash, or has one of ours in its place: that is undone,
+# like any other change.
 _SETTLE_CLIENTS = """
 DO $spatium$
 BEGIN
@@ -302,34 +310,73 @@ BEGIN
         RETURN;
     END IF;
     CREATE TEMPORARY TABLE spatium_archived_dns_report (
-        zone_id uuid, heard_at timestamptz
+        zone_id uuid, machine text, reported_at timestamptz
     ) ON COMMIT DROP;
     IF to_regclass('public.dns_ingest_snapshot') IS NOT NULL THEN
         INSERT INTO pg_temp.spatium_archived_dns_report
-            SELECT zone_id, max(reported_at) FROM public.dns_ingest_snapshot GROUP BY zone_id;
+            SELECT p.zone_id, to_jsonb(s) ->> 'agent_fingerprint', p.reported_at
+              FROM public.dns_ingest_snapshot p JOIN public.dns_server s ON s.id = p.server_id;
     END IF;
-    -- A zone that was made again since has another id, one that was moved another group.
-    CREATE TEMPORARY TABLE spatium_dns_heard_later ON COMMIT DROP AS
+    ANALYZE pg_temp.spatium_archived_dns_report;
+    -- A zone that was made again since has another id, one that was moved another group. The
+    -- time of a record is the database's, that of a report the api's.
+    CREATE TEMPORARY TABLE spatium_dns_live_copy ON COMMIT DROP AS
         WITH restored AS (
-            SELECT id, group_id, view_id, lower(rtrim(name, '.')) AS name FROM public.dns_zone
-             WHERE dynamic_update_enabled AND deleted_at IS NULL
+            SELECT z.id, z.group_id, z.view_id, lower(rtrim(z.name, '.')) AS name,
+                   z.last_serial AS serial,
+                   coalesce(a.heard_at, s.heard_at, '-infinity') AS heard_at
+              FROM public.dns_zone z
+              LEFT JOIN (SELECT zone_id, max(reported_at) AS heard_at
+                           FROM pg_temp.spatium_archived_dns_report GROUP BY zone_id) a
+                ON a.zone_id = z.id
+              LEFT JOIN (SELECT group_id,
+                                max((to_jsonb(v) ->> 'last_seen_at')::timestamptz) AS heard_at
+                           FROM public.dns_server v GROUP BY group_id) s
+                ON s.group_id = z.group_id
+             WHERE z.dynamic_update_enabled AND z.deleted_at IS NULL
         ), known AS (
-            SELECT z.id, l.id AS live_id, l.heard_at
-              FROM restored z JOIN pg_temp.spatium_live_dns_zone l
-                ON l.group_id = z.group_id AND l.name = z.name
-                   AND l.view_id IS NOT DISTINCT FROM z.view_id
+            SELECT r.id, r.heard_at, l.id AS live_id, false AS is_later
+              FROM restored r JOIN pg_temp.spatium_live_dns_zone l
+                ON l.group_id = r.group_id AND l.name = r.name
+                   AND l.view_id IS NOT DISTINCT FROM r.view_id AND l.is_served
+             WHERE l.id <> r.id
             UNION ALL
-            SELECT z.id, l.id, l.heard_at
-              FROM restored z JOIN pg_temp.spatium_live_dns_zone l ON l.id = z.id
+            SELECT r.id, r.heard_at, l.id, {ahead} < 2147483648
+                   AND coalesce(l.restored_at <= r.heard_at, true)
+              FROM restored r JOIN pg_temp.spatium_live_dns_zone l
+                ON l.id = r.id AND l.is_served
+        ), heard_again AS (
+            SELECT DISTINCT l.zone_id
+              FROM pg_temp.spatium_live_dns_report l
+              JOIN pg_temp.spatium_live_dns_server s ON s.id = l.server_id
+              JOIN pg_temp.spatium_archived_dns_report a
+                ON a.zone_id = l.zone_id AND a.machine = s.machine
+             WHERE l.reported_at > a.reported_at
         )
-        SELECT DISTINCT ON (z.id) z.id, z.live_id
-          FROM known z LEFT JOIN pg_temp.spatium_archived_dns_report a ON a.zone_id = z.id
-         WHERE z.heard_at >= coalesce(a.heard_at, z.heard_at)
-         ORDER BY z.id, z.live_id = z.id;
-    IF NOT EXISTS (SELECT 1 FROM pg_temp.spatium_dns_heard_later) THEN
+        SELECT DISTINCT ON (k.id) k.id, k.live_id, k.heard_at - {slack} AS since,
+               k.live_id = k.id
+                   AND (k.is_later AND h.zone_id IS NOT NULL OR NOT {reports_reloaded}) AS goes_on
+          FROM known k LEFT JOIN heard_again h ON h.zone_id = k.live_id
+         ORDER BY k.id, goes_on DESC, k.live_id = k.id;
+    IF NOT EXISTS (SELECT 1 FROM pg_temp.spatium_dns_live_copy) THEN
         RETURN;
     END IF;
-    ANALYZE pg_temp.spatium_dns_heard_later;
+    ANALYZE pg_temp.spatium_dns_live_copy;
+    -- A client's record from before the backup, and the archive does not have it: an older
+    -- state was put in between.
+    UPDATE pg_temp.spatium_dns_live_copy z SET goes_on = false
+     WHERE {reports_reloaded} AND z.goes_on AND EXISTS (
+         SELECT 1 FROM pg_temp.spatium_live_dns_record l
+          WHERE l.zone_id = z.id AND l.by_client AND l.created_at <= z.since
+            AND NOT EXISTS (SELECT 1 FROM public.dns_record r WHERE r.id = l.id));
+    UPDATE pg_temp.spatium_live_dns_record l SET by_client = false, one_value = true
+     WHERE l.by_client
+       AND l.zone_id IN (SELECT live_id FROM pg_temp.spatium_dns_live_copy WHERE NOT goes_on)
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_temp.spatium_dns_live_copy z
+             JOIN pg_temp.spatium_live_dns_record n ON n.zone_id = z.live_id
+            WHERE n.zone_id = l.zone_id AND n.label = l.label AND n.record_type = l.record_type
+              AND n.by_client AND (z.goes_on OR n.created_at > z.since));
     -- An address refers to its record and has no index for that: PostgreSQL would read all
     -- addresses for each record deleted here.
     IF to_regclass('public.ip_address') IS NOT NULL THEN
@@ -338,13 +385,14 @@ BEGIN
     DELETE FROM public.dns_record WHERE id IN (
         SELECT r.id
           FROM public.dns_record r
-          JOIN pg_temp.spatium_dns_heard_later z ON z.id = r.zone_id
+          JOIN pg_temp.spatium_dns_live_copy z ON z.id = r.zone_id
           LEFT JOIN pg_temp.spatium_live_dns_record l
             ON l.zone_id = z.live_id AND l.label = lower(r.name)
-               AND l.record_type = r.record_type
+               AND (l.record_type = r.record_type
+                    OR l.by_client AND 'CNAME' IN (l.record_type, r.record_type))
          WHERE r.import_source = '{external}' AND r.deleted_at IS NULL
-         GROUP BY r.id
-        HAVING coalesce(bool_or(l.by_client), true)
+         GROUP BY r.id, z.goes_on
+        HAVING coalesce(bool_or(l.by_client), z.goes_on)
                AND NOT coalesce(bool_or(l.by_client AND l.id = r.id), false));
     DROP INDEX IF EXISTS public.spatium_restored_dns;
     INSERT INTO public.dns_record
@@ -353,7 +401,7 @@ BEGIN
         SELECT l.id, z.id, l.view_id, l.name, l.fqdn, l.record_type, l.value, l.ttl,
                l.priority, l.weight, l.port, false, '{external}', l.created_at, l.modified_at
           FROM pg_temp.spatium_live_dns_record l
-          JOIN pg_temp.spatium_dns_heard_later z ON z.live_id = l.zone_id
+          JOIN pg_temp.spatium_dns_live_copy z ON z.live_id = l.zone_id
          WHERE l.by_client
            AND (l.view_id IS NULL OR l.view_id IN (SELECT id FROM public.dns_view))
            -- A name of ours stays ours, and nothing can stand beside an alias.
@@ -365,12 +413,12 @@ BEGIN
                        OR (r.record_type = 'CNAME') <> (l.record_type = 'CNAME')))
         ON CONFLICT (id) DO NOTHING;
     IF to_regclass('public.dns_ingest_snapshot') IS NOT NULL THEN
-        DELETE FROM public.dns_ingest_snapshot p USING pg_temp.spatium_dns_heard_later z
-         WHERE p.zone_id = z.id;
+        DELETE FROM public.dns_ingest_snapshot p USING pg_temp.spatium_dns_live_copy z
+         WHERE p.zone_id = z.id AND z.goes_on;
         INSERT INTO public.dns_ingest_snapshot (server_id, zone_id, record_keys, reported_at)
             SELECT l.server_id, z.id, l.record_keys, l.reported_at
               FROM pg_temp.spatium_live_dns_report l
-              JOIN pg_temp.spatium_dns_heard_later z ON z.live_id = l.zone_id
+              JOIN pg_temp.spatium_dns_live_copy z ON z.live_id = l.zone_id AND z.goes_on
               JOIN public.dns_server s ON s.id = l.server_id;
     END IF;
 EXCEPTION WHEN OTHERS THEN
@@ -385,7 +433,8 @@ $spatium$;
 # That write takes every name out of a zone that the bundle does not have. Only where clients
 # write to the zone as well it keeps those that may be theirs: PowerDNS's agent all of them,
 # BIND9's the ones that it does not know as ours. It knows them if the zone took client
-# updates when it was last written.
+# updates when it was last written, but not what a client has written since. A client's name
+# goes value by value: it may be registered again before a server that is away hears of this.
 _SETTLE_QUEUE = """
 DO $spatium$
 BEGIN
@@ -401,19 +450,22 @@ BEGIN
         RETURN;
     END IF;
     CREATE TEMPORARY TABLE spatium_dns_change ON COMMIT DROP AS
-        SELECT DISTINCT ON (s.id, z.id, l.label, l.record_type)
+        SELECT DISTINCT ON (s.id, z.id, l.label, l.record_type, CASE WHEN l.one_value
+                   THEN concat_ws(' ', l.priority, l.weight, l.port, l.value) END)
                gen_random_uuid() AS id, 'delete' AS op, now() AS created_at,
                s.id AS server_id, z.id AS zone_id, z.name AS zone_name, z.last_serial,
                jsonb_build_object('name', l.name, 'type', l.record_type, 'value', l.value,
-                   'priority', l.priority, 'weight', l.weight, 'port', l.port,
-                   'rrset', jsonb_build_object('members', '[]'::jsonb)) AS record
+                   'priority', l.priority, 'weight', l.weight, 'port', l.port)
+                   || CASE WHEN l.one_value THEN '{"rrset_action": "delete_value"}'::jsonb
+                      ELSE '{"rrset": {"members": []}}'::jsonb END AS record
           FROM pg_temp.spatium_live_dns_record l
           JOIN public.dns_zone z
             ON z.group_id = l.group_id AND lower(rtrim(z.name, '.')) = l.zone
                AND z.dynamic_update_enabled AND z.deleted_at IS NULL
           JOIN public.dns_server s
             ON s.group_id = z.group_id
-               AND (s.driver = 'powerdns' OR s.driver = 'bind9' AND NOT l.took_updates)
+               AND (s.driver = 'powerdns'
+                    OR s.driver = 'bind9' AND (NOT l.took_updates OR l.one_value))
                AND (l.server_id IS NULL OR l.server_id = s.id)
          WHERE l.is_served AND NOT l.by_client
            AND NOT (l.label = '@' AND l.record_type = 'NS')
@@ -508,7 +560,7 @@ SELECT dns_pull_from_server_interval_minutes FROM public.platform_settings
 """
 
 
-def _fill(block: str) -> str:
+def _fill(block: str, tables: Collection[str] | None = None) -> str:
     # ``replace``, not ``format``: the blocks have their own ``%`` and quoting.
     for name, value in {
         "marker": _MARKER,
@@ -522,6 +574,8 @@ def _fill(block: str) -> str:
         "modulus": str(SERIAL_MODULUS),
         "dropped": _sql_list({*RRSET_OPS, "dnssec_rollover", ZONE_DELETE}),
         "external": EXTERNAL_IMPORT_SOURCE,
+        "slack": f"interval '{OP_ATTRIBUTION_SLACK.total_seconds()} seconds'",
+        "reports_reloaded": str(tables is None or "dns_ingest_snapshot" in tables).lower(),
     }.items():
         block = block.replace("{" + name + "}", value)
     return block
@@ -545,11 +599,12 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
         return ""
     return _LOOK_AT_THE_TABLES + _fill(
         _SETTLE_SERVERS
+        + _SETTLE_CLIENTS  # compares the archive's serials, which the next one replaces
         + _SETTLE_SERIALS
-        + _SETTLE_CLIENTS
         + _SETTLE_QUEUE
         + _SETTLE_REPORTS
-        + _SETTLE_SYNC
+        + _SETTLE_SYNC,
+        tables,
     )
 
 

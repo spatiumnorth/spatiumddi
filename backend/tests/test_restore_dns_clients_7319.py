@@ -16,8 +16,17 @@ from httpx import AsyncClient
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSIngestSnapshot, DNSRecord, DNSRecordOp, DNSView, DNSZone
+from app.models.dns import (
+    DNSIngestSnapshot,
+    DNSRecord,
+    DNSRecordOp,
+    DNSServer,
+    DNSServerGroup,
+    DNSView,
+    DNSZone,
+)
 from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.services.backup import restore
 from tests._restored_dns import Agent, Site, make_site, needs_postgres_tools
 
 pytestmark = needs_postgres_tools
@@ -66,6 +75,13 @@ async def _registered(site: Site, *drivers: str) -> tuple[uuid.UUID, uuid.UUID, 
 
 _NOW = {"pc1": "203.0.113.77", "pc3": "203.0.113.3", "pc4": "203.0.113.4"}
 
+_REPORTS_TABLE = (
+    "CREATE TABLE dns_ingest_snapshot (server_id uuid REFERENCES dns_server (id) ON DELETE"
+    " CASCADE, zone_id uuid REFERENCES dns_zone (id) ON DELETE CASCADE, record_keys jsonb"
+    " NOT NULL DEFAULT '[]', reported_at timestamptz NOT NULL DEFAULT now(),"
+    " PRIMARY KEY (server_id, zone_id))"
+)
+
 
 @pytest.mark.parametrize("sections", [(), ("dns",), ("nmap_history",)], ids=["all", "dns", "other"])
 @pytest.mark.parametrize("driver", ["bind9", "powerdns"])
@@ -74,10 +90,15 @@ async def test_what_the_clients_wrote_since_the_backup_stays(
 ) -> None:
     """One has another address since, one took its name away, one is new."""
     group, zone, (agent,) = await _registered(site, driver)
+    heard = await site.db.scalar(select(func.max(DNSIngestSnapshot.reported_at)))
     dump = await site.backup()
     await site.add(group, zone, "new", "192.0.2.3")
     await agent.sync()
     await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
+    # The database's clock is a few seconds behind the api's, and tells of a new record.
+    new = update(DNSRecord).where(DNSRecord.value.in_((_NOW["pc1"], _NOW["pc4"])))
+    await site.execute(new.values(created_at=heard - timedelta(seconds=5)))
+    await site.audit("denied")
 
     outcome = await site.restore(dump, sections=sections)
 
@@ -91,23 +112,31 @@ async def test_what_the_clients_wrote_since_the_backup_stays(
     assert await _stored(site, zone) == now
 
 
-async def test_so_it_does_through_a_second_restore(site: Site) -> None:
-    """Before any server has reported the zone again."""
-    _group, zone, (agent,) = await _registered(site, "bind9")
+@pytest.mark.parametrize("reported", [False, True], ids=["at-once", "later"])
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_the_same_backup_restored_twice(site: Site, driver: str, reported: bool) -> None:
+    """What the clients wrote stays, also in between. The name that one took away does not come
+    back with the first restore. With the second it does: the server was sent a backup since,
+    so what it does not have does not say who took it away."""
+    _group, zone, (agent,) = await _registered(site, driver)
     dump = await site.backup()
     await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
-    for _ in range(2):
-        await site.restore(dump)
-    stored = await _stored(site, zone)
-    assert {n: a for (n, _t), a in stored.items()} == {
-        "www": "192.0.2.1",
-        **{f"{n}*": a for n, a in _NOW.items()},
-    }
+    now = {"www": "192.0.2.1", **_NOW}
+
+    await site.restore(dump)
+    if reported:
+        assert await _settled(site, zone, agent) == now
+        await agent.clients_write(ZONE, pc5="203.0.113.5")
+        now["pc5"] = "203.0.113.5"
+    await site.restore(dump)
+
+    assert await _settled(site, zone, agent) == {**now, "pc2": "203.0.113.2"}
 
 
 async def test_a_backup_that_heard_the_clients_later_brings_its_own(site: Site) -> None:
     """On a new installation the wrong backup, an older one, was restored first."""
     group, zone, (agent,) = await _registered(site, "powerdns")
+    await site.a_week_passes()
     older = await site.backup()
     await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
     newer = await site.backup()
@@ -211,44 +240,248 @@ async def test_a_name_of_ours_stays_ours(site: Site, ours: tuple[str, str]) -> N
     assert set(agent.zones[ZONE]) == {("printer", rtype)}
 
 
-@pytest.mark.parametrize("case", ["made-again", "in-another-group"])
-async def test_a_zone_that_was_made_again_or_moved_since_the_backup(site: Site, case: str) -> None:
-    """Its clients went on writing to it, under another id or on other servers."""
+async def test_a_zone_that_was_moved_since_the_backup(site: Site) -> None:
+    """Its clients went on writing to it, on other servers: what they wrote stays. None of
+    these had reported to the backup, so the name that is not there any more is back."""
     other, (there,) = await site.group("bind9")
-    group, zone, (agent,) = await _registered(site, "bind9")
+    _group, zone, _agents = await _registered(site, "bind9")
     dump = await site.backup()
-    if case == "made-again":
-        resp = await site.client.delete(
-            f"/api/v1/dns/groups/{group}/zones/{zone}?permanent=true", headers=site.headers
-        )
-        assert resp.status_code in (200, 204), resp.text
-        await site.dynamic_zone(group, ZONE)
-        there = agent
-    else:
-        await site.execute(update(DNSZone).where(DNSZone.id == zone).values(group_id=other))
+    await site.execute(update(DNSZone).where(DNSZone.id == zone).values(group_id=other))
     await there.sync()
     await there.clients_write(ZONE, pc2=None, **_NOW)
 
     await site.restore(dump)
 
     stored = await _stored(site, zone)
-    assert {n.rstrip("*"): a for (n, _t), a in stored.items()} == {"www": "192.0.2.1", **_NOW}
+    assert {n.rstrip("*"): a for (n, _t), a in stored.items()} == {
+        "www": "192.0.2.1",
+        "pc2": "203.0.113.2",
+        **_NOW,
+    }
 
 
-async def test_a_zone_in_the_trash_comes_back_with_its_clients_records(site: Site) -> None:
-    """Nobody has written to it since."""
-    group, zone, _agents = await _registered(site, "bind9")
-    before = await _stored(site, zone)
+async def _settled(site: Site, zone: uuid.UUID, *agents: Agent) -> dict[str, str]:
+    """What the zone has when its servers have asked and reported twice: the same in
+    SpatiumDDI and on each of them."""
+    for _ in range(2):
+        for agent in agents:
+            await agent.sync()
+            await agent.read_back(ZONE)
+    stored = {name.rstrip("*"): value for (name, _), value in (await _stored(site, zone)).items()}
+    assert all(agent.a_records(ZONE) == stored for agent in agents)
+    return stored
+
+
+@pytest.mark.parametrize("again", [True, False], ids=["made-again", "gone"])
+@pytest.mark.parametrize("trash", [True, False], ids=["in-the-trash", "for-good"])
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_a_zone_that_was_deleted_by_mistake(
+    site: Site, driver: str, trash: bool, again: bool
+) -> None:
+    """Its clients' names went with it, and none of them took its name away. When it is made
+    again, one registers another address before anybody thinks of the backup, and a new one
+    comes. The others have not had to yet."""
+    group, zone, (agent,) = await _registered(site, driver)
+    before = await _settled(site, zone, agent)
+    last_report = select(DNSIngestSnapshot.reported_at)
+    heard = await site.db.scalar(last_report)
     dump = await site.backup()
     resp = await site.client.delete(
-        f"/api/v1/dns/groups/{group}/zones/{zone}", headers=site.headers
+        f"/api/v1/dns/groups/{group}/zones/{zone}" + "?permanent=true" * (not trash),
+        headers=site.headers,
     )
     assert resp.status_code in (200, 204), resp.text
-    assert await _stored(site, zone) == {}
+    await agent.sync()
+    since = {}
+    if again:
+        await site.dynamic_zone(group, ZONE)
+        await agent.sync()
+        since = {"pc1": _NOW["pc1"], "pc4": _NOW["pc4"]}
+        assert (await agent.clients_write(ZONE, **since))["added"] == 2
 
     await site.restore(dump)
 
-    assert await _stored(site, zone) == before
+    # The records are the backup's, and so is what the server had reported.
+    assert await site.db.scalar(last_report) == heard
+    assert await _settled(site, zone, agent) == {**before, **since}
+
+
+async def _a_new_installation(site: Site) -> None:
+    await site.execute(text("DROP SCHEMA public CASCADE"))
+    await site.execute(text("CREATE SCHEMA public"))
+
+
+@pytest.mark.parametrize("old_release", [False, True], ids=["", "old-release"])
+@pytest.mark.parametrize("name", ["the-same-name", "another-name"])
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_a_backup_is_tried_on_a_new_installation_before_the_real_one(
+    site: Site, driver: str, name: str, old_release: bool
+) -> None:
+    """Last week's backup, and its DNS server has served that zone since. On the day of the
+    move the fresh one is restored. Its reports are the later ones, but of another machine."""
+    group, zone, (old,) = await _registered(site, driver)
+    await site.execute(update(DNSServer).values(last_seen_at=func.now()))
+    await site.a_week_passes()
+
+    async def upgrade() -> None:
+        if old_release:
+            await site.execute(text(_REPORTS_TABLE))
+
+    async def backup() -> bytes:
+        if old_release:
+            await site.execute(text("DROP TABLE dns_ingest_snapshot"))
+        dump = await site.backup()
+        await upgrade()
+        return dump
+
+    last_week = await backup()
+    await old.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
+    await site.execute(update(DNSServer).values(last_seen_at=func.now()))
+    fresh = await backup()
+    servers = select(DNSServerGroup.name, DNSServer.name).join(DNSServer)
+    group_name, server_name = (await site.db.execute(servers)).one()
+    if name == "another-name":
+        server_name = "ns-new"
+
+    await _a_new_installation(site)
+    await site.restore(last_week, upgrade=upgrade)
+    there = site.machine(driver)
+    await there.register(group_name, server_name)
+    assert "pc2" in await _settled(site, zone, there)
+    if name == "the-same-name":
+        # A client that tried the new server, before the fresh backup was made.
+        await there.clients_write(ZONE, pc7="203.0.113.7")
+        then = func.now() - timedelta(days=1)
+        await site.execute(update(DNSRecord).values(created_at=then).where(DNSRecord.name == "pc7"))
+    await site.restore(fresh, upgrade=upgrade)
+
+    now = {"www": "192.0.2.1", **_NOW}
+    assert {n.rstrip("*"): a for (n, _), a in (await _stored(site, zone)).items()} == now
+    await there.register(group_name, server_name)
+    settled = await _settled(site, zone, there)
+    if (driver, name) == ("powerdns", "another-name"):
+        # The restore took its server away, so none could be told to drop the name, and
+        # PowerDNS's agent keeps what it was not sent.
+        assert settled.pop("pc2") == "203.0.113.2"
+    assert settled == now
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_only_the_servers_identity_tells_of_a_trial(site: Site, driver: str) -> None:
+    """The trial was before the fresh backup was made, which has every name of it. A second
+    server has been off since before both backups. It has not reported later, and says
+    nothing about the names that are new since."""
+    _group, zone, (old, _off) = await _registered(site, driver, driver)
+    await site.a_week_passes()
+    last_week = await site.backup()
+    await old.clients_write(ZONE, pc4=_NOW["pc4"])
+    now = await _settled(site, zone, old)
+    fresh = await site.backup()
+    servers = select(DNSServerGroup.name, DNSServer.name).join(DNSServer)
+    place = (await site.db.execute(servers.where(DNSServer.id == old.server_id))).one()
+
+    await _a_new_installation(site)
+    await site.restore(last_week, ago=timedelta(days=1))
+    there = site.machine(driver)
+    await there.register(*place)
+    assert "pc4" not in await _settled(site, zone, there)
+    await site.restore(fresh)
+    await there.register(*place)
+
+    assert await _settled(site, zone, there) == now
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_an_older_backup_was_restored_first(site: Site, driver: str) -> None:
+    """By mistake, on the same installation. What the clients wrote since is still there. A
+    name that one took away after the right backup is back."""
+    _group, zone, (agent,) = await _registered(site, driver)
+    await site.a_week_passes()
+    older = await site.backup()
+    await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
+    newer = await site.backup()
+    await agent.clients_write(ZONE, pc1="203.0.113.88", pc3=None, pc5="203.0.113.5")
+    now = {
+        "www": "192.0.2.1",
+        "pc1": "203.0.113.88",
+        "pc4": "203.0.113.4",
+        "pc5": "203.0.113.5",
+    }
+
+    await site.restore(older)
+    assert await _settled(site, zone, agent) == now
+    await site.restore(newer)
+    assert await _settled(site, zone, agent) == {**now, "pc3": "203.0.113.3"}
+
+
+@pytest.mark.parametrize("since", ["changes", "only-new-names"])
+@pytest.mark.parametrize("how", ["another-database", "a-copy-of-the-disk"])
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_the_servers_were_sent_an_older_state_in_between(
+    site: Site, driver: str, how: str, since: str
+) -> None:
+    """The database was lost, the DNS server was not, and an older backup was restored first.
+    Or the whole machine was put back to last week's copy of its disk, and no restore says
+    so. The server's later report is of what it had then, and not what the clients want."""
+    _group, zone, (agent,) = await _registered(site, driver)
+    await site.a_week_passes()
+    older = await site.backup()
+    then = {n: dict(getattr(agent, n)) for n in ("zones", "serials", "files", "owned")}
+    then["zones"] = {ZONE: dict(agent.zones[ZONE])}
+    changes: dict[str, str | None] = {"pc4": _NOW["pc4"]}
+    if since == "changes":
+        changes |= {"pc1": _NOW["pc1"], "pc2": None}
+    await agent.clients_write(ZONE, **changes)
+    await agent.restart()  # BIND9's agent has all names in its list then
+    now = await _settled(site, zone, agent)
+    newer = await site.backup()
+
+    await _a_new_installation(site)
+    if how == "another-database":
+        await site.restore(older)
+    else:
+        with site.monkeypatch.context() as patched:
+            patched.setattr(restore, "_settle", lambda _tables=None: "")
+            await site.restore(older, put_back=True)
+        for name, value in then.items():
+            setattr(agent, name, value)
+        agent.tag, agent.etag = None, None
+    assert (await _settled(site, zone, agent))["pc1"] == "203.0.113.1"
+    await site.restore(newer)
+
+    assert await _settled(site, zone, agent) == now
+
+
+async def test_a_name_with_several_addresses(site: Site) -> None:
+    """As domain controllers register them: each of them its own, under one name."""
+    _group, zone, (agent,) = await _registered(site, "bind9")
+
+    async def values() -> set[str]:
+        rows = await site.db.scalars(select(DNSRecord.value).where(DNSRecord.name == "gc"))
+        found = set(rows.all())
+        await site.db.commit()
+        return found
+
+    dcs = [("gc", f"203.0.113.{n}") for n in (10, 11, 12)]
+    await agent.ingest(ZONE, *dcs[:2])
+    await site.a_week_passes()
+    older = await site.backup()
+    await agent.ingest(ZONE, *dcs[1:])
+    newer = await site.backup()
+
+    await site.restore(older)
+    assert await values() == {"203.0.113.11", "203.0.113.12"}, "the first is gone since"
+
+    await _a_new_installation(site)
+    for dump in (older, newer):
+        await site.restore(dump)
+        there = site.machine("bind9")
+        names = select(DNSServerGroup.name, DNSServer.name).join(DNSServer)
+        await there.register(*(await site.db.execute(names)).one())
+        await there.sync()
+        rows = {(n, a) for (n, t), vs in there.zones[ZONE].items() for a in vs if n == "gc"}
+        await there.ingest(ZONE, *rows)
+    assert await values() == {"203.0.113.11", "203.0.113.12"}
 
 
 @pytest.mark.parametrize("away", [1, 0], ids=["the-other", "the-one-it-wrote-to"])
@@ -348,25 +581,131 @@ async def test_names_taken_away_do_not_read_all_addresses_each(site: Site) -> No
 
 async def test_an_archive_from_before_the_servers_reports_were_kept(site: Site) -> None:
     _group, zone, (agent,) = await _registered(site, "powerdns")
-    create = (
-        "CREATE TABLE dns_ingest_snapshot (server_id uuid REFERENCES dns_server (id) ON DELETE"
-        " CASCADE, zone_id uuid REFERENCES dns_zone (id) ON DELETE CASCADE, record_keys jsonb"
-        " NOT NULL DEFAULT '[]', reported_at timestamptz NOT NULL DEFAULT now(),"
-        " PRIMARY KEY (server_id, zone_id))"
-    )
     await site.execute(text("DROP TABLE dns_ingest_snapshot"))
     dump = await site.backup()
-    await site.execute(text(create))
+    await site.execute(text(_REPORTS_TABLE))
     await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
 
     async def upgrade() -> None:
-        await site.execute(text(create))
+        await site.execute(text(_REPORTS_TABLE))
 
     outcome = await site.restore(dump, upgrade=upgrade)
 
     assert outcome.warnings == []
+    # What was written since stays. What was taken away is back.
+    assert await _settled(site, zone, agent) == {
+        "www": "192.0.2.1",
+        "pc2": "203.0.113.2",
+        **_NOW,
+    }
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_client_updates_that_were_turned_on_just_before_the_backup(
+    site: Site, driver: str
+) -> None:
+    """No server had reported the zone by then. Its clients registered later, and none of
+    their names is deleted anywhere."""
+    group, (agent,) = await site.group(driver)
+    zone = await site.dynamic_zone(group, ZONE)
+    await site.add(group, zone, "www", "192.0.2.1")
+    await agent.sync()
+    await site.execute(update(DNSServer).values(last_seen_at=func.now()))
+    dump = await site.backup()
+    await agent.clients_write(ZONE, **_NOW)
+
+    await site.restore(dump)
+
+    assert await _waiting(site) == []
+    assert await _settled(site, zone, agent) == {"www": "192.0.2.1", **_NOW}
+
+
+@pytest.mark.parametrize("identity", [None, ""], ids=["none", "empty"])
+async def test_servers_without_an_identity_are_not_the_same_one(
+    site: Site, identity: str | None
+) -> None:
+    """So the backup's records stand, with what was written since."""
+    _group, zone, (agent,) = await _registered(site, "bind9")
+    await site.execute(update(DNSServer).values(agent_fingerprint=identity))
+    dump = await site.backup()
+    await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
+
+    await site.restore(dump)
+
+    assert await _settled(site, zone, agent) == {
+        "www": "192.0.2.1",
+        "pc2": "203.0.113.2",
+        **_NOW,
+    }
+
+
+async def _another_machine(site: Site) -> None:
+    """In the place of the one that reported to the backup."""
+    await site.execute(update(DNSServer).values(agent_fingerprint="ab" * 32))
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_a_client_that_has_one_more_address_keeps_both(site: Site, driver: str) -> None:
+    """Where the backup's records stand, too: it is one name."""
+    _group, zone, (agent,) = await _registered(site, driver)
+    dump = await site.backup()
+    await _another_machine(site)
+    agent.zones[ZONE][("pc1", "A")] = {"203.0.113.1", "203.0.113.77"}
+    both = {"203.0.113.1", "203.0.113.77"}
+    report = [("pc1", a) for a in both] + [("pc2", "203.0.113.2"), ("pc3", "203.0.113.3")]
+    assert (await agent.ingest(ZONE, *report))["added"] == 1
+
+    await site.restore(dump)
+
+    rows = await site.db.scalars(select(DNSRecord.value).where(DNSRecord.name == "pc1"))
+    assert set(rows.all()) == both
+    await site.db.commit()
+    await agent.sync()
+    assert agent.zones[ZONE][("pc1", "A")] == both
+
+
+async def test_a_client_whose_name_is_an_alias_since(site: Site) -> None:
+    """Nothing can stand beside an alias, so the address in the backup makes room for it."""
+    _group, zone, (agent,) = await _registered(site, "powerdns")
+    dump = await site.backup()
+    await _another_machine(site)
+    alias = update(DNSRecord).where(DNSRecord.name == "pc1")
+    await site.execute(alias.values(record_type="CNAME", value=f"www.{ZONE}", id=uuid.uuid4()))
+    await site.execute(alias.values(created_at=func.now()))
+
+    await site.restore(dump)
+
     stored = await _stored(site, zone)
-    assert {n.rstrip("*"): a for (n, _t), a in stored.items()} == {"www": "192.0.2.1", **_NOW}
+    assert {key: value for key, value in stored.items() if key[0] == "pc1*"} == {
+        ("pc1*", "CNAME"): f"www.{ZONE}"
+    }
+
+
+@pytest.mark.parametrize("driver", ["bind9", "powerdns"])
+async def test_a_client_that_registers_again_before_its_server_hears_of_the_restore(
+    site: Site, driver: str
+) -> None:
+    """Its old name is not in the backup, and the server is told to drop both its addresses.
+    It is away then, and the client registers again, with another one."""
+    _group, zone, (agent,) = await _registered(site, driver)
+    agent.zones[ZONE][("pc7", "A")] = {"203.0.113.7", "203.0.113.8"}
+    assert (await agent.read_back(ZONE))["added"] == 2
+    await site.a_week_passes()
+    lost = await site.backup()
+    await agent.clients_write(ZONE, pc7=None)
+    dump = await site.backup()
+    await _a_new_installation(site)
+    await site.restore(lost)
+    await agent.sync()
+    await agent.read_back(ZONE)
+    if driver == "bind9":  # as if a client had written the name after the last full write
+        agent.owned[ZONE].discard(("pc7", "A"))
+
+    await site.restore(dump)
+    assert await _waiting(site) == ["delete", "delete"]
+    agent.zones[ZONE][("pc7", "A")] |= {"203.0.113.222"}
+
+    assert (await _settled(site, zone, agent))["pc7"] == "203.0.113.222"
 
 
 async def test_an_archive_from_before_zones_took_client_updates(site: Site) -> None:
