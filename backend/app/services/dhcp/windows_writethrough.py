@@ -709,6 +709,47 @@ def _split_exclusions(
     return sorted(within), sorted(outside)
 
 
+def _lies_outside(first: str, last: str, start: str, end: str) -> bool:
+    """No address of ``first``-``last`` is in ``start``-``end``."""
+    ip = ipaddress.ip_address
+    return ip(last) < ip(start) or ip(first) > ip(end)
+
+
+def _not_taken(
+    server: DHCPServer,
+    scope: DHCPScope,
+    first: str,
+    last: str,
+    start: str,
+    end: str,
+    exc: Exception,
+    warnings: list[str] | None,
+) -> None:
+    """A server that did not take an exclusion outside the scope's range: said
+    to the caller, and not a failure of the save (#7442)."""
+    logger.warning(
+        "windows_dhcp_exclusion_outside_range_refused",
+        scope=str(scope.id),
+        server=str(server.id),
+        range=f"{first}-{last}",
+        error=str(exc),
+    )
+    if warnings is None:
+        return
+    said = f"{server.name} did not take the excluded range {first}-{last}. "
+    if _lies_outside(first, last, start, end):
+        said += (
+            f"It lies outside the range the scope hands out ({start}-{end}), so none of "
+            f"these addresses is handed out there anyway. The range is kept here."
+        )
+    else:
+        said += (
+            f"Part of it lies inside the range the scope hands out ({start}-{end}), and "
+            f"those addresses can be handed out."
+        )
+    warnings.append(said)
+
+
 async def _scope_reservations(
     db: AsyncSession, scope: DHCPScope, scope_id: str
 ) -> list[ReservationItem]:
@@ -754,6 +795,7 @@ async def push_scope_upsert(
     exclude_pool_ids: set[uuid.UUID] | None = None,
     drop_exclusions: Sequence[tuple[str, str]] = (),
     with_children: bool = True,
+    warnings: list[str] | None = None,
 ) -> None:
     """Push a scope create/update to the agentless members of the scope's group.
 
@@ -777,6 +819,8 @@ async def push_scope_upsert(
     there. ``with_children=False`` is for the Trash restore, which sends them
     one by one and keeps what it can. ``exclude_pool_ids`` are pools being
     deleted; ``drop_exclusions`` are ranges that stopped being excluded.
+    ``warnings`` collects what a server did not take and the save went on
+    without (#7442).
     """
     # Cloud/REST members first — independent of, and not gated by, the Windows
     # early-return below (a cloud-only group has no Windows members).
@@ -866,13 +910,7 @@ async def push_scope_upsert(
                         server, scope_id=scope_id, start_ip=first, end_ip=last
                     )
                 except Exception as exc:  # noqa: BLE001 — it changes nothing there
-                    logger.warning(
-                        "windows_dhcp_exclusion_outside_range_refused",
-                        scope=str(scope.id),
-                        server=str(server.id),
-                        range=f"{first}-{last}",
-                        error=str(exc),
-                    )
+                    _not_taken(server, scope, first, last, start, end, exc, warnings)
         if items:
             await _send_reservations(server, items)
         if held:
@@ -1159,6 +1197,7 @@ async def push_pool_change(
     prev_start: str | None = None,
     prev_end: str | None = None,
     prev_type: str | None = None,
+    warnings: list[str] | None = None,
 ) -> None:
     """Push a pool create/update/delete to the Windows members that hold the scope.
 
@@ -1167,6 +1206,8 @@ async def push_pool_change(
       remove_exclusion.
     * a change of type, or any pool of a scope with no dynamic pool → the
       scope is pushed, which sets the range and the exclusions (#7385).
+    * an exclusion outside the scope's range that a server does not take stays
+      a pool here and is named in ``warnings`` (#7442).
     * ``reserved`` pool → Windows has no direct equivalent. Refuse.
     """
     scope = await db.get(DHCPScope, pool.scope_id)
@@ -1207,14 +1248,15 @@ async def push_pool_change(
     # re-push the scope (member planning, #1110, happens inside).
     gone = {pool.id} if action == "delete" else None
     retyped = action == "update" and prev_type is not None and prev_type != pool.pool_type
-    has_range = any(p.pool_type == "dynamic" for p in await _scope_pools(db, scope, gone))
-    if pool.pool_type == "dynamic" or retyped or not has_range:
+    ranged = [p for p in await _scope_pools(db, scope, gone) if p.pool_type == "dynamic"]
+    if pool.pool_type == "dynamic" or retyped or not ranged:
         was_excluded = retyped and prev_type == "excluded" and prev_start and prev_end
         await push_scope_upsert(
             db,
             scope,
             exclude_pool_ids=gone,
             drop_exclusions=[(str(prev_start), str(prev_end))] if was_excluded else [],
+            warnings=warnings,
         )
         return
 
@@ -1291,12 +1333,24 @@ async def push_pool_change(
                 start_ip=prev_start,
                 end_ip=prev_end,
             )
-        applied: bool | None = await driver.apply_exclusion(  # type: ignore[attr-defined]
-            server,
-            scope_id=scope_id,
-            start_ip=str(pool.start_ip),
-            end_ip=str(pool.end_ip),
-        )
+        first, last = str(pool.start_ip), str(pool.end_ip)
+        try:
+            applied: bool | None = await driver.apply_exclusion(  # type: ignore[attr-defined]
+                server, scope_id=scope_id, start_ip=first, end_ip=last
+            )
+        except Exception as exc:
+            start, end = str(ranged[0].start_ip), str(ranged[0].end_ip)
+            if len(ranged) != 1 or not _lies_outside(first, last, start, end):
+                raise
+            # A server that cannot be read now did not refuse the range: it is
+            # down, and the save fails as any other write would.
+            try:
+                state = await _read(server)
+            except Exception:  # noqa: BLE001 — the write's error is the one to show
+                raise exc from None
+            if not (isinstance(state, dict) and [first, last] in state.get("have", [])):
+                _not_taken(server, scope, first, last, start, end, exc, warnings)
+            return True
         return applied
 
     await _apply_to_members(

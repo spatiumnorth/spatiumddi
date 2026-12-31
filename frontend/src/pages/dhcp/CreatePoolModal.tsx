@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dhcpApi, type DHCPPool, type DHCPScope } from "@/lib/api";
 import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 
 type CreatePoolModalProps = {
   pool?: DHCPPool;
@@ -72,6 +73,8 @@ function PoolModalForm({
   const [existingWarning, setExistingWarning] = useState<
     { address: string; status: string; hostname: string }[] | null
   >(null);
+  // #7442 — what the save says a Windows server did not take.
+  const [notes, setNotes] = useState<string[]>([]);
 
   const { data: classes = [] } = useQuery({
     queryKey: ["dhcp-client-classes", scope.group_id],
@@ -143,14 +146,21 @@ function PoolModalForm({
     onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
       const existing = result.existing_ips_in_range;
+      const said = result.warnings ?? [];
+      setNotes(said);
       if (existing && existing.length > 0) {
         setExistingWarning(existing);
-      } else {
+      } else if (said.length === 0) {
         onClose();
       }
     },
     onError: (e) => setError(errMsg(e, "Failed to save pool")),
   });
+
+  if (notes.length > 0 && !existingWarning)
+    return (
+      <SavedNoticeModal title="Pool saved" notes={notes} onClose={onClose} />
+    );
 
   return (
     <Modal title={editing ? "Edit Pool" : "New Pool"} onClose={onClose} wide>
@@ -289,6 +299,11 @@ function PoolModalForm({
               existing IP
               {existingWarning.length !== 1 ? "s" : ""} in this range:
             </p>
+            {notes.map((note) => (
+              <p key={note} className="text-xs break-words">
+                {note}
+              </p>
+            ))}
             <ul className="text-xs space-y-0.5 max-h-32 overflow-y-auto">
               {existingWarning.map((ip) => (
                 <li key={ip.address} className="font-mono">

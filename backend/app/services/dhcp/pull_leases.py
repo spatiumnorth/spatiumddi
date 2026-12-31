@@ -1677,6 +1677,27 @@ async def _merge_pools(
             row.pool_type = pool_type
             result.pools_synced += 1
 
+    # #7442 — Windows takes an exclusion only inside the scope's range, so one
+    # that lies outside it cannot be on the server, and its absence there is
+    # no removal.
+    ranges = [
+        (ipaddress.ip_address(a), ipaddress.ip_address(b))
+        for a, b in (
+            (str(p["start_ip"]), str(p["end_ip"]))
+            for p in wire
+            if (p.get("pool_type") or "dynamic") == "dynamic"
+        )
+    ]
+
+    def _never_there(row: DHCPPool) -> bool:
+        first = ipaddress.ip_address(norm_ip(str(row.start_ip)))
+        last = ipaddress.ip_address(norm_ip(str(row.end_ip)))
+        return (
+            row.pool_type == "excluded"
+            and bool(ranges)
+            and all(last < start or first > end for start, end in ranges)
+        )
+
     stale = [
         row
         for key, row in by_range.items()
@@ -1685,7 +1706,9 @@ async def _merge_pools(
         # predates it) is absent from a wire that simply never saw it, and
         # deleting it would take IPAM's dynamic-range protection away for a poll
         # — the exact hole this function's docstring warns about.
-        if key not in seen and not (row.created_at is not None and row.created_at > snapshot_at)
+        if key not in seen
+        and not (row.created_at is not None and row.created_at > snapshot_at)
+        and not _never_there(row)
     ]
     if not stale:
         return

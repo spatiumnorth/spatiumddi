@@ -2642,6 +2642,8 @@ A scope that an earlier release wrote without a pool keeps handing out the whole
 
 **A server that does not have the scope** (a replaced server, one that joined the group later, or a scope deleted on Windows) gets it from the next save together with its exclusions and reservations, all or nothing, and it is switched on only once they are there (#7386).
 
+**An exclusion outside the scope's range (#7442).** Windows may refuse an excluded range that lies outside the range it hands out. The save goes through, says which server did not take it, and keeps the range in SpatiumDDI: none of those addresses is handed out there anyway. A sync keeps an excluded range that lies wholly outside the scope's range, as it cannot be on the server; one inside the range that was removed on Windows is removed here too.
+
 ### 15.5a When a write fails
 
 A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).

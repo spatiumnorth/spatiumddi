@@ -539,6 +539,8 @@ class ScopeResponse(BaseModel):
     # reset to "(none)" and a save silently detached the profile (#583).
     pxe_profile_id: uuid.UUID | None = None
     last_pushed_at: datetime | None
+    # #7442 — set by create / update: what a Windows server did not take.
+    warnings: list[str] = Field(default_factory=list)
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     modified_at: datetime
@@ -834,10 +836,12 @@ async def create_scope(
         ) from exc
     # Push to every Windows DHCP member of the group BEFORE commit so a
     # WinRM failure rolls the DB row back.
+    notes: list[str] = []
     await push_scope_upsert(
         db,
         scope,
         adopt_existing=adopt_existing,
+        warnings=notes,
         placement=_placement(body.windows_placement),
     )
     collect_wake(dhcp_group_channel(group_id))
@@ -852,7 +856,9 @@ async def create_scope(
     )
     await db.commit()
     await db.refresh(scope)
-    return _scope_to_response(scope)
+    resp = _scope_to_response(scope)
+    resp.warnings = notes
+    return resp
 
 
 @router.get("/scopes/{scope_id}", response_model=ScopeResponse)
@@ -1061,10 +1067,12 @@ async def update_scope(
     for k, v in changes.items():
         setattr(scope, k, v)
     await db.flush()
+    notes: list[str] = []
     await push_scope_upsert(
         db,
         scope,
         adopt_existing=adopt_existing,
+        warnings=notes,
         placement=_placement(placement_in),
     )
     collect_wake(dhcp_group_channel(scope.group_id))
@@ -1084,7 +1092,9 @@ async def update_scope(
     )
     await db.commit()
     await db.refresh(scope)
-    return _scope_to_response(scope)
+    resp = _scope_to_response(scope)
+    resp.warnings = notes
+    return resp
 
 
 class ScopeDeletePreview(BaseModel):
