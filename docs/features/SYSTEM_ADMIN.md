@@ -85,7 +85,9 @@ control plane is doing without standing up a separate Prometheus
   Conformity page and **Currently failing** on the Dashboard list the
   same rows, the failures first (#6794); "Every evaluation" on the
   Conformity page lists the history, in which a failure stays after it
-  was put right.
+  was put right. A framework's pass rate is its passes out of what was
+  judged: pass, warn and fail. "Not applicable" is no part of it, and
+  where nothing was judged a dash stands in its place (#6796).
 - **Copilot Usage** — Operator Copilot token / cost observability.
 
 Backend at `app/api/v1/admin/postgres.py` (5 endpoints) +

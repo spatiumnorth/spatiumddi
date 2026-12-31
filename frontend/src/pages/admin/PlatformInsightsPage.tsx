@@ -1,4 +1,5 @@
 import { countNoun } from "@/lib/count-noun";
+import { passRate, passRateText } from "@/lib/conformity";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -1089,13 +1090,6 @@ function ConformityPanel() {
       ) : (
         <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-4">
           {summary.frameworks.map((fw) => {
-            const fwTotal =
-              fw.pass_count +
-              fw.warn_count +
-              fw.fail_count +
-              fw.not_applicable_count;
-            const passPct =
-              fwTotal > 0 ? Math.round((fw.pass_count / fwTotal) * 100) : 0;
             return (
               <div
                 key={fw.framework}
@@ -1107,7 +1101,7 @@ function ConformityPanel() {
                   {countNoun(fw.policies_total, "policy", "policies")} enabled
                 </p>
                 <p className="mt-1 text-lg font-bold tabular-nums">
-                  {passPct}%
+                  {passRateText(passRate(fw))}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   <span className="text-emerald-600 dark:text-emerald-400">

@@ -39,6 +39,7 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { exportErrorMessage, isRefused } from "@/lib/refusal";
 import { FormError } from "@/components/ui/form-error";
+import { passRate, passRateText } from "@/lib/conformity";
 
 /** The rows one list draws; a list that is cut there says so. */
 const RESULTS_SHOWN = 500;
@@ -601,15 +602,6 @@ function FrameworkCard({
   framework: import("@/lib/api").ConformityFrameworkRollup;
   onExport: () => void;
 }) {
-  const totalResults =
-    framework.pass_count +
-    framework.warn_count +
-    framework.fail_count +
-    framework.not_applicable_count;
-  const passPct =
-    totalResults > 0
-      ? Math.round((framework.pass_count / totalResults) * 100)
-      : 0;
   return (
     <div className="rounded-lg border bg-card p-3">
       <div className="flex items-start justify-between">
@@ -630,7 +622,9 @@ function FrameworkCard({
         </button>
       </div>
       <div className="mt-2 flex items-end gap-3">
-        <p className="text-xl font-bold tabular-nums">{passPct}%</p>
+        <p className="text-xl font-bold tabular-nums">
+          {passRateText(passRate(framework))}
+        </p>
         <div className="flex flex-1 gap-2 text-[11px] text-muted-foreground">
           <span className="text-emerald-600 dark:text-emerald-400">
             {framework.pass_count}p

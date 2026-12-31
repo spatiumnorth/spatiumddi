@@ -135,6 +135,7 @@ import {
 import { DHCPTrafficCard, DNSQueryRateCard } from "@/components/MetricsCharts";
 import { HA_V4_ONLY_NOTE } from "@/lib/dhcpHa";
 import { activityTone } from "@/lib/activity-tone";
+import { passRate, passRateText } from "@/lib/conformity";
 import {
   isPartialApply,
   PARTIAL_APPLY_EXPLAIN,
@@ -5111,16 +5112,11 @@ export function ConformityPanel() {
   const failing = failingQ.data?.items ?? [];
   const failingTotal = failingQ.data?.total ?? 0;
   const summary = summaryQ.data;
-  const totalEvaluated = summary
-    ? summary.overall_pass +
-      summary.overall_warn +
-      summary.overall_fail +
-      summary.overall_not_applicable
-    : 0;
-  const totalPassPct =
-    summary && totalEvaluated > 0
-      ? Math.round((summary.overall_pass / totalEvaluated) * 100)
-      : 0;
+  const overallRate = passRate({
+    pass_count: summary?.overall_pass ?? 0,
+    warn_count: summary?.overall_warn ?? 0,
+    fail_count: summary?.overall_fail ?? 0,
+  });
 
   return (
     <div className="space-y-5">
@@ -5131,7 +5127,7 @@ export function ConformityPanel() {
             Overall pass rate
           </p>
           <p className="mt-2 text-3xl font-bold tabular-nums">
-            {totalEvaluated > 0 ? `${totalPassPct}%` : "—"}
+            {passRateText(overallRate)}
           </p>
           <p className="text-[11px] text-muted-foreground">
             {summary?.overall_pass ?? 0} pass · {summary?.overall_fail ?? 0}{" "}
@@ -5228,13 +5224,7 @@ export function ConformityPanel() {
       {summary && summary.frameworks.length > 0 && (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {summary.frameworks.map((fw) => {
-            const fwTotal =
-              fw.pass_count +
-              fw.warn_count +
-              fw.fail_count +
-              fw.not_applicable_count;
-            const passPct =
-              fwTotal > 0 ? Math.round((fw.pass_count / fwTotal) * 100) : 0;
+            const rate = passRate(fw);
             return (
               <Link
                 key={fw.framework}
@@ -5249,14 +5239,16 @@ export function ConformityPanel() {
                 <p
                   className={cn(
                     "mt-2 text-xl font-bold tabular-nums",
-                    fw.fail_count > 0
-                      ? TONE_CLASS.bad.value
-                      : passPct >= 95
-                        ? TONE_CLASS.good.value
-                        : TONE_CLASS.warn.value,
+                    rate === null
+                      ? "text-muted-foreground"
+                      : fw.fail_count > 0
+                        ? TONE_CLASS.bad.value
+                        : rate >= 95
+                          ? TONE_CLASS.good.value
+                          : TONE_CLASS.warn.value,
                   )}
                 >
-                  {fwTotal === 0 ? "—" : `${passPct}%`}
+                  {passRateText(rate)}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   <span className="text-emerald-600 dark:text-emerald-400">
