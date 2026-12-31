@@ -379,8 +379,8 @@ _CLEAR_PUBLIC_SCHEMA_SQL = (
     # One NOTICE per cascaded constraint would otherwise bury the error, if any.
     "SET client_min_messages = warning;\n"
     + _LOCK_PUBLIC_TABLES_SQL
-    # #6256 — read the live cluster membership while it is still there.
-    + host_intents.CAPTURE_LIVE_MEMBERSHIP
+    # #6256, #6714 — read what the live install keeps while it is still there.
+    + host_intents.capture()
     + _DROP_PUBLIC_SCHEMA_SQL
 )
 
@@ -883,8 +883,8 @@ def _selective_prelude(tables: list[str]) -> str:
         "SET client_min_messages = warning;\n"
         + _LOCK_PUBLIC_TABLES_SQL
         + _REFUSE_A_WIDER_CASCADE_SQL.format(tables=array)
-        # #6256 — as in a full restore, read before the rows go.
-        + (host_intents.CAPTURE_LIVE_MEMBERSHIP if "appliance" in tables else "")
+        # As in a full restore, read before the rows go.
+        + host_intents.capture(tables)
         + f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE;\n"
         + _SET_ASIDE_FOREIGN_KEYS_SQL.format(tables=array)
         # An archive taken before a contract migration still names the

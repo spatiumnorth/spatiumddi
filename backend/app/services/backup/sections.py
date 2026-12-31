@@ -109,7 +109,9 @@ SECTIONS: tuple[Section, ...] = (
             "Platform-wide settings, branding assets, custom field "
             "definitions, IPAM templates, feature-module toggles, alert "
             "rules + events, conformity policies + results, platform-wide "
-            "tags, event subscriptions + outbox, InfluxDB export targets."
+            "tags, event subscriptions + outbox, InfluxDB export targets. "
+            "The appliances' SSH keys are among the settings: they are "
+            "replaced by the archive's, or kept when it holds none."
         ),
         tables=(
             "platform_settings",

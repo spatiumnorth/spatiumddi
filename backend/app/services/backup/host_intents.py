@@ -19,7 +19,7 @@ Control-plane cluster membership (#6256) is a fact about the nodes, not
 configuration, and the install being restored over knows it better than the
 archive: a replayed ``leaving`` row made a healthy member leave the cluster and
 wipe itself. So the replay reads the live appliance rows before it clears them
-(:data:`CAPTURE_LIVE_MEMBERSHIP`) and, still in its transaction:
+(:func:`capture`) and, still in its transaction:
 
 * a row the live install has too (same id) keeps the live membership columns, a
   pending change included: that change was under way before the restore;
@@ -31,14 +31,26 @@ wipe itself. So the replay reads the live appliance rows before it clears them
   compare with (a fresh or lost database) the role is kept here, so the control
   plane is never sized down on a guess; :mod:`.cluster_nodes` then compares it
   with the Nodes of the cluster restored onto (#6269).
+
+SSH keys (#6714) are in the settings and nowhere else once the installer's key
+has been imported (#5486), and an empty list tells every appliance that key
+management is off: the host then writes a note over ``authorized_keys``. So an
+archive that holds no key leaves this install's own in place. One that holds
+keys replaces them, like the rest of the settings: a key added after the backup
+goes, and one removed since comes back. The restore's result names the keys in
+each case, because whoever removed a stolen key has to hear that it is back.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Collection
+from typing import Any
 
 import structlog
+
+from app.services.appliance.ssh import key_fingerprint
 
 logger = structlog.get_logger(__name__)
 
@@ -130,7 +142,7 @@ _ARCHIVE_ONLY = {
 # raises ``client_min_messages`` above NOTICE.
 _MARKER = "spatium-host-intent"
 _REPORT_RE = re.compile(
-    _MARKER + r"-(dropped|run|failed|change|member|removed|unproven|seed|membership): (.*)"
+    _MARKER + r"-(dropped|run|failed|change|member|removed|unproven|seed|membership|ssh): (.*)"
 )
 
 _STOPPED_RUN = (
@@ -173,8 +185,7 @@ END
 $spatium$;
 """
 
-# Runs after the replay has locked the tables and before it clears them.
-CAPTURE_LIVE_MEMBERSHIP = f"""
+_CAPTURE_LIVE_MEMBERSHIP = f"""
 DO $spatium$
 BEGIN
     IF to_regclass('public.appliance') IS NOT NULL THEN
@@ -186,6 +197,33 @@ EXCEPTION WHEN OTHERS THEN
 END
 $spatium$;
 """
+
+_CAPTURE_LIVE_SSH_KEYS = """
+DO $spatium$
+BEGIN
+    IF to_regclass('public.platform_settings') IS NOT NULL THEN
+        CREATE TEMPORARY TABLE spatium_live_ssh_keys ON COMMIT DROP AS
+            SELECT to_jsonb(t) -> 'ssh_authorized_keys' AS j
+              FROM public.platform_settings t WHERE t.id = 1;
+    END IF;
+END
+$spatium$;
+"""
+
+
+def capture(tables: Collection[str] | None = None) -> str:
+    """SQL that reads what the live install keeps, for :func:`replay_postlude`.
+
+    Runs after the replay has locked the tables and before it clears them.
+    ``tables`` is what a selective restore reloads, None for a full one.
+    """
+    sql = ""
+    if tables is None or "appliance" in tables:
+        sql += _CAPTURE_LIVE_MEMBERSHIP
+    if tables is None or "platform_settings" in tables:
+        sql += _CAPTURE_LIVE_SSH_KEYS
+    return sql
+
 
 # As for the requests, the columns are those the restored table has.
 _SETTLE_MEMBERSHIP = """
@@ -335,6 +373,35 @@ $spatium$;
 """
 
 
+# Reports both lists, for :func:`ssh_key_warnings` to compare. A table too old
+# for the column fails the UPDATE; the variables outlive the failure.
+_KEEP_SSH_KEYS = """
+DO $spatium$
+DECLARE
+    live jsonb;
+    archived jsonb;
+    kept boolean := false;
+BEGIN
+    IF to_regclass('pg_temp.spatium_live_ssh_keys') IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT nullif(j, '[]') INTO live FROM pg_temp.spatium_live_ssh_keys;
+    SELECT nullif(to_jsonb(t) -> 'ssh_authorized_keys', '[]') INTO archived
+      FROM public.platform_settings t WHERE t.id = 1;
+    IF live IS NOT NULL AND archived IS NULL THEN
+        UPDATE public.platform_settings SET ssh_authorized_keys = live WHERE id = 1;
+        kept := FOUND;
+    END IF;
+    RAISE WARNING '{marker}-ssh: %',
+        jsonb_build_object('kept', kept, 'live', live, 'archive', archived);
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-ssh: %',
+        jsonb_build_object('kept', false, 'live', live, 'archive', archived);
+END
+$spatium$;
+"""
+
+
 def replay_postlude(tables: Collection[str] | None = None) -> str:
     """SQL for the end of a replay's transaction.
 
@@ -351,6 +418,8 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
         sql += _settle_membership_sql()
     if tables is None or "system_upgrade_run" in tables:
         sql += _STOP_RUNNING_UPGRADES.format(marker=_MARKER, reason=_STOPPED_RUN)
+    if tables is None or "platform_settings" in tables:
+        sql += _KEEP_SSH_KEYS.format(marker=_MARKER)
     return sql
 
 
@@ -367,6 +436,60 @@ def is_unchecked(warning: str) -> bool:
     """Whether :mod:`.cluster_nodes`, having compared the roles with the
     cluster's own nodes, has answered this one of :func:`restore_warnings`."""
     return warning.startswith(_UNCHECKED)
+
+
+def _ssh_keys(entries: Any) -> dict[str, str]:
+    """What to call each key of a stored list, by the key itself: a label or a
+    note is not the key."""
+    named: dict[str, str] = {}
+    for entry in entries if isinstance(entries, list) else []:
+        public_key = str(entry.get("public_key") or "") if isinstance(entry, dict) else ""
+        parts = public_key.split(None, 2)
+        if len(parts) < 2:
+            continue
+        name = entry.get("name") or "".join(parts[2:]) or key_fingerprint(public_key) or parts[0]
+        note = entry.get("comment")
+        named[parts[1]] = f"{name} ({note})" if note else str(name)
+    return named
+
+
+def _first_ten(names: list[str]) -> str:
+    more = f" (and {len(names) - 10} more)" if len(names) > 10 else ""
+    return ", ".join(names[:10]) + more
+
+
+def ssh_key_warnings(report: dict[str, Any]) -> list[str]:
+    """What the restore answer says about the SSH keys (#6714). Nothing when the
+    archive holds the ones this install has."""
+    live, archive = _ssh_keys(report["live"]), _ssh_keys(report["archive"])
+    if live and not archive:
+        names = _first_ten(list(live.values()))
+        if report["kept"]:
+            return [
+                "The archive holds no SSH keys, so this install's own were kept. They sign in on "
+                f"every appliance, as before the restore: {names}. Remove any that should not "
+                "under Fleet, SSH."
+            ]
+        return [
+            "The archive holds no SSH keys, and this install's own could not be kept: "
+            f"{names}. No SSH key signs in on the appliances now. Sign in with the password, and "
+            "add the keys again under Fleet, SSH."
+        ]
+    warnings: list[str] = []
+    back = [name for key, name in archive.items() if key not in live]
+    if back:
+        warnings.append(
+            "SSH keys that this install did not have came with the archive and sign in on every "
+            f"appliance now: {_first_ten(back)}. If one was removed because it was lost or "
+            "stolen, remove it again under Fleet, SSH."
+        )
+    gone = [name for key, name in live.items() if key not in archive]
+    if gone:
+        warnings.append(
+            "SSH keys of this install that the archive does not hold no longer sign in: "
+            f"{_first_ten(gone)}. Add any you still need under Fleet, SSH."
+        )
+    return warnings
 
 
 def restore_warnings(replay_stderr: str) -> list[str]:
@@ -445,4 +568,7 @@ def restore_warnings(replay_stderr: str) -> list[str]:
             "archive held: a node can leave or join the cluster. Check the control plane in "
             "Fleet now, and clear any promote, demote or replacement you do not want."
         )
+    if found.get("ssh"):
+        # The last one is ours: the archive's own SQL ran before the postlude.
+        warnings.extend(ssh_key_warnings(json.loads(found["ssh"][-1])))
     return warnings

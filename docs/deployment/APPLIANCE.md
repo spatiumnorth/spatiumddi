@@ -4677,6 +4677,20 @@ delete them there.
 Releases before this fix revoke the appliance about 30 seconds after the
 restore, and nothing in the console brings it back.
 
+**SSH keys after a restore (#6714).** The key given to the installer is
+imported into the settings (**Fleet → SSH**), so they come under the restore
+too. An archive that holds no SSH key leaves the keys of this install in
+place. An archive that holds keys brings its own: they sign in on every
+appliance, and a key of this install that the archive does not hold no
+longer does. The restore result names the keys that were kept, the ones
+that came with the archive, and the ones that no longer sign in. Read it
+when a key was lost or stolen: a backup made before you removed the key
+brings it back. On releases before this fix, restoring an archive without
+keys ends key sign-in on every appliance. Password sign-in still works
+there, and the host keeps the old file beside the new one, as
+`authorized_keys.pre-unmanage.bak`; add the keys again under **Fleet →
+SSH**.
+
 **Where SECRET_KEY lives (#1448).** From the release after 2026.10.02-1,
 firstboot keeps `SECRET_KEY` in `spatium-control-app-keys` in the
 `spatium` namespace, a Secret no Helm release owns, and points the
