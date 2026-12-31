@@ -28,13 +28,17 @@ and :func:`replay_postlude`:
   console does not call the zone in sync, and nothing it still serves from before is
   read back into the database.
 
-A server that is away at the time finds all of it at its next poll. Servers without an
-agent have no bundle, and their zones keep the serial they have: nothing would ever
-report a new one.
+A server that is away at the time finds all of it at its next poll.
 
-The rows are the archive's, in the archive's schema. An archive older than
-``zone_resync_seq`` is settled after the schema upgrade
-(:func:`settle_after_upgrade`).
+A server without an agent (a hosted provider, Windows DNS, Technitium's own API) is sent
+nothing. There is no write of a whole zone for it, and a restore must not delete at a
+provider what nobody asked it to delete there. A change that waited for it in the archive
+is dropped too, unless it still waits here: it may have been sent since, and the zone it
+deletes may have been made again. The zones keep the serial they have, as nothing would
+ever report a new one, and the restore's answer names the servers and says what to do.
+
+The rows are the archive's, in the archive's schema. :func:`after_upgrade` settles what
+an older one had no column for.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ from sqlalchemy.pool import NullPool
 
 from app.db import task_connect_args
 from app.drivers.dns import AGENTLESS_DRIVERS
+from app.services.dns.agentless_held import ZONE_DELETE
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.rrset import RRSET_OPS
 from app.services.dns.serial import SERIAL_MODULUS
@@ -127,6 +132,9 @@ BEGIN
            AND r.import_source IS DISTINCT FROM '{EXTERNAL_IMPORT_SOURCE}'
            AND NOT (r.name = '@' AND r.record_type = 'NS')
            AND z.group_id IN (SELECT group_id FROM public.dns_server WHERE driver = 'powerdns');
+    CREATE TEMPORARY TABLE spatium_live_dns_op ON COMMIT DROP AS
+        SELECT o.id FROM public.dns_record_op o JOIN public.dns_server s ON s.id = o.server_id
+         WHERE o.state IN ('pending', 'in_flight') AND NOT (s.{_HAS_AGENT});
 EXCEPTION WHEN OTHERS THEN
     RAISE WARNING '{_MARKER}-failed: %', SQLERRM;
 END
@@ -239,9 +247,11 @@ BEGIN
     IF to_regclass('public.dns_record_op') IS NULL THEN
         RETURN;
     END IF;
+    CREATE TEMPORARY TABLE IF NOT EXISTS spatium_live_dns_op (id uuid) ON COMMIT DROP;
     DELETE FROM public.dns_record_op o USING public.dns_server s
-     WHERE s.id = o.server_id AND s.{has_agent}
-       AND o.state IN ('pending', 'in_flight') AND o.op IN {dropped};
+     WHERE s.id = o.server_id AND o.state IN ('pending', 'in_flight') AND o.op IN {dropped}
+       AND (s.{has_agent}
+            OR NOT EXISTS (SELECT 1 FROM pg_temp.spatium_live_dns_op l WHERE l.id = o.id));
     IF to_regclass('pg_temp.spatium_live_dns_rrset') IS NULL THEN
         RETURN;
     END IF;
@@ -294,6 +304,36 @@ $spatium$;
 """
 
 
+# The scheduled sync copies both ways. Its last run in the archive is long past, so it
+# would start in the minute after the restore, before anyone can look at a server.
+_SETTLE_SYNC = """
+DO $spatium$
+BEGIN
+    IF to_regclass('public.platform_settings') IS NOT NULL THEN
+        UPDATE public.platform_settings SET dns_pull_from_server_last_run_at = now()
+         WHERE dns_pull_from_server_enabled;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING '{marker}-failed: %', SQLERRM;
+END
+$spatium$;
+"""
+
+_WITHOUT_AGENT = f"""
+SELECT s.name FROM public.dns_server s
+ WHERE NOT (s.{_HAS_AGENT})
+   AND EXISTS (SELECT 1 FROM public.dns_zone z
+                WHERE z.group_id = s.group_id AND z.zone_type = 'primary'
+                  AND z.deleted_at IS NULL)
+ ORDER BY s.name
+"""
+
+_SCHEDULED_SYNC = """
+SELECT dns_pull_from_server_interval_minutes FROM public.platform_settings
+ WHERE dns_pull_from_server_enabled
+"""
+
+
 def _fill(block: str) -> str:
     # ``replace``, not ``format``: the blocks have their own ``%`` and quoting.
     for name, value in {
@@ -304,7 +344,7 @@ def _fill(block: str) -> str:
         "today": _TODAY,
         "missed": str(_MISSED_CHANGES),
         "modulus": str(SERIAL_MODULUS),
-        "dropped": _sql_list({*RRSET_OPS, "dnssec_rollover"}),
+        "dropped": _sql_list({*RRSET_OPS, "dnssec_rollover", ZONE_DELETE}),
     }.items():
         block = block.replace("{" + name + "}", value)
     return block
@@ -326,31 +366,55 @@ def replay_postlude(tables: Collection[str] | None = None) -> str:
     """SQL for the end of a replay's transaction."""
     if not _reloads_what_is_served(tables):
         return ""
-    return _fill(_SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE + _SETTLE_REPORTS)
+    return _fill(_SETTLE_SERVERS + _SETTLE_SERIALS + _SETTLE_QUEUE + _SETTLE_REPORTS + _SETTLE_SYNC)
 
 
-async def settle_after_upgrade(db_url: str, tables: Collection[str] | None = None) -> list[str]:
-    """Settle the servers an older archive had no ``zone_resync_seq`` for.
+async def after_upgrade(db_url: str, tables: Collection[str] | None = None) -> list[str]:
+    """What is left once the schema is this build's. Returns what the restore's answer
+    has to say about it.
 
-    The column is there now, and 0 says that the replay did not set it. Does nothing
-    when the replay did. Returns the warning for the restore's answer, if any."""
+    An older archive had no ``zone_resync_seq``. The column is there now, and 0 says that
+    the replay did not set it."""
     if not _reloads_what_is_served(tables):
         return []
     unsettled = text(
         f"SELECT count(*) FROM public.dns_server WHERE {_HAS_AGENT} AND zone_resync_seq = 0"
     )
+    warnings = []
     engine = create_async_engine(db_url, poolclass=NullPool, connect_args=task_connect_args())
     try:
         async with engine.begin() as conn:
             if await conn.scalar(unsettled):
                 await conn.exec_driver_sql(_fill(_SETTLE_SERVERS))
                 if await conn.scalar(unsettled):
-                    return [_not_settled("a server still has no new number")]
+                    warnings.append(_not_settled("a server still has no new number"))
+        async with engine.connect() as conn:
+            without_agent = [str(n) for n in await conn.scalars(text(_WITHOUT_AGENT))]
+            if without_agent:
+                every = await conn.scalar(text(_SCHEDULED_SYNC))
+                warnings.append(_nothing_sent(without_agent, every))
     except Exception as exc:  # noqa: BLE001 — the data is in; say so
-        return [_not_settled(str(exc))]
+        warnings.append(_not_settled(str(exc)))
     finally:
         await engine.dispose()
-    return []
+    return warnings
+
+
+def _nothing_sent(servers: list[str], sync_every: int | None) -> str:
+    names = ", ".join(servers[:10]) + (f" and {len(servers) - 10} more" * (len(servers) > 10))
+    said = (
+        f"Nothing was sent to the DNS servers without an agent: {names}. They go on serving "
+        "the records from before the restore. Compare each of their zones on its Drift tab, "
+        'delete at the server what the zone should not have, and only then use "Sync with '
+        'server". It only adds, on both sides: what was added since the backup and is still '
+        "on the server comes back into SpatiumDDI."
+    )
+    if sync_every is not None:
+        said += (
+            f" The scheduled sync is on and does the same by itself, first in {sync_every} "
+            "minutes. Turn it off until you are done (Settings, Zone ↔ Server Reconciliation)."
+        )
+    return said
 
 
 def _not_settled(why: str) -> str:

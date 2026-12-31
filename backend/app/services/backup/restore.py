@@ -1682,9 +1682,9 @@ async def _apply_backup_restore_inner(
     except Exception as exc:  # noqa: BLE001
         logger.error("backup_restore_unmapped_columns_drop_failed", error=str(exc))
 
-    # #7319 — an archive older than the number that makes a DNS server write its
-    # zones again could not be given one by the replay.
-    dns_server_warnings = await dns_servers.settle_after_upgrade(db_url, restored_tables)
+    # #7319 — what the replay could not settle for the DNS servers in an older schema,
+    # and which of them a restore does not reach.
+    dns_server_warnings = await dns_servers.after_upgrade(db_url, restored_tables)
 
     # #6255 — an older archive stores "unsigned" for domains nothing had
     # looked up. Non-fatal; a put-back restores an older schema.
