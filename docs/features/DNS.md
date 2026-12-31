@@ -2277,7 +2277,9 @@ another `$ORIGIN`) is left out. The preview and the result list one line with
 the full count and the first 20 names; a BIND9 configuration import does the
 same in its warnings. So a file exported from `old.example.com` imports nothing
 into `new.example.com`, and with **Replace** would still delete what is there:
-move records between zones with the CSV / XLSX export, which holds relative names.
+move records between zones with the CSV / XLSX export, which holds relative names,
+and empty its `id` column first, or every row is refused as a record of the other
+zone.
 
 **TTLs on import are compared as effective TTLs (#1727).** A record with no
 TTL of its own inherits the zone default, and the export writes it without a

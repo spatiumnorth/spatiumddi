@@ -112,6 +112,12 @@ async def test_the_ds_set_stays_readable_after_an_unsign(
     assert after["dnssec_ds_records"] == []
     assert after["unsigned_ds_records"] == [DS]
 
+    # A second unsign has nothing to clear and must not hide the DS.
+    r = await client.post(f"{base}/dnssec/unsign", headers=headers)
+    assert r.status_code == 200, r.text
+    after = (await client.get(f"{base}/dnssec/info", headers=headers)).json()
+    assert after["unsigned_ds_records"] == [DS]
+
 
 @pytest.mark.asyncio
 async def test_the_copilot_preview_says_the_order_and_shows_the_ds(

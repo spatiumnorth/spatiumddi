@@ -46,7 +46,8 @@ import uuid
 from collections.abc import Iterable
 from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
@@ -296,8 +297,10 @@ UNSIGNED_DS_AUDIT_KEY = "dnssec_ds_records"
 async def unsigned_ds_records(db: AsyncSession, zone: DNSZone) -> list[str]:
     """The DS set the zone had when it was last unsigned; empty while signed.
 
-    Read from the newest audit row of an unsign, so the person can still find
-    the record to remove at the registrar after the act (#7391).
+    Read from the newest audit row of an unsign that held a DS, so the person
+    can still find the record to remove at the registrar after the act (#7391).
+    An unsign with nothing to clear (sent twice, or signed again and unsigned
+    before the agent reported a DS) does not hide the earlier set.
     """
     if zone.dnssec_enabled:
         return []
@@ -308,6 +311,7 @@ async def unsigned_ds_records(db: AsyncSession, zone: DNSZone) -> list[str]:
             AuditLog.resource_id == str(zone.id),
             AuditLog.action.in_(("dnssec_unsign", "update")),
             AuditLog.old_value.has_key(UNSIGNED_DS_AUDIT_KEY),
+            AuditLog.old_value[UNSIGNED_DS_AUDIT_KEY] != cast([], JSONB),
         )
         .order_by(AuditLog.timestamp.desc())
         .limit(1)

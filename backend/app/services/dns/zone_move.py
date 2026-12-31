@@ -89,6 +89,7 @@ from app.services.dns.server_move import (
 from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
 from app.services.dns.tsig import (
+    RESERVED_TSIG_PREFIX,
     ensure_group_tsig_key,
     group_key_material,
     group_key_names,
@@ -703,6 +704,28 @@ async def _zone_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
     return {normalize_tsig_name(n) for n in names}
 
 
+async def _acl_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
+    """Normalised names of the TSIG keys cited by the named ACLs the zone's
+    lists refer to, ACLs inside ACLs included."""
+    todo = _acl_references(zone)
+    if not todo:
+        return set()
+    acls = await _acl_definitions(db, zone.group_id)
+    seen: set[str] = set()
+    names: set[str] = set()
+    while todo:
+        acl = todo.pop()
+        if acl in seen:
+            continue
+        seen.add(acl)
+        for value, _ in acls.get(acl, []):
+            if key := key_reference(value):
+                names.add(normalize_tsig_name(key))
+            elif nested := is_name_reference(value):
+                todo.add(nested)
+    return names
+
+
 async def _source_key_rows(db: AsyncSession, group_id: uuid.UUID) -> dict[str, DNSTSIGKey]:
     rows = (
         await db.execute(
@@ -727,14 +750,18 @@ async def _compare_keys(
     A key of the same name is the same key only with the same secret and
     algorithm. Only an operator key that decrypts can be copied; the group's
     generated key (``spatium-``) belongs to its group.
+
+    A key cited only by a named ACL is compared but never offered for a copy:
+    the target's ACL of that name decides which keys it takes.
     """
     used = await _zone_key_names(db, zone)
-    if not used:
+    by_acl = await _acl_key_names(db, zone) - used
+    if not used and not by_acl:
         return
     source = await group_key_material(db, zone.group_id)
     target = await group_key_material(db, target_group.id)
     rows = await _source_key_rows(db, zone.group_id)
-    for name in sorted(used):
+    for name in sorted(used | by_acl):
         mine = source.get(name)
         # A source secret that does not decrypt is not rendered today either,
         # so the move takes nothing from its clients.
@@ -743,7 +770,7 @@ async def _compare_keys(
         if name in target:
             if not same_key_material(mine, target[name]):
                 plan.keys_differ.append(name)
-        elif name in rows:
+        elif name in rows and name in used:
             plan.keys_copyable.append(name)
     if copy_tsig_keys:
         plan.keys_to_copy = list(plan.keys_copyable)
@@ -1554,13 +1581,25 @@ async def commit_move(
             status_code=422,
         )
     if plan.key_names_lost:
+        own = [
+            n
+            for n in plan.key_names_lost
+            if normalize_tsig_name(n).startswith(RESERVED_TSIG_PREFIX)
+        ]
+        # The group's generated key can be neither copied nor made by hand.
+        own_text = (
+            f" {', '.join(own)} is this group's own generated key, which cannot be copied "
+            f"or created: take it out of the zone's lists first."
+            if own
+            else ""
+        )
         raise ZoneMoveError(
             f"The zone names TSIG key(s) the target group does not define "
             f"({', '.join(plan.key_names_lost)}). Moving it would leave an undefined symbol in "
             f"the target's named.conf, which BIND rejects whole — the entire target group "
             f"would stop converging, not just this zone. Copy the keys with this move "
             f"(copy_tsig_keys), or create keys with the same name, algorithm and secret in "
-            f"'{target_group.name}' first.",
+            f"'{target_group.name}' first.{own_text}",
             status_code=422,
         )
     if plan.name_collision:
