@@ -3702,7 +3702,9 @@ async def _evaluate_tls_cert_transition_rule(
             prior_value = None
 
         label = t.display_name or t.host
-        if prior_event is None:
+        # No prior value: never seen, or the target was pointed elsewhere
+        # since (``forget_endpoint``, #7023).
+        if prior_value is None:
             if current_value is None:
                 continue
             db.add(
