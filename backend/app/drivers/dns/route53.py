@@ -160,10 +160,12 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 resp = await asyncio.to_thread(client.list_resource_record_sets, **kwargs)
                 for rrset in resp.get("ResourceRecordSets", []):
                     records.extend(self._expand_rrset(rrset, apex))
-                if resp.get("IsTruncated"):
+                if resp.get("IsTruncated") is True:
                     next_name = resp.get("NextRecordName")
                     next_type = resp.get("NextRecordType")
-                    continue
+                    # With no start key the first page would be read for ever.
+                    if next_name or next_type:
+                        continue
                 break
         except CloudDNSError:
             raise
@@ -547,12 +549,18 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     )
                     return False
                 raise
+            # #7306 — whatever would stop the delete is looked for first, so
+            # a refused one removes nothing.
+            ours = self._refuse_unmanaged_delete(
+                name, await self._list_zone_records(server, creds, name), managed_records
+            )
+            await self._refuse_signed_delete(client, zone_id, name)
             # #1528 — Route 53 refuses to delete a populated zone
             # (HostedZoneNotEmpty); empty OUR records first. Records the
             # provider holds that SpatiumDDI never managed are left in
-            # place — if they keep the zone non-empty, the delete below
-            # fails honestly instead of wiping them.
+            # place.
             await self._empty_zone(client, zone_id, name, managed_records)
+            gone = f" {self.records_gone_note}" if ours else ""
             try:
                 await asyncio.to_thread(client.delete_hosted_zone, Id=zone_id)
             except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
@@ -561,16 +569,32 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 if _is_hosted_zone_not_empty(exc):
                     raise CloudDNSError(
                         f"route53 delete_hosted_zone failed for {name!r}: the zone "
-                        "still contains records SpatiumDDI does not manage, so it "
-                        "was left in place. Remove those records in the AWS console "
-                        "(or import the zone and delete them here), then retry."
+                        "still contains records, so it was left in place. Remove "
+                        f"them in the AWS console, then retry.{gone}"
                     ) from exc
                 raise CloudDNSError(
-                    f"route53 delete_hosted_zone failed for {name!r}: {exc}"
+                    f"route53 delete_hosted_zone failed for {name!r}: {exc}.{gone}"
                 ) from exc
             return True
 
         raise CloudDNSError(f"route53._apply_zone: unsupported op {op!r}")
+
+    async def _refuse_signed_delete(self, client: Any, zone_id: str, name: str) -> None:
+        """Route 53 does not delete a zone it is signing (#7306). A status that
+        cannot be read (no ``route53:GetDNSSEC``, a private zone) refuses
+        nothing: the delete itself then answers."""
+        try:
+            resp = await asyncio.to_thread(client.get_dnssec, HostedZoneId=zone_id)
+            signing = (resp.get("Status") or {}).get("ServeSignature") == "SIGNING"
+        except Exception as exc:  # noqa: BLE001 — advisory read only
+            logger.info("route53.apply_zone.delete_dnssec_unread", zone=name, error=str(exc))
+            return
+        if signing:
+            raise CloudDNSError(
+                f"route53: zone {name!r} has DNSSEC signing turned on, so it was left in "
+                "place. Turn signing off in the AWS console (remove the DS record at the "
+                "parent zone first), then retry."
+            )
 
     async def _empty_zone(
         self,
@@ -645,9 +669,10 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     ChangeBatch=change_batch,
                 )
             except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
+                gone = f". {self.records_gone_note}" if start else ""
                 raise CloudDNSError(
                     f"route53 change_resource_record_sets (zone empty) failed "
-                    f"for {apex!r}: {exc}"
+                    f"for {apex!r}: {exc}{gone}"
                 ) from exc
 
     def _scoped_empty_change(

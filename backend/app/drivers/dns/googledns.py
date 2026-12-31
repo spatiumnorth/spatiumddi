@@ -529,13 +529,16 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                         managed_zone=managed.name,
                     )
                     return False
-                self._refuse_unmanaged_delete(name, live, managed_records)
+            else:
+                live = await self._list_records_of(managed, name)
+            # #7306 — asked before anything is removed, so a refused delete
+            # leaves the zone as it was.
+            live = self._refuse_unmanaged_delete(name, live, managed_records)
 
             # #1528 — Cloud DNS refuses to delete a populated zone
             # (containerNotEmpty); empty OUR records first. Records the
             # provider holds that SpatiumDDI never managed are left in
-            # place — if they keep the zone non-empty, the delete below
-            # fails honestly instead of wiping them.
+            # place.
             await self._empty_zone(managed, name, managed_records)
             try:
                 await asyncio.to_thread(self._wrap_call, "delete_zone", managed.delete)
@@ -545,6 +548,8 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 # failure that happens to mention a 404.
                 if _cause_is(exc, "NotFound"):
                     return False
+                if live:
+                    raise CloudDNSError(f"{exc}. {self.records_gone_note}") from exc
                 raise
             return True
 
@@ -619,8 +624,13 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 changes.create()
                 return changes
 
-            committed = await asyncio.to_thread(self._wrap_call, "delete_zone_records", _commit)
-            await self._wait_for_change(committed)
+            try:
+                committed = await asyncio.to_thread(self._wrap_call, "delete_zone_records", _commit)
+                await self._wait_for_change(committed)
+            except CloudDNSError as exc:
+                if not start:
+                    raise
+                raise CloudDNSError(f"{exc}. {self.records_gone_note}") from exc
 
     # ── Managed-zone resolution ─────────────────────────────────────────
     async def _zones_named(self, client: Any, zone_name: str) -> list[Any]:

@@ -937,12 +937,13 @@ async def test_apply_zone_delete_empties_only_managed_records(
     }
     _patch_client(monkeypatch, driver, client)
 
-    zone = SimpleNamespace(name="doomed.example.")
     managed = [
         RecordData(name="www", record_type="A", value="10.0.0.1", ttl=300),
         RecordData(name="sub", record_type="NS", value="ns.other.example.", ttl=300),
     ]
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=managed)
+    # The emptying itself: the delete refuses up front when it sees a foreign
+    # record (#7306), and this still spares one added after that check.
+    await driver._empty_zone(client, "Z42", "doomed.example.", managed)
 
     # One batched change carrying exactly the two managed rrsets — the
     # foreign TXT rrset is absent, so it survives the emptying.
@@ -951,7 +952,6 @@ async def test_apply_zone_delete_empties_only_managed_records(
         {"Action": "DELETE", "ResourceRecordSet": www},
         {"Action": "DELETE", "ResourceRecordSet": sub_ns},
     ]
-    assert client.delete_hosted_zone.call_args.kwargs["Id"] == "Z42"
 
 
 @pytest.mark.asyncio
@@ -978,9 +978,10 @@ async def test_apply_zone_delete_mixed_rrset_keeps_foreign_value(
     }
     _patch_client(monkeypatch, driver, client)
 
-    zone = SimpleNamespace(name="doomed.example.")
     managed = [RecordData(name="rr", record_type="A", value="10.0.0.1", ttl=300)]
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=managed)
+    # The emptying itself: the delete refuses up front when it sees a foreign
+    # record (#7306), and this still spares one added after that check.
+    await driver._empty_zone(client, "Z42", "doomed.example.", managed)
 
     batch = client.change_resource_record_sets.call_args.kwargs["ChangeBatch"]
     assert batch["Changes"] == [
@@ -994,7 +995,6 @@ async def test_apply_zone_delete_mixed_rrset_keeps_foreign_value(
             },
         }
     ]
-    assert client.delete_hosted_zone.call_args.kwargs["Id"] == "Z42"
 
 
 @pytest.mark.asyncio
@@ -1044,12 +1044,12 @@ async def test_apply_zone_delete_without_scoping_deletes_no_records(
     client.list_hosted_zones_by_name.return_value = {
         "HostedZones": [{"Id": "/hostedzone/Z42", "Name": "doomed.example."}]
     }
+    client.list_resource_record_sets.return_value = {"ResourceRecordSets": []}
     _patch_client(monkeypatch, driver, client)
 
     zone = SimpleNamespace(name="doomed.example.")
     await driver._apply_zone(_server(), CREDS, zone, "delete")
 
-    client.list_resource_record_sets.assert_not_called()
     client.change_resource_record_sets.assert_not_called()
     assert client.delete_hosted_zone.call_args.kwargs["Id"] == "Z42"
 
