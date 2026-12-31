@@ -436,6 +436,11 @@ export function ConformityPage() {
               !everyEvaluation &&
               policies.some((p) => p.id === policyFilter && !p.enabled)
             }
+            somePolicyOff={
+              !everyEvaluation &&
+              !policyFilter &&
+              policies.some((p) => !p.enabled)
+            }
           />
         </section>
       </div>
@@ -649,6 +654,7 @@ function ResultsList({
   error,
   policies,
   offPolicyChosen,
+  somePolicyOff,
 }: {
   results: ConformityResult[];
   /** How many match in all; null for the history, which is not counted. */
@@ -659,6 +665,8 @@ function ResultsList({
   policies: ConformityPolicy[];
   /** The latest results are asked of a policy that is off: it has none. */
   offPolicyChosen: boolean;
+  /** They are asked of all policies, and one is off: it has none of its own. */
+  somePolicyOff: boolean;
 }) {
   const policyById = useMemo(
     () => new Map(policies.map((p) => [p.id, p])),
@@ -690,6 +698,13 @@ function ResultsList({
               {canAdmin
                 ? "Re-evaluate a policy or relax the filter."
                 : "Relax the filter."}
+              {somePolicyOff && (
+                <>
+                  {" "}
+                  What a disabled policy found is under &ldquo;Every
+                  evaluation&rdquo;.
+                </>
+              )}
             </>
           )}
         </ListEmpty>

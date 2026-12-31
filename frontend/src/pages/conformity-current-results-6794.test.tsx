@@ -114,6 +114,32 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("Conformity, Latest results", () => {
+  it("says where the results of a disabled policy are when its list is empty", async () => {
+    // Somebody evaluates a policy that is off, to see what it would find. Every
+    // built-in one is off after an installation.
+    answer = { items: [], total: 0 };
+    show(<ConformityPage />);
+    await screen.findByText(/^No results match/);
+
+    // It is no answer about another policy, nor about the history.
+    const plain =
+      "No results match the current filter. Re-evaluate a policy or relax the filter.";
+    const says = (what: string) =>
+      waitFor(() =>
+        expect(screen.getByText(/^No results match/).textContent).toBe(what),
+      );
+    const policies = screen.getByRole("option", { name: "HIPAA · Policy on" })
+      .parentElement as HTMLElement;
+    choose(policies, "on");
+    await says(plain);
+    choose(policies, "");
+    await says(
+      `${plain} What a disabled policy found is under “Every evaluation”.`,
+    );
+    choose(screen.getByLabelText("Evaluations to list"), "every");
+    await says(plain);
+  });
+
   it("asks for what holds now, and says so", async () => {
     show(<ConformityPage />);
     expect(await screen.findByText("10.0.1.0/24")).toBeTruthy();
