@@ -757,6 +757,34 @@ async def test_an_ip_space_linked_to_another_vrf_by_hand(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("imported_before", [False, True])
+async def test_an_ip_space_that_is_surely_another_ones_is_not_asked_about(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, imported_before: bool
+) -> None:
+    """ACME's is linked as it should be. To take that link off would join the two."""
+    tenants = nb.tenant("ACME"), nb.tenant("Umbrella")
+    _two_customers(nb, tenants=tenants)
+    acme, umbrella = ({"tenant_id": t["id"]} for t in tenants)
+    # Both VRFs were made by hand before, with names of their own.
+    db_session.add_all(
+        VRF(name=name, route_distinguisher=rd)
+        for name, rd in (("acme", ACME), ("umbrella", UMBRELLA))
+    )
+    await db_session.commit()
+    await _import(db_session, admin, filters=acme)
+    if imported_before:
+        await _import(db_session, admin, filters=umbrella)
+        its_own = update(IPSpace).where(IPSpace.name == f"MGMT ({UMBRELLA})")
+        await db_session.execute(its_own.values(name="Umbrella, management"))
+        await db_session.commit()
+
+    assert (await _preview(db_session, filters=umbrella)).warnings == [
+        f"The networks of VRF 'MGMT' (RD {UMBRELLA}) go into the IP space "
+        f"'MGMT ({UMBRELLA})': the name 'MGMT' is another VRF's."
+    ]
+
+
+@pytest.mark.asyncio
 async def test_an_ip_space_of_a_tenant_is_not_asked_about(
     db_session: AsyncSession, admin: User, nb: NetBoxServer
 ) -> None:

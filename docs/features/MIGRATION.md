@@ -720,8 +720,10 @@ changed since the last import:
   lists such VRFs with both RDs. If it is one VRF, give it the right RD on
   both sides and preview again.
 - **An IP space that was linked to another VRF here** is left alone. The
-  networks go into a new one, and the preview says so. If they belong in the
-  one that is here, take its link off for the import.
+  networks go into a new one, and the preview says so. When neither an RD nor
+  an id tells that VRF apart from the one in NetBox, the preview also says
+  what to do if the networks belong in the IP space that is here: take its
+  link off for the import.
 - **An IP space that was renamed here** is made again. Rename one only after
   the last import.
 

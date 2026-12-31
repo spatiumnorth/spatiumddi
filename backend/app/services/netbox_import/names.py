@@ -264,10 +264,11 @@ class VRFNames:
                     no_rd_there.append(repr(row.name))
             if spaces and named.space_is_new:
                 # It has none of its own here: somebody may have linked that to
-                # another VRF since the last import.
+                # another VRF since the last import. One that is surely another
+                # one's has its link by right, and must keep it.
                 for name in self._known_names(vrf):
                     other = self._row_of_space.get(name, row)
-                    if other.id not in matched:
+                    if other.id not in matched and _same_vrf(vrf, other) is not False:
                         other_link.append(f"{name!r} (to VRF {other.name!r})")
                         break
         out = []
