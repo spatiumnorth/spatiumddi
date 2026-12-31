@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,8 +49,9 @@ class VRF(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """
 
     __tablename__ = "vrf"
+    __table_args__ = (UniqueConstraint("name", name="uq_vrf_name"),)
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
 
     # ASN binding — FK constraint added in the VRF Phase 2 migration
