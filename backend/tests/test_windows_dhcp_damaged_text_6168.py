@@ -101,11 +101,26 @@ async def _reserve(hostname: str, description: str, **kw: Any) -> None:
 async def test_a_reservation_update_leaves_damaged_and_unchanged_text(
     scripts: list[str],
 ) -> None:
+    await _reserve("desk", BAD)
+    await _reserve("r-ception", GOOD, keep_name=True)
+    damaged, unchanged = scripts
+    assert "\ufffd" not in damaged
+    update = _line(damaged, "Set-DhcpServerv4Reservation")
+    assert "-Name $name" in update and "-Description" not in update
+    update = _line(unchanged, "Set-DhcpServerv4Reservation")
+    assert "-Name" not in update and "-Description $desc" in update
+
+
+async def test_a_reservation_with_nothing_to_change_is_not_set(scripts: list[str]) -> None:
+    """Windows refuses a Set- without a name or description: "Please specify at
+    least one of the optional parameters". A tags-only save failed on it."""
     await _reserve("r-ception", BAD, keep_name=True)
     (script,) = scripts
-    assert "\ufffd" not in script
-    update = _line(script, "Set-DhcpServerv4Reservation")
-    assert "-Name" not in update and "-Description" not in update
+    assert "Set-DhcpServerv4Reservation " not in script
+    # One held at another address is still moved, with the text it had.
+    assert "Add-DhcpServerv4Reservation" in script
+    assert "$desc = [string]$existing.Description" in script
+    assert "if ($set.Count) { Set-DhcpServerv4Reservation" in windows._PS_BODY_APPLY_RESERVATION
 
 
 async def test_accented_reservation_text_is_still_written(scripts: list[str]) -> None:
