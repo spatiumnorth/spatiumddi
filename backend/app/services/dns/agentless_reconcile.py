@@ -174,6 +174,7 @@ def _changes(
     *,
     whole: bool,
     replace: bool,
+    replaced: list[dict[str, Any]],
 ) -> list[RecordChange]:
     """The driver calls that bring one name and type to ``payload``.
 
@@ -184,6 +185,7 @@ def _changes(
     rtype = str(record["type"]).upper()
     ttl = payload.get("ttl")
     desired = payload["members"]
+    replaces = record_ops.replaced_members(replaced)
     rrset = record_ops.rrset_from_payload({"rrset": payload})
 
     def change(op: str, member: dict[str, Any], **kw: Any) -> RecordChange:
@@ -200,6 +202,7 @@ def _changes(
                 port=member.get("port"),
             ),
             target_serial=newest.target_serial or 0,
+            replaces=replaces,
             **kw,
         )
 
@@ -418,6 +421,10 @@ async def plan_dispatch(bind: Any, server: DNSServer, rows: Sequence[DNSRecordOp
                     stale,
                     whole=any("rrset" in (h.record or {}) for h in open_ops),
                     replace=any(h.op == "update" and "rrset" in (h.record or {}) for h in open_ops),
+                    # An edit that waited is still the edit (#7417).
+                    replaced=[
+                        old for h in open_ops for old in (h.record or {}).get("replaces") or []
+                    ],
                 ),
             )
             merged[newest.id] = job

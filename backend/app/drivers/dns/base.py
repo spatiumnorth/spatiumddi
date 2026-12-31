@@ -467,6 +467,9 @@ class RecordChange:
     # RRset). Only meaningful when ``rrset`` is ``None``; a driver with a
     # per-value append honours it, the rest ignore it.
     rrset_action: str | None = None
+    # #7417 — the values the edit behind this change replaced at its name, as
+    # SpatiumDDI held them before it (``record["replaces"]``).
+    replaces: tuple[RRsetMember, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,8 @@ and for every record-set write:
 * **garbled**: the text holds U+FFFD or ``?`` where the server's text holds
   non-ASCII characters, and is otherwise the same.
 
-A write must never replace a correct server value with such a copy, and
+A write must never replace a correct server value with such a copy, unless
+the edit being written replaced that very value (a person typed it), and
 must never send U+FFFD. Where more than one server value fits, nothing is
 guessed: the write is refused.
 """
@@ -168,6 +169,16 @@ def suspect(change: RecordChange) -> bool:
     return any(REPLACEMENT in (t or "") or "?" in (t or "") for t in texts)
 
 
+def _replaced_by_edit(rtype: str, held: RecordData, change: RecordChange) -> bool:
+    """Whether the edit behind ``change`` replaced ``held`` itself. The row held
+    the server's value in full, so a new value that looks like a cut or garbled
+    copy of it was typed (#7417)."""
+    return any(
+        _struct(rtype, old) == _struct(rtype, held) and same_content(rtype, old.value, held.value)
+        for old in change.replaces
+    )
+
+
 def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChange | None:
     """``change`` as it may be written over ``current``, what the server holds
     at its name and type. ``None`` means there is nothing to write. Raises
@@ -192,7 +203,9 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
                 f"the new value of {where} holds a character that could not be read "
                 f"(U+FFFD), so nothing was written: retype it, or {SYNC_FIRST}"
             )
-        if matches(rtype, record, current):
+        if any(
+            not _replaced_by_edit(rtype, held, change) for held in matches(rtype, record, current)
+        ):
             raise DamagedRefusal(
                 f"the value of {where} is a cut or garbled copy of what the server "
                 f"holds, so nothing was written: {SYNC_FIRST}"

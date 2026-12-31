@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -3400,6 +3400,19 @@ async def _apply_agentless_batch(
     return list(op_rows)
 
 
+def replaced_members(replaces: Iterable[dict[str, Any]]) -> tuple[RRsetMember, ...]:
+    """A payload's ``replaces`` as the neutral type."""
+    return tuple(
+        RRsetMember(
+            value=old.get("value") or "",
+            priority=old.get("priority"),
+            weight=old.get("weight"),
+            port=old.get("port"),
+        )
+        for old in replaces
+    )
+
+
 def _change_from_op_row(op_row: DNSRecordOp) -> RecordChange | None:
     """Rebuild the driver change an agentless op row describes, for replay.
 
@@ -3426,6 +3439,7 @@ def _change_from_op_row(op_row: DNSRecordOp) -> RecordChange | None:
         target_serial=op_row.target_serial or 0,
         rrset=rrset_from_payload(record),
         rrset_action=record.get("rrset_action") or None,
+        replaces=replaced_members(record.get("replaces") or []),
     )
 
 
