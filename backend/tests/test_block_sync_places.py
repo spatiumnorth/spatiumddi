@@ -1,0 +1,984 @@
+"""Block Sync: a value comes off the device from where it was put (#6990).
+
+Driven as a person drives it: the target is armed and changed, and blocks are made
+and lifted, through the API; what the routes queue is run, then the sweep of every
+minute. The devices are tables that the reconcilers change through the calls they
+make. Only those calls change a table, or a test, which is then the administrator
+of the firewall.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections import defaultdict
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from httpx import AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.crypto import encrypt_str
+from app.core.security import create_access_token, hash_password
+from app.models.audit import AuditLog
+from app.models.auth import User
+from app.models.block_sync import NetworkBlock, NetworkBlockPush
+from app.models.feature_module import FeatureModule
+from app.models.ipam import IPSpace
+from app.models.meraki import MerakiOrg
+from app.models.opnsense import OPNsenseRouter
+from app.models.panos import PANOSFirewall
+from app.models.unifi import UnifiController
+from app.services import feature_modules
+from app.services.block_sync import reconcile
+from app.services.meraki.client import MerakiClientError
+from app.services.opnsense.client import OPNsenseClientError
+from app.services.panos.client import PANOSClientError
+from app.services.unifi.client import UnifiClientError
+from app.tasks import block_sync as tasks
+
+IP, MAC = "192.0.2.68", "02:57:80:00:17:01"
+_HOUR = {"last_pushed_at": datetime(2026, 1, 1, tzinfo=UTC)}  # long ago: it is due again
+
+
+# ── The devices ──────────────────────────────────────────────────────
+
+
+class _Device:
+    """What one device blocks, place by place: an alias, a tag, a site."""
+
+    error: type[Exception] = Exception
+    value = IP
+
+    def __init__(self) -> None:
+        self.held: dict[str, set[str]] = defaultdict(set)
+        self.refuses: dict[str, str] = {}  # place: what it answers to a write
+        self.gone: set[str] = set()  # places that were deleted
+        self.did: list[str] = []
+
+    async def __aenter__(self) -> _Device:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    def where(self, value: str) -> list[str]:
+        return sorted(place for place, held in self.held.items() if value in held)
+
+    def _write(self, what: str, place: str, value: str) -> None:
+        if place in self.refuses:
+            raise self.error(self.refuses[place])
+        self.did.append(f"{what} {place}")
+        (self.held[place].add if what == "put" else self.held[place].discard)(value)
+
+
+class _OPNsense(_Device):
+    error = OPNsenseClientError
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[str] = []
+
+    def rename(self, old: str, new: str) -> None:
+        """On the firewall. What the alias holds goes along, and the old name is gone."""
+        self.held[new] = self.held.pop(old)
+        self.gone.add(old)
+
+    async def alias_exists(self, alias: str) -> bool:
+        self.asked.append(alias)
+        if f"find {alias}" in self.refuses:
+            raise OPNsenseClientError(self.refuses[f"find {alias}"], status_code=500)
+        return alias not in self.gone
+
+    async def alias_list_addresses(self, alias: str) -> list[str]:
+        if alias in self.gone:
+            if self.refuses.get(alias):
+                raise OPNsenseClientError(self.refuses[alias], status_code=404)
+            return []  # what a firewall answers for a name that it does not have
+        if f"list {alias}" in self.refuses:
+            raise OPNsenseClientError(self.refuses[f"list {alias}"], status_code=500)
+        return sorted(self.held[alias])
+
+    async def alias_add_address(self, alias: str, address: str) -> None:
+        self._write("put", alias, address)
+
+    async def alias_delete_address(self, alias: str, address: str) -> None:
+        self._write("take", alias, address)
+
+    async def alias_reconfigure(self) -> None:
+        if "reload" in self.refuses:
+            raise self.error(self.refuses["reload"])
+        self.did.append("reload")
+
+
+class _PANOS(_Device):
+    error = PANOSClientError
+
+    async def list_registered_ips(self, tag: str) -> list[Any]:
+        if f"list {tag}" in self.refuses:
+            raise PANOSClientError(self.refuses[f"list {tag}"])
+        return [SimpleNamespace(ip=ip) for ip in sorted(self.held[tag])]
+
+    async def register_ip_tag(self, ip: str, tag: str) -> None:
+        self._write("put", tag, ip)
+
+    async def unregister_ip_tag(self, ip: str, tag: str) -> None:
+        self._write("take", tag, ip)
+
+
+class _UniFi(_Device):
+    error = UnifiClientError
+    value = MAC
+
+    async def block_client(self, site: str, mac: str) -> None:
+        self._write("put", site, mac)
+
+    async def unblock_client(self, site: str, mac: str) -> None:
+        self._write("take", site, mac)
+
+
+class _Meraki(_Device):
+    """Networks, the clients each has seen in 31 days, and the policy of each client.
+    A place is the name of a network."""
+
+    error = MerakiClientError
+    value = MAC
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.networks = {"N_1": "Head office", "N_2": "Branch"}
+        self.seen: dict[str, set[str]] = {"N_1": set(), "N_2": set()}
+        self.lists: list[str] = []
+
+    async def list_networks(self, network_ids: list[str] | None = None) -> list[Any]:
+        return [SimpleNamespace(id=n, name=name) for n, name in self.networks.items()]
+
+    async def find_client(self, network_id: str, mac: str) -> str | None:
+        self.lists.append(network_id)
+        if f"ask {network_id}" in self.refuses:
+            raise self.error(self.refuses[f"ask {network_id}"])
+        return f"k{mac[-2:]}" if mac in self.seen[network_id] else None
+
+    async def set_client_policy(self, network_id: str, client_id: str, policy: str) -> None:
+        if network_id in self.gone:
+            raise MerakiClientError(f"PUT /networks/{network_id}: HTTP 404", status_code=404)
+        assert policy in ("Blocked", "Normal")
+        self._write(
+            "put" if policy == "Blocked" else "take",
+            self.networks[network_id],
+            MAC[:-2] + client_id[1:],
+        )
+
+
+# ── The console's side ───────────────────────────────────────────────
+
+_KINDS: dict[str, tuple[type[_Device], str, type[Any], dict[str, str]]] = {
+    "opnsense": (
+        _OPNsense,
+        "_opnsense_client",
+        OPNsenseRouter,
+        {"block_sync_api_key": "write", "block_sync_api_secret": "made-up"},
+    ),
+    "paloalto": (_PANOS, "_panos_client", PANOSFirewall, {"block_sync_api_key": "made-up"}),
+    "unifi": (_UniFi, "_unifi_client", UnifiController, {"block_sync_api_key": "made-up"}),
+    "meraki": (_Meraki, "_meraki_client", MerakiOrg, {"block_sync_api_key": "made-up"}),
+}
+_PLACE = {
+    "opnsense": "block_alias_name",
+    "paloalto": "block_tag_name",
+    "unifi": "block_sync_site",
+}
+ONE_PLACE = pytest.mark.parametrize("target", list(_PLACE), indirect=True)
+MERAKI = pytest.mark.parametrize("target", ["meraki"], indirect=True)
+OPNSENSE = pytest.mark.parametrize("target", ["opnsense"], indirect=True)
+
+
+class _Target:
+    """One device armed as a target, with the page's buttons."""
+
+    def __init__(self, kind: str, client: AsyncClient, db: AsyncSession, token: str) -> None:
+        self.kind, self.client, self.db = kind, client, db
+        cls, self.maker, self.model, self.creds = _KINDS[kind]
+        self.device: Any = cls()
+        self.value = cls.value
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.queued: list[tuple[str, str, str]] = []
+        self.id: uuid.UUID = uuid.UUID(int=0)
+
+    async def _call(self, verb: str, path: str, body: Any = None) -> Any:
+        answer = await self.client.request(
+            verb, f"/api/v1/block-sync{path}", headers=self.headers, json=body
+        )
+        assert answer.status_code < 300, answer.text
+        return answer.json()
+
+    async def arm(self, place: str | None = None, *, on: bool = True) -> None:
+        body: dict[str, Any] = {"block_sync_enabled": on, **self.creds}
+        if place is not None:
+            body[_PLACE[self.kind]] = place
+        await self._call("PUT", f"/targets/{self.kind}/{self.id}", body)
+
+    async def disarm(self, place: str | None = None) -> None:
+        await self.arm(place, on=False)
+
+    async def work(self) -> None:
+        """What the routes queued."""
+        while self.queued:
+            task, kind, target_id = self.queued.pop(0)
+            await (tasks._run_lift if task == "lift" else tasks._run_one)(kind, target_id)
+
+    async def settle(self) -> None:
+        """What the routes queued, then the sweep of the next minute."""
+        await self.work()
+        await tasks._run_sweep()
+
+    async def ask(self, value: str | None = None) -> str:
+        """The block is asked for, and nothing has run yet."""
+        value = value or self.value
+        kind = "mac" if value.count(":") == 5 else "ip"
+        made = await self._call("POST", "/blocks", {"kind": kind, "value": value})
+        return str(made["id"])
+
+    async def block(self, value: str | None = None) -> str:
+        made = await self.ask(value)
+        await self.settle()
+        return made
+
+    async def lift(self, block_id: str) -> None:
+        await self._call("DELETE", f"/blocks/{block_id}")
+        await self.settle()
+
+    async def says(self, block_id: str) -> list[tuple[str, str | None]]:
+        """The page's word on a block: the state of each target, and the error."""
+        (one,) = [b for b in await self._call("GET", "/blocks") if b["id"] == block_id]
+        return [(p["push_status"], p["last_error"]) for p in one["pushes"]]
+
+    async def row(self) -> Any:
+        """The target's own row, as it is now."""
+        return (
+            await self.db.execute(
+                select(self.model)
+                .where(self.model.id == self.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+
+    async def audited(self, result: str = "success") -> list[dict[str, list[str]]]:
+        """What the audit log says was done on the device, in order."""
+        entries = select(AuditLog.new_value).where(
+            AuditLog.action == "block_sync_push", AuditLog.result == result
+        )
+        return list((await self.db.execute(entries.order_by(AuditLog.timestamp))).scalars())
+
+    async def write_rows(self, **values: Any) -> None:
+        """Change the push rows behind the product's back."""
+        await self.db.execute(update(NetworkBlockPush).values(**values))
+        await self.db.commit()
+
+
+@pytest_asyncio.fixture
+async def target(
+    request: pytest.FixtureRequest,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[_Target, None]:
+    """A device of one kind, armed; one that has places starts with ``trial``."""
+    space = IPSpace(name=f"bs-{uuid.uuid4().hex[:6]}", description="")
+    admin = User(
+        username=f"a-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:6]}@x.com",
+        display_name="Admin",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db_session.add_all([space, admin, FeatureModule(id="security.block_sync", enabled=True)])
+    await db_session.flush()
+    one = _Target(request.param, client, db_session, create_access_token(str(admin.id)))
+    fields: dict[str, Any] = {"name": "fw1", "ipam_space_id": space.id}
+    if request.param in ("opnsense", "paloalto"):
+        fields["host"] = "192.0.2.1"
+    if request.param == "meraki":
+        fields["org_id"] = "549236"
+    if request.param != "unifi":
+        secret = "api_secret_encrypted" if request.param == "opnsense" else "api_key_encrypted"
+        fields[secret] = encrypt_str("read")
+    row = one.model(**fields)
+    db_session.add(row)
+    await db_session.commit()
+    one.id = row.id
+    feature_modules.invalidate_cache()
+
+    monkeypatch.setattr(reconcile, one.maker, lambda _target: one.device)
+    for name, task in (("lift", tasks.lift_target_now), ("one", tasks.reconcile_target_now)):
+        monkeypatch.setattr(
+            task,
+            "delay",
+            lambda kind, target_id, name=name: one.queued.append((name, kind, target_id)),
+        )
+    await one.arm("trial" if request.param in _PLACE else None)
+    await one.work()
+    yield one
+    feature_modules.invalidate_cache()
+
+
+# ── Another alias, tag or site ───────────────────────────────────────
+
+
+@ONE_PLACE
+async def test_a_block_moves_with_the_target_and_is_lifted_from_everywhere(target: _Target) -> None:
+    block = await target.block()
+    assert target.device.where(target.value) == ["trial"]
+
+    await target.arm("blocked")
+    await target.settle()
+    assert target.device.where(target.value) == ["blocked"]
+    assert await target.says(block) == [("pushed", None)]
+
+    await target.lift(block)
+    assert target.device.where(target.value) == []
+    assert await target.says(block) == []
+
+
+@ONE_PLACE
+async def test_it_is_in_the_new_place_before_it_leaves_the_old_one(target: _Target) -> None:
+    """A device in quarantine is never let through while a name is corrected."""
+    await target.block()
+    target.device.did.clear()
+    await target.arm("blocked")
+    await target.work()
+    assert [d for d in target.device.did if d != "reload"] == ["put blocked", "take trial"]
+    if target.kind == "opnsense":  # an alias counts once it is loaded
+        assert target.device.did[-1] == "reload"
+        assert target.device.asked == []  # no question more than before
+
+
+@ONE_PLACE
+async def test_a_block_stays_in_the_old_place_while_the_new_one_refuses_it(target: _Target) -> None:
+    block = await target.block()
+    target.device.refuses["blocked"] = "no such place"
+    await target.arm("blocked")
+    await target.settle()
+    assert target.device.where(target.value) == ["trial"]
+    assert await target.says(block) == [("error", "no such place")]
+
+    # And it is lifted from there, though the target points somewhere else.
+    await target.lift(block)
+    assert target.device.where(target.value) == []
+
+
+@ONE_PLACE
+async def test_what_does_not_leave_the_old_place_is_said_until_it_does(target: _Target) -> None:
+    block = await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.arm("blocked")
+    await target.settle()
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "trial" in error and "it said no" in error
+    assert (await target.row()).last_block_sync_error == "1 push error(s)"
+
+    await target.lift(block)
+    assert target.device.where(target.value) == ["trial"]
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "trial" in error
+
+    target.device.refuses.clear()
+    target.device.did.clear()
+    await target.settle()
+    assert [d for d in target.device.did if d != "reload"] == ["take trial"]
+    assert target.device.where(target.value) == []
+    assert await target.says(block) == []
+
+
+@ONE_PLACE
+async def test_a_lift_that_the_device_refuses_is_said_until_it_is_done(target: _Target) -> None:
+    block = await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.lift(block)
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "trial" in error and "it said no" in error
+    target.device.refuses.clear()
+    await target.settle()
+    assert target.device.where(target.value) == []
+    assert await target.says(block) == []
+
+
+@ONE_PLACE
+async def test_a_leftover_is_not_written_to_the_audit_log_every_minute(target: _Target) -> None:
+    await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.arm("blocked")
+    for _ in range(3):
+        await target.settle()
+    target.device.refuses.clear()
+    await target.settle()
+    value = target.value
+    assert await target.audited() == [
+        {"added": [value], "removed": []},
+        {"added": [value], "removed": []},
+        {"added": [], "removed": [f"{value} (trial)"]},
+    ]
+
+
+@ONE_PLACE
+async def test_a_disarm_lifts_from_where_it_was_put(target: _Target) -> None:
+    """Also when the same save sets another name."""
+    block = await target.block()
+    await target.disarm("blocked")
+    await target.work()
+    assert target.device.where(target.value) == []
+    assert await target.says(block) == []
+
+
+@ONE_PLACE
+async def test_a_disarm_says_what_it_left_and_lifts_the_rest(target: _Target) -> None:
+    first = await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.arm("blocked")
+    await target.settle()
+    other = "192.0.2.69" if target.value == IP else "02:57:80:00:17:02"
+    second = await target.block(other)
+    await target.disarm()
+    await target.work()
+    assert target.device.where(target.value) == ["trial"]
+    assert target.device.where(other) == []
+    ((state, error),) = await target.says(first)
+    assert state == "error" and "trial" in error
+    assert await target.says(second) == []
+    assert "1" in (await target.row()).last_block_sync_error
+
+    # Armed again with the device in order, it comes off after all.
+    target.device.refuses.clear()
+    await target.arm()
+    await target.settle()
+    assert target.device.where(target.value) == ["blocked"]
+
+
+@ONE_PLACE
+async def test_a_change_on_a_target_that_is_off_loses_nothing(target: _Target) -> None:
+    """The disarm could not take the block off; the name is changed, then it is armed."""
+    await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.disarm()
+    await target.work()
+    target.device.refuses.clear()
+    await target.disarm("blocked")
+    await target.arm()
+    await target.settle()
+    assert target.device.where(target.value) == ["blocked"]
+
+
+@ONE_PLACE
+async def test_the_preview_names_the_place_a_block_has_to_leave(target: _Target) -> None:
+    await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.arm("blocked")
+    path = f"/targets/{target.kind}/{target.id}/reconcile?preview=true"
+    diff = await target._call("POST", path)
+    assert diff["to_add"] == [target.value]
+    assert diff["to_remove"] == [f"{target.value} (trial)"]
+    await target.settle()
+    assert (await target._call("POST", path))["to_remove"] == [f"{target.value} (trial)"]
+
+
+# What a device answers when it has not got the old place, or the client, any more.
+_GONE = [
+    ("opnsense", "HTTP 404"),
+    ("opnsense", ""),  # it lists as empty
+    ("unifi", "controller rejected command: api.err.NoSiteContext"),
+    ("unifi", "controller rejected command: api.err.UnknownUser"),
+]
+
+
+@pytest.mark.parametrize(("target", "answer"), _GONE, indirect=["target"])
+@pytest.mark.parametrize("then", ["moved", "lifted", "disarmed", "renamed and disarmed"])
+async def test_a_place_that_is_gone_from_the_device_blocks_nobody(
+    target: _Target, answer: str, then: str
+) -> None:
+    block = await target.block()
+    target.device.refuses["trial"] = answer
+    target.device.gone.add("trial")
+    if then == "moved":
+        await target.arm("blocked")
+        await target.settle()
+        assert target.device.where(target.value) == ["blocked", "trial"]
+        assert await target.says(block) == [("pushed", None)]
+        return
+    if then.endswith("disarmed"):
+        await target.disarm("blocked" if then.startswith("renamed") else None)
+        await target.work()
+    else:
+        await target.arm("blocked")
+        await target.lift(block)
+    assert await target.says(block) == []
+
+
+@pytest.mark.parametrize("target", ["opnsense", "paloalto"], indirect=True)
+async def test_an_old_place_that_cannot_be_read_is_not_called_empty(target: _Target) -> None:
+    block = await target.block()
+    target.device.refuses["list trial"] = "HTTP 500"
+    await target.arm("blocked")
+    await target.settle()
+    for now in ("in force", "lifted"):
+        if now == "lifted":
+            await target.lift(block)
+        ((state, error),) = await target.says(block)
+        assert state == "error" and "trial" in error and "HTTP 500" in error
+    target.device.refuses.clear()
+    await target.settle()
+    assert target.device.where(target.value) == []
+    assert await target.says(block) == []
+
+
+@OPNSENSE
+@pytest.mark.parametrize("then", ["moved and lifted", "lifted", "disarmed"])
+async def test_an_alias_that_was_renamed_takes_our_addresses_along(
+    target: _Target, then: str
+) -> None:
+    """It gets another name on the firewall, and then here."""
+    blocks = {ip: await target.block(ip) for ip in (IP, "192.0.2.69")}
+    target.device.rename("trial", "blocked")
+    if then == "disarmed":
+        await target.disarm("blocked")
+        await target.settle()
+    else:
+        await target.arm("blocked")
+        if then == "moved and lifted":
+            await target.settle()
+            assert [await target.says(b) for b in blocks.values()] == [[("pushed", None)]] * 2
+            assert target.device.asked == ["trial"]  # once, and not for each address
+        for block in blocks.values():
+            await target.lift(block)
+    for ip, block in blocks.items():
+        assert target.device.where(ip) == []
+        assert await target.says(block) == []
+
+
+@OPNSENSE
+async def test_a_renamed_alias_is_not_guessed_while_the_firewall_does_not_answer(
+    target: _Target,
+) -> None:
+    block = await target.block()
+    target.device.rename("trial", "blocked")
+    target.device.refuses["find trial"] = "HTTP 500"
+    await target.arm("blocked")
+    await target.settle()
+    assert (await target.row()).last_block_sync_error == "HTTP 500"
+    target.device.refuses.clear()
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@OPNSENSE
+async def test_a_leftover_is_lifted_after_the_next_alias_was_renamed(target: _Target) -> None:
+    block = await target.block()
+    target.device.refuses["trial"] = "it said no"
+    await target.arm("blocked")
+    await target.settle()
+    target.device.rename("blocked", "quarantine")
+    await target.arm("quarantine")
+    await target.settle()
+    assert target.device.where(IP) == ["quarantine", "trial"]
+    target.device.refuses.clear()
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@pytest.mark.parametrize("target", ["opnsense", "paloalto"], indirect=True)
+async def test_a_disarm_that_clears_the_name_too_lifts_all_the_same(target: _Target) -> None:
+    block = await target.block()
+    await target.disarm("")
+    await target.work()
+    assert target.device.where(target.value) == []
+    assert await target.says(block) == []
+
+
+@pytest.mark.parametrize("target", ["opnsense", "paloalto"], indirect=True)
+async def test_a_row_without_a_place_stays_while_no_name_is_set(target: _Target) -> None:
+    """An older version has pushed it. It is not known where, so it is not called lifted."""
+    block = await target.block()
+    await target.write_rows(places=None)
+    await target.disarm("")
+    await target.work()
+    assert target.device.where(IP) == ["trial"]
+    assert await target.says(block) == [("pushed", None)]
+    await target.arm("trial")
+    await target.lift(block)
+    assert target.device.where(IP) == []
+    assert await target.says(block) == []
+
+
+@ONE_PLACE
+async def test_a_name_that_never_worked_leaves_nothing_behind(target: _Target) -> None:
+    """The first name is wrong and refused, the second is right: no error stays."""
+    target.device.refuses["trial"] = "it said no"
+    block = await target.block()
+    assert await target.says(block) == [("error", "it said no")]
+    await target.arm("blocked")
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+
+
+# ── Rows of an older version ─────────────────────────────────────────
+
+
+@ONE_PLACE
+async def test_a_row_an_older_worker_wrote_gets_its_place_at_the_next_pass(target: _Target) -> None:
+    block = await target.block()
+    await target.write_rows(places=None)
+    await target.settle()
+    await target.arm("blocked")
+    await target.settle()
+    assert target.device.where(target.value) == ["blocked"]
+    await target.lift(block)
+    assert target.device.where(target.value) == []
+
+
+# ── One pass at a time ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("target", list(_KINDS), indirect=True)
+async def test_a_pass_gives_up_quietly_when_the_one_before_takes_too_long(
+    target: _Target, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next sweep looks again. None comes after a disarm: that one waits longer, and it
+    says so when it had to give up."""
+    assert reconcile._LIFT_WAIT_SECONDS > 10 * reconcile._PASS_WAIT_SECONDS
+    monkeypatch.setattr(reconcile, "_PASS_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(reconcile, "_LIFT_WAIT_SECONDS", 0.1)
+    other = "192.0.2.69" if target.value == IP else "02:57:80:00:17:02"
+    if target.kind == "meraki":
+        target.device.seen["N_1"] |= {MAC, other}
+    block = await target.block()
+    await target.ask(other)
+    target.device.did.clear()
+
+    await target.db.commit()
+    assert await reconcile._begin_pass(target.db, await target.row())  # it is still at work
+    await target.work()
+    await tasks._run_sweep()
+    await tasks._run_lift(target.kind, str(target.id))
+    await target.db.commit()
+    assert target.device.did == []
+    said = (await target.row()).last_block_sync_error
+    assert said == "disarm-lift failed: another pass is still at work on this target"
+    assert await target.says(block) == [("pushed", None)]
+    assert await target.audited(result="error") == []
+
+    await target.settle()
+    assert target.device.did != []
+
+
+@pytest.mark.parametrize("target", ["unifi"], indirect=True)
+async def test_a_disarm_waits_longer_than_a_pass(
+    target: _Target, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reconcile, "_PASS_WAIT_SECONDS", 0.1)
+    await target.block()
+    await target.disarm()
+    assert await reconcile._begin_pass(target.db, await target.row())  # it is still at work
+    late = asyncio.create_task(target.work())
+    await asyncio.sleep(1.5)
+    await target.db.commit()
+    await late
+    assert target.device.where(target.value) == []
+    assert (await target.row()).last_block_sync_error is None
+
+
+@ONE_PLACE
+@pytest.mark.parametrize("then", ["another name", "another block"])
+async def test_a_second_pass_waits_for_the_first(target: _Target, then: str) -> None:
+    """A push is under way when the name is corrected, or when a second address is blocked
+    (#6520). The second pass has to see what the first one put, and where."""
+    other = "192.0.2.69" if target.value == IP else "02:57:80:00:17:02"
+    in_the_middle, go_on = asyncio.Event(), asyncio.Event()
+    name = {"opnsense": "alias_add_address", "paloalto": "register_ip_tag", "unifi": "block_client"}
+    write = getattr(target.device, name[target.kind])
+
+    async def slow_write(*args: str) -> None:
+        await write(*args)
+        if not in_the_middle.is_set():
+            in_the_middle.set()
+            await go_on.wait()
+
+    setattr(target.device, name[target.kind], slow_write)
+    block = await target.ask()
+    passes = [asyncio.create_task(tasks._run_one(target.kind, str(target.id)))]
+    try:
+        await asyncio.wait_for(in_the_middle.wait(), 20)
+        if then == "another name":
+            await target.arm("blocked")
+        else:
+            second = await target.ask(other)
+        passes.append(asyncio.create_task(tasks._run_one(target.kind, str(target.id))))
+        await asyncio.sleep(0.5)
+        so_far = list(target.device.did)
+    finally:
+        go_on.set()
+        await asyncio.gather(*passes)
+    assert so_far == ["put trial"], "the second pass did not wait"
+    assert await target.says(block) == [("pushed", None)]
+    if then == "another name":
+        assert target.device.where(target.value) == ["blocked"]
+        return
+    assert await target.says(second) == [("pushed", None)]
+    await target.lift(second)
+    assert target.device.where(other) == []
+
+
+@pytest.mark.parametrize("target", list(_KINDS), indirect=True)
+async def test_a_pass_that_waited_puts_nothing_on_a_target_that_is_off_by_then(
+    target: _Target,
+) -> None:
+    if target.kind == "meraki":
+        target.device.seen["N_1"].add(MAC)
+    await target.ask()
+    assert await reconcile._begin_pass(target.db, await target.row())  # another one is at work
+    late = asyncio.create_task(tasks._run_one(target.kind, str(target.id)))
+    await asyncio.sleep(0.5)
+    await target.db.execute(
+        update(target.model).where(target.model.id == target.id).values(block_sync_enabled=False)
+    )
+    await target.db.commit()
+    await late
+    assert target.device.did == []
+    assert (await target.row()).last_block_sync_error is None
+
+
+# ── Meraki: the networks where it was put ────────────────────────────
+
+
+@MERAKI
+@pytest.mark.parametrize(
+    "now",
+    [{"N_1", "N_2"}, {"N_1"}, set()],
+    ids=["another one knows it too", "only another one knows it", "none has seen it for a month"],
+)
+async def test_a_client_is_lifted_in_the_network_where_it_was_blocked(
+    target: _Target, now: set[str]
+) -> None:
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    assert target.device.where(MAC) == ["Branch"]
+    for network, seen in target.device.seen.items():
+        seen.clear()
+        if network in now:
+            seen.add(MAC)
+    await target.lift(block)
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_disarm_lifts_a_client_that_none_has_seen_for_a_month(target: _Target) -> None:
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    target.device.seen["N_2"].clear()
+    await target.disarm()
+    await target.work()
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_network_that_is_gone_blocks_nobody(target: _Target) -> None:
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    target.device.gone.add("N_2")
+    del target.device.networks["N_2"]
+    await target.lift(block)
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_a_network_that_refuses_the_lift_is_named(target: _Target) -> None:
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    target.device.refuses["Branch"] = "HTTP 500"
+    await target.lift(block)
+    assert await target.says(block) == [
+        ("error", "could not be lifted from network Branch: HTTP 500")
+    ]
+    target.device.refuses.clear()
+    await target.settle()
+    assert target.device.where(MAC) == [] and await target.says(block) == []
+
+
+async def _blocked_by_an_older_version(target: _Target, *networks: str) -> str:
+    """A client blocked by a version that did not write down where."""
+    target.device.seen["N_2"].add(MAC)
+    block = await target.block()
+    await target.write_rows(places=None)
+    for network in networks:
+        target.device.seen[network].add(MAC)
+    return block
+
+
+@MERAKI
+@pytest.mark.parametrize("by", ["lift", "disarm"])
+async def test_an_older_block_is_lifted_in_every_network_that_knows_the_client(
+    target: _Target, by: str
+) -> None:
+    block = await _blocked_by_an_older_version(target, "N_1", "N_2")
+    if by == "lift":
+        await target.lift(block)
+    else:
+        await target.disarm()
+        await target.work()
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+@pytest.mark.parametrize("by", ["lift", "disarm"])
+async def test_an_older_block_of_a_client_that_none_has_seen_is_not_called_lifted(
+    target: _Target, by: str
+) -> None:
+    block = await _blocked_by_an_older_version(target)
+    target.device.seen["N_2"].clear()
+    await target.write_rows(**_HOUR)
+    await target.settle()
+    if by == "lift":
+        await target.lift(block)
+        await target.settle()
+    else:
+        await target.disarm()
+        await target.work()
+    assert target.device.where(MAC) == ["Branch"]
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "Meraki dashboard" in error
+
+    # It is lifted when it turns up again.
+    target.device.seen["N_2"].add(MAC)
+    await (target.arm() if by == "disarm" else target.settle())
+    await target.work()
+    if by == "disarm":
+        await target.lift(block)
+    assert target.device.where(MAC) == []
+    assert await target.says(block) == []
+
+
+@MERAKI
+async def test_an_older_block_stays_on_the_page_while_a_network_cannot_be_asked(
+    target: _Target,
+) -> None:
+    block = await _blocked_by_an_older_version(target, "N_1")
+    target.device.refuses["ask N_2"] = "HTTP 500"
+    await target.lift(block)
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "Branch" in error and "HTTP 500" in error
+    target.device.refuses.clear()
+    await target.settle()
+    assert target.device.where(MAC) == [] and await target.says(block) == []
+
+
+@MERAKI
+async def test_a_client_that_was_never_blocked_anywhere_goes_without_an_error(
+    target: _Target,
+) -> None:
+    block = await target.block()
+    ((state, error),) = await target.says(block)
+    assert state == "error" and "not currently seen" in error
+    await target.write_rows(places=None)  # as a version before wrote it
+    await target.lift(block)
+    assert await target.says(block) == []
+
+
+# ── The migration ────────────────────────────────────────────────────
+
+
+async def test_the_migration_says_where_the_rows_from_before_are(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alias, tag or site that is set now, which is where a lift looked for them.
+    Nothing for Meraki, for a push that never worked, and for a row that has a place."""
+    import importlib.util
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    (path,) = (Path(__file__).resolve().parents[1] / "alembic" / "versions").glob(
+        "*_block_push_places.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig6990", path)
+    assert spec and spec.loader
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    space = IPSpace(name="s6990", description="")
+    db_session.add(space)
+    await db_session.flush()
+    key = encrypt_str("x")
+    base: dict[str, Any] = {"ipam_space_id": space.id}
+    targets: dict[str, Any] = {
+        "opnsense": OPNsenseRouter(
+            name="o", host="h", api_secret_encrypted=key, block_alias_name="blocked", **base
+        ),
+        "paloalto": PANOSFirewall(
+            name="p", host="h", api_key_encrypted=key, block_tag_name="quarantine", **base
+        ),
+        "unifi": UnifiController(name="u", block_sync_site=" ", **base),
+        "meraki": MerakiOrg(name="m", org_id="1", api_key_encrypted=key, **base),
+    }
+    nameless = OPNsenseRouter(name="n", host="h", api_secret_encrypted=key, **base)
+    *blocks, left = [NetworkBlock(kind="ip", value=f"192.0.2.{n}") for n in range(4)]
+    db_session.add_all([*targets.values(), *blocks, nameless, left])
+    await db_session.flush()
+    now = datetime.now(UTC) - timedelta(days=1)
+    for kind, one in targets.items():
+        for block, more in zip(
+            blocks,
+            ({"last_pushed_at": now}, {}, {"last_pushed_at": now, "places": ["kept"]}),
+            strict=True,
+        ):
+            db_session.add(
+                NetworkBlockPush(block_id=block.id, target_kind=kind, target_id=one.id, **more)
+            )
+    # Left by a disarm that cleared the name in the same save: it was not lifted then.
+    old = NetworkBlockPush(block_id=left.id, target_kind="opnsense", target_id=nameless.id)
+    old.last_pushed_at = now
+    db_session.add(old)
+    await db_session.flush()
+
+    statements: list[str] = []
+    monkeypatch.setattr(migration.op, "execute", statements.append)
+    migration.upgrade()
+    for _ in range(2):  # a second run changes nothing
+        for statement in statements:
+            await db_session.execute(text(statement))
+    rows = (
+        await db_session.execute(
+            select(NetworkBlockPush.target_kind, NetworkBlock.value, NetworkBlockPush.places)
+            .join(NetworkBlock)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    got = {(kind, value[-1]): places for kind, value, places in rows}
+    assert {k: v for k, v in got.items() if k[1] == "0"} == {
+        ("opnsense", "0"): ["blocked"],
+        ("paloalto", "0"): ["quarantine"],
+        ("unifi", "0"): ["default"],
+        ("meraki", "0"): None,
+    }
+    assert {v is None for k, v in got.items() if k[1] == "1"} == {True}
+    assert [v for k, v in got.items() if k[1] == "2"] == [["kept"]] * 4
+    assert got[("opnsense", "3")] is None  # no alias is set to look in
+
+    # The way back, and forward again.
+    column = text(
+        "SELECT count(*) FROM information_schema.columns"
+        " WHERE table_name = 'network_block_push' AND column_name = 'places'"
+    )
+    for step, there in ((migration.downgrade, 0), (migration.upgrade, 1)):
+        statements.clear()
+        step()
+        for _ in range(2):
+            for statement in statements:
+                await db_session.execute(text(statement))
+            assert (await db_session.execute(column)).scalar_one() == there
+    await db_session.rollback()

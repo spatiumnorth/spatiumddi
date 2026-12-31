@@ -25,6 +25,7 @@ Sources for the shapes used here:
 * ``dnsmasq/leases/search`` + ``dnsmasq/settings/searchHost`` — Dnsmasq
   LeasesController / SettingsController
 * ``dhcpv4/*`` — legacy ISC dhcpd (core ≤25.1, plugin on 25.7+)
+* ``firewall/alias/getAliasUUID`` — Firewall AliasController (19.1 to 26.1)
 """
 
 from __future__ import annotations
@@ -921,3 +922,22 @@ def test_malformed_embedded_prefix_is_skipped_5678(bad: str) -> None:
 def test_797_guard_still_raises_without_address_container_5678() -> None:
     with pytest.raises(OPNsenseClientError):
         _interfaces_from_overview([{"identifier": "lan", "device": "igc0"}])
+
+
+@pytest.mark.asyncio
+async def test_alias_exists_tells_a_gone_alias_from_an_empty_one() -> None:
+    """Both list as empty, so the reconciler has to ask for the name (#6990)."""
+    path = "/api/firewall/alias/getAliasUUID/"
+    known = {"uuid": "4f1d7a52-6c1e-4d0c-9a55-0f1f4e0c7b11"}
+    client = _client_with_handler(_routes({f"{path}blocked": known, f"{path}trial": []}))
+    assert await client.alias_exists("blocked") is True
+    assert await client.alias_exists("trial") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "code"), [({"result": "failed"}, 200), ({}, 404), (None, 200)])
+async def test_alias_exists_takes_no_other_answer_for_a_gone_alias(answer: Any, code: int) -> None:
+    path = "/api/firewall/alias/getAliasUUID/trial"
+    client = _client_with_handler(_routes({path: answer}, status={path: code}))
+    with pytest.raises(OPNsenseClientError):
+        await client.alias_exists("trial")

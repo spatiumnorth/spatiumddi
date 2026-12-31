@@ -26,11 +26,14 @@ clear error (never a silent fall-back to read creds).
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.address_text import parse_address
@@ -59,6 +62,30 @@ _MERAKI_REASSERT_SECONDS = 3600.0
 # (the block set is the source of truth — #601 review). Re-issuing block-sta is
 # idempotent; the window trades convergence latency for controller load.
 _UNIFI_REASSERT_SECONDS = 3600.0
+
+# Advisory-lock namespace of ``_begin_pass``. The two-int form keeps it apart from
+# every other key in the tree.
+_PASS_LOCK_NS = 0x424C4B53  # "BLKS"
+
+# How long a pass waits for the one before it on the same target. The next sweep looks
+# again, but none comes after a disarm, so a lift waits longer.
+_PASS_WAIT_SECONDS = 60.0
+_LIFT_WAIT_SECONDS = 900.0
+
+_CLIENT_ERRORS = (OPNsenseClientError, UnifiClientError, PANOSClientError, MerakiClientError)
+
+_Target = OPNsenseRouter | UnifiController | PANOSFirewall | MerakiOrg
+# Takes a value (second) out of a place on the device (first).
+_Take = Callable[[str, str], Awaitable[None]]
+_ALIAS, _TAG, _SITE = "alias {}".format, "tag {}".format, "site {}".format
+
+# What a UniFi controller answers when it does not have the site, or the client, any more.
+_UNIFI_GONE = ("api.err.NoSiteContext", "api.err.Unknown")
+
+_MERAKI_UNSEEN = (
+    "no network has seen this client in the last 31 days, so the block could not be lifted: "
+    "set its policy to Normal in the Meraki dashboard"
+)
 
 
 def _audit_device_push(
@@ -204,10 +231,26 @@ async def _load_blocks(db: AsyncSession, kind: str) -> list[NetworkBlock]:
     )
 
 
+async def _begin_pass(db: AsyncSession, target: _Target, wait: float | None = None) -> bool:
+    """One pass at a time for a target, with its settings as they are now. A second one
+    beside it would not know what the first has just put there, or where (#6990).
+
+    The turn ends with the next commit. False when the pass before it takes too long."""
+    lock = select(func.pg_try_advisory_xact_lock(_PASS_LOCK_NS, func.hashtext(str(target.id))))
+    until = time.monotonic() + (_PASS_WAIT_SECONDS if wait is None else wait)
+    while not await db.scalar(lock):
+        if time.monotonic() > until:
+            return False
+        await asyncio.sleep(0.5)
+    await db.refresh(target)
+    return True
+
+
 async def _load_pushes(
-    db: AsyncSession, target_kind: str, target_id: uuid.UUID
+    db: AsyncSession, target_kind: str, target_id: uuid.UUID, here: str | None = None
 ) -> dict[uuid.UUID, NetworkBlockPush]:
-    """Existing push rows for this target, keyed by ``block_id``."""
+    """Existing push rows for this target, keyed by ``block_id``. A pass gives ``here``,
+    the place that is set now: it goes on the rows of a worker of the version before."""
     rows = (
         (
             await db.execute(
@@ -220,7 +263,98 @@ async def _load_pushes(
         .scalars()
         .all()
     )
+    for r in rows:
+        if here is not None and r.places is None and r.last_pushed_at is not None:
+            r.places = [here]
     return {r.block_id: r for r in rows}
+
+
+# ── Where a value is on the device (#6990) ───────────────────────────
+#
+# A push row keeps the place its value was put in: the alias, the tag or the site
+# that was set then, or the networks of Meraki. It comes off from there, whatever
+# the target is set to by now. What the device does not have any more counts as
+# taken off; anything else it refuses stays on the row, and the next pass tries again.
+
+
+def _places(push: NetworkBlockPush, here: str) -> list[str]:
+    """The places of a row. A row without them points at ``here``, the place set now."""
+    return [here] if push.places is None else push.places
+
+
+def _elsewhere(push: NetworkBlockPush | None, here: str) -> list[str]:
+    """The places a value has to leave, as another one is set now."""
+    return [p for p in (push.places if push is not None else None) or () if p != here]
+
+
+def _to_lift(
+    pushes: dict[uuid.UUID, NetworkBlockPush],
+    blocks: dict[uuid.UUID, NetworkBlock],
+    now: datetime,
+) -> list[tuple[NetworkBlockPush, NetworkBlock | None]]:
+    """The rows whose block is lifted, has run out or is gone."""
+    rows = [(push, blocks.get(bid)) for bid, push in pushes.items()]
+    return [(push, b) for push, b in rows if b is None or not block_is_active(b, now)]
+
+
+def _would_remove(
+    pushes: dict[uuid.UUID, NetworkBlockPush],
+    blocks: dict[uuid.UUID, NetworkBlock],
+    now: datetime,
+    here: str,
+) -> list[str]:
+    """What a pass would take off the device, for a preview."""
+    out: list[str] = []
+    for bid, push in pushes.items():
+        b = blocks.get(bid)
+        if b is None or not block_is_active(b, now):
+            out.append(push_value_hint(push, b))
+        else:
+            out.extend(_named(b.value, place, here) for place in _elsewhere(push, here))
+    return out
+
+
+def _named(value: str, place: str, here: str) -> str:
+    """A value that was taken off, with the place when that is not the one set now."""
+    return value if place == here else f"{value} ({place})"
+
+
+async def _take_from(
+    value: str, places: Iterable[str], take: _Take, called: Callable[[str], str]
+) -> dict[str, str]:
+    """Take a value out of ``places``. Returns the ones it is still in, with the reason."""
+    stuck: dict[str, str] = {}
+    for place in places:
+        try:
+            await take(place, value)
+        except _CLIENT_ERRORS as exc:
+            stuck[place] = f"could not be lifted from {called(place)}: {exc}"
+    return stuck
+
+
+async def _lift(
+    db: AsyncSession,
+    summary: BlockSyncSummary,
+    rows: Iterable[tuple[NetworkBlockPush, NetworkBlock | None]],
+    here: str,
+    take: _Take,
+    called: Callable[[str], str],
+) -> None:
+    """Take values off the device, each from where it was put. A row goes when its value
+    is gone from everywhere."""
+    for push, b in rows:
+        if b is not None:
+            if push.places is None and not here:
+                continue  # not known where it was put, and no name is set to look in
+            stuck = await _take_from(b.value, _places(push, here), take, called)
+            if stuck:
+                push.places = list(stuck)
+                push.push_status = "error"
+                push.last_error = "; ".join(stuck.values())
+                summary.errors += 1
+                continue
+        await db.delete(push)
+        summary.removed += 1
 
 
 # ── OPNsense ─────────────────────────────────────────────────────────
@@ -236,6 +370,53 @@ def _opnsense_client(router: OPNsenseRouter) -> OPNsenseClient:
         verify_tls=router.verify_tls,
         ca_bundle_pem=router.ca_bundle_pem,
     )
+
+
+async def _opnsense_members(client: OPNsenseClient, alias: str) -> set[str]:
+    """What an alias holds. One that was deleted on the firewall holds nothing."""
+    try:
+        return set(await client.alias_list_addresses(alias))
+    except OPNsenseClientError as exc:
+        if exc.status_code == 404:
+            return set()
+        raise
+
+
+def _opnsense_take(
+    client: OPNsenseClient, here: str, members: dict[str, set[str]], taken: list[str]
+) -> _Take:
+    """``members``: what each alias holds, read once."""
+
+    async def take(alias: str, address: str) -> None:
+        if alias not in members:
+            members[alias] = await _opnsense_members(client, alias)
+        if address in members[alias]:
+            await client.alias_delete_address(alias, address)
+            taken.append(_named(address, alias, here))
+
+    return take
+
+
+async def _opnsense_renamed(
+    client: OPNsenseClient,
+    here: str,
+    on_device: set[str],
+    pushes: dict[uuid.UUID, NetworkBlockPush],
+    blocks: dict[uuid.UUID, NetworkBlock],
+) -> None:
+    """An alias that was renamed on the firewall took our addresses along. So when the one
+    that an address was put in is gone, and ``here`` has the address, it is the one we put."""
+    there: dict[str, bool] = {}
+    for bid, push in pushes.items():
+        if bid not in blocks or blocks[bid].value not in on_device:
+            continue
+        before = _elsewhere(push, here)
+        for alias in before:
+            if alias not in there:
+                there[alias] = await client.alias_exists(alias)
+        left = [alias for alias in before if there[alias]]
+        if left != before:
+            push.places = [*left, here]
 
 
 def opnsense_config_error(router: OPNsenseRouter) -> str | None:
@@ -266,11 +447,7 @@ async def preview_opnsense(
 
     # Values we currently own on this target (pushed / pending / error).
     owned = {block_by_id[bid].value for bid in pushes if bid in block_by_id}
-    # Lift: owned values whose block is no longer active (or deleted).
-    for bid, push in pushes.items():
-        b = block_by_id.get(bid)
-        if b is None or not block_is_active(b, now):
-            diff.to_remove.append(push_value_hint(push, b))
+    diff.to_remove = _would_remove(pushes, block_by_id, now, router.block_alias_name.strip())
 
     on_device: set[str] = set()
     if read_device:
@@ -307,57 +484,47 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
         router.last_block_sync_error = cfg_err
         return summary
 
+    if not await _begin_pass(db, router) or not router.block_sync_enabled:
+        return summary  # the pass before is still at work, or a disarm came first
     now = datetime.now(UTC)
     alias = router.block_alias_name.strip()
     blocks = await _load_blocks(db, "ip")
     block_by_id = {b.id: b for b in blocks}
     active_blocks = [b for b in blocks if block_is_active(b, now)]
-    pushes = await _load_pushes(db, "opnsense", router.id)
+    pushes = await _load_pushes(db, "opnsense", router.id, alias)
 
-    changed = False
     added_vals: list[str] = []
     removed_vals: list[str] = []
     # Blocks whose membership is (re)asserted this pass but whose push row must
     # not be marked "pushed" until reconfigure actually loads the ruleset — so a
     # failed reconfigure never reports a block as converged (#601 review #6).
-    to_confirm: list[tuple[NetworkBlock, NetworkBlockPush | None]] = []
+    # The text is what it could not leave, when the target had another alias before.
+    to_confirm: list[tuple[NetworkBlock, NetworkBlockPush | None, str | None]] = []
     try:
         async with _opnsense_client(router) as client:
             on_device = set(await client.alias_list_addresses(alias))
+            await _opnsense_renamed(client, alias, on_device, pushes, block_by_id)
+            take = _opnsense_take(client, alias, {alias: on_device}, removed_vals)
 
             # Lift blocks that are no longer active (or whose row is gone).
-            for bid, push in list(pushes.items()):
-                b = block_by_id.get(bid)
-                if b is not None and block_is_active(b, now):
-                    continue
-                value = b.value if b is not None else None
-                try:
-                    if value and value in on_device:
-                        await client.alias_delete_address(alias, value)
-                        changed = True
-                        removed_vals.append(value)
-                    await db.delete(push)
-                    summary.removed += 1
-                except OPNsenseClientError as exc:
-                    push.push_status = "error"
-                    push.last_error = str(exc)
-                    summary.errors += 1
+            await _lift(db, summary, _to_lift(pushes, block_by_id, now), alias, take, _ALIAS)
 
             # Add / re-assert active blocks.
             for b in active_blocks:
                 push = pushes.get(b.id)
                 confirmed = push is not None and push.push_status == "pushed"
                 on_dev = b.value in on_device
-                if confirmed and on_dev:
+                if confirmed and on_dev and not _elsewhere(push, alias):
                     continue  # already converged
                 try:
                     if not on_dev:
                         await client.alias_add_address(alias, b.value)
-                        changed = True
                         added_vals.append(b.value)
                         summary.added += 1
+                    # In the new alias by now, so it can leave the one before.
+                    stuck = await _leave(push, b.value, alias, take, _ALIAS)
                     # Defer marking "pushed" until reconfigure succeeds below.
-                    to_confirm.append((b, push))
+                    to_confirm.append((b, push, stuck))
                 except OPNsenseClientError as exc:
                     _upsert_push(
                         db, push, b.id, "opnsense", router.id, now, status="error", error=str(exc)
@@ -368,13 +535,13 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
             # something changed OR there are memberships awaiting confirmation
             # (the latter covers retrying a prior pass whose reconfigure failed
             # while the IP already sits in the alias table).
-            if changed or to_confirm:
+            if added_vals or removed_vals or to_confirm:
                 try:
                     await client.alias_reconfigure()
                 except OPNsenseClientError as exc:
                     # The ruleset was NOT reloaded — do not claim these as
                     # pushed; mark them errored so the next sweep retries.
-                    for b, push in to_confirm:
+                    for b, push, _stuck in to_confirm:
                         _upsert_push(
                             db,
                             push,
@@ -384,6 +551,7 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
                             now,
                             status="error",
                             error=f"reconfigure failed: {exc}",
+                            place=alias,
                         )
                     summary.errors += len(to_confirm)
                     summary.ok = False
@@ -393,8 +561,8 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
                     return summary
 
             # Reconfigure succeeded (or nothing to apply) — confirm pushes.
-            for b, push in to_confirm:
-                _upsert_push(db, push, b.id, "opnsense", router.id, now)
+            for b, push, stuck in to_confirm:
+                _confirm(db, summary, push, b.id, "opnsense", router.id, now, alias, stuck)
     except OPNsenseClientError as exc:
         summary.ok = False
         summary.error = str(exc)
@@ -465,6 +633,19 @@ def _unifi_site(controller: UnifiController) -> str:
     return (controller.block_sync_site or "default").strip() or "default"
 
 
+def _unifi_take(client: UnifiClient, here: str, taken: list[str]) -> _Take:
+    async def take(site: str, mac: str) -> None:
+        try:
+            await client.unblock_client(site, mac)
+        except UnifiClientError as exc:
+            if not any(code in str(exc) for code in _UNIFI_GONE):
+                raise
+        else:
+            taken.append(_named(mac, site, here))
+
+    return take
+
+
 async def preview_unifi(db: AsyncSession, controller: UnifiController) -> TargetDiff:
     """Compute the add/remove diff for one UniFi target (push-row driven —
     the controller has no cheap 'list blocked' read)."""
@@ -479,16 +660,16 @@ async def preview_unifi(db: AsyncSession, controller: UnifiController) -> Target
     block_by_id = {b.id: b for b in blocks}
     pushes = await _load_pushes(db, "unifi", controller.id)
     owned = {block_by_id[bid].value for bid in pushes if bid in block_by_id}
+    site = _unifi_site(controller)
 
     for b in blocks:
         if block_is_active(b, now) and (
-            b.value not in owned or pushes[b.id].push_status != "pushed"
+            b.value not in owned
+            or pushes[b.id].push_status != "pushed"
+            or site not in _places(pushes[b.id], site)
         ):
             diff.to_add.append(b.value)
-    for bid, push in pushes.items():
-        b = block_by_id.get(bid)
-        if b is None or not block_is_active(b, now):
-            diff.to_remove.append(push_value_hint(push, b))
+    diff.to_remove = _would_remove(pushes, block_by_id, now, site)
     return diff
 
 
@@ -503,32 +684,22 @@ async def reconcile_unifi(db: AsyncSession, controller: UnifiController) -> Bloc
         controller.last_block_sync_error = cfg_err
         return summary
 
+    if not await _begin_pass(db, controller) or not controller.block_sync_enabled:
+        return summary  # the pass before is still at work, or a disarm came first
     now = datetime.now(UTC)
     site = _unifi_site(controller)
     blocks = await _load_blocks(db, "mac")
     block_by_id = {b.id: b for b in blocks}
     active_blocks = [b for b in blocks if block_is_active(b, now)]
-    pushes = await _load_pushes(db, "unifi", controller.id)
+    pushes = await _load_pushes(db, "unifi", controller.id, site)
     added_vals: list[str] = []
     removed_vals: list[str] = []
 
     try:
         async with _unifi_client(controller) as client:
+            take = _unifi_take(client, site, removed_vals)
             # Lift.
-            for bid, push in list(pushes.items()):
-                b = block_by_id.get(bid)
-                if b is not None and block_is_active(b, now):
-                    continue
-                try:
-                    if b is not None:
-                        await client.unblock_client(site, b.value)
-                        removed_vals.append(b.value)
-                    await db.delete(push)
-                    summary.removed += 1
-                except UnifiClientError as exc:
-                    push.push_status = "error"
-                    push.last_error = str(exc)
-                    summary.errors += 1
+            await _lift(db, summary, _to_lift(pushes, block_by_id, now), site, take, _SITE)
 
             # (Re)assert active blocks. block-sta is idempotent; because UniFi
             # has no "list blocked" read, a MAC an operator manually unblocked
@@ -542,12 +713,15 @@ async def reconcile_unifi(db: AsyncSession, controller: UnifiController) -> Bloc
                     or push.last_pushed_at is None
                     or (now - push.last_pushed_at).total_seconds() >= _UNIFI_REASSERT_SECONDS
                 )
-                if is_pushed and not stale:
+                if is_pushed and not stale and not _elsewhere(push, site):
                     continue
+                new = push is None or site not in (push.places or ())
                 try:
                     await client.block_client(site, b.value)
-                    _upsert_push(db, push, b.id, "unifi", controller.id, now)
-                    if not is_pushed:
+                    # Blocked on the new site by now, so it can leave the one before.
+                    stuck = await _leave(push, b.value, site, take, _SITE)
+                    _confirm(db, summary, push, b.id, "unifi", controller.id, now, site, stuck)
+                    if new:
                         added_vals.append(b.value)
                         summary.added += 1
                 except UnifiClientError as exc:
@@ -595,6 +769,21 @@ def _panos_client(fw: PANOSFirewall) -> PANOSClient:
     )
 
 
+def _panos_take(
+    client: PANOSClient, here: str, members: dict[str, set[str]], taken: list[str]
+) -> _Take:
+    """``members``: the addresses that carry each tag, read once."""
+
+    async def take(tag: str, address: str) -> None:
+        if tag not in members:
+            members[tag] = {r.ip for r in await client.list_registered_ips(tag)}
+        if address in members[tag]:
+            await client.unregister_ip_tag(address, tag)
+            taken.append(_named(address, tag, here))
+
+    return take
+
+
 def panos_config_error(fw: PANOSFirewall) -> str | None:
     if not fw.block_sync_enabled:
         return "block sync not armed on this target"
@@ -624,10 +813,7 @@ async def preview_panos(
     block_by_id = {b.id: b for b in blocks}
 
     owned = {block_by_id[bid].value for bid in pushes if bid in block_by_id}
-    for bid, push in pushes.items():
-        b = block_by_id.get(bid)
-        if b is None or not block_is_active(b, now):
-            diff.to_remove.append(push_value_hint(push, b))
+    diff.to_remove = _would_remove(pushes, block_by_id, now, fw.block_tag_name.strip())
 
     on_device: set[str] = set()
     if read_device:
@@ -657,12 +843,14 @@ async def reconcile_panos(db: AsyncSession, fw: PANOSFirewall) -> BlockSyncSumma
         fw.last_block_sync_error = cfg_err
         return summary
 
+    if not await _begin_pass(db, fw) or not fw.block_sync_enabled:
+        return summary  # the pass before is still at work, or a disarm came first
     now = datetime.now(UTC)
     tag = fw.block_tag_name.strip()
     blocks = await _load_blocks(db, "ip")
     block_by_id = {b.id: b for b in blocks}
     active_blocks = [b for b in blocks if block_is_active(b, now)]
-    pushes = await _load_pushes(db, "paloalto", fw.id)
+    pushes = await _load_pushes(db, "paloalto", fw.id, tag)
     added_vals: list[str] = []
     removed_vals: list[str] = []
 
@@ -670,37 +858,26 @@ async def reconcile_panos(db: AsyncSession, fw: PANOSFirewall) -> BlockSyncSumma
         async with _panos_client(fw) as client:
             regs = await client.list_registered_ips(tag)
             on_device = {r.ip for r in regs}
+            take = _panos_take(client, tag, {tag: on_device}, removed_vals)
 
             # Unregister blocks that are no longer active (or whose row is gone).
-            for bid, push in list(pushes.items()):
-                b = block_by_id.get(bid)
-                if b is not None and block_is_active(b, now):
-                    continue
-                value = b.value if b is not None else None
-                try:
-                    if value and value in on_device:
-                        await client.unregister_ip_tag(value, tag)
-                        removed_vals.append(value)
-                    await db.delete(push)
-                    summary.removed += 1
-                except PANOSClientError as exc:
-                    push.push_status = "error"
-                    push.last_error = str(exc)
-                    summary.errors += 1
+            await _lift(db, summary, _to_lift(pushes, block_by_id, now), tag, take, _TAG)
 
             # Register / re-assert active blocks.
             for b in active_blocks:
                 push = pushes.get(b.id)
                 confirmed = push is not None and push.push_status == "pushed"
                 on_dev = b.value in on_device
-                if confirmed and on_dev:
+                if confirmed and on_dev and not _elsewhere(push, tag):
                     continue
                 try:
                     if not on_dev:
                         await client.register_ip_tag(b.value, tag)
                         added_vals.append(b.value)
                         summary.added += 1
-                    _upsert_push(db, push, b.id, "paloalto", fw.id, now)
+                    # It carries the new tag by now, so it can lose the one before.
+                    stuck = await _leave(push, b.value, tag, take, _TAG)
+                    _confirm(db, summary, push, b.id, "paloalto", fw.id, now, tag, stuck)
                 except PANOSClientError as exc:
                     _upsert_push(
                         db, push, b.id, "paloalto", fw.id, now, status="error", error=str(exc)
@@ -759,6 +936,71 @@ async def _meraki_resolve(client: MerakiClient, networks: list, mac: str) -> tup
     return None
 
 
+async def _meraki_find(
+    client: MerakiClient, networks: list, mac: str
+) -> tuple[list[str], dict[str, str]]:
+    """A place, ``<network>/<client>``, for every network that knows a MAC address, and
+    the networks that could not be asked, with the reason."""
+    places: list[str] = []
+    unasked: dict[str, str] = {}
+    for net in networks:
+        try:
+            client_id = await client.find_client(net.id, mac)
+        except MerakiClientError as exc:
+            unasked[net.id] = f"could not ask network {net.name or net.id}: {exc}"
+            continue
+        if client_id is not None:
+            places.append(f"{net.id}/{client_id}")
+    return places, unasked
+
+
+async def _meraki_lift(
+    db: AsyncSession,
+    summary: BlockSyncSummary,
+    rows: Iterable[tuple[NetworkBlockPush, NetworkBlock | None]],
+    client: MerakiClient,
+    networks: list,
+    taken: list[str],
+) -> None:
+    """Set the clients back to Normal, each in the networks where it was blocked."""
+    names = {net.id: net.name or net.id for net in networks}
+
+    async def take(place: str, mac: str) -> None:
+        net_id, _, client_id = place.partition("/")
+        try:
+            await client.set_client_policy(net_id, client_id, "Normal")
+        except MerakiClientError as exc:
+            if exc.status_code != 404:  # 404: the network, or the client, is gone
+                raise
+        else:
+            if mac not in taken:
+                taken.append(mac)
+
+    def called(place: str) -> str:
+        net_id = place.partition("/")[0]
+        return f"network {names.get(net_id, net_id)}"
+
+    known: list[tuple[NetworkBlockPush, NetworkBlock | None]] = []
+    for push, b in rows:
+        if b is None or push.places is not None:
+            known.append((push, b))
+            continue
+        # Blocked by a version that did not keep where: every network that knows the client.
+        places, unasked = await _meraki_find(client, networks, b.value)
+        left = list(unasked.values())
+        if not left and not places and push.last_pushed_at is not None:
+            left = [_MERAKI_UNSEEN]
+        if left:
+            stuck = await _take_from(b.value, places, take, called)
+            push.push_status = "error"
+            push.last_error = "; ".join([*stuck.values(), *left])
+            summary.errors += 1
+        else:
+            push.places = places
+            known.append((push, b))
+    await _lift(db, summary, known, "", take, called)
+
+
 async def preview_meraki(db: AsyncSession, org: MerakiOrg) -> TargetDiff:
     """Compute the add/remove diff for one Meraki target (push-row driven — the
     Dashboard has no cheap 'list blocked' read)."""
@@ -799,6 +1041,8 @@ async def reconcile_meraki(db: AsyncSession, org: MerakiOrg) -> BlockSyncSummary
         org.last_block_sync_error = cfg_err
         return summary
 
+    if not await _begin_pass(db, org) or not org.block_sync_enabled:
+        return summary  # the pass before is still at work, or a disarm came first
     now = datetime.now(UTC)
     policy = org.block_policy_name.strip() or "Blocked"
     blocks = await _load_blocks(db, "mac")
@@ -813,23 +1057,8 @@ async def reconcile_meraki(db: AsyncSession, org: MerakiOrg) -> BlockSyncSummary
             networks = await client.list_networks(list(org.network_ids or []))
 
             # Lift — restore lifted/expired/deleted blocks to Normal.
-            for bid, push in list(pushes.items()):
-                b = block_by_id.get(bid)
-                if b is not None and block_is_active(b, now):
-                    continue
-                try:
-                    if b is not None:
-                        found = await _meraki_resolve(client, networks, b.value)
-                        if found is not None:
-                            net_id, client_id = found
-                            await client.set_client_policy(net_id, client_id, "Normal")
-                            removed_vals.append(b.value)
-                    await db.delete(push)
-                    summary.removed += 1
-                except MerakiClientError as exc:
-                    push.push_status = "error"
-                    push.last_error = str(exc)
-                    summary.errors += 1
+            ended = _to_lift(pushes, block_by_id, now)
+            await _meraki_lift(db, summary, ended, client, networks, removed_vals)
 
             # (Re)assert active blocks. Periodic re-assert because Meraki has no
             # "list blocked" read (mirrors UniFi).
@@ -863,7 +1092,11 @@ async def reconcile_meraki(db: AsyncSession, org: MerakiOrg) -> BlockSyncSummary
                         continue
                     net_id, client_id = found
                     await client.set_client_policy(net_id, client_id, policy)
-                    _upsert_push(db, push, b.id, "meraki", org.id, now)
+                    # A row of a version that did not keep where stays without: a lift
+                    # looks in every network, as this one may not be the only one.
+                    old = push is not None and push.places is None and push.last_pushed_at
+                    place = None if old else f"{net_id}/{client_id}"
+                    _upsert_push(db, push, b.id, "meraki", org.id, now, place=place)
                     if not is_pushed:
                         added_vals.append(b.value)
                         summary.added += 1
@@ -898,7 +1131,9 @@ def _upsert_push(
     *,
     status: str = "pushed",
     error: str | None = None,
+    place: str | None = None,
 ) -> None:
+    """``place``: where the value was put, kept on the row for the lift (#6990)."""
     if push is None:
         push = NetworkBlockPush(
             block_id=block_id,
@@ -910,6 +1145,44 @@ def _upsert_push(
     push.last_error = error
     if status == "pushed":
         push.last_pushed_at = now
+    if place is not None and place not in (push.places or ()):
+        push.places = [*(push.places or ()), place]
+
+
+async def _leave(
+    push: NetworkBlockPush | None,
+    value: str,
+    here: str,
+    take: _Take,
+    called: Callable[[str], str],
+) -> str | None:
+    """Take a value that is in ``here`` by now out of the places it was put in before.
+    Returns what it could not leave."""
+    before = _elsewhere(push, here)
+    if push is None or not before:
+        return None
+    stuck = await _take_from(value, before, take, called)
+    push.places = [p for p in push.places or () if p == here or p in stuck]
+    return "; ".join(stuck.values()) or None
+
+
+def _confirm(
+    db: AsyncSession,
+    summary: BlockSyncSummary,
+    push: NetworkBlockPush | None,
+    block_id: uuid.UUID,
+    target_kind: str,
+    target_id: uuid.UUID,
+    now: datetime,
+    here: str,
+    stuck: str | None,
+) -> None:
+    """The value is in ``here``. ``stuck`` is what it could not leave."""
+    status = "error" if stuck else "pushed"
+    _upsert_push(
+        db, push, block_id, target_kind, target_id, now, status=status, error=stuck, place=here
+    )
+    summary.errors += stuck is not None
 
 
 # ── Fan-out ──────────────────────────────────────────────────────────
@@ -963,31 +1236,31 @@ async def lift_all_for_target(
     summary = BlockSyncSummary(
         target_kind=target_kind, target_id=target.id, target_name=target.name
     )
+    if not await _begin_pass(db, target, _LIFT_WAIT_SECONDS):
+        summary.ok = False
+        summary.error = "another pass is still at work on this target"
+        target.last_block_sync_error = f"disarm-lift failed: {summary.error}"
+        return summary
     pushes = await _load_pushes(db, target_kind, target.id)
     if not pushes:
         return summary
     block_by_id = {b.id: b for b in (await db.execute(select(NetworkBlock))).scalars().all()}
+    rows = [(push, block_by_id.get(bid)) for bid, push in pushes.items()]
     removed_vals: list[str] = []
     try:
         if target_kind == "opnsense":
             router = target
             assert isinstance(router, OPNsenseRouter)
-            if not router.block_alias_name.strip() or not router.block_sync_api_key:
-                return summary  # no creds/alias to work with; leave rows as-is
+            if not router.block_sync_api_key:
+                return summary  # no creds to work with; leave rows as-is
             alias = router.block_alias_name.strip()
-            changed = False
             async with _opnsense_client(router) as client:
-                on_device = set(await client.alias_list_addresses(alias))
-                for bid, push in list(pushes.items()):
-                    b = block_by_id.get(bid)
-                    value = b.value if b is not None else None
-                    if value and value in on_device:
-                        await client.alias_delete_address(alias, value)
-                        changed = True
-                        removed_vals.append(value)
-                    await db.delete(push)
-                    summary.removed += 1
-                if changed:
+                members = {alias: await _opnsense_members(client, alias)} if alias else {}
+                on_device = members.get(alias, set())
+                await _opnsense_renamed(client, alias, on_device, pushes, block_by_id)
+                take = _opnsense_take(client, alias, members, removed_vals)
+                await _lift(db, summary, rows, alias, take, _ALIAS)
+                if removed_vals:
                     await client.alias_reconfigure()
         elif target_kind == "unifi":
             controller = target
@@ -1005,29 +1278,19 @@ async def lift_all_for_target(
                 return summary  # no creds to reach the controller; leave rows
             site = _unifi_site(controller)
             async with _unifi_client(controller) as client:
-                for bid, push in list(pushes.items()):
-                    b = block_by_id.get(bid)
-                    if b is not None:
-                        await client.unblock_client(site, b.value)
-                        removed_vals.append(b.value)
-                    await db.delete(push)
-                    summary.removed += 1
+                take = _unifi_take(client, site, removed_vals)
+                await _lift(db, summary, rows, site, take, _SITE)
         elif target_kind == "paloalto":
             fw = target
             assert isinstance(fw, PANOSFirewall)
-            if not fw.block_tag_name.strip() or not fw.block_sync_api_key_encrypted:
-                return summary  # no tag/creds to work with; leave rows as-is
+            if not fw.block_sync_api_key_encrypted:
+                return summary  # no creds to work with; leave rows as-is
             tag = fw.block_tag_name.strip()
             async with _panos_client(fw) as client:
-                regs = await client.list_registered_ips(tag)
-                on_device = {r.ip for r in regs}
-                for bid, push in list(pushes.items()):
-                    b = block_by_id.get(bid)
-                    if b is not None and b.value in on_device:
-                        await client.unregister_ip_tag(b.value, tag)
-                        removed_vals.append(b.value)
-                    await db.delete(push)
-                    summary.removed += 1
+                regs = await client.list_registered_ips(tag) if tag else []
+                members = {tag: {r.ip for r in regs}} if tag else {}
+                take = _panos_take(client, tag, members, removed_vals)
+                await _lift(db, summary, rows, tag, take, _TAG)
         else:
             org = target
             assert isinstance(org, MerakiOrg)
@@ -1035,22 +1298,18 @@ async def lift_all_for_target(
                 return summary  # no org/creds to work with; leave rows as-is
             async with _meraki_client(org) as client:
                 networks = await client.list_networks(list(org.network_ids or []))
-                for bid, push in list(pushes.items()):
-                    b = block_by_id.get(bid)
-                    if b is not None:
-                        found = await _meraki_resolve(client, networks, b.value)
-                        if found is not None:
-                            net_id, client_id = found
-                            await client.set_client_policy(net_id, client_id, "Normal")
-                            removed_vals.append(b.value)
-                    await db.delete(push)
-                    summary.removed += 1
-    except (OPNsenseClientError, UnifiClientError, PANOSClientError, MerakiClientError) as exc:
+                await _meraki_lift(db, summary, rows, client, networks, removed_vals)
+    except _CLIENT_ERRORS as exc:
         summary.ok = False
         summary.error = str(exc)
         target.last_block_sync_error = f"disarm-lift failed: {exc}"
         return summary
 
+    target.last_block_sync_error = None
+    if summary.errors:
+        summary.ok = False
+        summary.error = f"{summary.errors} block(s) could not be lifted"
+        target.last_block_sync_error = f"disarm-lift failed: {summary.error}"
     target.last_block_sync_at = datetime.now(UTC)
     _audit_device_push(db, target_kind, target.id, target.name, [], removed_vals)
     return summary

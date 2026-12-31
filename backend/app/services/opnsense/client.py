@@ -1027,6 +1027,20 @@ class OPNsenseClient:
                 out.append(ip)
         return out
 
+    async def alias_exists(self, alias: str) -> bool:
+        """Whether the firewall has an alias of that name. ``alias_list_addresses`` cannot
+        say: a name that the firewall does not have lists as empty.
+
+        ``GET /api/firewall/alias/getAliasUUID/{alias}`` returns ``{"uuid": "..."}``, and
+        ``[]`` for a name that it does not have.
+        """
+        body = await self._get(f"/api/firewall/alias/getAliasUUID/{alias}")
+        if isinstance(body, dict) and body.get("uuid"):
+            return True
+        if body == []:
+            return False
+        raise OPNsenseClientError(f"is there an alias {alias}: unexpected answer {str(body)[:200]}")
+
     async def alias_add_address(self, alias: str, address: str) -> None:
         """Add one IP to a table alias.
 
