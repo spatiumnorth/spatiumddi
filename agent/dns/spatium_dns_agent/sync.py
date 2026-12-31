@@ -2333,6 +2333,10 @@ class SyncLoop:
         while not self._stop.is_set():
             self._take_rerender()
             self._take_resign()
+            try:
+                self.driver.send_due_notifies()
+            except Exception:  # noqa: BLE001 — the daemon sends them later by itself
+                log.exception("send_due_notifies_failed")
             self._poll_once()
             self._report_unsigned_zones()
             if time.monotonic() >= self._dnssec_refresh_at:

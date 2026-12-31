@@ -1,11 +1,13 @@
 """The full write of a PowerDNS server after a restore (#7319).
 
-A restore has every server write all its zones again. Two things kept a zone from
-serving what was restored:
+A restore has every server write all its zones again, and two things came in the way:
 
 * a zone that RFC 2136 clients write to is not swept, so a name that was an address
   and is an alias in the restored records (or the other way round) kept what it held.
-  PowerDNS refuses a record beside an alias, and the name never got the restored one.
+  PowerDNS refuses a record beside an alias, and the name never got the restored one;
+* after each zone the agent had PowerDNS queue a NOTIFY, and waited for it. PowerDNS
+  answers when it has looked the zone's name servers up. Without a resolver that answers,
+  each zone took 10 s, before the next one was written and before any was reported.
 """
 
 from __future__ import annotations
@@ -17,7 +19,10 @@ from typing import Any
 import httpx
 import pytest
 
+from spatium_dns_agent.drivers import powerdns
+from spatium_dns_agent.drivers.powerdns import PowerDNSDriver
 from tests.test_powerdns_serial_owner import FakePdns, _driver, _install
+from tests.test_sync_partial_apply import _bundle, _Client, _loop, _Resp
 
 ZONE = "corp.test."
 WWW = f"www.{ZONE}"
@@ -45,7 +50,11 @@ class _Pdns(FakePdns):
                         json={"error": f"RRset {name} IN {rtype}: Conflicts with pre-existing RRset"},
                     )
                 held.add((name, rtype))
-        return super().handle(request)
+        answer = super().handle(request)
+        if request.method == "GET" and request.url.path.endswith("/zones"):
+            listed = [{**z, "serial": self.serial(z["name"])} for z in answer.json()]
+            return httpx.Response(200, json=listed)
+        return answer
 
     def reads(self) -> list[str]:
         """The zones that were read whole."""
@@ -148,3 +157,112 @@ def test_a_zone_that_cannot_be_read_keeps_its_refusal(
         (LAPTOP, "A"): ["192.0.2.12"],
     }, "every other record is served"
     assert drv.unconverged_zones() == {"corp.test"}
+
+
+# ── the secondaries are told when everything is written and reported ─────────
+
+
+class _NoResolver(_Pdns):
+    """Its lookup of a zone's name servers never ends: a NOTIFY request runs into the
+    limit the agent gave it, and the clock with it."""
+
+    now = 1000.0
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/notify"):
+            self.calls.append(("NOTIFY", request.url.path, None))
+            self.now += request.extensions["timeout"]["read"]
+            raise httpx.ReadTimeout("timed out", request=request)
+        return super().handle(request)
+
+
+class _Server(PowerDNSDriver):
+    """The driver without its daemon: it writes the zones of the bundle."""
+
+    def render(self, bundle: dict[str, Any]) -> None:
+        self.payload = bundle["payload"]
+
+    def validate(self) -> None:
+        return None
+
+    def swap_and_reload(self) -> None:
+        self._reconcile_zones("k", self.payload)
+
+    def daemon_running(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize("zones", [2, 60])
+def test_a_full_write_waits_for_no_notify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zones: int
+) -> None:
+    fake = _NoResolver()
+    _install(monkeypatch, fake)
+    monkeypatch.setattr(powerdns.time, "monotonic", lambda: fake.now)
+    names = [f"z{i}.test." for i in range(zones)]
+    driver = _Server(tmp_path)
+    driver._reconcile_zones("k", [_zone(n, 5, kind="Master") for n in names])
+    fake.calls.clear()
+    loop = _loop(tmp_path, driver, monkeypatch)  # type: ignore[arg-type]
+    op = {
+        "op_id": "1",
+        "op": "create",
+        "zone_name": names[0],
+        "dispatch": 0,
+        "target_serial": 7,
+        "record": {
+            "name": "new",
+            "type": "A",
+            "value": "192.0.2.3",
+            "rrset": {"ttl": 60, "members": [{"value": "192.0.2.3"}]},
+        },
+    }
+    bundle = {
+        **_bundle("restored"),
+        "zones": [{"name": n, "serial": 6} for n in names],
+        "payload": [_zone(n, 6, kind="Master") for n in names],
+        "pending_record_ops": [op],
+    }
+
+    class Api(_Client):
+        def get(self, *args: Any, **kwargs: Any) -> _Resp:
+            if not fake.calls:
+                return super().get(*args, **kwargs)
+            loop.stop()
+            resp = _Resp({})
+            resp.status_code = 304
+            return resp
+
+        def post(self, url: str, *args: Any, **kwargs: Any) -> _Resp:
+            if url.endswith("/zone-state"):
+                fake.calls.append(("REPORT", str(len(kwargs["json"]["zones"])), None))
+            return _Resp({})
+
+    monkeypatch.setattr(loop, "_client", lambda **_: Api(bundle))
+
+    loop.run()
+
+    steps = {"PATCH", "REPORT", "NOTIFY"}
+    done = [m if m != "REPORT" else (m, p) for m, p, _ in fake.calls if m in steps]
+    # Every zone is written, then reported, then the op is applied and reported.
+    assert done[: zones + 3] == ["PATCH"] * zones + [
+        ("REPORT", str(zones)),
+        "PATCH",
+        ("REPORT", "1"),
+    ]
+    # One request ran into the limit. The rest is PowerDNS's own to send.
+    assert done[zones + 3 :] == ["NOTIFY"]
+    assert fake.now == 1000.0 + powerdns._PDNS_API_TIMEOUT
+
+
+def test_every_zone_is_asked_for_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _Pdns()
+    _install(monkeypatch, fake)
+    drv = _driver(tmp_path)
+    names = [f"z{i}.test." for i in range(3)]
+    for serial in (5, 6, 7):
+        drv._reconcile_zones("k", [_zone(n, serial, kind="Master") for n in names])
+    for _ in range(2):
+        drv.send_due_notifies()
+    asked = [p for m, p, _ in fake.calls if p.endswith("/notify")]
+    assert asked == [f"/zones/{n}/notify" for n in names]

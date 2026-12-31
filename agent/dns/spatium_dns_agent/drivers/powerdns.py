@@ -2097,7 +2097,7 @@ class PowerDNSDriver(DriverBase):
                 )
                 resp = client.patch(url, headers=headers, json={"rrsets": [desired, *soa_rrsets]})
                 if resp.status_code < 400 and soa_rrsets and notify:
-                    self._send_notify(client, headers, zone)
+                    self._notify_later(zone)
             if resp.status_code >= 400:
                 self._forget_reached(zone)
                 raise RuntimeError(
@@ -2201,7 +2201,7 @@ class PowerDNSDriver(DriverBase):
             body = {"rrsets": [rrset, *soa_rrsets]}
             resp = client.patch(url, headers=headers, json=body)
             if resp.status_code < 400 and soa_rrsets and notify:
-                self._send_notify(client, headers, zone)
+                self._notify_later(zone)
             if resp.status_code >= 400:
                 self._forget_reached(zone)
                 raise RuntimeError(
@@ -3364,7 +3364,7 @@ class PowerDNSDriver(DriverBase):
                             and soa_landed
                             and _kind_category(desired_kind) == "primary"
                         ):
-                            self._send_notify(client, headers, zone_name)
+                            self._notify_later(zone_name)
 
                 # Dynamic-update (RFC 2136) ACL metadata (issue #641).
                 failures.extend(
@@ -3511,26 +3511,56 @@ class PowerDNSDriver(DriverBase):
             return f"read SOA: HTTP {resp.status_code} {_pdns_error(resp)}", None
         return None, doc
 
-    def _send_notify(self, client: httpx.Client, headers: dict[str, str], zone: str) -> None:
-        """Queue a NOTIFY now (#1967). PowerDNS sends one on its own cycle
-        (``xfr-cycle-interval``, 60 s) once ``primary=yes``; this makes a
-        change reach a secondary in seconds. Best-effort: the cycle is the
-        safety net."""
-        try:
-            resp = client.put(f"{_PDNS_API_BASE}/zones/{zone}/notify", headers=headers)
-            if resp.status_code >= 400:
-                log.info(
-                    "powerdns_notify_not_queued",
-                    zone=zone,
-                    status=resp.status_code,
-                    body=resp.text[:200],
-                )
-        except httpx.HTTPError as exc:
-            log.info("powerdns_notify_failed", zone=zone, error=str(exc))
+    def _notify_later(self, zone: str) -> None:
+        """Note a zone with a new serial for :meth:`send_due_notifies`."""
+        due = getattr(self, "_notify_due", None)
+        if due is None:
+            due = self._notify_due = {}
+        due[zone] = None  # once, in the order written
+
+    def send_due_notifies(self) -> None:
+        """Queue the NOTIFYs of what was written since the last call (#1967).
+        PowerDNS sends them on its own cycle (``xfr-cycle-interval``, 60 s) once
+        ``primary=yes``; this makes a change reach a secondary in seconds.
+        Best-effort: the cycle is the safety net.
+
+        PowerDNS answers only when it has looked up the zone's name servers.
+        Without a resolver that answers, that took the whole limit for each
+        zone, one after the other within the full write (#7319). So the sync
+        loop asks once everything is written and reported, and all the zones
+        share one limit: what it does not reach is left to the cycle."""
+        due = list(getattr(self, "_notify_due", None) or ())
+        self._notify_due = {}
+        if not due:
+            return
+        headers = {
+            "X-API-Key": self._load_or_generate_api_key(),
+            "Content-Type": "application/json",
+        }
+        deadline = time.monotonic() + _PDNS_API_TIMEOUT
+        with httpx.Client(timeout=_PDNS_API_TIMEOUT) as client:
+            for sent, zone in enumerate(due):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    log.info("powerdns_notify_left_to_its_cycle", zones=len(due) - sent)
+                    return
+                try:
+                    resp = client.put(
+                        f"{_PDNS_API_BASE}/zones/{zone}/notify", headers=headers, timeout=left
+                    )
+                    if resp.status_code >= 400:
+                        log.info(
+                            "powerdns_notify_not_queued",
+                            zone=zone,
+                            status=resp.status_code,
+                            body=resp.text[:200],
+                        )
+                except httpx.HTTPError as exc:
+                    log.info("powerdns_notify_failed", zone=zone, error=str(exc))
 
     def _request_axfr(self, client: httpx.Client, headers: dict[str, str], zone: str) -> None:
         """Ask a secondary to transfer now rather than at its next refresh
-        cycle (#1967). Best-effort, like ``_send_notify``."""
+        cycle (#1967). Best-effort, like ``send_due_notifies``."""
         try:
             resp = client.put(f"{_PDNS_API_BASE}/zones/{zone}/axfr-retrieve", headers=headers)
             if resp.status_code >= 400:
