@@ -40,6 +40,7 @@ least clever code in the package:
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -665,9 +666,11 @@ async def execute_rollback(
     raise ValueError(f"Unsupported cutover item kind {item.kind!r}")
 
 
-#: How long a way back waits for the lease and reservation lists of Windows,
-#: which has every scope of the server to go through.
-_WAY_BACK_READ_SECONDS = 60
+#: A way back answers within this time, counted from its start: the console's
+#: proxy gives up after 60 s, and the list of devices would be lost with it.
+_WAY_BACK_ANSWER_SECONDS = 45
+#: What the lease read gets at the least, however long the switch itself took.
+_WAY_BACK_READ_MIN_SECONDS = 5
 
 
 async def _clients_windows_does_not_know(
@@ -676,6 +679,7 @@ async def _clients_windows_does_not_know(
     server: DHCPServer,
     scope: DHCPScope,
     source_ref: str,
+    read_seconds: float,
 ) -> tuple[list[dict[str, str]], bool]:
     """``(clients, windows_was_read)`` for a way back (#7394).
 
@@ -687,8 +691,6 @@ async def _clients_windows_does_not_know(
     only). When Windows cannot be read, every holder is listed. Never raises
     for the Windows side: it is serving again by now.
     """
-    from app.services.cutover.parity import match_source_scope  # noqa: PLC0415
-
     rows = (
         await db.execute(
             select(DHCPLease.ip_address, DHCPLease.mac_address, DHCPLease.hostname)
@@ -710,11 +712,8 @@ async def _clients_windows_does_not_know(
 
     was_read = True
     try:
-        async with asyncio.timeout(_WAY_BACK_READ_SECONDS):
-            known = await driver.get_scope_leases(server, source_ref)
-            scopes = await driver.get_scopes(server)
-        source = match_source_scope(scopes, subnet_cidr="", source_scope_id=source_ref)
-        known = known + list((source or {}).get("statics") or [])
+        async with asyncio.timeout(read_seconds):
+            known = await driver.get_scope_holders(server, source_ref)
     except Exception as exc:  # noqa: BLE001 — the list is then the whole of it
         logger.warning("cutover_rollback_windows_leases_unread", error=str(exc))
         known, was_read = [], False
@@ -757,6 +756,7 @@ async def _rollback_dhcp(
     Mirror image of the cutover ordering, for the same reason: a gap with no
     DHCP server is survivable, an overlap with two is not.
     """
+    started = time.monotonic()
     scope = await _require_scope(db, item)
     source_server = await _require_source_dhcp_server(db, plan)
     driver = WindowsDHCPReadOnlyDriver()
@@ -921,7 +921,12 @@ async def _rollback_dhcp(
     # #7394 — only now: Windows serves again and that is recorded, whatever
     # becomes of the reads below.
     clients, windows_was_read = await _clients_windows_does_not_know(
-        db, driver, source_server, scope, ref
+        db,
+        driver,
+        source_server,
+        scope,
+        ref,
+        max(_WAY_BACK_READ_MIN_SECONDS, _WAY_BACK_ANSWER_SECONDS - (time.monotonic() - started)),
     )
     warnings: list[str] = []
     if clients:

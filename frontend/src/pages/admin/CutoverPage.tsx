@@ -2761,7 +2761,7 @@ function RunbookModal({
   );
 }
 
-function TimelineModal({
+export function TimelineModal({
   planId,
   canQuery,
   onClose,
@@ -2805,6 +2805,14 @@ function TimelineModal({
                   </span>
                 </div>
                 <p className="mt-1 break-words text-xs">{e.summary}</p>
+                <div className="text-xs">
+                  <ClientsToCheck
+                    clients={
+                      (e.detail as Partial<CutoverSwitchResult> | null)
+                        ?.clients_to_check ?? []
+                    }
+                  />
+                </div>
               </li>
             ))}
           </ul>

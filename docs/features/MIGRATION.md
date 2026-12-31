@@ -1267,9 +1267,11 @@ A DHCP way back is not invisible to clients. A device that got its
 address after the switch is unknown to Windows, which has the address as
 free; so is, once its Windows lease has run out, a device that the lease
 handover reserved on the SpatiumDDI scope. The answer lists them in
-`clients_to_check` (also kept in the timeline): every active SpatiumDDI
+`clients_to_check`: every active SpatiumDDI
 lease of the scope for which Windows has no lease or reservation with the
-same address and MAC, or all of them when Windows cannot be read. For
+same address and MAC, or all of them when Windows cannot be read, or
+not within 45 seconds. The plan's timeline in the console lists them
+too. For
 each, renew its address on the device, or reserve it on Windows after
 checking that nobody else has it by now.
 

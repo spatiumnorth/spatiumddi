@@ -101,6 +101,9 @@ class _FakeDHCPDriver:
     async def get_scope_leases(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
         return list(self._leases)
 
+    async def get_scope_holders(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
+        return list(self._leases)
+
     async def set_scope_state(self, server: Any, scope_id: str, *, active: bool) -> None:
         self.state_calls.append((scope_id, active))
 

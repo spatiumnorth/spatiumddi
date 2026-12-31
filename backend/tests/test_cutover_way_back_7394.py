@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from sqlalchemy import select
 
+from app.drivers.dhcp import windows as windows_drv
 from app.models.cutover import CutoverItem
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.services.cutover import runbook as runbook_mod
@@ -72,7 +74,7 @@ async def test_way_back_lists_every_holder_when_windows_cannot_be_read(
     async def _unreadable(server: Any, scope_id: str) -> list[dict[str, Any]]:
         raise RuntimeError("access denied")
 
-    switch.windows.get_scope_leases = _unreadable  # type: ignore[method-assign]
+    switch.windows.get_scope_holders = _unreadable  # type: ignore[method-assign]
 
     res = await switch.post("rollback")
     assert res.status_code == 200, res.text
@@ -88,7 +90,8 @@ async def test_way_back_is_recorded_before_windows_is_read_again(
 ) -> None:
     """A Windows server that hangs on the lease read cannot undo the record."""
     await _switch_with_leases(switch)
-    monkeypatch.setattr(switch_svc, "_WAY_BACK_READ_SECONDS", 0.05)
+    monkeypatch.setattr(switch_svc, "_WAY_BACK_ANSWER_SECONDS", 0)
+    monkeypatch.setattr(switch_svc, "_WAY_BACK_READ_MIN_SECONDS", 0.05)
     stages: list[str] = []
 
     async def _hangs(server: Any, scope_id: str) -> list[dict[str, Any]]:
@@ -97,12 +100,47 @@ async def test_way_back_is_recorded_before_windows_is_read_again(
         await asyncio.sleep(30)
         return []
 
-    switch.windows.get_scope_leases = _hangs  # type: ignore[method-assign]
+    switch.windows.get_scope_holders = _hangs  # type: ignore[method-assign]
 
     res = await switch.post("rollback")
     assert res.status_code == 200, res.text
     assert stages == ["rolled_back"]
     assert "could not be read" in res.json()["warnings"][0]
+
+
+def test_way_back_answers_before_the_console_gives_up() -> None:
+    """nginx waits 60 s for an answer; the read has to end well before."""
+    longest = switch_svc._WAY_BACK_ANSWER_SECONDS + switch_svc._WAY_BACK_READ_MIN_SECONDS
+    assert longest <= 50
+
+
+async def test_holders_are_read_in_one_call_for_one_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts: list[str] = []
+    rows = [
+        {"IPAddress": "10.20.0.5", "ClientId": "aa-bb-cc-00-00-05", "AddressState": "Active"},
+        {"IPAddress": "10.20.0.6", "ClientId": "aa-bb-cc-00-00-06", "AddressState": "Expired"},
+        {
+            "IPAddress": "10.20.0.7",
+            "ClientId": "aa-bb-cc-00-00-07",
+            "AddressState": "ActiveReservation",
+        },
+    ]
+
+    def _run(server: Any, creds: Any, script: str, **kw: Any) -> str:
+        scripts.append(script)
+        return json.dumps(rows)
+
+    monkeypatch.setattr(windows_drv, "_load_credentials", lambda server: {})
+    monkeypatch.setattr(windows_drv, "_run_ps", _run)
+
+    held = await windows_drv.WindowsDHCPReadOnlyDriver().get_scope_holders(object(), "10.20.0.0")
+
+    assert [h["ip_address"] for h in held] == ["10.20.0.5", "10.20.0.7"]
+    assert len(scripts) == 1
+    assert "Get-DhcpServerv4Scope" not in scripts[0], "not the whole server"
+    assert "Get-DhcpServerv4Reservation -ScopeId $sid" in scripts[0]
 
 
 async def test_runbook_rollback_speaks_of_newer_devices(db_session) -> None:  # type: ignore[no-untyped-def]
