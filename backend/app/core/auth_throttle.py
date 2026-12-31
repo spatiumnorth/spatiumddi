@@ -372,6 +372,21 @@ async def refund_login_attempt(username: str, claim: LoginClaim) -> None:
         logger.warning("login_fail_ceiling_redis_unavailable", error=str(exc))
 
 
+async def clear_login_throttle(username: str) -> None:
+    """Forget the failed passwords counted against ``username``, for an account
+    just recovered on the host (#7373). The install-wide budget stays.
+    Best-effort: with Redis down nothing is counted against anybody."""
+    user_key, _global_key = _login_fail_keys(username)
+    try:
+        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        try:
+            await r.delete(user_key)
+        finally:
+            await r.aclose()
+    except Exception as exc:  # noqa: BLE001 — the recovery is already committed
+        logger.warning("login_fail_ceiling_redis_unavailable", error=str(exc))
+
+
 async def e911_self_query_rate_limited(ip: str | None) -> bool:
     """Per-source-IP budget on the unauthenticated HELD self-query (#972).
 

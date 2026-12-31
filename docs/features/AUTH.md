@@ -386,7 +386,8 @@ session alone doesn't prove and an SSO account has no local password.
     enrolment, behind the usual step-up.
   - The two-person approval module does not cover it (it covers deletes
     and feature modules), and the Operator Copilot has no tool for it.
-  - If no superadmin can sign in, do it on the host: see
+  - If no superadmin can sign in, do it on the host with
+    `python -m app.core.recover_admin`, which also sets a new password: see
     [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 - **A stored factor that can no longer be decrypted** (the install's
   encryption key changed) answers `409` at sign-in, disable and code

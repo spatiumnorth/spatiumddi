@@ -367,25 +367,75 @@ the damaged lines) under the header of the live file.
 
 ## Resetting the admin password
 
-Documented inline in `CLAUDE.md` under *Development Commands → Reset
-admin password*. Reproduced here so operators don't need to open
-`CLAUDE.md`:
+**Symptom:** no superadmin can sign in: a lost password or second factor, a
+locked or disabled account, a removed superadmin right, a deleted `admin`.
+(While another superadmin can sign in, use the **Users** page instead.)
+
+One command in the api image makes one **local** superadmin able to sign in
+again. It needs a shell on the host or access to the cluster, and the database.
+The api itself may be down.
+
+**Docker Compose**, in a terminal (it asks for the new password twice, without
+showing it):
 
 ```bash
-docker compose exec api python - <<'EOF'
-import asyncio
-from sqlalchemy import update
-from app.core.security import hash_password
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
-        await db.commit()
-asyncio.run(reset())
-EOF
+docker compose exec api python -m app.core.recover_admin --username admin
 ```
+
+**Docker Compose without a terminal** (a script, a pipe). `-T` is required, or
+`exec` stops with *cannot attach stdin to a TTY-enabled container*:
+
+```bash
+docker compose exec -T api python -m app.core.recover_admin --username admin --generate-password
+# or give the password on standard input:
+docker compose exec -T api python -m app.core.recover_admin --username admin --password-stdin < password.txt
+```
+
+If the api container is not running, use
+`docker compose run --rm api python -m app.core.recover_admin …` instead of
+`exec`.
+
+**Appliance**, on the console or over SSH:
+
+```bash
+sudo k3s kubectl -n spatium exec -it deploy/spatium-control-spatiumddi-api -c api -- \
+  python -m app.core.recover_admin --username admin
+```
+
+**Kubernetes / Helm.** The Deployment is `<release>-spatiumddi-api` (only
+`<release>-api` when the release name contains `spatiumddi`):
+
+```bash
+kubectl -n <namespace> exec -it deploy/<release>-spatiumddi-api -c api -- \
+  python -m app.core.recover_admin --username admin
+```
+
+What it does to the account, in one step:
+
+- sets the new password, which must be changed at the next sign-in. The
+  password policy applies; the password history is not consulted, as for a
+  reset on the Users page;
+- enables the account, makes it superadmin, lifts the lockout and the sign-in
+  throttle for the name;
+- removes the second factor and the recovery codes, also when they can no
+  longer be decrypted;
+- ends the account's open sessions. Its API tokens keep working unless you add
+  `--revoke-api-tokens`, or the account was disabled;
+- writes a `user.recovered` row to the audit log.
+
+Other cases:
+
+- **Which account?** Run the command without `--username` to list the local
+  superadmins. Names are compared as the sign-in form compares them, letter
+  case and spaces included.
+- **No such account** (`admin` was deleted, or renamed): add `--create`, and
+  `--email` if you want one.
+- **A directory account** (LDAP, OIDC, SAML, RADIUS, TACACS+) is refused.
+  Repair it in the directory, or make a separate local superadmin with
+  `--username <new name> --create`.
+- **The database is unreachable, or its schema does not match the image:** the
+  command says so and changes nothing. Start PostgreSQL, or run the
+  migrations, first.
 
 ---
 

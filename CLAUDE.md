@@ -605,20 +605,9 @@ docker compose logs -f dns-bind9-dev dhcp-kea   # requires the profile to be on
 # Frontend-only dev loop (outside Docker — Node 20+)
 cd frontend && npm install && npm run dev
 
-# Reset admin password (if locked out)
-docker compose exec api python - <<'EOF'
-import asyncio
-from sqlalchemy import update
-from app.core.security import hash_password
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
-        await db.commit()
-asyncio.run(reset())
-EOF
+# Reset admin password (if locked out) — docs/TROUBLESHOOTING.md has the other
+# options (--create, --generate-password with `exec -T`, k8s, appliance)
+docker compose exec api python -m app.core.recover_admin --username admin
 ```
 
 Frontend theme: dark/light/system toggle; CSS vars in `frontend/src/index.css`; toggle in Header component.
