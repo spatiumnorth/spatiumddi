@@ -68,8 +68,20 @@ def txt_text(value: str) -> str:
     return b"".join(txt_strings(value or "")).decode("utf-8", "replace")
 
 
+def _unicode_label(label: str) -> str:
+    if not label.startswith("xn--"):
+        return label
+    try:
+        return label[4:].encode("ascii").decode("punycode")
+    except UnicodeError:
+        return label
+
+
 def _name_form(value: str) -> str:
-    return (value or "").strip().lower().rstrip(".")
+    """A name target as it is compared. A read gives ``xn--`` labels, and a
+    damaged copy is of the letters those stand for, so they are decoded."""
+    text = (value or "").strip().lower().rstrip(".")
+    return ".".join(_unicode_label(label) for label in text.split("."))
 
 
 def _struct(rtype: str, record: Any) -> tuple[Any, ...]:

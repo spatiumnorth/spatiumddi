@@ -156,7 +156,8 @@ class _Driver:
         self.calls: list[dict[str, Any]] = []
 
     async def read_reservations(self, server: Any, **kw: Any) -> Any:
-        return {"ids": [], "rows": [{"name": "réception", "description": GOOD}]}
+        row = {"ip": "10.20.0.9", "name": "réception", "description": GOOD}
+        return {"ids": [], "rows": [row]}
 
     async def restore_reservations(self, server: Any, **kw: Any) -> None: ...
 
