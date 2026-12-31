@@ -111,8 +111,15 @@ def test_stored_dns_bundle_entries_are_left_out() -> None:
     ]
     untouched = ["192.0.2.1", f"{_ZONED} port 53"]
     assert agent_config._drop_bad_server_entries(untouched, where="t") is untouched
-    # A match list that empties, or loses a negation, denies.
-    for stored in ([bad], ["any", f"!{_ZONED}"]):
+    # A match list keeps the address; one that loses an entry denies.
+    for stored, shipped in (([bad], ["fe80::1"]), (["any", f"!{_ZONED}"], ["any", "!fe80::1"])):
+        assert (
+            agent_config._drop_undefined_key_refs(
+                stored, frozenset(), where="t", deny_if_emptied=True
+            )
+            == shipped
+        )
+    for stored in (["fe80::1::2%eth0"], ["any", "!fe80::1::2%eth0"]):
         assert agent_config._drop_undefined_key_refs(
             stored, frozenset(), where="t", deny_if_emptied=True
         ) == ["none"]
@@ -127,14 +134,23 @@ def test_stored_dns_bundle_entries_are_left_out() -> None:
         deny_if_emptied=True,
         bind9_refused_prefixes="network",
     ) == ["fe80::/64"]
-    assert agent_config._drop_undefined_key_refs([_ZONED], frozenset(), where="acl:office") == []
+    assert agent_config._drop_undefined_key_refs([_ZONED], frozenset(), where="acl:office") == [
+        "fe80::1"
+    ]
     entry = agent_config._entry_dict("a.example", "block", "sinkhole", None, False, bad)
     assert "sinkhole_ip" not in entry
     kept = agent_config._safe_update_acl(
         uuid.uuid4(),
         [{"action": "grant", "match_kind": "ip", "ip_cidr": bad}],
     )
-    assert kept == []
+    assert [e["ip_cidr"] for e in kept] == ["fe80::1"]
+    assert (
+        agent_config._safe_update_acl(
+            uuid.uuid4(),
+            [{"action": "grant", "match_kind": "ip", "ip_cidr": "fe80::1::2%eth0"}],
+        )
+        == []
+    )
 
 
 # ── over the API ──────────────────────────────────────────────────────
