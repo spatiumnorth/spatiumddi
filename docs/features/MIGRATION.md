@@ -626,13 +626,21 @@ is `backend/app/services/netbox_import/`; the router lives at
 | `/api/tenancy/tenants/` | `Customer` (ownership FK, **not** the space boundary) |
 | `/api/dcim/sites/` (+ regions) | `Site` (region is the single parent axis; site-groups fold into `tags`) |
 | `/api/ipam/aggregates/` | top-level `IPBlock` |
-| `/api/ipam/prefixes/` | `IPBlock` (container) **or** `Subnet` (leaf), by NetBox `status` |
+| `/api/ipam/prefixes/` | `IPBlock` (status `container`, or a smaller prefix inside it) **or** `Subnet` (every other one) |
 | `/api/ipam/ip-addresses/` | `IPAddress` (mask stripped, `dns_name` → fqdn) |
 | `/api/ipam/vlans/` | `VLAN` under a synthesized router |
 
 DCIM devices / racks / cables / interfaces, circuits, and write-back to
 NetBox are **out of scope** — the `assigned_object` on an IP is read
 for hostname enrichment only, never imported as its own row.
+
+**Addresses without a subnet.** A block holds no addresses. When a prefix
+becomes one because of a smaller prefix inside it, its addresses that are in
+none of the smaller ones have no subnet to go to. An office `/24` with one
+`/32` in it is such a prefix. An address that is in no prefix at all has none
+either. The preview leaves these addresses out of the plan and says how many
+there are, prefix by prefix. To import them too, make a subnet for them in
+that block, or a prefix for them in NetBox, and import again.
 
 ### Flow — test → preview → commit
 

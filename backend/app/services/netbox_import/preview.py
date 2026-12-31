@@ -69,6 +69,7 @@ from .fetch import (
     fetch_vlans,
     fetch_vrfs,
 )
+from .hosts import with_a_subnet
 from .mapping import (
     classify_prefixes,
     map_address,
@@ -156,7 +157,7 @@ async def preview_netbox_import(
     within_include = filters.get("within_include")
 
     warnings: list[str] = []
-    first: list[str] = []  # of the warnings, those on where VRFs end up
+    first: list[str] = []  # of the warnings, those on where VRFs and hosts end up
 
     async with NetBoxClient(base_url=base_url, token=token, verify_tls=verify_tls) as nb:
         version = await nb.detect_version()
@@ -337,6 +338,8 @@ async def preview_netbox_import(
             ib.space_name = None
         blocks.append(ib)
 
+    aggregates = len(blocks)
+
     # ── Prefixes → blocks / subnets (classify whole pull parent-first) ──
     decisions = classify_prefixes(raw_prefixes)
     subnets: list[ImportedSubnet] = []
@@ -401,6 +404,16 @@ async def preview_netbox_import(
         # most-specific imported subnet regardless.
         ia.space_name = _space_for(ip.get("vrf"))
         addresses.append(ia)
+    addresses, lost = await with_a_subnet(
+        db,
+        addresses,
+        subnets=subnets,
+        enclosing=blocks[aggregates:],
+        space_strategy=space_strategy,
+        target_space_id=target_space_id,
+        filtered=any(filters.values()),
+    )
+    first += lost
 
     preview = ImportPreview(
         source="netbox",
