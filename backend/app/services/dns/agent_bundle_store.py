@@ -119,7 +119,9 @@ _MAX_ERROR = 2000
 # 20: an address entry whose zone index (``%...``) is not a usable interface
 #   name is left out. Unchanged for every group without one.
 # 21: an ACL or list that such a left-out entry would widen ships as ``none``.
-RENDERER_REVISION = 21
+# 22: an address in a list that matches clients ships without its zone index
+#   instead of being left out, so 21 is only for text that is no address.
+RENDERER_REVISION = 22
 
 
 def _serves(revision: int | None) -> bool:
