@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +33,7 @@ from app.services.cloud.reconcile import ReconcileSummary, reconcile_endpoint
 from app.services.dns.sync_check import compute_subnet_dns_drift
 from app.services.kubernetes.client import _K8sLBService, _K8sNode, _K8sPod
 from app.services.kubernetes.reconcile import reconcile_cluster
+from tests.test_ansible_inventory import _admin_token
 from tests.test_cloud_aws import _ec2_full, _elb_stubs, _make_connector, _StubClient
 from tests.test_cloud_reconcile import (
     _FakeConnector,
@@ -474,6 +476,42 @@ async def test_a_pod_never_has_two_rows(db_session: AsyncSession) -> None:
     assert {id_: owner for id_, owner in (await db_session.execute(query)).all()} == {
         was: cluster.id,
         clouds[NODE[1]].id: None,
+    }
+
+
+async def test_the_ansible_inventory_lists_the_machine_once(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # A name without one letter that DNS knows leaves a machine without a name.
+    account = _account(**{"node-1": [_card(*NODE)], "東京": [_card("10.0.1.40", "10.0.1.41")]})
+    endpoint = await _endpoint(db_session)
+    _, rows = await _sync(db_session, endpoint, _account(**{"node-1": [_card(NODE[0])]}))
+    db_session.add_all(
+        IPAddress(
+            subnet_id=rows[NODE[0]].subnet_id,
+            address=address,
+            status="allocated",
+            description=about,
+        )
+        for address, about in ((NODE[1], "the printer"), ("10.0.1.99", "ours, secondary address"))
+    )
+    await db_session.commit()
+    _, rows = await _sync(db_session, endpoint, account)
+    assert len(rows) == 8 and rows["10.0.1.40"].hostname == ""
+    rows[NODE[2]].hostname = "mail"
+    rows[NODE[2]].user_modified_at = datetime.now(UTC)
+    headers = {"Authorization": f"Bearer {await _admin_token(db_session)}"}
+    await db_session.commit()
+
+    answer = await client.get("/api/v1/ansible/inventory", headers=headers)
+    assert answer.status_code == 200, answer.text
+    hosts = answer.json()["_meta"]["hostvars"]
+    assert {name: host["ansible_host"] for name, host in hosts.items()} == {
+        "node-1": NODE[0],
+        NODE[1]: NODE[1],
+        "mail": NODE[2],
+        "10.0.1.40": "10.0.1.40",
+        "10.0.1.99": "10.0.1.99",
     }
 
 
