@@ -979,7 +979,8 @@ async def _rollback_dns(
 
     zone = await _require_zone(db, item)
     restored = 0
-    if item.ttl_snapshot:
+    had_snapshot = bool(item.ttl_snapshot)
+    if had_snapshot:
         restored = await restore_ttl_preflight(db, zone=zone, item=item, current_user=current_user)
 
     now = datetime.now(UTC)
@@ -999,9 +1000,12 @@ async def _rollback_dns(
         "stage": item.stage,
         "rolled_back_at": now.isoformat(),
         "actions": (
-            [f"Restored the pre-flight TTL snapshot ({restored} record(s)) on {zone.name}"]
-            if restored
-            else ["No TTL snapshot to restore — TTLs were never lowered for this zone."]
+            [
+                f"Restored the pre-flight TTLs on {zone.name}: the zone's own is {zone.ttl} s "
+                f"again, and {restored} record(s) have theirs back"
+            ]
+            if had_snapshot
+            else ["No TTLs to restore: this zone has no lowered TTLs on record."]
         ),
         "instructions": _dns_rollback_instructions(zone),
         "records_restored": restored,
@@ -1012,7 +1016,11 @@ async def _rollback_dns(
         plan=plan,
         item=item,
         kind="rollback",
-        summary=f"Rolled DNS zone {zone.name} back — {restored} TTL(s) restored",
+        summary=(
+            f"Rolled DNS zone {zone.name} back — {result['actions'][0]}"
+            if had_snapshot
+            else f"Rolled DNS zone {zone.name} back"
+        ),
         detail=result,
         current_user=current_user,
     )
