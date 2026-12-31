@@ -595,6 +595,10 @@ async def delete_group(
         model.group_members.pop(g.id, None)
         model.group_roles.pop(g.id, None)
         model.granted_groups.discard(g.id)
+        # The group's provider mappings go with it (ON DELETE CASCADE).
+        for mapping_id, (_, mapped) in list(model.mappings.items()):
+            if mapped == g.id:
+                del model.mappings[mapping_id]
 
     await _enforce_superadmin_remains(
         db,

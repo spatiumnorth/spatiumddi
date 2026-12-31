@@ -174,6 +174,32 @@ async def test_the_mapping_that_gives_superadmin_stays(
     _refused(response)
 
 
+@pytest.mark.parametrize("other_mapping", [False, True], ids=["only-mapping", "another-mapping"])
+async def test_deleting_the_only_mapped_group_is_refused(
+    client: AsyncClient, db_session: AsyncSession, other_mapping: bool
+) -> None:
+    """The provider's mappings to a group go with the group, and an account
+    with no mapped group cannot sign in, its own superadmin flag or not."""
+    group = await _group(db_session, superadmin=False)
+    provider, _ = await _provider(db_session, group)
+    if other_mapping:
+        spare = await _group(db_session, superadmin=False)
+        db_session.add(
+            AuthGroupMapping(
+                provider_id=provider.id, external_group="cn=all", internal_group_id=spare.id
+            )
+        )
+        await db_session.commit()
+    actor = await _user(db_session, provider=provider, group=group, flagged=True)
+
+    response = await client.delete(f"/api/v1/groups/{group.id}", headers=_auth(actor))
+
+    if other_mapping:
+        assert response.status_code == 204, response.text
+    else:
+        _refused(response)
+
+
 async def test_an_uncertain_edit_asks_first(client: AsyncClient, db_session: AsyncSession) -> None:
     actor, provider, mapping, _ = await _directory_only(db_session)
     headers = _auth(actor)
