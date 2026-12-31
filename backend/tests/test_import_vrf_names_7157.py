@@ -466,6 +466,42 @@ async def test_a_vrf_here_without_an_rd_is_still_found_by_its_name(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rd", [None, "65099:1"])
+async def test_a_match_by_name_is_listed_too_when_netbox_has_no_rd(
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, rd: str | None
+) -> None:
+    """ACME's VRF was made by hand. Nothing says that Umbrella's in NetBox is another."""
+    ours = VRF(name="MGMT", route_distinguisher=rd)
+    db_session.add(ours)
+    await db_session.flush()
+    db_session.add(IPSpace(name="MGMT", vrf_id=ours.id))
+    await db_session.commit()
+    vrf = nb.vrf("MGMT")
+    nb.prefix(LAN, vrf=vrf)
+    nb.address("10.232.0.10/24", "umbrella10", vrf=vrf)
+
+    assert (await _preview(db_session)).warnings == [
+        "VRFs matched by name only, because they have no RD in NetBox: 'MGMT'. If one of them "
+        "is another VRF than in NetBox, rename it and its IP space here first."
+    ]
+
+    # What it asks for works.
+    for model in (VRF, IPSpace):
+        await db_session.execute(update(model).where(model.name == "MGMT").values(name="ACME"))
+    await db_session.commit()
+    assert (await _import(db_session, admin)).warnings == []
+    assert await _links(db_session) == {
+        "ACME": f"ACME {rd or '-'}",
+        "MGMT": "MGMT -",
+        "Global": None,
+    }
+    assert await _hosts(db_session) == {"MGMT": ["umbrella10"]}
+
+    # The next time its NetBox id says which one it is.
+    assert (await _preview(db_session)).warnings == []
+
+
+@pytest.mark.asyncio
 async def test_a_vrf_made_by_hand_stays_the_firsts(
     db_session: AsyncSession, admin: User, nb: NetBoxServer
 ) -> None:

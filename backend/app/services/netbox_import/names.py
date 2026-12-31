@@ -243,7 +243,7 @@ class VRFNames:
     def _notes_to_check(self, *, spaces: bool) -> list[str]:
         """What only a person can tell: whether two are one VRF, or two."""
         matched = {n.row.id for n in self.all if n.row}
-        other_rd, other_link, by_name_only = [], [], []
+        other_rd, other_link, no_rd_here, no_rd_there = [], [], [], []
         for named in self._oldest_first:
             vrf, row = named.vrf, named.row
             if row is None:
@@ -255,8 +255,12 @@ class VRFNames:
                         other_rd.append(f"{other.name!r} ({there})")
                         break
                 continue
-            if vrf.rd and _same_vrf(vrf, row) is None:
-                by_name_only.append(repr(row.name))
+            if _same_vrf(vrf, row) is None:
+                # An RD for the one here tells them apart if the other has one.
+                if vrf.rd and not row.rd:
+                    no_rd_here.append(repr(row.name))
+                else:
+                    no_rd_there.append(repr(row.name))
             if spaces and named.space_is_new:
                 # It has none of its own here: somebody may have linked that to
                 # another VRF since the last import.
@@ -279,12 +283,16 @@ class VRFNames:
                 "The import makes new ones and brings the networks again. If they belong in the "
                 "one that is here, take its link off for the import and preview again."
             )
-        if by_name_only:
-            out.append(
-                "VRFs matched by name only, because they have no RD in SpatiumDDI: "
-                f"{listed(by_name_only)}. If one of them is another VRF than in {self._label}, "
-                "give it its RD first."
-            )
+        for matched_by_name, where, advice in (
+            (no_rd_here, "SpatiumDDI", "give it its RD first"),
+            (no_rd_there, self._label, f"rename it{' and its IP space' * spaces} here first"),
+        ):
+            if matched_by_name:
+                out.append(
+                    f"VRFs matched by name only, because they have no RD in {where}: "
+                    f"{listed(matched_by_name)}. If one of them is another VRF than in "
+                    f"{self._label}, {advice}."
+                )
         return out
 
     def _who(self, vrf: ImportedVRF) -> str:
