@@ -173,8 +173,16 @@ pod anti-affinity rules" while the old pod held the seed.
 
 So under ``hard`` we invert the knobs — retire one old pod, then schedule its
 replacement onto the node it just freed. Costs one replica of capacity during
-a rollout instead of deadlocking. (frontend's hostNetwork path uses Recreate
+a rollout instead of deadlocking. (frontend's hostNetwork path passes ``hard``
 for the same underlying reason: an exclusive per-node resource.)
+
+#6516 — a copy that has no node is missing before the rollout starts, and
+used that allowance of one up: with three copies and a node lost for good, or
+two copies on the only node, no old copy could stop and the new one waited for
+ever. So the copies without a node may be missing on top. They are counted when
+the chart is rendered (``spatiumddi.copiesWithoutNode``), which is when a
+rollout starts, and only the strategy follows them: the number of copies stays,
+whatever state the nodes are in. Pass ``cluster`` (the chart root) for it.
 
 #1541 — under ``hard`` this holds at ONE replica too, although a one-replica
 render carries no anti-affinity of its own. The pods a rollout replaces were
@@ -192,7 +200,7 @@ offline, so ``hard`` at one replica retires first unconditionally.
 The cost: a one-node control plane takes a brief api / worker outage on
 every rollout, the time a fresh pod takes to become ready. A one-node
 cluster has no second node to surge onto in the shape that matters, and the
-frontend's hostNetwork path already accepts the same trade with Recreate.
+frontend's hostNetwork path makes the same trade for its host ports.
 The opposite direction (1 → 3) is the ``replicas > 1`` case above and is
 unchanged.
 
@@ -237,11 +245,43 @@ strategy:
   rollingUpdate:
   {{- if and (eq $mode "hard") (not $keepServing) }}
     maxSurge: 0
-    maxUnavailable: 1
+    maxUnavailable: {{ add1 (int (include "spatiumddi.copiesWithoutNode" .)) }}
   {{- else }}
     maxSurge: 1
     maxUnavailable: 0
   {{- end }}
+{{- end -}}
+
+{{/*
+#6516 — how many of ``replicas`` copies have no node, where no node takes two of
+a kind. A node that is not Ready still counts for five minutes, so one that
+reboots changes nothing, and never are all copies without one.
+
+Read only on the appliance (``applianceVersion``), whose helm may list the
+nodes: an install into somebody's own namespace may not, and there a lookup that
+is refused fails the render. No answer (``helm template``) counts as a node per
+copy. ``nodes`` replaces the lookup with a given list (the chart tests).
+*/}}
+{{- define "spatiumddi.copiesWithoutNode" -}}
+{{- $nodes := .nodes -}}
+{{- if .cluster -}}
+  {{- if .cluster.Values.applianceVersion -}}
+    {{- $nodes = get (default (dict) (lookup "v1" "Node" "" "")) "items" -}}
+  {{- end -}}
+{{- end -}}
+{{- $copies := int .replicas -}}
+{{- $left := 0 -}}
+{{- range $node := default (list) $nodes -}}
+  {{- $gone := false -}}
+  {{- range $cond := default (list) (dig "status" "conditions" (list) $node) -}}
+    {{- if and (eq (toString $cond.type) "Ready") (ne (toString $cond.status) "True") $cond.lastTransitionTime -}}
+      {{- $since := toDate "2006-01-02T15:04:05Z07:00" (toString $cond.lastTransitionTime) -}}
+      {{- $gone = ge (sub (now | unixEpoch) ($since | unixEpoch)) 300 -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $gone -}}{{- $left = add1 $left -}}{{- end -}}
+{{- end -}}
+{{- if $nodes -}}{{ max 0 (min (sub $copies 1) (sub $copies $left)) }}{{- else -}}0{{- end -}}
 {{- end -}}
 
 {{/*
@@ -590,8 +630,7 @@ Drives the sentinel:// URL branch in commonEnv + the master-name env.
 {{/*
 Comma-separated sentinel host:port list for the redis-py-style
 sentinel:// URL. Points at the per-pod headless DNS so the client can
-reach every sentinel even mid-failover; the sentinel Service fronts
-the same set for kombu.
+reach every sentinel even mid-failover.
 */}}
 {{- define "spatiumddi.redisSentinelHosts" -}}
 {{- $fullname := include "spatiumddi.fullname" . -}}
@@ -603,6 +642,29 @@ the same set for kombu.
 {{- $hosts = append $hosts (printf "%s-%d.%s.%s.svc.cluster.local:26379" $sts $i $headless $.Release.Namespace) -}}
 {{- end -}}
 {{- join "," $hosts -}}
+{{- end -}}
+
+{{/*
+The same sentinels for Celery: one whole URL for each, joined with ";", the
+form that kombu and Celery's result backend take several sentinels in. They
+ask the next one when one does not answer. With the sentinel Service here they
+knew one address: while a lost node's sentinel was still behind it, a job might
+not be sent although the master was there (#7103).
+Password and database stand in each URL, because kombu goes on to the next
+one, as it is, after a failure.
+The dot at the end of a name: the resolver then asks for that name alone, and
+not for the same name in the search domains too (#777). When the cluster's DNS
+does not answer, that halves the wait for each of the names, which a worker's
+stop has to have room for (DNS_LOOKUP_STALL_S in app/celery_app.py).
+Call with (dict "ctx" . "db" <Redis database number>).
+*/}}
+{{- define "spatiumddi.celerySentinelUrl" -}}
+{{- $password := ternary ":$(REDIS_PASSWORD)@" "" .ctx.Values.redis.auth.enabled -}}
+{{- $urls := list -}}
+{{- range splitList "," (include "spatiumddi.redisSentinelHosts" .ctx) -}}
+{{- $urls = append $urls (printf "sentinel://%s%s/%v" $password (replace ":" ".:" .) $.db) -}}
+{{- end -}}
+{{- join ";" $urls -}}
 {{- end -}}
 
 {{- define "spatiumddi.redisAuthEnabled" -}}
@@ -753,11 +815,10 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
   value: "postgresql+asyncpg://{{ include "spatiumddi.postgresUser" . }}:$(POSTGRES_PASSWORD)@{{ include "spatiumddi.postgresHost" . }}:{{ include "spatiumddi.postgresPort" . }}/{{ include "spatiumddi.postgresDatabase" . }}"
 {{- if eq (include "spatiumddi.redisIsSentinel" .) "true" }}
 {{- $sentinelHosts := include "spatiumddi.redisSentinelHosts" . }}
-{{- $sentinelSvc := printf "%s-redis-sentinel" (include "spatiumddi.fullname" .) }}
 {{- /* #272 Phase 3 — Redis Sentinel. The app's redis-py helper parses
-       the comma-separated host list in REDIS_URL; Celery/kombu reaches
-       the sentinels through the Service VIP + the master_name set in
-       celery_app.py's broker_transport_options. */}}
+       the comma-separated host list in REDIS_URL; Celery has the same
+       sentinels in a form of its own (spatiumddi.celerySentinelUrl) and
+       the master_name in celery_app.py's broker_transport_options. */}}
 - name: REDIS_SENTINEL_MASTER
   value: {{ .Values.redis.sentinel.masterName | quote }}
 {{- if .Values.redis.auth.enabled }}
@@ -773,18 +834,14 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
       key: {{ include "spatiumddi.redisSecretPasswordKey" . }}
 - name: REDIS_URL
   value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelHosts }}/0"
-- name: CELERY_BROKER_URL
-  value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelSvc }}:26379/1"
-- name: CELERY_RESULT_BACKEND
-  value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelSvc }}:26379/2"
 {{- else }}
 - name: REDIS_URL
   value: "sentinel://{{ $sentinelHosts }}/0"
-- name: CELERY_BROKER_URL
-  value: "sentinel://{{ $sentinelSvc }}:26379/1"
-- name: CELERY_RESULT_BACKEND
-  value: "sentinel://{{ $sentinelSvc }}:26379/2"
 {{- end }}
+- name: CELERY_BROKER_URL
+  value: {{ include "spatiumddi.celerySentinelUrl" (dict "ctx" . "db" 1) | quote }}
+- name: CELERY_RESULT_BACKEND
+  value: {{ include "spatiumddi.celerySentinelUrl" (dict "ctx" . "db" 2) | quote }}
 {{- else if eq (include "spatiumddi.redisAuthEnabled" .) "true" }}
 - name: REDIS_PASSWORD
   valueFrom:
@@ -846,9 +903,11 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
      DNS / DHCP keys: lookingGlass.agentKey.existingSecret, else the Secret the
      chart renders from lookingGlass.agentKey.value. Neither set renders
      nothing, and a name an operator already lists in api.env is left to them
-     (a repeated env name is refused at apply time). */}}
+     (a repeated env name is refused at apply time). The parentheses: with
+     ``helm upgrade --reuse-values`` a table that is new in this chart is
+     missing from the values (#7181). */}}
 {{- define "spatiumddi.lgAgentKeyEnv" -}}
-{{- $key := .Values.lookingGlass.agentKey -}}
+{{- $key := (.Values.lookingGlass).agentKey | default dict -}}
 {{- $listed := false -}}
 {{- range .Values.api.env -}}{{- if eq .name "LG_AGENT_KEY" -}}{{- $listed = true -}}{{- end -}}{{- end -}}
 {{- if and (not $listed) (or $key.existingSecret $key.value) }}
@@ -879,6 +938,32 @@ the appliance's firstboot does; empty otherwise, and with no key value set.
 {{- end -}}
 {{- if join "" $keys -}}
 checksum/agent-keys: {{ $keys | join "|" | sha256sum | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+#7123: a pod-template annotation for Redis and for everybody who logs in there
+(api, worker, beat): another redis.auth.password changes it, so the apply that
+brings it restarts them. They read the password when they start, and without
+this the old one stayed in use, and let everybody in who knew it.
+The hash is over the password AND the install's secret key: whoever may list
+pods sees it, and a short password can be guessed from a hash of its own.
+No annotation, so a restart by hand, when this render cannot see a long secret
+key (helm template and GitOps without auth.secretKey, and the first install
+when the chart makes the key), and with redis.auth.existingSecret, whose
+password the chart does not see.
+*/}}
+{{- define "spatiumddi.redisPasswordChecksum" -}}
+{{- $auth := .Values.redis.auth -}}
+{{- if and .Values.redis.enabled $auth.enabled $auth.password (not $auth.existingSecret) -}}
+{{- $key := ternary "" (toString (.Values.auth.secretKey | default "")) (not (empty .Values.auth.existingSecret)) -}}
+{{- if not $key -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace (include "spatiumddi.appSecretName" .) -}}
+{{- $key = index ($secret.data | default dict) "secret-key" | default "" | b64dec -}}
+{{- end -}}
+{{- if ge (len $key) 32 -}}
+checksum/redis-password: {{ printf "%s|%s" $key (toString $auth.password) | sha256sum | quote }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1117,6 +1202,18 @@ topologySpreadConstraints:
     whenUnsatisfiable: ScheduleAnyway
     labelSelector:
       {{- toYaml $selector | nindent 6 }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+#6101 — the first item of the list that is set. ``0`` and ``false`` are set;
+null and "" are not. ``default`` skips a 0, and ``mergeOverwrite`` keeps a
+null: Helm drops nulls from the values, but not inside a list such as
+``dnsAgents.servers``, and an empty ``maxUnavailable:`` allows no eviction.
+*/}}
+{{- define "spatiumddi.firstSet" -}}
+{{- range . -}}
+{{- if not (or (kindIs "invalid" .) (eq (toString .) "")) -}}{{- . -}}{{- break -}}{{- end -}}
 {{- end -}}
 {{- end -}}
 

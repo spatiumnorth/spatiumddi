@@ -249,7 +249,7 @@ entirely normal and scans as nothing.
 `make test` runs `python -m pytest -n auto` (pytest-xdist), one worker
 per CPU. Each worker **carves its own throwaway database** off the same
 Postgres instance — `spatiumddi_test_gw0`, `spatiumddi_test_gw1`, … — so
-the session-scoped schema reset and per-test `TRUNCATE` can't step on
+the session-scoped schema reset and per-test reset (`tests/_db_reset.py`) can't step on
 another worker's data. The non-xdist case (`pytest` with no `-n`) falls
 back to the unsuffixed base database name.
 
@@ -412,6 +412,16 @@ runs the suite. Anything that does not qualify falls through to the PR path
 above. Such a push run uploads
 `backend-skipped-tested-in-merge-queue-attempt-<n>`, and the release gate
 accepts the `merge_group` run itself as the full run of the tagged commit.
+
+A **release branch** has a merge queue of its own, so a push to
+`release/X.Y.Z` skips the shards in the same way, on a run from
+`gh-readonly-queue/release/X.Y.Z/` only. The PR-head path is for `main` only,
+and the release gate still accepts only the queue of `main`.
+
+In a merge group the `changes` job also runs `ruff check` before the shards
+start. Two PRs that each pass can break each other, for example when one
+removes a name that the other starts to use; the group then fails in a minute
+instead of after the whole suite.
 
 ### What a new endpoint needs
 
@@ -932,7 +942,7 @@ entry would read under `## Unreleased` and starting with a section heading:
 - `abcdef012345` — #1234, what the migration does.
 ```
 
-Sections are `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+Sections are `Highlights`, `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
 `Security`, `Migrations` and `Breaking`; one fragment may use several. The
 issue number leads the name so fragments fold in issue order, and the slug
 keeps two PRs for one issue apart. A line starting with `#` in column 0 is
@@ -944,6 +954,14 @@ release gate, because the fold would otherwise skip it. CI's Backend Lint
 job validates the directory (`make changelog-check`, also part of
 `make ci`), and the `changes` job warns on a PR that edits `CHANGELOG.md`
 directly.
+
+**Highlights.** Every release section opens with `### Highlights`, three to
+eight changes a reader should not miss. A PR that makes such a change adds
+the section to its own fragment; release prep reads the whole list of
+changes for more, then picks, orders and trims. Figures must be measured,
+and say on what. `release.yml` refuses a final release whose section does
+not open with it (`scripts/changelog_assemble.py --require-highlights X`);
+a pre-release is not asked.
 
 **Screenshots for the release notes (#5623).** Every new UI feature in the
 notes carries a screenshot. Each `### Added` bullet that shows up in the UI

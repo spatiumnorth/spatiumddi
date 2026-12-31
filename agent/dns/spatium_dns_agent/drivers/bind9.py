@@ -32,6 +32,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -54,6 +55,8 @@ except ImportError:  # pragma: no cover - runtime-optional
     dns = None  # type: ignore[assignment]
 
 from ..blocklist_entries import entry_count, iter_entries
+from ..blocklist_names import exception_name, max_rendered_length, render_name
+from ..dns_form import dns_form_target
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
 from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
@@ -274,7 +277,7 @@ def _render_allow_update(zone: dict[str, Any], group_key_name: str | None) -> st
                 continue
             kind = e.get("match_kind")
             if kind == "ip" and e.get("ip_cidr"):
-                items.append(f'{e["ip_cidr"]};')
+                items.extend(f"{c};" for c in _safe_conf_entries([e["ip_cidr"]]))
             elif kind == "tsig_key" and e.get("tsig_key_name"):
                 name = e["tsig_key_name"]
                 if name in seen_keys:
@@ -436,7 +439,7 @@ def _render_match_clients(
     if own is not None:
         items.append(f'key "{own["name"]}"')
     items += [f'!key "{k["name"]}"' for name, k in view_keys.items() if name != vname]
-    items += [str(c) for c in (view.get("match_clients") or ["any"])]
+    items += _safe_match_list(view.get("match_clients")) or ["any"]
     return "; ".join(items)
 
 
@@ -450,14 +453,60 @@ _NOTIFY_CHOICES = frozenset({"yes", "no", "explicit", "master-only", "primary-on
 _UNSAFE_CONF_CHARS = re.compile(r"[;{}\n\r]")
 
 
-def _safe_conf_entries(entries: Any) -> list[str]:
-    """Bundle list entries safe to render inside a named.conf list."""
+#: The one place a ``%`` belongs in an entry: the zone index of a link-local
+#: server address, an interface name, followed by nothing but a port and a key.
+#: Python's ``ipaddress`` takes ANY text after the ``%``, so parsing an entry
+#: as an address says nothing about what follows it.
+_ZONED_SERVER = re.compile(
+    r"[Ff][Ee][89ABab][0-9A-Fa-f]:[0-9A-Fa-f:.]*%[A-Za-z0-9_.\-]{1,15}"
+    r'(?:[ ]*@[ ]*[0-9]+|(?:[ ]+port[ ]+[0-9]+)?(?:[ ]+key[ ]+"?[A-Za-z0-9._\-]+"?)?)'
+)
+
+
+def _zone_index_ok(token: str, *, server: bool) -> bool:
+    """Whether ``token`` has no zone index, or a usable one on a server."""
+    return "%" not in token or (server and _ZONED_SERVER.fullmatch(token) is not None)
+
+
+def _safe_conf_entries(entries: Any, *, server: bool = False) -> list[str]:
+    """Bundle list entries safe to render inside a named.conf list.
+
+    ``server`` is for lists of name servers to talk to (``masters``,
+    ``forwarders``, ``also-notify``), where a link-local address may carry a
+    zone index; a list that matches clients takes none. An entry left out is
+    logged.
+    """
     out: list[str] = []
     for entry in entries or []:
         token = str(entry).strip()
-        if token and not _UNSAFE_CONF_CHARS.search(token):
-            out.append(token)
+        if not token:
+            continue
+        if _UNSAFE_CONF_CHARS.search(token) or not _zone_index_ok(token, server=server):
+            log.warning("bind9_conf_entry_dropped", entry=token[:80])
+            continue
+        out.append(token)
     return out
+
+
+def _safe_match_list(entries: Any) -> list[str]:
+    """An address-match list with every unusable entry left out.
+
+    Leaving one out must not widen access: a list that ends up empty, or that
+    lost a negated entry, becomes ``none``. An empty or absent list stays
+    empty, for the caller to read as unset.
+    """
+    raw = [str(e).strip() for e in entries or [] if str(e).strip()]
+    kept = _safe_conf_entries(raw)
+    if len(kept) < len(raw) and (
+        not kept or any(e.startswith("!") and e not in kept for e in raw)
+    ):
+        return ["none"]
+    return kept
+
+
+def _screened_forwarders(zone: dict[str, Any]) -> dict[str, Any]:
+    """A forward zone or view with its unusable ``forwarders`` left out."""
+    return {**zone, "forwarders": _safe_conf_entries(zone.get("forwarders"), server=True)}
 
 
 def _render_blackhole(opts: dict[str, Any]) -> str:
@@ -491,10 +540,10 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     notify = str(opts.get("notify_enabled") or "").strip().lower()
     if notify in _NOTIFY_CHOICES:
         lines.append(f"    notify {notify};\n")
-    also = _safe_conf_entries(opts.get("also_notify"))
+    also = _safe_conf_entries(opts.get("also_notify"), server=True)
     if also:
         lines.append(f"    also-notify {{ {'; '.join(also)}; }};\n")
-    allow_notify = _safe_conf_entries(opts.get("allow_notify"))
+    allow_notify = _safe_match_list(opts.get("allow_notify"))
     if allow_notify:
         lines.append(f"    allow-notify {{ {'; '.join(allow_notify)}; }};\n")
     return "".join(lines)
@@ -510,14 +559,14 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
     """
     clauses = ""
     if zone.get("allow_query") is not None:
-        aq = _safe_conf_entries(zone.get("allow_query"))
+        aq = _safe_match_list(zone.get("allow_query"))
         if aq:
             clauses += f"allow-query {{ {'; '.join(aq)}; }}; "
     notify = str(zone.get("notify_enabled") or "").strip().lower()
     if notify in _NOTIFY_CHOICES:
         clauses += f"notify {notify}; "
     if zone.get("also_notify") is not None:
-        also = _safe_conf_entries(zone.get("also_notify"))
+        also = _safe_conf_entries(zone.get("also_notify"), server=True)
         if also:
             clauses += f"also-notify {{ {'; '.join(also)}; }}; "
     return clauses
@@ -567,7 +616,7 @@ def _render_allow_transfer(
     """
     transport = "transport tls " if tls_only and clause == "allow-transfer" else ""
     items = list(key_grants)
-    tokens = _safe_conf_entries(acl)
+    tokens = _safe_match_list(acl)
     if any(t.lower() != "none" for t in tokens):
         items += [f"{t};" for t in tokens]
     if not items:
@@ -649,10 +698,10 @@ def _redirect_rdata(target: str) -> str | None:
     someone queries the domain.
 
     Returns None for a target that cannot be a domain name, so the
-    caller can drop the entry. ``target`` is free-form on the API and
-    reaches here unvalidated; whitespace would split the rdata into
-    extra fields and an empty label is malformed, and either makes BIND
-    refuse the whole zone rather than just that record. Same
+    caller can drop the entry. ``target`` is free-form on the API and a
+    stored row may hold anything; whitespace would split the rdata into
+    extra fields, an empty or over-long label is malformed, and any of
+    them makes BIND refuse the whole zone rather than just that record. Same
     defend-at-the-render-boundary reasoning as ``strip_control_chars``
     on the domain side (#597). Note that odd-but-parseable targets — a
     pasted URL, ``host:8080`` — do load, so they are left alone here
@@ -662,11 +711,15 @@ def _redirect_rdata(target: str) -> str | None:
     and by any operator redirect pointing at a sinkhole web server.
     """
     text = target.strip()
+    if "%" in text:
+        # A zone index: neither an address nor a name a zone file can hold.
+        return None
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
-        name = text.rstrip(".")
-        if not name or any(c.isspace() for c in name) or ".." in name:
+        # The rendered form, not the text: the A-label of a non-ASCII target.
+        name = render_name(text.rstrip("."))
+        if name is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
@@ -703,6 +756,8 @@ def sinkhole_rdatas(sinkhole_ip: Any) -> tuple[tuple[str, ...], bool]:
     text = str(sinkhole_ip).strip() if sinkhole_ip is not None else ""
     if text:
         try:
+            if "%" in text:
+                raise ValueError("zone index")
             ip = ipaddress.ip_address(text)
         except ValueError:
             usable = False
@@ -824,6 +879,10 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
     if opts.get("serve_stale_enabled"):
+        # ``stale-cache-enable`` (BIND's default: no) is what keeps expired
+        # records at all. Without it nothing stale is ever served and
+        # ``max-stale-ttl`` has no effect (#6419).
+        lines.append("    stale-cache-enable yes;")
         lines.append("    stale-answer-enable yes;")
         if opts.get("stale_answer_ttl") is not None:
             lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
@@ -838,11 +897,9 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         ]
         if opts.get("rrl_qps_scale") is not None:
             rrl.append(f"        qps-scale {int(opts['rrl_qps_scale'])};")
-        exempt = [
-            c.strip()
-            for c in (opts.get("rrl_exempt_clients") or [])
-            if isinstance(c, str) and c.strip()
-        ]
+        exempt = _safe_conf_entries(
+            c for c in (opts.get("rrl_exempt_clients") or []) if isinstance(c, str)
+        )
         if exempt:
             rrl.append("        exempt-clients { " + "; ".join(exempt) + "; };")
         if opts.get("rrl_log_only"):
@@ -917,15 +974,22 @@ def _render_acl_statements(acls: list[dict[str, Any]] | None) -> str:
         if not name:
             continue
         items = ""
+        widened = False
         for e in acl.get("entries") or []:
             value = str(e.get("value", "")).strip()
             if not value:
+                continue
+            if not _safe_conf_entries([value]):
+                # Without a negated entry the list would admit more.
+                widened = widened or bool(e.get("negate")) or value.startswith("!")
                 continue
             # The control plane stores negation as a flag, but an operator
             # pasting "!10.0.0.0/8" into the entry value is equally valid.
             # Rendering both would emit "!!10.0.0.0/8", which BIND rejects.
             negated = bool(e.get("negate")) or value.startswith("!")
             items += f"{'!' if negated else ''}{value.lstrip('!').strip()}; "
+        if widened:
+            items = ""
         out.append(f'acl "{name}" {{ {items or "none; "}}};\n')
     return "".join(out)
 
@@ -1002,7 +1066,7 @@ def _view_forwarders(
     """
     if not view.get("forwarders"):
         return "", None
-    tokens, hostname, refusal = _bind_zone_forwarders(view)
+    tokens, hostname, refusal = _bind_zone_forwarders(_screened_forwarders(view))
     if refusal or not tokens:
         log.warning(
             "bind9_view_forwarders_skipped",
@@ -1044,7 +1108,7 @@ def _render_zone_tls_statements(
             continue
         if zone.get("type") != "forward":
             continue
-        _tokens, hostname, _refusal = _bind_zone_forwarders(zone)
+        _tokens, hostname, _refusal = _bind_zone_forwarders(_screened_forwarders(zone))
         if hostname:
             hostnames.add(hostname)
     # A view's own TLS forwarders (#3523) name the same kind of statement.
@@ -1299,6 +1363,14 @@ def _zone_line_refusal(name: Any, value: Any) -> str | None:
     return None
 
 
+def _address_value_refusal(rtype: str, value: str) -> str | None:
+    """An A / AAAA value with a zone index is not an address BIND reads, and
+    it would refuse the whole zone over it."""
+    if rtype in ("A", "AAAA") and "%" in value:
+        return "its address carries a zone index (%...)"
+    return None
+
+
 def _wildcard_ns_refusal(name: str, rtype: str) -> str | None:
     """#6098 — BIND refuses a whole zone that holds an NS record at a wildcard
     owner (``*`` / ``*.x``). The control plane refuses it now; a row stored
@@ -1321,6 +1393,7 @@ def _wire_value(rtype: str, value: str, fields: dict[str, Any]) -> str:
     carries (#773), so a multi-value MX or SRV composes identically either way.
     """
     rtype_u = rtype.upper()
+    value = dns_form_target(rtype_u, value)
     if rtype_u == "TXT":
         # TXT must reach the wire quoted (issue #1514): an unquoted
         # value is parsed by BIND as zone-file syntax, so a ``;``
@@ -2550,6 +2623,74 @@ def _view_share_key(
     ).hexdigest()
 
 
+# ── A signed zone's longest TTL (#6541) ─────────────────────────────────────
+#
+# named holds a signed zone to its dnssec-policy's ``max-zone-ttl``, one day in
+# every policy this agent renders, and does not load a zone over it. Neither
+# ``named-checkconf`` nor a plain ``named-checkzone`` knows about the policy.
+
+_SIGNED_ZONE_MAX_TTL = 86400
+#: What ``named-checkzone -l`` (and named's own load) says of a TTL over it.
+_TTL_OVER_VERDICT = "exceeds configured max-zone-ttl"
+_ZONE_STANZA_LINE = re.compile(r'^\s*zone "([^"]+)" \{ type ')
+_SIGNING_CLAUSE = re.compile(r'dnssec-policy "[^"]*"; inline-signing yes; ')
+
+
+def _zone_stanzas(tree: Path) -> dict[tuple[str, str | None], str]:
+    """``{(zone, view): stanza}`` of a rendered tree's ``named.conf``, keyed
+    like ``_zone_views_under``. Empty when the file cannot be read."""
+    try:
+        text = (tree / "named.conf").read_text(errors="replace")
+    except OSError:
+        return {}
+    out: dict[tuple[str, str | None], str] = {}
+    view: str | None = None
+    for line in text.splitlines():
+        opened = _VIEW_OPEN_LINE.match(line)
+        if opened:
+            view = opened.group(1)
+            continue
+        stanza = _ZONE_STANZA_LINE.match(line)
+        if stanza:
+            out[(stanza.group(1).rstrip("."), view)] = line.strip()
+    return out
+
+
+def _stanza_signed(stanza: str | None) -> bool:
+    return bool(stanza and _SIGNING_CLAUSE.search(stanza))
+
+
+def _unsign_stanzas(tree: Path, zones: Collection[tuple[str, str | None]]) -> None:
+    """Take the signing out of these zones' stanzas in ``tree``'s named.conf."""
+    conf = tree / "named.conf"
+    out: list[str] = []
+    view: str | None = None
+    for line in conf.read_text().splitlines(keepends=True):
+        opened = _VIEW_OPEN_LINE.match(line.rstrip("\n"))
+        if opened:
+            view = opened.group(1)
+        stanza = _ZONE_STANZA_LINE.match(line)
+        if stanza and (stanza.group(1).rstrip("."), view) in zones:
+            line = _SIGNING_CLAUSE.sub("", line)
+        out.append(line)
+    conf.write_text("".join(out))
+
+
+def _zone_file_line(path: Path, reason: str) -> str:
+    """The zone file line a ``<file>:<n>:`` diagnostic names, or ""."""
+    match = re.search(rf"{re.escape(path.name)}:(\d+):", reason)
+    if not match:
+        return ""
+    try:
+        with path.open(errors="replace") as fh:
+            for n, line in enumerate(fh, start=1):
+                if n == int(match.group(1)):
+                    return line.strip()[:120]
+    except OSError:
+        pass  # the reason stands without the line
+    return ""
+
+
 def _zone_label(zname: str, view: str | None) -> str:
     return f"{zname} (view {view})" if view else zname
 
@@ -2584,7 +2725,15 @@ def _zone_label(zname: str, view: str | None) -> str:
 #: stops a #2157 agent's dropping file from being linked forward.
 #:
 #: 3 (#4191): a ``*.N`` owner is written once however many entries name it.
-_RPZ_RENDER_REVISION = 3
+#:
+#: 4 (#6418): a row named cannot load is left out, and a ``*.N`` exception
+#: renders as ``N``.
+#:
+#: 5: a sinkhole or redirect address with a zone index is left out, and so is
+#: a row ending in a policy-zone trigger label. The control plane's hash does not
+#: say which agent wrote a file, so without this one from before is linked
+#: forward.
+_RPZ_RENDER_REVISION = 5
 _RPZ_HASH_SUFFIX = ".sha256"
 
 
@@ -3162,7 +3311,88 @@ def _rendered_rrset_keys(lines: Iterable[str], origin: str) -> set[str]:
     return {k for k in (_render_line_key(line, origin) for line in lines) if k}
 
 
-_OWNED_LINE = re.compile(r"^[+-]\S+ [A-Z0-9-]+$")
+# No control characters either: a file that lost power can hold NUL bytes.
+_OWNED_LINE = re.compile(r"^[+-][^\x00-\x20\x7f]+ [A-Z0-9-]+$")
+# Ends a half line before the next one is added (#6445). Its first byte alone
+# makes that line invalid, so a short write of the mark itself does too.
+_OWNED_TORN = b"!torn\n"
+
+
+def _append_owned(sidecar: Path, lines: str) -> None:
+    """Add ``lines`` to an ``.owned`` sidecar, durably.
+
+    A power cut or a full disk can leave the file ending in half a line (or
+    empty, or in NUL bytes). Written straight behind that, the next line would
+    make one that reads as valid, or a list that reads as complete while it
+    names only the latest records. It is marked first, so that the list stays
+    recognisably damaged until a render replaces it (#6445)."""
+    with sidecar.open("ab+") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        if size:
+            fh.seek(size - 1)
+        whole = size > 0 and fh.read(1) == b"\n"
+        fh.write((b"" if whole else _OWNED_TORN) + lines.encode())
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _owned_key(line: str, origin: str | None, rendered: AbstractSet[str]) -> str | None:
+    """The ``"<owner> <TYPE>"`` of a sidecar line the agent wrote, else None.
+
+    With ``origin``, the owner must be in the zone. A half line glued to the
+    next one before #6445 ends in the zone's name too, so it is also told by
+    what no record name holds: a ``+``, a leading ``-``, or a label starting
+    with ``-`` behind the zone's name. A key in ``rendered``, the lines of a
+    render, is real however it is spelled."""
+    if not _OWNED_LINE.match(line):
+        return None
+    key = line[1:]
+    if origin is None or origin == "." or key in rendered:
+        return key
+    owner = key.rsplit(" ", 1)[0]
+    if owner != origin and not owner.endswith("." + origin):
+        return None
+    if "+" in owner or owner.startswith("-") or f"{origin}-" in owner:
+        return None
+    return key
+
+
+def _salvage_owned(
+    sidecar: Path, origin: str, base: set[str], rendered: AbstractSet[str]
+) -> set[str]:
+    """``base`` with the whole lines of a damaged sidecar applied, so that the
+    records added by op since the last render stay known (#6445).
+
+    What the render and the earlier ops wrote was fsynced, so a tear costs
+    only the line being added. Of a line glued from two, only an addition is
+    recovered: the second one.
+
+    A ``+`` line that only its spelling rejects is taken as owned as well. It
+    may be a name an earlier render held (a mirrored or older row), not a
+    glued line, and owning one name too many brings nothing back."""
+    owned = set(base)
+    known = rendered | base
+    try:
+        text = sidecar.read_text(errors="replace")
+    except OSError:
+        return owned
+    # The last piece is what follows the final newline: nothing, or half a line.
+    for line in text.split("\n")[:-1]:
+        key = _owned_key(line, origin, known)
+        if key is not None:
+            if line[0] == "+":
+                owned.add(key)
+            else:
+                owned.discard(key)
+            continue
+        if line.startswith("+") and _OWNED_LINE.match(line):
+            owned.add(line[1:])
+        at = line.rfind("+")
+        if at > 0:
+            key = _owned_key(line[at:], origin, known)
+            if key is not None:
+                owned.add(key)
+    return owned
 
 
 def _write_durable(path: Path, data: bytes) -> None:
@@ -3175,7 +3405,9 @@ def _write_durable(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _read_owned(sidecar: Path) -> set[str] | None:
+def _read_owned(
+    sidecar: Path, origin: str | None = None, rendered: AbstractSet[str] = frozenset()
+) -> set[str] | None:
     """The RRsets an ``.owned`` sidecar says the control plane owns, or None
     when that is unknown.
 
@@ -3187,9 +3419,10 @@ def _read_owned(sidecar: Path) -> set[str] | None:
 
     The caller tells the two apart. No sidecar at all is the first start
     after the upgrade into #2850, and everything the render lacks is carried.
-    A damaged one is read from the previous render's own lines instead
-    (``_owned_from_render``), so nothing the control plane deleted comes
-    back."""
+    A damaged one is read line by line instead, on top of the previous
+    render's own lines (``_salvage_owned``, ``_owned_from_render``), so
+    nothing the control plane deleted comes back. ``origin`` and ``rendered``
+    are ``_owned_key``'s."""
     try:
         text = sidecar.read_text()
     except (OSError, UnicodeDecodeError):
@@ -3197,17 +3430,18 @@ def _read_owned(sidecar: Path) -> set[str] | None:
     lines = text.splitlines()
     if not lines or not text.endswith("\n"):
         return None
-    if not all(_OWNED_LINE.match(line) for line in lines):
-        return None
-    if not any(line[0] == "+" for line in lines):
-        return None
     owned: set[str] = set()
+    added = False
     for line in lines:
+        key = _owned_key(line, origin, rendered)
+        if key is None:
+            return None
         if line[0] == "+":
-            owned.add(line[1:])
+            added = True
+            owned.add(key)
         else:
-            owned.discard(line[1:])
-    return owned
+            owned.discard(key)
+    return owned if added else None
 
 
 def _restage_owned(live_file: Path, staged_file: Path) -> None:
@@ -3863,6 +4097,8 @@ def _aml_element_ok(entry: str, acl_names: Collection[str]) -> bool:
     if not _AML_ELEMENT_RE.match(entry):
         return False
     body = entry.lstrip("!").strip()
+    if "%" in body:
+        return False
     if body.lower().startswith("key ") or body.lower() in _AML_BUILTINS:
         return True
     try:
@@ -4031,6 +4267,11 @@ class Bind9Driver(DriverBase):
     #: change, and must render an RPZ one afresh rather than reuse the file
     #: named could not load.
     _unloaded_zones: set[str] = set()
+    #: Signed zone files this process has checked against their longest TTL
+    #: and passed (#6541); one not here is checked though nothing changed.
+    _ttl_checked: frozenset[str] = frozenset()
+    #: Zones the last render left unsigned for their TTLs (#6541).
+    _unsigned_zones: frozenset[str] = frozenset()
 
     # ── Render / validate / swap ────────────────────────────────────────────
 
@@ -4090,9 +4331,9 @@ class Bind9Driver(DriverBase):
         self._signed_rels = set()
 
         opts = bundle.get("options", {})
-        forwarders = opts.get("forwarders") or []
+        forwarders = _safe_conf_entries(opts.get("forwarders"), server=True)
         recursion = "yes" if opts.get("recursion_enabled", True) else "no"
-        allow_query = "; ".join(opts.get("allow_query") or ["any"])
+        allow_query = "; ".join(_safe_match_list(opts.get("allow_query")) or ["any"])
         # The group's own setting, blocklists or not (#3563). This used to be
         # forced to ``no`` whenever a blocklist was attached, on the claim that
         # BIND SERVFAILs a DO=1 query for a blocked signed name even with
@@ -4350,7 +4591,9 @@ class Bind9Driver(DriverBase):
             # like Tailscale's 100.100.100.100, validated against the group
             # provider's certificate name, and the zone SERVFAILed.
             if zone_type == "forward":
-                fwds, _tls_host, refusal = _bind_zone_forwarders(zone)
+                fwds, _tls_host, refusal = _bind_zone_forwarders(
+                    _screened_forwarders(zone)
+                )
                 if refusal:
                     # Skipped rather than downgraded to plain DNS or to
                     # unverified TLS, neither of which the operator chose.
@@ -4372,7 +4615,7 @@ class Bind9Driver(DriverBase):
             # rejects the stanza, so a misconfigured zone (no masters) is
             # simply skipped rather than poisoning the whole config.
             if zone_type in {"secondary", "slave", "stub"}:
-                masters = [str(m) for m in (zone.get("masters") or []) if m]
+                masters = _safe_conf_entries(zone.get("masters"), server=True)
                 if not masters:
                     log.warning("bind9_secondary_zone_no_masters_skipped", zone=zname)
                     return ""
@@ -4631,7 +4874,7 @@ class Bind9Driver(DriverBase):
                 )
                 for bl in view_bls:
                     body += _rpz_stanza(bl, f"{vname}/")
-                md = [str(m) for m in (view.get("match_destinations") or [])]
+                md = _safe_match_list(view.get("match_destinations"))
                 # A view must match on BOTH lists, and BIND checks this one
                 # with the request's key too — so a view the operator pinned
                 # to one listen address admits its own transfer key here as
@@ -4647,13 +4890,13 @@ class Bind9Driver(DriverBase):
                 # #430 — per-view query ACLs. When the control plane sets
                 # allow_query / allow_query_cache on a view, enforce it here;
                 # a null/empty value inherits the server-options allow-query.
-                aq = view.get("allow_query")
+                aq = _safe_match_list(view.get("allow_query"))
                 aq_line = (
                     f"    allow-query {{ {'; '.join(str(c) for c in aq)}; }};\n"
                     if aq
                     else ""
                 )
-                aqc = view.get("allow_query_cache")
+                aqc = _safe_match_list(view.get("allow_query_cache"))
                 aqc_line = (
                     f"    allow-query-cache {{ {'; '.join(str(c) for c in aqc)}; }};\n"
                     if aqc
@@ -4951,8 +5194,10 @@ class Bind9Driver(DriverBase):
             # character in either field starts a second record of the value's
             # choosing. No legal owner or rdata carries one, so the row is
             # left out and reported, as an unparseable one is below.
-            line_refusal = _zone_line_refusal(name_field, value) or _wildcard_ns_refusal(
-                name_field, rtype
+            line_refusal = (
+                _zone_line_refusal(name_field, value)
+                or _address_value_refusal(rtype, value)
+                or _wildcard_ns_refusal(name_field, rtype)
             )
             if line_refusal is not None:
                 zname = (zone.get("name") or "").rstrip(".")
@@ -4971,6 +5216,8 @@ class Bind9Driver(DriverBase):
                     f"{line_refusal}"
                 )
                 continue
+            # #6749 — a target stored before the control plane normalised it.
+            value = dns_form_target(rtype, value)
             # MX / SRV zone-file format requires inline priority (and
             # weight+port for SRV) before the target. The control plane
             # stores those in separate columns; compose the wire shape
@@ -5131,12 +5378,13 @@ class Bind9Driver(DriverBase):
         collisions: list[str] = []
         bad_targets: list[str] = []
         bad_sinkholes: set[str] = set()
+        unloadable: set[str] = set()
         # A temp file renamed into place, so the file is always a NEW inode
         # (#2157): ``path`` may be a name another tree hard-links.
         tmp = path.with_name(path.name + ".tmp")
         with tmp.open("w", encoding="utf-8", buffering=1 << 20) as fh:
             for line in self._rpz_zone_lines(
-                bl, seen, collisions, bad_targets, bad_sinkholes
+                bl, seen, collisions, bad_targets, unloadable, bad_sinkholes
             ):
                 fh.write(line)
                 fh.write("\n")
@@ -5144,6 +5392,18 @@ class Bind9Driver(DriverBase):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+        if unloadable:
+            log.warning(
+                "bind9_rpz_rows_skipped",
+                zone=zname,
+                count=len(unloadable),
+                sample=sorted(x[:80] for x in unloadable)[:5],
+                detail=(
+                    "These blocklist rows are not domain names named can load, "
+                    "so they were left out of the zone; correct or remove them "
+                    "in the list."
+                ),
+            )
         if bad_sinkholes:
             log.warning(
                 "bind9_rpz_sinkhole_ip_unusable",
@@ -5164,7 +5424,7 @@ class Bind9Driver(DriverBase):
                 sample=sorted(set(bad_targets))[:5],
                 detail=(
                     "A redirect entry's target cannot be a domain name "
-                    "(whitespace or an empty label). Those entries were "
+                    "(whitespace, or an empty or over-long label). Those entries were "
                     "dropped; rendering them would make BIND reject the "
                     "whole zone."
                 ),
@@ -5196,25 +5456,39 @@ class Bind9Driver(DriverBase):
         seen: dict[str, tuple[str, ...]],
         collisions: list[str],
         bad_targets: list[str],
+        unloadable: set[str],
         bad_sinkholes: set[str] | None = None,
     ) -> Iterator[str]:
         """Yield the RPZ zone file's lines; see ``_write_rpz_zone_file``."""
         yield "$TTL 60"
         yield f"@ IN SOA localhost. root.localhost. ( {_rpz_serial(bl)} 3600 600 86400 60 )"
         yield "@ IN NS localhost."
+        # Every name goes through ``render_name`` first (#6418): named
+        # refuses the whole zone for one line it cannot parse.
+        max_len = max_rendered_length(str(bl.get("rpz_zone_name") or ""))
+        exceptions: dict[str, str] = {}
+        for x in bl.get("exceptions") or []:
+            if not x:
+                continue
+            d = render_name(exception_name(str(x)), max_len)
+            if d is None:
+                unloadable.add(str(x))
+            else:
+                exceptions.setdefault(d.lower(), d)
         # Exceptions are emitted as passthru below, so an entry for the
         # same name must not also be emitted. Matches the control-plane
         # renderer, which already skips excluded domains.
-        excluded = {
-            str(x).rstrip(".").lower() for x in (bl.get("exceptions") or []) if x
-        }
+        excluded = set(exceptions)
         # First writer of an owner name wins. The choice between two
         # disagreeing lists is arbitrary — what is NOT arbitrary is that
         # the zone must load, since the alternative is enforcing nothing
         # at all. Collisions are logged so the operator can reconcile the
         # lists rather than wonder which one is in effect.
         for e in iter_entries(bl):
-            domain = e["domain"].rstrip(".")
+            domain = render_name(e["domain"], max_len)
+            if domain is None:
+                unloadable.add(e["domain"])
+                continue
             key = domain.lower()
             # An exception emits ``N`` and ``*.N`` as passthru, so a
             # subdomains-only entry ``*.N`` (adblock ``.N^``, #4037) would
@@ -5272,12 +5546,7 @@ class Bind9Driver(DriverBase):
         # Exceptions → passthrough (never blocked even if a broader rule
         # matches). Deduped on the same lowercased key so two spellings of
         # one name cannot land twice either.
-        emitted_exceptions: set[str] = set()
-        for exc in bl.get("exceptions") or []:
-            d = str(exc).rstrip(".")
-            if not d or d.lower() in emitted_exceptions:
-                continue
-            emitted_exceptions.add(d.lower())
+        for d in exceptions.values():
             yield f"{d} CNAME rpz-passthru."
             yield f"*.{d} CNAME rpz-passthru."
 
@@ -5426,7 +5695,11 @@ class Bind9Driver(DriverBase):
         re-renders on every record change, and loading a million-record RPZ
         each time is the load amplification ``_changed_zones`` exists to
         avoid. A zone whose bytes did not change is the one named already
-        loaded.
+        loaded, unless its named.conf entry changed or it is signed and this
+        process has not checked it yet (#6541).
+
+        A signed zone is also held to the longest TTL named allows it
+        (``-l``); ``_hold_signing`` decides what to keep when it is over.
 
         The flags keep the checker from being stricter than named, which
         would refuse zones named loads. ``-k fail`` is named's default
@@ -5441,8 +5714,24 @@ class Bind9Driver(DriverBase):
         live = self.state_dir / self.rendered_dir_name
         changed = _zones_differing(new_dir, live)
         last_tree = self._last_tree()
+        stanzas = _zone_stanzas(new_dir)
+        # The newest tree, not only the live one: after a swap that was cut
+        # short (#6147) it still says which zones named served signed, and
+        # without that ``_hold_signing`` would take the signing away.
+        live_stanzas = _zone_stanzas(last_tree)
+        every = _zone_views_under(new_dir)
+        signed = {zv for zv in every if _stanza_signed(stanzas.get(zv))}
+        self._unsigned_zones = frozenset()
+        # #6541 — signing and other stanza changes leave the file as it is,
+        # and a signed zone this process never checked may be one named has
+        # refused all along (signed before the upgrade).
         targets = [
-            zv for zv in _zone_views_under(new_dir) if changed is None or zv in changed
+            zv
+            for zv in every
+            if changed is None
+            or zv in changed
+            or stanzas.get(zv) != live_stanzas.get(zv)
+            or (zv in signed and _zone_rel(*zv) not in self._ttl_checked)
         ]
         if not targets:
             return
@@ -5452,7 +5741,10 @@ class Bind9Driver(DriverBase):
                 "validated; refusing to apply them unchecked"
             )
         # A batch screen first (#2180): it clears zones, it never refuses one.
-        cleared = self._screen_zone_batches(new_dir, targets)
+        # The screen cannot hold a signed zone to its longest TTL (#6541).
+        cleared = self._screen_zone_batches(
+            new_dir, [zv for zv in targets if zv not in signed]
+        )
         rest = [zv for zv in targets if zv not in cleared]
         # Large files one at a time, as before, so the pool never holds several
         # million-record RPZ loads in memory at once; the rest on the pool.
@@ -5463,14 +5755,22 @@ class Bind9Driver(DriverBase):
         ]
         small = [zv for zv in rest if zv not in set(large)]
         refused: dict[tuple[str, str | None], str] = {}
-        verdicts = _parallel_map(lambda zv: self._checkzone(new_dir, zv), small)
+        verdicts = _parallel_map(
+            lambda zv: self._checkzone(new_dir, zv, signed=zv in signed), small
+        )
         for zv, reason in zip(small, verdicts):
             if reason is not None:
                 refused[zv] = reason
         for zv in large:
-            reason = self._checkzone(new_dir, zv)
+            reason = self._checkzone(new_dir, zv, signed=zv in signed)
             if reason is not None:
                 refused[zv] = reason
+        unsigned = self._hold_signing(new_dir, last_tree, signed, live_stanzas, refused)
+        self._ttl_checked = frozenset(
+            _zone_rel(*zv)
+            for zv in signed
+            if zv not in refused and zv[0] not in self._unsigned_zones
+        )
         held: list[HeldZone] = []
         for zname, view in targets:
             detail = refused.get((zname, view))
@@ -5540,7 +5840,7 @@ class Bind9Driver(DriverBase):
                 ),
             )
         # After any zone the render could not write at all (#3672).
-        self.held_back = (*self.held_back, *held)
+        self.held_back = (*self.held_back, *unsigned, *held)
 
     def _stage_last_good(self, zname: str, last_good: Path, new_dir: Path, rel: str) -> bool:
         """Stage a refused zone's last good copy: the file AND the journal
@@ -5578,10 +5878,93 @@ class Bind9Driver(DriverBase):
             _link_or_copy(journal, staged.with_name(staged.name + _NAMED_JOURNAL_SUFFIX))
         return False
 
-    def _checkzone(self, new_dir: Path, zv: tuple[str, str | None]) -> str | None:
+    def _hold_signing(
+        self,
+        new_dir: Path,
+        live: Path,
+        signed: set[tuple[str, str | None]],
+        live_stanzas: dict[tuple[str, str | None], str],
+        refused: dict[tuple[str, str | None], str],
+    ) -> list[HeldZone]:
+        """Leave unsigned each zone whose signing is what named would refuse
+        (#6541); returns their holds and takes them out of ``refused``.
+
+        Taking a zone's signing away breaks every validating resolver when a
+        DS is published, so it is done only on the checker's TTL verdict, and
+        only where named cannot be serving a signed copy. A refused signed
+        zone that named serves signed from a file it can load keeps that copy,
+        as any refused zone does (it stays in ``refused``). So does one
+        refused for anything else (bad data, a checker that was killed). The
+        signing goes where the live file carries a TTL over the limit too
+        (named does not load it), or the zone is not being signed yet and the
+        new file is refused for its TTL: the stanza loses the signing and the
+        new file is served unsigned. A file refused for something else as
+        well stays in ``refused`` too.
+        """
+
+        def over(reason: str | None) -> bool:
+            return reason is not None and _TTL_OVER_VERDICT in reason
+
+        def served_signed(zv: tuple[str, str | None]) -> bool:
+            return (
+                _stanza_signed(live_stanzas.get(zv))
+                and (live / _zone_rel(*zv)).is_file()
+            )
+
+        def may_unsign(zv: tuple[str, str | None]) -> bool:
+            if not served_signed(zv):
+                return zv not in refused or over(refused[zv])
+            return zv in refused and over(self._checkzone(live, zv, signed=True))
+
+        unsignable = {zv: may_unsign(zv) for zv in signed}
+        names = {zv[0] for zv in refused if unsignable.get(zv)}
+        if not names:
+            return []
+        # Every copy of the name not already served signed: one zone, one
+        # set of keys, so no view starts signing while another cannot.
+        unsign = {zv for zv in signed if zv[0] in names and unsignable[zv]}
+        _unsign_stanzas(new_dir, unsign)
+        self._unsigned_zones = frozenset(names)
+        held: list[HeldZone] = []
+        for zv in sorted(unsign, key=lambda zv: (zv[0], zv[1] or "")):
+            reason = refused.pop(zv, None)
+            if reason is not None:
+                line = _zone_file_line(new_dir / _zone_rel(*zv), reason)
+                if line:
+                    reason = f"{reason} (line: {line})"
+            other = self._checkzone(new_dir, zv)
+            if other is not None:
+                refused[zv] = other
+                continue
+            held.append(
+                HeldZone(
+                    zv[0],
+                    zv[1],
+                    reason or "another view's copy of the zone cannot be signed",
+                    True,
+                    unsigned=True,
+                )
+            )
+        if held:
+            log.warning(
+                "bind9_zones_left_unsigned",
+                count=len(held),
+                sample=[f"{_zone_label(h.zone, h.view)}: {h.reason}" for h in held[:5]],
+                detail=(
+                    "BIND9 does not load a signed zone holding a TTL over "
+                    f"{_SIGNED_ZONE_MAX_TTL} seconds; these are served unsigned "
+                    "until their TTLs are lowered."
+                ),
+            )
+        return held
+
+    def _checkzone(
+        self, new_dir: Path, zv: tuple[str, str | None], *, signed: bool = False
+    ) -> str | None:
         """``named-checkzone`` one staged zone file: None if it loads, else the
-        reason, first line, with the staging path stripped. A checker that
-        cannot run (missing, timed out) raises: that is no verdict on the zone."""
+        reason, first line, with the staging path stripped. ``signed``: also
+        hold it to a signed zone's longest TTL (#6541). A checker that cannot
+        run (missing, timed out) raises: that is no verdict on the zone."""
         zname, view = zv
         rel = _zone_rel(zname, view)
         res = subprocess.run(
@@ -5591,6 +5974,7 @@ class Bind9Driver(DriverBase):
                 "none",
                 "-k",
                 "fail",
+                *(["-l", str(_SIGNED_ZONE_MAX_TTL)] if signed else []),
                 zname,
                 str(new_dir / rel),
             ],
@@ -5765,6 +6149,14 @@ class Bind9Driver(DriverBase):
         # tree) the newest one set aside.
         prev_tree = self._last_tree()
         changed = self._changed_zones(new_dir, prev_tree)
+        # #6541 — named is also asked about a zone whose stanza alone changed
+        # (signing on or off): reconfig loads it anew, or fails to.
+        before_stanzas = _zone_stanzas(prev_tree)
+        restanzaed = {
+            zv
+            for zv, stanza in _zone_stanzas(new_dir).items()
+            if stanza != before_stanzas.get(zv)
+        } & set(_zone_views_under(new_dir))
         # Dynamic zones whose live copy may hold records no render put there
         # (#2850): frozen with the changed ones, so named writes them out
         # before they are read back, and reloaded with them once the render
@@ -5862,7 +6254,12 @@ class Bind9Driver(DriverBase):
                 self._rpz_refresh_snapshots()
                 return
             verified = self._signal_reload(
-                base if rndc else None, changed, frozen, still_frozen, rendered
+                base if rndc else None,
+                changed,
+                frozen,
+                still_frozen,
+                rendered,
+                restanzaed,
             )
             if rndc:
                 self._sync_set_aside_journals(base, backup, frozen)
@@ -6341,7 +6738,10 @@ class Bind9Driver(DriverBase):
 
         ``sources``: a zone whose live copy is another view's (#3551), read
         from that copy instead of its own path."""
-        held = {(h.zone, h.view) for h in self.held_back if h.served}
+        # A zone only left unsigned (#6541) serves the new render.
+        held = {
+            (h.zone, h.view) for h in self.held_back if h.served and not h.unsigned
+        }
         results = _parallel_map(
             lambda zv: self._carry_zone(
                 new_dir,
@@ -6431,23 +6831,27 @@ class Bind9Driver(DriverBase):
             # Our own render: its record lines say what it holds.
             staged_keys = _rendered_rrset_keys(staged.read_text().splitlines(), origin)
         live_sidecar = _owned_sidecar(live)
-        owned = _read_owned(live_sidecar)
+        owned = _read_owned(live_sidecar, origin, staged_keys)
         if owned is None and live_sidecar.exists():
             # A damaged sidecar is not "no sidecar": carrying everything
-            # would bring back what the control plane deleted. The previous
-            # render's own lines are the best record of what it shipped;
-            # failing that (named rewrote the file), everything named holds
-            # is taken as owned, so nothing is carried back that may have
-            # been deleted.
-            owned = _owned_from_render(live, origin)
-            if owned is None:
+            # would bring back what the control plane deleted. Its whole
+            # lines still say what was shipped, on top of the previous
+            # render's own lines where the file is still ours. Where named
+            # rewrote the file and the sidecar lost the render's lines too
+            # (no SOA), everything named holds is taken as owned, so nothing
+            # is carried back that may have been deleted.
+            previous = _owned_from_render(live, origin)
+            owned = _salvage_owned(
+                live_sidecar, origin, previous or set(), staged_keys
+            )
+            if previous is None and f"{origin} SOA" not in owned:
                 owned = {key for key, _line in state.records}
             log.error(
                 "bind9_owned_sidecar_damaged",
                 zone=zname,
                 view=view,
-                detail="read what the control plane owns from the previous "
-                "render instead",
+                detail="read what the control plane owns from its whole lines "
+                "and the previous render instead",
             )
         withdrawn = self._withdrawn_mirrors(
             staged, zname, view, state, staged_keys, owned
@@ -6474,10 +6878,9 @@ class Bind9Driver(DriverBase):
             )
             # Named's copy wins for these: not the control plane's to keep, so
             # a third party that adds one back is carried, not dropped.
-            with _owned_sidecar(staged).open("a") as fh:
-                fh.write("".join(f"-{k}\n" for k in sorted(withdrawn)))
-                fh.flush()
-                os.fsync(fh.fileno())
+            _append_owned(
+                _owned_sidecar(staged), "".join(f"-{k}\n" for k in sorted(withdrawn))
+            )
             log.info(
                 "bind9_deleted_mirrors_withdrawn",
                 zone=zname,
@@ -6766,10 +7169,7 @@ class Bind9Driver(DriverBase):
             mark = "-"
         origin = zname.lower() + "."
         key = f"{_canon_owner(str(rec.get('name') or '@'), origin)} {str(rec['type']).upper()}"
-        with sidecar.open("a") as fh:
-            fh.write(f"{mark}{key}\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        _append_owned(sidecar, f"{mark}{key}\n")
 
     def _live_owned_sidecar(self, zname: str) -> Path | None:
         """The live ``.owned`` of zone ``zname`` (no views), matched without
@@ -6811,8 +7211,11 @@ class Bind9Driver(DriverBase):
         frozen: dict[tuple[str, str | None], int | None],
         still_frozen: set[tuple[str, str | None]],
         rendered: dict[tuple[str, str | None], int | None],
+        restanzaed: Collection[tuple[str, str | None]] = (),
     ) -> bool:
         """Have the running named take the swapped-in tree, and confirm it did.
+
+        ``restanzaed``: zones only asked about, their files unchanged (#6541).
 
         ``frozen`` maps each zone frozen before the swap to the serial named
         served it under; ``still_frozen`` is emptied once they are thawed.
@@ -6861,7 +7264,12 @@ class Bind9Driver(DriverBase):
                 self._reload_rendered_zones(base, changed, already_frozen=frozen.keys())
                 still_frozen.clear()
                 self._sync_logging_runtime(base)
-                self._verify_zones_loaded(base, changed, before, rendered)
+                self._verify_zones_loaded(
+                    base,
+                    None if changed is None else changed.union(restanzaed),
+                    before,
+                    rendered,
+                )
                 return True
             error = _first_line(res.stderr, res.stdout)
             # "rndc: 'reconfig' failed: TLS error" is named ANSWERING, and
@@ -7988,11 +8396,16 @@ class Bind9Driver(DriverBase):
             # or the key is an operator's (no group key, so no ``ANY``). The
             # records still land; named numbers them itself, as before #2835.
             # Not tried again for this zone until the next render.
-            log.info("bind9_record_op_soa_refused", zone=zone)
-            refused.add(key)
             upd.update.remove(soa_rrset)
             resp = dns.query.tcp(upd, "127.0.0.1", timeout=10)
             rcode = resp.rcode()
+            # #6387 — only when the message is taken without the SOA was the
+            # SOA the reason. named also refuses a change for itself (an apex
+            # NS left without an address), and remembering the zone then
+            # would leave its serial behind the control plane's.
+            if rcode == 0:
+                log.info("bind9_record_op_soa_refused", zone=zone)
+                refused.add(key)
         if rcode != 0:  # NOERROR
             raise RuntimeError(
                 f"nsupdate returned rcode={rcode} "
@@ -8028,6 +8441,7 @@ class Bind9Driver(DriverBase):
         relevant = _apex_address_names(origin, zone.get("primary_ns"))
         ns: list[str] = []
         addressed: set[str] = set()
+        address_types: dict[str, set[str]] = {}
         for r in zone.get("records") or []:
             rtype = str(r.get("type") or "").upper()
             owner = _zone_file_name(str(r.get("name") or ""), origin)
@@ -8035,6 +8449,7 @@ class Bind9Driver(DriverBase):
                 ns.append(_zone_file_name(str(r.get("value") or ""), origin))
             elif rtype in {"A", "AAAA"} and owner.lower() in relevant:
                 addressed.add(owner.lower())
+                address_types.setdefault(owner.lower(), set()).add(rtype)
         state = {
             "name": name,
             "primary_ns": zone.get("primary_ns"),
@@ -8042,6 +8457,7 @@ class Bind9Driver(DriverBase):
             "ttl": zone.get("ttl", 3600),
             "ns": ns,
             "addressed": sorted(addressed),
+            "address_types": {k: sorted(v) for k, v in address_types.items()},
             "signed": bool(zone.get("dnssec_enabled")),
         }
         lines.append(f"{key}\t{json.dumps(state, separators=(',', ':'))}")
@@ -8173,12 +8589,21 @@ class Bind9Driver(DriverBase):
         elif rtype in {"A", "AAAA"} and owner in _apex_address_names(
             origin, state.get("primary_ns")
         ):
-            addressed = set(state.get("addressed") or [])
+            # An op carries one type's RRset: the owner stays addressed while
+            # the other type has members.
+            address_types = dict(state.get("address_types") or {})
+            held = set(address_types.get(owner) or ())
             if members:
+                held.add(rtype)
+            else:
+                held.discard(rtype)
+            address_types[owner] = sorted(held)
+            addressed = set(state.get("addressed") or [])
+            if held:
                 addressed.add(owner)
             else:
                 addressed.discard(owner)
-            new = {**state, "addressed": sorted(addressed)}
+            new = {**state, "addressed": sorted(addressed), "address_types": address_types}
         else:
             return
         overlay = getattr(self, "_apex_overlay", None)
@@ -8193,7 +8618,10 @@ class Bind9Driver(DriverBase):
         if after.placeholder_glue and not before.placeholder_glue:
             upd.add(glue, ttl, "A", _PLACEHOLDER_NS_ADDRESS)
         if rtype != "NS":
-            # An op on ``ns1``'s own A RRset replaced any glue already.
+            # An op on ``ns1``'s own A RRset replaced any glue already; an
+            # AAAA op leaves the A glue for us to take out.
+            if rtype == "AAAA" and before.placeholder_glue and not after.placeholder_glue:
+                upd.delete(glue, "A", _PLACEHOLDER_NS_ADDRESS)
             return
         desired = list(new["ns"]) or list(after.ns)
         if not members:
@@ -8510,6 +8938,8 @@ class Bind9Driver(DriverBase):
         for z in bundle.get("zones", []):
             if not z.get("dnssec_enabled"):
                 continue
+            if (z.get("name") or "").rstrip(".") in self._unsigned_zones:
+                continue  # #6541 — served unsigned: no keys to read
             ztype = z.get("type", "primary")
             if ztype not in {"primary", "master"}:
                 continue

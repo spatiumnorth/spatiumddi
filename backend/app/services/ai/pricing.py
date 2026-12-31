@@ -6,13 +6,14 @@ defaults. The ``compute_cost`` function returns ``None`` if a model
 isn't recognised — the chat orchestrator persists ``cost_usd=None``
 in that case rather than booking the wrong number.
 
-All values are USD per million tokens. Numbers below are accurate
-as of late 2025; treat them as defaults the operator should review
-in PlatformSettings → AI before relying on cap enforcement.
+All values are USD per million tokens. Treat them as defaults the
+operator should review in PlatformSettings → AI before relying on cap
+enforcement.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -29,14 +30,17 @@ class ModelRate:
 
 
 # In-code rate sheet. Keys are matched against the model id (case-
-# insensitive, prefix-matched after a normalize pass) so common
-# variants like "gpt-4o-2024-08-06" resolve to the right family.
+# insensitive, after a normalize pass), alone or followed by a date /
+# version stamp, so "gpt-4o-2024-08-06" resolves to "gpt-4o". Anything else
+# behind a key names another model ("gpt-4.1" is not a "gpt-4").
 #
 # Operator-set ``ai_pricing_overrides`` is consulted first — this is
 # only the fallback. Local providers (Ollama / LM Studio) deliberately
 # don't appear here; their cost defaults to None ("not metered").
 _RATES: dict[str, ModelRate] = {
     # OpenAI
+    "gpt-4.1": ModelRate(Decimal("2.00"), Decimal("8.00")),
+    "gpt-4.1-mini": ModelRate(Decimal("0.40"), Decimal("1.60")),
     "gpt-4o": ModelRate(Decimal("2.50"), Decimal("10.00")),
     "gpt-4o-mini": ModelRate(Decimal("0.15"), Decimal("0.60")),
     "gpt-4-turbo": ModelRate(Decimal("10.00"), Decimal("30.00")),
@@ -51,7 +55,7 @@ _RATES: dict[str, ModelRate] = {
     "claude-3-haiku": ModelRate(Decimal("0.25"), Decimal("1.25")),
     "claude-haiku-4-5": ModelRate(Decimal("1.00"), Decimal("5.00")),
     "claude-sonnet-4-6": ModelRate(Decimal("3.00"), Decimal("15.00")),
-    "claude-opus-4-7": ModelRate(Decimal("15.00"), Decimal("75.00")),
+    "claude-opus-4-7": ModelRate(Decimal("5.00"), Decimal("25.00")),
     # Google
     "gemini-1.5-pro": ModelRate(Decimal("1.25"), Decimal("5.00")),
     "gemini-1.5-flash": ModelRate(Decimal("0.075"), Decimal("0.30")),
@@ -62,8 +66,8 @@ _RATES: dict[str, ModelRate] = {
     "gemini-2.5-flash": ModelRate(Decimal("0.30"), Decimal("2.50")),
     # Azure OpenAI — Azure publishes the same per-token rates as
     # OpenAI's direct API for the equivalent model family. Deployments
-    # are operator-named (e.g. ``my-prod-gpt4o``) so longest-prefix
-    # matching against the family alone won't help; operators should
+    # are operator-named (e.g. ``my-prod-gpt4o``) so matching against
+    # the family alone won't help; operators should
     # pin overrides via ``ai_pricing_overrides`` keyed on the
     # deployment name. The entries below are a courtesy fallback for
     # operators who name deployments after the base model.
@@ -73,6 +77,14 @@ _RATES: dict[str, ModelRate] = {
     "llama-3.1-8b": ModelRate(Decimal("0.18"), Decimal("0.18")),
     "mixtral-8x7b": ModelRate(Decimal("0.60"), Decimal("0.60")),
 }
+
+
+# What may follow a sheet key: a date (-2024-08-06, -20241022, -0613), a
+# revision (-002, -v2:0), or a serving label.
+_STAMP = re.compile(
+    r"(?:[-@:](?:\d{4}-\d{2}-\d{2}|\d{8}|\d{4}|\d{3}|v\d+(?::\d+)?"
+    r"|latest|instruct|versatile|instant|turbo))+"
+)
 
 
 def _normalize(model_id: str) -> str:
@@ -87,26 +99,22 @@ def _normalize(model_id: str) -> str:
 
 
 def _lookup_in_sheet(model_id: str) -> ModelRate | None:
-    """Find the longest in-code rate-sheet key that prefixes the
-    normalised model id. Lets ``gpt-4o-2024-08-06`` resolve to ``gpt-4o``
-    while still beating the shorter ``gpt-4`` entry.
+    """The rate of the longest sheet key that is the normalised model id,
+    alone or followed by stamps (:data:`_STAMP`). ``None`` for any other
+    model: not metered beats another model's price (#7027).
     """
     n = _normalize(model_id)
-    if n in _RATES:
-        return _RATES[n]
-    best: tuple[str, ModelRate] | None = None
-    for key, rate in _RATES.items():
-        if n.startswith(key):
-            if best is None or len(key) > len(best[0]):
-                best = (key, rate)
-    return best[1] if best else None
+    for key in sorted(_RATES, key=len, reverse=True):
+        if n == key or (n.startswith(key) and _STAMP.fullmatch(n, len(key))):
+            return _RATES[key]
+    return None
 
 
 def get_rate(model_id: str, overrides: dict[str, Any] | None = None) -> ModelRate | None:
     """Resolve a model id to its USD-per-million-token rate. Order:
 
     1. Operator-set ``ai_pricing_overrides`` (exact-match key).
-    2. In-code rate sheet (longest-prefix match).
+    2. In-code rate sheet (:func:`_lookup_in_sheet`).
     3. ``None`` — caller should treat as "not metered".
     """
     if overrides:

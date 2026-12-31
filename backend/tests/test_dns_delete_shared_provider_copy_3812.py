@@ -22,6 +22,9 @@ _B = {"access_key_id": "AKIA-TWO", "secret_access_key": "s"}
 
 
 class _FakeProvider(Route53DNSDriver):
+    async def pull_zone_records(self, _server: Any, _zone_name: str, **_: Any) -> list[Any]:
+        return []  # the inherited one would ask the real Route 53
+
     def __init__(self) -> None:
         self.zones: set[tuple[str | None, str]] = set()
         self.calls: list[tuple[str, str]] = []

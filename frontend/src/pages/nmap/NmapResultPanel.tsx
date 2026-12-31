@@ -333,6 +333,12 @@ function StampDiscoveredModal({
                 <strong>{result.skipped_no_subnet}</strong>
               </div>
             )}
+            {result.skipped_no_reply > 0 && (
+              <div className="text-muted-foreground">
+                Skipped (listed by -Pn, but never answered):{" "}
+                <strong>{result.skipped_no_reply}</strong>
+              </div>
+            )}
             {result.skipped_ambiguous?.length > 0 && (
               <details className="text-[11px] text-amber-700 dark:text-amber-400">
                 <summary className="cursor-pointer">
@@ -403,7 +409,8 @@ function HostRow({ host }: { host: NmapHostResult }) {
         className={cn(
           "flex w-full items-center gap-2 px-2 py-1.5 text-left text-xs",
           hasDetail && "cursor-pointer hover:bg-muted/30",
-          !hasDetail && "cursor-default",
+          // Off means there is nothing to unfold, not a refusal (#6809).
+          !hasDetail && "cursor-default disabled:opacity-100",
         )}
       >
         {hasDetail ? (

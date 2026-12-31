@@ -250,7 +250,7 @@ async def test_server_delete_does_not_deadlock_a_zone_delete(
     db_session: AsyncSession, engine: AsyncEngine
 ) -> None:
     """B's lease sorts first: its purge ran before A's revoke locked Z."""
-    from app.services.dhcp.lease_cleanup import delete_leases_for_server
+    from app.services.dhcp.lease_cleanup import tear_down_server_leases
 
     subnet, _ = await _ddns_subnet(db_session)
     zid = await _forward_zone(db_session, subnet)
@@ -279,23 +279,23 @@ async def test_server_delete_does_not_deadlock_a_zone_delete(
 
     async def _delete() -> None:
         async with AsyncSession(engine, expire_on_commit=False) as db:
-            removed, _mirrors = await delete_leases_for_server(db, srv_id)
+            removed, _mirrors = await tear_down_server_leases(db, srv_id)
             assert removed == 2
-            await db.commit()
 
     await _zone_delete_race(engine, zid, _delete)
 
 
 @pytest.mark.asyncio
-async def test_server_delete_route_audits_after_the_zone_locks(
+async def test_a_server_removal_has_no_chain_lock_when_it_waits_for_a_zone(
     db_session: AsyncSession, engine: AsyncEngine
 ) -> None:
-    """``delete_server`` staged its audit row first; the teardown's first query
-    autoflushed it, so the chain lock was held while the zone rows were
-    waited for. A zone delete holds the zone and then wants the chain lock."""
-    from app.api.v1.dhcp.servers import delete_server
-    from app.core.security import hash_password
-    from app.models.auth import User
+    """``delete_server`` did this teardown itself, and staged its audit row first:
+    the teardown's first query autoflushed it, so the chain lock was held while the
+    zone rows were waited for. A zone delete holds the zone and then wants the
+    chain lock. The worker has an audit row to write as well, for a log target that
+    names the server (#5219), and commits it before the first lease."""
+    from app.models.audit_forward import AuditForwardTarget
+    from app.tasks.dhcp_server_removal import remove_server_with_session
 
     subnet, _ = await _ddns_subnet(db_session)
     zid = await _forward_zone(db_session, subnet)
@@ -314,26 +314,20 @@ async def test_server_delete_route_audits_after_the_zone_locks(
             expires_at=datetime.now(UTC) + timedelta(hours=1),
         )
     )
-    admin = User(
-        username=f"sd-{uuid.uuid4().hex[:6]}",
-        email=f"sd-{uuid.uuid4().hex[:6]}@example.test",
-        display_name="sd",
-        hashed_password=hash_password("x"),
-        auth_source="local",
-        is_superadmin=True,
+    db_session.add(
+        AuditForwardTarget(
+            name="t", kind="syslog", log_stream_filters={"dhcp_server_ids": [str(srv.id)]}
+        )
     )
-    admin.groups = []
-    db_session.add(admin)
+    srv.removing_at, srv.removing_name = datetime.now(UTC), srv.name
     await db_session.commit()
-    srv_id, admin_id = srv.id, admin.id
+    srv_id = srv.id
 
-    async def _delete() -> None:
+    async def _remove() -> None:
         async with AsyncSession(engine, expire_on_commit=False) as db:
-            user = await db.get(User, admin_id)
-            assert user is not None
-            await delete_server(srv_id, db, user)
+            assert (await remove_server_with_session(db, srv_id))["status"] == "removed"
 
-    await _zone_delete_race(engine, zid, _delete, take_chain_lock=True)
+    await _zone_delete_race(engine, zid, _remove, take_chain_lock=True)
 
 
 @pytest.mark.asyncio

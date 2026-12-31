@@ -177,6 +177,22 @@ def _parity_blockers(item: CutoverItem) -> list[Blocker]:
             )
         ]
 
+    # #6987 — an "in parity" from a check that read the scope options only must
+    # not let the switch through. A switch already made is not held back by it.
+    if (
+        item.kind == "dhcp_scope"
+        and not last.get("server_options_compared")
+        and not _is_cut_over(item)
+    ):
+        return [
+            Blocker(
+                BLOCKER_PARITY_NOT_VERIFIED,
+                "block",
+                "The last parity check did not compare the options set for the whole "
+                "Windows server (Server Options), such as DNS servers. Run it again.",
+            )
+        ]
+
     count = int(last.get("difference_count") or 0)
     if count:
         return [
@@ -410,7 +426,9 @@ async def evaluate_dhcp_item(
                 "could end up answering. Re-run Discover, or remove this item.",
             )
         )
-    elif not source_scope.get("is_active"):
+    elif not source_scope.get("is_active") and not (
+        scope is not None and scope.is_active and not cut_over
+    ):
         blockers.append(
             Blocker(
                 BLOCKER_SOURCE_SCOPE_INACTIVE,
@@ -450,7 +468,26 @@ async def evaluate_dhcp_item(
             )
         )
 
-    if scope.is_active and not cut_over:
+    if (
+        scope.is_active
+        and not cut_over
+        and source_scope is not None
+        and not source_scope.get("is_active")
+    ):
+        # Only one side serves, so no hazard: the switch was made and the plan
+        # does not say so (a switch on 1.1.0 / 1.1.1 was not stored, #6986).
+        # Refusing with "deactivate the SpatiumDDI scope" here would take the
+        # subnet's only DHCP server away.
+        blockers.append(
+            Blocker(
+                BLOCKER_MANAGED_SCOPE_ACTIVE,
+                "warn",
+                "The managed scope is already active and the Windows scope is inactive: "
+                "SpatiumDDI is serving this subnet. Leave the SpatiumDDI scope on. Cut over "
+                "records the switch in the plan and changes neither server.",
+            )
+        )
+    elif scope.is_active and not cut_over:
         blockers.append(
             Blocker(
                 BLOCKER_MANAGED_SCOPE_ACTIVE,

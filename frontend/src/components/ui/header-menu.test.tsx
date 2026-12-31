@@ -196,6 +196,44 @@ describe("empty and fully-disabled menus", () => {
   });
 });
 
+describe("a menu with everything in it off (#6806)", () => {
+  it("says on the trigger why, each reason once", () => {
+    render(
+      <HeaderMenu
+        label="Zone"
+        title="Edit or delete this zone"
+        items={[
+          item({
+            disabled: true,
+            title: "Requires write permission on DNS zones",
+          }),
+          item({ key: "b", disabled: true, title: "Requires superadmin" }),
+          item({ key: "c", disabled: true, title: "Requires superadmin" }),
+        ]}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: /Zone/ }).getAttribute("title"),
+    ).toBe("Requires write permission on DNS zones\nRequires superadmin");
+  });
+
+  it("keeps its own title while something in it can be used", () => {
+    render(
+      <HeaderMenu
+        label="Zone"
+        title="Edit or delete this zone"
+        items={[
+          item({ disabled: true, title: "Requires superadmin" }),
+          item({ key: "b", label: "Beta" }),
+        ]}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: /Zone/ }).getAttribute("title"),
+    ).toBe("Edit or delete this zone");
+  });
+});
+
 describe("per-item state carries over from the row", () => {
   it("keeps the disabled reason as a tooltip and refuses the click", () => {
     // The Tailscale-owned-zone lock and the forward-zone gating are

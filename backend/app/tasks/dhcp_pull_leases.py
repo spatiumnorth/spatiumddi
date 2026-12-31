@@ -141,7 +141,10 @@ async def _run_pull() -> dict[str, Any]:
                 return {"status": "skipped", "reason": "already_claimed"}
             await db.commit()
 
-            servers = list((await db.execute(select(DHCPServer))).scalars().all())
+            # Not one that is being removed (#6977): its leases are on their way out.
+            servers = list(
+                await db.scalars(select(DHCPServer).where(DHCPServer.removing_at.is_(None)))
+            )
 
             servers_busy = 0
             total_server_leases = 0

@@ -26,12 +26,20 @@ A couple of Route-53-specific wrinkles the hooks paper over:
 * **ALIAS records** (``AliasTarget``) have no ``ResourceRecords`` and no
   TTL (Route 53 inherits the target's TTL). We surface them as a record
   whose ``value`` is the alias target DNS name and ``ttl`` is ``None``.
+  They are read-only, as are routing-policy sets (weighted, latency,
+  failover, geolocation, multivalue: the ones with a ``SetIdentifier``):
+  no write here replaces or deletes one (#7079, #7082).
+* **Escaped names.** Route 53 returns every character of a name outside
+  ``a-z 0-9 - _ .`` as an octal escape (a wildcard is ``\\052``). Names are
+  decoded where they come back (:func:`_fqdn`), so nothing else sees the
+  escape (#7077).
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from typing import Any
 
 import structlog
@@ -44,6 +52,7 @@ from app.drivers.dns._cloud_base import (
     compose_structured_rdata,
     managed_value_index,
     normalize_fqdn,
+    provider_value_candidates,
     split_structured_rdata,
     value_is_managed,
 )
@@ -51,11 +60,41 @@ from app.drivers.dns.base import RecordChange, RecordData
 
 logger = structlog.get_logger(__name__)
 
+_OCTAL_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _decode_name(name: str) -> str:
+    """Undo Route 53's octal escapes in a record or zone name (#7077).
+
+    Only printable ASCII is decoded. A dot or a backslash that is part of a
+    label stays escaped: written bare it would read as something else.
+    """
+
+    def _char(match: re.Match[str]) -> str:
+        code = int(match.group(1), 8)
+        if 0x21 <= code <= 0x7E and chr(code) not in ".\\":
+            return chr(code)
+        return match.group(0)
+
+    return _OCTAL_ESCAPE.sub(_char, name)
+
+
+def _fqdn(name: Any) -> str:
+    """A name as Route 53 returns it, decoded and normalised."""
+    return normalize_fqdn(_decode_name(str(name)))
+
+
+def _is_protected(rrset: dict[str, Any]) -> bool:
+    """An alias or a routing-policy set: read-only here (#7079, #7082)."""
+    return bool(rrset.get("AliasTarget") or rrset.get("SetIdentifier"))
+
 
 class Route53DNSDriver(CloudDNSDriverBase):
     """Agentless driver for Amazon Route 53 hosted zones."""
 
     name: str = "route53"
+    zone_create_tells_ours = True
+    zone_id_is_opaque = True
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         key = str(creds.get("access_key_id") or "").strip()
@@ -105,7 +144,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     kwargs["Marker"] = marker
                 resp = await asyncio.to_thread(client.list_hosted_zones, **kwargs)
                 for z in resp.get("HostedZones", []):
-                    name = normalize_fqdn(z.get("Name", ""))
+                    name = _fqdn(z.get("Name", ""))
                     zones.append(
                         CloudDNSZone(
                             name=name,
@@ -114,6 +153,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                             zone_id=str(z.get("Id", "")).split("/")[-1],
                             is_reverse=name.rstrip(".").endswith("arpa"),
                             record_count=z.get("ResourceRecordSetCount"),
+                            private=bool((z.get("Config") or {}).get("PrivateZone")),
                         )
                     )
                 if resp.get("IsTruncated"):
@@ -125,6 +165,18 @@ class Route53DNSDriver(CloudDNSDriverBase):
         return zones
 
     # ── Record listing ──────────────────────────────────────────────────
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        # A private hosted zone cannot be signed. GetDNSSEC needs
+        # ``route53:GetDNSSEC``; a policy without it raises, i.e. unknown.
+        if zone.get("private"):
+            return False
+        client = self._client(self._load_credentials(server))
+        resp = await asyncio.to_thread(client.get_dnssec, HostedZoneId=zone["zone_id"])
+        serving = (resp.get("Status") or {}).get("ServeSignature")
+        if not serving:
+            return None
+        return serving != "NOT_SIGNING" or bool(resp.get("KeySigningKeys"))
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:
@@ -133,23 +185,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
         zone_id = await self._resolve_zone_id(client, apex)
 
         records: list[RecordData] = []
-        next_name: str | None = None
-        next_type: str | None = None
         try:
-            while True:
-                kwargs: dict[str, Any] = {"HostedZoneId": zone_id, "MaxItems": "300"}
-                if next_name:
-                    kwargs["StartRecordName"] = next_name
-                if next_type:
-                    kwargs["StartRecordType"] = next_type
-                resp = await asyncio.to_thread(client.list_resource_record_sets, **kwargs)
-                for rrset in resp.get("ResourceRecordSets", []):
-                    records.extend(self._expand_rrset(rrset, apex))
-                if resp.get("IsTruncated"):
-                    next_name = resp.get("NextRecordName")
-                    next_type = resp.get("NextRecordType")
-                    continue
-                break
+            for rrset in await self._all_rrsets(client, zone_id):
+                records.extend(self._expand_rrset(rrset, apex))
         except CloudDNSError:
             raise
         except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
@@ -157,6 +195,24 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 f"route53 list_resource_record_sets failed for {zone_name!r}: {exc}"
             ) from exc
         return records
+
+    async def _all_rrsets(self, client: Any, zone_id: str) -> list[dict[str, Any]]:
+        """Every record set of the hosted zone, all pages. SDK errors propagate."""
+        rrsets: list[dict[str, Any]] = []
+        start: dict[str, str] = {}
+        while True:
+            resp = await asyncio.to_thread(
+                client.list_resource_record_sets,
+                HostedZoneId=zone_id,
+                MaxItems="300",
+                **start,
+            )
+            rrsets.extend(resp.get("ResourceRecordSets", []))
+            if resp.get("IsTruncated") is not True:
+                return rrsets
+            start = _next_page(resp)
+            if not start:
+                return rrsets
 
     def _expand_rrset(self, rrset: dict[str, Any], apex: str) -> list[RecordData]:
         """Expand one Route 53 ResourceRecordSet into ``RecordData`` rows.
@@ -168,7 +224,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
         has no TTL — surface its ``DNSName`` as the value.
         """
         rtype = str(rrset.get("Type", "")).upper()
-        name = self._relativize(str(rrset.get("Name", "")), apex)
+        name = self._relativize(_fqdn(rrset.get("Name", "")), apex)
         ttl = rrset.get("TTL")
 
         alias = rrset.get("AliasTarget")
@@ -177,7 +233,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 RecordData(
                     name=name,
                     record_type=rtype,
-                    value=normalize_fqdn(str(alias.get("DNSName", ""))),
+                    value=_fqdn(alias.get("DNSName", "")),
                     ttl=None,
                 )
             ]
@@ -241,7 +297,16 @@ class Route53DNSDriver(CloudDNSDriverBase):
         # multiple MX/NS/TXT). For create/delete we read the live rrset and
         # merge so siblings survive; update keeps the single-value replace
         # (see below).
+        # What the provider holds at this name and type, for every op: an
+        # alias or a routing-policy set must not be replaced or deleted.
+        sets = await self._read_rrsets(server, client, zone_id, absolute, rtype)
+        protected = [s for s in sets if _is_protected(s)]
+
         if change.op == "update":
+            if protected:
+                raise CloudDNSError(
+                    self._refusal(protected, absolute, rtype, "so this change was not published")
+                )
             # #783 — UPSERT the COMPLETE desired rrset when the control plane
             # resolved one. This used to write only the op's own value, which
             # is a whole-rrset replace against an API that has no other kind
@@ -275,19 +340,21 @@ class Route53DNSDriver(CloudDNSDriverBase):
             await self._submit_change(server, client, zone_id, "UPSERT", rrset, change)
             return
 
-        # Read the provider's current rrset for {name, type} so we can merge.
-        existing = await self._read_rrset(server, client, zone_id, absolute, rtype)
+        existing = next((s for s in sets if not _is_protected(s)), None)
         # The op's value in provider form — MX / SRV compose the structured
         # columns into the rdata string Route 53 stores (#1526). The live
         # rrset's values are already in that form.
         composed = compose_structured_rdata(rr)
 
         if change.op == "create":
-            if existing is not None and existing.get("AliasTarget"):
-                # ALIAS rrsets (AliasTarget) are single-valued and have no
-                # ResourceRecords — never merge a value into an alias rrset.
-                # Replace it with the new value-bearing rrset instead.
-                existing = None
+            if protected:
+                # A value the set already holds (a Sync push, a restore) is in
+                # place; any other one would replace the set.
+                if self._holds(protected, rr):
+                    return
+                raise CloudDNSError(
+                    self._refusal(protected, absolute, rtype, "so this record was not published")
+                )
             existing_values = self._existing_values(existing)
             if composed in existing_values:
                 # Value already present — the desired set is unchanged, so
@@ -312,9 +379,12 @@ class Route53DNSDriver(CloudDNSDriverBase):
             return
 
         # op == "delete": remove this value from the live rrset.
-        if existing is None or existing.get("AliasTarget"):
-            # Nothing to delete (or an alias rrset whose single value isn't a
-            # plain ResourceRecords value) — idempotent no-op.
+        if self._holds(protected, rr):
+            raise CloudDNSError(
+                self._refusal(protected, absolute, rtype, "so it was not deleted there")
+            )
+        if existing is None:
+            # Nothing of ours to delete — idempotent no-op.
             logger.info(
                 "route53.apply_record.delete_noop",
                 server=str(getattr(server, "id", "")),
@@ -352,36 +422,100 @@ class Route53DNSDriver(CloudDNSDriverBase):
         # EXACT existing rrset (incl. its TTL + every value) to delete.
         await self._submit_change(server, client, zone_id, "DELETE", existing, change)
 
-    async def _read_rrset(
+    async def _read_rrsets(
         self, server: Any, client: Any, zone_id: str, absolute: str, rtype: str
-    ) -> dict[str, Any] | None:
-        """Return the live Route 53 rrset for exactly ``{absolute, rtype}``.
+    ) -> list[dict[str, Any]]:
+        """Return the live record sets for exactly ``{absolute, rtype}``.
 
-        ``list_resource_record_sets`` returns the first rrset at-or-after the
-        start key lexically, so when no exact match exists Route 53 hands
-        back the NEXT rrset — we compare normalised names + type and discard
-        a non-match. Returns ``None`` when no such rrset exists.
+        One set for an ordinary or alias name; one per ``SetIdentifier`` for a
+        routing-policy name. ``list_resource_record_sets`` returns sets
+        at-or-after the start key, so when no exact match exists Route 53 hands
+        back the NEXT one — names + type are compared and a non-match ends the
+        read.
         """
-        try:
-            resp = await asyncio.to_thread(
-                client.list_resource_record_sets,
-                HostedZoneId=zone_id,
-                StartRecordName=absolute,
-                StartRecordType=rtype,
-                MaxItems="1",
+        found: list[dict[str, Any]] = []
+        start = {"StartRecordName": absolute, "StartRecordType": rtype}
+        limit = "1"
+        while True:
+            try:
+                resp = await asyncio.to_thread(
+                    client.list_resource_record_sets,
+                    HostedZoneId=zone_id,
+                    MaxItems=limit,
+                    **start,
+                )
+            except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
+                raise CloudDNSError(
+                    f"route53 list_resource_record_sets (read-merge) failed for "
+                    f"{absolute!r} {rtype} on {zone_id!r}: {exc}"
+                ) from exc
+            for candidate in resp.get("ResourceRecordSets", []):
+                if (
+                    _fqdn(candidate.get("Name", "")) != _fqdn(absolute)
+                    or str(candidate.get("Type", "")).upper() != rtype
+                ):
+                    return found
+                found.append(candidate)
+            # Only a routing-policy name has further sets.
+            if not (found and found[0].get("SetIdentifier") and resp.get("IsTruncated") is True):
+                return found
+            start = _next_page(resp)
+            limit = "100"
+            if not start:
+                return found
+
+    def _holds(self, rrsets: list[dict[str, Any]], record: RecordData) -> bool:
+        """Whether one of ``rrsets`` already answers with ``record``'s value."""
+        candidates = provider_value_candidates(record)
+        for rrset in rrsets:
+            alias = rrset.get("AliasTarget")
+            if alias:
+                if _fqdn(alias.get("DNSName", "")) == normalize_fqdn(record.value):
+                    return True
+            elif any(value_is_managed(v, candidates) for v in self._existing_values(rrset)):
+                return True
+        return False
+
+    @staticmethod
+    def _refusal(rrsets: list[dict[str, Any]], absolute: str, rtype: str, outcome: str) -> str:
+        """The words for a write that an alias or routing-policy set stops."""
+        if any(s.get("SetIdentifier") for s in rrsets):
+            what = "has weighted or other routing-policy records at Route 53"
+        else:
+            what = "is an alias of an AWS resource at Route 53"
+        return (
+            f"{absolute} {rtype} {what}, which SpatiumDDI does not change or delete, "
+            f"{outcome}. Change it in the AWS console."
+        )
+
+    async def delete_refusals(
+        self, server: Any, zone_name: str, records: list[RecordData]
+    ) -> list[str | None]:
+        creds = self._load_credentials(server)
+        client = self._client(creds)
+        apex = normalize_fqdn(zone_name)
+        zone_id = await self._resolve_zone_id(client, apex)
+        keys = [(_fqdn(self._absolutize(r.name, apex)), r.record_type.upper()) for r in records]
+        protected: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        if len(set(keys)) == 1:
+            sets = await self._read_rrsets(server, client, zone_id, *keys[0])
+        else:
+            # One listing of the zone, not one read per record: Route 53 allows
+            # five requests a second.
+            sets = await self._all_rrsets(client, zone_id)
+        for rrset in sets:
+            if _is_protected(rrset):
+                key = (_fqdn(rrset.get("Name", "")), str(rrset.get("Type", "")).upper())
+                protected.setdefault(key, []).append(rrset)
+        out: list[str | None] = []
+        for key, record in zip(keys, records, strict=True):
+            held = protected.get(key, [])
+            out.append(
+                self._refusal(held, *key, "so it was not deleted")
+                if self._holds(held, record)
+                else None
             )
-        except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
-            raise CloudDNSError(
-                f"route53 list_resource_record_sets (read-merge) failed for "
-                f"{absolute!r} {rtype} on {zone_id!r}: {exc}"
-            ) from exc
-        for candidate in resp.get("ResourceRecordSets", []):
-            if (
-                normalize_fqdn(str(candidate.get("Name", ""))) == normalize_fqdn(absolute)
-                and str(candidate.get("Type", "")).upper() == rtype
-            ):
-                return candidate
-        return None
+        return out
 
     @staticmethod
     def _existing_values(rrset: dict[str, Any] | None) -> list[str]:
@@ -446,6 +580,8 @@ class Route53DNSDriver(CloudDNSDriverBase):
     def _absolutize(self, name: str, apex: str) -> str:
         """Render a relative record label into an absolute FQDN for the apex."""
         apex = normalize_fqdn(apex)
+        # A row an older release stored escaped names the same record (#7077).
+        name = _decode_name(name)
         if name in ("", "@"):
             return apex
         label = normalize_fqdn(name)
@@ -453,6 +589,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
         if label.endswith("." + apex) or label == apex:
             return label
         return normalize_fqdn(name.rstrip(".") + "." + apex.rstrip("."))
+
+    def stored_record_name(self, name: str) -> str:
+        return _decode_name(name)
 
     # ── Zone write ──────────────────────────────────────────────────────
     async def _apply_zone(
@@ -605,7 +744,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     rtype = str(rrset.get("Type", "")).upper()
                     if rtype == "SOA":
                         continue
-                    if rtype == "NS" and normalize_fqdn(str(rrset.get("Name", ""))) == apex_fqdn:
+                    if rtype == "NS" and _fqdn(rrset.get("Name", "")) == apex_fqdn:
                         continue
                     change = self._scoped_empty_change(rrset, index)
                     if change is not None:
@@ -644,7 +783,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
         values (the rrset is foreign — leave it exactly as it is).
         """
         rtype = str(rrset.get("Type", "")).upper()
-        key = (normalize_fqdn(str(rrset.get("Name", ""))), rtype)
+        key = (_fqdn(rrset.get("Name", "")), rtype)
         candidates = index.get(key)
         if not candidates:
             return None
@@ -652,7 +791,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
         alias = rrset.get("AliasTarget")
         if alias:
             # ALIAS rrsets are single-valued: delete whole or leave whole.
-            if value_is_managed(str(alias.get("DNSName", "")), candidates):
+            if value_is_managed(_decode_name(str(alias.get("DNSName", ""))), candidates):
                 return {"Action": "DELETE", "ResourceRecordSet": rrset}
             return None
 
@@ -712,7 +851,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     f"route53 list_hosted_zones_by_name failed for {zone_name!r}: {exc}"
                 ) from exc
             for z in resp.get("HostedZones", []):
-                if normalize_fqdn(z.get("Name", "")) == apex:
+                if _fqdn(z.get("Name", "")) == apex:
                     matches.append(
                         {
                             "id": str(z.get("Id", "")).split("/")[-1],
@@ -790,9 +929,20 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 "is a global service — no region to configure. MX/SRV "
                 "structured fields are composed into the provider rdata on "
                 "write and split back out on read; ALIAS records "
-                "(AliasTarget) surface with a null TTL."
+                "(AliasTarget) surface with a null TTL. Aliases and "
+                "routing-policy records are read-only."
             ),
         }
+
+
+def _next_page(resp: dict[str, Any]) -> dict[str, str]:
+    """The start keys of the page after ``resp``, as Route 53 spelled them."""
+    keys = {
+        "StartRecordName": resp.get("NextRecordName"),
+        "StartRecordType": resp.get("NextRecordType"),
+        "StartRecordIdentifier": resp.get("NextRecordIdentifier"),
+    }
+    return {k: str(v) for k, v in keys.items() if v}
 
 
 def _is_invalid_change_batch(exc: Exception) -> bool:

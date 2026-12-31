@@ -102,6 +102,9 @@ class _FakeClient:
         self.sdn_vnets = sdn_vnets or []
         # #1559 — mirrors ProxmoxClient.unreadable_guests.
         self.unreadable_guests = unreadable_guests or []
+        # #7010 — every SDN question of this fake is answered.
+        self.unreadable_sdn: set[str] = set()
+        self.no_sdn = False
 
     async def __aenter__(self):
         return self
@@ -126,6 +129,9 @@ class _FakeClient:
 
     async def list_sdn_vnets(self):
         return self.sdn_vnets
+
+    async def note_hidden_vnet(self, vnet: str, zone: str) -> None:
+        pass  # the token may read SDN: a VNet that is not listed is gone
 
     async def list_qemu(self, node: str, *, include_stopped: bool):
         del include_stopped

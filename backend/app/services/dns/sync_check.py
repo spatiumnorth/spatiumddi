@@ -56,6 +56,7 @@ from app.services.dns.record_identity import (
 )
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
+from app.services.tenancy import every_tenant
 
 logger = structlog.get_logger(__name__)
 
@@ -163,6 +164,10 @@ class DriftReport:
     # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
     # nothing is created or deleted for them, and the operator is told.
     held_back: list[HeldBackItem] = field(default_factory=list)
+    # #6157 — the zones of the subnet still waiting to be created on their
+    # agentless DNS server. Not drift: the records are right here and cannot be
+    # published there. The router words them for its reader.
+    pending_zones: list[DNSZone] = field(default_factory=list)
     # #6306 — the records of those addresses taken out of ``missing``, as
     # (ip_id, record_type, zone_id): the commit writes none of them. Not part
     # of any API response.
@@ -518,11 +523,14 @@ async def load_reverse_candidates(
     # widen the search once an ancestor's settings have taken over.
     wide_groups = stored_uuid_list(group_ids) or own_groups
     if wide_groups:
-        rows = await db.execute(
-            select(DNSZone, Subnet.space_id, Subnet.network)
-            .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
-        )
+        # The owner's space and network, whoever asks (#844): through a
+        # tenant's filter another tenant's zone would read as ownerless.
+        with every_tenant(db):
+            rows = await db.execute(
+                select(DNSZone, Subnet.space_id, Subnet.network)
+                .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
+                .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
+            )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
     return list(out.values())
@@ -686,6 +694,12 @@ def forward_zone_ids_in_order(
         seen.add(extra)
         ordered.append(extra)
     return ordered
+
+
+# Address statuses IPAM never publishes DNS for: the subnet's own network and
+# broadcast rows, and a deleted address kept as ``orphan``. The drift check
+# calls a record of one stale; the address import writes none (#6621).
+NO_DNS_STATUSES = frozenset({"network", "broadcast", "orphan"})
 
 
 async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.UUID | None:
@@ -858,6 +872,9 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         agg.stale.extend(sub_report.stale)
         agg.blocked.extend(sub_report.blocked)
         agg.held_back.extend(sub_report.held_back)
+        # Subnets of one block can share a zone: say it once.
+        seen = {z.id for z in agg.pending_zones}
+        agg.pending_zones.extend(z for z in sub_report.pending_zones if z.id not in seen)
     return agg
 
 
@@ -950,6 +967,11 @@ async def compute_subnet_dns_drift(
         reverse_zone_name=reverse_zone.name if reverse_zone else None,
         reverse_zone_names=[z.name for z in subnet_rev_zones],
     )
+    report.pending_zones = [
+        z
+        for z in ([forward_zone] if forward_zone else []) + subnet_rev_zones
+        if z.agentless_create_due_at is not None
+    ]
     if not subnet_rev_zones:
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
@@ -1227,7 +1249,7 @@ async def compute_subnet_dns_drift(
         # A blank or whitespace-only name is no name: its records are stale
         # (offered for deletion), never an update to a blank owner.
         if (
-            ip.status in ("network", "broadcast", "orphan")
+            ip.status in NO_DNS_STATUSES
             or ip.hostname is None
             or not ip.hostname.strip()
             or dns_suppressed
@@ -1252,7 +1274,7 @@ async def compute_subnet_dns_drift(
                         ip_id=ip.id,
                         blank_name_host_record=(
                             blank_name
-                            and ip.status not in ("network", "broadcast", "orphan")
+                            and ip.status not in NO_DNS_STATUSES
                             and not dns_suppressed
                             and not r.ip_alias
                             and r.record_type in ("A", "AAAA", "PTR")

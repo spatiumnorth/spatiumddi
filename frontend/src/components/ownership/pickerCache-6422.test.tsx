@@ -28,7 +28,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 }));
 vi.mock("@/hooks/useTenantUser", () => ({ useTenantUser: () => false }));
 vi.mock("@/hooks/usePermissions", () => ({
-  usePermissions: () => ({ can: () => true }),
+  usePermissions: () => ({ can: () => true, hasAnyGrantFor: () => true }),
 }));
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");

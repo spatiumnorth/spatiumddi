@@ -27,6 +27,7 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
+import { RecordReadError } from "@/components/ui/list-read-error";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -502,6 +503,7 @@ export function DomainDetailPage() {
     data: domain,
     isLoading,
     isError,
+    error,
   } = useQuery({
     queryKey: ["domain", id],
     queryFn: () => domainsApi.get(id),
@@ -535,7 +537,13 @@ export function DomainDetailPage() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
         <AlertTriangle className="h-8 w-8" />
-        <p className="text-sm">Domain not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this domain"
+            notFound="Domain not found."
+          />
+        </p>
         <Link
           to="/admin/domains"
           className="text-sm text-primary hover:underline"

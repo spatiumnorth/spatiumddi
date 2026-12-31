@@ -13,6 +13,10 @@
        * Read/list nodes for cluster-level introspection (capabilities
          reporting).
 
+       One right is not here: ``get`` on the Secret with the password of
+       Redis, when it has one. Only the control plane's chart knows its
+       name (spatiumddi, redis-supervisor-rbac.yaml, #6907).
+
        Phase 3 default: enabled when ``supervisor.enabled`` is true.
        Phase 1+2 left supervisor.enabled=false, so this whole block
        is dormant until the operator opts in. */}}
@@ -115,9 +119,16 @@ rules:
     # #1541 — create: the slot-image mirror's claim is a plain Helm-owned
     # PVC, not a StatefulSet volumeClaimTemplate, so nothing re-creates it
     # after the stranded one is reclaimed (k8s_api.recreate_reclaimed_claims).
-    verbs: ["get", "list", "delete", "create"]
+    # #6562 — patch: postgres_lost_copy marks the claim of a lost node's
+    # database copy ``cnpg.io/pvcStatus: detached``, so that the operator
+    # starts the copies of the live nodes, and marks it back once the node is
+    # there again. #6609 — so it does after a Replace, until a node is free for
+    # the next copy, and with the second one on a node. Annotations only.
+    verbs: ["get", "list", "delete", "create", "patch"]
   - apiGroups: [""]
     resources: ["pods"]
+    # #6607: the patch of left_behind_supervisor only ever sets the image of a
+    # supervisor's pod, on a node that does not have the newest one.
     # #2132 — patch: the seed supervisor re-clones a CloudNativePG instance
     # that loops on WAL it can never get (a former primary whose pg_rewind
     # needs an archive the appliance does not have, or a standby whose slot
@@ -126,13 +137,25 @@ rules:
     # operator delete the pod and its PVCs and join a fresh copy from the
     # primary (k8s_api.reclone_stuck_postgres_instances). CNPG ignores the
     # annotation on the current or target primary. The patch only ever sets
-    # that one annotation.
+    # that one annotation, and #6562's (postgres_lost_copy) only ever takes
+    # the owner off a database pod that is being deleted on a lost node.
     verbs: ["delete", "patch"]
     # #2132 — the stuck-instance check reads the CNPG instance pods' recent
     # log lines for the loops that never heal on their own. Read-only.
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
+    # #7044 — two copies can each take the same new timeline number at
+    # different points, and the only proof of that is in their
+    # ``pg_wal/<timeline>.history`` files, which no status endpoint serves.
+    # The stuck-instance check reads them with an exec (``get`` for the
+    # WebSocket upgrade, ``create`` as newer apiservers also ask for). RBAC
+    # cannot narrow an exec, so the ValidatingAdmissionPolicy below does: this
+    # ServiceAccount may run ``ls`` of pg_wal and ``cat`` of one history file
+    # in the postgres container of a ``<cluster>-<n>`` pod, and nothing else.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
     # #2190/#2403 — the role-label gate reads each role DaemonSet's pod
     # template (k8s_api.daemonset_template_env) to hold a node's role label
     # until the template carries the node's assigned group. Without this a
@@ -185,6 +208,50 @@ subjects:
   - kind: ServiceAccount
     name: spatium-supervisor
     namespace: spatium
+---
+{{- /* #7044 — narrows the ``pods/exec`` of the Role above to exactly what
+       k8s_api._history_fork runs; the paths are k8s_api._PG_WAL_DIR's. It
+       matches only the supervisor's own requests, so kubectl exec and the
+       CNPG operator are not touched. */}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: spatium-supervisor-exec
+  labels:
+    {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec"]
+  matchConditions:
+    - name: from-the-supervisor
+      expression: request.userInfo.username == 'system:serviceaccount:spatium:spatium-supervisor'
+  validations:
+    - message: the supervisor may only read the timeline history files of a database instance
+      expression: >-
+        request.name.matches('^.+-postgresql-[0-9]+$') &&
+        has(object.container) && object.container == 'postgres' &&
+        !(has(object.stdin) && object.stdin) &&
+        !(has(object.tty) && object.tty) &&
+        has(object.command) && object.command.size() == 2 &&
+        ((object.command[0] == 'ls' &&
+        object.command[1] == '/var/lib/postgresql/data/pgdata/pg_wal') ||
+        (object.command[0] == 'cat' &&
+        object.command[1].matches('^/var/lib/postgresql/data/pgdata/pg_wal/[0-9A-F]{8}[.]history$')))
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: spatium-supervisor-exec
+  labels:
+    {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
+spec:
+  policyName: spatium-supervisor-exec
+  validationActions: ["Deny"]
 ---
 {{- /* #272 — the supervisor scales the CNPG Postgres Cluster directly
        (``k8s_api.patch_cnpg_instances`` from the heartbeat): a promote once

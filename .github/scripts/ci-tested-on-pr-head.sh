@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Was the tree of this push to main already tested by a green, full backend
-# run on a PR head? (#2429)
+# Was the tree of this push to main or release/X.Y.Z already tested by a green,
+# full backend run in the merge queue or on a PR head? (#2429)
 #
 # A push to main runs the full backend suite as the post-merge safety net.
 # Under strict up-to-date branch protection that net re-tests a tree CI has
@@ -33,6 +33,13 @@
 #      and the run executed the workflow of the commit itself, so no fork
 #      concern arises. Any failure on this path falls through to B.
 #
+#      A release branch has a queue of its own, so a push to
+#      ``release/X.Y.Z`` is answered the same way from
+#      ``gh-readonly-queue/release/X.Y.Z/``: without it every merge there ran
+#      the 12 shards a third time, and the next merge cancelled most of them.
+#      BRANCH decides which queue counts, and any other branch counts none.
+#      Path B stays for main only.
+#
 #   B. The merged PR's own run tested an identical tree:
 #
 #   1. The push added exactly one commit: BEFORE is SHA's only parent. A
@@ -59,7 +66,8 @@
 #      clears that array once the PR merges (observed on run 39771722974,
 #      PR #2379) — at the only moment this script ever asks.
 #
-# Inputs (environment, never interpolated into code): SHA, BEFORE, REPO.
+# Inputs (environment, never interpolated into code): SHA, BEFORE, REPO, and
+# BRANCH (the branch pushed to; "main" when unset).
 # Needs ``gh`` with GH_TOKEN (contents, pull-requests and actions read),
 # ``jq``, and a checkout with full history (fetch-depth: 0). Every API reply
 # is fetched as raw JSON and filtered here with jq, so the filters are the
@@ -91,10 +99,12 @@ is_sha() {
 SHA="${SHA:-}"
 BEFORE="${BEFORE:-}"
 REPO="${REPO:-}"
+BRANCH="${BRANCH:-main}"
 
 is_sha "$SHA" || no "SHA is not a commit id"
 is_sha "$BEFORE" || no "BEFORE is not a commit id (a new branch, or a forced push)"
 [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || no "REPO is not owner/name"
+[[ "$BRANCH" =~ ^(main|release/[0-9]+\.[0-9]+\.[0-9]+)$ ]] || no "BRANCH is not main or release/X.Y.Z"
 command -v gh >/dev/null 2>&1 || no "gh is not installed"
 command -v jq >/dev/null 2>&1 || no "jq is not installed"
 
@@ -113,10 +123,10 @@ merge_queue_run() {
     > "$tmp/mq-runs.json" 2>/dev/null || return 1
   local now cands id attempt
   now="$(date -u +%s)" || return 1
-  cands="$(jq -r --arg sha "$SHA" --arg repo "$REPO" --argjson now "$now" \
+  cands="$(jq -r --arg sha "$SHA" --arg repo "$REPO" --arg branch "$BRANCH" --argjson now "$now" \
                 --argjson max "$MAX_RUN_AGE_SECONDS" "$CI_MERGE_QUEUE_RUN_JQ"'
       [ .workflow_runs[]
-        | select(.head_sha == $sha and merge_queue_run($repo)
+        | select(.head_sha == $sha and merge_queue_run($repo; $branch)
                  and .status == "completed" and .conclusion == "success")
         | (.created_at | fromdateiso8601) as $c
         | select($c <= $now and ($now - $c) <= $max)
@@ -136,6 +146,7 @@ merge_queue_run() {
 if merge_queue_run; then
   exit 0
 fi
+[ "$BRANCH" = main ] || no "not tested in the merge queue as this exact commit"
 echo "not tested in the merge queue as this exact commit; checking the merged PR's head" >&2
 
 # B. The merged PR's head.

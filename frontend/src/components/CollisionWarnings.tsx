@@ -25,6 +25,12 @@ export type CollisionWarning =
       address: string;
       pool_start: string | null;
       pool_end: string | null;
+    }
+  | {
+      kind: "ptr_collision";
+      zone: string;
+      ptr_name: string;
+      existing_value: string;
     };
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -57,7 +63,7 @@ export function CollisionWarningBanner({
       className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
     >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
-        Heads up — this assignment conflicts with existing IPs:
+        Heads up — this assignment conflicts with existing entries:
       </p>
       <ul className="ml-4 list-disc space-y-0.5">
         {warnings.map((w, i) => (
@@ -84,13 +90,26 @@ export function CollisionWarningBanner({
                 . The DHCP server may lease it to another client — also add a
                 matching static reservation on the scope.
               </>
-            ) : (
+            ) : w.kind === "mac_collision" ? (
               <>
                 MAC <span className="font-mono">{w.mac_address}</span> is
                 already on <span className="font-mono">{w.existing_ip}</span>
                 {w.existing_hostname ? ` (${w.existing_hostname})` : ""} in{" "}
                 <span className="font-mono">{w.existing_subnet}</span>
               </>
+            ) : w.kind === "ptr_collision" ? (
+              <>
+                Reverse name{" "}
+                <span className="font-mono">
+                  {w.ptr_name === "@" ? w.zone : `${w.ptr_name}.${w.zone}`}
+                </span>{" "}
+                in zone <span className="font-mono">{w.zone}</span> already
+                points to <span className="font-mono">{w.existing_value}</span>
+              </>
+            ) : (
+              // A kind this page does not know yet is named, not drawn as
+              // one of the others (#6850).
+              <>Another conflict: {(w as { kind: string }).kind}</>
             )}
           </li>
         ))}

@@ -65,6 +65,7 @@ from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
+from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
@@ -75,13 +76,13 @@ from app.services.dhcp.deny_filter import (
 )
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
+from app.services.dhcp.server_removal import groups_left, mark_removing, start_removals
 from app.services.dhcp.stats import (
     STATS_BUCKET_SECONDS,
     STATS_WINDOW_SECONDS,
     active_lease_count,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.log_stream_forward import prune_filter_ids
 
 router = APIRouter(
     prefix="/servers",
@@ -345,6 +346,11 @@ class ServerResponse(BaseModel):
     duplicate_agent_last_at: datetime | None = None
     duplicate_agent_ip: str | None = None
     maintenance_reason: str | None = None
+    # #6977 — a delete was asked for and a worker is taking the server's leases and
+    # log lines out. It is in no group any more and its agent is refused.
+    # ``removing_group_id`` is the group it was in.
+    removing: bool = False
+    removing_group_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -371,7 +377,10 @@ class ServerResponse(BaseModel):
                 verify_tls = None
         return cls(
             id=s.id,
-            name=s.name,
+            # The row's own name is a stand-in while it is being removed.
+            name=s.removing_name or s.name,
+            removing=s.removing_at is not None,
+            removing_group_id=s.removing_group_id,
             description=s.description,
             driver=s.driver,
             host=s.host,
@@ -798,6 +807,23 @@ def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
         )
 
 
+def _refuse_removing(server: DHCPServer) -> None:
+    if server.removing_at is not None:
+        raise HTTPException(
+            status_code=409, detail=f"DHCP server {server.removing_name} is being removed"
+        )
+
+
+async def _server_to_change(db: DB, server_id: uuid.UUID) -> DHCPServer:
+    """The server, for a request that changes it or talks to it. One that is being
+    removed (#6977) is refused: an edit could put it back into a group."""
+    server = await db.get(DHCPServer, server_id)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    _refuse_removing(server)
+    return server
+
+
 @router.get("/{server_id}", response_model=ServerResponse)
 async def get_server(server_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerResponse:
     s = await db.get(DHCPServer, server_id)
@@ -810,9 +836,7 @@ async def get_server(server_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerResp
 async def update_server(
     server_id: uuid.UUID, body: ServerUpdate, db: DB, user: SuperAdmin
 ) -> ServerResponse:
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
 
     old_group_id = s.server_group_id
     old_ha_peer_url = s.ha_peer_url
@@ -876,6 +900,14 @@ async def update_server(
     )
     if not driver_switched:
         _require_secret_for_blob_change(s, body)
+    if target_group != s.server_group_id:
+        # A move queries after it changed the row, which writes the row before
+        # the audit row is staged. Every other DHCP change has the audit-chain
+        # lock before it asks for the server rows (#6717), so this one does too.
+        await lock_audit_chain(db)
+        # A delete marks the server under that lock: it did not get in between.
+        await db.refresh(s, ["removing_at", "removing_name"])
+        _refuse_removing(s)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -1031,37 +1063,39 @@ async def update_server(
     return ServerResponse.from_model(s)
 
 
-@router.delete("/{server_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
+@router.delete("/{server_id}", status_code=status.HTTP_202_ACCEPTED, response_model=ServerResponse)
+async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> ServerResponse:
+    """Start deleting a server; a worker finishes it (#6977).
+
+    The server is out of its group with the answer, so an HA partner serves on its
+    own from then on, and its agent is answered 404. The worker keeps the lines of
+    its activity log, without the server, and takes out its leases with their
+    addresses in IPAM and their names in DNS, however many there are. Until that is
+    over the server is listed with ``removing: true``.
+    Answers 202, not 204; a client that treats any 2xx as success is unaffected.
+    If the enqueue is lost, a sweep starts the task some minutes later, and so does
+    calling this again on a server already being removed.
+    """
     s = await db.get(DHCPServer, server_id)
     if s is None:
         raise HTTPException(status_code=404, detail="Server not found")
-    # #430 — capture the group before delete; removing a member can drop a
-    # group out of HA, re-rendering the survivors' failover block. Wake it.
-    gid = s.server_group_id
-    # #2290 — leases cascade with the server, so tear their IPAM mirrors and
-    # DDNS down first (sparing any an HA peer still holds).
-    from app.services.dhcp.lease_cleanup import delete_leases_for_server  # noqa: PLC0415
-
-    await delete_leases_for_server(db, s.id)
-    # #3687: the audit row goes after the lease teardown. Its flush takes the
-    # audit-chain lock, and the teardown's first query autoflushes pending
-    # rows: an audit row staged earlier took the chain lock before the zone
-    # rows ``delete_leases_for_server`` locks, the reverse of the order a
-    # permanent zone delete takes them (``app.services.lock_order``).
-    write_audit(
-        db,
-        user=user,
-        action="delete",
-        resource_type="dhcp_server",
-        resource_id=str(s.id),
-        resource_display=s.name,
-    )
-    await prune_filter_ids(db, "dhcp_server_ids", [s.id], user=user, deleted=s.name)  # #5219
-    await db.delete(s)
-    if gid is not None:
-        collect_wake(dhcp_group_channel(gid))
+    if await mark_removing(db, [s]):
+        write_audit(
+            db,
+            user=user,
+            action="delete",
+            resource_type="dhcp_server",
+            resource_id=str(s.id),
+            resource_display=s.removing_name or s.name,
+            old_value={"server_group": (await groups_left(db, [s]))[0]},
+        )
     await db.commit()
+    # The row was read before the lock: the worker of another delete may be done.
+    s = await db.get(DHCPServer, server_id, populate_existing=True)
+    if s is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    await start_removals([s.id])
+    return ServerResponse.from_model(s)
 
 
 @router.post(
@@ -1087,9 +1121,7 @@ async def sync_server(
     pre-existing provider DHCP object SpatiumDDI never created; without it a
     clobber-risk sync returns 409 so the operator can review the preflight.
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     if is_cloud(s.driver):
         # Agentless cloud/REST driver (FortiGate): no agent drains ops.
         # Do a synchronous full reconcile — push every active scope's whole
@@ -1217,7 +1249,10 @@ async def test_windows_credentials_endpoint(
                 ),
                 {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
                 destination=("host", "winrm_port"),
-                secrets={"password": existing.get("password")},
+                secrets={
+                    "password": existing.get("password"),
+                    "username": existing.get("username"),
+                },
             )
             existing.update(creds)
             creds = existing
@@ -1239,7 +1274,7 @@ async def test_windows_credentials_endpoint(
             s,
             {"host": body.host},
             destination=("host",),
-            secrets={"password": creds.get("password")},
+            secrets={"password": creds.get("password"), "username": creds.get("username")},
         )
         host = body.host or s.host
     else:
@@ -1448,9 +1483,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     Only valid for agentless drivers (windows_dhcp, fortigate). Agent-based
     drivers stream lease events continuously and don't need polling.
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     if not is_agentless(s.driver):
         # Agent-based drivers (Kea) stream lease events continuously and pick
         # up scope/config changes through the ConfigBundle long-poll, so there
@@ -1616,9 +1649,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
 
 @router.post("/{server_id}/approve", response_model=ServerResponse)
 async def approve_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> ServerResponse:
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     s.agent_approved = True
     collect_wake(dhcp_server_channel(s.id))
     write_audit(
@@ -1663,9 +1694,7 @@ async def pause_server(
     docker / k8s operators stop the container however they normally
     would. The point is to silence the noise about it.
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     # Idempotent — re-pausing an already-paused server just refreshes
     # the reason (operator may have figured out *why* mid-window and
     # wants the audit trail updated). started_at stays anchored on the
@@ -1708,9 +1737,7 @@ async def resume_server(
     from here (it'd be too easy to surprise someone whose container
     is intentionally still down).
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     if not s.maintenance_mode:
         # Idempotent — already running normally. Return current state
         # without writing an audit row.
@@ -1949,6 +1976,7 @@ async def list_leases(
     search: str | None = Query(None, description="substring over ip / mac / hostname"),
     state: str | None = Query(None, description="exact lease state filter"),
     device_class: str | None = None,
+    subnet_id: uuid.UUID | None = Query(None, description="leases of this subnet's scopes"),
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[LeaseResponse]:
@@ -1959,6 +1987,7 @@ async def list_leases(
     ``search`` matches ip / mac / hostname; ``state`` and ``device_class`` are
     exact filters (the latter joins the fingerprint table so the page lands on
     matching rows). When fingerprinting is off the device fields are blank.
+    ``subnet_id`` keeps the leases whose scope is on that subnet (#6553).
     """
     s = await db.get(DHCPServer, server_id)
     if s is None:
@@ -1969,6 +1998,10 @@ async def list_leases(
         state=state,
         device_class=device_class,
     ).order_by(DHCPLease.last_seen_at.desc())
+    if subnet_id:
+        q = q.where(
+            DHCPLease.scope_id.in_(select(DHCPScope.id).where(DHCPScope.subnet_id == subnet_id))
+        )
     rows, total = await paginate(db, q, page=page, page_size=page_size)
     await enrich_leases(db, rows)
     return Page[LeaseResponse](

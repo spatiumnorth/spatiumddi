@@ -15,7 +15,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
-from sqlalchemy import text as sa_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +23,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._failover_schemas import ScopeServingResponse
 from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classes
 from app.api.v1.dhcp.pxe_profiles import refuse_if_pxe_pools_lose_class
+from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, snapshot
@@ -41,6 +41,7 @@ from app.services.dhcp.option_validation import (
     validate_options,
 )
 from app.services.dhcp.radvd import validate_ra_interface
+from app.services.dhcp.scope_overlap import find_overlapping_active_scopes
 from app.services.dhcp.static_ipam import scope_alias_count
 from app.services.dhcp.windows_failover_report import scope_serving_report
 from app.services.dhcp.windows_writethrough import (
@@ -244,7 +245,7 @@ def _validate_relay_addresses(v: list[str] | None) -> list[str]:
         if not addr:
             continue
         try:
-            normalized = str(ipaddress.ip_address(addr))
+            normalized = str(parse_address(addr))
         except ValueError as exc:
             raise ValueError(f"invalid relay address: {addr!r}") from exc
         if normalized not in seen:
@@ -645,40 +646,26 @@ async def _assert_no_overlapping_group_cidr(
     operator can do there instead (#4363): name the live scope and say to
     deactivate or delete it first.
 
-    Raw SQL for the ``&&`` cidr operator (mirrors the IPAM overlap checks);
-    that bypasses the ORM soft-delete filter, hence the explicit
-    ``deleted_at IS NULL``.
+    The question itself is ``find_overlapping_active_scopes``, which Resize and
+    Merge ask too (#7270).
     """
-    res = await db.execute(
-        sa_text("""
-            SELECT s.network, sc.name, COALESCE(sp.name, '') FROM subnet s
-            JOIN dhcp_scope sc ON sc.subnet_id = s.id
-            LEFT JOIN ip_space sp ON sp.id = s.space_id
-            WHERE sc.group_id = CAST(:gid AS uuid)
-              AND sc.subnet_id != CAST(:sid AS uuid)
-              AND sc.is_active
-              AND sc.deleted_at IS NULL
-              AND s.network && CAST(:net AS cidr)
-              AND (CAST(:excl AS uuid) IS NULL OR sc.id != CAST(:excl AS uuid))
-            LIMIT 1
-            """),
-        {
-            "gid": str(group_id),
-            "sid": str(subnet.id),
-            "net": str(subnet.network),
-            "excl": str(exclude_scope_id) if exclude_scope_id else None,
-        },
+    hits = await find_overlapping_active_scopes(
+        db,
+        group_id,
+        str(subnet.network),
+        exclude_subnet_ids=[subnet.id],
+        exclude_scope_id=exclude_scope_id,
     )
-    row = res.first()
+    row = hits[0] if hits else None
     if row and restoring:
         # Not .capitalize(): it lower-cases the rest, scope name included.
-        live = f"Scope '{row[1]}'" if row[1] else "A scope"
-        space = f" (IP space '{row[2]}')" if row[2] else " (another IP space)"
+        live = f"Scope '{row.scope_name}'" if row.scope_name else "A scope"
+        space = f" (IP space '{row.space_name}')" if row.space_name else " (another IP space)"
         raise HTTPException(
             status_code=409,
             detail=(
                 f"{live}{space} in this DHCP server group now holds "
-                f"{row[0]}, which overlaps {subnet.network}; two scopes on one "
+                f"{row.network}, which overlaps {subnet.network}; two scopes on one "
                 f"prefix would make the server reject the whole config (#844). "
                 f"Deactivate or delete that scope, then restore this one."
             ),
@@ -688,7 +675,7 @@ async def _assert_no_overlapping_group_cidr(
             status_code=409,
             detail=(
                 f"An active scope in this DHCP server group already covers "
-                f"{row[0]}, which overlaps {subnet.network} (another IP "
+                f"{row.network}, which overlaps {subnet.network} (another IP "
                 f"space). Duplicate or overlapping prefixes on one Kea "
                 f"server reject the whole config at load, taking down DHCP "
                 f"for every scope in the group — use a separate DHCP server "
@@ -833,6 +820,12 @@ async def create_scope(
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        if "uq_dhcp_scope_group_kea_subnet_id" in str(exc.orig):
+            # #6867 — two creates picked one Kea subnet id at once.
+            raise HTTPException(
+                status_code=409,
+                detail="Another scope was being created in this group. Try again.",
+            ) from exc
         if "uq_dhcp_scope_group_subnet" not in str(exc.orig):
             raise
         raise HTTPException(

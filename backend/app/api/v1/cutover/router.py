@@ -42,6 +42,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.core.dns_names import sanitize_hostname
+from app.drivers._winrm import ps_error_text
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.cutover import (
@@ -386,6 +387,7 @@ def _audit(
     action: str,
     plan: CutoverPlan,
     detail: dict[str, Any] | None = None,
+    result: str = "success",
 ) -> None:
     """One ``audit_log`` row per mutation, keyed to the plan (non-negotiable #4)."""
     db.add(
@@ -397,7 +399,7 @@ def _audit(
             resource_type=_RESOURCE_TYPE,
             resource_id=str(plan.id),
             resource_display=plan.name,
-            result="success",
+            result=result,
             new_value=detail or {},
         )
     )
@@ -418,7 +420,7 @@ def _event(
             plan_id=plan.id,
             item_id=item.id if item is not None else None,
             kind=kind,
-            summary=summary[:512],
+            summary=ps_error_text(summary, 512),
             detail=detail,
             user_id=user.id,
             user_display_name=user.display_name,
@@ -1044,7 +1046,8 @@ async def cut_item_over(
 
     409 rather than 422 because the request is well-formed — the *state* is what
     refuses it, and the UI renders ``detail.blockers`` verbatim so the operator
-    reads the fix rather than a status code.
+    reads the fix rather than a status code. 502 with what Windows said when it
+    does not deactivate its scope.
     """
     plan = await _require_plan(db, plan_id)
     item = await _require_item(db, plan, item_id)
@@ -1066,10 +1069,30 @@ async def cut_item_over(
         )
         await db.commit()
 
+    async def _failed(summary: str, detail: dict[str, Any]) -> None:
+        _event(db, user, plan=plan, item=item, kind="cutover", summary=summary, detail=detail)
+        _audit(
+            db,
+            user,
+            action="cutover_item_failed",
+            plan=plan,
+            detail={"source_ref": item.source_ref, "kind": item.kind, **detail},
+            result="error",
+        )
+        await db.commit()
+
     try:
         result = await switch_svc.execute_cutover(
-            db, plan=plan, item=item, current_user=user, force=body.force, finalize=_finalize
+            db,
+            plan=plan,
+            item=item,
+            current_user=user,
+            force=body.force,
+            finalize=_finalize,
+            on_failure=_failed,
         )
+    except switch_svc.CutoverBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except switch_svc.CutoverBlocked as exc:
         # Persist the refusal rather than rolling it away. ``execute_cutover``
         # re-derives the blockers against live Windows state and writes them onto
@@ -1124,10 +1147,29 @@ async def roll_item_back(
         )
         await db.commit()
 
+    async def _failed(summary: str, detail: dict[str, Any]) -> None:
+        _event(db, user, plan=plan, item=item, kind="rollback", summary=summary, detail=detail)
+        _audit(
+            db,
+            user,
+            action="rollback_cutover_item_failed",
+            plan=plan,
+            detail={"source_ref": item.source_ref, "kind": item.kind, **detail},
+            result="error",
+        )
+        await db.commit()
+
     try:
         result = await switch_svc.execute_rollback(
-            db, plan=plan, item=item, current_user=user, finalize=_finalize
+            db,
+            plan=plan,
+            item=item,
+            current_user=user,
+            finalize=_finalize,
+            on_failure=_failed,
         )
+    except switch_svc.CutoverBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         await db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc

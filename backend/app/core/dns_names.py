@@ -38,12 +38,15 @@ import ipaddress
 import re
 import unicodedata
 from collections.abc import Iterable
+from typing import NamedTuple
 
 import dns.name
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import idna
+
+from app.core.address_text import parse_address
 
 # RFC 1035 §2.3.4 / RFC 2181 §11 — a label is ≤ 63 octets; a name is ≤ 255
 # octets on the wire including the length prefixes, which works out to a
@@ -1046,6 +1049,106 @@ def publishable_host_owner_error(hostname: str | None) -> str | None:
 HOSTNAME_TARGET_RECORD_TYPES = frozenset({"CNAME", "NS", "PTR", "DNAME", "ALIAS"})
 
 
+# ── Stored and served form of a record (#6749) ───────────────────────────
+# Where the rdata holds a domain name. Everything else in a value is left
+# alone, so free text (TXT, a NAPTR regexp) keeps its letters.
+_WHOLE_VALUE_NAME_TYPES = HOSTNAME_TARGET_RECORD_TYPES
+_LAST_TOKEN_NAME_TYPES = frozenset({"MX", "SRV", "NAPTR"})
+_LAST_TOKEN_RE = re.compile(r"^(?P<head>(?:.*\s)?)(?P<name>\S+)(?P<tail>\s*)\Z", re.DOTALL)
+_SVCB_TARGET_RE = re.compile(r"^(?P<head>\s*\d+\s+)(?P<name>[^\s\"=]+)(?P<tail>.*)\Z", re.DOTALL)
+
+
+class RecordFields(NamedTuple):
+    value: str
+    priority: int | None
+    weight: int | None
+    port: int | None
+
+
+def _target_parts(record_type: str, value: str) -> tuple[str, str, str]:
+    """``(before, name, after)`` for the domain name in *value*; ``name`` is
+    empty when the type holds none."""
+    rtype = record_type.upper()
+    if rtype in _WHOLE_VALUE_NAME_TYPES:
+        name = value.strip()
+        start = value.find(name)
+        return value[:start], name, value[start + len(name) :]
+    pattern = None
+    if rtype in _LAST_TOKEN_NAME_TYPES:
+        pattern = _LAST_TOKEN_RE
+    elif rtype in ("SVCB", "HTTPS"):
+        pattern = _SVCB_TARGET_RE
+    m = pattern.match(value) if pattern else None
+    if m is None or m["name"].startswith('"'):
+        return value, "", ""
+    return m["head"], m["name"], m["tail"]
+
+
+def dns_form_target(record_type: str, value: str) -> str:
+    """*value* with the domain name it points at in DNS form (#6749).
+
+    A label holding a letter outside ASCII becomes its ``xn--`` form by the
+    same IDNA standard record names and zone names are held to. ASCII labels,
+    their case and a final dot (or the lack of one, which makes the name
+    relative) stay exactly as written. A name the codec refuses is returned
+    as it is: ``record_value_error`` refuses it on save, and a row stored
+    before is left as it was. The DNS agent has the same rule
+    (``spatium_dns_agent.dns_form``).
+    """
+    if value.isascii():
+        return value
+    rtype = record_type.upper()
+    before, name, after = _target_parts(rtype, value)
+    # Around a whole-value name there is only whitespace; a wide one (U+3000,
+    # pasted with the name) would be served as part of it.
+    if rtype in _WHOLE_VALUE_NAME_TYPES:
+        before = before if before.isascii() else ""
+        after = after if after.isascii() else ""
+    if name.isascii():
+        return f"{before}{name}{after}" if name else value
+    try:
+        name = ".".join(_to_ascii_label(label) for label in name.split("."))
+    except ValueError:
+        return value
+    return f"{before}{name}{after}"
+
+
+def _inline_number(token: str) -> int | None:
+    if token.isascii() and token.isdigit() and int(token) <= 65535:
+        return int(token)
+    return None
+
+
+def canonical_record_fields(
+    record_type: str,
+    value: str,
+    priority: int | None = None,
+    weight: int | None = None,
+    port: int | None = None,
+) -> RecordFields:
+    """A record's value and structured fields as they are stored and served.
+
+    The one helper every way of writing a record, and every reader of rows
+    stored before it, goes through. Idempotent.
+
+    An MX or SRV value may hold its numbers (``10 mail.example.com.``, as
+    many tools print it). They move to their fields (#6797), and they win over
+    a field that says otherwise, because that is what BIND9 and PowerDNS serve
+    for such a value. Left in place they were written twice.
+    """
+    rtype = record_type.upper()
+    tokens = value.split()
+    if rtype == "MX" and len(tokens) == 2:
+        if (number := _inline_number(tokens[0])) is not None:
+            value, priority = tokens[1], number
+    elif rtype == "SRV" and len(tokens) == 4:
+        numbers = [_inline_number(t) for t in tokens[:3]]
+        if None not in numbers:
+            value = tokens[3]
+            priority, weight, port = numbers
+    return RecordFields(dns_form_target(rtype, value), priority, weight, port)
+
+
 def record_value_error(
     record_type: str,
     value: str,
@@ -1068,6 +1171,7 @@ def record_value_error(
       (:func:`structured_rdata_error`).
     """
     rtype = record_type.upper()
+    value = dns_form_target(rtype, value)
     if contains_control_chars(value):
         return (
             f"{rtype} record value contains a control character or newline, "
@@ -1083,11 +1187,14 @@ def record_value_error(
             return str(exc)
         return None
     if rtype not in ("A", "AAAA"):
+        target = _target_parts(rtype, value)[1]
+        if not target.isascii():
+            return f"{rtype} record target '{target}' is not a valid internationalized name"
         return structured_rdata_error(
             rtype, value, priority=priority, weight=weight, port=port, origin=origin
         )
     try:
-        parsed = ipaddress.ip_address(value.strip())
+        parsed = parse_address(value.strip())
     except ValueError:
         parsed = None
     if parsed is not None and (

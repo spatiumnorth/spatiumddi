@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -88,6 +88,8 @@ from app.services.bgp.hijack_monitor import (
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.dhcp.server_removal import REMOVAL_QUIET_FOR as DHCP_REMOVAL_QUIET_FOR
+from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
@@ -1002,8 +1004,8 @@ _COMPLIANCE_CHANGE_AUTO_RESOLVE_HOURS = 24
 
 # Cap the audit-row scan per pass — guards against a runaway backfill
 # if a rule sat disabled for a long time then got flipped on. The
-# watermark advances by however many rows we processed, so the next
-# tick picks up where this one left off.
+# watermark stops at the last row of a full batch, so the next tick
+# picks up where this one left off.
 _COMPLIANCE_CHANGE_SCAN_LIMIT = 1000
 
 # Rule ids already warned about for a missing/unknown classification
@@ -1130,9 +1132,12 @@ def _pct_resolve_floor(threshold: float) -> float:
 # off before the peak/current composition (the note is state, not a reading)
 # and appends it to the stored message, so the event says it is held and the
 # figure it resolves under. A pass that no longer holds the subject drops it.
+# The second note is for an event that nobody can check at the moment (#7121).
 _HELD_MARK = "\ue002"
 _HELD_NOTE_RE = re.compile(
-    r"held open: under the rule's threshold but not yet below [0-9.e+-]+%; resolves below that"
+    r"held open(?:"
+    r": under the rule's threshold but not yet below [0-9.e+-]+%; resolves below that"
+    r"| until something newer than [0-9: -]+ UTC is scored)"
 )
 
 
@@ -1748,6 +1753,15 @@ def _fmt_utc(dt: datetime | None) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _resolved_by_hand() -> ColumnElement[bool]:
+    """Events an operator resolved whose subject has matched ever since (#2498)."""
+    return and_(
+        AlertEvent.resolved_at.is_not(None),
+        AlertEvent.last_observed_value["resolved_by"].astext == MANUAL_RESOLVED_BY,
+        AlertEvent.last_observed_value["manual_cleared"].astext.is_(None),
+    )
+
+
 async def _open_event_severities(db: AsyncSession, rule: AlertRule) -> dict[str, str]:
     """Open events of ``rule`` keyed by subject_id, for matchers that
     hold an event standing while their subject is in an undecided state."""
@@ -1861,6 +1875,68 @@ async def _matching_backup_stale_subjects(
     return matches
 
 
+def _held_until_scored(
+    matcher: Callable[[AsyncSession, AlertRule], Awaitable[list[tuple[str, str, str]]]],
+) -> Callable[[AsyncSession, AlertRule], Awaitable[list[tuple[str, str, str]]]]:
+    """Let a DNS threat rule keep the open events it cannot judge (#7121).
+
+    An hour that nobody scored has no row. So these rules also find nothing
+    when the rollup stands still, when query logging is off or when the DNS
+    server is gone, and an event would resolve after ``_DNS_TUNNEL_WINDOW``
+    although the client may go on. Until the scores are up to date again, its
+    subject stays a match. The rule goes on opening events for what was scored,
+    which raising :class:`AlertDataUnavailable` would stop.
+
+    The same holds for an event that was resolved by hand: it is listed so that
+    ``evaluate_all`` does not take the client for gone and open a second one.
+    A muted client is not held, because somebody has looked at it. Neither is
+    anything once the last scored hour was pruned.
+    """
+
+    @functools.wraps(matcher)
+    async def wrapped(db: AsyncSession, rule: AlertRule) -> list[tuple[str, str, str]]:
+        from app.models.dns_threat_mute import DNSThreatMute  # noqa: PLC0415
+        from app.services.dns_threat.aggregate import (  # noqa: PLC0415
+            is_up_to_date,
+            newest_scored_hour,
+        )
+
+        # Read before the matcher does. The rollup fills a gap from the oldest
+        # hour to the newest, so when this one is up to date the matcher sees
+        # them all.
+        scored_until = await newest_scored_hour(db)
+        matches = await matcher(db, rule)
+        if scored_until is None or is_up_to_date(scored_until):
+            return matches
+
+        muted = select(DNSThreatMute.client_ip).where(
+            or_(DNSThreatMute.muted_until.is_(None), DNSThreatMute.muted_until > datetime.now(UTC))
+        )
+        judged = {sid for sid, _, _ in matches}
+        judged |= {str(ip) for ip in (await db.scalars(muted)).all()}
+        events = await db.scalars(
+            select(AlertEvent).where(
+                AlertEvent.rule_id == rule.id,
+                or_(AlertEvent.resolved_at.is_(None), _resolved_by_hand()),
+            )
+        )
+        note = (
+            f"{_HELD_MARK}held open until something newer than {_fmt_utc(scored_until)} is scored"
+        )
+        return matches + [
+            (
+                ev.subject_id,
+                ev.subject_display,
+                f"{(ev.last_observed_value or {}).get('peak_message') or ev.message}{note}",
+            )
+            for ev in events
+            if ev.subject_id not in judged
+        ]
+
+    return wrapped
+
+
+@_held_until_scored
 async def _matching_dns_tunneling_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -1972,6 +2048,7 @@ async def _matching_dns_tunneling_subjects(
     return matches
 
 
+@_held_until_scored
 async def _matching_dns_beaconing_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -2037,6 +2114,7 @@ async def _matching_dns_beaconing_subjects(
     return matches
 
 
+@_held_until_scored
 async def _matching_dns_dga_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3109,7 +3187,12 @@ async def _matching_server_subjects(
     if server_type in ("dns", "any"):
         res = await db.execute(
             select(DNSServer).where(
-                or_(DNSServer.status == "unreachable", DNSServer.status == "error")
+                or_(DNSServer.status == "unreachable", DNSServer.status == "error"),
+                # A server that is being removed (#4173) has its agent refused.
+                or_(
+                    DNSServer.removing_at.is_(None),
+                    DNSServer.removing_at < datetime.now(UTC) - REMOVAL_QUIET_FOR,
+                ),
             )
         )
         for s in res.scalars().all():
@@ -3120,13 +3203,21 @@ async def _matching_server_subjects(
     if server_type in ("dhcp", "any"):
         res = await db.execute(
             select(DHCPServer).where(
-                or_(DHCPServer.status == "unreachable", DHCPServer.status == "error")
+                or_(
+                    and_(
+                        DHCPServer.removing_at.is_(None),
+                        or_(DHCPServer.status == "unreachable", DHCPServer.status == "error"),
+                    ),
+                    # Nothing checks a server that is being removed (#6977). One
+                    # that still is after this long never gets to the end of it.
+                    DHCPServer.removing_at < datetime.now(UTC) - DHCP_REMOVAL_QUIET_FOR,
+                )
             )
         )
         for s in res.scalars().all():
-            display = f"DHCP {s.name}"
-            message = f"DHCP server {s.name} is {s.status}"
-            matches.append((f"dhcp:{s.id}", display, message))
+            name = s.removing_name or s.name
+            state = "still being removed" if s.removing_at is not None else s.status
+            matches.append((f"dhcp:{s.id}", f"DHCP {name}", f"DHCP server {name} is {state}"))
 
     return matches
 
@@ -3140,7 +3231,8 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
 # #6124 — the rules whose open event keeps the message it fired (or last
-# escalated) with and appends "[now: ...]" (#2839): the DNS threat rules, whose
+# escalated) with and appends "[latest reading: ...]" (#2839, #6364; see
+# ``_latest_reading``): the DNS threat rules, whose
 # message is the evidence of the finding, and the appliance disk and storage
 # rules. Every other rule's open message follows the latest reading. Such a
 # message can hold a time, an elapsed age, a running total or an identifier,
@@ -3171,10 +3263,58 @@ def _message_numbers(message: str) -> tuple[str, list[str]]:
     return _NUM_RE.sub("#", message), _NUM_RE.findall(message)
 
 
-def _compose_peak_and_now(peak: str, current: str) -> str:
+# #6364 — the DNS threat and appliance disk / storage rules add their latest
+# reading in words, not as the bare numbers that changed. Per DNS rule: the part
+# of the matcher's message that holds the reading, and how to say it.
+_DNS_READINGS: dict[str, tuple[str, str]] = {
+    RULE_TYPE_DNS_TUNNELING: (
+        r"scored (\d+)/100 for tunneling behaviour across (\d+) hourly window\(s\) "
+        r"\((\d+) queries\)(, concentrated on \S+?)?\. ",
+        "score {0}/100 across {1} hourly window(s), {2} queries{3}",
+    ),
+    # The detail up to " — " is the reading; the rest is advice.
+    RULE_TYPE_DNS_BEACONING: (
+        r"periodic callback behaviour \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+    RULE_TYPE_DNS_DGA: (
+        r"algorithmically-generated domain names \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+}
+
+_APPLIANCE_READING_RULES = frozenset(
+    {
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+    }
+)
+
+
+def _latest_reading(rule_type: str, peak: str, current: str) -> str | None:
+    """``current`` as words to put after ``peak``, or None for a rule that adds
+    only the changed numbers."""
+    if rule_type in _DNS_READINGS:
+        pattern, words = _DNS_READINGS[rule_type]
+        found = re.search(pattern, current)
+        return words.format(*(g or "" for g in found.groups())) if found else current
+    if rule_type in _APPLIANCE_READING_RULES:
+        # Each finding is a sentence of its own that names what its numbers
+        # are, so the sentences that changed are the reading.
+        changed = [s for s in re.split(r"(?<=\.) ", current) if s not in peak]
+        return " ".join(changed) or current
+    return None
+
+
+def _compose_peak_and_now(peak: str, current: str, rule_type: str = "") -> str:
     """The message of an open event whose reading has moved off its peak (#2839)."""
     if current == peak:
         return peak
+    words = _latest_reading(rule_type, peak, current)
+    if words is not None:
+        return f"{peak} [latest reading: {words.rstrip('.')}]"
     cur_skel, cur_nums = _message_numbers(current)
     peak_skel, peak_nums = _message_numbers(peak)
     if cur_skel == peak_skel and len(cur_nums) == len(peak_nums):
@@ -3562,7 +3702,9 @@ async def _evaluate_tls_cert_transition_rule(
             prior_value = None
 
         label = t.display_name or t.host
-        if prior_event is None:
+        # No prior value: never seen, or the target was pointed elsewhere
+        # since (``forget_endpoint``, #7023).
+        if prior_value is None:
             if current_value is None:
                 continue
             db.add(
@@ -4817,8 +4959,9 @@ async def _matching_dns_agent_duplicate_instance_subjects(
             "keeps answering from its last cached configuration, so record changes "
             "never reach it. Usually a cloned VM or a copied agent state directory "
             "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. Auto-resolves ten "
-            "minutes after the other agent stops polling."
+            "directory so it registers as a server of its own. A second machine "
+            "given the same server name needs a name of its own. Auto-resolves "
+            "ten minutes after the other agent stops polling."
         )
         matches.append((f"dns_server:{row.id}", f"{row.name} (DNS)", message, None))
     return matches
@@ -4861,8 +5004,9 @@ async def _matching_dhcp_agent_duplicate_instance_subjects(
             "keeps answering from its last cached configuration, so scope changes "
             "never reach it. Usually a cloned VM or a copied agent state directory "
             "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. Auto-resolves ten "
-            "minutes after the other agent stops polling."
+            "directory so it registers as a server of its own. A second machine "
+            "given the same server name needs a name of its own. Auto-resolves "
+            "ten minutes after the other agent stops polling."
         )
         matches.append((f"dhcp_server:{row.id}", f"{row.name} (DHCP)", message, None))
     return matches
@@ -5485,8 +5629,8 @@ async def _matching_postgres_instance_subjects(
     rule: AlertRule,
     now: datetime,
 ) -> list[tuple[str, str, str, str]]:
-    """``postgres_instance_unhealthy`` — CNPG instances not Ready, or standbys
-    not streaming from the primary, for at least
+    """``postgres_instance_unhealthy`` — CNPG instances not Ready or kept aside
+    (#6609), or standbys not streaming from the primary, for at least
     :data:`_POSTGRES_INSTANCE_WARN_AFTER` (#2856).
 
     Reads the same snapshot the Cluster screen renders and runs the same
@@ -5506,6 +5650,11 @@ async def _matching_postgres_instance_subjects(
     instance with an open event keeps matching even if the clock was lost,
     so a Redis restart cannot resolve and re-open an event. It then counts
     from no later than the event's ``fired_at``.
+
+    A second copy on one node (#6609) stays until somebody has looked, so it
+    is said at once. Its event is its own: the instance's "is not Ready" can
+    have been open, or resolved by hand, for weeks before the supervisor told
+    what it is.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5548,7 +5697,9 @@ async def _matching_postgres_instance_subjects(
     out: list[tuple[str, str, str, str]] = []
     for f in findings:
         name = f["instance"]
-        since = clocks.get(name, now)
+        second = f["kind"] == pgi.KIND_SECOND_COPY
+        subject = f"{name}/second-copy" if second else name[:128]
+        since = clocks.get(subject, now)
         if f.get("since"):
             try:
                 since = min(since, pgi.parse_ts(f["since"]))
@@ -5556,24 +5707,34 @@ async def _matching_postgres_instance_subjects(
                 pass  # an unparseable kube timestamp just leaves our own clock
         # An open event is a floor on the age: without it a lost clock would
         # rewrite the event's message as "for 0 min (since now)" (#6124).
-        fired_at = open_since.get(name[:128])
+        fired_at = open_since.get(subject)
         if fired_at is not None:
             since = min(since, fired_at)
-        new_clocks[name] = since
+        new_clocks[subject] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None and not second:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
-        node = f.get("node") or "an unknown node"
+        no_node = f["kind"] == pgi.KIND_NO_NODE
+        node = f.get("node") or ("no node" if no_node else "an unknown node")
+        on = "" if no_node else f" on node {node}"
         minutes = max(0, int(held.total_seconds() // 60))
+        how_long = f"since {since.isoformat()}"
+        if minutes:
+            how_long = f"for {minutes} min ({how_long})"
+        row_says = "The database row on Cluster → Overview shows the same finding."
+        if f.get("advice"):
+            what_now = f"{f['advice']} {row_says}"
+        else:
+            what_now = (
+                f"{row_says} A standby that is not replicating leaves the cluster one failure "
+                "from losing writes."
+            )
         out.append(
             (
-                name[:128],
+                subject,
                 f"{name} ({node})",
-                f"PostgreSQL instance {name} on node {node} {f['detail']}, for "
-                f"{minutes} min (since {since.isoformat()}). The database row on "
-                "Cluster → Overview shows the same finding. A standby that is not "
-                "replicating leaves the cluster one failure from losing writes.",
+                f"PostgreSQL instance {name}{on} {f['detail']}, {how_long}. {what_now}",
                 sev,
             )
         )
@@ -6521,6 +6682,40 @@ async def _resolve_compliance_subnet(
     return None
 
 
+async def _compliance_cursor(db: AsyncSession, rule: AlertRule) -> int:
+    """The ``audit_log.seq`` the rule has read up to (#6409).
+
+    ``last_scanned_audit_seq`` counts only while the row it names is still
+    there with the time in ``last_scanned_audit_at``: the two are written
+    together. Otherwise it is worked out from the time, which is the case for
+    a rule last evaluated by an earlier release (no ``seq``, or one that
+    release has since left behind) and after ``audit_log`` or ``alert_rule``
+    was restored or emptied, where ``seq`` starts over or comes from another
+    log.
+    """
+    cursor = rule.last_scanned_audit_seq
+    if cursor == 0:
+        return 0
+    if cursor is not None:
+        stamp = (
+            await db.execute(select(AuditLog.timestamp).where(AuditLog.seq == cursor))
+        ).scalar()
+        if stamp is not None and stamp == rule.last_scanned_audit_at:
+            return cursor
+    # ``seq + 0`` keeps the planner on the time: for a plain ``min(seq)`` it
+    # walks the ``seq`` index from the oldest row until one is late enough.
+    first_unread = (
+        await db.execute(
+            select(func.min(AuditLog.seq + 0)).where(
+                AuditLog.timestamp > rule.last_scanned_audit_at
+            )
+        )
+    ).scalar()
+    if first_unread is not None:
+        return first_unread - 1
+    return (await db.execute(select(func.max(AuditLog.seq)))).scalar() or 0
+
+
 async def _evaluate_compliance_change_rule(
     db: AsyncSession,
     rule: AlertRule,
@@ -6532,10 +6727,15 @@ async def _evaluate_compliance_change_rule(
 
     State model:
 
-    * ``rule.last_scanned_audit_at`` is the high-water mark. NULL on
-      a fresh rule means "never scanned" — we stamp it to ``now()``
-      on the first pass so historical rows don't retro-fire when an
-      operator first enables the rule.
+    * ``rule.last_scanned_audit_seq`` is the high-water mark: the
+      ``audit_log.seq`` read up to. ``seq`` is drawn under the audit
+      chain's lock, which a writer holds until it commits, so rows become
+      visible in ``seq`` order and none can appear behind the mark. Their
+      ``timestamp`` has no such order (#6409).
+    * ``rule.last_scanned_audit_at`` is NULL on a fresh rule, meaning
+      "never scanned": the first pass marks the newest row as read, so
+      historical rows don't retro-fire when an operator first enables the
+      rule.
     * Each audit row that matches opens one ``AlertEvent`` keyed by
       the audit row's UUID, so re-running the evaluator is idempotent.
     * Open events auto-resolve after
@@ -6590,23 +6790,33 @@ async def _evaluate_compliance_change_rule(
             ev.resolved_at = now
             resolved += 1
 
-    # Watermark — first run baselines to ``now`` and exits without
-    # firing on history.
+    # Read before the scan and used as its upper bound: everything up to it
+    # is committed, so the mark can move there when the scan finds nothing.
+    newest = (
+        await db.execute(
+            select(AuditLog.seq, AuditLog.timestamp).order_by(AuditLog.seq.desc()).limit(1)
+        )
+    ).first()
+    newest_seq, newest_at = (newest.seq, newest.timestamp) if newest else (0, now)
+
+    # First run baselines to the newest row and exits without firing on
+    # history.
     if rule.last_scanned_audit_at is None:
-        rule.last_scanned_audit_at = now
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = newest_at
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
-    watermark = rule.last_scanned_audit_at
+    cursor = await _compliance_cursor(db, rule)
 
     audit_rows = (
         (
             await db.execute(
                 select(AuditLog)
-                .where(AuditLog.timestamp > watermark)
+                .where(AuditLog.seq > cursor, AuditLog.seq <= newest_seq)
                 .where(AuditLog.action.in_(actions))
                 .where(AuditLog.resource_type.in_(_COMPLIANCE_RESOURCE_TYPES))
                 .where(AuditLog.result == "success")
-                .order_by(AuditLog.timestamp)
+                .order_by(AuditLog.seq)
                 .limit(_COMPLIANCE_CHANGE_SCAN_LIMIT)
             )
         )
@@ -6614,26 +6824,38 @@ async def _evaluate_compliance_change_rule(
         .all()
     )
 
+    # A full batch stops at its last row; anything less has read everything.
+    # The time written is that row's own: ``_compliance_cursor`` checks it,
+    # the API shows it, and an earlier release reads on from it.
+    if len(audit_rows) == _COMPLIANCE_CHANGE_SCAN_LIMIT:
+        rule.last_scanned_audit_seq = audit_rows[-1].seq
+        rule.last_scanned_audit_at = audit_rows[-1].timestamp
+    else:
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = newest_at
+
     if not audit_rows:
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
     label = _CLASSIFICATION_LABEL.get(classification, classification)
 
-    # Index existing events for this rule keyed by audit row UUID so
-    # repeated passes don't double-fire. Compliance events use the
-    # audit row's UUID as the subject_id, so the open-event index is
-    # also the dedup index.
-    existing_event_subjects = {
-        ev.subject_id
-        for ev in (await db.execute(select(AlertEvent).where(AlertEvent.rule_id == rule.id)))
+    # Compliance events use the audit row's UUID as the subject_id, so a row
+    # read a second time (the first pass after an upgrade) doesn't fire
+    # again, resolved events included.
+    existing_event_subjects = set(
+        (
+            await db.execute(
+                select(AlertEvent.subject_id).where(
+                    AlertEvent.rule_id == rule.id,
+                    AlertEvent.subject_id.in_([str(row.id) for row in audit_rows]),
+                )
+            )
+        )
         .scalars()
         .all()
-    }
+    )
 
-    last_seen_ts = watermark
     for row in audit_rows:
-        last_seen_ts = row.timestamp
-
         if str(row.id) in existing_event_subjects:
             continue
 
@@ -6700,11 +6922,6 @@ async def _evaluate_compliance_change_rule(
             delivered_webhook += 1
         if dm:
             delivered_smtp += 1
-
-    # Advance watermark past the last row we examined regardless of
-    # whether it matched — we don't want to re-scan the same window
-    # next pass.
-    rule.last_scanned_audit_at = last_seen_ts
 
     return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
@@ -7161,7 +7378,9 @@ async def seed_postgres_instance_alert_rule() -> None:
                 description=(
                     "Fires when an instance of the appliance's PostgreSQL cluster "
                     "has not been Ready, or a standby has not been streaming WAL "
-                    "from the primary, for 5 minutes; critical after 15. CNPG "
+                    "from the primary, for 5 minutes; critical after 15. At once "
+                    "for a copy that was set aside because its node has another "
+                    "one. CNPG "
                     "counts a standby that is up but not replicating as healthy, "
                     "so this reads the primary's own list of standbys "
                     "(pg_stat_replication). Names the instance and its node. "
@@ -9866,10 +10085,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                     await db.execute(
                         select(AlertEvent).where(
                             AlertEvent.rule_id == rule.id,
-                            AlertEvent.resolved_at.is_not(None),
-                            AlertEvent.last_observed_value["resolved_by"].astext
-                            == MANUAL_RESOLVED_BY,
-                            AlertEvent.last_observed_value["manual_cleared"].astext.is_(None),
+                            _resolved_by_hand(),
                         )
                     )
                 )
@@ -9962,7 +10178,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                             # #4720 / #6124 — no "peak" worth keeping; the
                             # open event just shows the latest.
                             peak = message
-                        composed = _compose_peak_and_now(peak, message)
+                        composed = _compose_peak_and_now(peak, message, rule.rule_type)
                         if held:
                             composed = f"{composed} — {held}"
                         if composed != existing.message or lov.get("peak_message") != peak:

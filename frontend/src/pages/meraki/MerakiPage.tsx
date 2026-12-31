@@ -39,6 +39,8 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
+import { uncoveredTitle } from "@/lib/driftTitle";
 
 // ── Page ─────────────────────────────────────────────────────────────
 
@@ -413,11 +415,7 @@ function DriftBadge({ org }: { org: MerakiOrg }) {
   return (
     <span
       className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400"
-      title={
-        data.subnets_uncovered_cidrs.length > 0
-          ? `Uncovered: ${data.subnets_uncovered_cidrs.join(", ")}`
-          : undefined
-      }
+      title={uncoveredTitle(data)}
     >
       {data.objects_unlinked} unlinked · {data.subnets_uncovered} uncovered
     </span>
@@ -597,8 +595,6 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
   );
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<MerakiTestResult | null>(null);
-
   // Comma / whitespace separated network-id allow-list → string[].
   function parseNetworkIds(): string[] {
     return networkIds
@@ -607,15 +603,18 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
       .filter(Boolean);
   }
 
+  const testBody = {
+    org_id_pk: org?.id,
+    base_url: baseUrl || undefined,
+    org_id: orgId || undefined,
+    api_key: apiKey || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<MerakiTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      merakiApi.test({
-        org_id_pk: org?.id,
-        base_url: baseUrl || undefined,
-        org_id: orgId || undefined,
-        api_key: apiKey || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => merakiApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

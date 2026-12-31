@@ -121,6 +121,15 @@ The IPv6 path renders a `Dhcp6` tree in parallel to `Dhcp4`. Dhcp6 option-name t
 
 **Sockets that do not open at once (#6330).** kea-dhcp6 binds each interface's link-local address, and the kernel refuses that bind while duplicate address detection is still running, about 1-2 s after the link comes up with default settings. Kea tries once unless told otherwise, so `render_kea` adds `service-sockets-max-retries: 5` and `service-sockets-retry-wait-time: 2000` to `Dhcp6.interfaces-config` whenever there is a v6 scope. Kea retries on a timer, opens only what is still missing, and serves and answers its control socket meanwhile; `status-get` reports `sockets.status` as `retrying`, then `ready` or `failed`. `service-sockets-require-all` stays off, so after the last try kea-dhcp6 logs `DHCP6_OPEN_SOCKETS_FAILED` and runs on with the sockets it has. An interface that stays down, or whose link-local address fails duplicate address detection, therefore draws 6 `DHCPSRV_OPEN_SOCKET_FAIL` warnings per configuration load. Two cases draw no retry, because Kea sees no error: an interface with no link-local address at all, and an interface added after the load (it is opened at the next reload, or by a retry series that is still running). DHCPv4 needs none of this: an IPv4 address can be bound as soon as it is there.
 
+### Subnet ids and leases (#6867)
+
+Kea files every lease and host reservation under a numeric subnet id, and a subnet with a new id is a new subnet to it: no lease it gave out counts, renewals are NAKed, and the old leases block their addresses until they end.
+
+- The id is stored on the scope (`dhcp_scope.kea_subnet_id`) and sent in the bundle as each scope's `kea_subnet_id`. It stays when the subnet's CIDR changes: resize, merge (the surviving scope's id) and split (the child that takes the scope). Clients keep their address and take the new netmask at their next renewal.
+- A new scope gets the number the agent would make from its CIDR (the first four bytes of its SHA-256), or the next free one among the group's scopes of that address family. A scope created where one in the Trash stood takes that one's number. A scope deleted permanently leaves no number behind, so one created in its place on a resized subnet gets a new one. Every member of a group is sent the same number, which an HA pair needs.
+- The upgrade filled the column with the number the agent already made, so no id changed in Kea. A row with no number (written by an older release during a rolling upgrade, or loaded from an older backup by a selective restore) is sent none and gets it stored before its CIDR changes. Where another scope of the group already holds that number, it is sent, and later keeps, the next free one.
+- An agent sent no `kea_subnet_id` (an older control plane, or a bundle cached from one) makes the number from the CIDR. An agent older than the field ignores it and does the same, so **upgrade the agents before you resize a subnet**: a resize under an older agent makes Kea forget that subnet's leases, upgrading the agent afterwards changes the id back and forgets the leases given since, and an HA pair with one member on each release would file one subnet under two ids.
+
 ### Wire shape from control plane → renderer
 
 The HTTP envelope returned by `GET /api/v1/dhcp/agents/config` is:
@@ -293,7 +302,7 @@ Kea's built-in `libdhcp_ha.so` hook handles pool coordination between paired ser
   - **Upgrade.** The first apply after an agent upgrade adds the two hooks to the document, which is a non-subnet change and reloads in full: one HA disturbance per member, so upgrade the standby, then the primary.
 - The driver does **not** replicate leases itself — Kea's hook talks directly to the peer's HA listener. SpatiumDDI just renders the config.
 
-**Load-balancing pool split (#6262).** `libdhcp_ha.so` adds the class `HA_<server name>` of the server responsible for a query, by the client's hash, in `buffer4_receive`, so before any other class is evaluated; it does not divide the pools. `render_kea._split_pools_for_load_balancing` cuts each dynamic `subnet4` pool into slices that go to the two servers in turn (`_ha_pool_slices`: width = the smallest power of two that needs at most 16 slices, borders on multiples of the width, totals within one address of each other), one rendered pool per run. Two halves are not enough: the iterative allocator fills a shared pool from the low end, so a running pair's leases sit in one half. An unrestricted pool's slices carry `client-classes: ["HA_<server>", "SPATIUM_HA_REQUEST"]` (a pool's classes are alternatives); `SPATIUM_HA_REQUEST` is `pkt4.msgtype == 3`. A restricted pool's slices carry one class per server testing `member('<class>') and (member('HA_<server>') or member('SPATIUM_HA_REQUEST'))`. The request class is what keeps existing leases: without it Kea NAKed 252 of 500 renewals after the split (measured on a kea-dhcp4 3.2.1 pair), because a lease lies in the other server's slices as often as not. The control-plane preview (`KeaDriver.render_config`) renders neither HA nor the split.
+**Load-balancing pool split (#6262).** `libdhcp_ha.so` adds the class `HA_<server name>` of the server responsible for a query, by the client's hash, in `buffer4_receive`, so before any other class is evaluated; it does not divide the pools. `render_kea._split_pools_for_load_balancing` cuts each dynamic `subnet4` pool into slices that go to the two servers in turn (`_ha_pool_slices`: width = the smallest power of two that needs at most 16 slices, borders on multiples of the width, totals within one address of each other), one rendered pool per run. Pools arrive with excluded ranges already cut out, so a part can be one address: the single addresses of one subnet and class restriction take turns within each aligned block of 16 (the block number's bit parity says who begins), larger odd-sized parts give their extra address by the bit parity of their start, and the topmost of the leading server's odd addresses change hands until the totals over all those pools differ by at most one (`_ha_odd_owners`, #6410). One address in all stays whole. Two halves are not enough: the iterative allocator fills a shared pool from the low end, so a running pair's leases sit in one half. An unrestricted pool's slices carry `client-classes: ["HA_<server>", "SPATIUM_HA_REQUEST"]` (a pool's classes are alternatives); `SPATIUM_HA_REQUEST` is `pkt4.msgtype == 3`. A restricted pool's slices carry one class per server testing `member('<class>') and (member('HA_<server>') or member('SPATIUM_HA_REQUEST'))`. The request class is what keeps existing leases: without it Kea NAKed 252 of 500 renewals after the split (measured on a kea-dhcp4 3.2.1 pair), because a lease lies in the other server's slices as often as not. The control-plane preview (`KeaDriver.render_config`) renders neither HA nor the split.
 
 ### HA peer authentication
 
@@ -329,6 +338,7 @@ Located at [`app/drivers/dhcp/windows.py`](https://github.com/spatiumnorth/spati
 | `get_leases` | ✅ | `Get-DhcpServerv4Scope` → `Get-DhcpServerv4Lease` per scope via WinRM. |
 | `get_scope_leases` | ✅ | `Get-DhcpServerv4Lease -ScopeId` for one scope, for the cutover's lease handover (#6193). |
 | `get_scopes` | ✅ | `Get-DhcpServerv4Scope` + options + exclusions + reservations in one PowerShell call, JSON-serialised back. |
+| `get_server_options` | ✅ | `Get-DhcpServerv4OptionValue` with neither `-ScopeId` nor `-ReservedIP`: the options of the whole server (#6987). Used by the import and the cutover parity check only; the sync stores scope options, so a server option is never written back as a scope option. `ok` false means the read failed, not "no options". |
 | `apply_scope` / `remove_scope` | ✅ | `Add-DhcpServerv4Scope` / `Remove-DhcpServerv4Scope`. Called per-object from the API — not via a bundle push. |
 | `apply_reservation` / `remove_reservation` | ✅ | `Add-DhcpServerv4Reservation` / `Remove-DhcpServerv4Reservation`. |
 | `apply_exclusion` / `remove_exclusion` | ✅ | `Add-DhcpServerv4ExclusionRange` / `Remove-DhcpServerv4ExclusionRange`. |
@@ -567,13 +577,19 @@ per-scope savepoint pattern.
 - `kea_parser.py` — strips Kea's JSON-with-comments (`//`, `#`,
   `/* */`) string-aware, then walks `Dhcp4.subnet4` / `Dhcp6.subnet6`.
   Inverts the Kea driver's option-name map (`options.py` builds
-  the inverse of `_KEA_OPTION_NAMES` / `_KEA_OPTION_NAMES_V6`). Pools
-  parse both `"a - b"` and CIDR forms; `code:NN` option-data round-trips
-  the same way the driver renders it. DUID-only v6 reservations are
-  skipped (our reservations are MAC-keyed). Top-level `client-classes`
-  import verbatim — Kea `test` expressions are SpatiumDDI's native class
-  shape. `hooks-libraries` / `control-socket` / `lease-database` /
-  `loggers` are listed unsupported.
+  the inverse of `_KEA_OPTION_NAMES` / `_KEA_OPTION_NAMES_V6`). An
+  option given by code gets its SpatiumDDI name, or stays `code:NN`
+  where SpatiumDDI has none. Pools parse both `"a - b"` and CIDR forms;
+  `pd-pools` become prefix pools. Class limits of the shared network,
+  subnet and pool are resolved to the one `class_restriction` that
+  admits nobody Kea refused, or the pool is left out. Global
+  reservations go to the subnet that holds them; DHCPv6 reservations
+  by DUID are kept. Top-level `client-classes` import verbatim — Kea
+  `test` expressions are SpatiumDDI's native class shape.
+  `hooks-libraries` / `control-socket` / `lease-database` / `loggers`
+  are listed unsupported, and every other key not read is named. The
+  full mapping is in
+  [MIGRATION.md](../features/MIGRATION.md#what-a-kea-file-becomes).
 - `windows_dhcp_pull.py` — reuses `WindowsDHCPReadOnlyDriver.get_scopes()`
   (the same read path the Logs surface uses), reshaping its
   neutral dicts. IPv4 only; option names already arrive canonical.

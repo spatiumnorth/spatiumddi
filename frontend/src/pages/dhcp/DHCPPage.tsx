@@ -190,8 +190,16 @@ function GroupSidebar({
   const { data: serversData, error: serversError } = useQuery({
     queryKey: ["dhcp-servers", "all"],
     queryFn: () => dhcpApi.listServers(),
+    // While a delete is being worked off (#6977) poll, so "Removing…" clears.
+    refetchInterval: (query) =>
+      query.state.data?.some((s) => s.removing) ? 3_000 : false,
   });
-  const ungrouped = serversData ?? [];
+  const ungrouped = (serversData ?? []).filter((s) => !s.removing);
+  // Shown where they were, or with the ungrouped ones when that group is gone.
+  const removing = (serversData ?? []).filter((s) => s.removing);
+  const removingUngrouped = removing.filter(
+    (s) => !groups.some((g) => g.id === s.removing_group_id),
+  );
 
   useEffect(() => {
     if (autoExpandGroupId)
@@ -281,6 +289,9 @@ function GroupSidebar({
           const serversInGroup = ungrouped.filter(
             (s) => s.server_group_id === g.id,
           );
+          const removingFromGroup = removing.filter(
+            (s) => s.removing_group_id === g.id,
+          );
 
           return (
             <div key={g.id}>
@@ -335,6 +346,7 @@ function GroupSidebar({
                     </p>
                   )}
                   {serversInGroup.length === 0 &&
+                    removingFromGroup.length === 0 &&
                     serversData !== undefined &&
                     serversError == null && (
                       <p className="py-1 text-xs text-muted-foreground/70">
@@ -364,6 +376,13 @@ function GroupSidebar({
                       </button>
                     );
                   })}
+                  {removingFromGroup.map((s) => (
+                    <RemovingServer
+                      key={s.id}
+                      server={s}
+                      className="px-2 py-1"
+                    />
+                  ))}
                 </div>
               )}
             </div>
@@ -371,7 +390,8 @@ function GroupSidebar({
         })}
 
         {/* Ungrouped servers */}
-        {ungrouped.some((s) => !s.server_group_id) && (
+        {(ungrouped.some((s) => !s.server_group_id) ||
+          removingUngrouped.length > 0) && (
           <div className="mt-3 border-t pt-2">
             <p className="px-4 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/60">
               Ungrouped Servers
@@ -400,10 +420,51 @@ function GroupSidebar({
                   </button>
                 );
               })}
+            {removingUngrouped.map((s) => (
+              <RemovingServer
+                key={s.id}
+                server={s}
+                className="mx-1 px-3 py-1.5"
+              />
+            ))}
           </div>
         )}
       </div>
     </ResizablePane>
+  );
+}
+
+/** "Removing…" as on the DNS page (#4173): a worker is taking the server out. */
+function RemovingChip() {
+  return (
+    <span
+      className="inline-flex flex-shrink-0 items-center rounded bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+      title="Being deleted in the background: it serves nothing any more, its agent is refused, and it disappears here when done"
+    >
+      Removing…
+    </span>
+  );
+}
+
+/** A server on its way out (#6977). There is nothing to open: no page of it
+ * takes a change any more. */
+function RemovingServer({
+  server,
+  className,
+}: {
+  server: DHCPServer;
+  className: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-2 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <span className="truncate">{server.name}</span>
+      <RemovingChip />
+    </div>
   );
 }
 
@@ -2694,23 +2755,25 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
     queryFn: () => ipamApi.listSubnets(),
   });
 
-  // Server-side pagination + search (#455). `search` (ip / mac / hostname) and
-  // `state` filter on the server so a busy server's older leases are reachable
-  // past page 1; subnet + device-class stay client-side refinements over the
-  // current page.
+  // Server-side pagination + search (#455). `search` (ip / mac / hostname),
+  // `state` and `subnet_id` (#6553) filter on the server so a busy server's
+  // older leases are reachable past page 1; device-class stays a client-side
+  // refinement over the current page.
   const params = useMemo(() => {
     const p: {
       page: number;
       page_size: number;
       search?: string;
       state?: string;
+      subnet_id?: string;
     } = { page, page_size: pageSize };
     if (search.trim()) p.search = search.trim();
     if (state) p.state = state;
+    if (subnetId) p.subnet_id = subnetId;
     return p;
-  }, [page, search, state]);
+  }, [page, search, state, subnetId]);
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-leases", server.id, params],
     queryFn: () => dhcpApi.getLeases(server.id, params),
   });
@@ -2719,16 +2782,18 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
   const total = data?.total ?? 0;
   // Distinct fingerbank device classes on the current page — drives the
   // device-class refinement (#373), client-side over the visible page.
+  // The chosen class stays listed, so it can be unchosen on a page (another
+  // subnet, say) that has no lease of it.
   const deviceClasses = Array.from(
     new Set(
-      allLeases.map((l) => l.device_class).filter((c): c is string => !!c),
+      [...allLeases.map((l) => l.device_class), deviceClass].filter(
+        (c): c is string => !!c,
+      ),
     ),
   ).sort();
-  const leases = allLeases.filter((l) => {
-    if (subnetId && l.scope_id !== subnetId) return false;
-    if (deviceClass && l.device_class !== deviceClass) return false;
-    return true;
-  });
+  const leases = allLeases.filter(
+    (l) => !deviceClass || l.device_class === deviceClass,
+  );
 
   return (
     <div className="space-y-3">
@@ -2759,7 +2824,10 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
         <select
           className="rounded-md border bg-background px-2 py-1 text-xs"
           value={subnetId}
-          onChange={(e) => setSubnetId(e.target.value)}
+          onChange={(e) => {
+            setSubnetId(e.target.value);
+            setPage(1);
+          }}
         >
           <option value="">All subnets</option>
           {subnets.map((s) => (
@@ -2787,6 +2855,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           <Pager
             page={page}
             total={total}
+            answered={data !== undefined && !isFetching}
             pageSize={pageSize}
             onChange={setPage}
           />
@@ -2827,7 +2896,17 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                   colSpan={isSuperadmin ? 8 : 7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No leases."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="leases"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No leases."
+                  )}
                 </td>
               </tr>
             )}
@@ -2986,13 +3065,14 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
       </div>
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>
-          {total.toLocaleString()} lease{total === 1 ? "" : "s"}
-          {(subnetId || deviceClass) && " (page filtered)"}
-          {isFetching && " · loading…"}
+          {data && `${total.toLocaleString()} lease${total === 1 ? "" : "s"}`}
+          {deviceClass && " (page filtered)"}
+          {isFetching && (data ? " · loading…" : "Loading…")}
         </span>
         <Pager
           page={page}
           total={total}
+          answered={data !== undefined && !isFetching}
           pageSize={pageSize}
           onChange={setPage}
         />
@@ -3032,7 +3112,7 @@ function defaultHistorySince(): string {
   return d.toISOString();
 }
 
-function LeaseHistoryTab({ server }: { server: DHCPServer }) {
+export function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   const [state, setState] = useState<string>("");
   const [mac, setMac] = useState<string>("");
   const [ip, setIp] = useState<string>("");
@@ -3054,7 +3134,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
     [state, mac, ip, hostname, since, page],
   );
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-lease-history", server.id, params],
     queryFn: () => dhcpLeaseHistoryApi.list(server.id, params),
     placeholderData: (prev) => prev,
@@ -3148,7 +3228,17 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
                   colSpan={6}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No history entries match."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="the lease history"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No history entries match."
+                  )}
                 </td>
               </tr>
             )}
@@ -3254,13 +3344,19 @@ export function ServerDetailView({
   // 409 from a FortiGate sync: an operator-managed DHCP object already exists
   // on the interface. Holds the detail so we can offer an adopt-and-retry.
   const [adoptConflict, setAdoptConflict] = useState<string | null>(null);
+  // This page draws the server from ["dhcp-server", id], not from the list, so
+  // what changes the server has to refresh both (#7214).
+  const refreshServer = () => {
+    qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+    qc.invalidateQueries({ queryKey: ["dhcp-server", server.id] });
+  };
   const syncMut = useMutation({
     mutationFn: (adoptExisting: boolean = false) =>
       dhcpApi.syncServer(server.id, adoptExisting),
     onSuccess: () => {
       setSyncBanner(null);
       setAdoptConflict(null);
-      qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+      refreshServer();
     },
     onError: (e) => {
       const response = (e as { response?: { status?: number } })?.response;
@@ -3281,7 +3377,7 @@ export function ServerDetailView({
   const leaseSyncMut = useMutation({
     mutationFn: () => dhcpApi.syncLeasesNow(server.id),
     onSuccess: (result) => {
-      qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+      refreshServer();
       qc.invalidateQueries({ queryKey: ["dhcp-leases", server.id] });
       // Lease sync mirrors leases into IPAM as status=dhcp rows; broad
       // invalidation refreshes any ["addresses", subnetId] subquery.
@@ -3331,7 +3427,7 @@ export function ServerDetailView({
           );
         if (result.addresses_kept?.length)
           scopeBits.push(
-            `kept ${result.addresses_kept.join(", ")} (records attached)`,
+            `kept ${result.addresses_kept.join(", ")} (records attached, or reserved by another scope)`,
           );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)
@@ -3363,7 +3459,7 @@ export function ServerDetailView({
   });
   const approveMut = useMutation({
     mutationFn: () => dhcpApi.approveServer(server.id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["dhcp-servers"] }),
+    onSuccess: refreshServer,
   });
 
   return (
@@ -3401,6 +3497,7 @@ export function ServerDetailView({
                   pending approval
                 </span>
               )}
+              {server.removing && <RemovingChip />}
             </div>
             <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
               <span className="font-mono">

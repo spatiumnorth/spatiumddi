@@ -10,6 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.test_backup_target_update_bounds import _headers
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _URL = "/api/v1/backup/targets"
 _FTP = {"host": "h", "username": "u", "password": "p", "remote_path": "/b"}
 _S3 = {

@@ -335,9 +335,8 @@ async def test_a_failed_save_does_not_echo_the_secrets(
 ) -> None:
     """SQLAlchemy's error text lists every bound parameter of the statement.
 
-    A create flushes before writing its audit row, so a duplicate name there
-    surfaces as the generic 409 and never reaches ``_save_error``; an update
-    fails at commit, and its message is built here.
+    Create and update both flush before writing the audit row, so a duplicate
+    name surfaces as the generic 409 and never reaches ``_save_error`` (#6979).
     """
     headers = await _admin(db_session)
     body = _webhook_body()
@@ -346,8 +345,8 @@ async def test_a_failed_save_does_not_echo_the_secrets(
     other = await client.post(_TARGETS, headers=headers, json={**body, "name": "other"})
     assert other.status_code == 201, other.text
     resp = await client.put(f"{_TARGETS}/{other.json()['id']}", headers=headers, json=body)
-    assert resp.status_code == 400, resp.text
-    assert "update failed" in resp.text
+    assert resp.status_code == 409, resp.text
+    assert "duplicate key" not in resp.text
     assert "t0kenInPath" not in resp.text and "hdr-fixture" not in resp.text
     assert "[parameters:" not in resp.text
 

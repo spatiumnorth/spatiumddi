@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import canonical_record_fields
 from app.models.dns import DNSRecord, DNSServer, DNSZone
 
 
@@ -83,14 +84,23 @@ async def find_identical_record(
         DNSRecord.view_id.is_not_distinct_from(view_id),
         func.lower(DNSRecord.name) == name.lower(),
         func.upper(DNSRecord.record_type) == record_type.upper(),
-        func.btrim(DNSRecord.value) == value.strip(),
-        DNSRecord.priority.is_not_distinct_from(priority),
-        DNSRecord.weight.is_not_distinct_from(weight),
-        DNSRecord.port.is_not_distinct_from(port),
     )
     if exclude_id is not None:
         stmt = stmt.where(DNSRecord.id != exclude_id)
-    return (await db.execute(stmt.limit(1))).scalars().first()
+
+    # #6749 — compared as served, so a row stored before its value was
+    # normalised is still the same record.
+    def _identity(
+        v: str, prio: int | None, w: int | None, p: int | None
+    ) -> tuple[str, int | None, int | None, int | None]:
+        fields = canonical_record_fields(record_type, v, prio, w, p)
+        return (fields.value.strip(), fields.priority, fields.weight, fields.port)
+
+    wanted = _identity(value, priority, weight, port)
+    for row in (await db.execute(stmt)).scalars():
+        if _identity(row.value, row.priority, row.weight, row.port) == wanted:
+            return row
+    return None
 
 
 async def zone_target_readings(

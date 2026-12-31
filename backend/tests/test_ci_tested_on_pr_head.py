@@ -125,6 +125,7 @@ class Stub:
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "STUB_DIR": str(self.dir),
             "REPO": REPO,
+            "BRANCH": "main",
             **extra,
         }
 
@@ -517,6 +518,64 @@ def test_a_merge_queue_run_that_does_not_qualify_falls_through(
     assert "not tested in the merge queue" in result.stderr
 
 
+RELEASE = "release/1.1.2"
+
+
+def _release_run(sha: str, **over: object) -> dict[str, object]:
+    fields: dict[str, object] = {
+        "head_branch": f"gh-readonly-queue/{RELEASE}/pr-{PR}-{'f' * 40}",
+    }
+    fields.update(over)
+    return _mq_run(sha, **fields)
+
+
+def test_a_push_to_a_release_branch_skips_on_its_own_queues_run(repo: Repo) -> None:
+    repo.runs([_release_run(repo.squash)])
+    repo.artifacts(300, "backend-full-suite-attempt-1")
+    result = repo.run(BRANCH=RELEASE)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "merge_group run=300 attempt=1"
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        f"gh-readonly-queue/main/pr-{PR}-abc",
+        f"gh-readonly-queue/release/1.1.1/pr-{PR}-abc",
+        f"gh-readonly-queue/release/1.1.20/pr-{PR}-abc",
+        "gh-readonly-queue/release/1.1.2",
+        RELEASE,
+    ],
+)
+def test_a_release_push_ignores_every_other_queue(repo: Repo, branch: str) -> None:
+    repo.runs([_release_run(repo.squash, head_branch=branch)])
+    repo.artifacts(300, "backend-full-suite-attempt-1")
+    assert repo.run(BRANCH=RELEASE).returncode == 1
+
+
+def test_a_release_queue_run_without_the_full_marker_does_not_count(repo: Repo) -> None:
+    repo.runs([_release_run(repo.squash)])
+    repo.artifacts(300)
+    assert repo.run(BRANCH=RELEASE).returncode == 1
+
+
+def test_a_release_push_never_rests_on_a_pr_head(repo: Repo) -> None:
+    """Path B stays for main: the same green PR run skips there, not here."""
+    assert repo.run().returncode == 0
+    assert repo.run(BRANCH=RELEASE).returncode == 1
+
+
+@pytest.mark.parametrize(
+    "branch", ["issue-7", "release/", "release/1.1", "release/x/../main", "a b"]
+)
+def test_any_other_branch_runs_the_suite(repo: Repo, branch: str) -> None:
+    repo.runs([_mq_run(repo.squash)])
+    repo.artifacts(300, "backend-full-suite-attempt-1")
+    result = repo.run(BRANCH=branch)
+    assert result.returncode == 1
+    assert "BRANCH" in result.stderr
+
+
 def test_a_merge_queue_run_of_another_commit_does_not_count(repo: Repo) -> None:
     repo.runs([_mq_run(repo.head)])
     repo.artifacts(300, "backend-full-suite-attempt-1")
@@ -649,6 +708,7 @@ def test_gate_accepts_the_merge_queue_run_of_the_commit(gate: Gate) -> None:
     [
         {"head_branch": "issue-7"},
         {"head_branch": "gh-readonly-queue/release/pr-7-abc"},
+        {"head_branch": "gh-readonly-queue/release/1.1.2/pr-7-abc"},
         {"repository": {"full_name": "fork/repo"}},
     ],
 )

@@ -131,11 +131,15 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
         ".github/workflows/build-supervisor-image.yml",
     ),
     "test_dhcp_packet_loss.py": "agent/dhcp/spatium_dhcp_agent/metrics.py",
+    # #6867 — the stored Kea subnet id must equal what the agent computes.
+    "test_dhcp_kea_subnet_id_6867.py": "agent/dhcp/spatium_dhcp_agent/",
     # #1513 — the SVCB block is duplicated in the agent's Technitium driver.
     "test_technitium_svcb_parity.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
     # #1760 — the TXT helper is duplicated, whole, in the agent.
     "test_txt_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_txt.py"),
     "test_caa_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_caa.py"),
+    # #6418 — the blocklist name rule is duplicated in the agent.
+    "test_blocklist_name_parity_6418.py": ("agent/dns/spatium_dns_agent/blocklist_names.py"),
     # #1765 — the BIND address-match translator is duplicated in the agent.
     "test_technitium_acl_parity.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
     "test_technitium_apex_parity_1774.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
@@ -173,6 +177,12 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     ),
     # #3119 — every resource type the server checks must be offered by New Role.
     "test_grant_vocabulary_covers_routes_3119.py": ("frontend/src/lib/permissionVocabulary.ts"),
+    # #7191 / #7197 — the Docker socket lines and the Kea agents' environment.
+    "test_compose_files_7191.py": (
+        "docker-compose.yml",
+        "docker-compose.dev.yml",
+        "docker-compose.agent-dhcp.yml",
+    ),
     "test_e911_held.py": (
         "frontend/default.conf.template",
         "charts/spatiumddi/templates/frontend-tls-config.yaml",

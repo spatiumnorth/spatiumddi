@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
 from app.models.diagnostics import InternalError
+from app.services import secrets_health
 from app.services.ai.tools.base import register_tool
 from app.services.dns_names_report import scan_name_conformance
 
@@ -278,3 +279,34 @@ async def find_nonconforming_names(
     if gate:
         return gate
     return await scan_name_conformance(db)
+
+
+# ── find_unreadable_secrets (#7259) ───────────────────────────────────
+
+
+class FindUnreadableSecretsArgs(BaseModel):
+    pass
+
+
+@register_tool(
+    name="find_unreadable_secrets",
+    permission="superadmin",
+    description=(
+        "List the stored passwords, tokens and keys that can no longer be read "
+        "with this install's key (superadmin only): the kind of thing, its name, "
+        "which value, and what to do about it. Never returns a value. ``state`` "
+        "'failed' means the check could not run, not that all is well."
+    ),
+    args_model=FindUnreadableSecretsArgs,
+    category="ops",
+    default_enabled=False,
+)
+async def find_unreadable_secrets(
+    db: AsyncSession,
+    user: User,
+    args: FindUnreadableSecretsArgs,
+) -> dict[str, Any]:
+    if not is_effective_superadmin(user):
+        return {"error": "Restricted to superadmin users."}
+    report = await secrets_health.current(db)
+    return report.model_dump(mode="json")

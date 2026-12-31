@@ -4,10 +4,12 @@
 dns_server`` and let Postgres cascade through every table that points at it.
 On an install with a large query log that was over a minute inside the HTTP
 request, holding locks on the busiest tables while the agents kept inserting.
+The delete of an appliance did the same with its DNS servers until #6943.
 
 Now the handler stamps ``removing_at`` (the UI reads it as "Removing…", the
-server's agent is refused), audits, and enqueues this task. The task works in
-bounded batches, each its own transaction:
+server's agent is refused), audits, and enqueues this task
+(:mod:`app.services.dns.server_removal`). The task works in bounded batches,
+each its own transaction:
 
 1. **History** (``dns_query_log_entry``, ``dns_rpz_hit``) is detached, not
    deleted: ``server_id`` goes NULL and ``server_name`` is stamped on rows
@@ -21,7 +23,8 @@ bounded batches, each its own transaction:
 
 Idempotent (non-negotiable #9): every step selects what is *left* for the
 server, so a retry resumes where the last run stopped, and a server that is
-already gone is a no-op.
+already gone is a no-op. A task that was never started, or that failed on the
+way, is started again by the minute sweep (``app.tasks.dns.agent_stale_sweep``).
 """
 
 from __future__ import annotations
@@ -43,6 +46,9 @@ from app.services.log_stream_forward import prune_filter_ids
 logger = structlog.get_logger(__name__)
 
 BATCH_SIZE = 5000
+
+# Postgres advisory-lock namespace for a server's removal (two-int form).
+_REMOVAL_LOCK_CLASS = 0x44534D56  # "DSMV"
 
 # Tables whose rows are detached from the server and kept.
 HISTORY_TABLES = ("dns_query_log_entry", "dns_rpz_hit")
@@ -124,11 +130,23 @@ async def remove_server_with_session(
 
 async def _run(server_id: uuid.UUID) -> dict[str, Any]:
     async with task_session(command_timeout=settings.task_db_long_command_timeout) as db:
+        # One run at a time for a server: the sweep starts a removal again that
+        # takes long, and so does a second delete on the DNS page. Two runs take
+        # the same batch; the later one finds its rows changed, reads the short
+        # batch as the end of the table, and leaves the rest of the log to the
+        # one ``DELETE`` at the end. A SESSION-level advisory lock, as for the
+        # feed refreshes (``app.tasks.dns``): it outlives the commits, and goes
+        # with the connection, which ends with the run or with the worker.
+        if not await db.scalar(
+            text("SELECT pg_try_advisory_lock(:cls, hashtext(:id))"),
+            {"cls": _REMOVAL_LOCK_CLASS, "id": str(server_id)},
+        ):
+            return {"status": "running"}
         return await remove_server_with_session(db, server_id)
 
 
 @celery_app.task(name="app.tasks.dns_server_removal.remove_dns_server")
 def remove_dns_server(server_id: str) -> dict[str, Any]:
     result = asyncio.run(_run(uuid.UUID(server_id)))
-    logger.info("dns_server_removed", server_id=server_id, **result)
+    logger.info("dns_server_removal", server_id=server_id, **result)
     return result

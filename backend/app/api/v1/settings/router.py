@@ -10,7 +10,7 @@ import re
 import ssl
 import uuid
 from datetime import UTC, datetime
-from ipaddress import ip_network
+from ipaddress import IPv4Network, IPv6Network, collapse_addresses
 from typing import Any, ClassVar, Literal
 
 import structlog
@@ -25,17 +25,20 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
+from app.api.stepup import require_operator_stepup
 from app.api.tenant_binding import tenant_aware
 from app.config import settings as _app_settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.celery_dispatch import dispatch
 from app.core.config_text import has_control_chars, reject_control_chars
 from app.core.demo_mode import forbid_in_demo_mode
+from app.core.denial_audit import note_denial_audited
 from app.core.http_etag import etag_matches, format_etag
 from app.core.permissions import (
     is_effective_superadmin,
@@ -43,6 +46,7 @@ from app.core.permissions import (
     user_has_permission,
 )
 from app.core.request_meta import get_trusted_client_ip
+from app.core.safe_fetch import mask_url_credentials
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
@@ -69,6 +73,7 @@ from app.services import forward_status, log_stream_forward
 from app.services.api_token_scopes import token_write
 from app.services.appliance.access import console_only_detail, covers, effective_doors
 from app.services.appliance.apt import (
+    carries_credential,
     mask_proxy_url,
     mask_source_uris,
     render_sources_list,
@@ -1261,6 +1266,11 @@ class SettingsUpdate(BaseModel):
     ssh_port: int | None = None
     ssh_allowed_source_networks: list[str] | None = None
     ssh_lockdown: bool | None = None
+    # Not columns: the operator's confirmation, asked for when the request
+    # adds an SSH key, loosens SSH access or changes where the appliance hosts
+    # get their software (see ``_host_changes_needing_confirmation``).
+    stepup_password: str | None = Field(default=None, max_length=256)
+    stepup_totp_code: str | None = Field(default=None, max_length=32)
     # Neither of these is a column — both are acknowledgements for the
     # self-lockout pre-flights below, popped out of ``changes`` before
     # anything is written.
@@ -1464,15 +1474,13 @@ class SettingsUpdate(BaseModel):
         # validator below. Strip whitespace + drop empties.
         if v is None:
             return None
-        import ipaddress  # noqa: PLC0415
-
         cleaned: list[str] = []
         for entry in v:
             host = (entry or "").strip()
             if not host:
                 continue
             try:
-                ipaddress.ip_address(host)
+                parse_address(host, zone_ok=True)
             except ValueError as exc:
                 raise ValueError(f"invalid resolver IP: {entry!r}") from exc
             cleaned.append(host)
@@ -1551,7 +1559,7 @@ class SettingsUpdate(BaseModel):
             if not s:
                 continue
             try:
-                net = ip_network(s, strict=False)
+                net = parse_network(s)
             except ValueError as exc:
                 raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
             out.append(str(net))
@@ -1805,15 +1813,13 @@ class SettingsUpdate(BaseModel):
     def validate_resolvers(cls, v: list[str] | None) -> list[str] | None:
         if v is None:
             return None
-        import ipaddress
-
         cleaned: list[str] = []
         for entry in v:
             host = (entry or "").strip()
             if not host:
                 continue
             try:
-                ipaddress.ip_address(host)
+                parse_address(host, zone_ok=True)
             except ValueError as exc:
                 raise ValueError(f"Invalid resolver IP: {entry!r}") from exc
             cleaned.append(host)
@@ -1961,7 +1967,7 @@ class SettingsUpdate(BaseModel):
             if not s:
                 continue
             try:
-                net = ip_network(s, strict=False)
+                net = parse_network(s)
             except ValueError as exc:
                 raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
             out.append(str(net))
@@ -2008,7 +2014,7 @@ class SettingsUpdate(BaseModel):
             if not s:
                 continue
             try:
-                net = ip_network(s, strict=False)
+                net = parse_network(s)
             except ValueError as exc:
                 raise ValueError(f"invalid CIDR: {raw!r} ({exc})") from exc
             out.append(str(net))
@@ -2084,15 +2090,13 @@ class ResolverSettingsUpdate(BaseModel):
     def _valid_servers(cls, v: list[str] | None) -> list[str] | None:
         if v is None:
             return None
-        import ipaddress  # noqa: PLC0415
-
         cleaned: list[str] = []
         for entry in v:
             host = (entry or "").strip()
             if not host:
                 continue
             try:
-                ipaddress.ip_address(host)
+                parse_address(host, zone_ok=True)
             except ValueError as exc:
                 raise ValueError(f"invalid resolver IP: {entry!r}") from exc
             cleaned.append(host)
@@ -2232,8 +2236,10 @@ def _column_defaults() -> dict[str, Any]:
     of truth for "reset to defaults" — the same values Postgres would insert
     for a fresh row. Only user-settable fields (those present on
     `SettingsUpdate`) are returned; server-managed columns like
-    `*_last_run_at` are omitted."""
-    out: dict[str, Any] = {}
+    `*_last_run_at` are omitted. A list whose default is "no list" (a NULL
+    column) is answered as ``[]``, which the save stores (#6594)."""
+    # NULL cannot be the answer: the save drops null fields.
+    out: dict[str, Any] = {"reverse_dns_resolvers": []}
     for col in PlatformSettings.__table__.columns:
         if col.name not in _USER_SETTABLE_FIELDS:
             continue
@@ -2301,6 +2307,171 @@ async def get_settings_defaults(current_user: CurrentUser) -> dict[str, Any]:
     return _column_defaults()
 
 
+def _key_identity(public_key: str) -> tuple[str, ...]:
+    """Type and blob of an authorized_keys line, split where sshd splits it."""
+    return tuple(re.split(r"[ \t]+", public_key.strip())[:2])
+
+
+def _sources_widened(old: list[str], new: list[str]) -> bool:
+    """True when ``new`` admits an address ``old`` did not. An empty list
+    admits every address."""
+    if not old:
+        return False
+    if not new:
+        return True
+    try:
+        held = [parse_network(o) for o in old]
+        merged: list[IPv4Network | IPv6Network] = [
+            *collapse_addresses(n for n in held if isinstance(n, IPv4Network)),
+            *collapse_addresses(n for n in held if isinstance(n, IPv6Network)),
+        ]
+        return any(
+            not any(net.version == h.version and net.subnet_of(h) for h in merged)  # type: ignore[arg-type]
+            for net in (parse_network(x) for x in new)
+        )
+    except ValueError:
+        return True
+
+
+def _apt_source_row(row: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        row.get("name") or "",
+        row.get("uri") or "",
+        row.get("suites") or "",
+        row.get("components") or "",
+        row.get("signed_by_key_id") or "",
+        bool(row.get("enabled", True)),
+    )
+
+
+def _opened(token: Any) -> str | None:
+    """A stored secret in the clear, for comparison only."""
+    if not isinstance(token, str) or not token:
+        return None
+    from app.core.crypto import decrypt_str
+
+    try:
+        return decrypt_str(token.encode("ascii"))
+    except ValueError:
+        # Unreadable under this key: never equal to what a request sends.
+        return f"unreadable:{token}"
+
+
+# Host settings that only say when and whether the hosts update themselves,
+# from the sources already confirmed.
+_NO_STEPUP_HOST_FIELDS = frozenset(
+    {
+        "apt_unattended_upgrades_enabled",
+        "apt_unattended_automatic_reboot",
+        "apt_unattended_blocklist",
+        "apt_unattended_reboot_time",
+    }
+)
+
+
+def _host_changes_needing_confirmation(
+    st: PlatformSettings, body: SettingsUpdate, changes: dict[str, Any]
+) -> list[str]:
+    """The ``ssh_*`` / ``apt_*`` fields of this request that let someone new
+    onto the appliance hosts, or change what software they install. The
+    operator confirms those.
+
+    Compared with the stored values, so sending a section back as it was read
+    asks nothing. Removing or renaming a key, tightening SSH and the unattended
+    upgrade switches ask nothing. A field not named here asks when it changes.
+
+    A credential spelled out in the request always asks, the stored one
+    included: answering a right guess differently would let a session that has
+    not confirmed find it by trying.
+    """
+    return [
+        field
+        for field, value in changes.items()
+        if field.startswith(("ssh_", "apt_"))
+        and field not in _NO_STEPUP_HOST_FIELDS
+        and _host_field_needs_confirmation(st, body, field, value)
+    ]
+
+
+def _host_field_needs_confirmation(
+    st: PlatformSettings, body: SettingsUpdate, field: str, value: Any
+) -> bool:
+    if field == "ssh_authorized_keys":
+        held = {
+            _key_identity(str(k.get("public_key") or ""))
+            for k in (st.ssh_authorized_keys or [])
+            if isinstance(k, dict)
+        }
+        return any(
+            _key_identity(k.public_key) not in held for k in (body.ssh_authorized_keys or [])
+        )
+    # ``None`` in the row is the documented default, ON.
+    if field == "ssh_password_auth_enabled":
+        return value is True and st.ssh_password_auth_enabled is False
+    if field == "ssh_allow_root_login":
+        return value is True and not st.ssh_allow_root_login
+    if field == "ssh_lockdown":
+        return value is False and bool(st.ssh_lockdown)
+    if field == "ssh_port":
+        return value != int(st.ssh_port or 22)
+    if field == "ssh_allowed_source_networks":
+        return _sources_widened(list(st.ssh_allowed_source_networks or []), value)
+    if field in ("apt_proxy_http", "apt_proxy_https"):
+        stored = getattr(st, field) or ""
+        if carries_credential(value):
+            return True
+        try:
+            return restore_proxy_credentials(value, stored) != stored
+        except ValueError:
+            return True
+    if field == "apt_sources":
+        stored_sources = list(st.apt_sources or [])
+        if any(carries_credential(s.uri) for s in (body.apt_sources or [])):
+            return True
+        try:
+            sent = [
+                _apt_source_row(
+                    {**s.model_dump(), "uri": restore_source_uri(s.uri, s.name, stored_sources)}
+                )
+                for s in (body.apt_sources or [])
+            ]
+        except ValueError:
+            return True
+        return sent != [_apt_source_row(r) for r in stored_sources if isinstance(r, dict)]
+    if field == "apt_gpg_keys":
+        stored_keys = list(st.apt_gpg_keys or [])
+
+        def _keys(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+            return [
+                (r.get("key_id"), r.get("comment") or "", _opened(r.get("armoured_text_enc")))
+                for r in rows
+            ]
+
+        return _keys(_merge_apt_gpg_keys(stored_keys, body.apt_gpg_keys or [])) != _keys(
+            stored_keys
+        )
+    if field == "apt_auth":
+        stored_auth = list(st.apt_auth or [])
+        if any(a.password for a in (body.apt_auth or [])):
+            return True
+
+        def _auth(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+            return [(r.get("machine"), r.get("login"), r.get("password_enc")) for r in rows]
+
+        return _auth(_merge_apt_auth(stored_auth, body.apt_auth or [])) != _auth(stored_auth)
+    # Every other field, one added later included: any change.
+    if not hasattr(st, field):
+        return True
+    held_value = getattr(st, field)
+    if held_value is None:
+        held_value = type(value)()
+    return bool(value != held_value)
+
+
+# Held by a save of ``ssh_*`` / ``apt_*`` settings until it commits.
+_HOST_SETTINGS_LOCK_KEY = 0x53504D484F5354  # "SPMHOST"
+
+
 @router.put("", response_model=SettingsResponse)
 async def update_settings(
     body: SettingsUpdate, request: Request, current_user: CurrentUser, db: DB
@@ -2320,6 +2491,8 @@ async def update_settings(
     # reads ``changes`` as the set of fields to write or to audit.
     changes.pop("ssh_lockdown_force", None)
     changes.pop("acknowledge_console_only", None)
+    changes.pop("stepup_password", None)
+    changes.pop("stepup_totp_code", None)
 
     # Branding is SUPERADMIN-ONLY (issues #885 / #887). These fields render
     # on the unauthenticated login page, so a delegated ``write:settings``
@@ -2424,6 +2597,29 @@ async def update_settings(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="resolver override mode requires at least one DNS server",
+            )
+
+    # Who may reach the appliance hosts, and what they install, outlasts the
+    # session that set it: confirm the operator before anything is written.
+    # Saves of these settings take turns, so the comparison is with what this
+    # request replaces. Not a row lock on ``platform_settings``: every other
+    # writer of that row takes the audit chain lock first and the row second,
+    # and the two orders deadlock.
+    stepup_method: str | None = None
+    if any(f.startswith(("ssh_", "apt_")) for f in changes):
+        await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _HOST_SETTINGS_LOCK_KEY})
+        await db.refresh(settings)
+        guarded = _host_changes_needing_confirmation(settings, body, changes)
+        if guarded:
+            stepup_method = await require_operator_stepup(
+                db,
+                current_user,
+                password=body.stepup_password,
+                totp_code=body.stepup_totp_code,
+                action="update_denied",
+                resource_type="platform_settings",
+                resource_id="1",
+                resource_display="Appliance host settings: " + ", ".join(guarded),
             )
 
     # #3995 — section snapshots, taken before ANY write (the SSH key list is
@@ -2888,7 +3084,9 @@ async def update_settings(
                 result="success",
                 changed_fields=_diff[0],
                 old_value=_diff[1],
-                new_value=_diff[2],
+                new_value=(
+                    {**_diff[2], "stepup_method": stepup_method} if stepup_method else _diff[2]
+                ),
             )
         )
 
@@ -2983,7 +3181,9 @@ async def update_settings(
                 result="success",
                 changed_fields=_diff[0],
                 old_value=_diff[1],
-                new_value=_diff[2],
+                new_value=(
+                    {**_diff[2], "stepup_method": stepup_method} if stepup_method else _diff[2]
+                ),
             )
         )
 
@@ -3407,11 +3607,11 @@ async def reveal_snmp_community(
     at least visible. Local-auth users only; external-auth users have
     no local password to re-confirm.
     """
-    from app.api.stepup import require_operator_stepup
     from app.core.crypto import decrypt_str
     from app.models.audit import AuditLog
 
     def _audit_denied(reason: str) -> None:
+        note_denial_audited()
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -4355,6 +4555,9 @@ async def update_audit_target(
         or (row.enabled and not was_enabled)
     ):
         forward_status.reset_row(row)
+    # Flush before the try, as create does: a taken name is the same 409, not
+    # the driver's text in the detail (#6979).
+    await db.flush()
     _audit_forward_target(db, current_user, "update", row, old_value=old_value)
     try:
         await db.commit()
@@ -4782,7 +4985,7 @@ def _audit_influx(
                 else {
                     "enabled": row.enabled,
                     "version": row.version,
-                    "url": row.url,
+                    "url": mask_url_credentials(row.url),
                     "database": row.database,
                     "org": row.org,
                     "bucket": row.bucket,

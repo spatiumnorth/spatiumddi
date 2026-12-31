@@ -184,6 +184,7 @@ async function openTree(
       onSelectSpace={() => {}}
       onSelectSubnet={onSelectSubnet}
       onSelectBlock={onSelectBlock}
+      onAllocateIp={() => {}}
     />,
   );
   await waitFor(() => expect(treeitem("10.142.1.0/24")).toBeTruthy());
@@ -244,13 +245,14 @@ describe("the tree's right-click menus (#3392)", () => {
     expect(headings()).not.toContain("New Subnet");
   });
 
-  it("disables a subnet's Edit and Delete, and leaves Allocate IP", async () => {
+  it("disables a subnet's Edit, Delete and Allocate IP", async () => {
     signInAs(VIEWER);
     await openTree();
     const m = await menuItems(treeitem("10.142.1.0/24"));
     expect(m["Edit…"]).toBe(true);
     expect(m["Delete…"]).toBe(true);
-    expect(m["Allocate IP"]).toBe(false);
+    // #6807 — it opens the allocation dialog now, so it takes that right.
+    expect(m["Allocate IP"]).toBe(true);
     fireEvent.click(item("Edit…"));
     await settle();
     expect(q('[role="dialog"]')).toBeNull();

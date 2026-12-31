@@ -482,16 +482,14 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
         OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": f"settings invalid: {exc}", "details": {}}
-    return {
-        "ok": True,
-        "message": "manual config parses",
-        "details": {
-            "idp_entity_id": cfg.idp_entity_id,
-            "idp_sso_url": cfg.idp_sso_url,
-            "sp_acs_url": cfg.sp_acs_url,
-            "sp_entity_id": cfg.sp_entity_id,
-        },
-    }
+    details = {"idp_entity_id": cfg.idp_entity_id, "idp_sso_url": cfg.idp_sso_url}
+    # Our two addresses carry the provider's id, which one that is not saved
+    # yet does not have (#6772): name none, apart from an entity ID typed in.
+    if provider.id is not None:
+        details["sp_acs_url"] = cfg.sp_acs_url
+    if provider.id is not None or str(cfg_src.get("sp_entity_id") or "").strip():
+        details["sp_entity_id"] = cfg.sp_entity_id
+    return {"ok": True, "message": "manual config parses", "details": details}
 
 
 def decode_saml_response_for_debug(raw: str) -> str:

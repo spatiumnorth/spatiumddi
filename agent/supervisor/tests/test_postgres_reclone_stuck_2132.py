@@ -186,8 +186,15 @@ class _Kube:
         return [p.rsplit("/", 1)[1] for p, _ in self.patches]
 
 
+def _no_exec(namespace, pod, command):
+    """No pod answers an exec here, so no timeline history is compared
+    (#7044, test_postgres_history_fork_7044)."""
+    return None, "no exec in this test"
+
+
 def _run(monkeypatch, kube: _Kube, tracker: dict, now: float, after: float = 600):
     monkeypatch.setattr(k8s_api, "_request", kube)
+    monkeypatch.setattr(k8s_api, "_exec_in_postgres", _no_exec, raising=False)
     monkeypatch.setattr(k8s_api, "_cnpg_instance_status", kube.status)
     return k8s_api.reclone_stuck_postgres_instances(tracker, now=now, stuck_after_s=after)
 

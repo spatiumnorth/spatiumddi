@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.config import settings
 from app.db import task_connect_args
+from app.models.audit import AuditLog
 from app.models.nmap import NmapScan
 from app.services.ipam import sweep_budget, sweep_queue
 from app.services.ipam.probe_policy import check_probe_target
@@ -118,10 +119,12 @@ STREAM_CAP_SECONDS = _SCAN_WALL_SECONDS + 60
 # budget for minutes while holding its worker slot, and several would take every
 # slot from the other tasks; side by side they would only share the same budget.
 # The others stay queued and ask again this often.
-_QUEUE_NAME = "nmap-subnet-scan"
 QUEUE_RETRY_SECONDS = 10
 _QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
 _CANCEL_CHECK_SECONDS = 1.0
+# How often a running scan looks for a do-not-probe mark (#6363). Less often
+# than for a cancel: the check walks every subnet under the target.
+_MARK_CHECK_SECONDS = 5.0
 # Past this a subnet may not fit: an empty part of 256 addresses takes 5 to 20 s
 # of nmap, so 8,192 addresses already take up to 11 of the 8 minutes.
 _LARGE_SUBNET_ADDRESSES = 1 << 13
@@ -172,6 +175,19 @@ def _blocked_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, 
     return _BLOCKED_NETWORKS
 
 
+_MAPPED_TARGET_MESSAGE = (
+    "IPv4-mapped IPv6 targets (::ffff:0:0/96) are not scanned; use the IPv4 address"
+)
+
+
+def _refuse_mapped(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    """A connect scan of ``::ffff:a.b.c.d`` reaches the IPv4 host, which a
+    do-not-probe mark on its IPv4 subnet does not see. Without ``-6``, which is
+    now added by itself (#6371), nmap could use no such target."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        raise NmapArgError(_MAPPED_TARGET_MESSAGE)
+
+
 def _refuse_blocked(value: str) -> None:
     from app.services.nettools.schemas import is_blocked_target
 
@@ -179,13 +195,14 @@ def _refuse_blocked(value: str) -> None:
         raise NmapArgError(_BLOCKED_TARGET_MESSAGE)
 
 
-async def resolve_target(target: str) -> str:
+async def resolve_target(target: str, *, ipv6: bool = False) -> str:
     """Resolve a hostname target once, refuse a blocked answer, and return the
     address to scan.
 
     A literal address or a CIDR passes through unchanged. For a name, every
     address of the one lookup is checked against the blocked ranges and the
-    first is returned, so the address that was checked is the address nmap
+    first is returned (the first IPv6 one with ``ipv6``, for a scan asked for
+    with ``-6``), so the address that was checked is the address nmap
     scans: handing nmap the name would make it resolve a second time, and the
     two answers can differ. Runs on the loop's resolver, not a blocking call.
     """
@@ -207,6 +224,9 @@ async def resolve_target(target: str) -> str:
         raise NmapArgError(f"target {target!r} does not resolve")
     for addr in addrs:
         _refuse_blocked(addr)
+        _refuse_mapped(ipaddress.ip_address(addr))
+    if ipv6:
+        return next((a for a in addrs if ":" in a), addrs[0])
     return addrs[0]
 
 
@@ -237,6 +257,7 @@ def _validate_target(target: str) -> str:
         pass
     else:
         _refuse_blocked(target)
+        _refuse_mapped(addr)
         return str(addr)
     if "/" in target:
         try:
@@ -246,12 +267,15 @@ def _validate_target(target: str) -> str:
         if net.num_addresses > MAX_CIDR_HOST_COUNT:
             raise NmapArgError(
                 f"CIDR is too large ({net.num_addresses} hosts) — limit is "
-                f"{MAX_CIDR_HOST_COUNT} (≤ /{net.max_prefixlen - MAX_CIDR_HOST_BITS} for IPv4)"
+                f"{MAX_CIDR_HOST_COUNT} "
+                f"(≤ /{net.max_prefixlen - MAX_CIDR_HOST_BITS} for IPv{net.version})"
             )
         _refuse_blocked(str(net.network_address))
         _refuse_blocked(str(net.broadcast_address))
         if any(blocked.overlaps(net) for blocked in _blocked_networks()):
             raise NmapArgError(_BLOCKED_TARGET_MESSAGE)
+        # The size cap keeps a range either wholly inside ::ffff:0:0/96 or out.
+        _refuse_mapped(net.network_address)
         return str(net)
     if _HOSTNAME_RE.match(target):
         # nmap reads dotted digit / dash spellings (``10.0.0.1-20``,
@@ -549,7 +573,9 @@ def build_argv(
     parseable XML artefact lands on disk in parallel to the streamed
     human output. Returns the list in the order: base args, ``-oX``
     pair (optional), preset args, ``-p <spec>`` (when given), extra
-    args, then the target IP last.
+    args, ``-6`` for an IPv6 target that did not ask for it, then the
+    target IP last. Without it nmap scans nothing of an IPv6 target, and
+    exits 0.
 
     Raises :class:`NmapArgError` on any validation failure.
     """
@@ -566,6 +592,9 @@ def build_argv(
     if pspec is not None:
         argv.extend(["-p", pspec])
     argv.extend(extra)
+    # Only an IPv6 address or CIDR has a colon.
+    if ":" in target and "-6" not in extra:
+        argv.append("-6")
     argv.append(target)
     return argv
 
@@ -634,6 +663,8 @@ def _parse_host(host: ET.Element) -> dict[str, Any]:
         "address": address,
         "hostname": hostname,
         "host_state": state,
+        # False for an address that is "up" only because -Pn said so.
+        "replied": pacing.replied(host),
         "ports": ports,
         "os": os_data,
     }
@@ -707,6 +738,15 @@ def parse_nmap_xml(xml_str: str, *, sweep: bool = False) -> dict:
 
     host_elems = root.findall("host")
     if not host_elems:
+        counts = out["host_counts"]
+        if not sweep and counts and counts["total"] == 1:
+            # nmap writes no element for a silent address, nor, with --open,
+            # for one with no open port; its count still says which (#6371).
+            # Not "up" under -Pn, which counts every address up unprobed.
+            if not counts["up"]:
+                out["host_state"] = "down"
+            elif "-Pn" not in root.get("args", "").split():
+                out["host_state"] = "up"
         return out
 
     parsed = [_parse_host(h) for h in host_elems]
@@ -757,6 +797,23 @@ async def _flush_stdout(
     buffer.clear()
 
 
+async def _override_asked(db: AsyncSession, scan_id: uuid.UUID) -> bool:
+    """Whether the scan was asked for over an existing do-not-probe mark.
+
+    Read from the scan's ``create`` audit row, committed with it, and not from
+    the task message: during a rolling upgrade a worker of the release before
+    fails on an argument it does not know, and the scan stays queued (#6363).
+    """
+    asked = await db.scalar(
+        select(AuditLog.new_value).where(
+            AuditLog.resource_type == "nmap_scan",
+            AuditLog.resource_id == str(scan_id),
+            AuditLog.action == "create",
+        )
+    )
+    return bool(asked and asked.get("override_do_not_probe"))
+
+
 async def _scan_status(db: AsyncSession, scan_id: uuid.UUID) -> str | None:
     """The row's status as the database has it now, not the session's copy.
     None once the row has been deleted."""
@@ -785,8 +842,11 @@ class _SpawnError(Exception):
 class _ScanRun:
     """The nmap runs of one scan: one, or one per part of a subnet."""
 
-    def __init__(self, db: AsyncSession, scan_id: uuid.UUID) -> None:
+    def __init__(self, db: AsyncSession, scan_id: uuid.UUID, guard: str | None) -> None:
         self.db = db
+        # The target a do-not-probe mark is looked up for; None for a scan that
+        # was asked for over one.
+        self.guard = guard
         self.scan_id = scan_id
         self.buffer: list[str] = []
         self.started = time.monotonic()
@@ -799,6 +859,8 @@ class _ScanRun:
         self.coverage = ""  # which part of a subnet was scanned, when not all
         self._last_flush = time.monotonic()
         self._last_check = 0.0
+        # The scan starts right after the check in run_scan.
+        self._last_mark_check = time.monotonic()
 
     def failure(self) -> str:
         """The row's error message for a scan that did not complete."""
@@ -822,13 +884,27 @@ class _ScanRun:
             await _flush_stdout(self.db, self.scan_id, self.buffer)
             self._last_flush = time.monotonic()
 
-    async def _cancelled(self) -> bool:
-        if time.monotonic() - self._last_check >= _CANCEL_CHECK_SECONDS:
+    async def _marked(self, target: str) -> bool:
+        """Stop the scan when ``target`` has been marked do-not-probe."""
+        verdict = await check_probe_target(self.db, target)
+        await self.db.commit()
+        if verdict.blocked:
+            self.stopped = "do_not_probe"
+            self.detail = verdict.message(action="Port scanning")
+        return verdict.blocked
+
+    async def _interrupted(self) -> bool:
+        """True once the scan is to end early: cancelled, marked do-not-probe,
+        or stopped for a reason found earlier."""
+        if self.stopped is None and time.monotonic() - self._last_check >= _CANCEL_CHECK_SECONDS:
             self._last_check = time.monotonic()
             # No row: a second cancel deletes a cancelled scan.
             if await _scan_status(self.db, self.scan_id) in ("cancelled", None):
                 self.stopped = "cancelled"
-        return self.stopped == "cancelled"
+            elif self.guard and self._last_check - self._last_mark_check >= _MARK_CHECK_SECONDS:
+                self._last_mark_check = self._last_check
+                await self._marked(self.guard)
+        return self.stopped is not None
 
     async def nmap(
         self,
@@ -858,8 +934,8 @@ class _ScanRun:
                     self.stopped = "timeout"
                 elif deadline is not None and time.monotonic() > deadline:
                     self.stopped = "wall"
-                if self.stopped or await self._cancelled():
-                    if self.stopped != "cancelled":
+                if self.stopped or await self._interrupted():
+                    if self.stopped in ("timeout", "wall"):
                         logger.warning("nmap_scan_timeout", scan_id=str(self.scan_id))
                     await _stop_process(proc)
                     break
@@ -903,9 +979,6 @@ class _ScanRun:
         merged = pacing.MergedXml()
         budget = sweep_budget.get_budget()
         deadline = self.started + _SCAN_WALL_SECONDS
-        # A flag already there was overridden by whoever queued the scan; one
-        # set while it runs stops it (#722).
-        overridden = (await check_probe_target(self.db, argv[-1])).blocked
         in_one = False
         xml: str | None = None
         open_only = "--open" in argv
@@ -925,12 +998,10 @@ class _ScanRun:
                 answered: int | None = None
                 try:
                     targets = pacing.part_targets(net, offset, booking.count)
-                    if not overridden:
+                    if self.guard:
+                        # Each part, however recently the whole was looked at.
                         for target in targets:
-                            verdict = await check_probe_target(self.db, target)
-                            if verdict.blocked:
-                                self.stopped = "do_not_probe"
-                                self.detail = verdict.message(action="Port scanning")
+                            if await self._marked(target):
                                 answered = 0
                                 break
                         if self.stopped:
@@ -977,7 +1048,7 @@ class _ScanRun:
                 if offset
                 else "no part of the subnet was scanned in full"
             )
-        else:
+        elif merged.hosts_total():
             self.buffer.append(f"# Scanned all {total} addresses; {merged.hosts_up()} hosts up\n")
         return merged.text(shlex.join(argv), self.coverage or None)
 
@@ -988,9 +1059,9 @@ class _ScanRun:
         deadline: float,
     ) -> sweep_budget.Booking | None:
         """Wait for room for ``want`` addresses. None when the scan was
-        cancelled or ran out of time first."""
+        cancelled, marked do-not-probe or ran out of time first."""
         told = 0.0
-        while not await self._cancelled():
+        while not await self._interrupted():
             if time.monotonic() > deadline:
                 self.stopped = "wall"
                 return None
@@ -1037,6 +1108,10 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
     Returns ``"deferred"``, leaving the row queued, when a subnet scan has to
     wait for another one; the caller asks again later.
 
+    A target marked do-not-probe by the time the scan starts, or while it runs,
+    fails the scan (#6363). A scan asked for over an existing mark is not looked
+    up at either time (:func:`_override_asked`).
+
     Safe to invoke from a Celery task body via ``asyncio.run``. Owns
     its own engine + session — does not share with the calling
     request handler's session.
@@ -1073,7 +1148,9 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
             xml_path = xml_tmp.name
 
             try:
-                scan_target = await resolve_target(str(scan.target_ip))
+                scan_target = await resolve_target(
+                    str(scan.target_ip), ipv6="-6" in _validate_extra_args(scan.extra_args)
+                )
                 argv = build_argv(
                     scan_target,
                     scan.preset,
@@ -1092,7 +1169,7 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 return None
 
             if net is not None and net.num_addresses > pacing.part_size():
-                queue = sweep_queue.SweepQueue(_QUEUE_NAME, places=1)
+                queue = sweep_queue.SweepQueue(sweep_queue.SCANS, places=1)
                 if not queue.take(str(scan_id), sweep_queue.RUNNING_TTL_S):
                     if not scan.raw_stdout:
                         await _flush_stdout(db, scan_id, [_QUEUED_NOTICE])
@@ -1108,6 +1185,22 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 await db.commit()
                 return None
             scan = locked
+            # The mark may have been set since the scan was asked for, which
+            # for a subnet scan waiting its turn can be a long time ago (#6363).
+            guard = None if await _override_asked(db, scan_id) else str(scan.target_ip)
+            if guard is not None:
+                verdict = await check_probe_target(db, guard)
+                if verdict.blocked:
+                    scan.status = "failed"
+                    scan.error_message = (
+                        f"Scan not started. {verdict.message(action='Port scanning')}"
+                    )
+                    scan.finished_at = datetime.now(UTC)
+                    await db.commit()
+                    logger.warning(
+                        "nmap_scan_do_not_probe", scan_id=str(scan_id), source=verdict.source
+                    )
+                    return None
             scan.status = "running"
             scan.started_at = datetime.now(UTC)
             scan.command_line = " ".join(shlex.quote(a) for a in argv)
@@ -1121,7 +1214,7 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 argv=argv,
             )
 
-            run = _ScanRun(db, scan_id)
+            run = _ScanRun(db, scan_id, guard)
             try:
                 if net is None:
                     await run.nmap(argv, xml_path)
@@ -1168,7 +1261,13 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
             if run.stopped == "cancelled" or scan_row.status == "cancelled":
                 scan_row.status = "cancelled"
             elif run.stopped is None and run.returncode == 0:
-                scan_row.status = "completed"
+                counts = (scan_row.summary_json or {}).get("host_counts")
+                if counts and counts["total"] == 0:
+                    # nmap exits 0 when it could use none of its targets.
+                    scan_row.status = "failed"
+                    scan_row.error_message = "nmap scanned no address; the scan output says why"
+                else:
+                    scan_row.status = "completed"
             else:
                 scan_row.status = "failed"
                 scan_row.error_message = scan_row.error_message or run.failure()

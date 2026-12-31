@@ -16,6 +16,10 @@ import {
 } from "@/components/CollisionWarnings";
 import { hostnameError } from "@/lib/dnsNames";
 import {
+  takeoverWarnings,
+  TakeoverWarningBanner,
+} from "@/components/TakeoverWarnings";
+import {
   staticDuidField,
   staticIdentityMissing,
   staticMacField,
@@ -72,10 +76,17 @@ function StaticModalForm({
   const isV6 = scope.address_family === "ipv6";
   const [duid, setDuid] = useState(staticAssignment?.duid ?? "");
   const [error, setError] = useState("");
-  // #6229 — the name is taken; the next Save reserves it anyway.
-  const [warnings, setWarnings] = useState<CollisionWarning[] | null>(null);
-  // A warning belongs to the name and address it was given for.
-  useEffect(() => setWarnings(null), [hostname, ip]);
+  // What the person has to confirm: the address is the gateway's or another
+  // host's (#6488, #6489), or the name is in use (#6229). The next Save goes on
+  // anyway.
+  const [takeover, setTakeover] = useState<string[] | null>(null);
+  const [shared, setShared] = useState<CollisionWarning[] | null>(null);
+  const confirming = !!(takeover || shared);
+  // A warning belongs to the reservation it was given for.
+  useEffect(() => {
+    setTakeover(null);
+    setShared(null);
+  }, [ip, mac, duid, hostname]);
   // #6120 — what the save also changed on the reservation's address.
   const [notes, setNotes] = useState<string[]>([]);
   // Hostname is optional here — only validate (and block submit) when non-empty.
@@ -102,7 +113,7 @@ function StaticModalForm({
         client_id: clientId || null,
         ...staticDuidField({ isV6, duid }, editing),
       };
-      const force = warnings ? { force: true } : {};
+      const force = confirming ? { force: true } : {};
       if (!editing)
         return dhcpApi.createStatic(scope.id, { ...data, ...force });
       // Send only what changed (#3076): an untouched Save writes nothing to
@@ -138,9 +149,16 @@ function StaticModalForm({
       onClose();
     },
     onError: (e) => {
-      const found = parseCollisionWarnings(e);
-      setWarnings(found);
-      setError(found ? "" : errMsg(e, "Conflict or validation error"));
+      const lines = takeoverWarnings(e);
+      const names = parseCollisionWarnings(e)?.filter(
+        (w) => w.kind === "fqdn_collision",
+      );
+      const found = names?.length ? names : null;
+      setTakeover(lines);
+      setShared(found);
+      setError(
+        lines || found ? "" : errMsg(e, "Conflict or validation error"),
+      );
     },
   });
 
@@ -254,10 +272,11 @@ function StaticModalForm({
             {error}
           </FormError>
         )}
-        {warnings && <CollisionWarningBanner warnings={warnings} />}
+        {takeover && <TakeoverWarningBanner messages={takeover} />}
+        {shared && <CollisionWarningBanner warnings={shared} />}
         <Btns
           onClose={onClose}
-          label={warnings ? "Save anyway" : undefined}
+          label={confirming ? "Save anyway" : undefined}
           pending={mut.isPending}
           disabled={!!hostnameErr || staticIdentityMissing({ isV6, mac, duid })}
         />

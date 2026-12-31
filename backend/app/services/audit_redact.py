@@ -43,8 +43,11 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Callable
 from typing import Any
 
+from app.core.safe_fetch import mask_url_credentials
+from app.services.forward_secrets import url_display
 from app.services.support_bundle.scrub import looks_secret_key, redact_secrets
 
 REDACTED = "[redacted]"
@@ -120,6 +123,31 @@ def redact_audit_value(value: Any, _depth: int = 0) -> Any:
 AUDIT_CONTENT_FIELDS = ("old_value", "new_value", "error_detail")
 
 
+# Addresses that rows written before the writers masked them hold whole, by the
+# row's resource type: ``{type: {key: mask}}``. Only these: an ordinary address
+# elsewhere stays readable.
+_ROW_ADDRESS_MASKS: dict[str, dict[str, Callable[[str], str]]] = {
+    "wol_calendar": {"url": url_display},
+    "influxdb_target": {"url": mask_url_credentials},
+    "appliance": {
+        "image_url": mask_url_credentials,
+        "checksum_url": mask_url_credentials,
+        "desired_slot_image_url": mask_url_credentials,
+    },
+}
+
+
+def redact_audit_row_value(resource_type: str | None, value: Any) -> Any:
+    """:func:`redact_audit_value` for the content of one audit row, which also
+    masks the addresses its resource type is known to carry."""
+    masks = _ROW_ADDRESS_MASKS.get(resource_type or "")
+    if masks and isinstance(value, dict):
+        value = {
+            k: masks[k](v) if k in masks and isinstance(v, str) else v for k, v in value.items()
+        }
+    return redact_audit_value(value)
+
+
 def redact_audit_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """A shallow copy of a serialized audit payload with its content redacted.
 
@@ -131,7 +159,12 @@ def redact_audit_payload(payload: dict[str, Any]) -> dict[str, Any]:
     through again unchanged.
     """
     out = dict(payload)
+    # The forwarders name the type at the top; the typed-event body nests it.
+    resource = out.get("resource")
+    resource_type = out.get("resource_type") or (
+        resource.get("type") if isinstance(resource, dict) else None
+    )
     for field in AUDIT_CONTENT_FIELDS:
         if field in out and out[field] is not None:
-            out[field] = redact_audit_value(out[field])
+            out[field] = redact_audit_row_value(resource_type, out[field])
     return out

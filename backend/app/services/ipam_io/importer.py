@@ -54,12 +54,18 @@ from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.sync_notes import AddressState, address_state
 from app.services.icons import validate_icon
 from app.services.import_savepoint import entity_savepoint
+from app.services.integration_ownership import MIRROR_STATUSES
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
     boundary_address_refusal,
 )
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.name_collisions import PlannedName, planned_name_warnings
+from app.services.ipam.operator_edit import (
+    edit_snapshot,
+    freed_while_mirrored,
+    stamp_operator_edit,
+)
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -81,7 +87,7 @@ from app.services.lock_order import (
     lock_zones_for_addresses,
     require_live_target,
 )
-from app.services.tenancy import find_space_by_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -1174,10 +1180,15 @@ def _safe_canon(value: str) -> str:
 
 # Accept every status the exporter can emit so a subnet's own export
 # round-trips cleanly (#504): operator-settable + integration-owned (via
-# IP_STATUSES) plus the network/broadcast placeholders. Rows match on
-# (subnet, address), so re-importing an integration/placeholder row updates
-# the existing row rather than creating a bogus duplicate.
-_VALID_ADDRESS_STATUSES = IP_STATUSES | frozenset({"network", "broadcast"})
+# IP_STATUSES), what only a mirror writes (#6942) and the network/broadcast
+# placeholders. Rows match on (subnet, address), so re-importing an
+# integration/placeholder row updates the existing row rather than creating a
+# bogus duplicate.
+_VALID_ADDRESS_STATUSES = IP_STATUSES | MIRROR_STATUSES | frozenset({"network", "broadcast"})
+
+# Statuses the API never sets by hand (``unifi-client``, ``kubernetes-pod``):
+# the import takes them only on a row that already has them.
+_SYNC_ONLY_STATUSES = MIRROR_STATUSES - IP_STATUSES
 
 # Common MAC notations Postgres MACADDR accepts: 6 hex pairs (``:``/``-``/bare)
 # or 3 hex quads (Cisco ``aabb.ccdd.eeff``). Validate before flush so a
@@ -1231,6 +1242,51 @@ async def _load_subnet(db: AsyncSession, subnet_id: uuid.UUID) -> Subnet:
 async def _load_existing_addresses(db: AsyncSession, subnet_id: uuid.UUID) -> dict[str, IPAddress]:
     result = await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet_id))
     return {str(a.address): a for a in result.scalars().all()}
+
+
+async def _leave_out_the_syncs_values(
+    db: AsyncSession, row: IPAddress, fields: dict[str, Any]
+) -> bool:
+    """Take out of ``fields`` what an integration's sync wrote, on a reserved row.
+
+    A status only a mirror writes was exported while the sync had the row, so
+    neither it nor the text beside it is the caller's choice. Applied, the
+    status ended the reservation and the text went onto it (#6934). A host name
+    or MAC goes too when it is the one the sync had written. Answers whether
+    that kept anything from changing.
+    """
+    if not row.static_assignment_id or fields.get("status") not in MIRROR_STATUSES:
+        return False
+    from app.services.dhcp.static_ipam import takeover_record  # noqa: PLC0415
+
+    record = await takeover_record(db, row) or {}
+    leave = {"status", "description"} & fields.keys()
+    for key in ("hostname", "mac_address"):
+        value, synced = str(fields.get(key) or ""), str(record.get(key) or "")
+        if value and value.lower() == synced.lower():
+            leave.add(key)
+    left = {key: fields.pop(key) for key in leave}
+    return any(str(value or "") != str(getattr(row, key) or "") for key, value in left.items())
+
+
+def _sync_only_refusal(
+    canonical: str, fields: dict[str, Any], existing: IPAddress | None
+) -> str | None:
+    """Why this row may not take a status only an integration's sync writes.
+
+    A row that already has it round-trips unchanged; on a reserved row
+    :func:`_leave_out_the_syncs_values` drops it. Anything else would make or
+    mark a row as the sync's (#6942).
+    """
+    ip_status = fields.get("status")
+    if ip_status not in _SYNC_ONLY_STATUSES:
+        return None
+    if existing is not None and (existing.status == ip_status or existing.static_assignment_id):
+        return None
+    return (
+        f"{canonical}: status {ip_status!r} is set by the integration's sync only; "
+        "clear the status cell to import this row"
+    )
 
 
 def _row_address_fields(
@@ -1444,6 +1500,44 @@ async def _import_name_warnings(
     )
 
 
+async def _other_tenant_name(
+    db: AsyncSession,
+    subnet: Subnet,
+    fields: dict[str, Any],
+    existing_ip: IPAddress | None,
+    row_zone_id: uuid.UUID | None,
+) -> str | None:
+    """The refusal for a tenant user's row that would publish a name another
+    tenant holds, or None. The rule of ``POST /ipam/addresses``, so it is asked
+    before the row writes anything."""
+    from app.api.v1.ipam.router import _resolve_effective_zone, other_tenant_name_refusal
+    from app.services.dns.sync_check import (
+        NO_DNS_STATUSES,
+        address_own_forward_zone_id,
+        forward_zone_ids_in_order,
+    )
+
+    if session_scope(db) is None:
+        return None
+    hostname = fields.get("hostname") or (existing_ip.hostname if existing_ip else None)
+    ip_status = fields.get("status") or (existing_ip.status if existing_ip else None)
+    # An ``orphan`` row publishes nothing now but holds its name for Restore.
+    if not hostname or (ip_status in NO_DNS_STATUSES and ip_status != "orphan"):
+        return None
+    zone_id = row_zone_id
+    extras: list[str] = []
+    if existing_ip is not None:
+        # An overwrite publishes a name it is given, or one of a row that held none.
+        if "hostname" not in fields and existing_ip.status not in ("orphan", "available"):
+            return None
+        zone_id = await address_own_forward_zone_id(db, existing_ip)
+        extras = existing_ip.extra_zone_ids or []
+    zone_id = zone_id or await _resolve_effective_zone(db, subnet)
+    return await other_tenant_name_refusal(
+        db, hostname, forward_zone_ids_in_order(zone_id, extras), ip=existing_ip
+    )
+
+
 async def preview_address_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -1495,6 +1589,7 @@ async def preview_address_import(
         _linked_static_for_row,
         candidate_scopes_for_ipam_row,
     )
+    from app.services.dns.sync_check import NO_DNS_STATUSES
 
     scopes_by_family: dict[str, list] = {}
 
@@ -1552,6 +1647,14 @@ async def preview_address_import(
                 "will be created."
             )
         }
+
+    def _dns_flag(fields: dict[str, Any], existing_ip: IPAddress | None) -> dict[str, Any]:
+        """#6621 — say on the row that the commit writes it without DNS."""
+        status = fields.get("status") or (existing_ip.status if existing_ip else None)
+        hostname = fields.get("hostname") or (existing_ip.hostname if existing_ip else None)
+        if status not in NO_DNS_STATUSES or not hostname:
+            return {}
+        return {"dns_warning": f"Status {status}: written without DNS records."}
 
     zone_names = await _subnet_zone_names(db, subnet)
     preview.name_warnings = await _import_name_warnings(
@@ -1624,6 +1727,12 @@ async def preview_address_import(
 
         row_hostname = fields.get("hostname") or ""
         existing_ip = existing.get(canonical)
+        sync_only = _sync_only_refusal(canonical, fields, existing_ip)
+        if sync_only is not None and (existing_ip is None or strategy == "overwrite"):
+            preview.errors.append(
+                DiffRow(kind="address", action="error", network=canonical, reason=sync_only)
+            )
+            continue
         if existing_ip is None:
             boundary = _boundary_host_refusal(subnet, canonical, fields)
             if boundary is not None:
@@ -1631,7 +1740,9 @@ async def preview_address_import(
                     DiffRow(kind="address", action="error", network=canonical, reason=boundary)
                 )
                 continue
-            _, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            row_zone_id, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            if zone_err is None:
+                zone_err = await _other_tenant_name(db, subnet, fields, None, row_zone_id)
             if zone_err is not None:
                 preview.errors.append(
                     DiffRow(kind="address", action="error", network=canonical, reason=zone_err)
@@ -1639,6 +1750,7 @@ async def preview_address_import(
                 continue
             create_details: dict[str, Any] = {"fields": fields}
             create_details.update(await _dhcp_flag(canonical, fields, None))
+            create_details.update(_dns_flag(fields, None))
             preview.creates.append(
                 DiffRow(
                     kind="address",
@@ -1658,7 +1770,14 @@ async def preview_address_import(
         }
         diff_details = {"old": old, "new": fields}
         if strategy == "overwrite":
+            taken = await _other_tenant_name(db, subnet, fields, existing_ip, None)
+            if taken is not None:
+                preview.errors.append(
+                    DiffRow(kind="address", action="error", network=canonical, reason=taken)
+                )
+                continue
             diff_details.update(await _dhcp_flag(canonical, fields, existing_ip))
+            diff_details.update(_dns_flag(fields, existing_ip))
         if strategy == "overwrite":
             preview.updates.append(
                 DiffRow(
@@ -1703,6 +1822,16 @@ def _boundary_host_refusal(subnet: Any, canonical: str, fields: dict[str, Any]) 
     return boundary_address_refusal(subnet, canonical)
 
 
+def _audit_stored_status(entry: AuditLog, ip: Any, was: str | None) -> None:
+    """Make an import's audit row carry the status that was stored (#6696).
+
+    A refused or failed reservation settles the status after the row was built.
+    """
+    new_value = entry.new_value or {}
+    if new_value.get("status", was) != ip.status:
+        entry.new_value = {**new_value, "status": ip.status}
+
+
 def _count_dns_sync(result_obj: Any, canonical: str, ip: Any, published: bool) -> None:
     """Count a row in ``dns_synced`` only when its DNS sync published something.
 
@@ -1739,7 +1868,10 @@ async def commit_address_import(
     Matching key: ``(subnet_id, address)``. After each create/update, we
     call the IPAM router's ``_sync_dns_record`` so imported rows with a
     hostname get an A + PTR record published via the same RFC 2136 path
-    that the interactive UI uses. The import is equivalent to N calls to
+    that the interactive UI uses. A row whose status is one IPAM publishes
+    no DNS for (:data:`~app.services.dns.sync_check.NO_DNS_STATUSES`) is
+    written without records, and one the file turns into ``orphan`` or back
+    loses or regains them as Delete and Restore do (#6621). The import is equivalent to N calls to
     ``POST /ipam/addresses`` / ``PUT /ipam/addresses/{id}`` — same audit
     log, same DNS side-effects, and (since #1628) the same server-side
     DHCP reservation sync for ``static_dhcp`` rows.
@@ -1751,12 +1883,20 @@ async def commit_address_import(
     subnet-wide write).
     """
     from app.api.v1.ipam.router import (
+        _aliases_to_restore,
+        _resolve_effective_zone,
+        _restore_aliases_after_orphan,
         _sync_dns_record,
         _update_blocks_utilization,
         _update_utilization,
+        _withdraw_aliases,
     )
-    from app.services.dhcp.static_ipam import sync_static_for_ipam_row
-    from app.services.dns.sync_check import address_own_forward_zone_id
+    from app.services.dhcp.static_ipam import (
+        address_has_reservation,
+        sync_static_for_ipam_row,
+    )
+    from app.services.dns.sync_check import NO_DNS_STATUSES, address_own_forward_zone_id
+    from app.services.lock_order import lock_zones_for_sync
 
     _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
@@ -1765,6 +1905,20 @@ async def commit_address_import(
     # stream identities, so nothing is written (422, as the create path).
     assert_subnet_takes_addresses(subnet)
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
+
+    async def _restore_refused(ip_row: IPAddress, previous: dict[str, Any] | None) -> None:
+        """Give a row whose reservation was refused its earlier status and identity.
+
+        A new row becomes ``allocated``. So does one that already read
+        ``static_dhcp`` with no reservation at its address.
+        """
+        kept = previous or {"status": "allocated"}
+        for key in ("status", "mac_address", "duid"):
+            if key in kept:
+                setattr(ip_row, key, kept[key])
+        if ip_row.status == "static_dhcp" and not await address_has_reservation(db, ip_row):
+            ip_row.status = "allocated"
+        await db.flush()
 
     async def _sync_dhcp(
         ip_row: IPAddress,
@@ -1783,7 +1937,8 @@ async def commit_address_import(
         #6177 — a failed push also undoes the reservation row, and the address
         goes back to the status and identity it had (``previous``; a new row
         becomes ``allocated``). Left as ``static_dhcp`` with no reservation on
-        the server, nothing would ever correct it.
+        the server, nothing would ever correct it. #6482 — the same holds for a
+        row refused because another reservation holds its address or device.
         """
         try:
             async with entity_savepoint(db):
@@ -1793,21 +1948,41 @@ async def commit_address_import(
         except Exception as exc:  # noqa: BLE001
             # The savepoint rollback expired what the sync had changed.
             await db.refresh(ip_row)
-            kept = previous or {"status": "allocated"}
             refused = ip_row.status == "static_dhcp"
-            for key in ("status", "mac_address", "duid"):
-                if key in kept:
-                    setattr(ip_row, key, kept[key])
-            await db.flush()
+            await _restore_refused(ip_row, previous)
             stored = f"; the address is stored as {ip_row.status}" if refused else ""
             result_obj.errors.append(f"{canonical}: DHCP reservation sync failed: {exc}{stored}")
             return
         if sync.warning:
-            result_obj.dhcp_warnings.append(f"{canonical}: {sync.warning}")
+            warning = sync.warning
+            # #6482 — a row refused for a conflict has no reservation either.
+            if sync.conflict and ip_row.status == "static_dhcp":
+                await _restore_refused(ip_row, previous)
+                if ip_row.status != "static_dhcp":
+                    warning = f"{warning} The address is stored as {ip_row.status}."
+            result_obj.dhcp_warnings.append(f"{canonical}: {warning}")
         elif sync.action:
             result_obj.dhcp_synced += 1
         if sync.notice:
             result_obj.dhcp_warnings.append(f"{canonical}: {sync.notice}")
+
+    async def _follow_restored_status(ip_row: IPAddress) -> None:
+        """Take DNS out, or put it back, for a row whose status was restored."""
+        if ip_row.status == "orphan":
+            await lock_zones_for_sync(db, ip_row, subnet, action="delete")
+            await _withdraw_aliases(db, current_user, ip_row)
+            await _sync_dns_record(db, ip_row, subnet, action="delete", marking_orphan=True)
+            return
+        aliases = await _aliases_to_restore(db, ip_row, subnet, user=current_user)
+        await _sync_dns_record(
+            db,
+            ip_row,
+            subnet,
+            zone_id=await address_own_forward_zone_id(db, ip_row),
+            action="create",
+            refusal_user=current_user,
+        )
+        await _restore_aliases_after_orphan(db, current_user, ip_row, aliases)
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
@@ -1856,6 +2031,8 @@ async def commit_address_import(
     # that sync bumps a zone serial, which deadlocks against a record create
     # holding the zone.
     audit_rows: list[AuditLog] = []
+    # #6621 — named rows written that IPAM publishes no DNS for.
+    without_dns = 0
     for row in payload.addresses:
         canonical, fields, err = _row_address_fields(row)
         if err or canonical is None:
@@ -1882,6 +2059,14 @@ async def commit_address_import(
                 result_obj.skipped += 1
                 continue
             if strategy == "overwrite":
+                sync_only = _sync_only_refusal(canonical, fields, existing_ip)
+                if sync_only is not None:
+                    result_obj.errors.append(sync_only)
+                    continue
+                taken = await _other_tenant_name(db, subnet, fields, existing_ip, None)
+                if taken is not None:
+                    result_obj.errors.append(f"{canonical}: {taken}")
+                    continue
                 old_snapshot = {
                     "hostname": existing_ip.hostname,
                     "status": existing_ip.status,
@@ -1894,6 +2079,13 @@ async def commit_address_import(
                 }
                 had_hostname = bool(existing_ip.hostname)
                 was = address_state(existing_ip)
+                if await _leave_out_the_syncs_values(db, existing_ip, fields):
+                    result_obj.dhcp_warnings.append(
+                        f"{canonical}: this address has a DHCP reservation. What the file has "
+                        "from the integration's sync (its status, description and the like) "
+                        "was not applied."
+                    )
+                before_edit = edit_snapshot(existing_ip)
                 for k, v in fields.items():
                     if k == "custom_fields":
                         merged = dict(existing_ip.custom_fields or {})
@@ -1905,6 +2097,7 @@ async def commit_address_import(
                         existing_ip.tags = merged_tags
                     else:
                         setattr(existing_ip, k, v)
+                stamp_operator_edit(existing_ip, before_edit)  # #6870
                 audit_rows.append(
                     AuditLog(
                         user_id=current_user.id,
@@ -1915,12 +2108,47 @@ async def commit_address_import(
                         resource_id=str(existing_ip.id),
                         resource_display=f"{canonical} ({existing_ip.hostname or ''})",
                         old_value=old_snapshot,
-                        new_value={**fields, "import": True},
+                        new_value={
+                            **fields,
+                            **freed_while_mirrored(existing_ip, str(old_snapshot["status"])),
+                            "import": True,
+                        },
                         result="success",
                     )
                 )
                 await db.flush()
-                if existing_ip.hostname and not had_hostname:
+                was_orphan = old_snapshot["status"] == "orphan"
+                aliases_back: list[Any] = []
+                if was_orphan and existing_ip.status not in NO_DNS_STATUSES:
+                    try:
+                        aliases_back = await _aliases_to_restore(
+                            db, existing_ip, subnet, user=current_user
+                        )
+                    except HTTPException as exc:
+                        result_obj.errors.append(f"{canonical}: aliases not restored: {exc.detail}")
+                if aliases_back:
+                    # The host's zones and the aliases' together, in id order.
+                    await lock_zones_for_sync(
+                        db,
+                        existing_ip,
+                        subnet,
+                        zone_id=await address_own_forward_zone_id(db, existing_ip),
+                    )
+                if existing_ip.status in NO_DNS_STATUSES:
+                    without_dns += bool(existing_ip.hostname)
+                    if existing_ip.status == "orphan" and not was_orphan:
+                        # As Delete does: aliases withdrawn for Restore, then
+                        # the host record and PTR.
+                        try:
+                            # Every zone of the address in id order first (#3503).
+                            await lock_zones_for_sync(db, existing_ip, subnet, action="delete")
+                            await _withdraw_aliases(db, current_user, existing_ip)
+                            await _sync_dns_record(
+                                db, existing_ip, subnet, action="delete", marking_orphan=True
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
+                elif existing_ip.hostname and not had_hostname:
                     # Hostname was just assigned — publish new DNS record.
                     try:
                         _count_dns_sync(
@@ -1938,7 +2166,18 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-                elif had_hostname and "hostname" in fields:
+                elif had_hostname and (
+                    "hostname" in fields
+                    # Back from orphan: only into a remembered zone, as Restore.
+                    # The gateway placeholder has a PTR and no forward zone.
+                    or (
+                        was_orphan
+                        and (
+                            existing_ip.forward_zone_id is not None
+                            or existing_ip.hostname == "gateway"
+                        )
+                    )
+                ):
                     # Hostname changed — republish (sync handles update via re-create).
                     try:
                         _count_dns_sync(
@@ -1956,7 +2195,18 @@ async def commit_address_import(
                         )
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
+                if aliases_back:
+                    await _restore_aliases_after_orphan(db, current_user, existing_ip, aliases_back)
+                published_as = existing_ip.status
                 await _sync_dhcp(existing_ip, canonical, old_snapshot, was)
+                _audit_stored_status(audit_rows[-1], existing_ip, old_snapshot["status"])
+                if (existing_ip.status == "orphan") != (published_as == "orphan"):
+                    # A failed push put the old status back (#6177) after DNS
+                    # was written for the new one.
+                    try:
+                        await _follow_restored_status(existing_ip)
+                    except Exception as exc:  # noqa: BLE001
+                        result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
                 result_obj.updated += 1
                 continue
             # strategy == "fail" already raised above; unreachable.
@@ -1966,11 +2216,17 @@ async def commit_address_import(
             )
 
         # New row
+        sync_only = _sync_only_refusal(canonical, fields, None)
+        if sync_only is not None:
+            result_obj.errors.append(sync_only)
+            continue
         boundary = _boundary_host_refusal(subnet, canonical, fields)
         if boundary is not None:
             result_obj.errors.append(boundary)
             continue
         row_zone_id, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+        if zone_err is None:
+            zone_err = await _other_tenant_name(db, subnet, fields, None, row_zone_id)
         if zone_err is not None:
             result_obj.errors.append(f"{canonical}: {zone_err}")
             continue
@@ -2003,7 +2259,13 @@ async def commit_address_import(
                 result="success",
             )
         )
-        if new_ip.hostname:
+        if new_ip.hostname and ip_status in NO_DNS_STATUSES:
+            without_dns += 1
+            if ip_status == "orphan":
+                # A deleted address keeps the zone it was in, so that
+                # Restore publishes it there.
+                new_ip.forward_zone_id = row_zone_id or await _resolve_effective_zone(db, subnet)
+        elif new_ip.hostname:
             try:
                 _count_dns_sync(
                     result_obj,
@@ -2022,7 +2284,9 @@ async def commit_address_import(
                 # Don't fail the whole import — user can re-run DNS Sync after.
                 result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
         if ip_status == "static_dhcp" and (new_ip.mac_address or new_ip.duid):
+            entry = audit_rows[-1]
             await _sync_dhcp(new_ip, canonical)
+            _audit_stored_status(entry, new_ip, ip_status)
         result_obj.created += 1
 
     # #7: surface a permission-blocked batch distinctly. ``skipped_no_perm``
@@ -2035,6 +2299,12 @@ async def commit_address_import(
         result_obj.errors.append(
             f"Permission denied: {result_obj.skipped_no_perm} row(s) fall outside "
             "the subnet or any address set you can write — nothing was imported."
+        )
+
+    if without_dns:
+        result_obj.errors.append(
+            f"{without_dns} address(es) written without DNS records: IPAM publishes "
+            "none for a deleted (orphan), network or broadcast address."
         )
 
     # Recount from the rows with the product's own rule (#2411), then roll the
