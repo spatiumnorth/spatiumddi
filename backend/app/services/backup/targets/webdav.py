@@ -117,8 +117,20 @@ async def _check_redirect(response: httpx.Response) -> None:
     name, which is what a moved collection and a server that sends http on to
     https look like. A read may be served from elsewhere, as some servers do;
     :meth:`WebDAVDestination.download` looks at what came.
+
+    httpx sends the password along from port 80 to 443 of one host and
+    nowhere else. A 401 without it is no word on the password, so it says
+    which address to type.
     """
     request = response.request
+    if response.status_code == 401 and "authorization" not in request.headers:
+        where = safe_url(str(request.url))
+        where = where.rstrip("/") if request.method == "PROPFIND" else where.rpartition("/")[0]
+        raise BackupDestinationError(
+            f"WebDAV {request.method} was sent on to {where}, which wants the user name and "
+            "password (401), and they are not sent along to another port or server. If the "
+            "collection is there, put that address into Collection URL."
+        )
     if not response.has_redirect_location or request.method in ("GET", "HEAD"):
         return
     old, new = request.url, request.url.join(response.headers["location"])

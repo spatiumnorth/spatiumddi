@@ -12,7 +12,7 @@ import datetime as dt
 import ipaddress
 import ssl
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -70,7 +70,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(redirect[0], Location=redirect[1])
         if path == "/sign-in":  # answers 200 to anything, as many do
             return self._send(200, PAGE, **{"Content-Type": "text/html"})
-        if dav.wants_auth and not (self.headers.get("Authorization") or "").startswith("Basic "):
+        if dav.knows_nobody or (
+            dav.wants_auth and not (self.headers.get("Authorization") or "").startswith("Basic ")
+        ):
             return self._send(401)
         name = path.removeprefix("/dav/")
         if self.command == "PROPFIND":
@@ -108,7 +110,7 @@ class _Dav(ThreadingHTTPServer):
         self.files = {OLD: ARCHIVE}
         self.heard: list[str] = []
         self.redirect: Redirect = lambda _method, _path: None
-        self.wants_auth = True
+        self.wants_auth, self.knows_nobody = True, False
         super().__init__(("127.0.0.1", 0), _Handler)
         if tls is not None:
             self.socket = tls.wrap_socket(self.socket, server_side=True)
@@ -318,6 +320,57 @@ async def test_a_server_that_sends_http_on_to_https(dav: _Dav, secure: _Dav, sta
     dav.redirect = _to(status, secure.url + "/dav/")
     await _everything_works(_config(dav), secure)
     assert dav.files == {OLD: ARCHIVE}
+
+
+OPERATIONS: dict[str, Callable[[dict[str, Any]], Awaitable[Any]]] = {
+    "PUT": lambda config: driver.write(config=config, filename=NEW, archive_bytes=ARCHIVE),
+    "PROPFIND": lambda config: driver.list_archives(config=config),
+    "GET": lambda config: driver.download(config=config, filename=OLD),
+    "DELETE": lambda config: driver.delete(config=config, filename=OLD),
+}
+
+
+@pytest.mark.parametrize("method", [*OPERATIONS, "test"])
+async def test_a_password_that_is_not_sent_along_names_the_address_to_type(
+    dav: _Dav, secure: _Dav, method: str
+) -> None:
+    """It goes along from port 80 to 443, not from 8080 to 8443. The 401 of the
+    new address then says nothing about the password that was typed."""
+    secure.wants_auth = True
+    dav.redirect = _to(308, secure.url + "/dav/")
+    if method == "test":
+        answer = await driver.test_connection(config=_config(dav))
+        assert answer["ok"] is False
+        said, method = answer["error"], "PUT"
+    else:
+        with pytest.raises(BackupDestinationError) as refused:
+            await OPERATIONS[method](_config(dav))
+        said = str(refused.value)
+    assert said.startswith(f"WebDAV {method} was sent on to {secure.url}/dav, which wants the ")
+    assert "not sent along to another port or server" in said
+    assert "put that address into Collection URL" in said
+    assert secure.files == {OLD: ARCHIVE}
+    assert (await driver.test_connection(config=_config(secure)))["ok"]  # typed as told
+
+
+async def test_the_address_of_a_list_is_the_collection_itself(dav: _Dav, secure: _Dav) -> None:
+    """Sent on without the slash at its end."""
+    secure.wants_auth = True
+    dav.redirect = lambda _method, _path: (308, secure.url + "/dav")
+    with pytest.raises(BackupDestinationError) as refused:
+        await driver.list_archives(config=_config(dav))
+    assert f"was sent on to {secure.url}/dav, which wants the" in str(refused.value)
+
+
+@pytest.mark.parametrize("collection", ["/dav", "/moved"])
+async def test_a_wrong_password_is_still_told_as_one(dav: _Dav, collection: str) -> None:
+    """Also behind a redirect that takes the password along."""
+    dav.knows_nobody = True
+    dav.redirect = _to(308, "/dav/", old="/moved/")
+    answer = await driver.test_connection(config=_config(dav, collection))
+    assert answer["error"].startswith("auth failed (401). On Nextcloud, generate an")
+    with pytest.raises(BackupDestinationError, match="WebDAV PUT returned 401"):
+        await OPERATIONS["PUT"](_config(dav, collection))
 
 
 @pytest.mark.parametrize("status", [302, 307])
