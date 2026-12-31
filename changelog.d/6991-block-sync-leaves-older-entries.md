@@ -6,4 +6,10 @@
   block was lifted or had run out, the entry of the firewall's administrator was
   gone. Now SpatiumDDI only takes out what it has put in. The Lift dialog says
   where an address stays blocked for that reason. A block from before this
-  upgrade cannot tell and is lifted as before.
+  upgrade cannot tell and is lifted as before. While an OPNsense firewall has no
+  alias of the name that is set, the target says so, and nothing changes until
+  the name is right.
+- An address that is blocked while the upgrade runs can count as one that was
+  there before, when an old worker has put it on the firewall in these minutes
+  (#6991). Then the Lift dialog says that it stays, and the firewall's
+  administrator has to take it out.

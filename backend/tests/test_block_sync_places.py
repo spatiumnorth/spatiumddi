@@ -37,6 +37,7 @@ from app.models.opnsense import OPNsenseRouter
 from app.models.panos import PANOSFirewall
 from app.models.unifi import UnifiController
 from app.services import feature_modules
+from app.services.ai.tools.block_sync import FindNetworkBlocksArgs, find_network_blocks
 from app.services.block_sync import reconcile
 from app.services.meraki.client import MerakiClientError
 from app.services.opnsense.client import OPNsenseClientError
@@ -85,17 +86,22 @@ class _OPNsense(_Device):
     def __init__(self) -> None:
         super().__init__()
         self.asked: list[str] = []
+        self.off: set[str] = set()  # aliases that are switched off: they list as empty
 
     def rename(self, old: str, new: str) -> None:
         """On the firewall. What the alias holds goes along, and the old name is gone."""
         self.held[new] = self.held.pop(old)
         self.gone.add(old)
+        self.gone.discard(new)
 
     async def alias_exists(self, alias: str) -> bool:
+        return await self.alias_content(alias) is not None
+
+    async def alias_content(self, alias: str) -> set[str] | None:
         self.asked.append(alias)
         if f"find {alias}" in self.refuses:
             raise OPNsenseClientError(self.refuses[f"find {alias}"], status_code=500)
-        return alias not in self.gone
+        return None if alias in self.gone else set(self.held[alias])
 
     async def alias_list_addresses(self, alias: str) -> list[str]:
         if alias in self.gone:
@@ -104,9 +110,11 @@ class _OPNsense(_Device):
             return []  # what a firewall answers for a name that it does not have
         if f"list {alias}" in self.refuses:
             raise OPNsenseClientError(self.refuses[f"list {alias}"], status_code=500)
-        return sorted(self.held[alias])
+        return [] if alias in self.off else sorted(self.held[alias])
 
     async def alias_add_address(self, alias: str, address: str) -> None:
+        if alias in self.gone:
+            raise self.error(f"nonexistent alias {alias}")
         self._write("put", alias, address)
 
     async def alias_delete_address(self, alias: str, address: str) -> None:
@@ -359,12 +367,15 @@ async def test_it_is_in_the_new_place_before_it_leaves_the_old_one(target: _Targ
     """A device in quarantine is never let through while a name is corrected."""
     await target.block()
     target.device.did.clear()
+    if target.kind == "opnsense":
+        target.device.asked.clear()
     await target.arm("blocked")
     await target.work()
     assert [d for d in target.device.did if d != "reload"] == ["put blocked", "take trial"]
     if target.kind == "opnsense":  # an alias counts once it is loaded
         assert target.device.did[-1] == "reload"
-        assert target.device.asked == []  # no question more than before
+        # Whether the new alias is there, as it lists as empty: once in each turn.
+        assert target.device.asked == ["blocked", "blocked"]
 
 
 @ONE_PLACE
@@ -551,6 +562,7 @@ async def test_an_alias_that_was_renamed_takes_our_addresses_along(
 ) -> None:
     """It gets another name on the firewall, and then here."""
     blocks = {ip: await target.block(ip) for ip in (IP, "192.0.2.69")}
+    target.device.asked.clear()
     target.device.rename("trial", "blocked")
     if then == "disarmed":
         await target.disarm("blocked")
@@ -596,6 +608,146 @@ async def test_a_leftover_is_lifted_after_the_next_alias_was_renamed(target: _Ta
     target.device.refuses.clear()
     await target.lift(block)
     assert target.device.where(IP) == []
+
+
+# ── A name that the firewall does not have, an alias that lists as empty (#6991) ──
+
+
+@OPNSENSE
+@pytest.mark.parametrize("how", ["mistyped", "renamed here first", "renamed there first"])
+async def test_a_name_that_the_firewall_does_not_have_changes_no_row(
+    target: _Target, how: str
+) -> None:
+    """It lists as empty. The sweep comes by before the name is right on both sides."""
+    target.device.held["trial"].add(IP)
+    theirs, ours = await target.block(), await target.block("192.0.2.69")
+    if how == "renamed there first":
+        target.device.rename("trial", "blocked")
+        wrong, right = "trial", "blocked"
+    else:
+        wrong, right = "blocked", "trial"
+        target.device.gone.add(wrong)
+        await target.arm(wrong)
+    await target.settle()
+    assert (await target.row()).last_block_sync_error == f"the firewall has no alias {wrong}"
+    for block, older in ((theirs, True), (ours, False)):
+        assert await target.says(block) == [("pushed", None)]
+        assert [p["there_before"] for p in await target.pushes(block)] == [older]
+
+    if how == "renamed here first":
+        target.device.rename("trial", "blocked")
+        right = "blocked"
+    else:
+        await target.arm(right)
+    await target.settle()
+    assert (await target.row()).last_block_sync_error is None
+    assert target.device.held[right] == {IP, "192.0.2.69"}
+    for block, older in ((theirs, True), (ours, False)):
+        assert await target.says(block) == [("pushed", None)]
+        assert [p["there_before"] for p in await target.pushes(block)] == [older]
+        await target.lift(block)
+    assert target.device.held[right] == {IP}
+
+
+@OPNSENSE
+async def test_a_block_that_is_made_under_a_wrong_name_leaves_an_older_entry(
+    target: _Target,
+) -> None:
+    target.device.held["trial"].add(IP)
+    target.device.gone.add("trail")
+    await target.arm("trail")
+    block = await target.block()
+    assert await target.says(block) == []
+    assert (await target.row()).last_block_sync_error == "the firewall has no alias trail"
+    path = f"/targets/opnsense/{target.id}/reconcile?preview=true"
+    diff = await target._call("POST", path)
+    assert diff["error"] == "cannot read alias: the firewall has no alias trail"
+
+    await target.arm("trial")
+    await target.settle()
+    assert await target.says(block) == [("pushed", None)]
+    await target.lift(block)
+    assert target.device.where(IP) == ["trial"]
+
+
+@OPNSENSE
+async def test_a_row_without_a_place_gets_none_from_a_wrong_name(target: _Target) -> None:
+    """A worker of the version before has pushed it."""
+    block = await target.block()
+    await target.write_rows(places=None)
+    target.device.gone.add("trail")
+    await target.arm("trail")
+    await target.settle()
+    places = await target.db.scalars(select(NetworkBlockPush.places))
+    assert places.all() == [None]
+    await target.arm("trial")
+    await target.lift(block)
+    assert target.device.where(IP) == []
+
+
+@OPNSENSE
+async def test_a_block_that_ends_while_its_alias_is_renamed_is_lifted_after_it(
+    target: _Target,
+) -> None:
+    """The alias has its new name on the firewall, and not yet here."""
+    block = await target.block()
+    target.device.rename("trial", "blocked")
+    await target.lift(block)
+    assert target.device.where(IP) == ["blocked"]
+    assert await target.says(block) == [("pushed", None)]
+    await target.arm("blocked")
+    await target.settle()
+    assert target.device.where(IP) == []
+    assert await target.says(block) == []
+
+
+@OPNSENSE
+async def test_a_disarm_names_an_alias_that_the_firewall_does_not_have(target: _Target) -> None:
+    """Deleted there, or renamed: it cannot tell, and no pass comes after a disarm."""
+    block = await target.block()
+    target.device.rename("trial", "blocked")
+    await target.disarm()
+    await target.work()
+    assert await target.says(block) == []
+    said = (await target.row()).last_block_sync_error
+    assert said.startswith("the firewall has no alias trial")
+
+
+@OPNSENSE
+@pytest.mark.parametrize("by", ["lift", "disarm", "another name"])
+async def test_an_address_is_taken_out_of_an_alias_that_lists_as_empty(
+    target: _Target, by: str
+) -> None:
+    """It is switched off, or the firewall could not read it. The address is still in it."""
+    block = await target.block()
+    target.device.off.add("trial")
+    if by == "lift":
+        await target.lift(block)
+    elif by == "disarm":
+        await target.disarm()
+        await target.work()
+    else:
+        await target.arm("blocked")
+        await target.settle()
+    target.device.off.clear()
+    assert target.device.where(IP) == (["blocked"] if by == "another name" else [])
+    assert await target.says(block) == ([("pushed", None)] if by == "another name" else [])
+
+
+@OPNSENSE
+async def test_an_older_entry_stays_when_its_alias_was_switched_off_at_the_block(
+    target: _Target,
+) -> None:
+    target.device.held["trial"].add(IP)
+    target.device.off.add("trial")
+    theirs, ours = await target.block(), await target.block("192.0.2.69")
+    target.device.off.clear()
+    await target.settle()
+    for block, older in ((theirs, True), (ours, False)):
+        assert await target.says(block) == [("pushed", None)]
+        assert [p["there_before"] for p in await target.pushes(block)] == [older]
+        await target.lift(block)
+    assert target.device.held["trial"] == {IP}
 
 
 @pytest.mark.parametrize("target", ["opnsense", "paloalto"], indirect=True)
@@ -791,6 +943,17 @@ async def test_an_entry_that_was_there_before_the_block_stays(target: _Target, b
     assert target.device.where(OTHER) == []
     for block in (theirs, ours):
         assert await target.says(block) == []
+
+
+@LISTS
+async def test_the_copilot_says_too_that_an_entry_was_there_before(target: _Target) -> None:
+    target.device.held["trial"].add(IP)
+    for value in (IP, OTHER):
+        await target.block(value)
+    target.db.expire_all()
+    answer = await find_network_blocks(target.db, User(), FindNetworkBlocksArgs())
+    said = {b["value"]: [p["there_before"] for p in b["pushes"]] for b in answer["network_blocks"]}
+    assert said == {IP: [True], OTHER: [False]}
 
 
 @LISTS

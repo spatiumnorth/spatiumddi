@@ -156,6 +156,9 @@ class _FakeOPNClient:
     async def alias_list_addresses(self, alias: str) -> list[str]:
         return list(self.members)
 
+    async def alias_content(self, alias: str) -> set[str]:
+        return set(self.members)
+
     async def alias_add_address(self, alias: str, address: str) -> None:
         self.added.append(address)
         self.members.append(address)

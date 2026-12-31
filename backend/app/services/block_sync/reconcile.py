@@ -249,8 +249,8 @@ async def _begin_pass(db: AsyncSession, target: _Target, wait: float | None = No
 async def _load_pushes(
     db: AsyncSession, target_kind: str, target_id: uuid.UUID, here: str | None = None
 ) -> dict[uuid.UUID, NetworkBlockPush]:
-    """Existing push rows for this target, keyed by ``block_id``. A pass gives ``here``,
-    the place that is set now: it goes on the rows of a worker of the version before."""
+    """Existing push rows for this target, keyed by ``block_id``. ``here``: see
+    ``_set_here``."""
     rows = (
         (
             await db.execute(
@@ -265,10 +265,17 @@ async def _load_pushes(
         .scalars()
         .all()
     )
-    for r in rows:
-        if here is not None and r.places is None and r.last_pushed_at is not None:
-            r.places = [here]
-    return {r.block_id: r for r in rows}
+    pushes = {r.block_id: r for r in rows}
+    if here is not None:
+        _set_here(pushes, here)
+    return pushes
+
+
+def _set_here(pushes: dict[uuid.UUID, NetworkBlockPush], here: str) -> None:
+    """The place that is set now goes on the rows of a worker of the version before."""
+    for push in pushes.values():
+        if push.places is None and push.last_pushed_at is not None:
+            push.places = [here]
 
 
 # ── Where a value is on the device (#6990) ───────────────────────────
@@ -287,7 +294,7 @@ async def _note_first(
     active: Iterable[NetworkBlock],
     pushes: dict[uuid.UUID, NetworkBlockPush],
     here: str,
-    on_device: set[str],
+    held: set[str],
 ) -> bool:
     """Write down what this pass will put on the device, before it does (#6991).
 
@@ -305,7 +312,7 @@ async def _note_first(
             db.add(push)
             noted = True
         places = _places(push, here)
-        if b.value not in on_device and here not in places:
+        if b.value not in held and here not in places:
             places = [*places, here]
         if places != push.places:
             push.places = places
@@ -410,25 +417,41 @@ def _opnsense_client(router: OPNsenseRouter) -> OPNsenseClient:
     )
 
 
-async def _opnsense_members(client: OPNsenseClient, alias: str) -> set[str]:
-    """What an alias holds. One that was deleted on the firewall holds nothing."""
+async def _opnsense_read(client: OPNsenseClient, alias: str) -> tuple[set[str], set[str]]:
+    """What the alias that is set lists, and what it holds.
+
+    An empty list says little: the alias can be switched off, and a name that the firewall
+    does not have lists as empty too. Then the name is wrong, or the alias was renamed on
+    one side so far, and nothing on record counts for it (#6991)."""
+    listed = set(await client.alias_list_addresses(alias))
+    held = listed or await client.alias_content(alias)
+    if held is None:
+        raise OPNsenseClientError(f"the firewall has no alias {alias}")
+    return listed, held
+
+
+async def _opnsense_members(client: OPNsenseClient, alias: str) -> set[str] | None:
+    """What an alias lists. None when the firewall does not have it any more."""
     try:
-        return set(await client.alias_list_addresses(alias))
+        listed = set(await client.alias_list_addresses(alias))
     except OPNsenseClientError as exc:
         if exc.status_code == 404:
-            return set()
+            return None
         raise
+    return listed if listed or await client.alias_exists(alias) else None
 
 
 def _opnsense_take(
-    client: OPNsenseClient, here: str, members: dict[str, set[str]], taken: list[str]
+    client: OPNsenseClient, here: str, members: dict[str, set[str] | None], taken: list[str]
 ) -> _Take:
-    """``members``: what each alias holds, read once."""
+    """``members``: what each alias lists, read once."""
 
     async def take(alias: str, address: str) -> None:
         if alias not in members:
             members[alias] = await _opnsense_members(client, alias)
-        if address in members[alias]:
+        listed = members[alias]
+        # An address of ours can be in an alias that lists as empty, see ``_opnsense_read``.
+        if listed is not None and (address in listed or not listed):
             await client.alias_delete_address(alias, address)
             taken.append(_named(address, alias, here))
 
@@ -438,7 +461,7 @@ def _opnsense_take(
 async def _opnsense_renamed(
     client: OPNsenseClient,
     here: str,
-    on_device: set[str],
+    held: set[str],
     pushes: dict[uuid.UUID, NetworkBlockPush],
     blocks: dict[uuid.UUID, NetworkBlock],
 ) -> None:
@@ -446,7 +469,7 @@ async def _opnsense_renamed(
     that an address was put in is gone, and ``here`` has the address, it is the one we put."""
     there: dict[str, bool] = {}
     for bid, push in pushes.items():
-        if bid not in blocks or blocks[bid].value not in on_device:
+        if bid not in blocks or blocks[bid].value not in held:
             continue
         before = _elsewhere(push, here)
         for alias in before:
@@ -491,7 +514,7 @@ async def preview_opnsense(
     if read_device:
         try:
             async with _opnsense_client(router) as client:
-                on_device = set(await client.alias_list_addresses(router.block_alias_name.strip()))
+                on_device, _held = await _opnsense_read(client, router.block_alias_name.strip())
         except OPNsenseClientError as exc:
             diff.error = f"cannot read alias: {exc}"
             return diff
@@ -529,7 +552,7 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
     blocks = await _load_blocks(db, "ip")
     block_by_id = {b.id: b for b in blocks}
     active_blocks = [b for b in blocks if block_is_active(b, now)]
-    pushes = await _load_pushes(db, "opnsense", router.id, alias)
+    pushes = await _load_pushes(db, "opnsense", router.id)
 
     added_vals: list[str] = []
     removed_vals: list[str] = []
@@ -540,11 +563,10 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
     to_confirm: list[tuple[NetworkBlock, NetworkBlockPush | None, str | None]] = []
     try:
         async with _opnsense_client(router) as client:
-            on_device = set(await client.alias_list_addresses(alias))
-            await _opnsense_renamed(client, alias, on_device, pushes, block_by_id)
-            if await _note_first(
-                db, "opnsense", router.id, active_blocks, pushes, alias, on_device
-            ):
+            on_device, held = await _opnsense_read(client, alias)
+            _set_here(pushes, alias)
+            await _opnsense_renamed(client, alias, held, pushes, block_by_id)
+            if await _note_first(db, "opnsense", router.id, active_blocks, pushes, alias, held):
                 return await reconcile_opnsense(db, router)  # from the start, in a new turn
             take = _opnsense_take(client, alias, {alias: on_device}, removed_vals)
 
@@ -555,7 +577,8 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
             for b in active_blocks:
                 push = pushes.get(b.id)
                 confirmed = push is not None and push.push_status == "pushed"
-                on_dev = b.value in on_device
+                theirs = push is not None and push.places == []
+                on_dev = b.value in (held if theirs else on_device)
                 if confirmed and on_dev and not _elsewhere(push, alias):
                     continue  # already converged
                 try:
@@ -1312,6 +1335,7 @@ async def lift_all_for_target(
     block_by_id = {b.id: b for b in (await db.execute(select(NetworkBlock))).scalars().all()}
     rows = [(push, block_by_id.get(bid)) for bid, push in pushes.items()]
     removed_vals: list[str] = []
+    left: str | None = None
     try:
         if target_kind == "opnsense":
             router = target
@@ -1320,11 +1344,20 @@ async def lift_all_for_target(
                 return summary  # no creds to work with; leave rows as-is
             alias = router.block_alias_name.strip()
             async with _opnsense_client(router) as client:
-                members = {alias: await _opnsense_members(client, alias)} if alias else {}
-                on_device = members.get(alias, set())
-                await _opnsense_renamed(client, alias, on_device, pushes, block_by_id)
-                take = _opnsense_take(client, alias, members, removed_vals)
+                lists: dict[str, set[str] | None] = {}
+                if alias:
+                    lists[alias] = await _opnsense_members(client, alias)
+                held = lists.get(alias) or set()
+                await _opnsense_renamed(client, alias, held, pushes, block_by_id)
+                put_in = {place for push in pushes.values() for place in _places(push, alias)}
+                take = _opnsense_take(client, alias, lists, removed_vals)
                 await _lift(db, summary, rows, alias, take, _ALIAS)
+                gone = sorted(name for name in put_in & lists.keys() if lists[name] is None)
+                if gone:
+                    left = (
+                        f"the firewall has no alias {', '.join(gone)}: if it was renamed there, "
+                        "the addresses that were blocked are still in it"
+                    )
                 if removed_vals:
                     await client.alias_reconfigure()
         elif target_kind == "unifi":
@@ -1370,7 +1403,7 @@ async def lift_all_for_target(
         target.last_block_sync_error = f"disarm-lift failed: {exc}"
         return summary
 
-    target.last_block_sync_error = None
+    target.last_block_sync_error = left
     if summary.errors:
         summary.ok = False
         summary.error = f"{summary.errors} block(s) could not be lifted"

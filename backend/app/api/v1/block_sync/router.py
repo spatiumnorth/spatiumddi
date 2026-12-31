@@ -261,7 +261,7 @@ def _block_out(block: NetworkBlock, pushes: list[NetworkBlockPush]) -> BlockOut:
                 push_status=p.push_status,
                 last_pushed_at=p.last_pushed_at,
                 last_error=p.last_error,
-                there_before=p.push_status == "pushed" and p.places == [],
+                there_before=p.there_before,
             )
             for p in pushes
         ],

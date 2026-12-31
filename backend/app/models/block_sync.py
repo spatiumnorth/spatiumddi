@@ -162,6 +162,11 @@ class NetworkBlockPush(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # (#6991, OPNsense and PAN-OS).
     places: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
 
+    @property
+    def there_before(self) -> bool:
+        """The value was on the device before the block, so a lift leaves it."""
+        return self.push_status == "pushed" and self.places == []
+
 
 __all__ = [
     "BLOCK_KINDS",
