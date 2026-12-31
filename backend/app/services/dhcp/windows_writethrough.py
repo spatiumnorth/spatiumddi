@@ -1121,6 +1121,7 @@ async def push_static_change(
     action: str,
     prev_mac: str | None = None,
     prev_ip: str | None = None,
+    hostname_changed: bool = True,
 ) -> None:
     """Push a static assignment change to the Windows members that hold the scope.
 
@@ -1129,6 +1130,10 @@ async def push_static_change(
     -IPAddress`` cannot relocate a reservation's IP, so an IP change must
     be a remove-then-add — otherwise the DB advances while Windows keeps
     the old IP (silent drift).
+
+    #6168: an update with ``hostname_changed=False`` leaves the name Windows
+    holds alone. The stored host name is a cleaned form, so writing it back on
+    a tags or description edit renamed ``réception``.
     """
     scope = await db.get(DHCPScope, static.scope_id)
     if scope is None:
@@ -1187,6 +1192,9 @@ async def push_static_change(
 
     async def _write(server: DHCPServer) -> bool | None:
         driver = get_driver(server.driver)
+        hostname = static.hostname or ""
+        description = static.description or ""
+        keep_name = action == "update" and not hostname_changed
         if action == "update":
             # Compare canonicalised forms so a cosmetic MAC reformat
             # (case / ':' vs '-') doesn't trigger a needless
@@ -1197,6 +1205,18 @@ async def push_static_change(
             ip_changed = prev_ip is not None and _norm_ip(prev_ip) != _norm_ip(
                 str(static.ip_address)
             )
+            if (mac_changed or ip_changed) and (keep_name or "\ufffd" in description):
+                # The remove below loses Windows' own text: read it first.
+                held = await driver.read_reservations(  # type: ignore[attr-defined]
+                    server,
+                    scope_id=scope_id,
+                    mac_addresses=[prev_mac if mac_changed else str(static.mac_address)],
+                )
+                for row in held.get("rows", [])[:1]:
+                    if keep_name:
+                        hostname, keep_name = str(row.get("name") or ""), False
+                    if "\ufffd" in description:
+                        description = str(row.get("description") or "")
             if mac_changed:
                 # Old MAC's reservation must go; the new MAC gets a
                 # fresh add below.
@@ -1215,8 +1235,9 @@ async def push_static_change(
             scope_id=scope_id,
             ip_address=str(static.ip_address),
             mac_address=str(static.mac_address),
-            hostname=static.hostname or "",
-            description=static.description or "",
+            hostname=hostname,
+            description=description,
+            **({"keep_name": True} if keep_name else {}),
         )
         return applied
 
