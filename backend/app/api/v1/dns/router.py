@@ -14038,10 +14038,12 @@ def _withhold_signed_zone_ttl_updates(zone: DNSZone, diff: ZoneDiff) -> None:
     diff.to_update = keep
 
 
-def _skipped_type_notes(parsed: ParsedZone) -> list[str]:
+def _skipped_notes(parsed: ParsedZone, zone_name: str) -> list[str]:
     """One line per record type the file carries that SpatiumDDI does not
-    store (#2914), so the preview and the result name what is not imported."""
-    return [
+    store (#2914), and one for the records outside the zone (#7404), so the
+    preview and the result name what is not imported."""
+    outside = parsed.outside_note(zone_name)
+    return ([outside] if outside else []) + [
         f"{rtype}: {n} record(s) skipped - SpatiumDDI does not store {rtype} records"
         for rtype, n in sorted(parsed.skipped_types.items())
     ]
@@ -14126,7 +14128,7 @@ async def import_zone_preview(
 
     existing = await _load_zone_records(zone_id, db)
     diff = await _diff_zone_file(db, zone, body, parsed.records, existing)
-    diff.skipped = _cap_skipped(_skipped_type_notes(parsed) + diff.skipped)
+    diff.skipped = _cap_skipped(_skipped_notes(parsed, zone.name) + diff.skipped)
 
     return ImportPreviewResponse(
         zone_id=zone.id,
@@ -14193,7 +14195,7 @@ async def import_zone_commit(
 
     existing = await _load_zone_records(zone_id, db)
     diff = await _diff_zone_file(db, zone, body, parsed.records, existing)
-    diff.skipped = _cap_skipped(_skipped_type_notes(parsed) + diff.skipped)
+    diff.skipped = _cap_skipped(_skipped_notes(parsed, zone.name) + diff.skipped)
 
     # #1861 — the route takes ``write`` on ``dns_record``; a ``replace`` that
     # would remove records also takes ``delete``, as the record DELETE does.

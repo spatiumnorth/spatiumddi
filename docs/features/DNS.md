@@ -2271,6 +2271,14 @@ element:
 - Export / import records as CSV or XLSX for bulk editing (see below)
 - Record diff view before pushing changes to server
 
+**Records outside the zone are not imported, and are named (#7404).** A record
+whose name is not below the zone (a full name elsewhere, or any name under
+another `$ORIGIN`) is left out. The preview and the result list one line with
+the full count and the first 20 names; a BIND9 configuration import does the
+same in its warnings. So a file exported from `old.example.com` imports nothing
+into `new.example.com`, and with **Replace** would still delete what is there:
+move records between zones with the CSV / XLSX export, which holds relative names.
+
 **TTLs on import are compared as effective TTLs (#1727).** A record with no
 TTL of its own inherits the zone default, and the export writes it without a
 TTL column, so the file hands back the zone's `$TTL`. A zone file cannot say
