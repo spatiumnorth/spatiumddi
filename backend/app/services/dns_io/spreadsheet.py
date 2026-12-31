@@ -71,6 +71,7 @@ from app.core.dns_names import canonical_record_fields
 from app.models.dns import DNSRecord, DNSView, DNSZone
 from app.services.dns.cname_conflict import NameRow, refused_by_cname_rule
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
+from app.services.dns.pool_geo import places_zone, views_rendering_zone
 from app.services.integration_ownership import ACME_RECORD_TAG
 from app.services.ipam_io.export import sanitize_cell, unescape_cell
 
@@ -618,19 +619,25 @@ def _share_out(
 
 
 def _view_left_open(
-    c: Candidate, at_name: list[DNSRecord], views_by_name: dict[str, uuid.UUID]
+    c: Candidate,
+    at_name: list[DNSRecord],
+    views_by_name: dict[str, uuid.UUID],
+    serving: list[dict[str, Any]],
 ) -> str | None:
     """Why the file has to say which view the new record *c* is for, or None.
 
-    Without a view a record is answered in every view. Where only views have
-    its name, or have the records of its type there, that could hand an inside
-    address to the outside (#7275).
+    Without a view a record is answered in every view that serves the zone
+    (*serving*). Where only views have its name, or have the records of its
+    type there, that could hand an inside address to the outside (#7275). It
+    cannot when one view alone serves the zone and has them itself.
     """
     scoped = [r for r in at_name if r.view_id is not None]
-    same_type = any(r.record_type == c.record_type for r in scoped)
+    same_type = [r for r in scoped if r.record_type == c.record_type]
     if not scoped or not (same_type or len(scoped) == len(at_name)):
         return None
-    holders = {r.view_id for r in scoped}
+    holders = {r.view_id for r in same_type or scoped}
+    if len(serving) == 1 and serving[0]["id"] in holders:
+        return None
     names = sorted(name for name, view_id in views_by_name.items() if view_id in holders)
     return (
         f"{c.name} has records in the view{'s' if len(names) > 1 else ''} {', '.join(names)}, "
@@ -668,13 +675,15 @@ def plan_import(
     views_by_name: dict[str, uuid.UUID],
     mode: str,
     validate: RowValidator,
-    pinned: bool = False,
+    view_descs: list[dict[str, Any]],
+    zone_view_id: uuid.UUID | None,
 ) -> ImportPlan:
     """Work out what importing *rows* into a zone holding *existing* does.
 
     Pure: nothing is written. *validate* is the record API's checks for one
-    row (see the module docstring for the match rule). *pinned*: the zone is
-    served in one view only, whatever its records say.
+    row (see the module docstring for the match rule). *view_descs*: every
+    view of the group's servers (``group_view_descriptors``). *zone_view_id*:
+    the view that the zone is pinned to.
     """
     plan = ImportPlan()
     any_view = "view" in rows.absent
@@ -690,6 +699,14 @@ def plan_import(
 
     views_lower = {k.lower(): v for k, v in views_by_name.items()}
 
+    def serving(done: ImportPlan) -> list[dict[str, Any]]:
+        """The views that serve the zone once *done* is imported."""
+        gone = {r.id for r in done.deletes} | {u.record.id for u in done.updates}
+        views = [r.view_id for r in existing if r.id not in gone and places_zone(r)]
+        views += [u.candidate.view_id for u in done.updates]
+        views += [c.view_id for c in done.creates]
+        return views_rendering_zone(view_descs, zone_view_id, views)
+
     def settle(row: SheetRow, cand: Candidate, record: DNSRecord, silent: frozenset[str]) -> None:
         """The row stands for *record*: what it changes there."""
         claimed[str(record.id)] = row.row
@@ -704,19 +721,6 @@ def plan_import(
             )
         else:
             plan.updates.append(PlannedUpdate(candidate=cand, record=record, changed=changed))
-
-    def add(o: _OpenRow) -> None:
-        """No record has the row's name, type and value: a new one, or an error."""
-        refused: Candidate | str | None = None
-        if o.cand.record_type == "SRV":
-            refused = validate(o.row, o.cand.view_id, None)  # it needs its numbers now
-        if any_view and not pinned and not isinstance(refused, str):
-            at_name = by_name.get(o.cand.name.lower(), [])
-            refused = _view_left_open(o.cand, at_name, views_by_name)
-        if isinstance(refused, str):
-            plan.errors.append(_issue(o.row, refused))
-        else:
-            plan.creates.append(o.cand)
 
     for row in rows:
         if (row.id or "").strip().upper() == EXAMPLE_MARKER:
@@ -813,11 +817,11 @@ def plan_import(
         else:
             settle(row, cand, target, silent)
 
+    new: list[_OpenRow] = []
     for key, group in open_rows.items():
         named = by_key.get(key, [])
         if not named:
-            for o in group:
-                add(o)
+            new += group
             continue
         free = [r for r in named if str(r.id) not in claimed]
         for o, mine in _share_out(group[: len(free)], free):
@@ -836,7 +840,6 @@ def plan_import(
             first = claimed.get(str(named[0].id), group[0].row.row)
             reason = f"row {first} already names this record (same name, type and value)"
             plan.errors.append(_issue(o.row, reason))
-    plan.errors.sort(key=lambda e: e.row or 0)
 
     if mode == "replace":
         for r in existing:
@@ -856,9 +859,24 @@ def plan_import(
                 continue
             plan.deletes.append(r)
 
+    # Which views will serve the zone is known once the deletes are.
+    left = serving(plan)
+    for o in new:
+        refused: Candidate | str | None = None
+        if o.cand.record_type == "SRV":
+            refused = validate(o.row, o.cand.view_id, None)  # it needs its numbers now
+        if any_view and not isinstance(refused, str):
+            at_name = by_name.get(o.cand.name.lower(), [])
+            refused = _view_left_open(o.cand, at_name, views_by_name, left)
+        if isinstance(refused, str):
+            plan.errors.append(_issue(o.row, refused))
+        else:
+            plan.creates.append(o.cand)
+    plan.errors.sort(key=lambda e: e.row or 0)
+
     _refuse_twins(plan, existing)
     _apply_cname_rule(plan, existing)
-    plan.notes = _column_notes(rows, plan, bool(views_by_name) and not pinned)
+    plan.notes = _column_notes(rows, plan, bool(views_by_name) and zone_view_id is None)
     return plan
 
 

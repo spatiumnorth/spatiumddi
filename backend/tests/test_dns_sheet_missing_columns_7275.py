@@ -23,7 +23,8 @@ from openpyxl import Workbook
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSRecord, DNSView
+from app.models.dns import DNSPool, DNSPoolMember, DNSRecord, DNSView
+from app.services.dns.tsig import zone_holding_views
 from tests.test_dns_zone_spreadsheet_2139 import ZONE, _commit, _headers, _preview, _rec, _zone
 
 ALL = "id,name,type,ttl,value,priority,weight,port,view,comment"
@@ -386,6 +387,72 @@ async def test_a_pinned_zone_has_one_view_to_mean(
     p = await _preview(client, h, grp, zone, data)
     assert p["errors"] == [] and p["notes"] == []
     assert [c["value"] for c in p["to_create"]] == ["198.51.100.4"]
+
+
+@pytest.mark.parametrize("views", [["inside"], ["inside", "outside"]])
+async def test_where_one_view_serves_the_zone_there_is_no_question(
+    client: AsyncClient, db_session: AsyncSession, views: list[str]
+) -> None:
+    """Each record that has a view is in ``inside``, so only that serves the zone."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    made = [DNSView(group_id=grp.id, name=n) for n in views]
+    db_session.add_all(made)
+    await db_session.flush()
+    db_session.add(_rec(zone, "db", "A", "198.51.100.3", view_id=made[0].id))
+    await db_session.commit()
+    data = _sheet("name,type,value", [_row("db", "A", "198.51.100.4")])
+    done = await _commit(client, h, grp, zone, data)
+    assert done["created"] == 1
+    assert [v["name"] for v in await zone_holding_views(db_session, zone)] == ["inside"]
+
+
+@pytest.mark.parametrize("beside", [[], [_row("shop", "TXT", '"x"', view="inside")]])
+async def test_the_one_view_that_is_left_has_to_have_the_name(
+    client: AsyncClient, db_session: AsyncSession, beside: list[dict[str, str]]
+) -> None:
+    """A replace that deletes the last record of ``outside`` leaves the zone in
+    ``inside`` alone. That does not have the address of ``shop``, or no more
+    than a record of another type there."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _split(db_session)
+    kept = [_row("payroll", "A", "198.51.100.7", view="inside"), *beside]
+    rows = [*kept, _row("shop", "A", "203.0.113.8", view="outside")]
+    sheet = _sheet("name,type,value,view", rows)
+    await _commit(client, h, grp, zone, sheet, mode="replace", confirm=ZONE)
+
+    data = _sheet("name,type,value", [*kept, _row("shop", "A", "203.0.113.9")])
+    p = await _preview(client, h, grp, zone, data, mode="replace")
+    assert [(e["name"], "the view outside," in e["reason"]) for e in p["errors"]] == [
+        ("shop", True)
+    ]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_the_views_of_a_geo_pool_serve_the_zone_too(
+    client: AsyncClient, db_session: AsyncSession, pinned: bool
+) -> None:
+    """A pool that is steered by the client's network (#530) has views of its
+    own, and one for all other clients. They answer what has no view."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    view = DNSView(group_id=grp.id, name="inside")
+    pool = DNSPool(
+        group_id=grp.id, zone_id=zone.id, name="p", record_name="p", record_type="A", ttl=30
+    )
+    db_session.add_all([view, pool])
+    await db_session.flush()
+    zone.view_id = view.id if pinned else None
+    db_session.add_all(
+        [
+            DNSPoolMember(pool_id=pool.id, address="203.0.113.9", serving_cidrs=["203.0.113.0/24"]),
+            _rec(zone, "db", "A", "198.51.100.3", view_id=view.id),
+        ]
+    )
+    await db_session.commit()
+    data = _sheet("name,type,value", [_row("db", "A", "198.51.100.4")])
+    p = await _preview(client, h, grp, zone, data)
+    assert [(e["row"], "view inside" in e["reason"]) for e in p["errors"]] == [(2, True)]
 
 
 async def test_a_heading_the_import_does_not_know_is_told(

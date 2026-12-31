@@ -329,6 +329,7 @@ from app.services.dns.tld_registry import (
 from app.services.dns.tsig import (
     RESERVED_TSIG_PREFIX,
     group_key_names,
+    group_view_descriptors,
     normalize_tsig_name,
     rotate_group_tsig_key,
     tsig_secret_problem,
@@ -14771,7 +14772,8 @@ async def _plan_sheet_import(
         views_by_name={v.name: v.id for v in views},
         mode=mode,
         validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
-        pinned=zone.view_id is not None,
+        view_descs=await group_view_descriptors(db, zone.group_id),
+        zone_view_id=zone.view_id,
     )
     return fmt, plan, {v.id: v.name for v in views}
 

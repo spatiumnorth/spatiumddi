@@ -2392,8 +2392,10 @@ zone, as one added in the record form is, and the preview's `notes` say how
 many there are. When the file has no `view` column and only views have the
 name, or have its records of that type, the row is an error that names those
 views: a new address for an inside name would be answered outside (#7275). Add
-the column to say where it belongs. In a zone pinned to a view there is no
-such question.
+the column to say where it belongs. There is no such question where one view
+alone will serve the zone and has the name itself: the zone is pinned to it,
+its records name no other, or the group has no other. Geo views (§17) count,
+as they answer every record without a view.
 
 Two rows that resolve to one record make the second an error, and so does a
 row that would leave the zone holding the same record twice — two identical new
