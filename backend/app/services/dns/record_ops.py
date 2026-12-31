@@ -54,6 +54,7 @@ from app.core.permissions import user_has_permission
 from app.db import exists_including_deleted
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
+from app.drivers.dns._cloud_base import CloudDNSTTLNotSetError
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -1170,9 +1171,17 @@ async def _dispatch_claimed(
                 for job in jobs:
                     op_name = None
                     try:
+                        ttl_refused: CloudDNSTTLNotSetError | None = None
                         for change in job.changes:
                             op_name = change.op
-                            await driver.apply_record_change(server, change)
+                            try:
+                                await driver.apply_record_change(server, change)
+                            except CloudDNSTTLNotSetError as exc:
+                                # The value was written: the rest of the job
+                                # still goes, so the error stays true (#7300).
+                                ttl_refused = exc
+                        if ttl_refused is not None:
+                            raise ttl_refused
                         _record(job, None)
                     except Exception as exc:  # noqa: BLE001 — per-op wire error
                         logger.warning(
