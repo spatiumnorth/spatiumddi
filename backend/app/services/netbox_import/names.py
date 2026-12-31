@@ -150,9 +150,10 @@ class VRFNames:
         """Find each VRF's own row, one row for one VRF.
 
         By RD, then by a name where the row's RD or id says that it is the one:
-        its own name, or that of its IP space when it was renamed here. Only then
-        by its own name where nothing says that it is not (a VRF made by hand
-        has no id, and may have no RD).
+        that of its IP space, which has the networks, then its own. (Without an
+        RD the older releases did not find a VRF that was renamed here, and made
+        an empty one of the old name.) Only then by its own name where nothing
+        says that it is not: a VRF made by hand has no id, and may have no RD.
         """
         by_rd: dict[str, list[VRFRow]] = {}
         for row in self._rows.values():
@@ -165,8 +166,8 @@ class VRFNames:
         free = set(self._rows)
         for rows_for, answer in (
             (with_its_rd, True),
-            (self._rows_called, True),
             (self._rows_of_spaces, True),
+            (self._rows_called, True),
             (self._rows_called, None),
         ):
             for named in self._oldest_first:

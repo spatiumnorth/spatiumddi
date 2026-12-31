@@ -607,17 +607,23 @@ async def test_a_vrf_renamed_here_keeps_its_ip_space(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("made_by", ["hand", "an older release"])
 async def test_a_vrf_without_an_rd_renamed_here_keeps_its_ip_space_too(
-    db_session: AsyncSession, admin: User, nb: NetBoxServer, which: int
+    db_session: AsyncSession, admin: User, nb: NetBoxServer, which: int, made_by: str
 ) -> None:
-    """Its IP space has its name still, and is linked to the VRF with this NetBox id."""
+    """Its IP space has its name still, and is linked to the VRF with this NetBox id.
+
+    There is a new one of the old name, without networks. An import by an older
+    release made it, with the same id, or a person did.
+    """
     _two_customers(nb, rds=(None, None))
     first = await _import(db_session, admin)
     before = await _hosts(db_session)
-    renamed = update(VRF).where(VRF.name == first.vrfs[which].name).values(name="Renamed here")
+    vrf = first.vrfs[which]
+    renamed = update(VRF).where(VRF.name == vrf.name).values(name="Renamed here")
     await db_session.execute(renamed)
-    # A new one of that name, made by hand, has less to say for itself.
-    db_session.add(VRF(name=first.vrfs[which].name))
+    fields = {"netbox_id": vrf.netbox_id} if made_by == "an older release" else {}
+    db_session.add(VRF(name=vrf.name, custom_fields=fields))
     await db_session.commit()
 
     again = await _preview(db_session)
