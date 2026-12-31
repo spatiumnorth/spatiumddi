@@ -387,6 +387,34 @@ asyncio.run(reset())
 EOF
 ```
 
+### Resetting a second factor on the host
+
+For an account whose authenticator is lost, or whose stored second factor can
+no longer be read, when no other superadmin can sign in to use *Reset second
+factor* on the Users page. It removes the authenticator and the recovery codes;
+the password is unchanged. Replace `admin` with the account's user name. On an
+appliance, use
+`sudo k3s kubectl -n spatium exec -i deploy/spatium-control-spatiumddi-api -- python -`
+in place of `docker compose exec -T api python -`.
+
+```bash
+docker compose exec -T api python - <<'EOF'
+import asyncio
+from sqlalchemy import select
+import app.models  # noqa: F401
+from app.db import AsyncSessionLocal
+from app.models.auth import User
+from app.services.mfa import reset_second_factor
+async def reset():
+    async with AsyncSessionLocal() as db:
+        user = (await db.execute(select(User).where(User.username == "admin"))).scalar_one()
+        reset_second_factor(user)
+        await db.commit()
+        print("second factor removed for", user.username)
+asyncio.run(reset())
+EOF
+```
+
 ---
 
 ## Subnet delete is refused
@@ -1463,7 +1491,7 @@ The pod starts within seconds, the member reports to Fleet, and an upgrade asked
 
 **Fix.** *See details* names each one and what to do about it; most are entered again on the page where they were first set up. SpatiumDDI checks every 10 minutes and when the worker starts, and *Check again* checks at once. Do not put an earlier key back once anything has been saved since the change: those newer values would stop being readable.
 
-If the bar says the check *could not* run, look at the worker and Redis logs for `secrets_health_check_failed` or `secrets_health_read_failed`. At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
+If the bar says the check *could not* run, look in the api log for `secrets_health_read_failed` (the stored result could not be read, usually Redis), and in the api and worker logs for `secrets_health_check_failed`. At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
 
 The same report is at `GET /api/v1/diagnostics/secrets-health` (superadmin), and `POST /api/v1/diagnostics/secrets-health/check` runs it now.
 

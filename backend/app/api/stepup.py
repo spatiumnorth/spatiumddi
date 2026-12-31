@@ -50,6 +50,7 @@ from app.core.auth_throttle import (
 from app.core.denial_audit import note_denial_audited
 from app.models.audit import AuditLog
 from app.models.auth import User
+from app.services.mfa import UNREADABLE_SECOND_FACTOR
 from app.services.reauth import (
     ReauthOutcome,
     local_password_matches,
@@ -314,6 +315,8 @@ async def require_operator_stepup(
 
     if outcome is ReauthOutcome.MFA_REQUIRED:
         reason = "mfa_required"
+    elif outcome is ReauthOutcome.FACTOR_UNREADABLE:
+        reason = "factor_unreadable"
     elif missing:
         reason = "stepup_missing"
     else:
@@ -328,6 +331,10 @@ async def require_operator_stepup(
                 "has no local password: enrol two-factor (MFA) under Account → Two-factor, "
                 "then retry."
             ),
+        )
+    if outcome is ReauthOutcome.FACTOR_UNREADABLE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=UNREADABLE_SECOND_FACTOR
         )
     # 403, not 401: the SPA reads any 401 off a non-login path as an expired
     # token and resubmits, which would spend two attempts on one typo.

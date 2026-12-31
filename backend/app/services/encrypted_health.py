@@ -87,6 +87,9 @@ _TABLES: dict[str, _Table] = {
 }
 
 _ENTER_AGAIN = "Edit it and enter the value again."
+# These edits merge what was typed into the stored credentials, which fails
+# while those cannot be read (#7296), so clear them first.
+_CLEAR_THEN_ENTER = "Edit it, choose Clear and Save, then edit it again and enter the credentials."
 
 # column -> (what the value is called, what to do about it)
 _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
@@ -95,13 +98,28 @@ _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
         "Delete the ACME account on the Certificates page and set it up again. "
         "Saving it again keeps the unreadable key.",
     ),
+    ("dns_server", "credentials_encrypted"): ("credentials", _CLEAR_THEN_ENTER),
+    ("dhcp_server", "credentials_encrypted"): ("credentials", _CLEAR_THEN_ENTER),
+    ("platform_settings", "audit_forward_webhook_url_encrypted"): (
+        "older audit webhook address",
+        "Settings has no field for it any more. Add a forwarding target for this "
+        "webhook, then remove the old value: PUT /api/v1/settings with "
+        '{"audit_forward_webhook_url": "", "audit_forward_webhook_auth_header": ""}.',
+    ),
+    ("platform_settings", "audit_forward_webhook_auth_header_encrypted"): (
+        "older audit webhook header",
+        "Settings has no field for it any more. Add a forwarding target for this "
+        "webhook, then remove the old value: PUT /api/v1/settings with "
+        '{"audit_forward_webhook_auth_header": ""}.',
+    ),
     ("acme_client_account", "eab_hmac_encrypted"): (
         "external account binding key",
         "Edit the ACME account and enter the binding key from your CA again.",
     ),
     ("appliance", "desired_k3s_join_token_encrypted"): (
         "cluster join token waiting to be sent",
-        "Demote the node in Fleet and promote it again.",
+        "Once the node has been joining for 10 minutes, use Clear stuck state on "
+        "its row in Fleet, then promote it again.",
     ),
     ("appliance", "k3s_join_token_encrypted"): (
         "cluster join token",
@@ -119,7 +137,7 @@ _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ("appliance_certificate", "key_encrypted"): (
         "private key",
         "Upload the certificate and its key again, or request a new one, and "
-        "activate it. Delete it if it is no longer used.",
+        "activate it. Then delete this one: it stays listed until you do.",
     ),
     ("backup_target", "passphrase_encrypted"): (
         "archive passphrase",
@@ -133,8 +151,10 @@ _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("dns_server_group", "tsig_key_secret_encrypted"): (
         "group transfer key",
-        "SpatiumDDI makes a new one when the group's configuration is next built. "
-        "Give the new key to any server outside SpatiumDDI that used the old one.",
+        "Edit the server group and, under Group TSIG key, use Rotate. "
+        "SpatiumDDI's own servers get the new key by themselves. Its secret is not "
+        "shown, so give a server outside SpatiumDDI that used the old one a key of "
+        "its own (TSIG Keys).",
     ),
     ("dns_tsig_key", "secret_encrypted"): (
         "secret",
@@ -156,8 +176,9 @@ _FIELDS: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("user", "recovery_codes_encrypted"): (
         "two-factor recovery codes",
-        "The user creates new recovery codes under Account, or a superadmin uses "
-        "Reset second factor on the Users page.",
+        "The user creates new recovery codes under Account. If the two-factor secret "
+        "cannot be read either, a superadmin uses Reset second factor on the Users "
+        "page.",
     ),
     ("user", "password_history_encrypted"): (
         "password history",
