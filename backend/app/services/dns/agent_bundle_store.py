@@ -118,7 +118,8 @@ _MAX_ERROR = 2000
 #   ETag moves once at the upgrade for every group.
 # 20: an address entry whose zone index (``%...``) is not a usable interface
 #   name is left out. Unchanged for every group without one.
-RENDERER_REVISION = 20
+# 21: an ACL or list that such a left-out entry would widen ships as ``none``.
+RENDERER_REVISION = 21
 
 
 def _serves(revision: int | None) -> bool:
