@@ -80,7 +80,6 @@ from app.core.dns_names import host_of_fqdn
 from app.drivers._winrm import (
     MAX_ENCODED_COMMAND,
     PROBE_CONNECT_TIMEOUT_SEC,
-    WinRMCommandTooLong,
     encoded_command_len,
     ps_single_quote,
 )
@@ -1751,6 +1750,10 @@ def _run_ps(
     chokepoint (transport/TLS/timeout/size-budget). Blocking — call via
     ``asyncio.to_thread``. ``connect_timeout_sec`` bounds the connect for the
     unattended probes (#4775).
+
+    A script too long for a command line goes over stdin, as on the DNS side:
+    reading many reservations before a bulk delete, or putting ten back with
+    their names and descriptions, does not fit one.
     """
     return _winrm_run_ps(
         getattr(server, "host", ""),
@@ -1758,6 +1761,7 @@ def _run_ps(
         script,
         op_label="dhcp",
         connect_timeout_sec=connect_timeout_sec,
+        stdin_if_too_long=True,
     )
 
 
@@ -2384,9 +2388,8 @@ def _pack_dhcp_chunks(
     """Greedily pack ``items`` into chunks whose built script stays under
     the encoded-command budget (and the ``_WINRM_MAX_BATCH_OPS`` sanity
     cap). Each chunk is a list of ``(global_index, item)``. A single op
-    that can't fit even alone still ships as a one-op chunk — _run_ps
-    raises WinRMCommandTooLong for it, which the dispatcher turns into a
-    failed result for that one op without aborting the rest."""
+    that can't fit even alone ships as a one-op chunk, which _run_ps sends
+    over stdin."""
     chunks: list[list[tuple[int, Any]]] = []
     current: list[tuple[int, Any]] = []
 
@@ -2424,10 +2427,9 @@ async def _dispatch_dhcp_batch(
 
     Each op gets a JSON record ``{index, ok, error}``; we parse those
     back and call ``result_ctor(ok, item, error)`` to build the
-    driver-typed per-op result. An over-budget single op (e.g. an absurd
-    hostname/description) fails just that op; any item missing from the
-    PS output becomes a failed result, so the returned list length always
-    matches the input length.
+    driver-typed per-op result. Any item missing from the PS output becomes
+    a failed result, so the returned list length always matches the input
+    length.
     """
     chunks = _pack_dhcp_chunks(items, data_fn, op_body)
     total_chunks = len(chunks)
@@ -2438,13 +2440,8 @@ async def _dispatch_dhcp_batch(
         payload = [{"index": idx, **data_fn(it)} for idx, (_, it) in enumerate(chunk)]
         script = _build_dhcp_batch_script(op_body, payload)
 
-        try:
-            raw = await asyncio.to_thread(_run_ps, server, creds, script)
-            chunk_results = _parse_dhcp_batch_results(raw, chunk_items, result_ctor)
-        except WinRMCommandTooLong as exc:
-            # Single over-budget op (a 1-item chunk that still won't fit) —
-            # fail just it; never abort the rest of the batch.
-            chunk_results = [result_ctor(False, it, str(exc)) for it in chunk_items]
+        raw = await asyncio.to_thread(_run_ps, server, creds, script)
+        chunk_results = _parse_dhcp_batch_results(raw, chunk_items, result_ctor)
 
         ok_count = sum(1 for r in chunk_results if r.ok)
         failed_count = len(chunk_results) - ok_count
