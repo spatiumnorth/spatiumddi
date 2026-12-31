@@ -132,6 +132,11 @@ data:
     # try, on a slow machine for instance, waits until 10 s after it: with the values of the chart
     # from 25 to 55 s after the loss. One that is back before that starts as the master at once.
     #
+    # But a sentinel that stood still for more than two seconds, on a busy machine for instance, does
+    # nothing for the next 30 s (it calls that TILT). Then they choose, if they have not found this
+    # pod again by then (#7153). They need up to 20 s for that. So when one of them has 20 s of it left
+    # or less, this pod waits until 5 s after the end. With more left it starts as the master at once.
+    #
     # In two more cases this pod waits, with its Redis down. In every other one it starts as
     # it did before them: at the same time, with the same redis.conf and sentinel.conf.
     #
@@ -222,21 +227,37 @@ data:
         done
     }
 
-    # One peer sentinel's answer, as "<config epoch> <master address> <seconds since the
-    # master last answered it> <copies it knows> <its flags for the master>", or nothing.
+    # The master that this peer's sentinel names.
+    named_by() {
+        $T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name "$REDIS_MASTER_SET" \
+            2>/dev/null | head -n 1 || true
+    }
+
+    # One peer sentinel's answer, as "<config epoch> <master address> <seconds since the master
+    # last answered it> <copies it knows> <its flags for the master> <the peer>", or nothing. That
+    # is more than one question, and a sentinel can go over to a new master between two of them. It
+    # gave the old address with the new epoch then, and that counted as much as the answer of one
+    # that names the new master (#7153). So the address is asked for once more at the end. When it
+    # is another one by then, it is all asked again, three times at most.
     ask() {
-        host="$($T redis-cli -h "$1" -p 26379 SENTINEL get-master-addr-by-name \
-            "$REDIS_MASTER_SET" 2>/dev/null | head -n 1 || true)"
-        case "$host" in
-            "" | *[!A-Za-z0-9.:-]*) return 0 ;;
-        esac
-        { $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" 2>/dev/null || true; } |
-            awk -v host="$host" '
-                { is[name] = $0; name = $0 }
-                END {
-                    heard = int(is["last-ok-ping-reply"] / 1000)
-                    print is["config-epoch"] + 0, host, heard, is["num-slaves"] + 0, is["flags"]
-                }'
+        for _ in 1 2 3; do
+            host="$(named_by "$1")"
+            case "$host" in
+                "" | *[!A-Za-z0-9.:-]*) return 0 ;;
+            esac
+            line="$({ $T redis-cli -h "$1" -p 26379 SENTINEL MASTER "$REDIS_MASTER_SET" \
+                2>/dev/null || true; } | awk -v host="$host" -v peer="$1" '
+                    { is[name] = $0; name = $0 }
+                    END {
+                        if (is["config-epoch"] == "") exit
+                        heard = int(is["last-ok-ping-reply"] / 1000)
+                        print is["config-epoch"], host, heard, is["num-slaves"] + 0, is["flags"], peer
+                    }')"
+            if [ -n "$line" ] && [ "$(named_by "$1")" = "$host" ]; then
+                echo "$line"
+                return 0
+            fi
+        done
     }
 
     # What the peers answer, the highest config epoch first. Its master is the one
@@ -249,12 +270,29 @@ data:
 
     # This pod is the master: are the sentinels about to promote another one? They are when
     # most of the set names this pod, knows a copy, and lost it at least $1 and less than $2
-    # seconds ago.
+    # seconds ago. A peer that gives this pod no answer may be one of them (#7153). So when it is
+    # those that would make the difference, one that says so is asked whether it reaches enough
+    # others to promote a copy. When they are gone it does not, and this pod does not wait.
     about_to_promote() {
-        n="$(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" '
-            $2 == me && $3 >= from && $3 < to && $4 > 0 { n++ }
-            END { print n + 0 }')"
-        [ "$n" -gt $((REPLICAS / 2)) ]
+        # How many say so, how many say nothing, and one of those that say so.
+        # shellcheck disable=SC2046 # three words
+        set -- $(echo "$SAID" | awk -v me="$POD_FQDN" -v from="$1" -v to="$2" -v all="$REPLICAS" '
+            NF { said++ }
+            $2 == me && $3 >= from && $3 < to && $4 > 0 { n++; peer = $NF }
+            END { print n + 0, all - 1 - said, peer }')
+        if [ "$1" -gt $((REPLICAS / 2)) ]; then return 0; fi
+        if [ "$1" = 0 ] || [ $(($1 + $2)) -le $((REPLICAS / 2)) ]; then return 1; fi
+        $T redis-cli -h "$3" -p 26379 SENTINEL CKQUORUM "$REDIS_MASTER_SET" 2>/dev/null | grep -q '^OK '
+    }
+
+    # In how many seconds can enough of the others choose a master? One that stood still says since
+    # when it does nothing. 0 when they can now. Nothing when too few of them answer, or when their
+    # Redis does not say it.
+    choose_again_in() {
+        for peer in $(peers); do
+            { $T redis-cli -h "$peer" -p 26379 INFO sentinel 2>/dev/null || true; } |
+                awk -F '[:\r]' '$1 == "sentinel_tilt_since_seconds" { print ($2 < 0 ? 0 : 30 - $2) }'
+        done | sort -n | sed -n "$((REPLICAS / 2 + 1))p"
     }
 
     # Does this pod's own volume hold data? Redis loads the files that its AOF
@@ -363,6 +401,7 @@ data:
         seen="$begun"  # when another copy last had data
         asked="$begun"
         told=0
+        still=0 # until when this pod waits for a sentinel that stood still
         # How long the master is away before a sentinel takes it for gone.
         down_after="$(awk '$2 == "down-after-milliseconds" { ms = $4 } END { print int(ms / 1000) }' \
             "$TMPL_DIR/sentinel.conf.tmpl")"
@@ -385,11 +424,23 @@ data:
                     continue
                 fi
                 # It failed, and the next one is near.
-                if about_to_promote $((again - 20)) $((again + 10)); then
+                if [ "$still" = 0 ] && about_to_promote $((again - 20)) $((again + 10)); then
                     if [ "$told" = 0 ]; then
                         told="$now"
                         say "waits up to 30 s: the sentinels are about to choose another master"
                     fi
+                    sleep 1
+                    continue
+                fi
+                # They have not tried yet, because one of them does nothing just now. That is over soon.
+                if [ "$still" = 0 ] && about_to_promote 0 86400; then
+                    left="$(choose_again_in)"
+                    if [ "${left:-0}" -gt 0 ] && [ "$left" -le 20 ]; then
+                        still=$((now + left + 5))
+                        say "waits up to $((left + 5)) s: a sentinel stood still, and they can choose after that"
+                    fi
+                fi
+                if [ "$now" -lt "$still" ]; then
                     sleep 1
                     continue
                 fi
@@ -623,12 +674,12 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+          # No CPU limit, as in the chart: it held the sentinel for seconds (#7153).
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
-              cpu: 200m
               memory: 128Mi
       volumes:
         - name: config

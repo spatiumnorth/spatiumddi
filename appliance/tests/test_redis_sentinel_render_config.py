@@ -87,6 +87,12 @@ if [ -n "${from:-}" ] && [ "$n" -lt "$from" ]; then
     echo "Could not connect to Redis at $host:26379: Try again" >&2
     exit 1
 fi
+# From which question to this sentinel it names another master, and with which epoch.
+asked=$(( $(cat "$FAKE/asked-$host" 2>/dev/null || echo 0) + 1 ))
+echo "$asked" > "$FAKE/asked-$host"
+while read -r question name its; do
+    if [ "$asked" -ge "$question" ]; then master="$name"; epoch="$its"; fi
+done 2>/dev/null < "$FAKE/moves-$host"
 case "$sub" in
     get-master-addr-by-name) printf '%s\n6379\n' "$master" ;;
     FAILOVER)
@@ -233,6 +239,8 @@ def pod(tmp_path):
                 "copies": copies.read_text() if copies.exists() else None, "given": given,
                 "took": int((fake / "clock").read_text()) - 1000}
 
+    run.moves = lambda peer, *to: (fake / f"moves-{fqdn(peer)}").write_text(
+        "".join(f"{question} {fqdn(master)} {epoch}\n" for question, master, epoch in to))
     run.answer, run.redis, run.failover, run.volume = answer, redis, failover, volume
     run.tmpl, run.bin, run.fake = tmpl, fakebin, fake
     run.wants = lambda peer, password: (fake / "wants" / fqdn(peer)).write_text(password)
@@ -700,6 +708,39 @@ def test_the_highest_config_epoch_wins_over_a_peer_that_just_restarted(pod):
     out = pod(1)
     assert replicaof(out["redis"]) is None
     assert monitored(out["sentinel"]) == fqdn(1)
+
+
+@pytest.mark.parametrize("moves", [0, 1], ids=["asked-first", "asked-second"])
+@pytest.mark.parametrize("old,new", [(1, 0), (2, 0), (2, 1), (0, 1), (0, 2), (1, 2)])
+def test_a_sentinel_that_moves_while_it_is_asked_names_the_new_master(pod, old, new, moves):
+    # #7153: the pod of the master is back just when the others promote a copy. One of them went
+    # over to it between the question for the address and the one for the epoch. Its answer was
+    # the old address with the new epoch, and that came before the other one's when the old
+    # master had the higher number: two masters.
+    peers = [i for i in range(3) if i != old]
+    pod.answer(peers[moves], master=old, epoch=77)
+    pod.moves(peers[moves], (2, new, 78))
+    pod.answer(peers[1 - moves], master=new, epoch=78)
+    for peer in peers:
+        pod.failover(peer, heard=-7)
+        pod.redis(peer, keys=7, link="none" if peer == new else "up")
+    pod.volume(keys=7)
+    out = pod(old, wait="60")
+    assert replicaof(out["redis"]) == monitored(out["sentinel"]) == fqdn(new)
+    assert out["took"] == 0 and not failovers(out)
+
+
+def test_a_sentinel_that_never_gives_a_whole_answer_does_not_count(pod):
+    # Another master at every try, and so it is asked three times and no more.
+    pod.answer(0, master=1, epoch=90)
+    pod.moves(0, (3, 0, 91), (6, 1, 92), (9, 0, 93))
+    pod.answer(2, master=2, epoch=5)
+    pod.redis(2, keys=7, link="none")
+    pod.volume(keys=7)
+    out = pod(1, wait="60")
+    assert replicaof(out["redis"]) == monitored(out["sentinel"]) == fqdn(2)
+    assert out["took"] == 0
+    assert sum(f"{fqdn(0)} -p 26379" in c for c in out["calls"]) == 9
 
 
 def test_no_sentinel_answering_falls_back_to_the_ordinal_rule(pod):

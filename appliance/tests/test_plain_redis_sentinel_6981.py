@@ -190,6 +190,13 @@ def test_the_names_the_password_and_the_pods_own_number_are_filled_in(start):
     assert "\nsentinel failover-timeout mymaster 22000\n" in sentinel  # a second more per pod
 
 
+def test_no_cpu_quota_holds_the_sentinel():
+    """As in the chart (#7153)."""
+    pod = _docs(MANIFEST.read_text())["StatefulSet"]["spec"]["template"]["spec"]
+    (sentinel,) = [c for c in pod["containers"] if c["name"] == "sentinel"]
+    assert "cpu" not in sentinel["resources"]["limits"]
+
+
 def test_it_can_be_applied_over_an_older_one():
     """Kubernetes refuses a change of these fields in a StatefulSet that is there."""
     spec = _docs(MANIFEST.read_text())["StatefulSet"]["spec"]
