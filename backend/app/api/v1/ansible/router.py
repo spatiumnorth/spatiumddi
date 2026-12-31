@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterator
 from typing import Any
 
 import structlog
@@ -45,11 +46,13 @@ router = APIRouter()
 # install has a breadcrumb if the call gets slow / memory-heavy.
 _LARGE_INVENTORY_WARN = 50_000
 
-# Roles that are placeholder rows (the network / broadcast addresses IPAM
+# The status of placeholder rows (the network / broadcast addresses IPAM
 # auto-creates), not manageable hosts — never emit them as Ansible hosts.
-_NON_HOST_ROLES = frozenset({"network", "broadcast"})
+_NON_HOST_STATUSES = frozenset({"network", "broadcast"})
 
 _INVALID_GROUP_CHARS = re.compile(r"[^A-Za-z0-9_]+")
+# Not in a host's name: blanks, and what ``--limit`` reads as a pattern.
+_INVALID_HOST_CHARS = re.compile(r"[^\w.-]+")
 
 
 def _group(*parts: str) -> str:
@@ -57,6 +60,26 @@ def _group(*parts: str) -> str:
     raw = "_".join(p for p in parts if p)
     cleaned = _INVALID_GROUP_CHARS.sub("_", raw).strip("_")
     return cleaned or "ungrouped"
+
+
+def _host_names(ip: IPAddress, space: IPSpace | None) -> Iterator[str]:
+    """What an address may be called, the shortest name first (#6680).
+
+    Several addresses can share a hostname, and IP spaces can hold the same
+    address, so a name that is taken is followed by a longer one and no host
+    is lost. The last one is always free.
+    """
+    addr = str(ip.address)
+    if ip.hostname:
+        yield ip.hostname
+    yield addr
+    # ``--limit`` takes a colon for the end of a name. It knows a whole IPv6
+    # address, but not one with something behind it.
+    longer = addr.replace(":", "-")
+    if space and (where := _INVALID_HOST_CHARS.sub("_", space.name).strip("_")):
+        longer = f"{longer}_{where}"
+        yield longer
+    yield f"{longer}_{ip.id}"
 
 
 @router.get(
@@ -77,9 +100,23 @@ async def ansible_inventory(
     ),
 ) -> dict[str, Any]:
     """Return the full ``--list`` inventory (with ``_meta.hostvars``), or a
-    single host's vars when ``?host=`` is supplied."""
+    single host's vars when ``?host=`` is supplied.
+
+    A host is named by its hostname. When another address has that name
+    already, it is named by its IP address, and when that is taken too, as IP
+    spaces can overlap, by its IP address and the name of its space
+    (``10.0.0.5_Branch_2``). The address that was created first has the first
+    choice, so a new host takes no name away. The network and broadcast
+    addresses of a subnet are not listed.
+    """
     # #3537: an address whose subnet is in the Trash is not a host.
-    addresses = (await db.execute(select(IPAddress).where(live_subnet_clause()))).scalars().all()
+    # The order decides who has a name that several want (#6680).
+    query = (
+        select(IPAddress)
+        .where(live_subnet_clause(), IPAddress.status.not_in(_NON_HOST_STATUSES))
+        .order_by(IPAddress.created_at, IPAddress.address, IPAddress.id)
+    )
+    addresses = (await db.execute(query)).scalars().all()
     if len(addresses) >= _LARGE_INVENTORY_WARN:
         logger.warning(
             "ansible.inventory.large",
@@ -93,26 +130,19 @@ async def ansible_inventory(
     groups: dict[str, dict[str, list[str]]] = defaultdict(lambda: {"hosts": []})
     hostvars: dict[str, dict[str, Any]] = {}
     all_hosts: list[str] = []
-    seen: dict[str, Any] = {}
 
     for ip in addresses:
-        if (ip.role or "") in _NON_HOST_ROLES:
-            continue
         if status is not None and (ip.status or "") != status:
             continue
 
         addr = str(ip.address)
-        name = ip.hostname or addr
-        # Inventory hostnames must be unique — fall back to the (unique) IP
-        # when a hostname is shared by more than one address.
-        if name in seen and seen[name] != ip.id:
-            name = addr
-        seen[name] = ip.id
-
         subnet = subnets.get(ip.subnet_id)
         block = blocks.get(subnet.block_id) if subnet and subnet.block_id else None
         space_id = (subnet.space_id if subnet else None) or (block.space_id if block else None)
         space = spaces.get(space_id) if space_id else None
+        # Inventory hostnames must be unique: one that is taken again would
+        # drop the host that has it.
+        name = next(n for n in _host_names(ip, space) if n not in hostvars)
         # IPAddress.tags is a JSONB dict ({key: value}), not a list — group
         # by key+value (like custom fields) so distinct values don't collide
         # into one group and values aren't dropped.
