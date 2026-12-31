@@ -667,6 +667,10 @@ async def preview_dns_zone_move(
         "dnssec_unsupported_drivers": plan.dnssec_unsupported_drivers,
         "acl_names_lost": plan.acl_names_lost,
         "key_names_lost": plan.key_names_lost,
+        # #7392 — names only. ``keys_differ`` need an acknowledgement;
+        # ``keys_copyable`` can travel with the move (``copy_tsig_keys``).
+        "keys_differ": plan.keys_differ,
+        "keys_copyable": plan.keys_copyable,
         "technitium_api_refusal": plan.technitium_api_refusal,
         "tsig_algorithm_refusal": plan.tsig_algorithm_refusal,
         "forward_transport_refusal": plan.forward_transport_refusal,

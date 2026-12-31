@@ -245,7 +245,7 @@ Views are therefore remapped **by name** wherever the target has a match
 the two mean the same thing), and where it does not, the move refuses until
 the operator acknowledges the widening explicitly.
 
-Three acknowledgements exist, each its own checkbox rather than one blanket
+Four acknowledgements exist, each its own checkbox rather than one blanket
 "I understand", so the DNSSEC warning cannot be accepted by someone who only
 read the view one:
 
@@ -254,6 +254,17 @@ read the view one:
 | `view_widening` | a view reference cannot be resolved in the target, which renders views | the zone or record goes from answering in one view to answering in all of them |
 | `dnssec_rollover` | the zone is signed | the private keys live on the **current** group's servers and do not move; the target signs from scratch, so the DS at the registrar is wrong until republished and validation fails in the interval |
 | `lost_update_grants` | a dynamic-update grant names a TSIG key absent from the target | the row cannot be kept (`num_nonnulls(tsig_key_id, ip_cidr) = 1` forbids clearing the key) so it is deleted, and the clients using it lose the ability to update the zone |
+| `tsig_key_differs` | a key the zone uses exists in the target under the same name with another secret or algorithm (#7392) | the target's servers accept only their own key, so whatever holds the current one is refused (BADSIG) |
+
+**TSIG keys can travel with the zone** (#7392). A key of the same name is the
+same key only with the same secret and algorithm. The preview lists, by name
+and never with key material, `keys_differ` (needs `tsig_key_differs`) and
+`keys_copyable` (the zone uses them, the target lacks them). With
+`copy_tsig_keys: true` on preview and commit the move creates those in the
+target group with the same secret and algorithm, which needs read on the source
+`dns_group` and write on the target, and writes an audit row per key. It never
+overwrites a key of the target group, and the group's generated `spatium-` key
+cannot be copied.
 
 The commit also requires the zone name typed back, the way the IPAM block move
 requires a typed CIDR.
@@ -261,8 +272,9 @@ requires a typed CIDR.
 What the move does besides reassigning the row:
 
 * **Views and TSIG keys remap by name**, per the above. Dynamic-update grants
-  matched to a same-named key in the target keep working with no operator
-  action.
+  matched to a same-named key in the target stay on that key; clients keep
+  working with no action only if its secret and algorithm are the same as here
+  (see `tsig_key_differs` above).
 * **Pools follow the zone.** They are attached by `zone_id` and their health
   checks run from the control plane rather than the group's agents, so nothing
   about them is bound to the old group.
@@ -293,7 +305,8 @@ the operator could not inspect and fix afterwards:
   just this zone;
 * a **TSIG key** cited as `key <name>` in those same lists that the target
   group does not define (422, #1316). Keys are per-group too, so it is the same
-  undefined symbol and the same whole-group failure;
+  undefined symbol and the same whole-group failure (`copy_tsig_keys` takes
+  the key along);
 * a **forwarders-less forward zone onto a Technitium group** (422), the same
   #743 guard every create and update runs.
 

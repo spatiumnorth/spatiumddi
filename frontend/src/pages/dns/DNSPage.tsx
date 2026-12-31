@@ -4759,6 +4759,8 @@ const ACK_LABELS: Record<string, string> = {
     "I understand this zone will be re-signed with new keys, and DNSSEC validation fails until I publish the new DS record at the registrar.",
   lost_update_grants:
     "I understand the listed dynamic-update grants will be deleted, and the clients using them can no longer update this zone.",
+  tsig_key_differs:
+    "I understand the listed TSIG keys have another secret or algorithm in the target group, and whatever holds the current one is refused after the move.",
 };
 
 export function MoveZoneModal({
@@ -4772,6 +4774,7 @@ export function MoveZoneModal({
 }) {
   const [targetGroupId, setTargetGroupId] = useState("");
   const [acks, setAcks] = useState<Record<string, boolean>>({});
+  const [copyKeys, setCopyKeys] = useState(false);
   const [confirmName, setConfirmName] = useState("");
   const [error, setError] = useState("");
 
@@ -4781,17 +4784,26 @@ export function MoveZoneModal({
   });
 
   // Preview is a pure read, so it re-runs freely as the target changes.
-  const { data: preview, isFetching: previewing } = useQuery({
-    queryKey: ["zone-move-preview", zone.id, targetGroupId],
+  const {
+    data: preview,
+    isFetching: previewing,
+    isPlaceholderData,
+  } = useQuery({
+    queryKey: ["zone-move-preview", zone.id, targetGroupId, copyKeys],
     queryFn: () =>
-      dnsApi.previewZoneMove(zone.group_id, zone.id, targetGroupId),
+      dnsApi.previewZoneMove(zone.group_id, zone.id, targetGroupId, copyKeys),
     enabled: !!targetGroupId,
+    // Ticking "copy the keys" keeps the plan on screen while it is re-read;
+    // another target group starts from nothing.
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === targetGroupId ? previous : undefined,
   });
 
   // Clear stale acknowledgements when the target changes — a box ticked
   // for one group's consequences must not carry over to another's.
   useEffect(() => {
     setAcks({});
+    setCopyKeys(false);
   }, [targetGroupId]);
 
   const mut = useMutation({
@@ -4800,6 +4812,7 @@ export function MoveZoneModal({
         target_group_id: targetGroupId,
         confirmation_zone_name: confirmName,
         acknowledgements: Object.keys(acks).filter((k) => acks[k]),
+        ...(copyKeys && { copy_tsig_keys: true }),
       }),
     onSuccess: () => onMoved(targetGroupId),
     onError: (e: ApiError) => setError(formatApiError(e)),
@@ -4828,6 +4841,7 @@ export function MoveZoneModal({
   const canSubmit =
     !!targetGroupId &&
     !!preview &&
+    !isPlaceholderData &&
     !blocked &&
     allAcked &&
     nameOk &&
@@ -4991,7 +5005,8 @@ export function MoveZoneModal({
                 Moving it would leave an undefined symbol in that group&rsquo;s{" "}
                 <code>named.conf</code>, which BIND rejects whole &mdash; the
                 entire target group would stop converging, not just this zone.
-                Create keys with those names there first.
+                Copy the keys with this move, or create keys there first with
+                the same name, algorithm and secret.
               </div>
             )}
 
@@ -5046,6 +5061,23 @@ export function MoveZoneModal({
                 )}
               </div>
             </div>
+
+            {(preview.keys_copyable?.length ?? 0) > 0 && (
+              <label className="flex items-start gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={copyKeys}
+                  onChange={(e) => setCopyKeys(e.target.checked)}
+                />
+                <span>
+                  Copy TSIG key(s){" "}
+                  <code>{preview.keys_copyable?.join(", ")}</code>, with their
+                  secret and algorithm, into{" "}
+                  <strong>{preview.target_group_name}</strong>.
+                </span>
+              </label>
+            )}
 
             {preview.warnings.length > 0 && (
               <ul className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">

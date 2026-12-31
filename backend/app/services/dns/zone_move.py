@@ -90,8 +90,10 @@ from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
 from app.services.dns.tsig import (
     ensure_group_tsig_key,
+    group_key_material,
     group_key_names,
     normalize_tsig_name,
+    same_key_material,
     zone_master_key_names,
 )
 from app.services.dns.tsig_algorithms import key_refusal
@@ -111,6 +113,9 @@ _LOCK_NS_ZONE_MOVE = 0x5A4D  # "ZM"
 ACK_VIEW_WIDENING = "view_widening"
 ACK_DNSSEC_ROLLOVER = "dnssec_rollover"
 ACK_LOST_UPDATE_GRANTS = "lost_update_grants"
+#: #7392 — a key the zone uses exists in the target under its name with another
+#: secret or algorithm: its clients are refused after the move.
+ACK_TSIG_KEY_DIFFERS = "tsig_key_differs"
 
 #: Drivers whose agents can actually sign a zone: the same set as the router's
 #: ``_DRIVER_GATED_OPERATIONS["dnssec_sign"]`` gate (both read
@@ -282,6 +287,17 @@ class ZoneMovePlan:
     warnings: list[str] = field(default_factory=list)
     #: Acknowledgement keys the commit will demand.
     required_acknowledgements: list[str] = field(default_factory=list)
+
+    # ── TSIG keys (#7392). Names only, never key material. ────────────
+    #: Keys the zone uses that the target holds under the same name with
+    #: another secret or algorithm.
+    keys_differ: list[str] = field(default_factory=list)
+    #: Keys the zone uses that the target lacks and the move can copy.
+    keys_copyable: list[str] = field(default_factory=list)
+    #: The subset of those this plan copies (``copy_tsig_keys``).
+    keys_to_copy: list[str] = field(default_factory=list)
+    #: The rows the commit created, for the caller's audit: (id, name, algorithm).
+    copied_keys: list[tuple[uuid.UUID, str, str]] = field(default_factory=list)
 
 
 def _advisory_lock_key(zone_id: uuid.UUID) -> tuple[int, int]:
@@ -665,8 +681,80 @@ async def _drivers_of(db: AsyncSession, group_id: uuid.UUID) -> list[str]:
     return sorted(d for d in rows if d)
 
 
+async def _zone_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
+    """Normalised names of the TSIG keys the zone uses: its update grants, the
+    ``key <name>`` elements of its lists and its per-primary options."""
+    names = {
+        name
+        for values in (zone.allow_query, zone.allow_transfer, zone.also_notify)
+        for element in values or []
+        if (name := key_reference(str(element)))
+    }
+    names |= set(zone_master_key_names(zone.master_options))
+    names |= set(
+        (
+            await db.execute(
+                select(DNSTSIGKey.name)
+                .join(DNSZoneUpdateAcl, DNSZoneUpdateAcl.tsig_key_id == DNSTSIGKey.id)
+                .where(DNSZoneUpdateAcl.zone_id == zone.id)
+            )
+        ).scalars()
+    )
+    return {normalize_tsig_name(n) for n in names}
+
+
+async def _source_key_rows(db: AsyncSession, group_id: uuid.UUID) -> dict[str, DNSTSIGKey]:
+    rows = (
+        await db.execute(
+            select(DNSTSIGKey).where(DNSTSIGKey.group_id == group_id).order_by(DNSTSIGKey.name)
+        )
+    ).scalars()
+    out: dict[str, DNSTSIGKey] = {}
+    for row in rows:
+        out.setdefault(normalize_tsig_name(row.name), row)
+    return out
+
+
+async def _compare_keys(
+    db: AsyncSession,
+    plan: ZoneMovePlan,
+    zone: DNSZone,
+    target_group: DNSServerGroup,
+    copy_tsig_keys: bool,
+) -> None:
+    """Fill ``keys_differ`` / ``keys_copyable`` / ``keys_to_copy`` (#7392).
+
+    A key of the same name is the same key only with the same secret and
+    algorithm. Only an operator key that decrypts can be copied; the group's
+    generated key (``spatium-``) belongs to its group.
+    """
+    used = await _zone_key_names(db, zone)
+    if not used:
+        return
+    source = await group_key_material(db, zone.group_id)
+    target = await group_key_material(db, target_group.id)
+    rows = await _source_key_rows(db, zone.group_id)
+    for name in sorted(used):
+        mine = source.get(name)
+        # A source secret that does not decrypt is not rendered today either,
+        # so the move takes nothing from its clients.
+        if mine is None or mine[1] is None:
+            continue
+        if name in target:
+            if not same_key_material(mine, target[name]):
+                plan.keys_differ.append(name)
+        elif name in rows:
+            plan.keys_copyable.append(name)
+    if copy_tsig_keys:
+        plan.keys_to_copy = list(plan.keys_copyable)
+
+
 async def assemble_move_plan(
-    db: AsyncSession, zone: DNSZone, target_group: DNSServerGroup
+    db: AsyncSession,
+    zone: DNSZone,
+    target_group: DNSServerGroup,
+    *,
+    copy_tsig_keys: bool = False,
 ) -> ZoneMovePlan:
     """Work out exactly what moving ``zone`` into ``target_group`` does.
 
@@ -816,6 +904,9 @@ async def assemble_move_plan(
         plan.name_collision = plan.name_collision or bool(plan.name_collision_views)
 
     # ── Dynamic-update grants ─────────────────────────────────────────
+    await _compare_keys(db, plan, zone, target_group, copy_tsig_keys)
+    copied = set(plan.keys_to_copy)
+
     acl_rows = (
         (
             await db.execute(
@@ -838,7 +929,7 @@ async def assemble_move_plan(
             .all()
         }
         target_keys = {
-            k.name
+            normalize_tsig_name(k.name)
             for k in (
                 await db.execute(select(DNSTSIGKey).where(DNSTSIGKey.group_id == target_group.id))
             )
@@ -847,7 +938,7 @@ async def assemble_move_plan(
         }
         for row in acl_rows:
             name = source_keys.get(row.tsig_key_id) if row.tsig_key_id else None
-            if name is not None and name in target_keys:
+            if name is not None and normalize_tsig_name(name) in target_keys | copied:
                 plan.acl_rows_remapped += 1
             else:
                 plan.acl_keys_lost.append(name or "(unknown key)")
@@ -870,7 +961,7 @@ async def assemble_move_plan(
         plan,
         zone,
         await group_key_names(db, zone.group_id),
-        await group_key_names(db, target_group.id),
+        await group_key_names(db, target_group.id) | copied,
     )
 
     # #1858 — the keys the zone uses, as they resolve in the target.
@@ -899,7 +990,9 @@ async def assemble_move_plan(
                 )
             )
         ).all()
-        for kname, kalgo in sorted(target_algos):
+        source_rows = await _source_key_rows(db, zone.group_id) if copied else {}
+        incoming = [(source_rows[n].name, source_rows[n].algorithm) for n in copied]
+        for kname, kalgo in sorted([(r.name, r.algorithm) for r in target_algos] + incoming):
             msg = key_refusal(kalgo, plan.target_drivers, key=kname)
             if msg:
                 plan.tsig_algorithm_refusal = (
@@ -1279,7 +1372,8 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"{len(plan.acl_keys_lost)} dynamic-update grant(s) reference TSIG keys that do not "
             f"exist in the target group ({', '.join(sorted(set(plan.acl_keys_lost)))}). Those "
             f"grants will be DELETED — the clients using them lose the ability to update this "
-            f"zone. Create keys with the same names in the target first to keep them."
+            f"zone. To keep them, copy the keys with this move, or create keys in the target "
+            f"first with the same name, algorithm and secret."
         )
         plan.required_acknowledgements.append(ACK_LOST_UPDATE_GRANTS)
 
@@ -1298,7 +1392,25 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"not exist in the target group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
             f"target's named.conf would carry an undefined symbol — BIND rejects the file "
             f"whole, which stops the WHOLE target group converging, not just this zone. "
-            f"Create keys with the same names in the target first."
+            f"Copy the keys with this move, or create keys in the target first with the same "
+            f"name, algorithm and secret (the group's generated key cannot be copied)."
+        )
+
+    if plan.keys_differ:
+        plan.warnings.append(
+            f"TSIG key(s) {', '.join(plan.keys_differ)} exist in the target group with another "
+            f"secret or algorithm than here. After the move the target's servers accept only the "
+            f"target's key: update clients, secondaries and primaries that hold the current one "
+            f"are refused (BADSIG). The move never overwrites a key of the target group. To keep "
+            f"them working, delete the target's key (if nothing else uses it) and copy this one "
+            f"with the move, or give them the target's secret."
+        )
+        plan.required_acknowledgements.append(ACK_TSIG_KEY_DIFFERS)
+
+    if plan.keys_to_copy:
+        plan.warnings.append(
+            f"TSIG key(s) {', '.join(plan.keys_to_copy)} are copied into the target group with "
+            f"their secret and algorithm. The source group keeps its own."
         )
 
     if plan.acme_accounts:
@@ -1338,14 +1450,18 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
 
 
 async def preview_move(
-    db: AsyncSession, zone: DNSZone, target_group: DNSServerGroup
+    db: AsyncSession,
+    zone: DNSZone,
+    target_group: DNSServerGroup,
+    *,
+    copy_tsig_keys: bool = False,
 ) -> ZoneMovePlan:
     if zone.group_id == target_group.id:
         raise ZoneMoveError(
             f"Zone '{zone.name}' is already in group '{target_group.name}'.",
             status_code=422,
         )
-    return await assemble_move_plan(db, zone, target_group)
+    return await assemble_move_plan(db, zone, target_group, copy_tsig_keys=copy_tsig_keys)
 
 
 async def commit_move(
@@ -1355,6 +1471,7 @@ async def commit_move(
     *,
     confirmation_zone_name: str,
     acknowledgements: set[str],
+    copy_tsig_keys: bool = False,
 ) -> ZoneMovePlan:
     """Apply the move. The caller commits.
 
@@ -1383,7 +1500,7 @@ async def commit_move(
     if zone.dnssec_enabled:
         # #1762 — serialise with a concurrent server add to the target.
         await lock_group(db, target_group.id)
-    plan = await assemble_move_plan(db, zone, target_group)
+    plan = await assemble_move_plan(db, zone, target_group, copy_tsig_keys=copy_tsig_keys)
 
     # Hard refusals that no acknowledgement can waive, because none of them
     # produces a state the operator could inspect and fix afterwards.
@@ -1441,7 +1558,8 @@ async def commit_move(
             f"The zone names TSIG key(s) the target group does not define "
             f"({', '.join(plan.key_names_lost)}). Moving it would leave an undefined symbol in "
             f"the target's named.conf, which BIND rejects whole — the entire target group "
-            f"would stop converging, not just this zone. Create keys with those names in "
+            f"would stop converging, not just this zone. Copy the keys with this move "
+            f"(copy_tsig_keys), or create keys with the same name, algorithm and secret in "
             f"'{target_group.name}' first.",
             status_code=422,
         )
@@ -1543,6 +1661,25 @@ async def commit_move(
             # Reassigned whole: the JSON column does not track in-place edits.
             change.payload = {**payload, "view_id": str(new_view) if new_view else None}
 
+    # ── TSIG keys that travel with the zone (#7392) ───────────────────
+    # The stored ciphertext is copied as it is: nothing is decrypted.
+    if plan.keys_to_copy:
+        source_rows = await _source_key_rows(db, old_group_id)
+        for name in plan.keys_to_copy:
+            src = source_rows[name]
+            key = DNSTSIGKey(
+                group_id=target_group.id,
+                name=src.name,
+                algorithm=src.algorithm,
+                secret_encrypted=src.secret_encrypted,
+                purpose=src.purpose,
+                notes=src.notes,
+                last_rotated_at=src.last_rotated_at,
+            )
+            db.add(key)
+            await db.flush()
+            plan.copied_keys.append((key.id, key.name, key.algorithm))
+
     # ── Dynamic-update grants ─────────────────────────────────────────
     # Remap by key name where possible; delete what cannot be expressed.
     # The CHECK constraint forbids a row with neither identity column, so
@@ -1570,7 +1707,7 @@ async def commit_move(
             .all()
         }
         target_keys = {
-            k.name: k.id
+            normalize_tsig_name(k.name): k.id
             for k in (
                 await db.execute(select(DNSTSIGKey).where(DNSTSIGKey.group_id == target_group.id))
             )
@@ -1579,7 +1716,7 @@ async def commit_move(
         }
         for row in acl_rows:
             name = source_keys.get(row.tsig_key_id) if row.tsig_key_id else None
-            replacement = target_keys.get(name) if name else None
+            replacement = target_keys.get(normalize_tsig_name(name)) if name else None
             if replacement is not None:
                 row.tsig_key_id = replacement
             else:

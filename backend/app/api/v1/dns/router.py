@@ -9979,6 +9979,9 @@ async def rollover_zone_dnssec_key(
 
 class ZoneMovePreviewRequest(BaseModel):
     target_group_id: uuid.UUID
+    #: #7392 — copy the TSIG keys the zone uses, and the target lacks, into the
+    #: target group (name, algorithm and secret). Never overwrites a key.
+    copy_tsig_keys: bool = False
 
 
 class ZoneMovePreviewResponse(BaseModel):
@@ -10015,6 +10018,13 @@ class ZoneMovePreviewResponse(BaseModel):
     acl_names_remapped: list[str]
     acl_names_lost: list[str]
     key_names_lost: list[str]
+    #: #7392 — TSIG key names only. ``keys_differ``: the target's key of that
+    #: name has another secret or algorithm (needs the ``tsig_key_differs``
+    #: acknowledgement). ``keys_copyable``: missing in the target and can be
+    #: copied. ``keys_to_copy``: the ones this request copies.
+    keys_differ: list[str] = []
+    keys_copyable: list[str] = []
+    keys_to_copy: list[str] = []
     #: #1784 — the experimental technitium_api target refuses this zone;
     #: non-null means the commit refuses, not waivable by acknowledgement.
     technitium_api_refusal: str | None = None
@@ -10081,6 +10091,9 @@ class ZoneMovePreviewResponse(BaseModel):
             acl_names_remapped=plan.acl_names_remapped,
             acl_names_lost=plan.acl_names_lost,
             key_names_lost=plan.key_names_lost,
+            keys_differ=plan.keys_differ,
+            keys_copyable=plan.keys_copyable,
+            keys_to_copy=plan.keys_to_copy,
             technitium_api_refusal=plan.technitium_api_refusal,
             tsig_algorithm_refusal=plan.tsig_algorithm_refusal,
             forward_transport_refusal=plan.forward_transport_refusal,
@@ -10136,7 +10149,7 @@ async def move_zone_preview(
     _reject_if_synthesised_zone(zone, "move")
     target_group = await _require_group(body.target_group_id, db)
     try:
-        plan = await preview_zone_move(db, zone, target_group)
+        plan = await preview_zone_move(db, zone, target_group, copy_tsig_keys=body.copy_tsig_keys)
     except ZoneMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     return ZoneMovePreviewResponse.from_plan(plan)
@@ -10162,6 +10175,16 @@ async def move_zone_commit(
     # sync would recreate it in the group the integration is bound to.
     _reject_if_synthesised_zone(zone, "move")
     target_group = await _require_group(body.target_group_id, db)
+    # #7392 — copying a key reads it in one group and creates it in the other,
+    # which a token bound to the zone alone may not do.
+    if body.copy_tsig_keys and not (
+        user_has_permission(current_user, "read", "dns_group", zone.group_id)
+        and user_has_permission(current_user, "write", "dns_group", target_group.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Copying TSIG keys needs read on the source dns_group and write on the target",
+        )
     # The same serviceability guard every create / update runs, applied to
     # the group the zone is landing in: a forwarders-less forward zone on a
     # Technitium group is accepted and then silently never created on the
@@ -10194,6 +10217,7 @@ async def move_zone_commit(
             target_group,
             confirmation_zone_name=body.confirmation_zone_name,
             acknowledgements=set(body.acknowledgements),
+            copy_tsig_keys=body.copy_tsig_keys,
         )
     except ZoneMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -10266,6 +10290,20 @@ async def move_zone_commit(
         # delete above drops it only for the servers it goes to (#7178).
         await agentless_held.forget_zone_creates(db, zone, owed)
 
+        for key_id, key_name, key_algorithm in plan.copied_keys:
+            db.add(
+                AuditLog(
+                    user_id=current_user.id,
+                    user_display_name=current_user.display_name,
+                    auth_source=current_user.auth_source,
+                    action="create",
+                    resource_type="dns_tsig_key",
+                    resource_id=str(key_id),
+                    resource_display=f"{key_name} ({key_algorithm})",
+                    new_value={"copied_from_group_id": str(plan.source_group_id)},
+                    result="success",
+                )
+            )
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -10284,6 +10322,8 @@ async def move_zone_commit(
                     "records_cleared_inert": plan.records_cleared_inert,
                     "acl_rows_remapped": plan.acl_rows_remapped,
                     "acl_keys_lost": plan.acl_keys_lost,
+                    "tsig_keys_copied": plan.keys_to_copy,
+                    "tsig_keys_differ": plan.keys_differ,
                     "pools_repointed": plan.pools_repointed,
                     "dnssec_signed": plan.dnssec_signed,
                     "acknowledgements": sorted(body.acknowledgements),
