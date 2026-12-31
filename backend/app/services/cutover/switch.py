@@ -157,13 +157,14 @@ async def _require_scope(db: AsyncSession, item: CutoverItem) -> DHCPScope:
     if item.scope_id is None:
         raise ValueError(
             f"Cutover item {item.source_ref!r} is not linked to a managed DHCP scope. "
-            "Link it to the SpatiumDDI scope that will take over before cutting over."
+            "Import or create the scope in the plan's target group and run Discover to link "
+            "it before cutting over."
         )
     scope = await db.get(DHCPScope, item.scope_id)
     if scope is None:
         raise ValueError(
             f"The managed DHCP scope for {item.source_ref!r} no longer exists. "
-            "Re-link the item to a live scope."
+            "Create it again in the plan's target group and run Discover."
         )
     return scope
 
@@ -172,13 +173,14 @@ async def _require_zone(db: AsyncSession, item: CutoverItem) -> DNSZone:
     if item.zone_id is None:
         raise ValueError(
             f"Cutover item {item.source_ref!r} is not linked to a managed DNS zone. "
-            "Import or create the zone in SpatiumDDI and link it before cutting over."
+            "Import or create the zone in the plan's target group and run Discover to link "
+            "it before cutting over."
         )
     zone = await db.get(DNSZone, item.zone_id)
     if zone is None:
         raise ValueError(
             f"The managed DNS zone for {item.source_ref!r} no longer exists. "
-            "Re-link the item to a live zone."
+            "Create it again in the plan's target group and run Discover."
         )
     return zone
 

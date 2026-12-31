@@ -1050,6 +1050,7 @@ function PlanDetailView({
             qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
             qc.invalidateQueries({ queryKey: ["cutover", "plans"] });
           }}
+          onLinked={refresh}
         />
       )}
       {runbookOpen && (
@@ -2538,11 +2539,14 @@ function DiscoverModal({
   planId,
   onClose,
   onAdded,
+  onLinked,
 }: {
   planId: string;
   onClose: () => void;
   onAdded: () => void;
+  onLinked: () => void;
 }) {
+  const [linked, setLinked] = useState<string[]>([]);
   const [result, setResult] = useState<{
     dns: CutoverCandidate[];
     dhcp: CutoverCandidate[];
@@ -2557,6 +2561,8 @@ function DiscoverModal({
     onSuccess: (res) => {
       setError(null);
       setSelected(new Set());
+      setLinked(res.linked);
+      if (res.linked.length > 0) onLinked();
       // Each side is independent: a WinRM failure on one reports its own
       // ``error`` string while the other still returns candidates.
       setResult({
@@ -2613,8 +2619,9 @@ function DiscoverModal({
         <p className="text-xs text-muted-foreground">
           Live-pulls the zones and scopes off the plan&apos;s source servers,
           matches each against the target group (zones by name, scopes by subnet
-          CIDR) and pre-computes its blockers. Read-only — nothing is written
-          until you add the selected rows.
+          CIDR) and pre-computes its blockers. An item already on the plan with
+          no target is linked to its match. Nothing else is written until you
+          add the selected rows.
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -2639,6 +2646,11 @@ function DiscoverModal({
         </div>
 
         {error && <ErrorBanner message={error} />}
+        {linked.length > 0 && (
+          <p className="break-all text-xs text-emerald-700 dark:text-emerald-400">
+            Linked to their target: {linked.join(", ")}
+          </p>
+        )}
         {result?.dnsError && <ErrorBanner message={result.dnsError} />}
         {result?.dhcpError && <ErrorBanner message={result.dhcpError} />}
 

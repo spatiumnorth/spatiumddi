@@ -896,6 +896,14 @@ so nobody types a zone name. The two halves are independent: a WinRM
 failure on the DHCP side is reported as an `error` string on that side
 while the DNS candidates still come back.
 
+A zone or scope that is imported or created after its item was added is
+linked by running Discover again: every item without a target (or whose
+target is gone) takes the match in the plan's target group, the answer
+names them in `linked`, and the plan's timeline records it. An item that
+is not cut over yet starts over from `pending`, without the TTL snapshot,
+lease handover or parity report of an earlier target. `POST …/items` with
+a `zone_id` / `scope_id` does the same for one item.
+
 Every mutating endpoint writes an `audit_log` row *and* a per-plan
 timeline event (`GET …/events`) — the audit row is the compliance
 record, the timeline is the operator's narrative of what was done to

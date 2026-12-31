@@ -9522,6 +9522,8 @@ export interface CutoverDiscoverSide {
 export interface CutoverDiscoverResult {
   dns: CutoverDiscoverSide;
   dhcp: CutoverDiscoverSide;
+  // Items already on the plan that this discovery linked to a zone / scope.
+  linked: string[];
 }
 
 export interface CutoverItemIn {
