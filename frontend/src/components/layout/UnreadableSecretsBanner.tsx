@@ -103,8 +103,8 @@ export function UnreadableSecretsUpgradeNotice() {
       {!report.affected
         ? "Check again before upgrading (See details at the top of the page)."
         : report.appliance_ca
-        ? "Regenerate the appliance CA before upgrading (See details at the top of the page)."
-        : "Repair them before upgrading (See details at the top of the page)."}
+          ? "Regenerate the appliance CA before upgrading (See details at the top of the page)."
+          : "Repair them before upgrading (See details at the top of the page)."}
     </div>
   );
 }

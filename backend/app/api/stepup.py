@@ -333,9 +333,7 @@ async def require_operator_stepup(
             ),
         )
     if outcome is ReauthOutcome.FACTOR_UNREADABLE:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail=UNREADABLE_SECOND_FACTOR
-        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=UNREADABLE_SECOND_FACTOR)
     # 403, not 401: the SPA reads any 401 off a non-login path as an expired
     # token and resubmits, which would spend two attempts on one typo.
     if missing:
