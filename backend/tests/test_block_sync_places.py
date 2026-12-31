@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
@@ -63,6 +64,8 @@ class _Device:
         self.refuses: dict[str, str] = {}  # place: what it answers to a write
         self.gone: set[str] = set()  # places that were deleted
         self.did: list[str] = []
+        self.answers: int | None = None  # the writes it still answers, then it is away
+        self.unanswered = 0
 
     async def __aenter__(self) -> _Device:
         return self
@@ -74,6 +77,11 @@ class _Device:
         return sorted(place for place, held in self.held.items() if value in held)
 
     def _write(self, what: str, place: str, value: str) -> None:
+        if self.answers == 0:
+            self.unanswered += 1
+            raise self.error("timed out") from httpx.ConnectTimeout("timed out")
+        if self.answers is not None:
+            self.answers -= 1
         if place in self.refuses:
             raise self.error(self.refuses[place])
         self.did.append(f"{what} {place}")
@@ -477,6 +485,105 @@ async def test_a_disarm_says_what_it_left_and_lifts_the_rest(target: _Target) ->
     await target.arm()
     await target.settle()
     assert target.device.where(target.value) == ["blocked"]
+
+
+@pytest.mark.parametrize("target", list(_KINDS), indirect=True)
+async def test_a_disarm_ends_at_the_first_call_without_an_answer(target: _Target) -> None:
+    """Each one takes 20 seconds. A hundred of them would keep the target, and a worker, for
+    half an hour, and the page would say nothing until the end."""
+    last = target.value[:-1]
+    values = [f"{last}{n}" for n in (7, 8, 9)]
+    if target.kind == "meraki":
+        target.device.seen["N_1"].update(values)
+    blocks = [await target.block(value) for value in values]
+    target.device.answers = 1
+    await target.disarm()
+    await target.work()
+    assert target.device.unanswered == 1
+    assert (await target.row()).last_block_sync_error == "disarm-lift failed: timed out"
+    left = {value for value in values if target.device.where(value)}
+    assert len(left) == 2
+    said = [await target.says(block) for block in blocks]
+    assert sorted(said) == [[], [("pushed", None)], [("pushed", None)]]
+    ((gone,),) = [entry["removed"] for entry in (await target.audited())[3:]]
+    assert {gone} == set(values) - left
+
+    # It answers again: armed and disarmed once more, all of them come off.
+    target.device.answers = None
+    await target.arm()
+    await target.settle()
+    await target.disarm()
+    await target.work()
+    assert [target.device.where(value) for value in values] == [[], [], []]
+    assert (await target.row()).last_block_sync_error is None
+
+
+@MERAKI
+async def test_a_disarm_does_not_ask_every_network_when_none_answers(target: _Target) -> None:
+    """A block of a version that did not keep where: each network is asked for the client."""
+    block = await _blocked_by_an_older_version(target, "N_1", "N_2")
+    asked: list[str] = []
+
+    async def away(network_id: str, mac: str) -> None:
+        asked.append(network_id)
+        raise MerakiClientError("timed out") from httpx.ConnectTimeout("timed out")
+
+    target.device.find_client = away
+    await target.disarm()
+    await target.work()
+    assert asked == ["N_1"]
+    assert (await target.row()).last_block_sync_error == "disarm-lift failed: timed out"
+    assert await target.says(block) == [("pushed", None)]
+
+
+@pytest.mark.parametrize("target", list(_KINDS), indirect=True)
+async def test_a_disarm_that_breaks_is_said_on_the_target(
+    target: _Target, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No sweep comes after it, so nobody would know that the blocks are still in force."""
+    if target.kind == "meraki":
+        target.device.seen["N_1"].add(MAC)
+    block = await target.block()
+    with monkeypatch.context() as broken:
+
+        def stop(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("the worker was stopped")
+
+        broken.setattr(reconcile, "_lift", stop)
+        await target.disarm()
+        await target.work()
+    said = (await target.row()).last_block_sync_error
+    assert said is not None and "RuntimeError" in said
+    assert await target.says(block) == [("pushed", None)]
+    assert len(await target.audited(result="error")) == 1
+
+
+@pytest.mark.parametrize("target", ["unifi"], indirect=True)
+@pytest.mark.parametrize("then", ["the next pass", "another site"])
+async def test_a_client_whose_block_was_not_answered_in_time_is_on_record(
+    target: _Target, then: str
+) -> None:
+    """The controller has blocked it, and the answer was lost."""
+    write = target.device.block_client
+
+    async def late(site: str, mac: str) -> None:
+        await write(site, mac)
+        raise UnifiClientError("timed out") from httpx.ReadTimeout("timed out")
+
+    target.device.block_client = late
+    block = await target.block()
+    assert await target.says(block) == [("error", "timed out")]
+    assert await target.audited() == []
+
+    target.device.block_client = write
+    if then == "another site":
+        await target.arm("blocked")
+    await target.settle()
+    assert target.device.where(MAC) == ["blocked" if then == "another site" else "trial"]
+    assert await target.says(block) == [("pushed", None)]
+    assert [entry["added"] for entry in await target.audited()] == [[MAC]]
+    await target.lift(block)
+    assert target.device.where(MAC) == []
 
 
 @ONE_PLACE

@@ -33,6 +33,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -364,15 +365,31 @@ def _named(value: str, place: str, here: str) -> str:
     return value if place == here else f"{value} ({place})"
 
 
+def _unanswered(exc: Exception) -> bool:
+    """The device was not reached, or its answer did not come. So it did not say no."""
+    return isinstance(exc.__cause__, httpx.TransportError)
+
+
 async def _take_from(
-    value: str, places: Iterable[str], take: _Take, called: Callable[[str], str]
+    value: str,
+    places: Iterable[str],
+    take: _Take,
+    called: Callable[[str], str],
+    *,
+    disarm: bool = False,
 ) -> dict[str, str]:
-    """Take a value out of ``places``. Returns the ones it is still in, with the reason."""
+    """Take a value out of ``places``. Returns the ones it is still in, with the reason.
+
+    A ``disarm`` ends at the first call without an answer: it has every value of the
+    target to lift, and each call would wait its 20 seconds. A pass goes on, so that the
+    blocks that are in force get their turn."""
     stuck: dict[str, str] = {}
     for place in places:
         try:
             await take(place, value)
         except _CLIENT_ERRORS as exc:
+            if disarm and _unanswered(exc):
+                raise
             stuck[place] = f"could not be lifted from {called(place)}: {exc}"
     return stuck
 
@@ -384,6 +401,8 @@ async def _lift(
     here: str,
     take: _Take,
     called: Callable[[str], str],
+    *,
+    disarm: bool = False,
 ) -> None:
     """Take values off the device, each from where it was put. A row goes when its value
     is gone from everywhere."""
@@ -391,7 +410,7 @@ async def _lift(
         if b is not None:
             if push.places is None and not here:
                 continue  # not known where it was put, and no name is set to look in
-            stuck = await _take_from(b.value, _places(push, here), take, called)
+            stuck = await _take_from(b.value, _places(push, here), take, called, disarm=disarm)
             if stuck:
                 push.places = list(stuck)
                 push.push_status = "error"
@@ -779,7 +798,7 @@ async def reconcile_unifi(db: AsyncSession, controller: UnifiController) -> Bloc
                 )
                 if is_pushed and not stale and not _elsewhere(push, site):
                     continue
-                new = push is None or site not in (push.places or ())
+                new = push is None or push.last_pushed_at is None or site not in (push.places or ())
                 try:
                     await client.block_client(site, b.value)
                     # Blocked on the new site by now, so it can leave the one before.
@@ -790,7 +809,16 @@ async def reconcile_unifi(db: AsyncSession, controller: UnifiController) -> Bloc
                         summary.added += 1
                 except UnifiClientError as exc:
                     _upsert_push(
-                        db, push, b.id, "unifi", controller.id, now, status="error", error=str(exc)
+                        db,
+                        push,
+                        b.id,
+                        "unifi",
+                        controller.id,
+                        now,
+                        status="error",
+                        error=str(exc),
+                        # Without an answer it can be blocked there, so a lift has to go there.
+                        place=site if _unanswered(exc) else None,
                     )
                     summary.errors += 1
     except UnifiClientError as exc:
@@ -993,11 +1021,16 @@ def meraki_config_error(org: MerakiOrg) -> str | None:
 
 
 async def _meraki_find(
-    client: MerakiClient, networks: list, mac: str, unasked: dict[str, str]
+    client: MerakiClient,
+    networks: list,
+    mac: str,
+    unasked: dict[str, str],
+    *,
+    disarm: bool = False,
 ) -> list[str]:
     """A place, ``<network>/<client>``, for every network that knows a MAC address. A
     network that could not be asked goes into ``unasked`` with the reason, and is not
-    asked again in this pass."""
+    asked again in this pass. ``disarm``: see ``_take_from``."""
     places: list[str] = []
     for net in networks:
         if net.id in unasked:
@@ -1005,6 +1038,8 @@ async def _meraki_find(
         try:
             client_id = await client.find_client(net.id, mac)
         except MerakiClientError as exc:
+            if disarm and _unanswered(exc):
+                raise
             unasked[net.id] = f"could not ask network {net.name or net.id}: {exc}"
             continue
         if client_id is not None:
@@ -1053,6 +1088,8 @@ async def _meraki_lift(
     networks: list,
     unasked: dict[str, str],
     taken: list[str],
+    *,
+    disarm: bool = False,
 ) -> None:
     """Set the clients back to Normal, each in the networks where it was blocked."""
     names = {net.id: net.name or net.id for net in networks}
@@ -1078,19 +1115,19 @@ async def _meraki_lift(
             known.append((push, b))
             continue
         # Blocked by a version that did not keep where: every network that knows the client.
-        places = await _meraki_find(client, networks, b.value, unasked)
+        places = await _meraki_find(client, networks, b.value, unasked, disarm=disarm)
         left = list(unasked.values())
         if not left and not places and push.last_pushed_at is not None:
             left = [_MERAKI_UNSEEN]
         if left:
-            stuck = await _take_from(b.value, places, take, called)
+            stuck = await _take_from(b.value, places, take, called, disarm=disarm)
             push.push_status = "error"
             push.last_error = "; ".join([*stuck.values(), *left])
             summary.errors += 1
         else:
             push.places = places
             known.append((push, b))
-    await _lift(db, summary, known, "", take, called)
+    await _lift(db, summary, known, "", take, called, disarm=disarm)
 
 
 async def preview_meraki(db: AsyncSession, org: MerakiOrg) -> TargetDiff:
@@ -1351,7 +1388,7 @@ async def lift_all_for_target(
                 await _opnsense_renamed(client, alias, held, pushes, block_by_id)
                 put_in = {place for push in pushes.values() for place in _places(push, alias)}
                 take = _opnsense_take(client, alias, lists, removed_vals)
-                await _lift(db, summary, rows, alias, take, _ALIAS)
+                await _lift(db, summary, rows, alias, take, _ALIAS, disarm=True)
                 gone = sorted(name for name in put_in & lists.keys() if lists[name] is None)
                 if gone:
                     left = (
@@ -1377,7 +1414,7 @@ async def lift_all_for_target(
             site = _unifi_site(controller)
             async with _unifi_client(controller) as client:
                 take = _unifi_take(client, site, removed_vals)
-                await _lift(db, summary, rows, site, take, _SITE)
+                await _lift(db, summary, rows, site, take, _SITE, disarm=True)
         elif target_kind == "paloalto":
             fw = target
             assert isinstance(fw, PANOSFirewall)
@@ -1388,7 +1425,7 @@ async def lift_all_for_target(
                 regs = await client.list_registered_ips(tag) if tag else []
                 members = {tag: {r.ip for r in regs}} if tag else {}
                 take = _panos_take(client, tag, members, removed_vals)
-                await _lift(db, summary, rows, tag, take, _TAG)
+                await _lift(db, summary, rows, tag, take, _TAG, disarm=True)
         else:
             org = target
             assert isinstance(org, MerakiOrg)
@@ -1396,11 +1433,14 @@ async def lift_all_for_target(
                 return summary  # no org/creds to work with; leave rows as-is
             async with _meraki_client(org) as client:
                 networks = await client.list_networks(list(org.network_ids or []))
-                await _meraki_lift(db, summary, rows, client, networks, {}, removed_vals)
+                await _meraki_lift(
+                    db, summary, rows, client, networks, {}, removed_vals, disarm=True
+                )
     except _CLIENT_ERRORS as exc:
         summary.ok = False
         summary.error = str(exc)
         target.last_block_sync_error = f"disarm-lift failed: {exc}"
+        _audit_device_push(db, target_kind, target.id, target.name, [], removed_vals)
         return summary
 
     target.last_block_sync_error = left

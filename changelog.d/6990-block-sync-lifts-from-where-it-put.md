@@ -9,7 +9,8 @@
   out of there. When you change the name, blocks in force move along: into the
   new one first, then out of the old one. What a device refuses stays on the
   page as an error, with the name of the place, until it is out. Two pushes to
-  one target no longer run at the same time.
+  one target no longer run at the same time. When switching a target off fails
+  half way, the target says so.
 - Blocks from before this upgrade count as put where their target points at the
   upgrade (#6990). If you changed an alias, tag or site before, look for
   leftovers in the old one on the device.
