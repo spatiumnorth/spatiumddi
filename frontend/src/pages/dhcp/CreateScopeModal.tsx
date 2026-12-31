@@ -682,7 +682,9 @@ function ScopeModalForm({
             else diff.relay_addresses = merged;
           }
         }
-        if (Object.keys(diff).length === 0) return scope!;
+        // On a Windows group a Save with nothing changed still goes: it is
+        // what creates the scope on a server that does not have it (#7386).
+        if (Object.keys(diff).length === 0 && !writesToWindows) return scope!;
         return dhcpApi.updateScope(
           scope!.id,
           diff as Partial<DHCPScope>,

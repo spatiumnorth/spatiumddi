@@ -1,7 +1,8 @@
 /**
  * @vitest-environment jsdom
  *
- * New DHCP Scope says what a blank pool does on a Windows group (#7385).
+ * On a Windows DHCP group a Save with nothing changed still reaches the server
+ * (#7386), and New DHCP Scope says what a blank pool does there (#7385).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -80,6 +81,24 @@ afterEach(() => {
 });
 
 describe("CreateScopeModal on a Windows group", () => {
+  it("sends a Save with nothing changed", async () => {
+    windows.members = [{ server_id: "w" }];
+    open(SCOPE);
+    await screen.findByText(/^g( \(|$)/);
+    fireEvent.submit(form());
+    await waitFor(() => expect(updateScope).toHaveBeenCalledTimes(1));
+    expect(updateScope.mock.calls[0][1]).toEqual({});
+  });
+
+  it("sends nothing for a group without Windows", async () => {
+    const onClose = vi.fn();
+    open(SCOPE, onClose);
+    await screen.findByText(/^g( \(|$)/);
+    fireEvent.submit(form());
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(updateScope).not.toHaveBeenCalled();
+  });
+
   it("says that a blank pool hands out nothing", async () => {
     windows.members = [{ server_id: "w" }];
     open(undefined);

@@ -1,4 +1,5 @@
-"""A Windows DHCP scope hands out no address nobody asked for (#7385).
+"""A Windows DHCP scope hands out no address nobody asked for (#7385), and a
+server that gets a scope anew gets all of it (#7386).
 
 ``FakeWindows`` models a server's scopes the way the cmdlets behave: one range
 per scope, exclusions that must lie in it and must not overlap, reservations,
@@ -12,11 +13,12 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import windows
 from app.drivers.dhcp.base import ReservationResult
-from app.models.dhcp import DHCPPool
+from app.models.dhcp import DHCPPool, DHCPStaticAssignment
 from app.services.dhcp import pull_leases as pl
 from app.services.dhcp import windows_writethrough as wt
 from app.services.dhcp.windows_failover import effective_ranges
@@ -239,6 +241,92 @@ async def test_the_sync_leaves_the_rows_of_such_a_scope(db_session, monkeypatch)
     _patch(monkeypatch, [{**wire_scope(pools=[]), "serves_none": True}])
     result = await pl.pull_leases_from_server(db_session, srv, apply=True)
     assert result.pools_removed == 0 and not result.errors
+
+
+# ── #7386 ──
+
+
+async def _full_scope(db: AsyncSession):
+    """The issue's scope: a range, an exclusion in it, three reservations."""
+    scope = await _scope(db)
+    for start, end, kind in (
+        ("10.30.0.1", "10.30.0.254", "dynamic"),
+        ("10.30.0.1", "10.30.0.30", "excluded"),
+    ):
+        db.add(DHCPPool(scope_id=scope.id, start_ip=start, end_ip=end, pool_type=kind))
+    for n in (40, 41, 42):
+        db.add(
+            DHCPStaticAssignment(
+                scope_id=scope.id,
+                ip_address=f"10.30.0.{n}",
+                mac_address=f"02:00:00:00:00:{n}",
+                description=f"device {n}",
+            )
+        )
+    await db.flush()
+    return scope
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_creates_the_scope_sends_all_of_it(db_session, win) -> None:
+    scope = await _full_scope(db_session)
+    await wt.push_scope_upsert(db_session, scope)
+    sc = win.scopes[SID]
+    assert sc["exclusions"] == [("10.30.0.1", "10.30.0.30")]
+    assert len(sc["reservations"]) == 3
+    assert sc["active"] is True
+    assert win.on_with_reservations == [0], "switched on only after the reservations"
+    assert win.handed_out() == 224
+
+
+@pytest.mark.asyncio
+async def test_an_exclusion_outside_the_range_does_not_fail_the_save(db_session, win) -> None:
+    """The fake refuses one outside the range, as Windows may."""
+    scope = await _scope(db_session)
+    for start, end, kind in (
+        ("10.30.0.100", "10.30.0.199", "dynamic"),
+        ("10.30.0.1", "10.30.0.9", "excluded"),
+    ):
+        db_session.add(DHCPPool(scope_id=scope.id, start_ip=start, end_ip=end, pool_type=kind))
+    await db_session.flush()
+    await wt.push_scope_upsert(db_session, scope)
+    assert win.handed_out() == 100
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reservation_leaves_no_scope_behind(db_session, win) -> None:
+    scope = await _full_scope(db_session)
+    win.refuse_reservations = {"10.30.0.41"}
+    with pytest.raises(wt.WindowsPushError) as err:
+        await wt.push_scope_upsert(db_session, scope)
+    assert "10.30.0.41: Windows says no" in err.value.detail
+    assert win.scopes == {}
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_says_to_save_and_the_save_works(client, db_session, win) -> None:
+    scope = await _full_scope(db_session)
+    token = await _token(db_session)
+    await db_session.commit()
+    body = {"ip_address": "10.30.0.50", "mac_address": "02:00:00:00:00:50"}
+    scope_id = scope.id
+    url = f"/api/v1/dhcp/scopes/{scope_id}/statics"
+
+    res = await client.post(url, json=body, headers=_auth(token))
+    assert res.status_code == 409, res.text
+    assert "click Save" in res.json()["detail"]
+    await db_session.rollback()  # the request's session is this one
+
+    # The console's Save with nothing changed.
+    res = await client.put(f"/api/v1/dhcp/scopes/{scope_id}", json={}, headers=_auth(token))
+    assert res.status_code == 200, res.text
+    res = await client.post(url, json=body, headers=_auth(token))
+    assert res.status_code == 201, res.text
+    assert len(win.scopes[SID]["reservations"]) == 4
+    rows = await db_session.execute(
+        select(DHCPStaticAssignment).where(DHCPStaticAssignment.scope_id == scope_id)
+    )
+    assert len(rows.scalars().all()) == 4
 
 
 # ── the script itself ──

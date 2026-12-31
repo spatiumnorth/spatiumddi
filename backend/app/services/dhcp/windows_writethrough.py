@@ -25,7 +25,8 @@ Why write-through per object (instead of a bundle push):
     blast radius of any failure scoped to the object being edited.
 
 A scope write also owns the whole-range exclusion that stands for "no
-dynamic pool" (#7385).
+dynamic pool" (#7385), and a member that gets the scope anew gets its
+exclusions and reservations with it, all or nothing (#7386).
 
 **Atomicity caveat (#426).** A reservation *relocation* (MAC change, or
 an IP-only change — Windows can't move a reservation's IP via ``Set-``)
@@ -105,7 +106,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dhcp import get_driver
-from app.drivers.dhcp.base import RemoveReservationItem
+from app.drivers.dhcp.base import RemoveReservationItem, ReservationItem
 from app.drivers.dhcp.windows import failover_management_blocker
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPStaticAssignment
 from app.models.ipam import Subnet
@@ -608,9 +609,14 @@ async def _apply_to_members(
             f"Scope {net} does not exist on "
             f"{'the Windows DHCP server' if len(servers) == 1 else 'any Windows DHCP server'} "
             f"in this group ({_names(servers)}), so there is nothing to add the {what} to. "
-            f"It may have been deleted on Windows; run Sync on the server to re-read "
-            f"its scopes"
-            + (", or re-save the scope to create it again." if len(servers) == 1 else "."),
+            f"It may have been deleted on Windows, or the server is new. Open the scope "
+            f"and click Save"
+            + (
+                f": that creates it on {servers[0].name} again"
+                if len(servers) == 1
+                else ", choosing where it goes if asked: that creates it again"
+            )
+            + f", with its exclusions and reservations. Then add the {what}.",
             status_code=409,
         )
 
@@ -680,6 +686,42 @@ def _split_exclusions(
     return sorted(within), sorted(outside)
 
 
+async def _scope_reservations(
+    db: AsyncSession, scope: DHCPScope, scope_id: str
+) -> list[ReservationItem]:
+    """The scope's reservations, for a server that gets the scope anew."""
+    res = await db.execute(
+        select(DHCPStaticAssignment)
+        .where(DHCPStaticAssignment.scope_id == scope.id)
+        .order_by(DHCPStaticAssignment.ip_address)
+    )
+    return [
+        ReservationItem(
+            scope_id=scope_id,
+            ip_address=str(st.ip_address),
+            mac_address=str(st.mac_address),
+            hostname=st.hostname or "",
+            description=st.description or "",
+        )
+        for st in res.scalars().all()
+        if st.mac_address is not None  # DUID-only: Windows scopes here are v4
+    ]
+
+
+async def _send_reservations(server: DHCPServer, items: list[ReservationItem]) -> None:
+    results = await get_driver(server.driver).apply_reservations(  # type: ignore[attr-defined]
+        server, items=items
+    )
+    # The driver answers one result per item, in order.
+    failed = [(it, r.error) for it, r in zip(items, results, strict=True) if not r.ok]
+    if failed:
+        named = "; ".join(f"{it.ip_address}: {error}" for it, error in failed[:3])
+        more = f" (and {len(failed) - 3} more)" if len(failed) > 3 else ""
+        raise RuntimeError(
+            f"{len(failed)} of {len(items)} reservations of the scope were refused: {named}{more}"
+        )
+
+
 async def push_scope_upsert(
     db: AsyncSession,
     scope: DHCPScope,
@@ -688,6 +730,7 @@ async def push_scope_upsert(
     placement: WindowsPlacement | None = None,
     exclude_pool_ids: set[uuid.UUID] | None = None,
     drop_exclusions: Sequence[tuple[str, str]] = (),
+    with_children: bool = True,
 ) -> None:
     """Push a scope create/update to the agentless members of the scope's group.
 
@@ -706,7 +749,10 @@ async def push_scope_upsert(
     that already hold the scope are written, update-only. ``placement``
     decides where a scope no member holds yet goes (``WindowsPlacement``).
 
-    ``exclude_pool_ids`` are pools being
+    A member that does not have the scope gets it with its exclusions and
+    reservations, all or nothing (#7386), and switched on only once they are
+    there. ``with_children=False`` is for the Trash restore, which sends them
+    one by one and keeps what it can. ``exclude_pool_ids`` are pools being
     deleted; ``drop_exclusions`` are ranges that stopped being excluded.
     """
     # Cloud/REST members first — independent of, and not gated by, the Windows
@@ -742,15 +788,20 @@ async def push_scope_upsert(
     create = {server.id: missing for server, missing in plan.targets}
     scope_id = str(net.network_address)
     lease_seconds = int(scope.lease_time or 86400)
-    # Which members had the whole-range exclusion of a scope with no dynamic
-    # pool when they were first read, before any write.
+    # What each member had when it was first read, before any write: no scope,
+    # or the whole-range exclusion of a scope that had no dynamic pool.
+    absent: set[Any] = set()
     blanketed: set[Any] = set()
     seen: set[Any] = set()
 
     async def _write(server: DHCPServer) -> None:
+        creating = create[server.id] and server.id in absent
+        items = await _scope_reservations(db, scope, scope_id) if creating and with_children else []
         exclusions: dict[str, Any]
         if serves_none:
             exclusions = {"exact": True, "want": [block]}
+        elif creating:
+            exclusions = {"exact": True, "want": keep if with_children else []}
         else:
             exclusions = {
                 "exact": False,
@@ -758,6 +809,9 @@ async def push_scope_upsert(
                 "want": keep,
                 "drop": [f"{a} {b}" for a, b in drop_exclusions],
             }
+        # Switched on after the reservations, so no device with one is given
+        # another address in between.
+        held = bool(scope.is_active and items)
         applied = await get_driver(server.driver).apply_scope(  # type: ignore[attr-defined]
             server,
             scope_id=scope_id,
@@ -767,7 +821,7 @@ async def push_scope_upsert(
             name=scope.name or "",
             description=scope.description or "",
             lease_seconds=lease_seconds,
-            is_active=bool(scope.is_active),
+            is_active=bool(scope.is_active) and not held,
             options=canonical_domain_options(scope.options),
             create_if_missing=create[server.id],
             exclusions=exclusions,
@@ -781,7 +835,7 @@ async def push_scope_upsert(
                 f"try again.",
                 status_code=409,
             )
-        if server.id in blanketed:
+        if with_children and (creating or server.id in blanketed):
             for first, last in outside:
                 try:
                     await get_driver(server.driver).apply_exclusion(  # type: ignore[attr-defined]
@@ -795,6 +849,12 @@ async def push_scope_upsert(
                         range=f"{first}-{last}",
                         error=str(exc),
                     )
+        if items:
+            await _send_reservations(server, items)
+        if held:
+            await get_driver(server.driver).set_scope_state(  # type: ignore[attr-defined]
+                server, scope_id, active=True
+            )
 
     async def _read(server: DHCPServer) -> Any:
         state = await get_driver(server.driver).read_scope_state(server, scope_id)  # type: ignore[attr-defined]
@@ -804,6 +864,8 @@ async def push_scope_upsert(
             state["lease"] = lease_seconds
         if server.id not in seen:
             seen.add(server.id)
+            if state.get("present") is False:
+                absent.add(server.id)
             if block in state.get("exclusions", []):
                 blanketed.add(server.id)
         return state
@@ -1011,7 +1073,7 @@ async def push_scope_restore(db: AsyncSession, scope: DHCPScope) -> None:
     # recovery action should do. Log and bail: the children cannot land if the
     # scope isn't there, so continuing would only add noise.
     try:
-        await push_scope_upsert(db, scope)
+        await push_scope_upsert(db, scope, with_children=False)
     except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
         logger.warning(
             "windows_dhcp_push_scope_restore_scope_failed",
