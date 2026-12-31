@@ -1103,6 +1103,12 @@ Verified against kea-dhcp4 3.0.3, a client matching a `DROP` client-class
 increments it once per packet, and a `DROP` class is exactly what the shipped
 DHCP MAC blocklist renders. See [`DHCP.md` §4c](features/DHCP.md).
 
+None of the three counts a reply that Kea made and could not send because the
+send buffer of its socket was full (#7199). Kea 3.2.1 keeps no statistic for it:
+its log line `DHCP4_PACKET_SEND_FAIL` is the only trace. See
+[`DHCP.md` §4c](features/DHCP.md#replies-kea-could-not-send-7199), also for the
+size of that buffer.
+
 **All three are nullable, and NULL means UNMEASURED.** `queue_evicted` is
 also NULL on a DHCPv6-only server and, where it is derived, when the agent
 cannot open a raw socket and for the bucket in which its counting socket

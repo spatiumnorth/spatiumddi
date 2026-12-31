@@ -1423,13 +1423,20 @@ before reaching for them:
 
   **Docker Compose and plain Kubernetes** cannot set it from the container:
   `net.core.*` is not a namespaced sysctl. Set it on the host that runs Kea,
-  then restart the Kea container (only sockets opened afterwards see it):
+  then restart the Kea container (only sockets opened afterwards see it). The
+  two `wmem` lines are the send buffer's, for
+  [the replies](#replies-kea-could-not-send-7199):
 
   ```
   echo 'net.core.rmem_default = 1048576
-  net.core.rmem_max = 1048576' | sudo tee /etc/sysctl.d/60-spatium-net.conf
+  net.core.rmem_max = 1048576
+  net.core.wmem_default = 1048576
+  net.core.wmem_max = 1048576' | sudo tee /etc/sysctl.d/60-spatium-net.conf
   sudo sysctl --system
   ```
+
+  On Linux 6.18 and later leave the two `_max` lines out: those limits are 4 MiB
+  there already. The two defaults are not.
 
   Read it back with `ss -uanm 'sport = :67'`: `rb` is the buffer size and `d`
   is the drop count.
@@ -1705,6 +1712,37 @@ a fresh baseline, so on the Stats tab that minute is a gap, not a NULL.
 Each of these goes the safe way, and is under-counted instead: traffic Kea
 serves on an address other than the interface's primary one, and traffic
 it receives on an interface outside its `interfaces` list.
+
+### Replies Kea could not send (#7199)
+
+A burst can also cost replies on the way out. In `raw` mode (the default)
+kea-dhcp4 does not wait when the send buffer of its socket is full, and it does
+not try again. The lease is there, but the client was not told and has to ask
+again. It takes a burst of several hundred requests a second and a network
+interface that stands still for a moment, as that of a virtual machine on a busy
+host can.
+
+| `net.core.wmem_default` | Replies that wait in it | At 700 replies a second |
+|---|---|---|
+| 212,992 bytes, the kernel's own | about 160 | a quarter of a second |
+| **1 MiB**, on the appliance | about 800 | a little more than a second |
+
+Kea never sets the size itself, so the appliance sets it for the whole node, in
+the same file as the receive buffer.
+[The lines for a Docker or Kubernetes host](#what-actually-helps) are above. The
+warning there about a large receive buffer does not apply here. Requests in a
+receive buffer still have to be worked through, and the last one is answered
+late. Replies in the send buffer are ready and leave as soon as the interface
+runs again, so none waits longer than the standstill lasts.
+
+**No counter shows this loss.** Kea 3.2.1 has no statistic for it, so
+`socket_drop`, `queue_evicted` and `receive_drop` stay as they were. The DHCP
+server's log has a line `DHCP4_PACKET_SEND_FAIL` with `errno=11` for each lost
+reply, though in a burst some of these lines may not reach the Logs tab. In the
+numbers of that minute, fewer ACKs than REQUESTs is the only sign.
+
+On the node, `ss -0anm` lists Kea's raw sockets. In the `skmem` field `tb` is the
+size of the send buffer and `t` what waits in it right now.
 
 ## 4d. An OOM-killed Kea is reported (#2023)
 
