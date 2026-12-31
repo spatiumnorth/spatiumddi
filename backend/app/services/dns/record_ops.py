@@ -603,29 +603,13 @@ def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
     reaches only the primary leaves secondaries' queues behind, the fan-out
     bug #934 fixed).
 
-    **This predicate is name-scoped, and that is a decision, not an accident
-    of the schema (#964).** ``DNSRecordOp`` carries ``server_id`` +
-    ``zone_name`` and no view discriminator, while ``DNSZone`` is unique on
-    ``(group_id, view_id, name)`` — so under split-horizon (#24) the same name
-    legitimately exists twice in one group, and a sweep for ``internal``'s
-    ``example.com.`` also discards ``external``'s queued ops on the same
-    servers.
-
-    Why that is accepted rather than fixed with a view column: under
-    split-horizon the incremental op path does not run at all. When a group
-    has views (or geo steering) ``agent_config.build_config_bundle`` folds
-    records INTO the structural fingerprint, so every record change is a full
-    view-correct re-render from the database — and it ships no
-    ``pending_record_ops``, retiring every queued op for the server as
-    ``applied`` on each bundle build instead. A sibling view's op the sweep
-    discards was therefore never going to reach ``nsupdate``: the over-sweep
-    costs nothing. In a flat group the same name cannot exist twice (the
-    create route 409s it), so the predicate is exact there. Ops now carry
-    ``zone_id`` too (set on every enqueue path, used where per-view
-    attribution matters: the pending-ops list narrowed to a token's zones),
-    but rows queued before that column existed have it NULL, so keying this
-    predicate on it would need this name-scoped fallback anyway, to guard a
-    path the incremental op flow never takes under split-horizon.
+    **It takes this zone's own ops, not every op of its name (#7274).** A
+    zone can be made again while the old row is in the Trash, and two views
+    hold the same name. Purging or deleting one of them must not drop what
+    waits for the other: record changes of a live zone, or a DNSSEC rollover,
+    which a group with views sends by itself (#1946). So the match is on
+    ``zone_id``. The name alone decides only for rows that have none: queued
+    before the column existed, or for a zone not yet flushed (#964).
 
     Every zone-scoped sweep and count goes through here so the decision lives
     in one place; ``tests/test_dns_record_ops_sweep.py`` pins both the
@@ -634,6 +618,7 @@ def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
     return [
         DNSRecordOp.server_id.in_(select(DNSServer.id).where(DNSServer.group_id == group_id)),
         DNSRecordOp.zone_name == zone.name,
+        or_(DNSRecordOp.zone_id == zone.id, DNSRecordOp.zone_id.is_(None)),
         DNSRecordOp.state.in_(QUEUED_OP_STATES),
         # A zone create / delete still owed to a turned-off server is about the
         # zone itself, not a record change waiting in it (#7084).
@@ -656,7 +641,8 @@ async def queued_op_counts(
     that starts from its cached bundle reports what it serves, which can match
     or pass the target while a record op is still undelivered. Until the op is
     acknowledged the server is not in sync for that zone, whatever its serial
-    says. Name-scoped like :func:`queued_zone_ops_where`, for the same reason.
+    says. Counted by name: the rows carry no view, and a server-state is per
+    name.
     The create of a zone in the Trash is left out (#7178): a live zone of the
     same name is not waiting for it.
     """
@@ -696,8 +682,8 @@ async def sweep_zone_ops(db: AsyncSession, zone: DNSZone, group_id: uuid.UUID) -
     Used when the ops can no longer apply: the zone is being permanently
     deleted, or moved out of the group whose servers they target (pass the
     OLD group). Applied / failed rows are history, not queued work, and are
-    kept. Name-scoped — see :func:`queued_zone_ops_where` for the
-    split-horizon caveat (#964).
+    kept. Another zone of the same name keeps its own — see
+    :func:`queued_zone_ops_where` (#7274).
     """
     # Locked ascending first (``row_locks``): a DELETE alone takes its rows in
     # scan order, which can cross a server move or a poll locking the same
