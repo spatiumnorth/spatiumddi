@@ -431,7 +431,8 @@ async def test_a_backup_is_tried_on_a_new_installation_before_the_real_one(
 
     last_week = await backup()
     await old.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
-    await site.execute(update(DNSServer).values(last_seen_at=func.now()))
+    # The new machine asks for the old one's name minutes after that, not at the same moment.
+    await site.execute(update(DNSServer).values(last_seen_at=func.now() - timedelta(minutes=5)))
     fresh = await backup()
     servers = select(DNSServerGroup.name, DNSServer.name).join(DNSServer)
     group_name, server_name = (await site.db.execute(servers)).one()
