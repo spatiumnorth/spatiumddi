@@ -19,7 +19,8 @@ Parallels the Kubernetes reconciler. Notable differences:
   router does, so these subnets look "normal" in the UI.
 * **Default-network filtering.** Docker's default unconfigured
   ``bridge`` (172.17.0.0/16), ``host``, and ``none`` are skipped
-  unless ``include_default_networks=True`` on the host row.
+  unless ``include_default_networks=True`` on the host row. A skipped
+  network's container addresses are skipped with it (#7215).
 * **Swarm overlay networks.** Cluster-wide, not per-host. Skipped
   in this reconciler — see Phase-3 note in CLAUDE.md.
 * **Container mirroring is opt-in** via ``host.mirror_containers``
@@ -241,6 +242,11 @@ def _compute_desired(
     # don't strictly need this because ``subnet_for_address`` works
     # off the Subnet rows in the DB, but we use the gateway data to
     # seed gateway placeholder rows.
+    # The same pass says which container addresses are mirrored: only one
+    # inside a range of a mirrored network it is bound to (#7215). Matching
+    # by address too, not by name alone, leaves out what a stopped container
+    # still says about a network that was removed or made again.
+    mirrored: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
     for n in networks:
         if n.scope in _SWARM_SKIP_SCOPES:
             continue
@@ -250,6 +256,7 @@ def _compute_desired(
             parsed = _parse_net(cidr)
             if parsed is None:
                 continue
+            mirrored.setdefault(n.name, []).append(parsed)
             subnets.append(
                 _DesiredSubnet(
                     network=cidr,
@@ -260,7 +267,9 @@ def _compute_desired(
             )
 
     addresses: list[_DesiredAddress] = []
-    for c in containers:
+    # The first container at an address keeps it. A stopped one's fixed
+    # address may be in use by a running one meanwhile, so those go last.
+    for c in sorted(containers, key=lambda c: c.state.lower() not in ("running", "paused")):
         if c.state.lower() not in container_status_ok:
             continue
         if c.compose_project and c.compose_service:
@@ -268,7 +277,10 @@ def _compute_desired(
         else:
             hostname = c.name
         desc = f"{c.image} ({c.status})"
-        for _net_name, ip in c.ip_bindings:
+        for net_name, ip in c.ip_bindings:
+            addr = ipaddress.ip_address(ip)
+            if not any(addr in net for net in mirrored.get(net_name, ())):
+                continue
             addresses.append(
                 _DesiredAddress(
                     address=ip,
