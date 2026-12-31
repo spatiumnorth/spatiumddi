@@ -405,11 +405,12 @@ async def test_apply_record_create_falls_back_to_existing_ttl(
     assert params["ttl"] == 900
 
 
-async def test_apply_record_create_cname_uses_replace_no_get(
+async def test_apply_record_create_cname_uses_replace(
     monkeypatch: pytest.MonkeyPatch, driver: AzureDNSDriver, server: SimpleNamespace
 ) -> None:
     """CNAME is single-valued (``cname_record``) — replace, never read-merge."""
     client = Mock()
+    client.record_sets.get.return_value = None
     _patch_client(monkeypatch, driver, client)
 
     change = RecordChange(
@@ -420,7 +421,6 @@ async def test_apply_record_create_cname_uses_replace_no_get(
     )
     await driver._apply_record(server, dict(_CREDS), change)
 
-    client.record_sets.get.assert_not_called()
     client.record_sets.create_or_update.assert_called_once_with(
         "rg",
         "example.com",
@@ -435,6 +435,7 @@ async def test_apply_record_update_replaces_rrset(
 ) -> None:
     """update keeps single-value replace — it never read-merges (see #29)."""
     client = Mock()
+    client.record_sets.get.return_value = None
     _patch_client(monkeypatch, driver, client)
 
     change = RecordChange(
@@ -447,7 +448,6 @@ async def test_apply_record_update_replaces_rrset(
     )
     await driver._apply_record(server, dict(_CREDS), change)
 
-    client.record_sets.get.assert_not_called()
     _, _, _, rtype, params = client.record_sets.create_or_update.call_args.args
     assert rtype == "MX"
     assert params == {

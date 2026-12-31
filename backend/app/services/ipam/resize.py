@@ -844,11 +844,10 @@ async def preview_subnet_resize(
 
     active_leases = 0
     if scope_ids:
+        # An HA pair reports each lease once per member (#6889).
         active_leases = (
             await db.scalar(
-                select(func.count())
-                .select_from(DHCPLease)
-                .where(
+                select(func.count(func.distinct(DHCPLease.ip_address))).where(
                     DHCPLease.scope_id.in_(scope_ids),
                     DHCPLease.state == "active",
                 )

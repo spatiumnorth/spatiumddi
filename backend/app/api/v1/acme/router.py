@@ -443,7 +443,7 @@ async def update_txt(
     await db.commit()
 
     if op is None:
-        # No-op path: value already present, or zone has no primary.
+        # No-op path: value already live, or zone has no primary.
         # Either way we don't block on an op we never enqueued.
         return ACMEUpdateResponse(txt=body.txt)
 

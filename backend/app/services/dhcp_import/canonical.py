@@ -145,7 +145,9 @@ class ImportedScope:
     options: dict[str, Any] = field(default_factory=dict)
     pools: list[ImportedPool] = field(default_factory=list)
     reservations: list[ImportedReservation] = field(default_factory=list)
-    ddns_enabled: bool = False
+    # None when the source does not say (#6723): a new scope then has DDNS
+    # off, and an Overwrite keeps the scope's own setting.
+    ddns_enabled: bool | None = None
     ddns_hostname_policy: str = "client"
     v6_address_mode: str = "stateful"
     # The relay addresses the source selects this subnet by (Kea ``relay``).

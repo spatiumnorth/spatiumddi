@@ -26,6 +26,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
@@ -39,9 +40,10 @@ from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
 from app.models.settings import PlatformSettings
-from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS, prune_receipts
+from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS
 from app.services.agents.spool_status import apply_reported_spool
 from app.services.alerts import _matching_agent_spool_trimmed_subjects
+from app.tasks import prune_logs
 from app.tasks.prune_logs import DEFAULT_RETENTION_HOURS
 
 _RULE = SimpleNamespace(severity="warning")
@@ -515,36 +517,90 @@ async def test_malformed_batch_id_is_422(
 # ── receipt prune ─────────────────────────────────────────────────────────
 
 
+async def _receipts(db: AsyncSession, *rows: tuple[str, timedelta]) -> uuid.UUID:
+    sid, now = uuid.uuid4(), datetime.now(UTC)
+    db.add_all(
+        AgentIngestReceipt(server_id=sid, batch_id=_bid(), stream=stream, received_at=now - age)
+        for stream, age in rows
+    )
+    await db.commit()
+    return sid
+
+
+async def _streams_left(db: AsyncSession, sid: uuid.UUID) -> list[str]:
+    q = select(AgentIngestReceipt.stream).where(AgentIngestReceipt.server_id == sid)
+    return sorted((await db.scalars(q)).all())
+
+
 async def test_prune_removes_only_expired_receipts(db_session: AsyncSession) -> None:
-    sid = uuid.uuid4()
-    now = datetime.now(UTC)
-    db_session.add_all(
-        [
-            AgentIngestReceipt(
-                server_id=sid,
-                batch_id=_bid(),
-                stream="dns.metrics",
-                received_at=now - timedelta(days=RECEIPT_RETENTION_DAYS + 1),
-            ),
-            AgentIngestReceipt(
-                server_id=sid,
-                batch_id=_bid(),
-                stream="dns.metrics",
-                received_at=now - timedelta(days=1),
-            ),
-        ]
+    sid = await _receipts(
+        db_session,
+        ("dns.metrics", timedelta(days=RECEIPT_RETENTION_DAYS + 1)),
+        ("dns.metrics", timedelta(days=1)),
     )
-    await db_session.commit()
-    assert await prune_receipts(db_session) == 1
+    first = await prune_logs._sweep_with_session(db_session)
+    assert first["agent_ingest_receipt_removed"] == 1
     # Idempotent: a second pass finds nothing.
-    assert await prune_receipts(db_session) == 0
-    await db_session.commit()
-    remaining = await db_session.scalar(
-        select(func.count())
-        .select_from(AgentIngestReceipt)
-        .where(AgentIngestReceipt.server_id == sid)
+    again = await prune_logs._sweep_with_session(db_session)
+    assert again["agent_ingest_receipt_removed"] == 0
+    assert await _streams_left(db_session, sid) == ["dns.metrics"]
+
+
+# #7241: the log streams.
+async def test_a_log_receipt_goes_after_days_and_the_others_stay(db_session: AsyncSession) -> None:
+    age = timedelta(days=3, hours=1)  # past 24 h of logs + 2 days
+    counted = ("dhcp.lease_events", "dhcp.metrics", "dns.metrics", "not.known")
+    sid = await _receipts(
+        db_session,
+        *((s, age) for s in ("dns.query_log", "dhcp.log", *counted)),
+        ("dns.query_log", timedelta(days=2, hours=23)),
     )
-    assert remaining == 1
+    result = await prune_logs._sweep_with_session(db_session)
+    assert (result["agent_ingest_receipt_removed"], result["log_receipt_retention_hours"]) == (
+        2,
+        72,
+    )
+    assert await _streams_left(db_session, sid) == sorted((*counted, "dns.query_log"))
+
+
+@pytest.mark.parametrize(("hours", "kept_hours"), [(1, 72), (24, 72), (168, 216)])
+async def test_log_receipts_outlive_the_log_window(
+    db_session: AsyncSession, hours: int, kept_hours: int
+) -> None:
+    settings_row = await db_session.get(PlatformSettings, 1)
+    if settings_row is None:
+        settings_row = PlatformSettings(id=1)
+        db_session.add(settings_row)
+    settings_row.log_retention_hours = hours
+    sid = await _receipts(
+        db_session,
+        ("dns.query_log", timedelta(hours=kept_hours - 1)),
+        ("dhcp.log", timedelta(hours=kept_hours + 1)),
+    )
+    await prune_logs._sweep_with_session(db_session)
+    assert await _streams_left(db_session, sid) == ["dns.query_log"]
+
+
+async def test_receipts_go_in_committed_chunks(db_session: AsyncSession, monkeypatch) -> None:
+    """The first sweep after an upgrade has millions to delete (#1254)."""
+    monkeypatch.setattr(prune_logs, "BATCH_SIZE", 2)
+    sid = await _receipts(db_session, *[("dns.query_log", timedelta(days=9))] * 5)
+    sizes: list[int] = []
+    real = prune_logs._prune_table
+
+    async def _counted(db: AsyncSession, name: str, make_stmt: Any, **kw: Any) -> int:
+        def _make() -> Any:
+            if name == "agent_ingest_receipt":
+                sizes.append(1)
+            return make_stmt()
+
+        return await real(db, name, _make, batch_size=2, **kw)
+
+    monkeypatch.setattr(prune_logs, "_prune_table", _counted)
+    result = await prune_logs._sweep_with_session(db_session)
+    assert result["agent_ingest_receipt_removed"] == 5
+    assert len(sizes) == 3  # 2 + 2 + 1
+    assert await _streams_left(db_session, sid) == []
 
 
 # ── heartbeat spool status ────────────────────────────────────────────────

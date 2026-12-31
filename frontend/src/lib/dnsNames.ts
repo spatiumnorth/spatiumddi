@@ -222,6 +222,13 @@ export function parseTtlInput(
 /** A DNS pool's TTL bounds: the API's `ge=1, le=86400` (`api/v1/dns/pools.py`). */
 export const POOL_TTL_BOUNDS = { min: 1, max: 86400 } as const;
 
+/** The TTL New Pool starts with: 30, or 60 where a server of the group is at
+ *  a provider that takes no less (Hetzner; Cloudflare outside Enterprise).
+ *  Mirrors `default_pool_ttl` in `services/dns/pool_publish.py`. */
+export function defaultPoolTtl(drivers: readonly string[]): number {
+  return drivers.some((d) => d === "cloudflare" || d === "hetzner") ? 60 : 30;
+}
+
 /** Whether a typed confirmation names the zone (trailing dot optional,
  *  case-insensitive) — the same comparison the server makes. */
 export function confirmsZone(typed: string, zoneName: string): boolean {

@@ -1451,6 +1451,18 @@ The pod starts within seconds, the member reports to Fleet, and an upgrade asked
 
 ---
 
+## Stored values that cannot be read {#stored-values-unreadable}
+
+**Symptom.** A superadmin sees a red bar across the console: *"N stored passwords, tokens or keys cannot be read with this install's key"*. The upgrade preflight has a **stored_secrets** row saying the same.
+
+**Cause.** Those values are stored encrypted, and this install's key is no longer the one they were written with (a restored or regenerated key Secret).
+
+**Fix.** *See details* names each one and what to do about it; most are entered again on the page where they were first set up. SpatiumDDI checks every 10 minutes and when the worker starts, and *Check again* checks at once. Do not put an earlier key back once anything has been saved since the change: those newer values would stop being readable.
+
+If the bar says the check *could not* run, look at the worker and Redis logs for `secrets_health_check_failed` or `secrets_health_read_failed`. At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
+
+The same report is at `GET /api/v1/diagnostics/secrets-health` (superadmin), and `POST /api/v1/diagnostics/secrets-health/check` runs it now.
+
 ## Appliance CA key unreadable {#appliance-ca-key-unreadable}
 
 **Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
@@ -1468,7 +1480,7 @@ async def m():
 asyncio.run(m())"
 ```
 
-**2. Try to restore the original key first (no data loss).** Print which Secret the api reads and a short hash of each key:
+**2. Try to restore the original key first (no data loss), but only if nothing has been saved since the key changed.** A password, token or key entered since then is under the current key and would become unreadable; in that case go to step 3. Print which Secret the api reads and a short hash of each key:
 
 ```sh
 sudo k3s kubectl -n spatium get deploy spatium-control-spatiumddi-api -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SECRET_KEY")]}{.valueFrom.secretKeyRef.name}{"\n"}{end}'
@@ -1479,7 +1491,7 @@ for s in spatium-control-app-keys spatium-control-spatiumddi-app; do for k in se
 
 If the api reads `spatium-control-spatiumddi-app` and its `secret-key` hash differs from `spatium-control-app-keys`, the original key still exists. Point the api, worker and beat Deployments' `SECRET_KEY`, `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_KEY_SINCE` env refs back at `spatium-control-app-keys`, wait for the pods to roll, and re-run step 1 (every column should be gone from the list). A later `helm upgrade` can revert this until the root cause is fixed, so re-check after upgrades.
 
-**3. Only if no key opens the CA: regenerate the appliance CA.** Take a backup with secrets first. Then Fleet → *Regenerate appliance CA…* (superadmin; confirm), or:
+**3. Only if no key opens the CA: regenerate the appliance CA.** Take a backup with secrets first. Then Fleet → *Regenerate appliance CA…* (superadmin; confirm; also under *See details* in the console warning), or:
 
 ```sh
 curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \

@@ -156,6 +156,7 @@ from app.services.appliance.cluster_dns_group import (
     cluster_dns_group_refusal,
     promote_dns_group_refusal,
 )
+from app.services.appliance.cluster_health import _mem_bytes
 from app.services.appliance.firewall import firewall_bundle
 from app.services.appliance.firewall_lint import sanitize_firewall_extra
 from app.services.appliance.group_names import group_name_problem
@@ -7729,6 +7730,18 @@ class EtcdSnapshotRow(BaseModel):
     node_name: str = ""
     size: int | None = None
     created_at: str | None = None
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def _size_bytes(cls, v: Any) -> int | None:
+        """The wire carries k3s's Kubernetes quantity as text (``"20820k"``,
+        #7066). One that cannot be read leaves the row without a size."""
+        if v is None:
+            return None
+        try:
+            return _mem_bytes(str(v))
+        except (OverflowError, ValueError):
+            return None
 
 
 class EtcdSnapshotsResponse(BaseModel):

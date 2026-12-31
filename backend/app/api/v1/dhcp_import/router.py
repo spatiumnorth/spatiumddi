@@ -141,7 +141,8 @@ class ImportedScopeOut(BaseModel):
     options: dict = Field(default_factory=dict)
     pools: list[ImportedPoolOut] = Field(default_factory=list)
     reservations: list[ImportedReservationOut] = Field(default_factory=list)
-    ddns_enabled: bool = False
+    # None when the source does not say (#6723).
+    ddns_enabled: bool | None = None
     ddns_hostname_policy: str = "client"
     v6_address_mode: str = "stateful"
     relay_addresses: list[str] = Field(default_factory=list)

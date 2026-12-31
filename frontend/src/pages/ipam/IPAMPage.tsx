@@ -122,6 +122,7 @@ import { breakLongWords } from "@/lib/longWords";
 import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   NEEDS_SUPERADMIN,
+  PERMISSIONS_CHECKING,
   disabledBecause,
   permissionGate,
   usePermissions,
@@ -5076,6 +5077,8 @@ export function BreadcrumbPills({ items }: { items: BreadcrumbItem[] }) {
               title={item.label}
               className={cn(
                 "max-w-full min-w-0 truncate rounded-full px-2 py-0.5 text-xs font-medium transition-colors",
+                // The last step is off because it is here, not refused (#6809).
+                "disabled:cursor-default disabled:opacity-100",
                 PILL_STYLES[item.variant],
               )}
             >
@@ -5841,6 +5844,87 @@ type AddressOrPoolRow =
 
 // ─── Subnet Detail Panel (right pane) ────────────────────────────────────────
 
+// The check behind "Allocate IP" in one subnet: write on the subnet, or on an
+// address set in it (#103), as the allocation routes ask. Shared by the header
+// button and the tree's right-click item (#6807).
+function useAllocateRight(subnetId: string) {
+  const tenantUser = useTenantUser();
+  const perms = usePermissions();
+  // Address sets on this subnet (#103). Fetched here (not just inside the
+  // Address Sets panel) because the IP table's per-row gray-out derives
+  // editability from "does the operator hold write/admin on a set whose
+  // range contains this IP?" — computed client-side from these rows.
+  // #3762 — address sets are a feature module; while it is off the list route
+  // answers 404, the tab goes, and "no sets" (nothing widens write access).
+  const addressSetsOn = useModuleOn("ipam.address_sets");
+  const {
+    data: addressSetsData,
+    error: addressSetsError,
+    isLoading: setsLoading,
+  } = useQuery({
+    queryKey: ["address-sets", subnetId],
+    queryFn: () => addressSetsApi.list({ subnet_id: subnetId }),
+    enabled: addressSetsOn && !tenantUser,
+  });
+  const addressSets = useMemo(
+    () => (addressSetsOn ? (addressSetsData ?? []) : []),
+    [addressSetsOn, addressSetsData],
+  );
+
+  // Subnet-wide write gate (one lookup, reused for every row).
+  const subnetWritable = perms.can("write", "subnet", subnetId);
+  // Address sets the operator may write (holds write/admin on the row id).
+  // Empty until ``perms`` resolves — fail-closed, like ``subnetWritable``.
+  const writableSets = addressSets.filter((s) =>
+    perms.can("write", "address_set", s.id),
+  );
+  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
+  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
+  // sets cannot be found then, but the allocation routes still admit it
+  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
+  // grant itself opens the control and the server refuses an IP outside it.
+  // Nothing readable maps the grant's set to its subnet, so this opens the
+  // control in every subnet; the dialog then says which addresses it may take.
+  // A tenant user is refused the list too and is not asked for it (#6316).
+  const setDelegateUnlisted =
+    addressSetsOn &&
+    (tenantUser || isRefused(addressSetsError)) &&
+    perms.hasAnyGrantFor("write", "address_set");
+  const canAllocate =
+    subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
+  return {
+    addressSetsOn,
+    addressSets,
+    subnetWritable,
+    writableSets,
+    setDelegateUnlisted,
+    canAllocate,
+    // The sets that could still grant it have not answered yet.
+    checking: setsLoading && !canAllocate,
+  };
+}
+
+// #6807 — mounted only while the menu is open, so a tree of subnets does not
+// read every subnet's address sets.
+function AllocateIpMenuItem({
+  subnetId,
+  onSelect,
+}: {
+  subnetId: string;
+  onSelect: () => void;
+}) {
+  const { canAllocate, checking } = useAllocateRight(subnetId);
+  return (
+    <ContextMenuItem
+      onSelect={onSelect}
+      {...permissionGate(canAllocate, NEEDS_ADDRESS_WRITE)}
+      {...(checking ? { title: PERMISSIONS_CHECKING } : {})}
+    >
+      Allocate IP
+    </ContextMenuItem>
+  );
+}
+
 export function SubnetDetail({
   subnet,
   spaceName,
@@ -5851,6 +5935,8 @@ export function SubnetDetail({
   onSelectBlock,
   onSubnetEdited,
   onSubnetDeleted,
+  openAllocate = false,
+  onAllocateOpened,
 }: {
   subnet: Subnet;
   spaceName?: string;
@@ -5861,6 +5947,9 @@ export function SubnetDetail({
   onSelectBlock?: (b: IPBlock) => void;
   onSubnetEdited: (updated: Subnet) => void;
   onSubnetDeleted?: () => void;
+  // #6807 — the tree's "Allocate IP" asks for this subnet's dialog.
+  openAllocate?: boolean;
+  onAllocateOpened?: () => void;
 }) {
   const tenantUser = useTenantUser();
   const qc = useQueryClient();
@@ -5907,6 +5996,12 @@ export function SubnetDetail({
     startIpInt: number;
     endIpInt: number;
   } | null>(null);
+  useEffect(() => {
+    if (!openAllocate) return;
+    setAddModalRange(null);
+    setShowAddModal(true);
+    onAllocateOpened?.();
+  }, [openAllocate, onAllocateOpened]);
   const [showEditSubnet, setShowEditSubnet] = useState(false);
   const [showResizeSubnet, setShowResizeSubnet] = useState(false);
   const [showReconcile, setShowReconcile] = useState(false);
@@ -5945,30 +6040,16 @@ export function SubnetDetail({
   // affordance. Fail-closed: ``can`` returns false while loading.
   const perms = usePermissions();
 
-  // Address sets on this subnet (#103). Fetched here (not just inside the
-  // Address Sets panel) because the IP table's per-row gray-out derives
-  // editability from "does the operator hold write/admin on a set whose
-  // range contains this IP?" — computed client-side from these rows.
-  // #3762 — address sets are a feature module; while it is off the list route
-  // answers 404, the tab goes, and "no sets" (nothing widens write access).
-  const addressSetsOn = useModuleOn("ipam.address_sets");
-  const { data: addressSetsData, error: addressSetsError } = useQuery({
-    queryKey: ["address-sets", subnet.id],
-    queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
-    enabled: addressSetsOn && !tenantUser,
-  });
-  const addressSets = useMemo(
-    () => (addressSetsOn ? (addressSetsData ?? []) : []),
-    [addressSetsOn, addressSetsData],
-  );
-
-  // Subnet-wide write gate (one lookup, reused for every row).
-  const subnetWritable = perms.can("write", "subnet", subnet.id);
-  // Address sets the operator may write (holds write/admin on the row id).
-  // Empty until ``perms`` resolves — fail-closed, like ``subnetWritable``.
-  const writableSets = addressSets.filter((s) =>
-    perms.can("write", "address_set", s.id),
-  );
+  // #6807 — the right to allocate here, asked as the tree's right-click item
+  // asks it.
+  const {
+    addressSetsOn,
+    addressSets,
+    subnetWritable,
+    writableSets,
+    setDelegateUnlisted,
+    canAllocate,
+  } = useAllocateRight(subnet.id);
   // Stable cache key for the memo below: the ``perms.can`` closure is a fresh
   // identity every render, so we can't depend on ``writableSets`` directly
   // (it re-allocates each render and would defeat the memo). Hash the writable
@@ -6062,20 +6143,6 @@ export function SubnetDetail({
   // scoped to this one subnet (#2438, #2569). The reshaping tools below keep
   // the type-level ask: the server still refuses them to a scoped holder.
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
-  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
-  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
-  // sets cannot be found then, but the allocation routes still admit it
-  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
-  // grant itself opens the control and the server refuses an IP outside it.
-  // Nothing readable maps the grant's set to its subnet, so this opens the
-  // control in every subnet; the dialog then says which addresses it may take.
-  // A tenant user is refused the list too and is not asked for it (#6316).
-  const setDelegateUnlisted =
-    addressSetsOn &&
-    (tenantUser || isRefused(addressSetsError)) &&
-    perms.hasAnyGrantFor("write", "address_set");
-  const canAllocate =
-    subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
   // Next available, Bulk allocate and Import: not on a scoped grant's list.
   const canAllocateBulk =
     subnetTypeWritable || writableSets.length > 0 || setDelegateUnlisted;
@@ -13731,9 +13798,10 @@ export function SubnetRow({
         <ContextMenuLabel>{subnet.network}</ContextMenuLabel>
         <ContextMenuSeparator />
         {onAllocateIp && (
-          <ContextMenuItem onSelect={() => onAllocateIp(subnet)}>
-            Allocate IP
-          </ContextMenuItem>
+          <AllocateIpMenuItem
+            subnetId={subnet.id}
+            onSelect={() => onAllocateIp(subnet)}
+          />
         )}
         <ContextMenuItem
           onSelect={() => setShowEdit(true)}
@@ -18765,6 +18833,7 @@ export function SpaceSection({
   onSelectSpace,
   onSelectSubnet,
   onSelectBlock,
+  onAllocateIp,
   filter = "",
   onHiddenChange,
 }: {
@@ -18775,6 +18844,7 @@ export function SpaceSection({
   onSelectSpace: () => void;
   onSelectSubnet: (subnet: Subnet | null) => void;
   onSelectBlock: (b: IPBlock) => void;
+  onAllocateIp?: (s: Subnet) => void;
   // Tree quick-filter — case-insensitive substring over network + name.
   // When set, non-matching nodes are hidden, ancestors of matches are kept
   // so the path renders, and the whole space auto-expands.
@@ -19203,7 +19273,7 @@ export function SpaceSection({
                         onCreateChildBlock={(parentId) =>
                           setShowCreateBlock(parentId)
                         }
-                        onAllocateIp={(s) => onSelectSubnet(s)}
+                        onAllocateIp={onAllocateIp}
                         depth={0}
                       />
                     ))}
@@ -19868,6 +19938,9 @@ export function IPAMPage() {
   const perms = usePermissions();
   const canWriteSpaces = perms.can("write", "ip_space");
   const canImportSubnets = perms.can("write", "subnet");
+  // #6807 — the subnet whose Allocate IP dialog the tree asked for.
+  const [allocateFor, setAllocateFor] = useState<string | null>(null);
+  const clearAllocateFor = useCallback(() => setAllocateFor(null), []);
   const canSearchAddresses = perms.can("read", "ip_address");
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -20370,6 +20443,11 @@ export function IPAMPage() {
                 selectBlock(bl);
                 fold.pick();
               }}
+              onAllocateIp={(sn) => {
+                selectSubnet(sn);
+                setAllocateFor(sn.id);
+                fold.pick();
+              }}
               filter={treeFilter}
               onHiddenChange={onSpaceHiddenChange}
             />
@@ -20431,6 +20509,8 @@ export function IPAMPage() {
             onSelectBlock={selectBlock}
             onSubnetEdited={(updated) => setSelectedSubnet(updated)}
             onSubnetDeleted={() => selectSubnet(null)}
+            openAllocate={allocateFor === selectedSubnet.id}
+            onAllocateOpened={clearAllocateFor}
           />
         ) : selectedBlock ? (
           <BlockDetailView

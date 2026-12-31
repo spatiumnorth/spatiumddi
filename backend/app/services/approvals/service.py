@@ -111,6 +111,9 @@ def _audit(
             "source_ip": client_ip(request),
             "user_agent": clean_user_agent(request.headers.get("user-agent")),
         }
+    if action != _ACTION_REQUESTED:
+        # Who asked: the forwarded message about the decision names them (#7058).
+        new_value = {**(new_value or {}), "requested_by_name": cr.requested_by_display}
     db.add(
         AuditLog(
             user_id=user.id if user is not None else None,

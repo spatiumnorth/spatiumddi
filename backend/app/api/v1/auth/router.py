@@ -114,6 +114,7 @@ from app.services.account_lockout import (
 from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.mfa import (
     PENDING_ENROLMENT_TTL,
+    UNREADABLE_SECOND_FACTOR,
     clear_pending_enrolment,
     consume_recovery_code,
     decrypt_secret,
@@ -122,6 +123,7 @@ from app.services.mfa import (
     enrolment_pending,
     generate_recovery_codes,
     generate_secret,
+    is_readable,
     otpauth_uri,
     remaining_recovery_codes,
     verify_totp,
@@ -796,6 +798,13 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
 
+def _refuse_unreadable_factor(user: User, blob: bytes | None) -> None:
+    """409 when the stored second factor cannot be decrypted any more (#7260)."""
+    if blob is not None and not is_readable(blob):
+        logger.warning("mfa_secret_unreadable", user_id=str(user.id))
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=UNREADABLE_SECOND_FACTOR)
+
+
 @router.post("/login/mfa", response_model=LoginResponse)
 async def login_mfa(
     body: MfaLoginRequest, request: Request, response: Response, db: DB
@@ -906,17 +915,16 @@ async def login_mfa(
         )
 
     # ── Validate the second factor ─────────────────────────────────────────
+    # A factor stored under a lost key can match nothing: say so, and count no
+    # failure, since no answer was judged (#7260).
+    _refuse_unreadable_factor(
+        user,
+        user.totp_secret_encrypted if body.code is not None else user.recovery_codes_encrypted,
+    )
     matched = False
     used_recovery = False
     if body.code is not None:
-        try:
-            secret = decrypt_secret(user.totp_secret_encrypted)
-        except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="MFA secret could not be decrypted — admin must reset",
-            )
-        matched = verify_totp(secret, body.code)
+        matched = verify_totp(decrypt_secret(user.totp_secret_encrypted), body.code)
     elif body.recovery_code is not None:
         if user.recovery_codes_encrypted is None:
             matched = False
@@ -1763,6 +1771,8 @@ async def mfa_disable(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not currently enabled"
         )
+    # Refused before an attempt is claimed: no code can match (#7260).
+    _refuse_unreadable_factor(current_user, current_user.totp_secret_encrypted)
     # Password is required + checked ONLY for local accounts (which have
     # one). External-auth accounts re-confirm with the TOTP code alone.
     async with _mfa_attempt(db, current_user, "mfa.disable") as attempt:
@@ -1809,6 +1819,7 @@ async def mfa_regenerate_recovery_codes(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not currently enabled"
         )
+    _refuse_unreadable_factor(current_user, current_user.totp_secret_encrypted)
     async with _mfa_attempt(db, current_user, "mfa.recovery_regenerate") as attempt:
         wrong = _wrong_mfa_answer(current_user, body)
         if wrong is None:

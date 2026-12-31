@@ -44,6 +44,13 @@ from app.services.dns.pool_health_staleness import (
     is_member_check_stale,
     member_check_age_seconds,
 )
+from app.services.dns.pool_publish import (
+    default_pool_ttl,
+    group_drivers,
+    member_publish_errors,
+    pool_ttl_refusal,
+    pool_ttl_warning,
+)
 from app.services.dns.zone_synthesis import unauthored_zone_error
 
 logger = structlog.get_logger(__name__)
@@ -134,6 +141,9 @@ class PoolMemberResponse(BaseModel):
     # served (fail-open). ``check_age_seconds`` is None when never checked (#2312).
     check_stale: bool = False
     check_age_seconds: int | None = None
+    # The DNS provider did not take this member's address: it is not served,
+    # whatever its check says (#7074). ``<server>: <the provider's words>``.
+    publish_error: str | None = None
     consecutive_failures: int
     consecutive_successes: int
     created_at: datetime
@@ -270,6 +280,8 @@ class PoolResponse(BaseModel):
     next_check_at: datetime | None
     last_checked_at: datetime | None
     members: list[PoolMemberResponse]
+    # Set when a server of the group refuses, or may refuse, ``ttl`` (#7074).
+    ttl_warning: str | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -284,15 +296,20 @@ async def _assert_site_exists(db: DB, site_id: uuid.UUID | None) -> None:
         raise HTTPException(status_code=404, detail=f"Site {site_id} not found")
 
 
-def _member_response(m: DNSPoolMember, pool: DNSPool) -> PoolMemberResponse:
+def _member_response(
+    m: DNSPoolMember, pool: DNSPool, errors: dict[uuid.UUID, str]
+) -> PoolMemberResponse:
     out = PoolMemberResponse.model_validate(m, from_attributes=True)
+    out.publish_error = errors.get(m.id)
     out.check_stale = is_member_check_stale(pool, m)
     out.check_age_seconds = member_check_age_seconds(m)
     out.family_mismatch = member_family_refusal(pool.record_type, m.address) is not None
     return out
 
 
-def _pool_to_response(p: DNSPool) -> PoolResponse:
+async def _pool_response(db: DB, p: DNSPool) -> PoolResponse:
+    errors = await member_publish_errors(db, [p])
+    drivers = await group_drivers(db, p.group_id)
     return PoolResponse(
         id=p.id,
         group_id=p.group_id,
@@ -315,7 +332,8 @@ def _pool_to_response(p: DNSPool) -> PoolResponse:
         hc_healthy_threshold=p.hc_healthy_threshold,
         next_check_at=p.next_check_at,
         last_checked_at=p.last_checked_at,
-        members=[_member_response(m, p) for m in (p.members or [])],
+        members=[_member_response(m, p, errors) for m in (p.members or [])],
+        ttl_warning=pool_ttl_warning(drivers, p.ttl),
         created_at=p.created_at,
         modified_at=p.modified_at,
     )
@@ -353,6 +371,7 @@ class PoolListEntry(BaseModel):
     healthy_count: int
     enabled_count: int
     live_count: int
+    ttl_warning: str | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -389,19 +408,23 @@ async def list_all_pools(
         .all()
     )
     group_name_by_id = {g.id: g.name for g in groups}
+    errors = await member_publish_errors(db, pools)
+    drivers_by_group = {gid: await group_drivers(db, gid) for gid in group_ids}
 
     entries: list[PoolListEntry] = []
     for p in pools:
         members = list(p.members or [])
         healthy = sum(1 for m in members if m.last_check_state == "healthy")
         enabled_n = sum(1 for m in members if m.enabled)
-        # A wrong-family member is never rendered (#5333), whatever its state.
+        # A wrong-family member is never rendered (#5333), whatever its state,
+        # and one the provider refused is not in the DNS (#7074).
         live = sum(
             1
             for m in members
             if m.enabled
             and m.last_check_state == "healthy"
             and member_family_refusal(p.record_type, m.address) is None
+            and m.id not in errors
         )
         entries.append(
             PoolListEntry(
@@ -425,6 +448,7 @@ async def list_all_pools(
                 healthy_count=healthy,
                 enabled_count=enabled_n,
                 live_count=live,
+                ttl_warning=pool_ttl_warning(drivers_by_group[p.group_id], p.ttl),
                 created_at=p.created_at,
                 modified_at=p.modified_at,
             )
@@ -444,7 +468,7 @@ async def list_pools_in_zone(
         .where(DNSPool.group_id == group_id, DNSPool.zone_id == zone_id)
         .order_by(DNSPool.name)
     )
-    return [_pool_to_response(p) for p in res.scalars().all()]
+    return [await _pool_response(db, p) for p in res.scalars().all()]
 
 
 @router.post(
@@ -494,7 +518,14 @@ async def create_pool(
     for m in body.members or []:
         await _assert_site_exists(db, m.site_id)
 
+    # #7074 — the same question a record's TTL is asked, here because nobody
+    # hears the refusal when the health check writes the records later.
+    drivers = await group_drivers(db, group_id)
     payload = body.model_dump(exclude={"members"})
+    if "ttl" not in body.model_fields_set:
+        payload["ttl"] = default_pool_ttl(drivers)
+    if (why := pool_ttl_refusal(drivers, payload["ttl"])) is not None:
+        raise HTTPException(status_code=422, detail=why)
     pool = DNSPool(group_id=group_id, zone_id=zone_id, **payload)
     db.add(pool)
     await db.flush()
@@ -516,7 +547,7 @@ async def create_pool(
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 @router.get("/pools/{pool_id}", response_model=PoolResponse)
@@ -524,7 +555,7 @@ async def get_pool(pool_id: uuid.UUID, db: DB, _: CurrentUser) -> PoolResponse:
     pool = await db.get(DNSPool, pool_id)
     if pool is None:
         raise HTTPException(status_code=404, detail="Pool not found")
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 async def _apply_pool_update(db: DB, pool: DNSPool, body: PoolUpdate) -> bool:
@@ -591,6 +622,12 @@ async def _apply_pool_update(db: DB, pool: DNSPool, body: PoolUpdate) -> bool:
             "hc_target_port", pool.hc_target_port
         ) is None:
             raise HTTPException(status_code=422, detail=TCP_PORT_REQUIRED)
+    # #7074 — only a changed TTL is judged: a pool stored before the check
+    # can still be renamed, disabled or have its members edited.
+    if "ttl" in payload and payload["ttl"] != pool.ttl:
+        why = pool_ttl_refusal(await group_drivers(db, pool.group_id), payload["ttl"])
+        if why is not None:
+            raise HTTPException(status_code=422, detail=why)
     # Fields the renderer reads: enabled gates every record, ttl stamps them,
     # the record name is the owner of every one.
     rrset_changed = any(
@@ -633,7 +670,7 @@ async def update_pool(
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 @router.delete("/pools/{pool_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -694,7 +731,7 @@ async def check_pool_now(pool_id: uuid.UUID, db: DB, user: SuperAdmin) -> PoolRe
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 # ── Member CRUD ───────────────────────────────────────────────────────────
@@ -744,7 +781,7 @@ async def add_member(
     )
     await db.commit()
     await db.refresh(member)
-    return _member_response(member, pool)
+    return _member_response(member, pool, {})
 
 
 class PoolMemberUpdate(BaseModel):
@@ -918,7 +955,7 @@ async def update_member(
     owner = await db.get(DNSPool, member.pool_id)
     if owner is None:
         return PoolMemberResponse.model_validate(member, from_attributes=True)
-    return _member_response(member, owner)
+    return _member_response(member, owner, await member_publish_errors(db, [owner]))
 
 
 @router.delete("/pool-members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1065,4 +1102,4 @@ async def edit_pool(
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)

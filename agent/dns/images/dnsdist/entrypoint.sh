@@ -32,15 +32,27 @@ pid=""
 last_sig=""
 
 # dnsdist's newServer() needs an IP literal, not a hostname — resolve the
-# backend host (e.g. "dns-powerdns:53") to "<ip>:<port>". A bare IP passes
-# through getent unchanged. Echoes "" if the host can't be resolved yet.
+# backend (e.g. "dns-powerdns:53", or "[fd00::a]:53") to "<ip>:<port>", with an
+# IPv6 address in brackets (#7222). A name with both families is used over
+# IPv4, which a PDNS_PROXY_PROTOCOL_FROM written for the IPv4 network trusts.
+# Echoes "" if the host can't be resolved yet.
 resolve_backend() {
-  local hostport="$1" host port ip
-  host="${hostport%:*}"
-  port="${hostport##*:}"
-  [ "$host" = "$port" ] && port=53   # no ":port" given
-  ip="$(getent hosts "$host" 2>/dev/null | awk '{print $1; exit}')"
-  [ -n "$ip" ] && echo "${ip}:${port}"
+  local hostport="$1" host port=53 ip
+  case "$hostport" in
+    \[*\]:*) host="${hostport%:*}"; port="${hostport##*:}" ;;
+    *:*:*) host="$hostport" ;;   # a bare IPv6 address has no port
+    *:*) host="${hostport%:*}"; port="${hostport##*:}" ;;
+    *) host="$hostport" ;;
+  esac
+  host="${host#\[}"
+  host="${host%\]}"
+  ip="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1; exit}')"
+  [ -n "$ip" ] || ip="$(getent hosts "$host" 2>/dev/null | awk '{print $1; exit}')"
+  case "$ip" in
+    "") ;;
+    *:*) echo "[${ip}]:${port}" ;;
+    *) echo "${ip}:${port}" ;;
+  esac
 }
 
 build_conf() {

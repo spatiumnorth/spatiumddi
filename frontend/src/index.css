@@ -87,6 +87,13 @@
   * {
     @apply border-border;
   }
+  /* A button that is off looks off (#6809). In the base layer, so a button's
+     own classes win: one whose colour carries meaning while off takes
+     ``disabled:opacity-100``. */
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
   html {
     font-size: 14px;
   }

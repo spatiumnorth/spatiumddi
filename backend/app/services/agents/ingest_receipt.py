@@ -36,11 +36,11 @@ before this), so neither does the claim.
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import delete, select
+from sqlalchemy import Delete, and_, delete, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,6 +72,27 @@ BatchId = Annotated[
 #: arriving after its receipt was pruned is processed again, which for the
 #: accumulating DHCP / DNS metrics would double-count that one bucket.
 RECEIPT_RETENTION_DAYS = 35
+
+#: The streams whose spooled batches the agent itself drops by age
+#: (``AGENT_SPOOL_LOG_MAX_AGE_HOURS``, default 24). They are nearly all of the
+#: table on a busy resolver, one receipt every few seconds per server.
+QUERY_LOG_STREAM = "dns.query_log"
+DHCP_LOG_STREAM = "dhcp.log"
+LOG_STREAMS = (QUERY_LOG_STREAM, DHCP_LOG_STREAM)
+#: The agents' default age limit, and what is kept on top of the log window.
+AGENT_LOG_MAX_AGE_HOURS = 24
+LOG_RECEIPT_MARGIN = timedelta(days=2)
+
+
+def log_receipt_retention(log_retention_hours: int) -> timedelta:
+    """How long the receipt of a log batch is kept.
+
+    The control plane does not know an agent's own age limit. Where it was
+    raised past this window, or switched off, a batch replayed later than that
+    is taken again: its log lines are refused as older than the log window,
+    but its RPZ hits, which are kept for 30 days, are then stored twice.
+    """
+    return timedelta(hours=max(log_retention_hours, AGENT_LOG_MAX_AGE_HOURS)) + LOG_RECEIPT_MARGIN
 
 
 async def claim_batch(
@@ -136,13 +157,29 @@ def duplicate_response(**extra: Any) -> dict[str, Any]:
     return {"status": "ok", "duplicate": True, **extra}
 
 
-async def prune_receipts(db: AsyncSession, *, now: datetime | None = None) -> int:
-    """Delete receipts older than :data:`RECEIPT_RETENTION_DAYS`. Idempotent.
+def expired_receipts_delete(*, now: datetime, log_retention_hours: int, batch_size: int) -> Delete:
+    """Delete at most ``batch_size`` receipts that no replay can ask for any more.
 
-    Does not commit; the nightly log sweep commits it in its own transaction (#2872).
+    One chunk; the log sweep loops over it and commits each (#1254).
     """
-    cutoff = (now or datetime.now(UTC)) - timedelta(days=RECEIPT_RETENTION_DAYS)
-    result = await db.execute(
-        delete(AgentIngestReceipt).where(AgentIngestReceipt.received_at < cutoff)
+    log_cutoff = now - log_receipt_retention(log_retention_hours)
+    cutoff = now - timedelta(days=RECEIPT_RETENTION_DAYS)
+    key = (AgentIngestReceipt.server_id, AgentIngestReceipt.batch_id)
+    expired = (
+        select(*key)
+        .where(
+            or_(
+                AgentIngestReceipt.received_at < cutoff,
+                and_(
+                    AgentIngestReceipt.received_at < log_cutoff,
+                    AgentIngestReceipt.stream.in_(LOG_STREAMS),
+                ),
+            )
+        )
+        .limit(batch_size)
     )
-    return int(result.rowcount or 0)
+    return (
+        delete(AgentIngestReceipt)
+        .where(tuple_(*key).in_(expired))
+        .execution_options(synchronize_session=False)
+    )

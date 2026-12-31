@@ -66,3 +66,11 @@ def test_every_kea_service_passes_radvd_managed(name: str) -> None:
     for service, spec in kea.items():
         # Empty when unset, which the entrypoint and the agent read as off.
         assert spec["environment"].get("RADVD_MANAGED") == "${RADVD_MANAGED:-}", service
+
+
+@pytest.mark.parametrize("name", ["docker-compose.yml", "docker-compose.dev.yml"])
+def test_the_api_image_services_run_behind_an_init(name: str) -> None:
+    """#7072: without one, a health check that times out stays as a zombie."""
+    services = _load((REPO / name).read_text())["services"]
+    for service in ("api", "worker", "beat"):
+        assert services[service].get("init") is True, service

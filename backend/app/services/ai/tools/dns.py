@@ -44,6 +44,11 @@ from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
 from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
+from app.services.dns.pool_publish import (
+    group_drivers,
+    member_publish_errors,
+    pool_ttl_warning,
+)
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns.zone_apex import served_apex_for_zones
 from app.services.dns_blocklist_match import match_domain
@@ -1204,7 +1209,9 @@ class ListDNSPoolsArgs(BaseModel):
         "and the per-member breakdown (address / weight / enabled / "
         "last_check_state / last_check_error, plus the geo-steering "
         "serving scope: serving_cidrs + site_id — empty/null means the "
-        "member is a default target served to everyone). Use for 'is "
+        "member is a default target served to everyone). publish_error "
+        "is set when the DNS provider refused the address, so it is not "
+        "served even if healthy. Use for 'is "
         "the www pool healthy?', 'which member of the api pool is "
         "down?', 'what's the TTL on the gslb pool?', or 'which datacenter "
         "does the eu client get for www?'."
@@ -1237,6 +1244,9 @@ async def list_dns_pools(
         stmt = stmt.where(DNSPool.enabled.is_(args.enabled))
     stmt = stmt.order_by(DNSPool.name.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().unique().all()
+    # #7074 — a member a provider refused is not served, whatever its check says.
+    errors = await member_publish_errors(db, list(rows))
+    drivers = {gid: await group_drivers(db, gid) for gid in {p.group_id for p in rows}}
     return [
         {
             "id": str(p.id),
@@ -1247,6 +1257,7 @@ async def list_dns_pools(
             "record_name": p.record_name,
             "record_type": p.record_type,
             "ttl": p.ttl,
+            "ttl_warning": pool_ttl_warning(drivers[p.group_id], p.ttl),
             "enabled": p.enabled,
             "hc_type": p.hc_type,
             "hc_target_port": p.hc_target_port,
@@ -1262,6 +1273,7 @@ async def list_dns_pools(
                     "last_check_state": m.last_check_state,
                     "last_check_at": (m.last_check_at.isoformat() if m.last_check_at else None),
                     "last_check_error": m.last_check_error,
+                    "publish_error": errors.get(m.id),
                     # Geo / topology-aware steering scope (issue #530).
                     "serving_cidrs": list(m.serving_cidrs or []),
                     "site_id": str(m.site_id) if m.site_id else None,
