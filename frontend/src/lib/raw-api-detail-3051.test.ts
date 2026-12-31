@@ -65,6 +65,10 @@ const ALLOWED: Record<string, Entry> = {
     reads: 1,
   },
   "/src/lib/upgrade-cancel.ts": structured(),
+  "/src/lib/stepup.ts": structured(
+    1,
+    " (#7375 sign_in_risk 409; null for anything else)",
+  ),
   "/src/components/TakeoverWarnings.tsx": structured(
     1,
     " (409 takeover warnings; only string messages are kept)",
