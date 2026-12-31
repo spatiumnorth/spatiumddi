@@ -15,15 +15,19 @@
   provider account are recognised by the provider's own ids, so the
   second one neither deletes nor refuses the zone of the first, also
   when that server has left the group since. Changes
-  dropped by an older version before the upgrade cannot be recovered:
-  compare them with the zone's *Drift* tab. ACME DNS-01 requests against
+  dropped by an older version before the upgrade stay dropped. Compare
+  the zone's *Drift* tab and change the record, for example its TTL:
+  saving it untouched sends nothing. *Sync with Servers* makes a missing
+  record again, but also takes an old value over beside the new one, so
+  delete that one afterwards. ACME DNS-01 requests against
   such a server now time out instead of reporting success, the retries
   included.
 - **Moving a zone no longer deletes the live copy when a server is off
   (#7084).** Between two server groups that use the same provider account
   or Technitium server, a move with one of the servers turned off deleted
   the zone at the provider. The copy is now kept, as it is when both are
-  on.
+  on. At Cloudflare with two tokens of one account it is kept only when
+  the account id is entered at both servers.
 - **A zone at the provider that SpatiumDDI only found there is no longer
   deleted by a late record change (#7084).** A zone deleted for good
   while a change of it was being sent had its removal sent once more,

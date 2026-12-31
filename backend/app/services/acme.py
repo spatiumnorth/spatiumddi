@@ -29,7 +29,6 @@ from sqlalchemy.orm import selectinload
 from app.db import AsyncSessionLocal
 from app.models.acme import ACMEAccount
 from app.models.dns import DNSAgentBundle, DNSRecord, DNSRecordOp, DNSZone
-from app.services.dns.agentless_held import HELD_MESSAGES
 from app.services.integration_ownership import ACME_RECORD_TAG
 
 log = structlog.get_logger(__name__)
@@ -211,22 +210,38 @@ async def _existing_txt_records(db: AsyncSession, zone_id: uuid.UUID, name: str)
     return list((await db.execute(stmt)).scalars().all())
 
 
-async def _held_txt_op(
-    db: AsyncSession, zone_id: uuid.UUID, name: str, txt: str
+async def _unapplied_txt_op(
+    db: AsyncSession, zone: DNSZone, name: str, txt: str
 ) -> DNSRecordOp | None:
-    return (
-        await db.execute(
-            select(DNSRecordOp)
-            .where(
-                DNSRecordOp.zone_id == zone_id,
-                DNSRecordOp.state == "pending",
-                DNSRecordOp.last_error.in_(HELD_MESSAGES),
-                DNSRecordOp.record["name"].astext == name,
-                DNSRecordOp.record["value"].astext == txt,
-            )
-            .limit(1)
+    """The change that still has to bring ``txt`` to the zone's primary server,
+    or None when it is live there: applied, or no change left (#7152).
+
+    Why it has not arrived makes no difference. The primary alone is asked
+    because the first call waits for that one too: a secondary that is away
+    must not turn its 200 into a 504. The newest change of this value counts,
+    and a superseded one is followed to the change that carries it (#1232)."""
+    from app.services.dns.record_ops import resolve_primary_server
+
+    primary = await resolve_primary_server(db, zone)
+    if primary is None:
+        return None
+    op = await db.scalar(
+        select(DNSRecordOp)
+        .where(
+            DNSRecordOp.zone_id == zone.id,
+            DNSRecordOp.server_id == primary.id,
+            DNSRecordOp.op != "delete",
+            DNSRecordOp.record["name"].astext == name,
+            DNSRecordOp.record["type"].astext == "TXT",
+            DNSRecordOp.record["value"].astext == txt,
         )
-    ).scalar_one_or_none()
+        .order_by(DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc().nulls_last())
+        .limit(1)
+    )
+    # "superseded" is left over only where nothing took the change over.
+    if op is None or await _effective_op_state(db, op) in ("applied", "superseded"):
+        return None
+    return op
 
 
 async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> DNSRecordOp | None:
@@ -269,10 +284,10 @@ async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> 
     # identical /update calls on network blips.
     for rec in existing:
         if rec.value == txt:
-            # Listed is not the same as served: a change still held for a
-            # turned-off or paused server is waited on, or a retry after the
-            # first call timed out would report it live (#7084).
-            return await _held_txt_op(db, zone.id, account.subdomain, txt)
+            # Listed is not the same as served: a change that has not reached
+            # the server is waited on, or a retry after the first call timed
+            # out would report it live (#7084, #7152).
+            return await _unapplied_txt_op(db, zone, account.subdomain, txt)
 
     zone_domain = zone.name.rstrip(".")
     new_rec = DNSRecord(

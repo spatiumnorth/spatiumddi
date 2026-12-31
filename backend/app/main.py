@@ -1291,11 +1291,14 @@ def create_app() -> FastAPI:
         # frontend the feature would silently degrade to the dead end it
         # fixes. ``X-Stepup-Required`` marks a 403 that wants the operator
         # step-up, so a dialog can prompt and resubmit (#1412).
+        # ``X-Provider-Copies-Kept`` is what a permanent delete says about
+        # zones left at a DNS provider (#7180).
         expose_headers=[
             "X-Total-Count",
             "X-Result-Truncated",
             "X-Adoption-Required",
             "X-Stepup-Required",
+            "X-Provider-Copies-Kept",
         ],
     )
 

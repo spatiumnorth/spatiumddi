@@ -32,6 +32,7 @@ from sqlalchemy import (
     inspect,
     literal,
     literal_column,
+    not_,
     null,
     or_,
     select,
@@ -50,6 +51,7 @@ from sqlalchemy.util import await_only
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.dns_names import canonical_record_fields
 from app.core.permissions import user_has_permission
+from app.db import exists_including_deleted
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
@@ -580,6 +582,20 @@ def zone_create_owed_where(server_id: uuid.UUID, zone_name: str) -> list[Any]:
     ]
 
 
+def zone_create_in_trash_where() -> Any:
+    """Selects the ``zone_create`` ops of zones that are in the Trash (#7178).
+
+    Nothing sends one until its zone is restored, so it counts as waiting
+    nowhere. The op stays, because the restore needs it."""
+    return and_(
+        DNSRecordOp.op == agentless_held.ZONE_CREATE,
+        DNSRecordOp.state.in_(QUEUED_OP_STATES),
+        exists_including_deleted(
+            DNSZone.id == DNSRecordOp.zone_id, DNSZone.deleted_at.is_not(None)
+        ),
+    )
+
+
 def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
     """WHERE clauses selecting the live (queued) ops for ``zone`` on the servers
     of ``group_id`` — every server, as a correlated subquery, so no caller has
@@ -641,12 +657,15 @@ async def queued_op_counts(
     or pass the target while a record op is still undelivered. Until the op is
     acknowledged the server is not in sync for that zone, whatever its serial
     says. Name-scoped like :func:`queued_zone_ops_where`, for the same reason.
+    The create of a zone in the Trash is left out (#7178): a live zone of the
+    same name is not waiting for it.
     """
     if not server_ids or (zone_names is not None and not zone_names):
         return {}
     conds: list[Any] = [
         DNSRecordOp.server_id.in_(list(server_ids)),
         DNSRecordOp.state.in_(QUEUED_OP_STATES),
+        not_(zone_create_in_trash_where()),
     ]
     if zone_names is not None:
         conds.append(DNSRecordOp.zone_name.in_(list(zone_names)))
@@ -1164,7 +1183,9 @@ async def _dispatch_claimed(
                             op=op_name,
                             error=str(exc),
                         )
-                        _record(job, ps_error_text(str(exc), 500))
+                        # A timeout has no text, and no text reads as no
+                        # error (#7179).
+                        _record(job, ps_error_text(str(exc), 500) or exc.__class__.__name__)
         except Exception as exc:  # noqa: BLE001 — whole-batch wire / auth failure
             logger.warning(
                 "record_op_batch_failed",
@@ -1175,7 +1196,7 @@ async def _dispatch_claimed(
             )
             for job in jobs:
                 for oid in job.op_ids:
-                    errors.setdefault(oid, ps_error_text(str(exc), 500))
+                    errors.setdefault(oid, ps_error_text(str(exc), 500) or exc.__class__.__name__)
 
     now = datetime.now(UTC)
     ids = [r.id for r in rows]
@@ -2808,6 +2829,7 @@ async def refused_zone_changes(
                 # Waiting for the server to be turned on or resumed: nothing
                 # refused it.
                 DNSRecordOp.last_error.not_in(agentless_held.HELD_MESSAGES),
+                not_(zone_create_in_trash_where()),
             )
             .order_by(DNSRecordOp.created_at, DNSRecordOp.seq)
             .limit(20)
