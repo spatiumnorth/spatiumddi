@@ -40,12 +40,16 @@ _USER_AGENT = "SpatiumDDI/0.1 (+https://github.com/spatiumnorth/spatiumddi; bgp-
 _TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=10.0)
 
 
-async def _fetch(endpoint: str, resource: str) -> dict[str, Any]:
+async def _fetch(endpoint: str, resource: str, *, needs: str | None = None) -> dict[str, Any]:
     """Hit ``stat.ripe.net/data/<endpoint>/data.json?resource=<resource>``.
 
     Cached. On any HTTP / network failure returns ``{"available":
     False, "error": "<one-line>"}`` instead of raising — the higher
     layers (tool / endpoint) know how to render that.
+
+    ``needs`` names the list the caller asks for. A 200 that says anything
+    but ``ok``, or that has no such list, is no answer either (#6993): read
+    as an empty list it would say that nobody announces the prefix.
     """
     cache_key = f"{endpoint}|{resource}"
     cached = cache_get("ripestat", cache_key, RIPESTAT_TTL_SECONDS)
@@ -80,7 +84,17 @@ async def _fetch(endpoint: str, resource: str) -> dict[str, Any]:
 
     if not isinstance(payload, dict):
         return {"available": False, "error": "unexpected response shape"}
-    payload.setdefault("data", {})
+    data = payload.setdefault("data", {})
+    if payload.get("status", "ok") != "ok" or (
+        needs is not None and not (isinstance(data, dict) and isinstance(data.get(needs), list))
+    ):
+        logger.info(
+            "ripestat_no_answer",
+            endpoint=endpoint,
+            resource=resource,
+            status=payload.get("status"),
+        )
+        return {"available": False, "error": "upstream_error"}
     payload["available"] = True
     cache_set("ripestat", cache_key, payload)
     return payload
@@ -103,7 +117,7 @@ async def fetch_announced_prefixes(asn: int) -> dict[str, Any]:
           "ipv6_count": 18,
         }
     """
-    raw = await _fetch("announced-prefixes", f"AS{asn}")
+    raw = await _fetch("announced-prefixes", f"AS{asn}", needs="prefixes")
     if not raw.get("available"):
         return {"available": False, "asn": asn, "error": raw.get("error", "unavailable")}
     data = raw.get("data") or {}
@@ -157,7 +171,7 @@ async def fetch_prefix_overview(resource: str) -> dict[str, Any]:
           "block": {"resource": "8.0.0.0/9", "desc": "..."},
         }
     """
-    raw = await _fetch("prefix-overview", resource)
+    raw = await _fetch("prefix-overview", resource, needs="asns")
     if not raw.get("available"):
         return {
             "available": False,
@@ -243,7 +257,7 @@ async def fetch_related_prefixes(resource: str) -> dict[str, Any]:
     slice of a tracked prefix announced by an unexpected origin wins BGP
     longest-match and blackholes / intercepts the traffic.
     """
-    raw = await _fetch("related-prefixes", resource)
+    raw = await _fetch("related-prefixes", resource, needs="prefixes")
     if not raw.get("available"):
         return {
             "available": False,

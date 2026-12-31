@@ -1565,8 +1565,10 @@ alert rules above.
 watches on the public routing table (one row per `(asn, prefix)`). The
 poll auto-populates them from each public ASN's **RPKI ROAs** + the
 **RIPEstat `announced-prefixes`** feed; operators can also add
-`source="manual"` rows (never auto-pruned). `expected_origin_asn` is
-denormalised from the AS number for a fast mismatch compare, and
+`source="manual"` rows (never auto-pruned). A prefix that neither
+source names any more is dropped, but not while a detection is open on
+it: a hijack can displace your own announcement. `expected_origin_asn`
+is denormalised from the AS number for a fast mismatch compare, and
 `allowed_origins` is the operator allowlist of *additional* legitimate
 origins (intentional multi-origin / anycast / DDoS-scrubbing).
 
@@ -1591,13 +1593,20 @@ origin opens a detection (`prefix_hijack` for the exact CIDR,
   multi-origin, never persisted as a detection.
 
 **Latch / auto-resolve.** An ongoing announcement bumps `last_seen_at`
-on the same row (one stable `AlertEvent` subject); the poll resolves
-detections whose announcement has been absent for the delist window
-(default 12 h), which auto-resolves the mirrored `AlertEvent` — the
+on the same row (one stable `AlertEvent` subject). A detection is
+resolved when RIPEstat has answered for that very prefix, no longer
+shows the announcement, and last showed it longer ago than the delist
+window (12 h); that auto-resolves the mirrored `AlertEvent` — the
 same latch-and-auto-resolve shape as the `domain_*` / `circuit_*`
-rules. Operators can `acknowledge` a detection (mutes the alert now)
+rules. Without an answer (a timeout, an error, monitoring switched off)
+nothing is resolved, however long it lasts: the detection stays open
+with the time it was last seen, and *Last checked* of the tracked
+prefix is the last look that was answered (#6993). `Check BGP now`
+follows the same rule and says when RIPEstat did not answer.
+Operators can `acknowledge` a detection (mutes the alert now)
 or `allowlist-origin` (appends the origin to the tracked prefix's
-allowlist so it never fires again).
+allowlist so it never fires again). *Stop tracking* closes the open
+detections of the prefix, because nothing looks at it any more.
 
 **Worker model — two delivery paths.** The **periodic RIPEstat poll**
 (`app.tasks.bgp_hijack_poll.poll_bgp_hijacks`, beat-fired hourly) is

@@ -20127,6 +20127,8 @@ export interface BGPRefreshResult {
   asn_number: number;
   prefixes_added: number;
   prefixes_evaluated: number;
+  /** Of those, how many RIPEstat did not answer for; they keep their state. */
+  prefixes_unanswered: number;
   detections_opened: number;
   detections_resolved: number;
 }

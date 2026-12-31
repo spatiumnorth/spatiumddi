@@ -1105,12 +1105,22 @@ async def create_tracked_prefix(
 
 @router.delete("/bgp/tracked-prefixes/{prefix_id:uuid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_tracked_prefix(prefix_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
+    """Stop tracking a prefix. Its open detections are closed with it."""
+    from datetime import UTC  # noqa: PLC0415
+
     from app.models.bgp_monitor import BGPTrackedPrefix  # noqa: PLC0415
+    from app.services.bgp.hijack_monitor import open_detections  # noqa: PLC0415
 
     row = await db.get(BGPTrackedPrefix, prefix_id)
     if row is None:
         raise HTTPException(status_code=404, detail="tracked prefix not found")
     display = str(row.prefix)
+    # Only an answer about the prefix ends a detection, and from here on
+    # nobody asks about it: an open one would never end (#6993).
+    now = datetime.now(UTC)
+    closed = await open_detections(db, row)
+    for detection in closed:
+        detection.resolved_at = now
     await db.delete(row)
     write_audit(
         db,
@@ -1119,6 +1129,7 @@ async def delete_tracked_prefix(prefix_id: uuid.UUID, db: DB, user: CurrentUser)
         resource_type="bgp_tracked_prefix",
         resource_id=str(prefix_id),
         resource_display=display,
+        new_value={"detections_resolved": len(closed)},
     )
     await db.commit()
 
@@ -1216,6 +1227,8 @@ class RefreshBgpResult(BaseModel):
     asn_number: int
     prefixes_added: int
     prefixes_evaluated: int
+    # Of those, how many RIPEstat did not answer for. They keep their state.
+    prefixes_unanswered: int
     detections_opened: int
     detections_resolved: int
 
@@ -1234,7 +1247,6 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
     from app.services.bgp.hijack_monitor import (  # noqa: PLC0415
         evaluate_tracked_prefix,
         refresh_tracked_prefixes_for_asn,
-        resolve_stale_detections,
     )
 
     asn = await db.get(ASN, asn_id)
@@ -1260,13 +1272,16 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         .all()
     )
     evaluated = 0
+    unanswered = 0
     opened = 0
+    resolved = 0
     for tracked in rows:
         summary = await evaluate_tracked_prefix(db, tracked, now=now)
         evaluated += 1
+        unanswered += int(summary["unavailable"])
         opened += summary["opened"]
+        resolved += summary["resolved"]
         tracked.next_check_at = now
-    resolved = await resolve_stale_detections(db, asn_id=asn_id, now=now)
 
     write_audit(
         db,
@@ -1278,6 +1293,7 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         new_value={
             "prefixes_added": added,
             "prefixes_evaluated": evaluated,
+            "prefixes_unanswered": unanswered,
             "detections_opened": opened,
             "detections_resolved": resolved,
         },
@@ -1288,6 +1304,7 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         asn_number=int(asn.number),
         prefixes_added=added,
         prefixes_evaluated=evaluated,
+        prefixes_unanswered=unanswered,
         detections_opened=opened,
         detections_resolved=resolved,
     )

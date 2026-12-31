@@ -14,8 +14,8 @@ depends on). It:
    ``bgp_hijack_detection`` for every unexpected origin (exact-prefix or
    more-specific), and bumps ``next_check_at`` forward by the configured
    interval.
-4. Resolves detections whose announcement has been absent past the
-   delist window.
+   A detection whose announcement an answer about that prefix no longer
+   shows, and that is older than the delist window, is resolved with it.
 
 The detection table is the latch/dedup state — an ongoing announcement
 keeps one open row and fires exactly one ``AlertEvent`` via the standard
@@ -40,7 +40,6 @@ from app.models.settings import PlatformSettings
 from app.services.bgp.hijack_monitor import (
     evaluate_tracked_prefix,
     refresh_tracked_prefixes_for_asn,
-    resolve_stale_detections,
 )
 from app.tasks.module_gate import module_gated
 
@@ -132,11 +131,8 @@ async def _run_poll() -> dict[str, Any]:
 
         evaluated = 0
         opened = 0
+        resolved = 0
         errors = 0
-        # ASNs that had at least one AVAILABLE evaluation this pass. Only
-        # these are eligible for stale-resolution — see the comment on the
-        # resolve step below.
-        resolvable_asn_ids: set[Any] = set()
         for tracked in due_rows:
             try:
                 summary = await evaluate_tracked_prefix(db, tracked, now=now)
@@ -153,23 +149,12 @@ async def _run_poll() -> dict[str, Any]:
                 continue
             evaluated += 1
             opened += summary["opened"]
+            # Resolved by the evaluation, for this prefix and only when
+            # RIPEstat answered about it: during an outage longer than the
+            # delist window ``last_seen_at`` alone would clear the alert of
+            # an ONGOING hijack (#6993).
+            resolved += summary["resolved"]
             tracked.next_check_at = next_check_at
-            # Only count an AS as resolvable when its data actually came
-            # back this pass. A soft RIPEstat outage returns
-            # ``unavailable=True`` without bumping ``last_seen_at`` on the
-            # open detections, so resolving off ``last_seen_at`` during an
-            # outage longer than the delist window would auto-clear an
-            # ONGOING hijack's alert while the hijack continues. Skipping
-            # resolution for unavailable ASNs keeps the detection open
-            # until we get a real "announcement is gone" observation.
-            if not summary["unavailable"]:
-                resolvable_asn_ids.add(tracked.asn_id)
-
-        # (3) resolve detections whose announcement delisted — but only
-        # for ASNs whose data was available this pass (see above).
-        resolved = 0
-        for asn_id in resolvable_asn_ids:
-            resolved += await resolve_stale_detections(db, asn_id=asn_id, now=now)
 
         await db.commit()
 

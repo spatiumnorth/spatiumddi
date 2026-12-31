@@ -6,12 +6,14 @@ import {
   asnsApi,
   type BGPHijackDetection,
   type BGPHijackRpkiStatus,
+  type BGPTrackedPrefix,
   type BGPTrackedPrefixSource,
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
 import { HeaderButton } from "@/components/ui/header-button";
+import { countNoun } from "@/lib/count-noun";
 import { cn } from "@/lib/utils";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 
@@ -66,10 +68,7 @@ export function BgpMonitorTab({
   const [newPrefix, setNewPrefix] = useState("");
   const [err, setErr] = useState<string | null>(null);
   // #4212 — Stop tracking deletes the watch, and no further alerts fire.
-  const [stopTarget, setStopTarget] = useState<{
-    id: string;
-    prefix: string;
-  } | null>(null);
+  const [stopTarget, setStopTarget] = useState<BGPTrackedPrefix | null>(null);
   const [ackTarget, setAckTarget] = useState<BGPHijackDetection | null>(null);
   const [allowTarget, setAllowTarget] = useState<BGPHijackDetection | null>(
     null,
@@ -180,6 +179,17 @@ export function BgpMonitorTab({
             Check BGP now
           </HeaderButton>
         </div>
+        {/* #6993 — a check without an answer is not a check. */}
+        {!!refreshM.data?.prefixes_unanswered && (
+          <div
+            role="status"
+            className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            RIPEstat did not answer for {refreshM.data.prefixes_unanswered} of{" "}
+            {countNoun(refreshM.data.prefixes_evaluated, "prefix", "prefixes")}.
+            What is shown there is from the last check that was answered.
+          </div>
+        )}
         <div className="rounded-lg border">
           {hijacksQ.isLoading ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
@@ -352,9 +362,7 @@ export function BgpMonitorTab({
                         className="rounded p-1 hover:bg-muted"
                         title="Stop tracking"
                         aria-label="Stop tracking"
-                        onClick={() =>
-                          setStopTarget({ id: p.id, prefix: p.prefix })
-                        }
+                        onClick={() => setStopTarget(p)}
                         {...deleteGate}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -414,7 +422,11 @@ export function BgpMonitorTab({
         title="Stop tracking prefix?"
         message={
           stopTarget
-            ? `Stop tracking ${stopTarget.prefix}? The watch is deleted and no further hijack alerts fire for it.`
+            ? `Stop tracking ${stopTarget.prefix}? The watch is deleted, its open detections are closed, and no further hijack alerts fire for it.${
+                stopTarget.source === "manual"
+                  ? ""
+                  : " While a ROA or RIPEstat still names it for this ASN, the next check tracks it again."
+              }`
             : null
         }
         confirmLabel="Stop tracking"
