@@ -38,8 +38,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import (
@@ -47,6 +47,12 @@ from app.core.agent_wake import (
     collect_wake,
     dns_group_channel,
     dns_server_channel,
+)
+from app.core.dns_names import (
+    BIND_HOST_OWNER_TYPES,
+    BIND_HOST_TARGET_TYPES,
+    BIND_SERVICE_BINDING_TYPES,
+    bind_check_names_error,
 )
 from app.drivers.dns import get_driver, is_agentless
 from app.models.dns import (
@@ -352,12 +358,60 @@ async def zone_record_types(db: AsyncSession, zone_id: uuid.UUID) -> list[str]:
     return sorted(rows.scalars().all())
 
 
+# #7387 — what a BIND9 server is given of a primary zone is checked against
+# check-names; only these types have an owner or target rule there.
+_CHECK_NAMES_TYPES = sorted(
+    BIND_HOST_OWNER_TYPES | BIND_HOST_TARGET_TYPES | BIND_SERVICE_BINDING_TYPES | {"PTR"}
+)
+
+
+async def bind_names_refusal(
+    db: AsyncSession, drivers: Iterable[str], *zone_criteria: ColumnElement[bool]
+) -> str | None:
+    """Why a BIND9 server would not load the primary zones matching
+    ``zone_criteria``, naming the records, or None (#7387).
+
+    Windows DNS and the hosted providers take a host such as ``print_server``;
+    BIND9 refuses the whole zone over one of them. The rule is the one Add
+    Record applies (``bind_check_names_error``)."""
+    if "bind9" not in drivers:
+        return None
+    rows = await db.execute(
+        select(DNSZone.name, DNSRecord.name, DNSRecord.record_type, DNSRecord.value)
+        .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+        .where(
+            *zone_criteria,
+            DNSZone.zone_type == "primary",
+            DNSZone.deleted_at.is_(None),
+            DNSRecord.deleted_at.is_(None),
+            DNSRecord.record_type.in_(_CHECK_NAMES_TYPES),
+        )
+        .order_by(DNSZone.name, DNSRecord.name, DNSRecord.record_type, DNSRecord.value)
+    )
+    bad = [
+        f"{name} {rtype} {value} (zone {zone.rstrip('.')})"
+        for zone, name, rtype, value in rows.all()
+        if bind_check_names_error(
+            rtype, zone if name == "@" else f"{name}.{zone}", value, origin=zone
+        )
+    ]
+    if not bad:
+        return None
+    more = f" and {len(bad) - 10} more" if len(bad) > 10 else ""
+    return (
+        "BIND9 refuses a zone that holds a name which is not a host name "
+        "(check-names; letters, digits and hyphens only) and would not serve any of "
+        f"it: {', '.join(bad[:10])}{more}. Rename or delete these records first."
+    )
+
+
 async def group_record_types_refusal(
     db: AsyncSession, group: DNSServerGroup, driver: str
 ) -> str | None:
     """Why a ``driver`` server cannot join (or become the engine of a server in)
     ``group`` because of the driver-gated record types it holds, or None
-    (#5827). Names the group; the wording every door shares."""
+    (#5827), or a name BIND9 would not load (#7387). Names the group; the
+    wording every door shares."""
     rows = await db.execute(
         select(DNSRecord.record_type)
         .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
@@ -370,7 +424,19 @@ async def group_record_types_refusal(
         .distinct()
     )
     msg = record_type_refusal({driver}, rows.scalars().all())
-    return f"Group {group.name!r}: {msg}" if msg else None
+    names = None
+    # #7387 — only when BIND9 is new to the group: one that already runs it
+    # holds those zones as they are, and another server changes nothing.
+    if driver == "bind9":
+        served = await db.execute(
+            select(DNSServer.id)
+            .where(DNSServer.group_id == group.id, DNSServer.driver == "bind9")
+            .limit(1)
+        )
+        if served.first() is None:
+            names = await bind_names_refusal(db, {driver}, DNSZone.group_id == group.id)
+    joined = " ".join(m for m in (msg, names) if m)
+    return f"Group {group.name!r}: {joined}" if joined else None
 
 
 async def ensure_group_record_types_compatible(

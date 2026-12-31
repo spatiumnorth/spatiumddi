@@ -247,6 +247,13 @@ read the view one:
 The commit also requires the zone name typed back, the way the IPAM block move
 requires a typed CIDR.
 
+**BIND9 targets and host names (#7387).** BIND9 does not load a primary zone
+in which an A, AAAA or MX record has a name that is not a host name, such as
+`print_server`, or an MX, NS or SRV record points at one (`check-names`).
+Windows DNS and the hosted providers take such names. The move preview and
+commit refuse, naming the records, and so does putting a first BIND9 server
+into a group that holds them. Rename or delete them first.
+
 What the move does besides reassigning the row:
 
 * **Views and TSIG keys remap by name**, per the above. Dynamic-update grants
