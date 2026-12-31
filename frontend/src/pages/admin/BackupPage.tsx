@@ -284,7 +284,10 @@ function CreateBackupCard() {
             DHCP metric samples, the agents&rsquo; ingest receipts and the nmap
             scan history: they start empty after a restore. With them the
             archive can be many times larger, and the query log shows which
-            client asked for which name.
+            client asked for which name. Every backup still shows which device
+            had which address and when and, if DNS threat analytics is or was
+            on, names that clients asked for: in the blocked lookups of the last
+            30 days and in the threat scores.
           </span>
         </label>
         {!excludeSecrets && (

@@ -124,6 +124,20 @@ describe("Create + download", () => {
     expect(await build(true)).toBe(true);
   });
 
+  it("says what a backup without them still tells about clients", () => {
+    mount(<BackupPage />);
+    const box = screen.getByRole("checkbox", {
+      name: /Include logs, metric samples and scan history/,
+    });
+    const said = box.closest("label")!.textContent;
+    expect(said).toMatch(
+      /Every backup still shows which device had which address and when/,
+    );
+    expect(said).toMatch(
+      /names that clients asked for: in the blocked lookups/,
+    );
+  });
+
   it("does not call it the whole install", async () => {
     mount(<BackupPage />);
     expect(screen.getByText(/install's data and its keys/)).toBeTruthy();

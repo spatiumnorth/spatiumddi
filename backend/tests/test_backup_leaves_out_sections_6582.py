@@ -74,6 +74,18 @@ _LEFT_OUT = {
     "nmap_history": ("nmap_scan",),
 }
 _LEFT_OUT_TABLES = sorted(t for tables in _LEFT_OUT.values() for t in tables)
+# And what they say that every backup still shows about clients: which device
+# had which address and when, and the names that DNS threat analytics kept.
+_STILL_SHOWS = {
+    "dhcp_lease",
+    "dhcp_lease_history",
+    "ip_mac_history",
+    "network_arp_entry",
+    "network_fdb_entry",
+    "dns_rpz_hit",
+    "dns_client_window",
+    "alert_event",
+}
 _FULL = {t: 1 for t in _LEFT_OUT_TABLES}
 _EMPTY = {t: 0 for t in _LEFT_OUT_TABLES}
 
@@ -312,7 +324,8 @@ async def test_a_backup_holds_no_row_it_says_it_leaves_out(
     held = await _tables_with_rows(data, tmp_path)
     assert held.isdisjoint(_LEFT_OUT_TABLES), sorted(held & set(_LEFT_OUT_TABLES))
     # The rest is all there: leases are volatile too and stay in.
-    assert {"subnet", "ip_address", "dhcp_lease", "alembic_version"} <= held
+    assert {"subnet", "ip_address", "alembic_version"} <= held
+    assert _STILL_SHOWS <= held, "the page and the guide say that these are in"
     manifest = _manifest(data)
     assert manifest["excluded_sections"] == list(_LEFT_OUT)
     assert set(manifest["included_sections"]) == {
