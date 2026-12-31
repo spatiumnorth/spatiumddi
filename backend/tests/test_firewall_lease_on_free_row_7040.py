@@ -10,21 +10,26 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import get_db
+from app.main import app
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope
-from app.models.ipam import IPAddress, IPBlock, Subnet
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ot import OTDevice
 from app.services import firewall_mirror
+from app.services.fortinet import client as fortinet
+from app.services.fortinet.reconcile import reconcile_firewall
 from app.services.meraki import client as meraki
 from app.services.meraki.reconcile import reconcile_org
-from tests import test_meraki_reconcile
+from tests import test_fortinet_reconcile, test_meraki_reconcile
 from tests.conftest import _test_engine, _TestSessionLocal
 from tests.firewall_mirror_helpers import VENDORS, Firewall, every_firewall, firewall
 from tests.test_dhcp_static_readdress_live_lease import _group, _superadmin_token
@@ -33,6 +38,10 @@ FREE = "10.40.1.2"
 MAC = "aa:bb:cc:00:00:02"
 LEASE = (FREE, MAC, "laptop-2")
 OTHER = ("10.40.1.3", "aa:bb:cc:00:00:03", "laptop-3")
+_WAITING = text(
+    "SELECT count(*) FROM pg_stat_activity"
+    " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+)
 
 
 async def _put(fw: Firewall, address: str = FREE, **values: Any) -> uuid.UUID:
@@ -379,6 +388,67 @@ async def test_an_address_taken_this_moment_stays_with_who_took_it(
         assert row is not None
         assert (row.status, row.hostname) == ("allocated", "new-server")
         assert row.fortinet_firewall_id is None
+
+
+@pytest.mark.parametrize("whose", ["nobody's", "the mirror's own"])
+@pytest.mark.asyncio
+async def test_allocate_ip_goes_through_beside_a_sync_of_the_interfaces(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, whose: str
+) -> None:
+    """A sync that mirrors the interfaces holds the lock of the audit log since
+    the recount of its subnets. A request has the address row by then and waits
+    for that lock. A sync that waited for the row would end one of the two."""
+    space = IPSpace(name=f"fw-{uuid.uuid4().hex[:8]}", description="")
+    db_session.add(space)
+    await db_session.flush()
+    target = await test_fortinet_reconcile._make_fw(
+        db_session, space, mirror_interfaces=True, mirror_dhcp_leases=True
+    )
+    h = await _headers(db_session)
+
+    async def sync(*leases: tuple[str, str, str]) -> Any:
+        told = test_fortinet_reconcile._FakeClient(
+            interfaces=[fortinet._FortiInterface("lan", "10.40.1.0/24", "10.40.1.1", "")],
+            leases=[fortinet._FortiLease(ip, mac, name, "leased") for ip, mac, name in leases],
+        )
+        with test_fortinet_reconcile._patch(told):
+            return await reconcile_firewall(db_session, target)
+
+    assert (await sync()).ok
+    subnet_id = await db_session.scalar(select(Subnet.id).filter_by(space_id=space.id))
+    owner = {} if whose == "nobody's" else {"fortinet_firewall_id": target.id}
+    db_session.add(IPAddress(subnet_id=subnet_id, address=FREE, status="available", **owner))
+    await db_session.commit()
+
+    async def own_session() -> AsyncIterator[AsyncSession]:
+        async with _TestSessionLocal() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, own_session)
+    look = firewall_mirror.owned_addresses_in_space
+    requests: list[asyncio.Task[Any]] = []
+
+    async def then_somebody_allocates(*args: Any, **kwargs: Any) -> list[IPAddress]:
+        rows = await look(*args, **kwargs)
+        path = f"/api/v1/ipam/subnets/{subnet_id}/addresses"
+        body = {"address": FREE, "status": "allocated", "hostname": "new-server"}
+        requests.append(asyncio.create_task(client.post(path, json=body, headers=h)))
+        for _ in range(200):  # until the request waits for the sync
+            await asyncio.sleep(0.02)
+            async with _TestSessionLocal() as other:
+                if await other.scalar(_WAITING):
+                    return rows
+        raise AssertionError("the request did not wait for the sync")
+
+    monkeypatch.setattr(firewall_mirror, "owned_addresses_in_space", then_somebody_allocates)
+    summary = await sync(LEASE, OTHER)
+    answer = await requests[0]
+
+    assert (answer.status_code, summary.ok) == (201, True), answer.text
+    assert summary.addresses_created == 1
+    row = (await db_session.execute(select(IPAddress).filter_by(address=FREE))).scalar_one()
+    await db_session.refresh(row)
+    assert (row.status, row.hostname) == ("allocated", "new-server")
 
 
 @pytest.mark.asyncio

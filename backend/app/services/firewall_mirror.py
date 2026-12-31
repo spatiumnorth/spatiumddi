@@ -692,10 +692,11 @@ async def _leased_but_free(
     target_id: Any,
     subnets: list[Subnet],
     rows: list[IPAddress],
-) -> list[IPAddress]:
+) -> tuple[list[IPAddress], set[uuid.UUID]]:
     """The ``rows``, all at an address the firewall reports, that read
     ``available`` and are the mirror's to take (#7040): its own ones, and
-    nobody's in the subnet its own row would go into."""
+    nobody's in the subnet its own row would go into. And the ids of those
+    among them that somebody else has locked, which this sync leaves alone."""
 
     def ours_to_take(row: IPAddress) -> bool:
         if row.status != "available":
@@ -711,7 +712,11 @@ async def _leased_but_free(
         )
 
     # Somebody may be allocating the address this moment. So the rows are locked,
-    # and what counts is what they are then.
+    # and what counts is what they are then. A row that is locked already is not
+    # waited for. A request locks the row first and takes the audit chain's lock
+    # at its commit, and a sync that mirrors the interfaces has that lock since
+    # it recounted the subnets, so each would wait for the other. The row stays
+    # with the request, and the next sync looks at it again.
     ids = sorted(row.id for row in rows if ours_to_take(row))
     locked: list[IPAddress] = []
     for at in range(0, len(ids), _CHUNK):
@@ -719,10 +724,11 @@ async def _leased_but_free(
             select(IPAddress)
             .where(IPAddress.id.in_(ids[at : at + _CHUNK]))
             .order_by(IPAddress.id)
-            .with_for_update(key_share=True)
+            .with_for_update(key_share=True, skip_locked=True)
             .execution_options(populate_existing=True)
         )
-    return [row for row in locked if ours_to_take(row)]
+    busy = set(ids) - {row.id for row in locked}
+    return [row for row in locked if ours_to_take(row)], busy
 
 
 async def apply_addresses(
@@ -762,7 +768,8 @@ async def apply_addresses(
     dirty: set[Any] = set()
     held = await addresses_in_space(db, space_id, [a for a in desired if a not in current])
     reported = [*held, *(row for addr, row in current.items() if addr in desired)]
-    for row in await _leased_but_free(db, owner, target_id, subnets, reported):
+    free, busy = await _leased_but_free(db, owner, target_id, subnets, reported)
+    for row in free:
         dirty |= await claim_address(db, row, owner.fk_attr, target_id, desired, summary.warnings)
         current[str(row.address)] = row
     foreign_at = {(row.subnet_id, str(row.address)) for row in held}
@@ -805,7 +812,7 @@ async def apply_addresses(
             )
             dirty.add(subnet.id)
             summary.addresses_created += 1
-        elif row.user_modified_at is None:
+        elif row.user_modified_at is None and row.id not in busy:
             changed = False
             if takes_another_mac(row, ma.mac):
                 replaced.append(row)
