@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -1232,6 +1232,16 @@ async def _agent_register(
     return reg.json()["server_id"]
 
 
+async def _old_engine_quiet(db: AsyncSession) -> None:
+    """The replaced engine's pod is gone and has been silent for a while, which
+    a new identity waits for before it takes the row (#7220)."""
+    from datetime import timedelta
+
+    past = datetime.now(UTC) - timedelta(minutes=2)
+    await db.execute(update(DNSServer).values(last_seen_at=past, agent_instance_seen_at=past))
+    await db.commit()
+
+
 async def _engine_switch_rig(
     client: AsyncClient, db: AsyncSession, monkeypatch: pytest.MonkeyPatch, *, quiet_for: int
 ):  # noqa: ANN202
@@ -1457,10 +1467,12 @@ async def _adopted_row_rig(
     appliance = await _fleet_appliance(db, group_a, hostname=_HOST_1715, capabilities=_CAPS_1856)
     appliance.assigned_roles = ["dns-technitium"]
     await db.commit()
+    await _old_engine_quiet(db)
     adopted = await _agent_register(
         client, driver="technitium", group="grp1856-a", agent_id=uuid.uuid4()
     )
     assert adopted == row_id
+    await _old_engine_quiet(db)
     return appliance, group_a, bind9_agent, uuid.UUID(row_id)
 
 
@@ -1557,6 +1569,7 @@ async def test_engine_and_group_save_from_bind9_to_technitium_leaves_no_orphan(
         headers=_auth(token),
     )
     assert resp.status_code == 200, resp.text
+    await _old_engine_quiet(db_session)
     sid = await _agent_register(
         client, driver="technitium", group="grp1856-c-b", agent_id=uuid.uuid4()
     )

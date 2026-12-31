@@ -1,7 +1,7 @@
 ### Fixed
 
-- **A DHCP agent that comes back with a new identity is served at once
-  when agent approval is off (#7184).** After a restore on a new host, a
+- **A DHCP agent that comes back with a new identity is not held for
+  approval when agent approval is off (#7184).** After a restore on a new host, a
   replaced machine or a wiped state volume the agent registered under its
   old name and then waited for an approval that
   `DHCP_REQUIRE_AGENT_APPROVAL=false` says is not needed, so its clients

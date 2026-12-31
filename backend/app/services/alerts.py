@@ -4959,8 +4959,9 @@ async def _matching_dns_agent_duplicate_instance_subjects(
             "keeps answering from its last cached configuration, so record changes "
             "never reach it. Usually a cloned VM or a copied agent state directory "
             "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. Auto-resolves ten "
-            "minutes after the other agent stops polling."
+            "directory so it registers as a server of its own. A second machine "
+            "given the same server name needs a name of its own. Auto-resolves "
+            "ten minutes after the other agent stops polling."
         )
         matches.append((f"dns_server:{row.id}", f"{row.name} (DNS)", message, None))
     return matches
@@ -5003,8 +5004,9 @@ async def _matching_dhcp_agent_duplicate_instance_subjects(
             "keeps answering from its last cached configuration, so scope changes "
             "never reach it. Usually a cloned VM or a copied agent state directory "
             "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. Auto-resolves ten "
-            "minutes after the other agent stops polling."
+            "directory so it registers as a server of its own. A second machine "
+            "given the same server name needs a name of its own. Auto-resolves "
+            "ten minutes after the other agent stops polling."
         )
         matches.append((f"dhcp_server:{row.id}", f"{row.name} (DHCP)", message, None))
     return matches

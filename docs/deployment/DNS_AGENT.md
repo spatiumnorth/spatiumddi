@@ -173,6 +173,17 @@ the **Duplicate agent** chip on the DHCP server and raises the default-on
 `dhcp_agent_duplicate_instance` alert. An agent that sends no id (older
 than these changes) is never judged and registers and polls as before.
 
+A **second machine under a server name already in use** has its own
+`agent_id` and reaches the server by name (DHCP: any group; DNS: the same
+group). Its registration is answered with the same `409` while the server's
+own agent was heard from within the last minute
+([#7220](https://github.com/spatiumnorth/spatiumddi/issues/7220)), and it is
+let in by itself once that agent has been silent for that long, which is also
+how a replaced machine or a lost state directory recovers. An appliance
+whose DNS engine was switched is such a replacement: the new engine registers
+once the old one has been silent for a minute. With agent approval on, a new
+identity waits for approval instead, as before. Give every machine its own server name (`DNS_HOSTNAME` / `DHCP_HOSTNAME`).
+
 ### Alternatives considered
 
 - **mTLS with internal CA** — more robust but requires a CA pipeline (cert-manager in K8s, something custom in Docker Compose). Deferred to Phase 4; the token model is a clean superset.

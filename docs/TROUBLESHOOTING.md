@@ -106,6 +106,9 @@ bullet below.
   Substitute `dhcp-kea` and `/var/lib/spatium-dhcp-agent/` for the DHCP
   side. You do **not** need to recreate the container — removing the two
   identity files is enough.
+  The agent then has a new identity: the control plane lets it register
+  once the old one has been silent for a minute, and the agent retries by
+  itself until then (a `409` in its log for up to about 90 seconds).
 
 - *You want to start over from scratch.* Destroy the container and its
   volumes. This also clears the local config cache, so the agent will

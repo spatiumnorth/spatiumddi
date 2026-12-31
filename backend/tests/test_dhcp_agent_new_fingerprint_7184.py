@@ -6,11 +6,12 @@ enough, as on the DNS side."""
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dhcp import DHCPServer
@@ -48,6 +49,14 @@ async def _config(client: AsyncClient, token: str) -> dict[str, Any]:
     return resp.json()
 
 
+async def _quiet(db: AsyncSession) -> None:
+    """The old agent has been silent for a while: it is gone (#7220)."""
+    await db.execute(
+        update(DHCPServer).values(agent_last_seen=datetime.now(UTC) - timedelta(minutes=2))
+    )
+    await db.commit()
+
+
 async def _approved(db: AsyncSession) -> bool:
     db.expire_all()
     # One row only: the agent came back to its server, it got no second one.
@@ -67,6 +76,7 @@ async def test_new_fingerprint_is_served_at_once_with_approval_off(
     if switch is not None:
         monkeypatch.setenv("DHCP_REQUIRE_AGENT_APPROVAL", switch)
     first = await _register(client, "fp-old")
+    await _quiet(db_session)
     again = await _register(client, "fp-new")
 
     assert again["server_id"] == first["server_id"]

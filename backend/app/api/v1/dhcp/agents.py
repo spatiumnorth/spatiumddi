@@ -77,7 +77,10 @@ from app.services.agents.instance_ownership import (
     duplicate_instance_response,
     is_displaced,
     is_refused,
+    lock_agent_name,
+    name_in_use_response,
     parse_agent_instance,
+    refuse_name_takeover,
     refuse_registration,
 )
 from app.services.agents.memory_status import apply_reported_memory
@@ -845,8 +848,9 @@ def _reraise_if_database_gone(exc: Exception) -> None:
         409: {
             "description": (
                 "#3143 — another live agent process owns this server identity; "
-                "this one is its refused duplicate (header "
-                "X-Spatium-Duplicate-Agent-Instance). No token is minted."
+                "this one is its refused duplicate, or (#7220) another agent "
+                "under this server name was heard from within the last minute "
+                "(header X-Spatium-Duplicate-Agent-Instance). No token is minted."
             )
         }
     },
@@ -888,6 +892,8 @@ async def agent_register(
                 "Integrations page."
             ),
         )
+    require_approval = os.environ.get("DHCP_REQUIRE_AGENT_APPROVAL", "false").lower() == "true"
+    client_ip = request.client.host if request.client is not None else None
     server: DHCPServer | None = None
     if body.agent_id:
         try:
@@ -908,9 +914,36 @@ async def agent_register(
             server,
             parse_agent_instance(agent_instance),
             kind="dhcp",
-            client_ip=request.client.host if request.client is not None else None,
+            client_ip=client_ip,
         ):
             return duplicate_instance_response("DHCP", server.name)
+
+    # #7220 — a second machine under a server's name has its own identity and
+    # reaches the row by name. Refused while the row's agent is still heard
+    # from, or both would hand out its addresses. The lock makes two
+    # registrations at once take turns. Before the group block below, which
+    # may create a group.
+    await lock_agent_name(db, "dhcp", server.name if server is not None else body.hostname)
+    if server is not None:
+        await db.refresh(server)
+    holder = server
+    if holder is None:
+        res = await db.execute(select(DHCPServer).where(DHCPServer.name == body.hostname))
+        holder = res.scalar_one_or_none()
+    if (
+        holder is not None
+        and holder.removing_at is None
+        and not require_approval
+        and await refuse_name_takeover(
+            db,
+            holder,
+            body.fingerprint,
+            holder.agent_last_seen,
+            kind="dhcp",
+            client_ip=client_ip,
+        )
+    ):
+        return name_in_use_response("DHCP", holder.name)
 
     # #3202: an agent with no row yet that runs on an appliance lands in the
     # group the APPLIANCE is assigned, not the one its pod env names (DNS's
@@ -952,7 +985,6 @@ async def agent_register(
         res = await db.execute(select(DHCPServer).where(DHCPServer.name == body.hostname))
         server = res.scalar_one_or_none()
 
-    require_approval = os.environ.get("DHCP_REQUIRE_AGENT_APPROVAL", "false").lower() == "true"
     pending_approval = False
     created = server is None
     if server is None:
