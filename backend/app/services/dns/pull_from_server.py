@@ -39,7 +39,13 @@ from app.core.agent_wake import collect_wake, dns_server_channel
 from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
-from app.drivers.dns._damaged import damaged_value, garbled, holds_replacement, same_content
+from app.drivers.dns._damaged import (
+    SYNC_FIRST,
+    damaged_value,
+    garbled,
+    same_content,
+    unreadable_row,
+)
 from app.drivers.dns._txt import quote_txt, txt_value
 from app.drivers.dns.base import RecordChange, RecordData, TsigKey
 from app.models.audit import AuditLog
@@ -1242,12 +1248,18 @@ async def _additive_push(
         if (
             reason is None
             and primary.driver == "windows_dns"
-            and holds_replacement(row.name, row.value)
+            and unreadable_row(rtype, row.name, row.value)
         ):
-            # #6168 — never sent: it is not what was ever on a server.
+            # #6168 / #7416 — never sent: it is not what was ever on a server,
+            # and there was nothing to repair it from.
+            remedy = (
+                "correct the host name in IPAM, or delete it there"
+                if row.ip_address_id is not None
+                else "retype or delete it"
+            )
             reason = (
-                f"{row.name} {rtype}: holds a character that could not be read (U+FFFD), "
-                "so it was not sent: retype or delete it"
+                f"{row.name} {rtype}: holds a character that could not be read "
+                f"(U+FFFD or ?), so it was not sent: {remedy}"
             )
         if reason is not None:
             if len(push_errors) < 10:
@@ -1384,7 +1396,11 @@ async def _additive_push(
                 }
             )
             continue
-        err = f"{row.name} {rtype}: {result.error}"
+        error = result.error or ""
+        if result.refused:
+            # #7416 — this is the sync: telling its reader to run it leads nowhere.
+            error = error.replace(SYNC_FIRST, "correct or delete the damaged record at this name")
+        err = f"{row.name} {rtype}: {error}"
         logger.warning(
             "dns.push_drift_failed",
             zone=zone.name,

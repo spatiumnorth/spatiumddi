@@ -31,7 +31,11 @@ from app.drivers.dns.base import RecordChange, RecordData, RRsetMember
 logger = structlog.get_logger(__name__)
 
 REPLACEMENT = "\ufffd"
-SYNC_FIRST = "run Sync with Servers on this zone first"
+# A sync does not clear every damaged row, so the refusal says what comes after.
+SYNC_FIRST = "run Sync with Servers on this zone, then correct or delete what it still lists"
+
+# Types whose value is a host name, where "?" is never meant.
+_HOST_VALUED = frozenset({"CNAME", "DNAME", "NS", "PTR", "MX", "SRV"})
 
 _DAMAGE_RUN = re.compile("([\ufffd?]+)")
 
@@ -42,6 +46,15 @@ class DamagedRefusal(ValueError):
 
 def holds_replacement(*texts: str | None) -> bool:
     return any(REPLACEMENT in (t or "") for t in texts)
+
+
+def unreadable_row(rtype: str, name: str, value: str) -> bool:
+    """Whether a stored record cannot be sent as it is, whatever the server
+    holds: its name or host-name value lost a character, or its value holds
+    U+FFFD. A "?" in any other value (a TXT "really?") is ordinary."""
+    if "?" in name or holds_replacement(name, value):
+        return True
+    return rtype.upper() in _HOST_VALUED and "?" in (value or "")
 
 
 def garbled(damaged: str, wire: str) -> bool:
@@ -290,4 +303,5 @@ __all__ = [
     "matches",
     "reconcile",
     "suspect",
+    "unreadable_row",
 ]
