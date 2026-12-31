@@ -15335,6 +15335,13 @@ export function SyncWithServersResultModal({
               />
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-2 text-xs">
+              {(result.total_repaired ?? 0) > 0 && (
+                <SyncStat
+                  label="Records repaired"
+                  value={result.total_repaired ?? 0}
+                  accent="good"
+                />
+              )}
               <SyncStat
                 label="Records pushed"
                 value={result.total_pushed - (result.total_queued ?? 0)}
@@ -15387,7 +15394,10 @@ export function SyncWithServersResultModal({
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
                   (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0 ||
                   (srv.result?.items ?? []).some(
-                    (it) => (it.push_errors?.length ?? 0) > 0 || !!it.error,
+                    (it) =>
+                      (it.push_errors?.length ?? 0) > 0 ||
+                      !!it.error ||
+                      !!it.repaired,
                   )
                 }
               >
@@ -15541,10 +15551,9 @@ export function SyncWithServersResultModal({
                                     {item.server_records}
                                   </td>
                                   <td className="px-3 py-1 tabular-nums text-emerald-600">
-                                    {item.imported || "—"}
                                     {item.repaired
-                                      ? `, ${item.repaired} repaired`
-                                      : ""}
+                                      ? `${item.imported ? `${item.imported}, ` : ""}${item.repaired} repaired`
+                                      : item.imported || "—"}
                                   </td>
                                   <td
                                     className={`px-3 py-1 tabular-nums ${item.queued_for_agent ? "text-amber-600" : "text-emerald-600"}`}

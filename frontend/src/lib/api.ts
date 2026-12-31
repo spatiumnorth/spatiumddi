@@ -6011,6 +6011,8 @@ export interface DNSServerSyncResult {
   /** Part of total_pushed that is queued, not yet on the server. */
   total_queued?: number;
   total_push_errors: number;
+  /** Records stored damaged that were repaired or removed (#7436). */
+  total_repaired?: number;
   /** Zones listed on the server via WinRM — windows_dns Path B only.
    * Empty for BIND9 and windows_dns without credentials. */
   zones_on_server: string[];
@@ -6046,13 +6048,15 @@ export interface DNSGroupSyncResult {
   /** Part of total_pushed that is queued, not yet on the server. */
   total_queued?: number;
   total_push_errors: number;
+  total_repaired?: number;
   total_zones_imported: number;
   total_zones_pushed_to_server: number;
   items: DNSPerServerSyncItem[];
 }
 
 /** One server's counts in a finished sync job (#5337). `failed_items` lists
- *  at most 100 zones that failed; the rest are only counted. */
+ *  at most 100 zones that failed, `repaired_items` at most 100 others with
+ *  repaired records (#7436); the rest are only counted. */
 export interface DNSSyncJobServerSummary extends Omit<
   DNSServerSyncResult,
   "items" | "zones_on_server"
@@ -6060,6 +6064,8 @@ export interface DNSSyncJobServerSummary extends Omit<
   zones_on_server_count: number;
   failed_items: DNSZoneSyncItem[];
   failed_items_total: number;
+  repaired_items?: DNSZoneSyncItem[];
+  repaired_items_total?: number;
 }
 
 export type DNSSyncJobStatus =
@@ -6094,6 +6100,7 @@ export interface DNSSyncJob {
   total_pushed: number;
   total_queued: number;
   total_push_errors: number;
+  total_repaired?: number;
   error: string | null;
   result: {
     servers_succeeded: number;
@@ -6126,6 +6133,7 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
     total_pushed: job.total_pushed,
     total_queued: job.total_queued,
     total_push_errors: job.total_push_errors,
+    total_repaired: job.total_repaired,
     total_zones_imported: servers.reduce(
       (n, s) => n + (s.result?.zones_imported.length ?? 0),
       0,
@@ -6143,7 +6151,10 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
         ? {
             ...s.result,
             zones_on_server: [],
-            items: s.result.failed_items,
+            items: [
+              ...s.result.failed_items,
+              ...(s.result.repaired_items ?? []),
+            ],
           }
         : null,
     })),

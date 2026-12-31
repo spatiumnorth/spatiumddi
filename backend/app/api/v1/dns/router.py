@@ -4296,6 +4296,8 @@ class SyncFromServerResponse(BaseModel):
     # agentless zone, #3817) rather than applied inline.
     total_queued: int = 0
     total_push_errors: int
+    # #7436 — the sum of the items' ``repaired``.
+    total_repaired: int = 0
     # Zones listed by the server over WinRM (windows_dns Path B only).
     # Empty for BIND9 and Windows DNS without credentials — the caller can
     # still act on the imported-records count.
@@ -4350,6 +4352,7 @@ class SyncJobResponse(BaseModel):
     total_pushed: int = 0
     total_queued: int = 0
     total_push_errors: int = 0
+    total_repaired: int = 0
     error: str | None = None
     # End state: ``servers_succeeded`` and one entry per server (its counts,
     # imported / pushed zones, and up to 100 failed zones).
@@ -4609,6 +4612,7 @@ async def _sync_single_server(
     total_pushed = 0
     total_queued = 0
     total_push_errors = 0
+    total_repaired = 0
 
     for zone_id, zone_name in zone_refs:
         zones_done += 1
@@ -4636,6 +4640,7 @@ async def _sync_single_server(
             if result.push.queued_for_agent:
                 total_queued += result.push.pushed
             total_push_errors += len(result.push.push_errors)
+            total_repaired += len(result.pull.repaired_records)
             items.append(
                 ZoneSyncItem(
                     zone=zone_name.rstrip("."),
@@ -4695,6 +4700,7 @@ async def _sync_single_server(
                 "total_imported": total_imported,
                 "total_pushed": total_pushed,
                 "total_push_errors": total_push_errors,
+                "total_repaired": total_repaired,
                 "new_zones_on_server": new_zones,
             },
         )
@@ -4709,6 +4715,7 @@ async def _sync_single_server(
         total_pushed=total_pushed,
         total_queued=total_queued,
         total_push_errors=total_push_errors,
+        total_repaired=total_repaired,
         zones_on_server=sorted(set(zones_on_server)),
         new_zones_on_server=new_zones,
         zones_imported=zones_imported,
