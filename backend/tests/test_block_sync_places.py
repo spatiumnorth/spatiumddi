@@ -867,6 +867,17 @@ async def test_a_block_that_ends_while_its_alias_is_renamed_is_lifted_after_it(
 
 
 @OPNSENSE
+async def test_a_disarm_under_a_wrong_name_lifts_from_where_it_was_put(target: _Target) -> None:
+    block = await target.block()
+    target.device.gone.add("trail")
+    await target.disarm("trail")
+    await target.work()
+    assert target.device.where(IP) == []
+    assert await target.says(block) == []
+    assert (await target.row()).last_block_sync_error is None
+
+
+@OPNSENSE
 async def test_a_disarm_names_an_alias_that_the_firewall_does_not_have(target: _Target) -> None:
     """Deleted there, or renamed: it cannot tell, and no pass comes after a disarm."""
     block = await target.block()
