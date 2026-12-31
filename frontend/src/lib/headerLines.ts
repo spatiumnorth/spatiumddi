@@ -1,12 +1,14 @@
 /** What a header name can be made of (RFC 9110); others fail every delivery. */
 const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
+/** The platform's own: a delivery leaves out what is stored under such a name. */
+const RESERVED = /^x-spatiumddi-/i;
 
 /**
  * The "Custom headers" box: one `Key: value` a line, null when it is empty.
  *
- * Throws on a line that is no header, so that none is left out without a word
- * (#6756). The error names the line and not what is in it: that can be a
- * token.
+ * Throws on a line that is no header or would never be sent, so that none is
+ * left out without a word (#6756). The error names the line and not what is in
+ * it: that can be a token.
  */
 export function parseHeaderLines(text: string): Record<string, string> | null {
   const headers: Record<string, string> = {};
@@ -26,6 +28,8 @@ export function parseHeaderLines(text: string): Record<string, string> | null {
       refuse(
         "what stands before the colon is no header name. Use letters, digits, - and _.",
       );
+    if (RESERVED.test(name))
+      refuse("headers that begin with X-SpatiumDDI- are SpatiumDDI's own.");
     const earlier = lineOf.get(name.toLowerCase());
     if (earlier) refuse(`line ${earlier} has this name already.`);
     lineOf.set(name.toLowerCase(), i + 1);
