@@ -531,8 +531,24 @@ MAC_BLOCK_MARKER = "[SpatiumDDI] "
 _FILTER_DESCRIPTION_MAX = 127
 
 
+def _readable(text: str) -> str:
+    """``text`` without U+FFFD, which an earlier version stored for non-ASCII
+    characters it could not read (#6168) and which is never written to Windows."""
+    return (text or "").replace("\ufffd", "")
+
+
+def _damaged_fields(name: str, description: str) -> list[str]:
+    """The cmdlet parameters whose stored text cannot be written (#6168)."""
+    fields = [("Name", name), ("Description", description)]
+    return [field for field, text in fields if "\ufffd" in (text or "")]
+
+
+def _warn_unreadable(what: str, ref: str, fields: list[str]) -> None:
+    logger.warning("windows_dhcp_unreadable_text_not_written", what=what, ref=ref, fields=fields)
+
+
 def _deny_description(block: MACBlockDef) -> str:
-    text = " ".join((block.description or block.reason or "").split())
+    text = " ".join(_readable(block.description or block.reason or "").split())
     return _as_windows_keeps(MAC_BLOCK_MARKER + text)
 
 
@@ -1038,6 +1054,13 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
             change, finish, first = _PS_EXCLUSIONS_CHANGE, _PS_EXCLUSIONS_FINISH, "$first"
         state = "Active" if is_active else "InActive"
         create = "$true" if create_if_missing else "$false"
+        # #6168 — an update leaves Windows' own text alone; a create writes
+        # what can be read.
+        skip = _damaged_fields(name, description)
+        if skip:
+            _warn_unreadable("scope", scope_id, skip)
+        set_name = "" if "Name" in skip else " -Name $name"
+        set_desc = "" if "Description" in skip else " -Description $desc"
         # Comments for the script stay out here: it is one command line with a
         # fixed budget, and each character in it is room the options lose.
         # ``-Force`` on the option values: without it Windows queries every DNS
@@ -1049,8 +1072,8 @@ $scopeId    = {_ps_literal(scope_id)}
 $mask       = {_ps_literal(subnet_mask)}
 $startRange = {_ps_literal(start_range)}
 $endRange   = {_ps_literal(end_range)}
-$name       = {_ps_literal(name)}
-$desc       = {_ps_literal(description)}
+$name       = {_ps_literal(_readable(name) or scope_id)}
+$desc       = {_ps_literal(_readable(description))}
 $lease      = New-TimeSpan -Seconds {int(lease_seconds)}
 $state      = {_ps_literal(state)}
 $payload    = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{payload_b64}'))
@@ -1062,7 +1085,7 @@ if (-not $present -and -not {create}) {{
 }} else {{
 {change}
 if ($present) {{
-    Set-DhcpServerv4Scope -ScopeId $scopeId -Name $name -Description $desc `
+    Set-DhcpServerv4Scope -ScopeId $scopeId{set_name}{set_desc} `
         -LeaseDuration $lease -State {first} `
         -StartRange $startRange -EndRange $endRange
 }} else {{
@@ -1156,6 +1179,7 @@ Set-DhcpServerv4Scope -ScopeId {_ps_literal(scope_id)} -State {_ps_literal(state
         mac_address: str,
         hostname: str = "",
         description: str = "",
+        keep_name: bool = False,
     ) -> bool:
         """Upsert a DHCP reservation. Windows keys reservations by ClientId
         (MAC with dashes); if one exists for that MAC we Set-, else Add-.
@@ -1167,13 +1191,32 @@ Set-DhcpServerv4Scope -ScopeId {_ps_literal(scope_id)} -State {_ps_literal(state
         edit on such a group failed.
         """
         client_id = mac_address.lower().replace(":", "-")
+        skip = _damaged_fields(hostname, description)
+        if skip:
+            _warn_unreadable("reservation", ip_address, skip)
+        if keep_name and "Name" not in skip:
+            skip.insert(0, "Name")
+        set_name = "" if "Name" in skip else " -Name $name"
+        set_desc = "" if "Description" in skip else " -Description $desc"
+        # With neither, Set- fails: it asks for at least one of them.
+        update = (
+            f"Set-DhcpServerv4Reservation -IPAddress $ip{set_name}{set_desc}"
+            if set_name or set_desc
+            else "# nothing to change"
+        )
+        # A reservation moved by remove-then-add keeps the text it had.
+        keep = "".join(
+            f"\n    if ($existing) {{ {var} = [string]$existing.{field} }}"
+            for field, var in (("Name", "$name"), ("Description", "$desc"))
+            if field in skip
+        )
         script = f"""
 $ErrorActionPreference = 'Stop'
 $scopeId  = {_ps_literal(scope_id)}
 $ip       = {_ps_literal(ip_address)}
 $clientId = {_ps_literal(client_id)}
-$name     = {_ps_literal(hostname)}
-$desc     = {_ps_literal(description)}
+$name     = {_ps_literal(_readable(hostname))}
+$desc     = {_ps_literal(_readable(description))}
 
 {_PS_SCOPE_PRESENT}
 if (-not $present) {{
@@ -1184,8 +1227,8 @@ $existing = Get-DhcpServerv4Reservation -ScopeId $scopeId -ErrorAction SilentlyC
 # Set- finds the reservation by -IPAddress and takes no -ScopeId (#6183). One
 # held at another address is moved, which Set- cannot do.
 if ($existing -and [string]$existing.IPAddress -eq $ip) {{
-    Set-DhcpServerv4Reservation -IPAddress $ip -Name $name -Description $desc
-}} else {{
+    {update}
+}} else {{{keep}
     if ($existing) {{ Remove-DhcpServerv4Reservation -IPAddress $existing.IPAddress }}
     Add-DhcpServerv4Reservation -ScopeId $scopeId -IPAddress $ip `
         -ClientId $clientId -Name $name -Description $desc
@@ -2361,9 +2404,16 @@ async def test_winrm_credentials(host: str, credentials: dict[str, Any]) -> tupl
 _PS_BODY_APPLY_RESERVATION = """
 $existing = Get-DhcpServerv4Reservation -ScopeId $op.scopeId -ErrorAction SilentlyContinue |
     Where-Object { $_.ClientId -eq $op.clientId }
+$set = @{ Name = $op.name; Description = $op.desc }
+if ($op.skip) {
+    foreach ($k in $op.skip) { $set.Remove($k) }
+    if ($existing) {
+        if (@($op.skip) -contains 'Name') { $op.name = [string]$existing.Name }
+        if (@($op.skip) -contains 'Description') { $op.desc = [string]$existing.Description }
+    }
+}
 if ($existing -and [string]$existing.IPAddress -eq $op.ip) {
-    Set-DhcpServerv4Reservation -IPAddress $op.ip -Name $op.name -Description $op.desc `
-        -ErrorAction Stop
+    if ($set.Count) { Set-DhcpServerv4Reservation -IPAddress $op.ip @set -ErrorAction Stop }
 } else {
     if ($existing) {
         Remove-DhcpServerv4Reservation -IPAddress $existing.IPAddress -ErrorAction Stop
@@ -2396,13 +2446,18 @@ if (-not $exists) {
 
 
 def _data_apply_reservation(item: ReservationItem) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "scopeId": item.scope_id,
         "ip": item.ip_address,
         "clientId": item.mac_address.lower().replace(":", "-"),
-        "name": item.hostname or "",
-        "desc": item.description or "",
+        "name": _readable(item.hostname),
+        "desc": _readable(item.description),
     }
+    skip = _damaged_fields(item.hostname, item.description)
+    if skip:
+        _warn_unreadable("reservation", item.ip_address, skip)
+        data["skip"] = skip
+    return data
 
 
 def _data_remove_reservation(item: RemoveReservationItem) -> dict[str, Any]:

@@ -39,9 +39,9 @@ export function CaKeyUnreadableNotice({
         </p>
         {regen.data.offline.length > 0 && (
           <p className="mt-2">
-            Not heard from recently, so they get the new certificate only when
-            they next reconnect; re-pair any that do not:{" "}
-            <strong>{regen.data.offline.join(", ")}</strong>
+            Remote appliances not heard from recently. One that does not show a
+            new heartbeat on the Fleet page needs <code>sudo spatium-pair</code>{" "}
+            on its own console: <strong>{regen.data.offline.join(", ")}</strong>
           </p>
         )}
         {regen.data.skipped_hostnames.length > 0 && (
@@ -81,8 +81,10 @@ export function CaKeyUnreadableNotice({
                 A new CA replaces the current one and every approved appliance's
                 certificate is re-signed in one step. Supervisors adopt the new
                 certificate and CA chain on their next heartbeat; a few seconds
-                of refused proxy-channel calls are expected, and an appliance
-                that is offline meanwhile must be re-paired.
+                of refused proxy-channel calls are expected. A remote appliance
+                that is offline, or that no longer trusts the certificate the
+                control plane serves, cannot take the new CA by itself: run{" "}
+                <code>sudo spatium-pair</code> on its console.
               </p>
               <p className="mt-2 text-xs text-muted-foreground">
                 This cannot be undone from the UI. Take a backup first.

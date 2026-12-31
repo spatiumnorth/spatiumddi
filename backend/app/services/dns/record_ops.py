@@ -54,7 +54,13 @@ from app.core.permissions import user_has_permission
 from app.db import exists_including_deleted
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
-from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
+from app.drivers.dns.base import (
+    RecordChange,
+    RecordChangeRefused,
+    RecordData,
+    RRsetData,
+    RRsetMember,
+)
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
@@ -1094,6 +1100,7 @@ async def _dispatch_claimed(
     jobs = plan.jobs
 
     errors: dict[uuid.UUID, str | None] = {}
+    refused: set[uuid.UUID] = set()
 
     def _record(job: agentless_reconcile.Job, error: str | None) -> None:
         for oid in job.op_ids:
@@ -1148,6 +1155,8 @@ async def _dispatch_claimed(
                 )
                 failed: dict[int, str] = {}
                 for (job, _c), res in zip(flat, results, strict=True):
+                    if res.refused:
+                        refused.update(job.op_ids)
                     if not res.ok:
                         failed.setdefault(id(job), ps_error_text(res.error or "unknown", 500))
                 for job in jobs:
@@ -1172,6 +1181,8 @@ async def _dispatch_claimed(
                         # A timeout has no text, and no text reads as no
                         # error (#7179).
                         _record(job, ps_error_text(str(exc), 500) or exc.__class__.__name__)
+                        if isinstance(exc, RecordChangeRefused):
+                            refused.update(job.op_ids)
         except Exception as exc:  # noqa: BLE001 — whole-batch wire / auth failure
             logger.warning(
                 "record_op_batch_failed",
@@ -1270,7 +1281,16 @@ async def _dispatch_claimed(
                 if older is not None and older.state == "pending":
                     supersede(older, newest.id, now)
         if failures:
-            await fail_attempts(s, failures, now=now)
+            # A refusal is final: retried once the server's copy had changed,
+            # the same change could be allowed and put the old value there.
+            for row, message in failures:
+                if row.id in refused:
+                    row.attempts += 1
+                    row.state = "failed"
+                    row.last_error = message
+                    row.next_attempt_at = None
+                    row.updated_at = now
+            await fail_attempts(s, [f for f in failures if f[0].id not in refused], now=now)
             # The request's own audit row was committed before the provider
             # was called, so a provider refusal gets its own (#1539) — the
             # failure is never visible only in a log line.
