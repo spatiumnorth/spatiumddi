@@ -36,6 +36,10 @@ SYNC_FIRST = "run Sync with Servers on this zone first"
 _DAMAGE_RUN = re.compile("([\ufffd?]+)")
 
 
+class DamagedRefusal(ValueError):
+    """A change :func:`reconcile` will not write."""
+
+
 def holds_replacement(*texts: str | None) -> bool:
     return any(REPLACEMENT in (t or "") for t in texts)
 
@@ -142,7 +146,7 @@ def suspect(change: RecordChange) -> bool:
 def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChange | None:
     """``change`` as it may be written over ``current``, what the server holds
     at its name and type. ``None`` means there is nothing to write. Raises
-    ``ValueError`` when it may not be written.
+    :class:`DamagedRefusal` when it may not be written.
     """
     record = change.record
     rtype = record.record_type.upper()
@@ -153,18 +157,18 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
     if holds_replacement(record.name) or "?" in record.name:
         if removing:
             return None
-        raise ValueError(
+        raise DamagedRefusal(
             f"the name {record.name!r} holds a character that could not be read "
             f"(U+FFFD or ?), so nothing was written: {SYNC_FIRST}"
         )
     if not removing:
         if holds_replacement(record.value):
-            raise ValueError(
+            raise DamagedRefusal(
                 f"the new value of {where} holds a character that could not be read "
                 f"(U+FFFD), so nothing was written: retype it, or {SYNC_FIRST}"
             )
         if matches(rtype, record, current):
-            raise ValueError(
+            raise DamagedRefusal(
                 f"the value of {where} is a cut or garbled copy of what the server "
                 f"holds, so nothing was written: {SYNC_FIRST}"
             )
@@ -174,7 +178,7 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
             return change
         found = matches(rtype, record, current)
         if len(found) > 1:
-            raise ValueError(f"{where} on the server match it more than once: {SYNC_FIRST}")
+            raise DamagedRefusal(f"{where} on the server match it more than once: {SYNC_FIRST}")
         if not found:
             return change
         return dataclasses.replace(change, record=dataclasses.replace(record, value=found[0].value))
@@ -193,7 +197,7 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
             continue
         found = matches(rtype, member, current)
         if len(found) > 1:
-            raise ValueError(
+            raise DamagedRefusal(
                 f"a stored value of {where} could be more than one of the server's, "
                 f"so nothing was written: {SYNC_FIRST}"
             )
@@ -220,7 +224,7 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
             if not any(same_content(rtype, held.value, k.value) for k in kept)
         ]
         if len(stands_for) > 1:
-            raise ValueError(
+            raise DamagedRefusal(
                 f"the value being removed from {where} could be more than one of the "
                 f"server's, so nothing was written: {SYNC_FIRST}"
             )
@@ -235,7 +239,7 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
             and not any(same_content(rtype, held.value, k.value) for k in kept)
         ]
         if unaccounted:
-            raise ValueError(
+            raise DamagedRefusal(
                 f"a stored value of {where} holds a character that could not be read "
                 f"(U+FFFD) and matches nothing on the server, so nothing was written: "
                 f"{SYNC_FIRST}"
@@ -266,6 +270,7 @@ def txt_or_value(rtype: str, record: Any) -> str:
 
 
 __all__ = [
+    "DamagedRefusal",
     "REPLACEMENT",
     "damaged_value",
     "garbled",
