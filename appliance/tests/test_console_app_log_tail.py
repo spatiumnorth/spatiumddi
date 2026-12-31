@@ -24,6 +24,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 CONSOLE = (
     Path(__file__).resolve().parents[1] / "mkosi.extra/usr/local/bin/spatium-console"
 )
@@ -194,3 +196,12 @@ def test_journal_tail_stop_reaps_the_child_too_5622():
         pass
     else:
         raise AssertionError("journalctl stand-in was still waitable (zombie)")
+
+
+@pytest.mark.parametrize("path", ["/metrics", "/metrics?business=false"])
+def test_metrics_scrapes_are_dropped_from_the_live_log(path: str) -> None:
+    """#6716 — the console's own scrape now carries a parameter; it must
+    still not fill the pane."""
+    line = f'INFO:     10.42.0.1:5 - "GET {path} HTTP/1.1" 200 OK'
+    patterns = _console()["AppLogTail"]._APP_NOISE_PATTERNS
+    assert any(p.search(line) for p in patterns)

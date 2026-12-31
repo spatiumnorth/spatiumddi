@@ -40,6 +40,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -545,6 +546,12 @@ _blocking_join_deleted_at: float | None = None
 # What was last logged for it, so each state is logged once.
 _blocking_join_logged: str = ""
 
+# #6439: the same two for a replica Job whose volume claim is gone
+# (``k8s_api.delete_claimless_replica_job``). A clock of its own: neither repair
+# starts or ends the other's wait.
+_claimless_job: dict[str, k8s_api.BlockingJoinSighting] = {}
+_claimless_job_logged: str = ""
+
 # #1541 — slot-image mirror claims the seed deleted off an evicted node and
 # still owes the cluster a fresh copy of (``{claim_name: manifest}``). Nothing
 # else re-creates them — the claim is a plain Helm-owned PVC — so they are
@@ -592,7 +599,8 @@ class _ReplaceHold:
     demote: the slot is abandoned). Module state, like ``_evicted_pending``:
     a supervisor restart mid-replace forgets it, and ``patch_cnpg_instances``'s
     own readiness guard covers the rest of the install window (the Cluster
-    is not whole until the replacement joins).
+    is not whole until the replacement joins) — except when what is left is one
+    node and one member, where no copy can be made and it scales down (#6269).
     """
 
     def __init__(self) -> None:
@@ -730,6 +738,80 @@ def repair_join_blocked_primary(log: Any, now: float | None = None) -> None:
         level(f"supervisor.heartbeat.{event}", **fields)
 
 
+def delete_claimless_replica_job(log: Any, now: float | None = None) -> None:
+    """#6439: one tick of the repair for a replica Job left behind without its
+    volume claim, with its journal. Run from the main loop beside
+    :func:`repair_join_blocked_primary`; every control-plane member watches,
+    only one acts.
+
+    ``postgres_claimless_job_seen`` (info) is logged once when the state is
+    first seen, ``postgres_claimless_job_deleted`` (warning) when the Job is
+    deleted, ``postgres_claimless_job_held`` (info) once per reason it is left
+    alone, and ``postgres_claimless_job_check_failed`` (warning) once per
+    failure. ``postgres_finished_job_deleted`` (warning) names the finished
+    Jobs without a claim that went, which need no wait."""
+    global _claimless_job_logged
+    if (
+        appliance_state.detect_deployment_kind() != "appliance"
+        or not _is_control_plane_member()
+    ):
+        return
+    node_name = os.environ.get("NODE_NAME", "").strip().lower()
+    if not node_name:
+        return
+    from . import k8s_api  # noqa: PLC0415
+
+    result = k8s_api.delete_claimless_replica_job(
+        _claimless_job,
+        now=time.monotonic() if now is None else now,
+        node_name=node_name,
+    )
+    if result.finished:
+        log.warning(
+            "supervisor.heartbeat.postgres_finished_job_deleted",
+            jobs=result.finished,
+            reason=(
+                "the volume claim this replica Job had filled is gone; the operator "
+                "would have taken the Job for the next copy and started the replica "
+                "on an empty volume"
+            ),
+        )
+    fields: dict[str, Any] = {"job": result.job, "claim": result.claim}
+    if result.error:
+        state = f"error: {result.error}"
+        event, level = "check_failed", log.warning
+        fields = {"error": result.error}
+    elif result.deleted:
+        state = ""  # a later Job of the same name is another one
+        event, level = "deleted", log.warning
+        fields |= {
+            "join_pod": result.pod_state,
+            "seconds": result.seconds,
+            "reason": (
+                "this unfinished replica Job waited for a volume claim that does not "
+                "exist and kept the operator from building any other replica; no "
+                "volume was touched"
+            ),
+        }
+    elif result.held:
+        state = f"held: {result.job}: {result.held}"
+        event, level = "held", log.info
+        fields["reason"] = result.held
+    elif result.job:
+        state = f"seen: {result.job}"
+        event, level = "seen", log.info
+        fields |= {
+            "join_pod": result.pod_state,
+            "delete_after_seconds": k8s_api.CLAIMLESS_JOB_AFTER_S,
+        }
+    else:
+        _claimless_job_logged = ""
+        return
+    if result.deleted or state != _claimless_job_logged:
+        _claimless_job_logged = state
+        level(f"supervisor.heartbeat.postgres_claimless_job_{event}", **fields)
+
+
 def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.PostgresReclone:
     """#2132 — one seed tick of the stuck-instance re-clone, with its journal.
 
@@ -742,14 +824,15 @@ def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.Postg
     says what is wrong. A replica that logs a line or two while it joins, or
     a follower that logs a burst across a switchover, logs neither (#2765).
     ``postgres_instance_reclone_held`` (info) is logged once per reason when a
-    due loop is NOT re-cloned because nothing proves its WAL is gone.
+    due loop is NOT re-cloned because nothing proves it cannot recover.
     ``postgres_instance_stuck_clock_reset`` (info) is logged when a reported
     loop's clock restarts under a new primary. ``postgres_slot_state_unknown``
     (warning) is logged once per reason the primary's slot state could not
     be read or its TLS did not verify against the cluster CA (every loop is
     then held), and ``postgres_slot_state_read`` (info) once when a verified
     read succeeds again. ``postgres_instance_reclone``
-    is logged when CNPG is asked to rebuild one."""
+    is logged when CNPG is asked to rebuild one; with ``history_fork`` (both
+    switch points) when the proof was its timeline history (#7044)."""
     from . import k8s_api  # noqa: PLC0415
 
     result = k8s_api.reclone_stuck_postgres_instances(
@@ -832,10 +915,12 @@ def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.Postg
                 reason=reason,
             )
     for instance in result.marked:
+        fork = result.history_forks.get(instance)
         log.warning(
             "supervisor.heartbeat.postgres_instance_reclone",
             instance=instance,
             annotation="alpha.cnpg.io/unrecoverable",
+            **({"history_fork": fork} if fork else {}),
         )
     if result.deferred_reason and any(
         s.get("confirmed") and s["seconds"] >= k8s_api.STUCK_INSTANCE_AFTER_S
@@ -1159,6 +1244,27 @@ def _carry_stranded(previous: set[str], evicted_now: list[str], outcome) -> set[
     if outcome.error is not None:
         return set(previous) | {str(n) for n in evicted_now}
     return set(outcome.pending_nodes)
+
+
+def _late_nodes(names: set[str], log: structlog.stdlib.BoundLogger) -> list[str]:
+    """#6703: which of these replaced nodes, all without an etcd member, are in the
+    list of k8s Nodes. No read while there is none to look for."""
+    if not names:
+        return []
+    from . import k8s_api  # noqa: PLC0415
+
+    listed, error = k8s_api.cluster_node_names()
+    if listed is None:
+        log.warning("supervisor.heartbeat.late_node_check_failed", error=error)
+        return []
+    late = sorted(k8s_api._k3s_node_names(names) & set(listed))
+    for name in late:
+        log.warning(
+            "supervisor.heartbeat.late_node",
+            node=name,
+            reason="it registered again after the Replace, and etcd has no member for it",
+        )
+    return late
 
 
 _KEY_HISTORY_PRUNE_INTERVAL_S = 600.0
@@ -2132,7 +2238,8 @@ def heartbeat_once(
             action=(
                 "the session token was not accepted either, so the control plane "
                 "cannot renew the certificate; revoke this appliance on the Fleet "
-                "page so it registers again. Role services keep serving"
+                "page, delete it there for good and pair it again. Role services "
+                "keep serving"
             ),
         )
         return False
@@ -2158,7 +2265,9 @@ def heartbeat_once(
         # REVOCATION_STRIKE_LIMIT in a row, which de-noises a short
         # control-plane restart.
         prior_state = approval_state.read_state(cfg.state_dir)
-        new_state, strikes = approval_state.record_revocation_signal(cfg.state_dir)
+        new_state, strikes = approval_state.record_revocation_signal(
+            cfg.state_dir, revocation
+        )
         log.warning(
             "supervisor.heartbeat.rejected",
             status_code=resp.status_code,
@@ -2495,18 +2604,23 @@ def heartbeat_once(
     # #6252 — before the promote/demote block below: the join stops k3s and
     # this pod with it, so the ruleset has to be on its way first, and the join
     # waits for it.
-    firewall_hash = _dispatch_firewall(
-        body_out.get("firewall_settings"),
-        role_assignment,
-        log,
-        cluster_peer_cidrs,
-        pod_cidrs=fw_pod_cidrs,
-        service_cidrs=fw_service_cidrs,
-        cp_member_count=fw_cp_member_count,
-        vip_configured=fw_vip_configured,
-        web_ui_allowed_cidrs=fw_web_ui_cidrs,
-        ssh_scope_cidrs=fw_ssh_scope_cidrs,
-    )
+    #
+    # A node not yet approved is told none of the inputs, so it renders
+    # nothing and keeps the ruleset it has.
+    firewall_hash = None
+    if body_out.get("state") != "pending_approval":
+        firewall_hash = _dispatch_firewall(
+            body_out.get("firewall_settings"),
+            role_assignment,
+            log,
+            cluster_peer_cidrs,
+            pod_cidrs=fw_pod_cidrs,
+            service_cidrs=fw_service_cidrs,
+            cp_member_count=fw_cp_member_count,
+            vip_configured=fw_vip_configured,
+            web_ui_allowed_cidrs=fw_web_ui_cidrs,
+            ssh_scope_cidrs=fw_ssh_scope_cidrs,
+        )
 
     # #272 Phase 7b — control-plane promote/demote. The host-side runner
     # (spatium-cluster-join) reconfigures k3s + reports back via the
@@ -2595,7 +2709,18 @@ def heartbeat_once(
         # time out at 10 s each, and the next heartbeat waited for every one.
         # It reads only this heartbeat's answer, so the role env render below no
         # longer waits for it either.
-        from . import k8s_api  # noqa: PLC0415
+        from . import k8s_api, postgres_lost_copy  # noqa: PLC0415
+
+        # #6514 — first of all, so that a node which is promoted again does not
+        # wait for the rest: the members the control plane wants beside this
+        # node. It is the control plane's own list, never the one the firewall
+        # step fills in from live membership (defence 1 in _maybe_apply_firewall).
+        peers_published, peers_err = k8s_api.publish_cluster_peers(
+            os.environ.get("NODE_NAME") or os.environ.get("APPLIANCE_HOSTNAME") or "",
+            [str(c) for c in cluster_peer_cidrs],
+        )
+        if not peers_published:
+            log.warning("supervisor.heartbeat.cluster_peers_publish_failed", error=peers_err)
 
         # #272 — write the supervisor-owned overrides to HelmChartConfigs
         # (reboot-safe). Patching the HelmChart CR directly is clobbered
@@ -2808,35 +2933,43 @@ def heartbeat_once(
         evict_names = [str(n) for n in (body_out.get("evict_node_names") or [])]
         evict_addresses = body_out.get("evict_node_addresses") or {}
         evicted_now: list[str] = []
-        for name in evict_names:
-            if name in _evicted_pending or name in _nodes_deleted:
-                continue
+
+        def _delete_replaced_node(name: str) -> bool:
             ok, evict_err = k8s_api.delete_node(name)
-            if ok:
-                _nodes_deleted.add(name)
-                evicted_now.append(name)
-                log.info("supervisor.heartbeat.node_deleted", node=name)
-                # #1541 — the slot-image mirror's local-path claim is
-                # stranded like Redis's (its pod sits Pending on the dead
-                # node's PV affinity), and only this re-creates it.
-                owed, mirror_err = k8s_api.reclaim_stranded_mirror_storage(str(name))
-                if owed:
-                    _mirror_claims_owed.update(owed)
-                    log.info(
-                        "supervisor.heartbeat.mirror_storage_reclaimed",
-                        node=name,
-                        pvcs=sorted(owed),
-                    )
-                if mirror_err:
-                    log.warning(
-                        "supervisor.heartbeat.mirror_storage_reclaim_failed",
-                        node=name,
-                        error=mirror_err,
-                    )
-            else:
+            if not ok:
                 log.warning(
                     "supervisor.heartbeat.node_evict_failed", node=name, error=evict_err
                 )
+                return False
+            evicted_now.append(name)
+            log.info("supervisor.heartbeat.node_deleted", node=name)
+            # #1541 — the slot-image mirror's local-path claim is
+            # stranded like Redis's (its pod sits Pending on the dead
+            # node's PV affinity), and only this re-creates it.
+            owed, mirror_err = k8s_api.reclaim_stranded_mirror_storage(str(name))
+            if owed:
+                _mirror_claims_owed.update(owed)
+                log.info(
+                    "supervisor.heartbeat.mirror_storage_reclaimed",
+                    node=name,
+                    pvcs=sorted(owed),
+                )
+            if mirror_err:
+                log.warning(
+                    "supervisor.heartbeat.mirror_storage_reclaim_failed",
+                    node=name,
+                    error=mirror_err,
+                )
+            return True
+
+        # #6514 — a removed node that finds itself on the list published above
+        # joins again. So nobody is evicted while the list there can be older
+        # than this answer; the next heartbeat tries again.
+        for name in evict_names if peers_published else []:
+            if name in _evicted_pending or name in _nodes_deleted:
+                continue
+            if _delete_replaced_node(name):
+                _nodes_deleted.add(name)
         if _mirror_claims_owed:
             created, still_owed, recreate_err = k8s_api.recreate_reclaimed_claims(
                 dict(_mirror_claims_owed)
@@ -2872,6 +3005,12 @@ def heartbeat_once(
             _evict_reasons.update(reasons)
             _evicted_pending.intersection_update(set(evict_names))
         _nodes_deleted.intersection_update(set(evict_names))
+        # #6703 — a replaced box that got in once more has a Node again, and k3s
+        # leaves that one there when the runner takes the member out. Right after
+        # etcd's answer, so it cannot be the Node of a box that was promoted since:
+        # that one registers only when its member has been in etcd for a while.
+        for name in _late_nodes(_etcd_evictions.no_member, log):
+            _delete_replaced_node(name)
 
         # #590: the deleted Node strands any local-path Redis claim on it
         # (node-affine PV): the re-created replica sits Pending and its
@@ -2903,8 +3042,12 @@ def heartbeat_once(
         # tick are handed in as authoritative (the Node DELETE is
         # milliseconds old and the name can still be listed), so a
         # replica's claim goes on the eviction tick itself.
+        #
+        # #6609 — and the claim of a copy that the database still wants is not
+        # deleted before a node is free for the next one: it keeps the place.
         pg = k8s_api.reclaim_stranded_postgres_storage(
-            evicted_nodes=set(evicted_now) | _stranded_pending
+            evicted_nodes=set(evicted_now) | _stranded_pending,
+            keep_place=partial(postgres_lost_copy.keep_the_place, log),
         )
         # Mutated in place rather than rebound: the module-level set is the
         # state, and a ``global`` rebinding reads as a never-read assignment
@@ -2922,6 +3065,17 @@ def heartbeat_once(
                 # affinity ("pv") or the scheduler's selected-node
                 # annotation ("annotation", only when the PV is gone)
                 affinity_source={name: pg.sources.get(name, "") for name in pg_reclaimed},
+            )
+        # #6439: the Jobs that filled those claims, or were still at it.
+        if pg.jobs:
+            log.info(
+                "supervisor.heartbeat.postgres_storage_reclaimed_jobs", jobs=pg.jobs
+            )
+        if pg.jobs_error:
+            log.warning(
+                "supervisor.heartbeat.postgres_storage_reclaim_jobs_failed",
+                error=pg.jobs_error,
+                effect="a copy that is still wanted keeps its claims until the Job is gone",
             )
         if pg_deferred:
             log.info(
@@ -3052,8 +3206,8 @@ def heartbeat_once(
     # compose state. The cached role-compose.env is stale by
     # definition and re-applying it just keeps the supervisor sliding
     # toward a state the control plane no longer expects. The console
-    # dashboard surfaces the red ``Approval revoked`` chip so the
-    # operator knows the recovery is "re-pair from /appliance/pairing".
+    # header's red Pairing line says the recovery is Re-authorize on the Fleet
+    # page, or delete it there and pair again (#6738).
     lifecycle_held = approval_state.role_services_hold(cfg.state_dir) is not None
     run_lifecycle = (
         not lifecycle_held

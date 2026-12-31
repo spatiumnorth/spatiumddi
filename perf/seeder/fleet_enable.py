@@ -45,7 +45,7 @@ from spddi_perf.logging_util import atomic_write_json, get_logger, log_event, ut
 from spddi_perf.runpaths import RunPaths
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
-from _api import ApiClient  # noqa: E402
+from _api import ENV_ADMIN_PASSWORD, ApiClient  # noqa: E402
 
 DESIRED_ROLES = ["dns-bind9", "dhcp"]   # AIO: BIND9 for DNS, Kea for DHCP
 
@@ -85,7 +85,15 @@ def _ensure_approved(api: ApiClient, appliance: dict[str, Any], log: logging.Log
     # POST /v1/appliance/appliances/{id}/approve — appliance/supervisor.py:2602
     log_event(log, logging.INFO, "approving_appliance", appliance_id=aid,
               hostname=appliance.get("hostname"))
-    api.post(f"/v1/appliance/appliances/{aid}/approve", json={}, ok=(200,))
+    # Approving asks for the operator's password again.
+    password = os.environ.get(ENV_ADMIN_PASSWORD)
+    if not password:
+        raise RuntimeError(f"set {ENV_ADMIN_PASSWORD}: approving an appliance asks for it")
+    api.post(
+        f"/v1/appliance/appliances/{aid}/approve",
+        json={"stepup_password": password},
+        ok=(200,),
+    )
     return api.json("GET", f"/v1/appliance/appliances/{aid}")
 
 

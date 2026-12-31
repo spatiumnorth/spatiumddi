@@ -27,6 +27,10 @@
 # starting cold) does pod-0 start as master and pods 1..N-1 as its
 # replicas. A fixed pod-0-is-master rule on every start turned a
 # re-created master pod into a replica of its own replica (#1442).
+# A pod with an empty volume does not start as master while another
+# one has data: it waits until that one is the master (#6861). When
+# the master does not answer it waits too, and after 40 s it asks the
+# sentinels for another one (#6858).
 #
 # Config is rendered by the init container from a ConfigMap template +
 # the password env (so the secret never lands in the ConfigMap).
@@ -73,6 +77,11 @@ data:
     {{- if $authEnabled }}
     requirepass __PASSWORD__
     masterauth __PASSWORD__
+    # #7110: the user's name goes with the password. When a password is set on a
+    # running set, the pods get it one after the other, and the first ones have to
+    # follow a master that has none yet. Redis refuses a password alone then, and
+    # takes it together with the name.
+    masteruser default
     {{- end }}
   # #1442 — how many pods render-config asks for the current master. Here
   # rather than in the pod's env so a promote that grows the set re-renders
@@ -136,6 +145,11 @@ metadata:
 spec:
   serviceName: {{ $headless }}
   replicas: {{ $replicas }}
+  # #6935: a rolling restart takes the next pod only when the new one has
+  # been up for this long, see values.yaml. The upgrade that brings the
+  # field is held by it already. The values of an older chart
+  # (--reuse-values) do not have it.
+  minReadySeconds: {{ kindIs "invalid" .Values.redis.sentinel.minReadySeconds | ternary 30 .Values.redis.sentinel.minReadySeconds | int }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 6 }}
@@ -143,6 +157,10 @@ spec:
     metadata:
       labels:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
+      {{- with (include "spatiumddi.redisPasswordChecksum" .) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.redis.hostUsers "conflict" false "workload" "redis" "why" "") | nindent 6 }}
       {{- with (include "spatiumddi.priorityClassName" (dict "component" .Values.redis.priorityClassName "fallback" (.Values.global).priorityClassName)) }}
@@ -218,7 +236,25 @@ spec:
           # Sentinel needs a brief delay so the local redis-server is
           # up + (for replicas) has begun syncing before sentinel
           # starts monitoring; otherwise the first probe flaps.
-          command: ["sh", "-c", "sleep 5 && exec redis-sentinel /data/sentinel.conf"]
+          # render-config leaves sentinel.copies when the pod starts without
+          # an answer from the master: after a power cut, for instance. This
+          # sentinel knows no copy that it could choose then (#6858). For
+          # 40 s it runs like that all the same, because redis-0 may only
+          # need longer, and hears from it that it is the master. A sentinel
+          # that has a master writes the copies into its file. When there
+          # are none in it by then, it starts again with the names.
+          command:
+            - sh
+            - -c
+            - |
+              sleep 5
+              if [ -s /data/sentinel.copies ]; then
+                timeout 40 redis-sentinel /data/sentinel.conf
+                grep -q known-replica /data/sentinel.conf ||
+                  cat /data/sentinel.copies >> /data/sentinel.conf
+                rm /data/sentinel.copies
+              fi
+              exec redis-sentinel /data/sentinel.conf
           ports:
             - name: sentinel
               containerPort: 26379
@@ -232,9 +268,13 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6
+          # No CPU limit, as for the frontend (#5807). At 200m this container had 20 ms of CPU in
+          # each 100, and what was counted beyond that it paid back standing still, now and then
+          # for 2 seconds: after a quarter of a second at once, or a redis-cli that somebody ran
+          # in it. A sentinel whose timer is 2 seconds late chooses no master for 30 (#7153).
           resources:
             requests: { cpu: 25m, memory: 32Mi }
-            limits:   { cpu: 200m, memory: 128Mi }
+            limits:   { memory: 128Mi }
       volumes:
         - name: tmpl
           configMap:
@@ -304,9 +344,11 @@ spec:
       port: 26379
       targetPort: sentinel
 ---
-# Sentinel Service — the app's ``sentinel://`` URL points here. Load-
-# balances across all sentinel pods; redis-py / kombu try each in turn
-# to find the current master.
+# Sentinel Service — any one of the sentinels. The api, the worker and beat
+# name each sentinel instead (spatiumddi.commonEnv): a client that gets one
+# by chance has no other to ask when that one does not answer (#7103). It
+# stays for the pods of a release before 1.1.2, which have this name for
+# Celery until an upgrade has replaced them, and for a look by hand.
 apiVersion: v1
 kind: Service
 metadata:

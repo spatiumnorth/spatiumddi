@@ -4,7 +4,7 @@
   (grafana.sidecar.dashboards.label, default grafana_dashboard) watches.
   The JSON uses a ${datasource} variable, so they import against any Prometheus.
 */ -}}
-{{- if .Values.grafanaDashboards.enabled }}
+{{- if (.Values.grafanaDashboards).enabled }}
 {{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
 ---
 apiVersion: v1

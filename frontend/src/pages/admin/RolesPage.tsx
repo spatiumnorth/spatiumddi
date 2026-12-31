@@ -10,7 +10,8 @@ import {
   type PermissionEntry,
   type RoleUpdate,
 } from "@/lib/api";
-import { zebraBodyCls } from "@/lib/utils";
+import { breakLongWords } from "@/lib/longWords";
+import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { StepUpSection } from "@/components/StepUpSection";
@@ -256,7 +257,7 @@ function RoleForm({
         </fieldset>
         {needsStepUp && (
           <StepUpSection
-            reason="This change makes members of the groups holding this role superadmins. Confirm it's you to save it."
+            reason="This change makes accounts superadmins: members of the groups holding this role, or directory accounts that a group mapping brings into those groups when they sign in. Confirm it's you to save it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}
@@ -479,8 +480,20 @@ export function RolesPage() {
                   key={role.id}
                   className="border-b last:border-0 hover:bg-muted/20"
                 >
-                  <td className="px-4 py-3 font-medium">{role.name}</td>
-                  <td className="px-4 py-3 text-muted-foreground">
+                  <td
+                    className={cn(
+                      "px-4 py-3 font-medium",
+                      breakLongWords(role.name),
+                    )}
+                  >
+                    {role.name}
+                  </td>
+                  <td
+                    className={cn(
+                      "px-4 py-3 text-muted-foreground",
+                      breakLongWords(role.description),
+                    )}
+                  >
                     {role.description || <span className="opacity-40">—</span>}
                   </td>
                   <td className="px-4 py-3 text-xs text-muted-foreground">

@@ -9,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tests.test_backup_target_update_audit import _rows
 from tests.test_backup_target_update_bounds import _enc, _headers, _target
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _FTP = {"host": "h", "username": "u", "remote_path": "/b", "password": _enc("p")}
 
 
@@ -37,4 +40,7 @@ async def test_changed_number_is_recorded(client: AsyncClient, db_session: Async
     )
     assert res.status_code == 200, res.text
     (row,) = await _rows(db_session)
-    assert row.new_value == {"config_keys_changed": ["password", "port"]}
+    assert row.new_value == {
+        "config_keys_changed": ["password", "port"],
+        "stepup_method": "password",
+    }

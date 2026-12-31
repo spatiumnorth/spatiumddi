@@ -26,6 +26,9 @@ from app.models.dns import DNSServer, DNSServerGroup, DNSZone
 class _FakeProvider(Route53DNSDriver):
     """Route 53 identity rules, with the provider's zone store in memory."""
 
+    async def pull_zone_records(self, _server: Any, _zone_name: str, **_: Any) -> list[Any]:
+        return []  # the inherited one would ask the real Route 53
+
     def __init__(self) -> None:
         self.zones: set[tuple[str | None, str]] = set()
         self.calls: list[tuple[str, str]] = []

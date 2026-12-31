@@ -9,6 +9,7 @@
 # Multi-arch: linux/amd64, linux/arm64 (non-negotiable #11).
 FROM alpine:3.24 AS runtime
 
+# The dnsdist floor is PowerDNS advisory 2026-15 for dnsdist, fixed in 2.0.12.
 # apk upgrade before add so the layer cache can't serve a stale index that
 # Trivy would then flag (mirrors the powerdns image rationale).
 # ``APK_SNAPSHOT`` is what makes that upgrade actually run in CI. BuildKit
@@ -20,7 +21,7 @@ FROM alpine:3.24 AS runtime
 ARG APK_SNAPSHOT=dev
 RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
     && apk upgrade --no-cache \
-    && apk add --no-cache 'dnsdist>=2.0.8-r0' libcap bash tini \
+    && apk add --no-cache 'dnsdist>=2.0.12-r0' libcap bash tini \
     # uid/gid PINNED (#50) — must match the powerdns image (10002:10002), whose
     # agent writes the DoT/DoH listener key at mode 0600 into the volume this
     # container mounts read-only. See the matching note there.

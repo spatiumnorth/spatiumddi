@@ -79,6 +79,8 @@ import httpx
 import structlog
 
 from ..blocklist_entries import iter_entries
+from ..blocklist_names import exception_name
+from ..dns_form import dns_form_target, split_inline_numbers
 from ..secure_io import write_private
 from ._caa import parse_caa
 from ._forwarders import zone_forward_transport as _zone_forward_transport
@@ -2034,6 +2036,22 @@ def _ascii_domain(domain: Any) -> str:
         return name
 
 
+#: A name Technitium's ``import`` accepts: letters, digits, ``-``, ``_``, ``/``
+#: and a ``*`` that is a label of its own (checked against the shipped daemon).
+_BLOCKING_NAME_RE = re.compile(
+    r"(?:\*|[a-z0-9_/-]{1,63})(?:\.(?:\*|[a-z0-9_/-]{1,63}))*\Z"
+)
+
+
+def _blocking_name(domain: Any) -> str | None:
+    """``domain`` as the blocked / allowed sets take it, or None. ``import``
+    refuses its whole chunk for one name it cannot parse (#6418)."""
+    name = _ascii_domain(domain)
+    if len(name) <= 253 and _BLOCKING_NAME_RE.match(name):
+        return name
+    return None
+
+
 def _blocking_payload(bundle: dict[str, Any]) -> dict[str, Any]:
     """Flatten the bundle's effective blocklists into Technitium's shape.
 
@@ -2070,14 +2088,23 @@ def _blocking_payload(bundle: dict[str, Any]) -> dict[str, Any]:
     custom_addresses: set[str] = set()
     invalid_addresses: set[str] = set()
     skipped_redirects: set[str] = set()
+    unloadable: set[str] = set()
 
     for bl in bundle.get("blocklists") or []:
         for exc in bl.get("exceptions") or []:
             if exc:
-                allowed.add(str(exc).rstrip(".").lower())
+                name = _blocking_name(exception_name(str(exc)))
+                if name is None:
+                    unloadable.add(str(exc))
+                else:
+                    allowed.add(name)
         for entry in iter_entries(bl):
-            domain = str(entry.get("domain") or "").rstrip(".").lower()
-            if not domain:
+            raw = str(entry.get("domain") or "")
+            if not raw.rstrip("."):
+                continue
+            domain = _blocking_name(raw)
+            if domain is None:
+                unloadable.add(raw)
                 continue
             action = str(entry.get("action") or "block").lower()
             mode = str(entry.get("block_mode") or "nxdomain").lower()
@@ -2113,6 +2140,17 @@ def _blocking_payload(bundle: dict[str, Any]) -> dict[str, Any]:
                             )
                         except ValueError:
                             invalid_addresses.add(str(candidate))
+
+    if unloadable:
+        log.warning(
+            "technitium_blocking_rows_skipped",
+            count=len(unloadable),
+            sample=sorted(unloadable)[:5],
+            detail=(
+                "These blocklist rows are not domain names, so they were left "
+                "out; correct or remove them in the list."
+            ),
+        )
 
     if skipped_redirects:
         log.warning(
@@ -2214,6 +2252,11 @@ def _record_params(
     ``/api/zones/records/{add,delete}`` — shared by both endpoints since
     ``delete`` requires the exact same value params to identify the record.
     """
+    # #6749 — the control plane's standard, not the daemon's older one.
+    value = dns_form_target(rtype, value)
+    # #6797 — ``10 mail.example.com.`` is a preference and an exchange.
+    value, numbers = split_inline_numbers(rtype, value)
+    rec = {**rec, **numbers}
     if rtype in ("SVCB", "HTTPS"):
         # Before the blanket rstrip: a trailing dot on the TARGET is what
         # says it is absolute (a bare one is relative to the zone).

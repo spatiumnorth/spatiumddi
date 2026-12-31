@@ -8,9 +8,14 @@ file that is already there (systemd.path(5)). The writer then waits on a file
 that stays for good, a promoted node reading ``joining`` (#6253). #1825 fixed
 this for the slot upgrade alone.
 
+A path unit that has failed sees no trigger either, and systemd leaves it down
+(#6610). It fails when its runner ends and root has no inotify instance left for
+the next watch, or when its runner was started too often within seconds.
+
 ``spatiumddi-trigger-rearm.timer`` runs this every 20 s. It takes each
 ``PathChanged=`` file of the ``spatium*.path`` units and, for one that is there
-and whose path unit is active, starts the runner when all of these hold:
+and whose path unit is active or has failed, starts the runner (and first the
+failed path unit) when all of these hold:
 
 * the file is at least ``GRACE_S`` old (the watch starts a runner within
   milliseconds);
@@ -20,12 +25,14 @@ and whose path unit is active, starts the runner when all of these hold:
 * the file was not left by an earlier boot (#3283). ``--boot`` records those
   before any watch or writer is up.
 
-``PathExistsGlob=`` units (pcap, storage actions) are level-triggered and need
-none of this.
+``PathExistsGlob=`` units (pcap, storage actions) are level-triggered: they see
+a file that is already there. Only a failed one is started again, and it starts
+its runner itself.
 """
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import subprocess
@@ -90,13 +97,14 @@ def boot_time() -> float:
     raise OSError(f"no btime in {PROC_STAT}")
 
 
-def unit_files() -> list[tuple[str, str, list[str]]]:
-    """``(path unit, its service, the files it watches)`` as the units ship.
-    Read from the files, not from systemd: at ``--boot`` the units are not up
-    yet, and a tick that finds no trigger then costs no ``systemctl`` at all."""
+def unit_files() -> list[tuple[str, str, list[str], bool]]:
+    """``(path unit, its service, the files it watches, whether it sees a file
+    that is already there)`` as the units ship. Read from the files, not from
+    systemd: at ``--boot`` the units are not up yet, and a tick that finds no
+    trigger then costs no ``systemctl`` at all."""
     found = []
     for unit in sorted(UNIT_DIR.glob("spatium*.path")):
-        service, files = f"{unit.stem}.service", []
+        service, files, level = f"{unit.stem}.service", [], False
         try:
             lines = unit.read_text(encoding="utf-8").splitlines()
         except (OSError, ValueError) as exc:
@@ -109,14 +117,17 @@ def unit_files() -> list[tuple[str, str, list[str]]]:
                 service = value
             elif key in _WATCHES and value:
                 files.append(value)
-        found.append((unit.name, service, files))
+            elif key == "PathExistsGlob" and value:
+                files += sorted(glob.glob(value))
+                level = True
+        found.append((unit.name, service, files, level))
     return found
 
 
 def record_boot_leftovers() -> None:
     if load("leftovers.json") is not None:
         return  # once per boot: a later run would call a waiting trigger old
-    found = [identity(path) for _unit, _service, files in unit_files() for path in files]
+    found = [identity(path) for _unit, _service, files, _level in unit_files() for path in files]
     save("leftovers.json", {item[0]: True for item in found if item})
 
 
@@ -149,10 +160,27 @@ def runner(service: str) -> tuple[str, float | None]:
     return state, started
 
 
-def active(unit: str) -> bool:
-    """Whether the watch is meant to be running: a stopped or masked path unit
-    starts nothing, and neither does this."""
-    return systemctl("show", unit, "-p", "ActiveState").strip() == "ActiveState=active"
+def watch(unit: str) -> str:
+    """``active`` or ``failed``. Anything else is a path unit that is switched
+    off: it starts nothing, and neither does this. ``systemctl disable --now``
+    leaves a failed one ``failed``, so there the unit file decides."""
+    out = systemctl("show", unit, "-p", "ActiveState", "-p", "UnitFileState")
+    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    state, file_state = values.get("ActiveState", ""), values.get("UnitFileState", "")
+    if state == "failed" and file_state in ("disabled", "masked", "masked-runtime"):
+        return file_state
+    return state
+
+
+def start_watch(unit: str) -> None:
+    """Start a failed path unit again. The runner needs no watch, so one that
+    does not start must not hold it back."""
+    try:
+        systemctl("start", unit)
+    except subprocess.SubprocessError as exc:
+        say(f"{unit} had failed and does not start again: {exc}")
+    else:
+        say(f"{unit} had failed; started it again")
 
 
 def tick() -> None:
@@ -160,7 +188,7 @@ def tick() -> None:
     starts = load("starts.json") or {}
     pending: dict[str, int] = {}
     now = time.time()
-    for unit, service, files in unit_files():
+    for unit, service, files, level in unit_files():
         for path in files:
             try:
                 item = identity(path)
@@ -178,11 +206,18 @@ def tick() -> None:
                 elif mtime < boot_time():
                     # --boot did not run; the clock is all there is.
                     continue
-                if not active(unit):
+                watching = watch(unit)
+                if watching != "failed" and (level or watching != "active"):
+                    continue
+                if level:
+                    start_watch(unit)
+                    pending[key] = count + 1
                     continue
                 state, started = runner(service)
                 if state not in ("inactive", "failed"):
                     continue
+                if watching == "failed":
+                    start_watch(unit)
                 if started is not None and started >= mtime:
                     # Picked up, and left in place: this write is done with.
                     # The k3s token stays for good; asking about it every 20 s

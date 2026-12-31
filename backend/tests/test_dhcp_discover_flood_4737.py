@@ -38,6 +38,7 @@ from app.services.alerts import (
     seed_dhcp_discover_flood_alert_rule,
 )
 from tests._signed_in import signed_in_headers
+from tests.test_appliance_delete_dependents import finish_removals
 from tests.test_dhcp_pxe_vendor_match_validation import _headers
 
 MAC = "aa:bb:cc:00:11:22"
@@ -619,7 +620,8 @@ async def test_deleting_the_server_removes_its_readings_and_closes_the_alert(
     assert len(await _open_events(db_session, rid)) == 1
 
     r = await client.delete(f"/api/v1/dhcp/servers/{sid}", headers=h)
-    assert r.status_code in (200, 204), r.text
+    assert r.status_code == 202, r.text
+    await finish_removals(db_session)
     left = (
         (
             await db_session.execute(

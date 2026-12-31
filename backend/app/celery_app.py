@@ -6,12 +6,14 @@ from collections.abc import Mapping
 from typing import Any
 
 import structlog
+from amqp.exceptions import RecoverableConnectionError
 from celery import Celery, Task
 from celery.backends.redis import RedisBackend
 from celery.exceptions import Reject
 from celery.schedules import crontab, schedule
 from celery.signals import (
     beat_init,
+    celeryd_after_setup,
     setup_logging,
     task_failure,
     task_postrun,
@@ -24,6 +26,7 @@ from celery.signals import (
 from celery.worker import state as worker_state
 from celery.worker.consumer import Consumer
 from celery.worker.consumer.connection import Connection as ConnectionStep
+from kombu import Producer
 from kombu.transport.redis import QoS as RedisQoS
 from redis.backoff import NoBackoff
 from redis.retry import Retry
@@ -79,6 +82,46 @@ def _install_pool_acquire_timeout() -> None:
 _install_pool_acquire_timeout()
 
 
+# ── A connection lost while a queue is declared costs no job (#7146) ────
+#
+# The first job for a queue on each connection declares the queue. When
+# Redis drops the connection at that moment, kombu 5.7.0 connects again and
+# declares again, but ``Producer._publish`` took its channel before the
+# declaration and goes on with that one, which is closed by then:
+# ``AttributeError: 'NoneType' object has no attribute 'client'`` from
+# ``kombu/transport/redis.py``. No retry covers that error, so the job was
+# not sent.
+
+
+def _install_lost_declaration_retry() -> None:
+    """Tell kombu that its connection was lost when the declaration closed the
+    channel.
+
+    Its own retry of the publish knows that error: it connects, gives the
+    producer the new channel and starts again. Nothing has been sent at this
+    point, so the job goes out once. Every sender passes here: a request, a
+    task, a retry, beat. kombu has fixed this after 5.7.0 (celery/kombu#2806).
+    With that release the channel here is the new one, this does nothing, and
+    it can go. Idempotent, so a re-import does not wrap twice.
+    """
+    original = Producer.maybe_declare
+    if getattr(original, "_spatium_lost_declaration_retry", False):
+        return
+
+    @functools.wraps(original)
+    def maybe_declare(self: Any, entity: Any, retry: bool = False, **retry_policy: Any) -> Any:
+        declared = original(self, entity, retry, **retry_policy)
+        if entity and self.channel.connection is None:
+            raise RecoverableConnectionError("connection lost while the queue was declared")
+        return declared
+
+    maybe_declare._spatium_lost_declaration_retry = True  # type: ignore[attr-defined]
+    Producer.maybe_declare = maybe_declare  # type: ignore[method-assign]
+
+
+_install_lost_declaration_retry()
+
+
 # ── A lost broker connection does not restore running tasks (#6150) ─────
 
 
@@ -113,18 +156,15 @@ def _keep_running_messages_unacked() -> None:
 # converts it into ``Reject(requeue=False)`` (celery 5.6.3
 # ``app/task.py`` ``retry``). With ``task_acks_late`` that deletes the
 # message: a retry attempted while the Redis master is unreachable is lost.
-# One reachable form is a kombu bug: ``Producer._publish`` holds its channel
-# in a local, a Redis error inside ``maybe_declare`` makes kombu's ``ensure``
-# ``collect()`` the connection (closing that channel), and the publish then
-# dies on the closed channel with ``AttributeError: 'NoneType' object has no
-# attribute 'client'`` from ``kombu/transport/redis.py``. Main hid it behind a
-# read that never timed out; with the #1669 socket timeouts the error
-# surfaces. Here a reject caused by a broker failure is turned into a
-# requeue: the message goes back to the queue (or, if Redis is still down,
-# stays in kombu's unacked set until it is restored), and the task runs again
-# — every task is idempotent (non-negotiable #9), so running it again early is
-# the documented contract, where losing it is not. Any other publish failure
-# (an unserialisable argument, say) keeps celery's drop, or it would loop.
+# One form was the ``AttributeError`` from ``kombu/transport/redis.py`` on a
+# channel that the declaration had closed. A retry no longer meets it (#7146,
+# above); the rule below still knows it. Here a reject caused by a broker
+# failure is turned into a requeue: the message goes back to the queue (or, if
+# Redis is still down, stays in kombu's unacked set until it is restored), and
+# the task runs again — every task is idempotent (non-negotiable #9), so
+# running it again early is the documented contract, where losing it is not.
+# Any other publish failure (an unserialisable argument, say) keeps celery's
+# drop, or it would loop.
 def _is_broker_failure(exc: BaseException | None) -> bool:
     if exc is None:
         return False
@@ -216,6 +256,7 @@ celery_app = SpatiumCelery(
         "app.tasks.dhcp_mac_blocks",
         "app.tasks.dhcp_mirror_sweep",
         "app.tasks.dhcp_pull_leases",
+        "app.tasks.dhcp_server_removal",
         "app.tasks.alerts",
         "app.tasks.conformity",
         "app.tasks.heartbeat",
@@ -275,6 +316,7 @@ celery_app = SpatiumCelery(
         "app.tasks.tls_certs",
         "app.tasks.dnsbl_sweep",
         "app.tasks.schema_check",
+        "app.tasks.secrets_health",
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
         "app.tasks.agent_bundles",
@@ -319,6 +361,7 @@ celery_app.conf.update(
         "app.tasks.dhcp_mac_blocks.*": {"queue": "dhcp"},
         "app.tasks.dhcp_mirror_sweep.*": {"queue": "dhcp"},
         "app.tasks.dhcp_pull_leases.*": {"queue": "dhcp"},
+        "app.tasks.dhcp_server_removal.*": {"queue": "dhcp"},
         "app.tasks.alerts.*": {"queue": "default"},
         "app.tasks.heartbeat.*": {"queue": "default"},
         "app.tasks.oui_update.*": {"queue": "default"},
@@ -373,6 +416,7 @@ celery_app.conf.update(
         "app.tasks.acme.*": {"queue": "default"},
         "app.tasks.tls_certs.*": {"queue": "default"},
         "app.tasks.schema_check.*": {"queue": "default"},
+        "app.tasks.secrets_health.*": {"queue": "default"},
         "app.tasks.wol_scheduler.*": {"queue": "default"},
         "app.tasks.wol_calendar.*": {"queue": "default"},
         # #1200 — these five had no route, and ``task_default_queue`` is
@@ -396,6 +440,12 @@ celery_app.conf.update(
         "app.tasks.dhcp_agent_bundles.*": {"queue": "bundles"},
     },
     beat_schedule={
+        # #7259 — every 10 min, find stored secrets this install's keys no
+        # longer open, for the console warning.
+        "stored-secrets-check": {
+            "task": "app.tasks.secrets_health.check_stored_secrets",
+            "schedule": schedule(run_every=600.0),
+        },
         # #1111 — every 30 s, enqueue a render for any enabled agent-based
         # DNS server whose newest stored bundle is behind its dirty
         # sequence (or absent). The mutating transaction already enqueued
@@ -556,8 +606,8 @@ celery_app.conf.update(
         # fastest achievable cadence — enough for near-real-time IPAM
         # population from agentless DHCP servers while leaving the upstream
         # endpoint breathing room. Only applies to agentless drivers
-        # (windows_dhcp, fortigate). Additive-only — the existing lease-cleanup
-        # sweep handles stale expiry.
+        # (windows_dhcp, fortigate). Not additive: what the server no longer
+        # lists is deleted (services/dhcp/pull_leases.py).
         "dhcp-pull-leases": {
             "task": "app.tasks.dhcp_pull_leases.auto_pull_dhcp_leases",
             "schedule": schedule(run_every=10.0),
@@ -1101,7 +1151,7 @@ REDIS_SENTINEL_CONNECT_TIMEOUT_S = 2.0  # in-cluster connects take milliseconds
 REDIS_RESULT_SOCKET_TIMEOUT_S = 5.0
 REDIS_RESULT_CONNECT_TIMEOUT_S = 2.0
 # After a failover one fresh-connection retry is enough; 2 also covers a lookup
-# that lands on a dead Sentinel endpoint.
+# that gets no answer, where the address names one Sentinel and not all of them.
 REDIS_RESULT_STORE_RETRIES = 2
 # The worker's broker reconnect waits 1 s, then 2 s every time (kombu's own
 # default grows 2, 4, 6 ... up to 30 s). It is the longest wait itself: kombu
@@ -1118,13 +1168,16 @@ CONSUMER_RECONNECT_INTERVAL_MAX_S = 2.0
 # pick) before glibc gives up, so a lookup stalls <= 2 x 4 = 8 s. The glibc
 # default (5 s x 2 attempts x 2 candidates) is the ~20 s per lookup measured
 # on the #1717 walk.
+# A name with a dot at its end has no other candidate, so it stalls <= 4 s. The
+# broker's and the result backend's address have their Sentinels' names so,
+# because they name each of them (#7103). One lookup may stall on two of them
+# and no more (``_give_up_when_dns_is_away`` in core/redis_client.py).
 # Both the Sentinel names and the master's name resolve: Sentinel runs with
 # ``announce-hostnames yes``, so the master address it returns is the pod's
 # FQDN, not an IP. In a no-master window the master name is only connected to
 # until Sentinel marks it s_down (down-after 5 s), which is before a result
-# write's first retry (it follows the write's 5 s stale-socket read), so each
-# retry pays at most one stalled resolution: the reconnect to the lost node's
-# Sentinel.
+# write's first retry (it follows the write's 5 s stale-socket read), so all
+# that can stall in a retry is the Sentinels' names.
 # Trade-off, kept deliberately small: CoreDNS's forward plugin gives up on an
 # upstream after 5 s (2 s per exchange, so its last answer can land at ~6 s).
 # A client that waits 4 s gives up on a cold external lookup the upstream
@@ -1134,7 +1187,7 @@ CONSUMER_RECONNECT_INTERVAL_MAX_S = 2.0
 # and CoreDNS caches the late answer, so the task's next attempt hits it.
 DNS_RESOLVER_TIMEOUT_S = 2
 DNS_RESOLVER_ATTEMPTS = 2
-DNS_SEARCH_CANDIDATES = 2
+DNS_SEARCH_CANDIDATES = 1  # 2 for a name without the dot at its end
 DNS_LOOKUP_STALL_S = DNS_RESOLVER_TIMEOUT_S * DNS_RESOLVER_ATTEMPTS * DNS_SEARCH_CANDIDATES
 # ``terminationGracePeriodSeconds`` of the worker pod (chart value
 # ``worker.terminationGracePeriodSeconds`` and k8s/base/worker.yaml). The
@@ -1190,10 +1243,11 @@ def build_redis_transport_options(
         # timeout, and the caller's own retry (kombu's reconnect loop, the
         # publish retry policy) asks again, on a fresh connection. The
         # timeouts are shorter than the data connections' because a Sentinel
-        # answers ``SENTINEL MASTERS`` from memory: a lookup is then at most
-        # 3 s (a dead pooled socket) or 2 s (a dead Service endpoint), which
-        # is what bounds the result-write retries and the consumer's
-        # reconnect attempts while no master is available.
+        # answers ``SENTINEL MASTERS`` from memory: one that does not costs a
+        # lookup at most 3 s (it took the connection and is silent) or 2 s
+        # (its node is gone), and then the next one is asked (#7103). That is
+        # what bounds the result-write retries and the consumer's reconnect
+        # attempts while no master is available.
         sentinel_kwargs: dict[str, Any] = {
             "socket_timeout": REDIS_SENTINEL_SOCKET_TIMEOUT_S,
             "socket_connect_timeout": REDIS_SENTINEL_CONNECT_TIMEOUT_S,
@@ -1249,8 +1303,9 @@ class SpatiumConsumer(Consumer):
     path, so the consumer class (the supported ``worker_consumer`` setting)
     binds them on the connection it is about to retry. A capped interval does
     not hammer Sentinel: each attempt is one master lookup, bounded by the
-    Sentinel timeouts above (<= 3 s), so a worker sends at most one Sentinel
-    query per 2 s while no master exists.
+    Sentinel timeouts above. Where the address names three Sentinels, kombu
+    makes three attempts between two waits (#7103), so a worker asks each of
+    them about three times every 2 s while no master exists.
 
     The tries are not limited (``broker_connection_max_retries`` is None,
     #6068). celery's 100 are about 200 s of these waits, less than the k8s
@@ -1421,18 +1476,22 @@ if settings.celery_broker_url.startswith(
         # .connect()``, which asks Sentinel for the current master. Bounded,
         # so a task finishing during an outage still fails rather than
         # holding its pool child (and a warm shutdown) indefinitely. Worst
-        # case with no master: the stale socket's 5 s read, then per retry a
-        # lookup (<= 3 s) plus a connect to the master Sentinel still names
-        # (<= 2 s) plus <= 0.5 s backoff: 5 + 2 x 5.5 = 16 s (it was ~40 s
-        # with 3 retries and 10 s timeouts, ddi-pg walk of #1717).
-        # Plus name resolution (#1754): each Sentinel lookup can also stall in
+        # case with no master and one Sentinel gone with it: the stale socket's
+        # 5 s read, then per retry a lookup (<= 3 s, the others answer at once)
+        # plus a connect to the master Sentinel still names (<= 2 s) plus
+        # <= 0.5 s backoff: 5 + 2 x 5.5 = 16 s (it was ~40 s with 3 retries and
+        # 10 s timeouts, ddi-pg walk of #1717).
+        # Plus name resolution (#1754): each Sentinel's name can also stall in
         # getaddrinfo, ~20 s with the default resolver options, which took a
         # warm shutdown to 54.5 s / 59.2 s of a 60 s grace. With the worker
-        # pod's ``timeout:2 attempts:2`` it is <= DNS_LOOKUP_STALL_S (8 s), so
-        # a write is <= 5 + 2 x (5.5 + 8) = 32 s; twice on a warm shutdown plus
-        # Channel.close()'s two 10 s broker reads is 84 s, inside
-        # WORKER_TERMINATION_GRACE_S (90 s). With the default resolver options
-        # the same sum is 132 s.
+        # pod's ``timeout:2 attempts:2`` and the dot at the end of the names
+        # (#7103) it is <= DNS_LOOKUP_STALL_S (4 s), and a lookup gives up after
+        # two such names (core/redis_client.py): <= 8 s, for any number of
+        # Sentinels. A worker that is told to stop and gets no answer from DNS
+        # or Redis makes ten lookups after its last job: the result is written
+        # three times (the pool child, then twice the parent's on_failure) in
+        # three tries each, and the broker's channel is closed. That is 80 s,
+        # inside WORKER_TERMINATION_GRACE_S (90 s).
         # A result write is a SET of the same value, so a retry is idempotent.
         celery_app.conf.result_backend_always_retry = True
         celery_app.conf.result_backend_max_retries = REDIS_RESULT_STORE_RETRIES
@@ -1457,6 +1516,16 @@ if settings.celery_broker_url.startswith(
 # Use import_module (not a bound ``import … as _x``) so static analysis
 # doesn't flag a side-effect-only import as unused.
 importlib.import_module("app.tasks.schema_check")
+
+
+@celeryd_after_setup.connect
+def _note_pool_size(instance: Any = None, **_: object) -> None:
+    """#6268 — how many processes this worker's pool has, for the bound on
+    discovery sweeps (``services.ipam.sweep_queue``). Sent in the prefork main
+    process before the pool forks, so every child inherits it."""
+    size = getattr(instance, "max_concurrency", None) or getattr(instance, "concurrency", None)
+    if isinstance(size, int):
+        importlib.import_module("app.services.ipam.sweep_queue").set_pool_size(size)
 
 
 @worker_init.connect

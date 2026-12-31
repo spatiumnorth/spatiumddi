@@ -69,6 +69,7 @@ from cryptography.hazmat.primitives.serialization import (
     load_der_public_key,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import func as sa_func
 from sqlalchemy import or_, select, update
@@ -77,8 +78,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import header_only
+from app.api.stepup import require_local_password, require_operator_stepup
 from app.api.v1.appliance.cluster import VarDiskFinding
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     HOSTCONFIG_ALL,
     WAKE_TICK_SECONDS,
@@ -102,6 +105,7 @@ from app.core.permissions import is_effective_superadmin, require_permission
 from app.core.request_meta import sidecar_client_ip
 from app.core.responses import PlainTextStreamResponse
 from app.core.restore_gate import defer_if_restoring
+from app.core.safe_fetch import mask_url_credentials
 from app.core.versions import includes_release, is_installed_target, upgrade_direction
 from app.models.appliance import (
     APPLIANCE_STATE_APPROVED,
@@ -124,6 +128,7 @@ from app.models.appliance import (
     PairingCode,
 )
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.firewall import FirewallApplyState
 from app.models.settings import PlatformSettings
 from app.services.agents.container_oom import (
@@ -151,6 +156,7 @@ from app.services.appliance.cluster_dns_group import (
     cluster_dns_group_refusal,
     promote_dns_group_refusal,
 )
+from app.services.appliance.cluster_health import _mem_bytes
 from app.services.appliance.firewall import firewall_bundle
 from app.services.appliance.firewall_lint import sanitize_firewall_extra
 from app.services.appliance.group_names import group_name_problem
@@ -219,7 +225,13 @@ from app.services.appliance.var_disk import (
     var_disk_reading,
 )
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
+from app.services.dhcp.server_removal import groups_left as dhcp_groups_left
+from app.services.dhcp.server_removal import mark_removing as mark_dhcp_removing
+from app.services.dhcp.server_removal import start_removals as start_dhcp_removals
+from app.services.dns.server_removal import mark_removing as mark_dns_removing
+from app.services.dns.server_removal import start_removals as start_dns_removals
 from app.services.host_timezone import canonical_host_timezone
+from app.services.upgrades import control_plane_outage
 from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
 from app.services.upgrades.schema_rollback import check_release_can_run, explain_not_converged
@@ -401,6 +413,105 @@ def _transition_age_s(row: Appliance) -> float | None:
     if at.tzinfo is None:
         at = at.replace(tzinfo=UTC)
     return max(0.0, (datetime.now(UTC) - at).total_seconds())
+
+
+# #6399: how the host runner's reason starts when a leave failed AFTER the
+# reset (spatium-cluster-join do_leave): this node's etcd member is removed and
+# its identity wiped, only its own k3s did not turn Ready in time. A REFUSED
+# leave ("leave refused: ") wiped nothing and stays a member. Must stay the
+# start of that runner's text, which the tests read from the script.
+_LEAVE_WIPED_REASON = "leave failed"
+# #6399 — left on a member's row when clear-cluster-state abandons its demote,
+# for a later Replace. The state is cleared with it, so nothing shows it, and
+# the node's next join report overwrites it.
+_DEMOTE_ABANDONED_REASON = "demote abandoned"
+
+
+def _leave_failed_after_wipe(row: Appliance) -> bool:
+    return row.cluster_join_state == CLUSTER_JOIN_STATE_FAILED and (
+        row.cluster_join_reason or ""
+    ).startswith(_LEAVE_WIPED_REASON)
+
+
+def _wiped_member(row: Appliance) -> bool:
+    """True for a row still counted as a member although its node reset itself
+    out of the cluster (#6399)."""
+    return row.cluster_role == CLUSTER_ROLE_MEMBER and _leave_failed_after_wipe(row)
+
+
+def _hand_leaver_to_seed(row: Appliance) -> None:
+    """#1541 — a node that left has removed its own etcd member, but its k8s
+    Node is still on the seed, and only the seed can say etcd agrees. Hand the
+    row to the seed's eviction (the path Replace uses): it deletes the stale
+    Node, confirms etcd no longer lists the member (#1284), and the row settles
+    on that report.
+
+    ``evict_after_demote`` tells the seed this eviction is a demote's cleanup,
+    not a dead-node Replace: a Replace arms #1059's CNPG size hold until the
+    replacement is promoted, and a demote has no replacement coming — armed on
+    it, the hold kept a cluster demoted to one node at three Postgres instances
+    and three api / frontend / worker / redis replicas for good (#1541 walk,
+    finding 1)."""
+    row.cluster_role = None
+    row.desired_cluster_role = None
+    row.evict_requested = True
+    row.evict_after_demote = True
+    row.cluster_join_state = CLUSTER_JOIN_STATE_EVICTING
+    row.cluster_join_state_at = datetime.now(UTC)
+
+
+async def _name_held_by_another_member(db: AsyncSession, row: Appliance) -> bool:
+    """True when another appliance row under ``row``'s hostname is a member or
+    joining (#6399). A re-installed box pairs as a NEW row, and the seed
+    removes the k8s Node and etcd member by hostname: evicting for the old row
+    would take the live one's."""
+    if not row.hostname:
+        return False
+    others = (
+        (
+            await db.execute(
+                select(Appliance).where(
+                    Appliance.id != row.id,
+                    sa_func.lower(Appliance.hostname) == row.hostname.lower(),
+                    or_(
+                        Appliance.cluster_role.in_((CLUSTER_ROLE_PRIMARY, CLUSTER_ROLE_MEMBER)),
+                        Appliance.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER,
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return any(not _wiped_member(o) for o in others)
+
+
+async def _remove_wiped_member(db: AsyncSession, row: Appliance) -> None:
+    """Take a node that reset itself out of the cluster (#6399): the seed's
+    eviction, unless its hostname is now another member's, where there is
+    nothing under that name the seed may remove."""
+    if not await _name_held_by_another_member(db, row):
+        _hand_leaver_to_seed(row)
+        return
+    row.cluster_role = None
+    row.desired_cluster_role = None
+    row.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+    row.cluster_join_state_at = datetime.now(UTC)
+    row.cluster_join_reason = None
+    logger.warning(
+        "control_plane_wiped_member_not_evicted",
+        hostname=row.hostname,
+        detail="another member has this hostname; only the old row was dropped",
+    )
+
+
+def _node_is_own_ready_cluster(health: dict[str, Any] | None) -> bool:
+    """PURE (#6399): the node's own kubeapi shows a cluster of this one Node,
+    Ready."""
+    h = health or {}
+    return (
+        h.get("kubeapi_ready") is True and h.get("nodes_total") == 1 and h.get("nodes_ready") == 1
+    )
 
 
 # The last ignored report logged per row (this process), so a node that keeps
@@ -779,7 +890,9 @@ def _heartbeat_refusal(
     not this row's) → 403 ``unknown``; a revoked row → 403 ``revoked``.
     Used before the long-poll hold AND after it (#2807), so a heartbeat
     whose row was revoked or deleted while it was held answers exactly what
-    a fresh heartbeat would, instead of 500ing on the response model."""
+    a fresh heartbeat would, instead of 500ing on the response model. The
+    registration of an existing key and the poll answer a revoked row with it
+    too (#6738): their response models have no ``revoked`` state either."""
     if row is None:
         return AgentAuthRefused(
             status.HTTP_403_FORBIDDEN,
@@ -1120,6 +1233,16 @@ _REGISTER_PROOF_MESSAGES = {
     "replayed": "Registration refused: the registration proof was already used. Retrying.",
 }
 
+
+async def _lock_appliance(db: AsyncSession, appliance_id: uuid.UUID) -> Appliance | None:
+    """Re-read the row and hold it until the commit, so a revoke cannot land
+    between the check of its state and the writes that follow (#6738).
+    ``FOR NO KEY UPDATE``: the lock those writes take anyway."""
+    return await db.get(
+        Appliance, appliance_id, with_for_update={"key_share": True}, populate_existing=True
+    )
+
+
 # First release whose supervisor signs its registration.
 _FIRST_SIGNING_RELEASE = "1.0.1"
 
@@ -1220,10 +1343,11 @@ async def supervisor_register(
     # case (the original registration already burned it, and re-
     # submitting the same code would 403 here, locking the supervisor
     # out of recovery). The supervisor's local state-dir is the
-    # source of truth for its identity; if the operator wants to
-    # force a fresh registration they delete the row in the fleet UI,
-    # which causes the supervisor to clear its identity + claim a new
-    # pairing code on next boot.
+    # source of truth for its identity. A revoked row is refused here as on
+    # the heartbeat (#6738), so a fresh pairing code does not bring it back:
+    # the operator re-authorizes it on the Fleet page, or deletes it there
+    # for good (the Fleet page's Delete on the revoked row), after which this
+    # key registers as a new appliance.
     existing_stmt = select(Appliance).where(Appliance.public_key_fingerprint == pubkey_fingerprint)
     existing = (await db.execute(existing_stmt)).scalar_one_or_none()
     if existing is not None:
@@ -1235,7 +1359,11 @@ async def supervisor_register(
         # unreadable version counts as older). Each acceptance is audited
         # and spends an attempt from the registration budget.
         if not key_proven:
-            if not _unsigned_register_permitted(existing):
+            # A revoked row answers an unsigned caller as any row that may not
+            # re-register unsigned: only a proven key learns it is revoked.
+            if existing.state == APPLIANCE_STATE_REVOKED or not _unsigned_register_permitted(
+                existing
+            ):
                 logger.warning(
                     "supervisor_register_unsigned_refused",
                     appliance_id=str(existing.id),
@@ -1290,6 +1418,31 @@ async def supervisor_register(
                 ip=client_ip,
                 hint="this supervisor registers without a key signature; upgrade it",
             )
+            # The audit row's chain lock before the row lock below, the order
+            # the Fleet page's writes take the two in.
+            await db.flush()
+        existing = await _lock_appliance(db, existing.id)
+        if existing is None:
+            # Deleted for good since it was read: this key is new again.
+            await db.rollback()
+    if existing is not None:
+        if existing.state == APPLIANCE_STATE_REVOKED:
+            # #6738 — nothing is written: the session token and last_seen_at
+            # stay, and the pairing code is not used up.
+            refusal = _heartbeat_refusal(existing)
+            assert refusal is not None
+            if not key_proven:
+                # Revoked while this unsigned request was in flight.
+                refusal = AgentAuthRefused(
+                    status.HTTP_403_FORBIDDEN,
+                    _UNSIGNED_REGISTER_REFUSED,
+                    agent="supervisor",
+                    reason="unsigned_registration",
+                    subject_id=existing.id,
+                )
+            # Released first: the refusal is audited in a session of its own.
+            await db.rollback()
+            raise refusal
         # Idempotent re-register. Touch last_seen_at so the heartbeat
         # path stays useful even before A2+ ships a separate
         # heartbeat endpoint. Update capabilities + supervisor_version
@@ -1762,6 +1915,8 @@ async def supervisor_poll(
     the cert + CA chain are populated; the supervisor switches to
     mTLS for everything subsequent.
 
+    A revoked row answers as its heartbeat does (#6738).
+
     Unauth — the session_token IS the auth. After approval the
     session_token is cleared from the row and this endpoint returns
     403; the supervisor is expected to be using mTLS by then.
@@ -1784,7 +1939,13 @@ async def supervisor_poll(
             subject_id=body.appliance_id,
         )
 
-    assert row is not None  # narrowed by valid above
+    # #6738 — a revoked row is refused before anything is written.
+    row = await _lock_appliance(db, body.appliance_id)
+    refusal = _heartbeat_refusal(row, body.appliance_id)
+    if refusal is not None:
+        await db.rollback()
+        raise refusal
+    assert row is not None
 
     # Touch last-seen on every poll so the fleet UI knows the
     # supervisor is alive even before mTLS / heartbeat lands.
@@ -2673,7 +2834,7 @@ async def supervisor_heartbeat(
     request: Request,
     response: Response,
     db: DB,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """Persist supervisor-reported appliance-host state + return the
     operator's desired state for the supervisor to act on.
 
@@ -2681,7 +2842,10 @@ async def supervisor_heartbeat(
     docstring); after Wave C2/D this endpoint will be mTLS-gated and
     session_token becomes optional.
 
-    On success:
+    A row that is not approved gets only its id and state back, and only its
+    inventory is stored (``_answer_unapproved``).
+
+    On success, for an approved row:
     * Updates last_seen_at / last_seen_ip.
     * Overwrites the slot-telemetry columns when the supervisor
       reports non-None values (None leaves the column alone so a
@@ -2719,7 +2883,12 @@ async def supervisor_heartbeat(
         # or peer list computed in between leaves it out. Answer nothing while
         # the restore lock is held; the supervisor retries a 503.
         await defer_if_restoring(db, "the heartbeat")
-        return await _supervisor_heartbeat(body, request, db)
+        answer = await _supervisor_heartbeat(body, request, db)
+        if isinstance(answer, JSONResponse):
+            # FastAPI does not add the headers set on ``response`` to a
+            # response returned directly.
+            answer.headers.raw.extend(response.headers.raw)
+        return answer
     except HTTPException as exc:
         # #4677 — a restore replays the appliance registry and only then puts
         # the running appliance back, under the install-wide restore lock. A
@@ -2841,11 +3010,120 @@ async def _renew_cert_if_due(db: AsyncSession, row: Appliance) -> bool:
     return True
 
 
+def _record_inventory(row: Appliance, body: SupervisorHeartbeatRequest) -> None:
+    """Store what the Fleet page shows about any node, approved or not."""
+    if body.capabilities is not None:
+        row.capabilities = body.capabilities.model_dump()
+        reported = body.capabilities.supervisor_version
+        if reported and len(reported) <= 64:  # the column's width
+            row.supervisor_version = reported
+
+    # Slot telemetry — only overwrite when the supervisor sent a non-
+    # None value. Lets the supervisor send partial heartbeats (e.g.
+    # NTP sidecar unreadable this tick) without blanking columns it
+    # doesn't currently know about.
+    if body.deployment_kind is not None:
+        row.deployment_kind = body.deployment_kind
+    if body.appliance_variant is not None:
+        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
+        # config:ROLE and reports here. Leave the existing value alone
+        # if the supervisor didn't ship the field this tick (pre-#272).
+        row.appliance_variant = body.appliance_variant
+    if body.architecture is not None:
+        # #1026 — same partial-heartbeat rule: a supervisor that didn't
+        # ship the field leaves the known value in place rather than
+        # blanking it back to UNKNOWN, which would silently disarm the
+        # upgrade-architecture gate on every node during a rollout.
+        row.architecture = body.architecture
+    if body.installed_appliance_version is not None:
+        row.installed_appliance_version = body.installed_appliance_version
+    if body.current_slot is not None:
+        row.current_slot = body.current_slot
+    if body.durable_default is not None:
+        row.durable_default = body.durable_default
+    if body.slot_a_version is not None:
+        row.slot_a_version = body.slot_a_version
+    if body.slot_b_version is not None:
+        row.slot_b_version = body.slot_b_version
+    if body.is_trial_boot is not None:
+        row.is_trial_boot = body.is_trial_boot
+
+
+async def _answer_unapproved(
+    body: SupervisorHeartbeatRequest,
+    request: Request,
+    db: AsyncSession,
+    row: Appliance,
+) -> JSONResponse:
+    """The heartbeat of a row that is not approved.
+
+    Only what the Fleet page shows about a waiting node is stored: when and
+    from where it was last seen, its inventory and its MTU. Nothing else in
+    the request is read. The answer carries the row's id and state and no
+    host configuration: a field left out is one the supervisor applies
+    nothing from, where an empty block could switch a host setting off.
+    ``desired_console_mode`` is sent because a supervisor reads its absence
+    as ``dashboard``.
+    """
+    row.last_seen_at = datetime.now(UTC)
+    row.last_seen_ip = _client_ip(request)
+    _record_inventory(row, body)
+    if body.cluster_health is not None:
+        report = network_report(body.cluster_health)
+        row.cluster_health = {"network": report} if report is not None else {}
+    console_mode = await db.scalar(
+        select(PlatformSettings.console_mode).where(PlatformSettings.id == 1)
+    )
+    answer = SupervisorHeartbeatResponse(
+        appliance_id=row.id,
+        state=row.state,  # type: ignore[arg-type]
+        long_poll=body.wait_seconds > 0,
+        desired_console_mode=console_mode or "dashboard",
+    )
+    await db.commit()
+    if answer.long_poll:
+        await _hold_unapproved(db, answer.appliance_id, body.wait_seconds)
+    return JSONResponse(
+        answer.model_dump(
+            mode="json",
+            include={"appliance_id", "state", "long_poll", "desired_console_mode"},
+        )
+    )
+
+
+async def _hold_unapproved(db: AsyncSession, appliance_id: uuid.UUID, wait_seconds: int) -> None:
+    """Hold a waiting node's heartbeat until it is approved, its row changes,
+    or the long-poll times out. The answer is the same either way: an approved
+    node gets its configuration from the next heartbeat, which a held answer
+    makes it send at once. A row revoked or deleted meanwhile is refused."""
+    deadline = asyncio.get_running_loop().time() + min(float(wait_seconds), _HEARTBEAT_HOLD_CAP_S)
+    async with wake_subscription([appliance_channel(appliance_id)]) as wake:
+        # Subscribed first, so an approval committed since the row was read is
+        # seen here and a later one wakes the wait.
+        row = await db.get(Appliance, appliance_id, populate_existing=True)
+        unchanged = row is not None and row.state != APPLIANCE_STATE_APPROVED
+        await db.rollback()
+        while unchanged:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            if await wake.wait(min(WAKE_TICK_SECONDS, remaining)) in (
+                WakeResult.WAKE,
+                WakeResult.SHUTDOWN,
+            ):
+                break
+    fresh = await db.get(Appliance, appliance_id, populate_existing=True)
+    refusal = _heartbeat_refusal(fresh, appliance_id)
+    await db.rollback()
+    if refusal is not None:
+        raise refusal
+
+
 async def _supervisor_heartbeat(
     body: SupervisorHeartbeatRequest,
     request: Request,
     db: AsyncSession,
-) -> SupervisorHeartbeatResponse:
+) -> SupervisorHeartbeatResponse | JSONResponse:
     """The heartbeat itself; ``supervisor_heartbeat`` above is the route."""
 
     # #170 Wave D follow-up — cert auth takes precedence when the
@@ -2979,6 +3257,10 @@ async def _supervisor_heartbeat(
     if refusal is not None:
         raise refusal
 
+    # A row nobody has approved yet gets none of what follows.
+    if row.state != APPLIANCE_STATE_APPROVED:
+        return await _answer_unapproved(body, request, db, row)
+
     # #5175 — renew the supervisor cert inside its window, before the
     # response below ships ``row.cert_pem``.
     await _renew_cert_if_due(db, row)
@@ -2989,41 +3271,7 @@ async def _supervisor_heartbeat(
     heartbeat_answered_at = supervisor_prev_seen
     row.last_seen_at = datetime.now(UTC)
     row.last_seen_ip = _client_ip(request)
-    if body.capabilities is not None:
-        row.capabilities = body.capabilities.model_dump()
-        reported = body.capabilities.supervisor_version
-        if reported and len(reported) <= 64:  # the column's width
-            row.supervisor_version = reported
-
-    # Slot telemetry — only overwrite when the supervisor sent a non-
-    # None value. Lets the supervisor send partial heartbeats (e.g.
-    # NTP sidecar unreadable this tick) without blanking columns it
-    # doesn't currently know about.
-    if body.deployment_kind is not None:
-        row.deployment_kind = body.deployment_kind
-    if body.appliance_variant is not None:
-        # #272 Phase 1 — supervisor reads /etc/spatiumddi-host/role-
-        # config:ROLE and reports here. Leave the existing value alone
-        # if the supervisor didn't ship the field this tick (pre-#272).
-        row.appliance_variant = body.appliance_variant
-    if body.architecture is not None:
-        # #1026 — same partial-heartbeat rule: a supervisor that didn't
-        # ship the field leaves the known value in place rather than
-        # blanking it back to UNKNOWN, which would silently disarm the
-        # upgrade-architecture gate on every node during a rollout.
-        row.architecture = body.architecture
-    if body.installed_appliance_version is not None:
-        row.installed_appliance_version = body.installed_appliance_version
-    if body.current_slot is not None:
-        row.current_slot = body.current_slot
-    if body.durable_default is not None:
-        row.durable_default = body.durable_default
-    if body.slot_a_version is not None:
-        row.slot_a_version = body.slot_a_version
-    if body.slot_b_version is not None:
-        row.slot_b_version = body.slot_b_version
-    if body.is_trial_boot is not None:
-        row.is_trial_boot = body.is_trial_boot
+    _record_inventory(row, body)
     # #2021 — what the host reported before this heartbeat, so a host that
     # STARTS applying an upgrade nobody has scheduled is noticed once.
     activity_before = host_upgrade_activity(row)
@@ -3121,8 +3369,11 @@ async def _supervisor_heartbeat(
         row.ssh_key_count = body.ssh_key_count
     # #5486 — fold the install-time keys into the SSH settings (audited; the
     # wake after the commit below reaches the rest of the fleet).
+    # Approved rows only: a row nobody has approved yet must not add a login
+    # to every appliance host. The supervisor keeps reporting the keys until
+    # the settings carry them, so they arrive once it is approved.
     ssh_keys_imported = False
-    if body.ssh_install_keys:
+    if body.ssh_install_keys and row.state == APPLIANCE_STATE_APPROVED:
         ssh_cfg = (
             await db.execute(select(PlatformSettings).where(PlatformSettings.id == 1))
         ).scalar_one_or_none()
@@ -3135,6 +3386,7 @@ async def _supervisor_heartbeat(
                         user_id=None,
                         user_display_name=row.hostname,
                         auth_source="supervisor",
+                        source_ip=_client_ip(request),
                         action="appliance.ssh_install_keys_imported",
                         resource_type="appliance",
                         resource_id=str(row.id),
@@ -3425,10 +3677,22 @@ async def _supervisor_heartbeat(
             .all()
         )
         for ev in evicted:
+            failed_leave = ev.evict_after_demote and (ev.cluster_join_reason or "").startswith(
+                _LEAVE_WIPED_REASON
+            )
             ev.evict_requested = False
             ev.evict_after_demote = False
-            ev.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
-            ev.cluster_join_reason = None
+            if failed_leave:
+                # #6399 — etcd agrees the node is out, but its own k3s has not
+                # been seen Ready: not done until it is (below).
+                ev.cluster_join_state = CLUSTER_JOIN_STATE_FAILED
+                ev.cluster_join_reason = (
+                    "leave failed; k3s not Ready. The node is out of the cluster; "
+                    "waiting for its own k3s to be Ready"
+                )
+            else:
+                ev.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+                ev.cluster_join_reason = None
             logger.info("control_plane_node_evicted", hostname=ev.hostname, by=str(row.id))
     # #1284 — an eviction the seed has not confirmed yet stays ``evicting``,
     # with the seed's reason on the row so the Fleet UI says what it waits on.
@@ -3450,6 +3714,9 @@ async def _supervisor_heartbeat(
         )
         for ev in waiting:
             reason = str(pending_reasons.get(_k8s_node_name(ev.hostname)) or "")[:500]
+            if reason and (ev.cluster_join_reason or "").startswith(_LEAVE_WIPED_REASON):
+                # Keep what the confirm above reads (#6399).
+                reason = f"leave failed; k3s not Ready. The seed is waiting: {reason}"[:500]
             if reason and ev.cluster_join_reason != reason:
                 ev.cluster_join_reason = reason
                 logger.info(
@@ -3475,10 +3742,16 @@ async def _supervisor_heartbeat(
     # deliberately evicting must not re-add itself. (#1317 — nor once the
     # eviction settled: an evicted row's ``ready`` report is not applied
     # above, so a row that reads ``left`` never reaches this block.)
+    # #6269 — without a promote behind it, ``ready`` counts only from a node
+    # this cluster has: a restore onto a rebuilt cluster takes the role from
+    # the old members, and one still running reports ``ready`` for ever.
     if (
         row.cluster_join_state == CLUSTER_JOIN_STATE_READY
         and not row.evict_requested
-        and (row.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER or row.cluster_role is None)
+        and (
+            row.desired_cluster_role == DESIRED_CLUSTER_ROLE_MEMBER
+            or (row.cluster_role is None and not await _cluster_lacks_node(row))
+        )
     ):
         row.cluster_role = CLUSTER_ROLE_MEMBER
         row.desired_cluster_role = None
@@ -3546,31 +3819,30 @@ async def _supervisor_heartbeat(
             )
     # Auto-clear the demote desired-state once the leave landed: the
     # supervisor reports ``left`` → the node is back to a plain
-    # application appliance.
+    # application appliance, and the seed cleans up after it (#1541).
     if (
         row.desired_cluster_role == DESIRED_CLUSTER_ROLE_NONE
         and row.cluster_join_state == CLUSTER_JOIN_STATE_LEFT
     ):
-        row.cluster_role = None
-        row.desired_cluster_role = None
-        # #1541 — the node removed its own etcd member before it wiped, but
-        # its k8s Node is still on the seed, and only the seed can say etcd
-        # agrees. Hand the row to the seed's eviction (the path Replace
-        # uses): it deletes the stale Node, confirms etcd no longer lists the
-        # member (#1284), and the row settles ``left`` on that report.
-        #
-        # ``evict_after_demote`` tells the seed this eviction is a demote's
-        # cleanup, not a dead-node Replace: a Replace arms #1059's CNPG size
-        # hold until the replacement is promoted, and a demote has no
-        # replacement coming — armed on it, the hold kept a cluster demoted to
-        # one node at three Postgres instances and three api / frontend /
-        # worker / redis replicas for good (#1541 walk, finding 1).
-        row.evict_requested = True
-        row.evict_after_demote = True
-        row.cluster_join_state = CLUSTER_JOIN_STATE_EVICTING
-        row.cluster_join_state_at = datetime.now(UTC)
+        _hand_leaver_to_seed(row)
         row.cluster_join_reason = None
-    # #590 — and clear it on a failed leave, for the same reason a failed
+    # #6399 — a leave that failed AFTER the reset left too: the node is no etcd
+    # member and cannot become one again without a promote. Kept as a member it
+    # counted as a dead voter (a second demote was refused) and the control
+    # plane stayed sized for it. Read off the row, so a row an older release
+    # left that way is picked up on the node's next heartbeat. The reason is
+    # kept, and the row stays ``evicting`` then ``failed``, not ``left``, until
+    # the node is seen Ready on its own.
+    elif _wiped_member(row):
+        logger.warning(
+            "control_plane_leave_failed",
+            appliance_id=str(row.id),
+            hostname=row.hostname,
+            reason=row.cluster_join_reason,
+            detail="the node had already reset itself; removing it from the cluster",
+        )
+        await _remove_wiped_member(db, row)
+    # #590 — and clear it on a refused leave, for the same reason a failed
     # join clears above: the leave runner also renames its trigger away, so
     # a desired-state left standing re-fires the destructive leave every
     # heartbeat. cluster_role is left as-is (the node did NOT leave).
@@ -3588,6 +3860,22 @@ async def _supervisor_heartbeat(
             reason=row.cluster_join_reason,
             detail="cleared desired-state; re-demote to retry",
         )
+
+    # #6399 — the other half: the node that reset itself has come up as its
+    # own cluster, so the demote is done after all. Its supervisor stops
+    # reporting ``failed`` once it sees no desired role, so this reads the
+    # node's cluster health, not its join state.
+    if (
+        row.cluster_role is None
+        and row.desired_cluster_role is None
+        and not row.evict_requested
+        and _leave_failed_after_wipe(row)
+        and _node_is_own_ready_cluster(body.cluster_health)
+    ):
+        row.cluster_join_state = CLUSTER_JOIN_STATE_LEFT
+        row.cluster_join_state_at = datetime.now(UTC)
+        row.cluster_join_reason = None
+        logger.info("control_plane_failed_leave_recovered", hostname=row.hostname)
 
     # #272 Phase 9b — guided etcd restore. Persist the runner-reported
     # progress, and auto-clear the desired snapshot once it lands ``done``
@@ -3943,8 +4231,7 @@ async def _supervisor_heartbeat(
     # supervisor picks them up on the heartbeat right after approval
     # + switches to cert auth on subsequent calls. Always emit them
     # for approved rows (idempotent on the supervisor side — re-saving
-    # the same bytes is a no-op); pending_approval rows have NULL
-    # cert_pem so the field stays None.
+    # the same bytes is a no-op).
     ca_chain_pem: str | None = None
     if row.cert_pem is not None:
         ca = await ensure_ca(db)
@@ -4139,6 +4426,8 @@ async def _supervisor_heartbeat(
         # the ssh plane could disagree about whether SSH is restricted.
         ssh_scope_cidrs=(effective_ssh_scope(cfg_row) if cfg_row else []),
         firewall_logging_enabled=(bool(cfg_row.firewall_logging_enabled) if cfg_row else False),
+        mgmt_cidrs=firewall_mgmt_cidrs(row),
+        vip_cidrs=firewall_vip_cidrs(metallb_vip),
     )
     # Persist the rendered hash so 2d's apply-stalled alarm + the Fleet drift
     # chip can compare it against the runner's reported applied_hash. Only
@@ -4325,6 +4614,25 @@ def _runs_apiserver(row: Appliance) -> bool:
     )
 
 
+def firewall_mgmt_cidrs(row: Appliance) -> list[str]:
+    """Networks of the appliance's primary (management) interface, from the
+    inventory its supervisor reports. Backs the firewall overlay's ``mgmt``
+    source. Empty until the node has reported an inventory; a rule scoped to
+    ``mgmt`` then renders nothing and Preview says so."""
+    from app.services.appliance.netif import management_networks  # noqa: PLC0415
+
+    return management_networks(row.cluster_health)
+
+
+def firewall_vip_cidrs(control_plane_vip: str) -> list[str]:
+    """The control-plane VIP as a host CIDR; backs the overlay's ``vip`` source."""
+    try:
+        addr = ipaddress.ip_address((control_plane_vip or "").strip())
+    except ValueError:
+        return []
+    return [f"{addr}/{128 if addr.version == 6 else 32}"]
+
+
 async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     """The per-node inputs the #285 fleet-firewall merge consumes — reproduced
     from the heartbeat's own derivation (same ``_build_role_assignment`` /
@@ -4351,6 +4659,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
         # fallback renderer needs the same input the server-authoritative
         # render used, or the two would disagree about the floor.
         "ssh_scope_cidrs": (effective_ssh_scope(cfg_row) if cfg_row else []),
+        # Sources for the overlay's ``mgmt`` / ``vip`` kinds; the heartbeat
+        # passes the same two lists, so Preview / Effective match it.
+        "mgmt_cidrs": firewall_mgmt_cidrs(row),
+        "vip_cidrs": firewall_vip_cidrs((cfg_row.control_plane_vip or "") if cfg_row else ""),
     }
 
 
@@ -4788,6 +5100,33 @@ def _mtu_fleet(rows: Sequence[Appliance]) -> MtuFleet:
     return MtuFleet(**asdict(fleet_summary_for_appliances(rows)))
 
 
+# #6514: a join restarts the node's k3s, and with it the supervisor that sends the
+# heartbeats, so a few minutes of silence belong to a join that works.
+_JOIN_SILENT_AFTER = timedelta(minutes=5)
+
+
+def _join_reason(row: Appliance) -> str | None:
+    """The reason shown beside the row's join state.
+
+    A reason comes from the node, with its verdict. A promoted node that is switched
+    off, or whose k3s does not run, sends none, so its row read ``joining`` with nothing
+    beside it for as long as that lasted (#6514). Say then that the node is silent.
+    Read side only: nothing is stored, and it goes with the node's next heartbeat."""
+    if row.cluster_join_reason or row.cluster_join_state != CLUSTER_JOIN_STATE_JOINING:
+        return row.cluster_join_reason
+    now = datetime.now(UTC)
+    if row.last_seen_at is None or any(
+        at is not None and now - at < _JOIN_SILENT_AFTER
+        for at in (row.last_seen_at, row.cluster_join_state_at)
+    ):
+        return None
+    minutes = int((now - row.last_seen_at).total_seconds() // 60)
+    return (
+        f"no heartbeat from this node for {minutes} minutes: it joins by itself once it is "
+        "switched on and reaches the control plane"
+    )
+
+
 def _row_to_schema(row: Appliance) -> ApplianceRow:
     return ApplianceRow(
         id=row.id,
@@ -4867,7 +5206,7 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         cluster_role=row.cluster_role,
         desired_cluster_role=row.desired_cluster_role,
         cluster_join_state=row.cluster_join_state,
-        cluster_join_reason=row.cluster_join_reason,
+        cluster_join_reason=_join_reason(row),
         cluster_join_state_at=row.cluster_join_state_at,
         revoked_at=row.revoked_at,
         created_at=row.created_at,
@@ -4954,6 +5293,34 @@ _REGISTER_VARIANT_FIXED_ROLES: dict[str, list[str]] = {
 }
 
 
+class ApproveApplianceRequest(BaseModel):
+    """The operator's confirmation: a password, or an authenticator code for
+    an account without a local password."""
+
+    stepup_password: str | None = Field(default=None, max_length=256)
+    stepup_totp_code: str | None = Field(default=None, max_length=32)
+
+
+async def _confirm_approval(
+    db: DB,
+    user: User,
+    row: Appliance,
+    body: ApproveApplianceRequest | None,
+    *,
+    action: str,
+) -> str:
+    return await require_operator_stepup(
+        db,
+        user,
+        password=body.stepup_password if body else None,
+        totp_code=body.stepup_totp_code if body else None,
+        action=action,
+        resource_type="appliance",
+        resource_id=str(row.id),
+        resource_display=row.hostname,
+    )
+
+
 @router.post(
     "/appliances/{appliance_id}/approve",
     response_model=ApplianceRow,
@@ -4961,11 +5328,17 @@ _REGISTER_VARIANT_FIXED_ROLES: dict[str, list[str]] = {
     summary="Approve a pending appliance — issues a cert (superadmin)",
 )
 async def approve_appliance(
-    appliance_id: uuid.UUID, current_user: SuperAdmin, db: DB
+    appliance_id: uuid.UUID,
+    current_user: SuperAdmin,
+    db: DB,
+    body: ApproveApplianceRequest | None = None,
 ) -> ApplianceRow:
     """Approve + sign in one shot. Idempotent on already-approved rows
     (no fresh cert is issued — use ``/appliances/{id}/rekey`` for
     that). Rejects rows already in ``rejected`` state with 409.
+
+    An approved appliance is handed the install's agent keys, so this asks
+    for the operator's password or authenticator code.
     """
 
     row = await db.get(Appliance, appliance_id)
@@ -4974,6 +5347,9 @@ async def approve_appliance(
     if row.state == APPLIANCE_STATE_APPROVED:
         return _row_to_schema(row)  # idempotent
 
+    stepup_method = await _confirm_approval(
+        db, current_user, row, body, action="appliance.approve_denied"
+    )
     await _approve_appliance_inline(db, row, current_user.id)
     serial_hex = row.cert_serial or ""
     expires_at = row.cert_expires_at
@@ -4999,10 +5375,13 @@ async def approve_appliance(
                 "fingerprint": row.public_key_fingerprint,
                 "cert_serial": serial_hex,
                 "cert_expires_at": expires_at.isoformat() if expires_at else None,
+                "stepup_method": stepup_method,
             },
         )
     )
     await db.commit()
+    # A node waiting in a held heartbeat asks again as soon as it hears this.
+    await publish_wake(appliance_channel(row.id))
     logger.info(
         "appliance_approved",
         appliance_id=str(row.id),
@@ -5096,10 +5475,10 @@ class ApplianceDependents(BaseModel):
     dhcp: list[ApplianceDependentServer]
 
 
-async def _find_appliance_dependents(
+async def _appliance_server_rows(
     db: DB,
     appliance: Appliance,
-) -> ApplianceDependents:
+) -> tuple[Sequence[Any], Sequence[Any]]:
     """Return the dns_server + dhcp_server rows that belong to this
     appliance, by the shared ownership rule (#1715 / #1749): the
     ``appliance_id`` FK, or an agent-based row with no FK whose host equals
@@ -5143,7 +5522,14 @@ async def _find_appliance_dependents(
         .scalars()
         .all()
     )
+    return dns_rows, dhcp_rows
 
+
+async def _find_appliance_dependents(
+    db: DB,
+    appliance: Appliance,
+) -> ApplianceDependents:
+    dns_rows, dhcp_rows = await _appliance_server_rows(db, appliance)
     return ApplianceDependents(
         dns=[
             ApplianceDependentServer(kind="dns", id=r.id, name=r.name, host=r.host, status=r.status)
@@ -5209,33 +5595,18 @@ async def delete_appliance(
     Requires the operator's current password — UI mis-click guard
     even with the per-row Delete button + checkbox.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # `error_detail` is the column; `error_message=` raised
-                # TypeError at construction, so the DENIAL path itself
-                # answered 500 — every wrong-password delete attempt, ever.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -5298,51 +5669,32 @@ async def delete_appliance(
 
     # Ownership is judged on the state the appliance is deleted FROM (#1810):
     # only an approved appliance may claim a row by hostname.
-    dependents = await _find_appliance_dependents(db, row)
-    state_at_delete = row.state
-    row.state = APPLIANCE_STATE_REVOKED
-    row.revoked_at = datetime.now(UTC)
+    dns_servers, dhcp_servers = await _appliance_server_rows(db, row)
 
-    # Issue #197 — drop the dependent dns_server / dhcp_server rows
-    # in the same transaction as the appliance revoke. Operator
-    # expectation is "Delete = gone"; leaving ghost server rows in the
+    # Issue #197 — the appliance's dns_server / dhcp_server rows go with it.
+    # Operator expectation is "Delete = gone"; leaving ghost server rows in the
     # DNS / DHCP server-groups view is the exact bug this issue fixes.
     # Reauthorize (the soft-delete recovery flow) doesn't lose data —
     # the supervisor's next heartbeat post-reauthorize re-runs role
     # assignment and the agent containers re-register, recreating the
     # rows automatically. Eventual consistency, but operator-invisible.
-    dependent_dns_names = [d.name for d in dependents.dns]
-    dependent_dhcp_names = [d.name for d in dependents.dhcp]
-    if dependents.dns or dependents.dhcp:
-        from app.models.dhcp import DHCPServer  # noqa: PLC0415
-        from app.models.dns import DNSServer  # noqa: PLC0415
-        from app.services.dns.server_move import elect_primary  # noqa: PLC0415
-
-        lost_primary: set[uuid.UUID] = set()
-        for d in dependents.dns:
-            dns_server = await db.get(DNSServer, d.id)
-            if dns_server is not None:
-                if dns_server.is_primary:
-                    lost_primary.add(dns_server.group_id)
-                await db.delete(dns_server)
-        if lost_primary:
-            # #2276 — a group whose primary went with the appliance elects a
-            # successor among its remaining servers, or every later record
-            # write to its zones resolves against no primary. Flushed first so
-            # the election cannot pick a server being deleted here.
-            await db.flush()
-            for group_id in lost_primary:
-                await elect_primary(db, group_id, exclude_id=None)
-        for d in dependents.dhcp:
-            dhcp_server = await db.get(DHCPServer, d.id)
-            if dhcp_server is not None:
-                await db.delete(dhcp_server)
-        logger.info(
-            "appliance_dependents_cleaned",
-            appliance_id=str(appliance_id),
-            dns_dropped=len(dependent_dns_names),
-            dhcp_dropped=len(dependent_dhcp_names),
-        )
+    #
+    # The servers are marked here and taken out by a worker (#6943, #6977): the
+    # DELETE of one updates every line that it logged, and this request then held
+    # up all sign-ins and changes, or ran into the 30 s limit and undid it all.
+    # A DNS agent that registers again meanwhile is refused until its old row is
+    # gone. A DHCP agent does not have to wait for that after Re-authorize.
+    #
+    # The DHCP servers are read again under the audit-chain lock. That must not
+    # flush the DNS marks before it has the lock: this request would have the DNS
+    # group's rows first (#6855).
+    dhcp_names = [s.name for s in dhcp_servers]
+    with db.no_autoflush:
+        elected = await mark_dns_removing(db, dns_servers)
+        await mark_dhcp_removing(db, dhcp_servers)
+    state_at_delete = row.state
+    row.state = APPLIANCE_STATE_REVOKED
+    row.revoked_at = datetime.now(UTC)
 
     db.add(
         AuditLog(
@@ -5360,17 +5712,24 @@ async def delete_appliance(
                 # #197 — recorded for audit so an operator chasing
                 # "what disappeared on 2026-05-25 14:22" can match the
                 # appliance delete to the missing server rows.
-                "cascaded_dns_servers": dependent_dns_names,
-                "cascaded_dhcp_servers": dependent_dhcp_names,
+                "cascaded_dns_servers": [s.name for s in dns_servers],
+                "cascaded_dhcp_servers": dhcp_names,
+                "cascaded_dhcp_server_groups": await dhcp_groups_left(db, dhcp_servers),
+                # #2276: the server that is its group's primary now.
+                "dns_primary_elected": [s.name for s in elected],
             },
         )
     )
     await db.commit()
+    await start_dns_removals([s.id for s in dns_servers])
+    await start_dhcp_removals([s.id for s in dhcp_servers])
     await db.refresh(row)
     logger.info(
         "appliance_soft_deleted",
         appliance_id=str(appliance_id),
         hostname=row.hostname,
+        dns_removing=len(dns_servers),
+        dhcp_removing=len(dhcp_servers),
         user=current_user.username,
     )
     return _row_to_schema(row)
@@ -5386,13 +5745,15 @@ async def reauthorize_appliance(
     appliance_id: uuid.UUID,
     current_user: SuperAdmin,
     db: DB,
+    body: ApproveApplianceRequest | None = None,
 ) -> ApplianceRow:
     """Lift a soft-delete: clear ``revoked_at`` and put the appliance
-    back in ``approved``. The supervisor's three-strike detector will
-    self-clear on the next 200 heartbeat — but bringing service
-    containers BACK up requires the operator to re-fire the role
-    assignment (the supervisor's revoke-teardown ran a ``compose stop``;
-    a fresh role-assignment apply re-runs ``up -d``).
+    back in ``approved``. The supervisor leaves its revoked state on the
+    next 200 heartbeat and applies its role assignment again, which
+    brings the service containers back.
+
+    This approves the appliance again, so it asks for the operator's password
+    or authenticator code, as Approve does.
     """
     row = await db.get(Appliance, appliance_id)
     if row is None:
@@ -5402,6 +5763,9 @@ async def reauthorize_appliance(
             status.HTTP_400_BAD_REQUEST,
             f"Appliance is in state {row.state!r}; only revoked rows can be re-authorized.",
         )
+    stepup_method = await _confirm_approval(
+        db, current_user, row, body, action="appliance.reauthorize_denied"
+    )
     row.state = APPLIANCE_STATE_APPROVED
     row.revoked_at = None
     db.add(
@@ -5414,6 +5778,7 @@ async def reauthorize_appliance(
             resource_id=str(appliance_id),
             resource_display=row.hostname,
             result="success",
+            new_value={"stepup_method": stepup_method},
         )
     )
     await db.commit()
@@ -5446,31 +5811,18 @@ async def permanent_delete_appliance(
     invoked by the retention sweep when ``revoked_at`` is older than
     the retention window.
     """
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    if not current_user.hashed_password or not verify_password(
-        body.password, current_user.hashed_password
-    ):
-        note_denial_audited()
-        db.add(
-            AuditLog(
-                user_id=current_user.id,
-                user_display_name=current_user.display_name,
-                auth_source=current_user.auth_source,
-                action="appliance.permanent_delete_denied",
-                resource_type="appliance",
-                resource_id=str(appliance_id),
-                resource_display=str(appliance_id),
-                result="denied",
-                # Same construction defect as delete_appliance above.
-                error_detail="bad_password",
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Current password incorrect.",
-        )
+    await require_local_password(
+        db,
+        current_user,
+        body.password,
+        action="appliance.permanent_delete_denied",
+        resource_type="appliance",
+        resource_id=str(appliance_id),
+        resource_display=str(appliance_id),
+        refusal_status=status.HTTP_403_FORBIDDEN,
+        refusal_detail="Current password incorrect.",
+        wrong_reason="bad_password",
+    )
     row = await db.get(Appliance, appliance_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
@@ -6191,7 +6543,7 @@ def _node_cidrs(ap: Appliance) -> list[str]:
     out: list[str] = []
     for ip in ips:
         try:
-            addr = ipaddress.ip_address(str(ip).strip())
+            addr = parse_address(str(ip).strip())
         except ValueError:
             continue
         out.append(f"{addr}/{128 if addr.version == 6 else 32}")
@@ -6385,7 +6737,8 @@ async def promote_control_plane(
     # #1543 — reshapes the cluster or re-stamps a node: never mid-upgrade.
     await assert_no_upgrade_in_flight(db, operation_hint="a control-plane promote")
 
-    members = await _effective_cp_members(db)
+    # #6399 — a node that reset itself is no member, whatever its row says.
+    members = [m for m in await _effective_cp_members(db) if not _wiped_member(m)]
     primary = await _resolve_primary(db, members)
     if primary is None:
         raise HTTPException(
@@ -6616,6 +6969,19 @@ def _node_ready_map() -> dict[str, bool] | None:
     return out
 
 
+async def _cluster_lacks_node(row: Appliance) -> bool:
+    """True when this cluster's Node list was read and none is ``row``'s, as for
+    a member a restore brought onto a rebuilt cluster (#6269). False when the
+    Nodes cannot be read."""
+    from app.services.appliance import k8s  # noqa: PLC0415
+
+    try:
+        nodes = await asyncio.to_thread(_node_ready_map)
+    except k8s.KubeapiUnavailableError:
+        return False
+    return bool(nodes) and _k8s_node_name(row.hostname) not in (nodes or {})
+
+
 async def _refuse_demote_without_quorum(db: DB, targets: list[Appliance]) -> None:
     """409 when demoting ``targets`` could leave the survivors without an etcd
     quorum (#1541, walk finding 2), naming every unhealthy member.
@@ -6649,6 +7015,7 @@ async def _refuse_demote_without_quorum(db: DB, targets: list[Appliance]) -> Non
         .scalars()
         .all()
     )
+    voter_rows = [r for r in voter_rows if not _wiped_member(r)]  # #6399
     try:
         nodes = await asyncio.to_thread(_node_ready_map)
     except k8s.KubeapiUnavailableError as exc:
@@ -6885,6 +7252,10 @@ async def demote_control_plane(
     etcd guards its removal with a follower's view of the peers, which can
     still count a powered-off peer as active.
 
+    #6399 — a target whose leave already failed after its reset has nothing
+    left to run: it goes straight to the seed's eviction, and is not counted
+    as a member or voter.
+
     #1860 — when the Redis master runs on a leaving member it is moved to a
     node that stays first (:func:`_hand_off_redis_master`), and the demote is
     refused (409) when that cannot be done."""
@@ -6915,8 +7286,14 @@ async def demote_control_plane(
             )
         targets.append(row)
 
-    remaining = current_count - len(targets)
-    if remaining % 2 == 0:
+    # #6399 — a node that already reset itself out of the cluster is no member
+    # or voter any more, whatever its row says: demoting it has nothing for
+    # the node to do, so it neither counts here nor waits for it.
+    wiped = [t for t in targets if _wiped_member(t)]
+    staying_count = current_count - sum(1 for m in members if _wiped_member(m))
+    leavers = [t for t in targets if not _wiped_member(t)]
+    remaining = staying_count - len(leavers)
+    if leavers and remaining % 2 == 0:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"Demoting {len(targets)} appliance(s) would leave the control-plane cluster at "
@@ -6932,7 +7309,12 @@ async def demote_control_plane(
     # the heartbeat names the demote's target (``control_plane_size_target``),
     # before the leavers go, so no commit waits on a departing standby.
     sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
-    if sync.enabled and sync.data_durability == "required" and remaining < sync.number + 1:
+    if (
+        leavers  # #6399 — removing only reset nodes takes no standby away
+        and sync.enabled
+        and sync.data_durability == "required"
+        and remaining < sync.number + 1
+    ):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"Demoting {len(targets)} appliance(s) would leave {remaining} control-plane "
@@ -6946,7 +7328,8 @@ async def demote_control_plane(
     # #1541 (walk finding 2) — never start removing voters while a member is
     # down: the leaver's own etcd may not know, and its removal then costs the
     # survivors their quorum.
-    await _refuse_demote_without_quorum(db, targets)
+    if leavers:
+        await _refuse_demote_without_quorum(db, leavers)
 
     # #1860 — the Redis master moves to a node that stays while every
     # Sentinel is still up to agree on it; once the members leave, the seed's
@@ -6958,14 +7341,17 @@ async def demote_control_plane(
     # node's own k3s teardown and the seed's Node eviction reschedule what
     # runs there, a drain adds a PDB-bounded wait to a request, and the
     # point is only that nothing NEW lands. Undone if the leave fails.
-    for row in targets:
+    for row in leavers:
         await _set_node_schedulable(row.hostname, cordon=True)
 
     for row in targets:
-        row.desired_cluster_role = DESIRED_CLUSTER_ROLE_NONE
-        row.cluster_join_state = CLUSTER_JOIN_STATE_LEAVING
-        row.cluster_join_state_at = datetime.now(UTC)  # #590 staleness clock
-        row.cluster_join_reason = None
+        if row in wiped:
+            await _remove_wiped_member(db, row)
+        else:
+            row.desired_cluster_role = DESIRED_CLUSTER_ROLE_NONE
+            row.cluster_join_state = CLUSTER_JOIN_STATE_LEAVING
+            row.cluster_join_state_at = datetime.now(UTC)  # #590 staleness clock
+            row.cluster_join_reason = None
         # The join coordinates aren't needed for a leave; clear any stale ones.
         row.desired_k3s_server_url = None
         row.desired_k3s_join_token_encrypted = None
@@ -7062,6 +7448,7 @@ async def replace_control_plane_member(
 
     from app.api.v1.appliance.pairing import _generate_code, _hash_code  # noqa: PLC0415
     from app.models.appliance import PairingCode  # noqa: PLC0415
+    from app.services.appliance.agent_cmd import appliance_ready  # noqa: PLC0415
 
     row = await db.get(Appliance, appliance_id)
     if row is None:
@@ -7099,6 +7486,26 @@ async def replace_control_plane_member(
             "replacing a dead member or clearing a failed join's stale etcd member.)",
         )
 
+    # #6399 — a node that was being demoted (still leaving, abandoned with
+    # clear-cluster-state, or reset and then failed) gave its slot up: no
+    # replacement is waited for, so the seed must not hold the size for one.
+    demoted = (
+        row.desired_cluster_role == DESIRED_CLUSTER_ROLE_NONE
+        # Only a leave reports this, also after clear-cluster-state.
+        or row.cluster_join_state == CLUSTER_JOIN_STATE_LEAVING
+        or bool(row.evict_requested and row.evict_after_demote)
+        or row.cluster_join_reason == _DEMOTE_ABANDONED_REASON
+        or _leave_failed_after_wipe(row)
+    )
+    # Silent and without a Node: a node that merely died keeps its Node.
+    never_joined = (
+        row.cluster_role == CLUSTER_ROLE_MEMBER
+        and not appliance_ready(
+            state=row.state, last_seen_at=row.last_seen_at, now=datetime.now(UTC)
+        )
+        and await _cluster_lacks_node(row)
+    )
+
     # Drop the dead member from the cluster accounting + flag it for the
     # seed to evict. Keep the hostname (the seed deletes the Node by
     # name); clear the join coordinates + role.
@@ -7112,8 +7519,11 @@ async def replace_control_plane_member(
     row.evict_requested = True
     # A Replace: the seed holds the control plane's size until the
     # replacement is promoted (#1059). Explicit, in case the row last
-    # carried a demote's cleanup flag.
-    row.evict_after_demote = False
+    # carried a demote's cleanup flag. Not after a demote (#6399), and not
+    # for a member this cluster never had a node for (#6269): nothing is
+    # coming to fill that slot, so the seed brings the database's size down
+    # with the count.
+    row.evict_after_demote = demoted or never_joined
 
     # Mint a single-use 60-min pairing code for the replacement box.
     code = _generate_code()
@@ -7265,9 +7675,8 @@ async def clear_control_plane_state(
                 "know the node is never coming back.",
             )
 
-    if before["desired_cluster_role"] == DESIRED_CLUSTER_ROLE_NONE and (
-        row.cluster_role == CLUSTER_ROLE_MEMBER
-    ):
+    abandoned_demote = before["desired_cluster_role"] == DESIRED_CLUSTER_ROLE_NONE
+    if abandoned_demote and row.cluster_role == CLUSTER_ROLE_MEMBER:
         # #1750 — an abandoned demote leaves a member that demote cordoned.
         await _set_node_schedulable(row.hostname, cordon=False)
 
@@ -7279,6 +7688,8 @@ async def clear_control_plane_state(
     row.desired_k3s_join_token_encrypted = None
     row.evict_requested = False
     row.evict_after_demote = False
+    if abandoned_demote and row.cluster_role == CLUSTER_ROLE_MEMBER:
+        row.cluster_join_reason = _DEMOTE_ABANDONED_REASON
 
     db.add(
         AuditLog(
@@ -7319,6 +7730,18 @@ class EtcdSnapshotRow(BaseModel):
     node_name: str = ""
     size: int | None = None
     created_at: str | None = None
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def _size_bytes(cls, v: Any) -> int | None:
+        """The wire carries k3s's Kubernetes quantity as text (``"20820k"``,
+        #7066). One that cannot be read leaves the row without a size."""
+        if v is None:
+            return None
+        try:
+            return _mem_bytes(str(v))
+        except (OverflowError, ValueError):
+            return None
 
 
 class EtcdSnapshotsResponse(BaseModel):
@@ -7517,17 +7940,17 @@ def _parse_pool_entry(raw: str) -> tuple[int, int, int]:
     s = raw.strip()
     if "-" in s and "/" not in s:
         lo_s, _, hi_s = s.partition("-")
-        lo = ipaddress.ip_address(lo_s.strip())
-        hi = ipaddress.ip_address(hi_s.strip())
+        lo = parse_address(lo_s.strip())
+        hi = parse_address(hi_s.strip())
         if lo.version != hi.version:
             raise ValueError(f"range {raw!r} mixes IPv4 and IPv6")
         if int(lo) > int(hi):
             raise ValueError(f"range {raw!r} is reversed (start > end)")
         return (lo.version, int(lo), int(hi))
     if "/" in s:
-        net = ipaddress.ip_network(s, strict=False)
+        net = parse_network(s)
         return (net.version, int(net.network_address), int(net.broadcast_address))
-    host = ipaddress.ip_address(s)
+    host = parse_address(s)
     return (host.version, int(host), int(host))
 
 
@@ -7621,7 +8044,7 @@ class MetalLBBgpPeer(BaseModel):
     @field_validator("peer_address")
     @classmethod
     def _v_addr(cls, v: str) -> str:
-        ipaddress.ip_address(v.strip())  # raises ValueError -> 422
+        parse_address(v.strip())  # raises ValueError -> 422
         return v.strip()
 
 
@@ -7792,7 +8215,7 @@ class MetalLBConfigUpdate(BaseModel):
         if not s:
             return ""
         try:
-            ipaddress.ip_address(s)
+            parse_address(s)
         except ValueError as exc:
             raise ValueError(f"{info.field_name} must be a single IP: {exc}") from exc
         return s
@@ -8157,6 +8580,9 @@ class ApplianceUpgradeRequest(BaseModel):
     # #1227 — proceed with a control-plane node going to a release that
     # cannot run on the database as it is now (an older image).
     acknowledge_schema_rollback: bool = False
+    # #6608 — proceed although the reboot this upgrade needs takes the control
+    # plane away until the node is back (another node is not Ready).
+    acknowledge_control_plane_outage: bool = False
 
 
 async def _require_node_staging_headroom(
@@ -8210,7 +8636,12 @@ async def schedule_appliance_upgrade(
     For air-gapped fleets, pass ``slot_image_id`` (an
     ``appliance_slot_image`` row from the upload endpoint) instead of
     ``desired_slot_image_url``. The control plane composes the
-    authenticated internal URL the supervisor pulls from."""
+    authenticated internal URL the supervisor pulls from.
+
+    409 with ``detail.code`` ``control_plane_outage`` when the reboot this
+    upgrade needs would leave the control plane without a majority, because
+    another of its nodes is not Ready (#6608). Resend with
+    ``acknowledge_control_plane_outage`` to go on."""
     # #1543 — reshapes the cluster or re-stamps a node: never mid-upgrade.
     await assert_no_upgrade_in_flight(db, operation_hint="a per-appliance slot upgrade")
     if (body.desired_slot_image_url is None) == (body.slot_image_id is None):
@@ -8254,6 +8685,12 @@ async def schedule_appliance_upgrade(
     schema_check = await _schema_check_for_version(
         db, row, body.desired_appliance_version, body.acknowledge_schema_rollback
     )
+
+    # #6608 — the staged slot needs a reboot, and with another control-plane
+    # node lost that reboot takes the control plane away. Asked now, before the
+    # download, and again at the reboot.
+    outage_check = await control_plane_outage.check_reboot(db, row, for_upgrade=True)
+    control_plane_outage.enforce(outage_check, acknowledged=body.acknowledge_control_plane_outage)
 
     # Resolve slot_image_id → internal URL + integrity/transport hints,
     # then stamp all four desired-state columns. Both live in
@@ -8321,10 +8758,12 @@ async def schedule_appliance_upgrade(
             result="success",
             new_value={
                 "desired_appliance_version": body.desired_appliance_version,
-                "desired_slot_image_url": resolved_url,
+                "desired_slot_image_url": mask_url_credentials(resolved_url or "") or None,
                 "slot_image_id": (str(body.slot_image_id) if body.slot_image_id else None),
                 "schema_check": schema_check,
                 "acknowledge_schema_rollback": body.acknowledge_schema_rollback,
+                "control_plane_check": outage_check and outage_check.to_dict(),
+                "acknowledge_control_plane_outage": body.acknowledge_control_plane_outage,
                 "installed_appliance_version": row.installed_appliance_version,
                 "direction": direction,
                 **({"dropped_slot_switch": dropped_switch} if dropped_switch else {}),
@@ -8869,6 +9308,14 @@ async def schedule_appliance_set_default_slot(
     return _row_to_schema(row)
 
 
+class ApplianceRebootRequest(BaseModel):
+    """Optional: a reboot nobody has to be asked about needs no body."""
+
+    # #6608 — proceed although this reboot takes the control plane away until
+    # the node is back (another node is not Ready).
+    acknowledge_control_plane_outage: bool = False
+
+
 @router.post(
     "/appliances/{appliance_id}/reboot",
     response_model=ApplianceRow,
@@ -8876,13 +9323,26 @@ async def schedule_appliance_set_default_slot(
     summary="Stamp a reboot request on an Application appliance",
 )
 async def schedule_appliance_reboot(
-    appliance_id: uuid.UUID, current_user: SuperAdmin, db: DB
+    appliance_id: uuid.UUID,
+    current_user: SuperAdmin,
+    db: DB,
+    body: ApplianceRebootRequest | None = None,
 ) -> ApplianceRow:
     """Stamps ``reboot_requested=True``. The supervisor's next
     heartbeat returns this; the supervisor writes the host-side
     ``reboot-pending-fleet`` trigger; the host runner ``systemctl reboot``s
     after a 5s grace. The request stays set until a heartbeat arrives from
     the new boot (#1446).
+
+    A running OS upgrade does not refuse the reboot: the reboot stops it, and
+    it has to be scheduled again. The appliance row's ``last_upgrade_state``
+    reads ``in-flight`` while one runs, as of the node's last heartbeat.
+
+    409 with ``detail.code`` ``control_plane_outage`` when this reboot would
+    leave the control plane without a majority, because another of its nodes
+    is not Ready (#6608). ``message`` says what is away until this one is back.
+    Resend with ``acknowledge_control_plane_outage`` to go on. When the nodes
+    cannot be read the reboot goes on, and the audit row says so.
 
     Strict appliance-only — docker / k8s deployments return 409 since
     there's no host to reboot from the supervisor."""
@@ -8903,6 +9363,9 @@ async def schedule_appliance_reboot(
                 "appliance OS."
             ),
         )
+    acknowledged = body is not None and body.acknowledge_control_plane_outage
+    outage_check = await control_plane_outage.check_reboot(db, row)
+    control_plane_outage.enforce(outage_check, acknowledged=acknowledged)
     request_reboot(row)
     db.add(
         AuditLog(
@@ -8914,6 +9377,10 @@ async def schedule_appliance_reboot(
             resource_id=str(row.id),
             resource_display=row.hostname,
             result="success",
+            new_value={
+                "control_plane_check": outage_check and outage_check.to_dict(),
+                "acknowledge_control_plane_outage": acknowledged,
+            },
         )
     )
     await db.commit()
@@ -10347,6 +10814,7 @@ async def reveal_appliance_kubeconfig(
     from app.core.crypto import decrypt_str  # noqa: PLC0415
 
     def _audit_denied(reason: str, *, row: Appliance | None = None) -> None:
+        note_denial_audited()
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -10445,17 +10913,16 @@ def _validate_cidr(value: str) -> str:
     Strips whitespace, refuses anything that doesn't parse as an
     ip_network or ip_address. Returns the normalised string the
     nft renderer will emit verbatim."""
-    import ipaddress  # noqa: PLC0415
 
     text = value.strip()
     if not text:
         raise ValueError("empty CIDR")
     try:
-        return str(ipaddress.ip_network(text, strict=False))
+        return str(parse_network(text))
     except ValueError:
         # Bare host — nft accepts a single-IP rule the same way.
         try:
-            return str(ipaddress.ip_address(text))
+            return str(parse_address(text))
         except ValueError as exc:
             raise ValueError(f"{text!r} isn't a valid CIDR or IP address") from exc
 

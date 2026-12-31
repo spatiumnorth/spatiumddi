@@ -35,15 +35,17 @@ Per-driver credential dict shapes (decrypted from
 
 from __future__ import annotations
 
+import ipaddress
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
 
 from app.core.crypto import decrypt_dict
-from app.drivers.dns._caa import caa_presentation
+from app.drivers.dns._caa import caa_key, caa_presentation
+from app.drivers.dns._txt import quote_txt
 from app.drivers.dns.base import (
     ConfigBundle,
     DNSDriver,
@@ -134,6 +136,81 @@ def value_is_managed(live_value: str, candidates: set[str]) -> bool:
     return live_value in candidates or live_value.rstrip(".") in candidates
 
 
+_NAME_VALUED_TYPES = frozenset({"ALIAS", "CNAME", "DNAME", "MX", "NS", "PTR", "SRV"})
+
+
+def _absolute_owner(name: str, apex: str) -> str:
+    """The FQDN of a record name that is relative to ``apex`` (or already under it)."""
+    label = (name or "").strip().lower().rstrip(".")
+    bare = apex.rstrip(".")
+    if label in ("", "@") or label == bare:
+        return apex
+    return label + "." if label.endswith("." + bare) else f"{label}.{apex}"
+
+
+def _comparable_values(record: RecordData, apex: str) -> set[str]:
+    """Spellings of one record's value under which two records are the same
+    one, whichever of the DB and the provider it came from."""
+    rtype = record.record_type.upper()
+    value = record.value.strip()
+    if rtype == "TXT":
+        return {quote_txt(record.value)}
+    if rtype == "CAA":
+        return {caa_key(value)}
+    if rtype in ("A", "AAAA"):
+        try:
+            return {ipaddress.ip_address(value).compressed}
+        except ValueError:
+            return {value}
+    if rtype not in _NAME_VALUED_TYPES:
+        return {" ".join(value.split()).lower()}
+    numbers: tuple[int | None, ...] = (record.priority, record.weight, record.port)
+    target = value
+    if rtype in ("MX", "SRV") and record.priority is None:
+        # A provider that keeps the whole rdata in one string (Hetzner).
+        target, *split = split_structured_rdata(rtype, value)
+        numbers = tuple(split)
+    prefix = ""
+    if rtype == "MX":
+        prefix = f"{10 if numbers[0] is None else numbers[0]} "
+    elif rtype == "SRV":
+        prefix = "".join(f"{n or 0} " for n in numbers)
+    target = apex if target == "@" else target.lower()
+    out = {prefix + target.rstrip(".")}
+    if not target.endswith("."):
+        out.add(prefix + f"{target}.{apex}".rstrip("."))
+    return out
+
+
+def records_in_zone(records: Iterable[RecordData], apex: str) -> list[RecordData]:
+    """``records`` without what the provider itself puts in every zone."""
+    apex = normalize_fqdn(apex)
+    return [
+        r
+        for r in records
+        if r.record_type.upper() != "SOA"
+        and not (r.record_type.upper() == "NS" and _absolute_owner(r.name, apex) == apex)
+    ]
+
+
+def unmanaged_records(
+    live: Iterable[RecordData], apex: str, managed: Iterable[RecordData]
+) -> list[str]:
+    """``"name TYPE"`` of every record at the provider that SpatiumDDI does not
+    have (#7080). ``live`` are the zone's records as the driver reads them."""
+    apex = normalize_fqdn(apex)
+    ours: dict[tuple[str, str], set[str]] = {}
+    for rec in managed:
+        key = (_absolute_owner(rec.name, apex), rec.record_type.upper())
+        ours.setdefault(key, set()).update(_comparable_values(rec, apex))
+    foreign: set[str] = set()
+    for rec in records_in_zone(live, apex):
+        key = (_absolute_owner(rec.name, apex), rec.record_type.upper())
+        if not _comparable_values(rec, apex) & ours.get(key, set()):
+            foreign.add(f"{key[0]} {key[1]}")
+    return sorted(foreign)
+
+
 @dataclass(frozen=True)
 class CloudDNSZone:
     """A hosted zone discovered on a cloud DNS provider.
@@ -150,6 +227,7 @@ class CloudDNSZone:
     is_reverse: bool = False
     dnssec_enabled: bool = False
     record_count: int | None = None
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -257,6 +335,17 @@ class CloudDNSDriverBase(DNSDriver):
         # informational. Accept anything so upstream validators don't block.
         return (True, [])
 
+    #: Whether ``CloudDNSZone.zone_id`` is an id of the provider's own, not the
+    #: zone's name again.
+    zone_id_is_opaque: bool = False
+
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        if not self.zone_id_is_opaque:
+            return None
+        apex = normalize_fqdn(zone_name)
+        zones = await self._list_zones(server, self._load_credentials(server))
+        return frozenset(z.zone_id for z in zones if z.name == apex and z.zone_id)
+
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         """The provider account these credentials reach; None when unknown."""
         return None
@@ -267,6 +356,21 @@ class CloudDNSDriverBase(DNSDriver):
         except Exception:  # noqa: BLE001 — unknown identity, caller fails safe
             return None
         return f"{self.name}:{account}" if account else None
+
+    # ── What the provider holds and SpatiumDDI does not write ───────────
+    async def delete_refusals(
+        self, server: Any, zone_name: str, records: list[RecordData]
+    ) -> list[str | None]:
+        """Why each record cannot be deleted at the provider, or None (#7082).
+
+        Asked before a record leaves SpatiumDDI, so a refused one stays listed.
+        A provider with nothing it refuses to delete answers without a call.
+        """
+        return [None] * len(records)
+
+    def stored_record_name(self, name: str) -> str:
+        """A stored record name in the form the provider's reads return it."""
+        return name
 
     # ── Credential handling ─────────────────────────────────────────────
     def _load_credentials(self, server: Any) -> dict[str, Any]:
@@ -372,6 +476,57 @@ class CloudDNSDriverBase(DNSDriver):
         )
         return changed
 
+    # ── A zone that is there already (#7080) ────────────────────────────
+    async def _live_records(
+        self, server: Any, creds: dict[str, Any], zone_name: str
+    ) -> list[RecordData]:
+        """Every record the provider holds in the zone, for the two checks
+        below. A driver whose record read leaves some out overrides this."""
+        return await self._list_zone_records(server, creds, zone_name)
+
+    def _take_existing_zone(
+        self, server: Any, zone_name: str, live: list[RecordData], adopt_existing: bool
+    ) -> bool:
+        """What a zone create does with a zone of that name that is there
+        already: ``False`` (nothing changed, take it as it is) when it holds no
+        records, or is SpatiumDDI's own reached through another server
+        (``adopt_existing``); otherwise refused, so that a later delete here
+        cannot take somebody's live zone with it."""
+        if records_in_zone(live, zone_name) and not adopt_existing:
+            raise CloudDNSConflictError(
+                f"{self.name}: a zone named {zone_name!r} already exists at the provider "
+                "and holds records; SpatiumDDI will not adopt a zone it did not create. "
+                "Use 'Import existing zones' (POST /api/v1/dns/import/cloud/preview, "
+                "then POST /api/v1/dns/import/cloud/commit) to bring it under "
+                "management, or delete it at the provider and retry."
+            )
+        logger.info(
+            "cloud_dns.zone_create_already_exists",
+            driver=self.name,
+            server=str(getattr(server, "id", "")),
+            zone=zone_name,
+        )
+        return False
+
+    def _refuse_unmanaged_delete(
+        self,
+        zone_name: str,
+        live: list[RecordData],
+        managed_records: list[RecordData] | None,
+    ) -> None:
+        """Refuse a zone delete that would destroy records SpatiumDDI does not
+        have. These providers delete a zone with everything in it."""
+        foreign = unmanaged_records(live, zone_name, managed_records or [])
+        if foreign:
+            shown = ", ".join(foreign[:5]) + (
+                f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+            )
+            raise CloudDNSError(
+                f"{self.name}: zone {zone_name!r} still contains records SpatiumDDI does "
+                f"not manage ({shown}), so it was left in place. Remove those records at "
+                "the provider (or import them), then retry."
+            )
+
     # ── Zone / record reads (import + drift sync) ───────────────────────
     async def pull_zones_from_server(self, server: Any) -> list[dict[str, Any]]:
         """List hosted zones on the provider account.
@@ -394,9 +549,17 @@ class CloudDNSDriverBase(DNSDriver):
                 "dnssec_enabled": z.dnssec_enabled,
                 "zone_id": z.zone_id,
                 "record_count": z.record_count,
+                **({"private": True} if z.private else {}),
             }
             for z in zones
         ]
+
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        """Whether the provider signs ``zone`` (a ``pull_zones_from_server``
+        entry), for the import preview (#6670). None, or raising, means it
+        could not be told. The zone list answers it unless a provider
+        overrides this with its own read."""
+        return bool(zone.get("dnssec_enabled"))
 
     async def pull_zone_records(
         self,
@@ -508,6 +671,8 @@ __all__ = [
     "CloudDNSProbe",
     "CloudDNSZone",
     "compose_structured_rdata",
+    "records_in_zone",
+    "unmanaged_records",
     "managed_value_index",
     "normalize_fqdn",
     "provider_value_candidates",

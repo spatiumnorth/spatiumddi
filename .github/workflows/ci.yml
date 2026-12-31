@@ -4,8 +4,8 @@ on:
   # #3948 — ``release/X.Y.Z`` branches carry the next releases' work while
   # main is frozen for a release candidate; they merge into main before
   # their tag. A PR into one gets the same checks as a PR into main. A push
-  # to one always runs the full backend suite: ci-tested-on-pr-head.sh only
-  # recognises merges into main, and fails safe for anything else.
+  # to one skips the backend shards when its own merge queue just passed the
+  # full suite on that exact commit (ci-tested-on-pr-head.sh).
   push:
     branches: [main, "release/**"]
   pull_request:
@@ -105,6 +105,7 @@ jobs:
           # by ci-tested-on-pr-head.sh, which validates their shape.
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
+          BRANCH: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -220,6 +221,20 @@ jobs:
           else
             echo "→ nothing the backend suite covers changed; shards will be skipped"
           fi
+
+      # Two PRs that pass on their own can break each other: one removes a
+      # name the other starts to use. ruff sees that in seconds, but the
+      # shards ran on for half an hour beside the failed lint job, eight times
+      # in one day. In the queue the shards wait for this job anyway, so check
+      # here: a failure skips them and ``Backend — Tests`` reports red. Not on a
+      # PR, whose author wants the test results as well.
+      - name: ruff check (merge queue only, before the shards)
+        if: github.event_name == 'merge_group' && steps.detect.outputs.backend == 'true'
+        working-directory: backend
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/pip" install --quiet "$(grep -E '^ruff==' requirements.txt | cut -d' ' -f1)"
+          "$RUNNER_TEMP/ruff/bin/ruff" check app tests
 
       # #1020 — WHICH backend tests can this change set affect? Reads the
       # test-impact map the most recent successful full main run (a push that
@@ -966,9 +981,9 @@ jobs:
   # regress silently.
   #
   # Deliberately hermetic: no root, no block devices, no Docker, no database.
-  # The only runtime dependency beyond pytest is PyYAML, which
-  # ``spatium-preseed-parse`` imports (the appliance image ships
-  # python3-yaml). Whole suite is ~10 s.
+  # The runtime dependencies beyond pytest are PyYAML, which
+  # ``spatium-preseed-parse`` imports, and rich, which the console's frame
+  # tests render with (the appliance image ships both). Whole suite is ~10 s.
   #
   # Like the agent job above, this runs *tests only* — appliance scripts are
   # not under ruff/black (Backend Lint scopes to ``backend/``), and the two
@@ -986,7 +1001,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install pytest pyyaml
+        # rich: the console's frame tests render the real dashboard (#6738).
+        run: pip install pytest pyyaml rich
 
       - name: Run tests
         run: python -m pytest appliance/tests -q
@@ -1035,6 +1051,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/kubeconform-schemas
           key: kubeconform-schemas-v0.8.0-k8s-1.36.0-${{ hashFiles('.github/scripts/charts-render-check.sh') }}
+          # A merge-queue run may read only the caches of its own ref and of main,
+          # and main's script has another hash than a release branch's.
+          restore-keys: kubeconform-schemas-v0.8.0-k8s-1.36.0-
 
       - name: Lint, render and validate both charts
         env:

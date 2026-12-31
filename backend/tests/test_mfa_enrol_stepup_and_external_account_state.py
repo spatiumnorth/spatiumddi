@@ -345,19 +345,22 @@ async def test_wrong_step_up_answers_are_counted_and_then_refused(
     a per-account budget, and a spent budget is refused BEFORE the password
     is checked, so a blocked guess reveals nothing."""
     import app.api.stepup as stepup_mod
-    import app.api.v1.auth.router as auth_router
 
     failures: list[object] = []
     blocked = {"now": False}
 
-    async def _record(user_id: object) -> None:
+    async def _claim(user_id: object) -> str | None:
+        if blocked["now"]:
+            return None
         failures.append(user_id)
+        return "claim"
 
-    async def _blocked(_user_id: object) -> bool:
-        return blocked["now"]
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        if not wrong:
+            failures.remove(user_id)
 
-    monkeypatch.setattr(auth_router, "record_stepup_password_failure", _record)
-    monkeypatch.setattr(stepup_mod, "stepup_password_blocked", _blocked)
+    monkeypatch.setattr(stepup_mod, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup_mod, "settle_stepup_attempt", _settle)
 
     user, _, headers = await _session_user(
         db_session, auth_source="local", signed_in_ago=timedelta(0), password="pw-123456"
@@ -391,26 +394,28 @@ async def test_an_unreadable_budget_raises_instead_of_reading_as_unblocked(
     monkeypatch.setattr(throttle, "make_async_redis", _down)
     with pytest.raises(throttle.StepupThrottleUnavailable):
         await throttle.stepup_password_blocked(uuid.uuid4())
-    # Counting stays best-effort: the answer was already refused, and the
-    # next attempt's check fails closed on its own.
-    await throttle.record_stepup_password_failure(uuid.uuid4())
+    with pytest.raises(throttle.StepupThrottleUnavailable):
+        await throttle.claim_stepup_attempt(uuid.uuid4())
+    # Closing a claim stays best-effort: an unclosed one lapses into a counted
+    # wrong answer.
+    await throttle.settle_stepup_attempt(uuid.uuid4(), "claim", wrong=True)
 
 
 def _throttle_down(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     import app.api.stepup as stepup_mod
-    import app.api.v1.auth.router as auth_router
     import app.core.auth_throttle as throttle
 
     failures: list[object] = []
 
-    async def _blocked(_user_id: object) -> bool:
+    async def _claim(_user_id: object) -> str:
         raise throttle.StepupThrottleUnavailable
 
-    async def _record(user_id: object) -> None:
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
         failures.append(user_id)
 
-    monkeypatch.setattr(stepup_mod, "stepup_password_blocked", _blocked)
-    monkeypatch.setattr(auth_router, "record_stepup_password_failure", _record)
+    monkeypatch.setattr(stepup_mod, "claim_stepup_attempt", _claim)
+    # Nothing was claimed, so nothing is closed either.
+    monkeypatch.setattr(stepup_mod, "settle_stepup_attempt", _settle)
     return failures
 
 

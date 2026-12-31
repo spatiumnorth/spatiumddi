@@ -14,7 +14,10 @@ So the verdict here is per INSTANCE, and an instance is unhealthy when:
   it (``pg_stat_replication`` on the primary);
 * the supervisor on its node reported it looping or stuck (#2765's
   ``postgres_instance_looping`` / ``postgres_instance_stuck`` verdicts,
-  when a supervisor ships them in ``cluster_health["postgres_instances"]``).
+  when a supervisor ships them in ``cluster_health["postgres_instances"]``);
+* the supervisors keep it aside (#6609): no node is free for a new copy, or
+  it is the second one on its node. Such a copy has no pod, so only their
+  report names it.
 
 **Why ``pg_stat_replication``.** It is the primary's own list of standbys
 it is sending WAL to, and the api already holds a connection to the
@@ -56,9 +59,14 @@ logger = structlog.get_logger(__name__)
 KIND_NOT_READY = "not_ready"
 KIND_NOT_STREAMING = "not_streaming"
 KIND_SUPERVISOR = "supervisor_reported"
+KIND_NO_NODE = "no_node"
+KIND_SECOND_COPY = "second_copy"
 
 #: Supervisor verdicts (#2765) that mean the instance is not replicating.
 SUPERVISOR_VERDICTS = frozenset({"looping", "stuck"})
+
+#: And those (#6609) that say why a copy is kept aside.
+ASIDE_VERDICTS = {"no-node": KIND_NO_NODE, "extra": KIND_SECOND_COPY}
 
 #: A supervisor verdict older than this says nothing about now (the node
 #: stopped heartbeating; ``appliance_heartbeat_stale`` reports that).
@@ -84,21 +92,29 @@ def evaluate(
     map means the streaming check could not run. ``supervisor`` maps an
     instance name to its supervisor-reported verdict.
 
-    One finding per instance, worst first: not Ready, then a supervisor
-    verdict, then not streaming. No streaming verdict is made mid-switchover
-    (``targetPrimary`` differs from ``currentPrimary``): standbys are
-    expected to reconnect to the new primary then, and the instance that is
-    about to be primary is not a standby of the old one.
+    One finding per instance, worst first: not Ready (or kept aside), then a
+    supervisor verdict, then not streaming. No streaming verdict is made
+    mid-switchover (``targetPrimary`` differs from ``currentPrimary``):
+    standbys are expected to reconnect to the new primary then, and the
+    instance that is about to be primary is not a standby of the old one.
     """
     instances: list[dict[str, Any]] = row.get("instances") or []
     primary = row.get("current_primary")
     target = row.get("target_primary")
     switching = bool(target) and target != primary
-    findings: list[dict[str, Any]] = []
+    ready = {inst.get("name") for inst in instances if inst.get("ready")}
+    aside = {
+        name: verdict
+        for name, verdict in sorted((supervisor or {}).items())
+        if verdict.get("verdict") in ASIDE_VERDICTS and name not in ready
+    }
+    findings = [_kept_aside(name, verdict) for name, verdict in aside.items()]
     for inst in instances:
         name = inst.get("name") or "?"
         node = inst.get("node")
         inst["streaming"] = None
+        if name in aside:
+            continue
         if not inst.get("ready"):
             findings.append(
                 {
@@ -154,6 +170,32 @@ def evaluate(
             continue
         inst["streaming"] = True
     return findings
+
+
+def _kept_aside(name: str, verdict: dict[str, Any]) -> dict[str, Any]:
+    """The finding for a copy that waits for a person or for a node, with what to
+    do about it (#6609)."""
+    kind = ASIDE_VERDICTS[verdict["verdict"]]
+    beside = verdict.get("beside")
+    if kind == KIND_NO_NODE:
+        detail = "is not made yet: no node is free for it"
+        advice = "It is made by itself once a control-plane node without a copy is Ready."
+    else:
+        detail = f"is kept aside: its node runs {beside}" if beside else "is kept aside"
+        advice = (
+            "Look at the audit log before you delete anything: if entries are missing there, "
+            "this copy may have them. Nothing was deleted, and no new copy is made until "
+            "somebody has looked: see “A node has two copies of the database” in the "
+            "troubleshooting guide."
+        )
+    return {
+        "instance": name,
+        "node": verdict.get("node"),
+        "kind": kind,
+        "detail": detail,
+        "advice": advice,
+        "since": None,
+    }
 
 
 def apply(
@@ -214,12 +256,17 @@ async def read_walsenders(db: AsyncSession) -> dict[str, str | None] | None:
 
 
 async def read_supervisor_verdicts(db: AsyncSession, now: datetime) -> dict[str, dict[str, Any]]:
-    """Fresh ``looping`` / ``stuck`` verdicts the supervisors reported.
+    """Fresh verdicts the supervisors reported: ``looping`` / ``stuck``, and the
+    copies they keep aside (#6609).
 
     Read from ``appliance.cluster_health["postgres_instances"]``, a list of
-    ``{"instance", "verdict", "detail"?, "since"?}``. A supervisor that ships
-    no such key (every one before #2765) contributes nothing; the
-    ``pg_stat_replication`` check stands on its own without it.
+    ``{"instance", "verdict", "detail"?, "since"?, "node"?, "beside"?}``. A
+    supervisor that ships no such key (every one before #2765) contributes
+    nothing; the ``pg_stat_replication`` check stands on its own without it.
+
+    A report grows old after :data:`_SUPERVISOR_REPORT_MAX_AGE`. A copy that is
+    kept aside is still so while no member of the control plane is heard, after a
+    power cut for example: silence is not a recovery.
     """
     from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance  # noqa: PLC0415
 
@@ -227,20 +274,23 @@ async def read_supervisor_verdicts(db: AsyncSession, now: datetime) -> dict[str,
         async with db.begin_nested():
             rows = (
                 await db.execute(
-                    select(Appliance.cluster_health, Appliance.last_seen_at).where(
-                        Appliance.state == APPLIANCE_STATE_APPROVED
-                    )
+                    select(
+                        Appliance.cluster_health, Appliance.last_seen_at, Appliance.cluster_role
+                    ).where(Appliance.state == APPLIANCE_STATE_APPROVED)
                 )
             ).all()
     except Exception as exc:  # noqa: BLE001 - decoration only
         logger.info("postgres_supervisor_verdicts_unreadable", error=str(exc)[:200])
         return {}
     out: dict[str, dict[str, Any]] = {}
-    for ch, last_seen_at in rows:
-        if not isinstance(ch, dict) or last_seen_at is None:
-            continue
-        seen = last_seen_at if last_seen_at.tzinfo else last_seen_at.replace(tzinfo=UTC)
-        if now - seen > _SUPERVISOR_REPORT_MAX_AGE:
+    told = []
+    for ch, last_seen_at, role in rows:
+        if last_seen_at is not None:
+            seen = last_seen_at if last_seen_at.tzinfo else last_seen_at.replace(tzinfo=UTC)
+            told.append((ch, now - seen > _SUPERVISOR_REPORT_MAX_AGE, bool(role)))
+    a_member_is_heard = any(member and not old for _, old, member in told)
+    for ch, old, member in told:
+        if not isinstance(ch, dict) or (old and (a_member_is_heard or not member)):
             continue
         reports = ch.get("postgres_instances")
         if not isinstance(reports, list):
@@ -250,11 +300,12 @@ async def read_supervisor_verdicts(db: AsyncSession, now: datetime) -> dict[str,
                 continue
             name = rep.get("instance")
             verdict = rep.get("verdict")
-            if isinstance(name, str) and verdict in SUPERVISOR_VERDICTS:
-                out[name] = {
-                    "verdict": verdict,
-                    "detail": rep.get("detail") if isinstance(rep.get("detail"), str) else None,
-                    "since": rep.get("since") if isinstance(rep.get("since"), str) else None,
+            if isinstance(name, str) and (
+                verdict in ASIDE_VERDICTS or (verdict in SUPERVISOR_VERDICTS and not old)
+            ):
+                out[name] = {"verdict": verdict} | {
+                    key: rep.get(key) if isinstance(rep.get(key), str) else None
+                    for key in ("detail", "since", "node", "beside")
                 }
     return out
 

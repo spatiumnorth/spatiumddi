@@ -39,6 +39,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // One-shot snippet operators can paste into Settings → Control
 // Plane → Integrations on UniFi OS to mint an API key with the
@@ -452,7 +453,6 @@ export function ControllerModal({
   );
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
-  const [testResult, setTestResult] = useState<UnifiTestResult | null>(null);
 
   // TS narrows ``controller`` past undefined inside a few JSX expressions
   // (the `!editing && !controller?.foo` pattern triggers a discriminated
@@ -474,6 +474,7 @@ export function ControllerModal({
     },
     () => {
       setApiKey("");
+      setUsername("");
       setPassword("");
     },
     controller && {
@@ -483,6 +484,8 @@ export function ControllerModal({
     },
   );
   const mustEnterKey = authKind === "api_key" && reask.asks(hasStoredApiKey);
+  const mustEnterUsername =
+    authKind === "user_password" && reask.asks(hasStoredUsername);
   const mustEnterPassword =
     authKind === "user_password" && reask.asks(hasStoredPassword);
 
@@ -500,22 +503,25 @@ export function ControllerModal({
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const testBody = {
+    controller_id: controller?.id,
+    mode,
+    host: host || null,
+    port,
+    cloud_host_id: cloudHostId || null,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundle || undefined,
+    auth_kind: authKind,
+    api_key: apiKey || undefined,
+    username: username || undefined,
+    password: password || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<UnifiTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      unifiApi.testConnection({
-        controller_id: controller?.id,
-        mode,
-        host: host || null,
-        port,
-        cloud_host_id: cloudHostId || null,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundle || undefined,
-        auth_kind: authKind,
-        api_key: apiKey || undefined,
-        username: username || undefined,
-        password: password || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => unifiApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -796,17 +802,24 @@ export function ControllerModal({
             </Field>
           ) : (
             <>
-              <Field label="Username">
+              <Field
+                label="Username"
+                hint={mustEnterUsername ? reask.hint : undefined}
+              >
                 <input
                   className={inputCls}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder={
-                    editing && hasStoredUsername
-                      ? "••• stored — enter to replace"
-                      : "spatiumddi"
+                    mustEnterUsername
+                      ? reask.placeholder
+                      : editing && hasStoredUsername
+                        ? "••• stored — enter to replace"
+                        : "spatiumddi"
                   }
-                  required={!editing && !hasStoredUsername}
+                  required={
+                    (!editing && !hasStoredUsername) || mustEnterUsername
+                  }
                 />
               </Field>
               <Field
@@ -956,6 +969,7 @@ export function ControllerModal({
             disabled={
               saveMut.isPending ||
               (mustEnterKey && !apiKey.trim()) ||
+              (mustEnterUsername && !username.trim()) ||
               (mustEnterPassword && !password.trim())
             }
             className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
@@ -993,7 +1007,8 @@ function DeleteControllerModal({
           from the device); delete is refused while it is armed. Only rows that
           were purely mirrored are removed. Anything you added yourself
           (addresses, DHCP scopes, reservations, edited rows, custom fields) is
-          kept and detached from this integration.
+          kept and detached from this integration. While an E911 location is
+          bound to one of its VLANs, the delete is refused.
         </p>
         <label className="flex cursor-pointer items-start gap-2 text-sm">
           <input

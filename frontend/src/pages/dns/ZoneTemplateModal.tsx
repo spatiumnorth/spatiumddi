@@ -228,7 +228,7 @@ export function ZoneTemplateModal({
                     <NameTargetHint
                       value={params[p.key] ?? ""}
                       zoneName={zoneName.trim() || undefined}
-                      onAddDot={(next) =>
+                      onChange={(next) =>
                         setParams((prev) => ({ ...prev, [p.key]: next }))
                       }
                     />

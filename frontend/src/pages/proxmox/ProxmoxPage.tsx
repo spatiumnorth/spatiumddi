@@ -44,6 +44,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // One-shot snippet operators can paste into a root shell on any PVE
@@ -796,20 +797,21 @@ function NodeModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<ProxmoxTestResult | null>(null);
+  const testBody = {
+    node_id: node?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    token_id: tokenId || undefined,
+    token_secret: tokenSecret || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<ProxmoxTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      proxmoxApi.testConnection({
-        node_id: node?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        token_id: tokenId || undefined,
-        token_secret: tokenSecret || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => proxmoxApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

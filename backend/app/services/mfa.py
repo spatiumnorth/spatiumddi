@@ -65,13 +65,16 @@ def otpauth_uri(secret: str, username: str, issuer: str = "SpatiumDDI") -> str:
     return pyotp.TOTP(secret).provisioning_uri(name=username, issuer_name=issuer)
 
 
-def verify_totp(secret: str, code: str) -> bool:
+def verify_totp(secret: str, code: str, *, at: datetime | None = None) -> bool:
     """Validate a 6-digit code against the secret. ``valid_window=1``
     accepts ±1 step (30s) of clock drift in either direction —
-    standard practice; GitHub / AWS use the same window."""
+    standard practice; GitHub / AWS use the same window.
+
+    ``at`` judges the code at that moment instead of now, for a request whose
+    body took long to arrive."""
     if not code or not code.strip().isdigit():
         return False
-    return pyotp.TOTP(secret).verify(code.strip(), valid_window=1)
+    return pyotp.TOTP(secret).verify(code.strip(), for_time=at, valid_window=1)
 
 
 def generate_recovery_codes() -> list[str]:
@@ -175,6 +178,46 @@ def clear_pending_enrolment(user: Any) -> bool:
     return True
 
 
+#: What a sign-in, a disable or a code regeneration answers when the stored
+#: second factor was encrypted under a key this install no longer has (#7260).
+#: Recovery codes are under the same key, so they are not offered as a way out.
+UNREADABLE_SECOND_FACTOR: Final[str] = (
+    "The stored second factor can no longer be read: the encryption key of this "
+    "installation has changed since it was set up. Ask another superadmin to use "
+    "Reset second factor on the Users page. If no superadmin can sign in, reset it "
+    "on the host (Troubleshooting, Resetting the admin password). Restoring the "
+    "previous encryption key also makes it readable again."
+)
+
+
+def is_readable(blob: bytes) -> bool:
+    """False when ``blob`` cannot be decrypted with the current key."""
+    try:
+        decrypt_str(blob)
+    except ValueError:
+        return False
+    return True
+
+
+def reset_second_factor(user: Any) -> None:
+    """Remove ``user``'s second factor, enabled or pending, and its wrong-code
+    budget (#7260). The caller authorises, audits and commits."""
+    user.totp_enabled = False
+    user.totp_secret_encrypted = None
+    user.recovery_codes_encrypted = None
+    user.mfa_failed_count = 0
+    user.mfa_last_failed_at = None
+
+
+def has_second_factor(user: Any) -> bool:
+    """Whether there is anything for :func:`reset_second_factor` to remove."""
+    return bool(
+        user.totp_enabled
+        or user.totp_secret_encrypted is not None
+        or user.recovery_codes_encrypted is not None
+    )
+
+
 def encrypt_secret(secret: str) -> bytes:
     return encrypt_str(secret)
 
@@ -185,7 +228,11 @@ def decrypt_secret(blob: bytes) -> str:
 
 __all__ = [
     "PENDING_ENROLMENT_TTL",
+    "UNREADABLE_SECOND_FACTOR",
     "clear_pending_enrolment",
+    "has_second_factor",
+    "is_readable",
+    "reset_second_factor",
     "enrolment_pending",
     "generate_secret",
     "otpauth_uri",

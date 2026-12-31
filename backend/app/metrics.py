@@ -249,6 +249,10 @@ async def metrics_endpoint(request: Request) -> Response:
     loop the render still costs the same CPU, but the loop keeps serving the
     probes and the requests between GIL slices instead of going dark for the
     duration.
+
+    #6716 — ``?business=false`` answers with the process metrics only and
+    builds no business series. The appliance console asks for that: it reads
+    two API families every 5 s. It narrows the answer, never the token check.
     """
     sections: frozenset[str] = frozenset()
     if settings.prometheus_metrics_require_auth:
@@ -266,7 +270,8 @@ async def metrics_endpoint(request: Request) -> Response:
     # server names, so they are served only to an authenticated scrape, and
     # only the sections the caller may read: with
     # PROMETHEUS_METRICS_REQUIRE_AUTH=false they are left out entirely.
-    if sections and settings.prometheus_business_metrics_enabled:
+    wanted = request.query_params.get("business", "").lower() not in ("false", "0")
+    if wanted and sections and settings.prometheus_business_metrics_enabled:
         data += await _business_block(sections)
     return Response(content=data, media_type=CONTENT_TYPE_LATEST)
 

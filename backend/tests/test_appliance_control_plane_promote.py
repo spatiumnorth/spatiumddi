@@ -891,6 +891,37 @@ async def test_etcd_snapshots_lists_seed_inventory(
     assert body["snapshots"][0]["name"] == "on-demand-seed-1700000000"
 
 
+async def test_etcd_snapshot_sizes_are_kubernetes_quantities_7066(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    token = await _admin(db_session)
+    seed = await _seed(db_session)
+    seed.last_seen_at = datetime.now(UTC)
+    sizes: dict[str, object] = {
+        "20820k": 20_820_000,
+        "12M": 12_000_000,
+        "2G": 2_000_000_000,
+        "1T": 10**12,
+        "4Ki": 4096,
+        "3Mi": 3 * 1024**2,
+        "1Gi": 1024**3,
+        "1Ti": 1024**4,
+        "8273952": 8_273_952,
+        "2e7": 20_000_000,
+        "1234567": 1_234_567,
+        "lots": None,
+        "inf": None,
+        "": None,
+    }
+    seed.etcd_snapshots = [{"name": text, "size": text} for text in sizes]
+    seed.etcd_snapshots += [{"name": "number", "size": 5}, {"name": "none"}]
+    await db_session.commit()
+    resp = await client.get(_SNAP_URL, headers=_hdr(token))
+    assert resp.status_code == 200, resp.text
+    got = {s["name"]: s["size"] for s in resp.json()["snapshots"]}
+    assert got == {**sizes, "number": 5, "none": None}
+
+
 async def test_restore_stamps_desired_snapshot(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:

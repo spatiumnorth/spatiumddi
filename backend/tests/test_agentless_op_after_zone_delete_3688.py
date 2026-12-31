@@ -11,6 +11,7 @@ outcome now re-sends the removal when the zone no longer exists.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -33,6 +34,8 @@ class _Provider:
     def __init__(self) -> None:
         self.zones: dict[str, list[str]] = {}
         self.zone_calls: list[tuple[str, str]] = []
+        #: Runs while a record change is on its way to the provider.
+        self.meanwhile: Callable[[], Awaitable[Any]] | None = None
 
     async def apply_zone_change(self, _server: Any, zone: Any, op: str) -> bool:
         self.zone_calls.append((zone.name, op))
@@ -42,6 +45,8 @@ class _Provider:
         return True
 
     async def apply_record_change(self, _server: Any, change: Any) -> None:
+        if self.meanwhile is not None:
+            await self.meanwhile()
         # A real provider rejects a record for a missing zone, but Windows /
         # cloud writes can create the zone implicitly; model the leak.
         self.zones.setdefault(change.zone_name, []).append(change.record.name)
@@ -100,19 +105,21 @@ async def test_a_dispatch_claimed_before_a_permanent_zone_delete_is_retracted(
     await db_session.commit()
     assert len(rows) == 1
 
-    # The permanent zone delete sweeps the claimed row and removes the zone.
-    resp = await client.delete(
-        f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}",
-        headers=headers,
-        params={"permanent": "true"},
-    )
-    assert resp.status_code == 204, resp.text
-    assert provider.zones == {}
-    assert (
-        await db_session.execute(select(DNSRecordOp).where(DNSRecordOp.id == op_id))
-    ).scalar_one_or_none() is None
+    async def meanwhile() -> None:
+        # The permanent zone delete sweeps the claimed row and removes the zone.
+        resp = await client.delete(
+            f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}",
+            headers=headers,
+            params={"permanent": "true"},
+        )
+        assert resp.status_code == 204, resp.text
+        assert provider.zones == {}
+        assert (
+            await db_session.execute(select(DNSRecordOp).where(DNSRecordOp.id == op_id))
+        ).scalar_one_or_none() is None
 
-    # Now the in-flight provider call goes out, after the removal.
+    provider.meanwhile = meanwhile
+    # The record write reaches the provider after the removal.
     out = await record_ops._dispatch_claimed(
         _test_engine, server, rows, batched=False, claimed_at=claimed_at
     )
@@ -172,11 +179,14 @@ async def test_a_zone_moved_to_another_group_is_not_deleted(
     target = DNSServerGroup(name=f"t3688-{uuid.uuid4().hex[:6]}")
     db_session.add(target)
     await db_session.flush()
-    await db_session.execute(
-        sa_update(DNSZone).where(DNSZone.id == zone.id).values(group_id=target.id)
-    )
-    await db_session.commit()
 
+    async def meanwhile() -> None:
+        await db_session.execute(
+            sa_update(DNSZone).where(DNSZone.id == zone.id).values(group_id=target.id)
+        )
+        await db_session.commit()
+
+    provider.meanwhile = meanwhile
     await record_ops._dispatch_claimed(
         _test_engine, server, rows, batched=False, claimed_at=claimed_at
     )
@@ -199,21 +209,24 @@ async def test_a_server_moved_away_keeps_its_new_groups_same_named_zone(
     new_group = DNSServerGroup(name=f"n3688-{uuid.uuid4().hex[:6]}")
     db_session.add(new_group)
     await db_session.flush()
-    db_session.add(
-        DNSZone(group_id=new_group.id, name=zone.name, zone_type="primary", kind="forward")
-    )
-    await db_session.execute(
-        sa_update(DNSServer)
-        .where(DNSServer.id == server.id)
-        .values(group_id=new_group.id)
-        # The dispatch holds the server as it was loaded at claim time.
-        .execution_options(synchronize_session=False)
-    )
-    await db_session.execute(
-        sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
-    )
-    await db_session.commit()
 
+    async def meanwhile() -> None:
+        db_session.add(
+            DNSZone(group_id=new_group.id, name=zone.name, zone_type="primary", kind="forward")
+        )
+        await db_session.execute(
+            sa_update(DNSServer)
+            .where(DNSServer.id == server.id)
+            .values(group_id=new_group.id)
+            # The dispatch holds the server as it was loaded at claim time.
+            .execution_options(synchronize_session=False)
+        )
+        await db_session.execute(
+            sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
+        )
+        await db_session.commit()
+
+    provider.meanwhile = meanwhile
     await record_ops._dispatch_claimed(
         _test_engine, server, rows, batched=False, claimed_at=claimed_at
     )
@@ -236,11 +249,14 @@ async def test_an_op_without_a_zone_id_never_triggers_a_delete(
     await db_session.commit()
     provider.zones[zone.name] = []
     claimed_at, rows = await _claim_then_sweep(db_session, op_id)
-    await db_session.execute(
-        sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
-    )
-    await db_session.commit()
 
+    async def meanwhile() -> None:
+        await db_session.execute(
+            sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
+        )
+        await db_session.commit()
+
+    provider.meanwhile = meanwhile
     await record_ops._dispatch_claimed(
         _test_engine, server, rows, batched=False, claimed_at=claimed_at
     )
@@ -258,15 +274,47 @@ async def test_a_zone_recreated_after_the_delete_is_not_deleted(
     _headers, server, zone, op_id = await _seed(db_session)
     provider.zones[zone.name] = []
     claimed_at, rows = await _claim_then_sweep(db_session, op_id)
-    await db_session.execute(
-        sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
-    )
-    db_session.add(
-        DNSZone(group_id=server.group_id, name=zone.name, zone_type="primary", kind="forward")
-    )
-    await db_session.commit()
 
+    async def meanwhile() -> None:
+        await db_session.execute(
+            sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
+        )
+        db_session.add(
+            DNSZone(group_id=server.group_id, name=zone.name, zone_type="primary", kind="forward")
+        )
+        await db_session.commit()
+
+    provider.meanwhile = meanwhile
     await record_ops._dispatch_claimed(
         _test_engine, server, rows, batched=False, claimed_at=claimed_at
     )
     assert provider.zone_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("found_there", [True, False])
+async def test_a_reverse_zone_that_was_only_found_there_is_not_deleted(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, found_there: bool
+) -> None:
+    """Taking an auto-created zone back leaves one the provider had already (#1771)."""
+    provider = _Provider()
+    monkeypatch.setattr(record_ops, "get_driver", lambda _name: provider)
+    _headers, server, zone, op_id = await _seed(db_session)
+    provider.zones[zone.name] = []
+    zone.is_auto_generated = True
+    zone.agentless_created_server_ids = [] if found_there else [str(server.id)]
+    await db_session.commit()
+    claimed_at, rows = await _claim_then_sweep(db_session, op_id)
+
+    async def meanwhile() -> None:
+        await db_session.execute(
+            sa_delete(DNSZone).where(DNSZone.id == zone.id).execution_options(include_deleted=True)
+        )
+        await db_session.commit()
+
+    provider.meanwhile = meanwhile
+    name = zone.name
+    await record_ops._dispatch_claimed(
+        _test_engine, server, rows, batched=False, claimed_at=claimed_at
+    )
+    assert (name in provider.zones) is found_there

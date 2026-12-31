@@ -39,16 +39,17 @@ import ipaddress
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
 
 from app.api.deps import DB, CurrentUser
 from app.api.token_path_scope import owner_may_know_address
 from app.api.v1._common import BulkDeleteResponse
 from app.api.v1.ownership._audit import write_audit
+from app.core.name_templates import name_template_error
 from app.core.permissions import require_permission, require_resource_permission
 from app.core.update_nulls import resolve_update_changes
 from app.models.ipam import IPSpace
@@ -1066,10 +1067,18 @@ class MulticastBulkAllocateItem(BaseModel):
     conflict: str | None = None  # ``in_use`` when the address already exists in-space
 
 
+def _bounded_name_template(value: str) -> str:
+    if error := name_template_error(value):
+        raise ValueError(f"name_template: {error}.")
+    return value
+
+
 class MulticastBulkAllocateRequest(BaseModel):
     space_id: uuid.UUID
     count: int = Field(..., ge=1, le=_BULK_MAX_GROUPS)
-    name_template: str = Field(..., min_length=1, max_length=128)
+    name_template: Annotated[str, AfterValidator(_bounded_name_template)] = Field(
+        ..., min_length=1, max_length=128
+    )
     start_address: str = Field(..., min_length=1, max_length=45)
     template_start: int = Field(default=1, ge=0)
     application: str = Field(default="", max_length=255)

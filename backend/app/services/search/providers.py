@@ -230,6 +230,7 @@ async def search_addresses(db: AsyncSession, s: QueryShape, limit: int) -> list[
     # Single-table match; the subnet/space breadcrumb is a second query.
     # See :func:`_subnet_context` for why joining it here is a 20x slowdown.
     stmt = select(IPAddress).where(IPAddress.subnet_id.in_(_live_subnet_ids()))
+    stmt = s.scope.restrict(stmt, "ip_address", IPAddress.subnet_id)
 
     if s.is_ip:
         stmt = stmt.where(text("CAST(ip_address.address AS inet) = CAST(:q AS inet)")).params(
@@ -313,6 +314,7 @@ async def search_addresses(db: AsyncSession, s: QueryShape, limit: int) -> list[
 
 async def search_subnets(db: AsyncSession, s: QueryShape, limit: int) -> list[SearchResult]:
     stmt = select(Subnet, IPSpace).join(IPSpace, Subnet.space_id == IPSpace.id)
+    stmt = s.scope.restrict(stmt, "subnet", Subnet.id)
 
     if s.is_cidr:
         stmt = stmt.where(
@@ -359,6 +361,7 @@ async def search_subnets(db: AsyncSession, s: QueryShape, limit: int) -> list[Se
 
 async def search_blocks(db: AsyncSession, s: QueryShape, limit: int) -> list[SearchResult]:
     stmt = select(IPBlock, IPSpace).join(IPSpace, IPBlock.space_id == IPSpace.id)
+    stmt = s.scope.restrict(stmt, "block", IPBlock.id)
 
     if s.is_cidr:
         stmt = stmt.where(
@@ -404,6 +407,7 @@ async def search_blocks(db: AsyncSession, s: QueryShape, limit: int) -> list[Sea
 
 async def search_spaces(db: AsyncSession, s: QueryShape, limit: int) -> list[SearchResult]:
     stmt = select(IPSpace).where(_text_clauses(s.raw, IPSpace.name, IPSpace.description))
+    stmt = s.scope.restrict(stmt, "space", IPSpace.id)
     rank = sql_rank(s.raw, IPSpace.name, IPSpace.description)
     rows = (await db.execute(_ranked(stmt, rank, limit, tiebreak=IPSpace.name))).all()
 
@@ -463,6 +467,7 @@ async def search_dns_zones(db: AsyncSession, s: QueryShape, limit: int) -> list[
         .join(DNSServerGroup, DNSZone.group_id == DNSServerGroup.id)
         .where(DNSZone.name.ilike(like_pattern(s.raw), escape="\\"))
     )
+    stmt = s.scope.restrict(stmt, "dns_zone", DNSZone.id)
     rank = sql_rank(s.raw, DNSZone.name)
     rows = (await db.execute(_ranked(stmt, rank, limit, tiebreak=DNSZone.name))).all()
 
@@ -493,6 +498,7 @@ async def search_dns_records(db: AsyncSession, s: QueryShape, limit: int) -> lis
         DNSRecord.zone_id.in_(_live_zone_ids()),
         _text_clauses(s.raw, DNSRecord.fqdn, DNSRecord.value),
     )
+    stmt = s.scope.restrict(stmt, "dns_record", DNSRecord.zone_id)
     rank = sql_rank(s.raw, DNSRecord.fqdn, DNSRecord.value)
     rows = (await db.execute(_ranked(stmt, rank, limit, tiebreak=DNSRecord.fqdn))).all()
     if not rows:
@@ -841,6 +847,7 @@ async def search_devices(db: AsyncSession, s: QueryShape, limit: int) -> list[Se
 async def search_sites(db: AsyncSession, s: QueryShape, limit: int) -> list[SearchResult]:
     cols = (Site.name, Site.code, Site.notes)
     stmt = select(Site).where(_text_clauses(s.raw, *cols))
+    stmt = s.scope.restrict(stmt, "site", Site.id)
     rank = sql_rank(s.raw, *cols)
     rows = (await db.execute(_ranked(stmt, rank, limit, tiebreak=Site.name))).all()
 
@@ -1006,8 +1013,8 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
 
     One provider rather than three because the ``custom_field_definition``
     lookup and the JSONB predicate shape are shared; the emitted rows still
-    carry their own ``type`` and are filtered by the engine against what the
-    caller asked for and may see.
+    carry their own ``type``. Only the types the caller asked for and may read
+    are queried, each narrowed to its readable rows.
     """
     out: list[SearchResult] = []
 
@@ -1022,7 +1029,7 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
         """
         return [model.custom_fields[name].astext for name in names]
 
-    block_fields = await _searchable_field_names(db, "ip_block")
+    block_fields = await _searchable_field_names(db, "ip_block") if s.scope.wants("block") else []
     if block_fields:
         stmt = (
             select(IPBlock, IPSpace)
@@ -1037,7 +1044,7 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
             )
         )
         stmt = _ranked(
-            stmt,
+            s.scope.restrict(stmt, "block", IPBlock.id),
             sql_rank(s.raw, *jsonb_cols(IPBlock, block_fields)),
             limit,
             tiebreak=IPBlock.network,
@@ -1062,7 +1069,7 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
                 )
             )
 
-    subnet_fields = await _searchable_field_names(db, "subnet")
+    subnet_fields = await _searchable_field_names(db, "subnet") if s.scope.wants("subnet") else []
     if subnet_fields:
         stmt = (
             select(Subnet, IPSpace)
@@ -1077,7 +1084,7 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
             )
         )
         stmt = _ranked(
-            stmt,
+            s.scope.restrict(stmt, "subnet", Subnet.id),
             sql_rank(s.raw, *jsonb_cols(Subnet, subnet_fields)),
             limit,
             tiebreak=Subnet.network,
@@ -1105,7 +1112,9 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
                 )
             )
 
-    addr_fields = await _searchable_field_names(db, "ip_address")
+    addr_fields = (
+        await _searchable_field_names(db, "ip_address") if s.scope.wants("ip_address") else []
+    )
     if addr_fields:
         stmt = select(IPAddress).where(
             IPAddress.subnet_id.in_(_live_subnet_ids()),
@@ -1117,7 +1126,7 @@ async def search_custom_fields(db: AsyncSession, s: QueryShape, limit: int) -> l
             ),
         )
         stmt = _ranked(
-            stmt,
+            s.scope.restrict(stmt, "ip_address", IPAddress.subnet_id),
             sql_rank(s.raw, *jsonb_cols(IPAddress, addr_fields)),
             limit,
             tiebreak=IPAddress.address,

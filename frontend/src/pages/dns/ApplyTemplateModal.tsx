@@ -11,6 +11,7 @@ import {
   type DNSZone,
   type ZoneTemplate,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { FormError } from "@/components/ui/form-error";
 import { Field } from "@/components/ui/field";
 import { NameTargetHint } from "./NameTargetHint";
@@ -58,7 +59,6 @@ export function ApplyTemplateModal({
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [params, setParams] = useState<Record<string, string>>({});
-  const [preview, setPreview] = useState<ApplyTemplatePreview | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [zoneWarning, setZoneWarning] = useState("");
 
@@ -69,12 +69,21 @@ export function ApplyTemplateModal({
   const selected: ZoneTemplate | null =
     templates.find((t) => t.id === selectedId) ?? null;
 
+  // #6913 — the preview lasts only while the template and its values stay as
+  // they were.
+  const settings = { template_id: selectedId ?? "", params };
+  const [previewed, beginPreview, dropPreview] = usePreviewResult<
+    typeof settings,
+    ApplyTemplatePreview
+  >(settings);
+  const preview = previewed?.value ?? null;
+
   function pick(t: ZoneTemplate) {
     setSelectedId(t.id);
     const seed: Record<string, string> = {};
     for (const p of t.parameters) if (p.default) seed[p.key] = p.default;
     setParams(seed);
-    setPreview(null);
+    dropPreview();
     setDone(null);
     setZoneWarning("");
     // A refusal of the last template's fields is not about these ones.
@@ -83,29 +92,27 @@ export function ApplyTemplateModal({
   }
 
   const previewMut = useMutation({
-    mutationFn: () =>
-      dnsApi.previewApplyTemplate(groupId, zone.id, {
-        template_id: selected!.id,
-        params,
-      }),
-    onSuccess: (p) => {
-      setPreview(p);
+    mutationFn: (req: PreviewRequest<typeof settings, ApplyTemplatePreview>) =>
+      dnsApi.previewApplyTemplate(groupId, zone.id, req.settings),
+    onSuccess: (p, req) => {
+      if (!req.accept(p)) return;
       setDone(null);
       setZoneWarning("");
     },
   });
 
   const applyMut = useMutation({
-    mutationFn: (skip: boolean) =>
-      dnsApi.applyTemplate(groupId, zone.id, {
-        template_id: selected!.id,
-        params,
+    mutationFn: (skip: boolean) => {
+      if (!previewed) throw new Error("Preview the template first");
+      return dnsApi.applyTemplate(groupId, zone.id, {
+        ...previewed.settings,
         skip_conflicts: skip,
-      }),
+      });
+    },
     onSuccess: (r) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
-      setPreview(null);
+      dropPreview();
       setZoneWarning(r.zone_warning ?? "");
       setDone(
         `Added ${r.created} record${r.created === 1 ? "" : "s"}` +
@@ -175,7 +182,6 @@ export function ApplyTemplateModal({
               {selected.parameters.map((p) => {
                 const set = (next: string) => {
                   setParams((prev) => ({ ...prev, [p.key]: next }));
-                  setPreview(null);
                 };
                 return (
                   <div key={p.key}>
@@ -195,7 +201,7 @@ export function ApplyTemplateModal({
                       <NameTargetHint
                         value={params[p.key] ?? ""}
                         zoneName={zone.name}
-                        onAddDot={set}
+                        onChange={set}
                       />
                     )}
                   </div>
@@ -266,7 +272,7 @@ export function ApplyTemplateModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => previewMut.mutate()}
+                  onClick={() => previewMut.mutate(beginPreview())}
                   disabled={previewMut.isPending}
                   className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs hover:bg-muted/50 disabled:opacity-50"
                 >

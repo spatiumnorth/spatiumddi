@@ -13,6 +13,7 @@ command-line cap and hard-failing an entire chunk (#426).
 from __future__ import annotations
 
 import base64
+import re
 import socket
 import unicodedata
 from typing import Any
@@ -208,6 +209,80 @@ def _warn_insecure_transport(host: str, transport: str, use_tls: bool, verify_tl
         )
 
 
+_PS_FQID = "FullyQualifiedErrorId"
+# The position header of an error record ("At line:4 char:13"; the words are
+# translated on a non-English Windows, the two numbers are not).
+_PS_POSITION_RE = re.compile(r":\d+\s*(?:\S+\s*)?:\s*\d+$")
+# One optional "(...)" inside the id. The second run of text sits inside that
+# group, so an unclosed id is scanned once and not once per split point.
+_PS_FQID_SUFFIX_RE = re.compile(rf" \({_PS_FQID} : [^()]*(?:\([^()]*\)[^()]*)?\)")
+
+
+def _compact_ps_records(text: str) -> str:
+    """Each PowerShell error record in ``text`` as its message followed by its
+    ``FullyQualifiedErrorId``."""
+    records: list[str] = []
+    message: list[str] = []
+    fqid: list[str] = []
+    in_info = False
+
+    def flush() -> None:
+        said = " ".join(message)
+        ident = "".join(fqid)
+        # A ``throw "text"`` record names its own message as the id.
+        if ident and "".join(ident.split()) not in "".join(said.split()):
+            said = f"{said} ({_PS_FQID} : {ident})"
+        if said:
+            records.append(said)
+        message.clear()
+        fqid.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if fqid:
+            # A long id wraps onto indented lines; anything else is the next record.
+            if line.startswith("   ") and stripped and not stripped.startswith("+"):
+                fqid.append(stripped)
+                continue
+            flush()
+            in_info = False
+        if not in_info and stripped.startswith("+"):
+            if message and _PS_POSITION_RE.search(message[-1]):
+                message.pop()
+            in_info = True
+        if not in_info:
+            if stripped:
+                message.append(stripped)
+        elif stripped.startswith(f"+ {_PS_FQID}"):
+            fqid.append(stripped.partition(":")[2].strip())
+    flush()
+    # Nothing but position lines: better the text as it came than none.
+    return "; ".join(records) or text
+
+
+def ps_error_text(text: str, limit: int | None = None) -> str:
+    """A PowerShell error fit to store or show (#6157).
+
+    The message comes first, then the ``FullyQualifiedErrorId`` that names the
+    cause (``WIN32 1722`` is "RPC server unavailable"). The position block and
+    ``CategoryInfo`` are dropped: they pushed the id past every length cap, and
+    the source line they quote can carry what the script was given. With
+    ``limit``, the message is what gets cut and the first id is kept. Text that
+    holds no error record is returned as it is, cut to ``limit``. NULs are
+    dropped: the text is the server's, and Postgres refuses one.
+    """
+    text = text.replace("\x00", "")
+    if "+ CategoryInfo" in text or f"+ {_PS_FQID}" in text:
+        text = _compact_ps_records(text)
+    if limit is None or len(text) <= limit:
+        return text
+    found = _PS_FQID_SUFFIX_RE.search(text)
+    if found is None or len(found.group()) >= limit - 1:
+        return text[:limit]
+    head = text[: min(found.start(), limit - len(found.group()) - 1)]
+    return f"{head.rstrip()}\u2026{found.group()}"
+
+
 def _run_non_interactive(session: Any, script: str) -> Any:
     """``winrm.Session.run_ps`` with ``-NonInteractive``.
 
@@ -304,10 +379,8 @@ def run_ps(
     stdout = (result.std_out or b"").decode("utf-8-sig", errors="replace")
     stderr = (result.std_err or b"").decode("utf-8", errors="replace")
     if result.status_code != 0:
-        raise RuntimeError(
-            f"winrm exit={result.status_code}: "
-            f"{stderr.strip() or stdout.strip() or '<no output>'}"
-        )
+        detail = stderr.strip() or stdout.strip() or "<no output>"
+        raise RuntimeError(ps_error_text(f"winrm exit={result.status_code}: {detail}"))
     return stdout
 
 

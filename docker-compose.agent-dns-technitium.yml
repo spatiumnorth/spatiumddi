@@ -18,6 +18,9 @@ name: spatiumddi-agent-dns-technitium
 #   # Use the frontend URL (e.g. http://host:8077) or your reverse proxy,
 #   # never :8000: the Compose API listens on 127.0.0.1 only.
 #   export DNS_AGENT_KEY=$(openssl rand -hex 32)
+#   # This agent's server name. Every DNS machine needs its own: a second
+#   # one under a name in use in its group is refused while the first runs.
+#   export DNS_HOSTNAME=dns-edge1
 #   # Register the key on the control plane first (Settings → Agent
 #   # Keys) so the agent can bootstrap. Create the matching
 #   # DNSServerGroup with driver="technitium" via the UI or REST API.
@@ -26,7 +29,7 @@ name: spatiumddi-agent-dns-technitium
 #
 # For multi-server Technitium groups, run this compose file on each
 # additional VM with DNS_HOSTNAME set to a unique server name and the
-# same AGENT_GROUP — the control plane wires them into the same
+# same DNS_AGENT_GROUP — the control plane wires them into the same
 # Technitium-driver group automatically.
 #
 # Mixing drivers in one group is rejected by the control plane. To run

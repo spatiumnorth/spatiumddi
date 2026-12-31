@@ -47,7 +47,32 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+import structlog
+
+from app.core.address_text import parse_address
 from app.models.settings import PlatformSettings
+
+logger = structlog.get_logger(__name__)
+
+
+def _usable_servers(raw: list[Any] | None) -> list[str]:
+    """The entries that may go on a ``DNS=`` line.
+
+    The settings API checks them on write; a row stored before it checked the
+    zone index, or restored from a backup, is checked again here and left out.
+    """
+    out: list[str] = []
+    for entry in raw or []:
+        text = str(entry).strip()
+        if not text:
+            continue
+        try:
+            parse_address(text, zone_ok=True)
+        except ValueError:
+            logger.error("resolver_server_dropped", server=repr(text[:80]))
+            continue
+        out.append(text)
+    return out
 
 
 def render_resolved_conf(settings: PlatformSettings) -> str:
@@ -64,8 +89,8 @@ def render_resolved_conf(settings: PlatformSettings) -> str:
     configured search domains so the global ``DNS=`` servers win over the
     per-link NetworkManager/DHCP resolvers.
     """
-    servers = [s.strip() for s in (settings.resolver_servers or []) if str(s).strip()]
-    fallback = [s.strip() for s in (settings.resolver_fallback_servers or []) if str(s).strip()]
+    servers = _usable_servers(settings.resolver_servers)
+    fallback = _usable_servers(settings.resolver_fallback_servers)
     search = [d.strip() for d in (settings.resolver_search_domains or []) if str(d).strip()]
     dnssec = (settings.resolver_dnssec or "allow-downgrade").strip()
     dot = (settings.resolver_dns_over_tls or "no").strip()
@@ -127,6 +152,10 @@ def resolver_bundle(settings: PlatformSettings) -> dict[str, Any]:
         enabled (empty string when automatic).
     """
     enabled = (settings.resolver_mode or "automatic").strip() == "override"
+    # With no usable server left, an override would route every query
+    # nowhere; stay on the per-link resolvers instead.
+    if settings.resolver_servers and not _usable_servers(settings.resolver_servers):
+        enabled = False
     body = render_resolved_conf(settings) if enabled else ""
     config_hash = hashlib.sha256(body.encode("utf-8")).hexdigest() if enabled else ""
     return {

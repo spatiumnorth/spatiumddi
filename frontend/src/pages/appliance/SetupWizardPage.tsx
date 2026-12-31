@@ -164,7 +164,7 @@ export function SetupWizardPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-md text-xs text-muted-foreground">
           Hitting <strong>Finish setup</strong> dismisses this wizard. Re-open
-          from the Appliance management hub at any time —{" "}
+          it at any time from the Appliance page, under Maintenance, or at{" "}
           <code className="rounded bg-muted px-1">/appliance/setup</code>.
         </p>
         <div className="flex gap-2">

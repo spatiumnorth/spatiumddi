@@ -110,10 +110,10 @@ describe(
     });
 
     it("announces a refused Delete", async () => {
-      vi.spyOn(window, "confirm").mockReturnValue(true);
       remove.mockImplementationOnce(refusal);
       open();
       fireEvent.click(await screen.findByTitle("Delete"));
+      fireEvent.click(screen.getByRole("button", { name: "Delete target" }));
       const alert = await screen.findByRole("alert", {}, { timeout: 10000 });
       expect(alert.textContent).toContain("backup target not found");
     });

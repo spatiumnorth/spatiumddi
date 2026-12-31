@@ -32,6 +32,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth.ldap import LDAPServiceError, authenticate_ldap
+from app.core.auth.name_fold import same_external_id
 from app.core.auth.radius import RADIUSServiceError, authenticate_radius
 from app.core.auth.tacacs import TACACSServiceError, authenticate_tacacs
 from app.core.mfa_enrol_proof import consume_proof, session_key
@@ -109,7 +110,9 @@ async def _verify_provider_password(
     except TimeoutError:
         logger.warning("mfa_enrol_provider_timeout", provider=provider.name)
         return ReauthOutcome.PROVIDER_UNAVAILABLE
-    if result is None or (result.external_id or "").strip() != user.external_id:
+    if result is None or not same_external_id(
+        provider.type, (result.external_id or "").strip(), user.external_id
+    ):
         return ReauthOutcome.BAD_CREDENTIAL
     return ReauthOutcome.OK
 

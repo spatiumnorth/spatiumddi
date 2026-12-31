@@ -17,6 +17,11 @@ import {
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
 import { countNoun } from "@/lib/count-noun";
+import {
+  NEEDS_SUPERADMIN,
+  permissionGate,
+  usePermissions,
+} from "@/hooks/usePermissions";
 
 /**
  * Support bundle (#875) — generate a scrubbed diagnostics archive for a
@@ -36,6 +41,9 @@ export function SupportBundleSection() {
     null,
   );
   const [error, setError] = useState("");
+  // #6803 — the server makes a bundle for a superadmin only.
+  const { isSuperadmin } = usePermissions();
+  const superadminGate = permissionGate(isSuperadmin, NEEDS_SUPERADMIN);
 
   const previewMut = useMutation({
     mutationFn: (wantScrubbed: boolean) =>
@@ -105,6 +113,7 @@ export function SupportBundleSection() {
             type="button"
             onClick={() => runPreview(true)}
             disabled={previewMut.isPending}
+            {...superadminGate}
             className="inline-flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             {previewMut.isPending && scrubbed ? (
@@ -118,6 +127,7 @@ export function SupportBundleSection() {
             type="button"
             onClick={() => setConfirmRaw(true)}
             disabled={previewMut.isPending}
+            {...superadminGate}
             className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 px-3 py-1.5 text-xs text-amber-700 hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-400"
           >
             <AlertTriangle className="h-3 w-3" />

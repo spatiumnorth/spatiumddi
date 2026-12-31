@@ -46,6 +46,7 @@ from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.models.dns import DNSServer, DNSServerGroup
 from app.services.appliance.ownership import current_dns_drivers, own_server_condition
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns.server_move import (
     ServerMoveError,
     lock_server_row,
@@ -267,6 +268,10 @@ async def move_appliance_dns_servers(
             old_drivers[adoptee.id] = adoptee.driver
             adoptee.driver = new_driver
             own_dns = [adoptee]
+    if own_dns:
+        # #6855 — the rows above need the strongest lock and so come first; the
+        # audit chain comes next, before the row of any other server.
+        await lock_audit_chain(db)
     if not own_dns and drivers and target_group.id != appliance.assigned_dns_group_id:
         outcome.registers_new_server = True
     if any(srv.group_id != target_group.id for srv in own_dns):

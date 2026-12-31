@@ -37,6 +37,7 @@ from app.drivers.dhcp import get_driver, is_agentless
 from app.models.dhcp import DHCPServer
 from app.models.settings import PlatformSettings
 from app.services.agents.daemon_state import forget_stale_ok
+from app.services.dhcp.server_removal import overdue_removals, start_removals
 from app.services.feature_modules import is_module_enabled
 from app.tasks._interval_gate import interval_skip
 from app.tasks.module_gate import module_gated
@@ -212,7 +213,15 @@ async def _enqueue_all() -> None:
             # do no work (and open no driver connections) when it is.
             if not await is_module_enabled(db, "core.dhcp"):
                 return
-            result = await db.execute(select(DHCPServer.id, DHCPServer.driver))
+            # #6977: a server marked for removal whose task was never started
+            # (the broker was away) or failed would stay "Removing…" for good.
+            overdue = await overdue_removals(db)
+            if overdue:
+                logger.warning("dhcp_server_removal_overdue", servers=[str(sid) for sid in overdue])
+                await start_removals(overdue)
+            result = await db.execute(
+                select(DHCPServer.id, DHCPServer.driver).where(DHCPServer.removing_at.is_(None))
+            )
             rows = [(str(row[0]), row[1]) for row in result.all()]
             # #4759 — agent-based servers are judged from the heartbeat they
             # already sent (no round trip), so they are evaluated on every
