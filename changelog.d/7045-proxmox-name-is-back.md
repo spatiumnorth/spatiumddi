@@ -7,4 +7,5 @@
   DNS answered that a running machine does not exist. The sync remembers now
   what it withdrew, and publishes it again when the same machine is back at the
   same address. It does not when the name was given to something else in the
-  meantime, or after 30 days. The audit log lists both.
+  meantime, when the machine has another name in IPAM by then, or after 30
+  days. The audit log lists both.

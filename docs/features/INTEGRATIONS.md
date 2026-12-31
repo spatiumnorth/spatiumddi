@@ -165,6 +165,7 @@ With **Include stopped** off, the addresses of a stopped machine leave IPAM at t
 When the machine is back at the same address, with the same name and MAC, the sync publishes the records again that it had withdrawn (#7045), and only those: a name that nobody had published stays out of DNS. It does not publish them again when
 
 - a record of that name was made in the meantime, or the address publishes into another zone by then,
+- IPAM has another name for the address than the one that was withdrawn, for example because the machine was renamed in Proxmox and DNS still had its old name,
 - another machine had the address in between, or
 - the machine was away for more than 30 days.
 
