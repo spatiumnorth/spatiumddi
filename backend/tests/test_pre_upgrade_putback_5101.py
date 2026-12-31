@@ -357,8 +357,11 @@ async def test_real_put_back_replays_in_one_transaction_under_the_lock(
         async def holders() -> int:
             rows = await _fetch(
                 dest_url,
+                # This database's only: pg_locks lists the whole server's, and
+                # another worker may be running a restore in its own database.
                 "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND granted "
-                "AND ((classid::bigint << 32) | objid::bigint) = $1",
+                "AND ((classid::bigint << 32) | objid::bigint) = $1 "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
                 restore._RESTORE_LOCK_KEY,
             )
             return len(rows)
