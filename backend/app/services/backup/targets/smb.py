@@ -23,12 +23,13 @@ Implementation notes:
 * The driver uses ``smbprotocol`` via its high-level
   ``smbclient`` shim. Both are sync; every method wraps the
   underlying calls in :func:`asyncio.to_thread`.
-* ``smbclient`` keeps a process-wide session cache keyed by
-  ``server``. Calls to ``register_session`` are idempotent —
-  re-registering with the same creds is a no-op. We log out
-  in a ``finally`` only when ``test_connection`` opened the
-  session, so live writes don't tear down a session a
-  concurrent operation might need.
+* ``smbclient`` keeps the connections it opened for the life of
+  the process, filed under server and port. A file call looks
+  there again: on port 445 when it names no port, and in the
+  first session of that server when it names no user, whoever
+  opened it. So each operation has a connection cache of its own
+  (:meth:`SmbDestination._connection`), and every file call names
+  port, user, password and encryption (#7130).
 * Listings reuse the same archive-name regex as the other
   drivers — a share with unrelated files stays clean.
 """
@@ -37,6 +38,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -150,30 +153,40 @@ class SmbDestination(BackupDestination):
             if not 1 <= port_n <= 65535:
                 raise DestinationConfigError("'port' must be 1..65535")
 
-    def _register(self, config: dict[str, Any]) -> str:
-        """Register a smbclient session for this server. Returns
-        the server hostname (smbclient's session key).
-        """
-        from smbclient import register_session  # noqa: PLC0415
+    @contextmanager
+    def _connection(self, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        """Sign in for one operation, and close everything after it.
 
-        server = config["server"]
+        Yields the arguments that each ``smbclient`` call of the operation
+        has to pass on. Without them the call reaches port 445, in a session
+        that anybody may have opened (#7130).
+        """
+        from smbclient import register_session, reset_connection_cache  # noqa: PLC0415
+
         username = config["username"]
         if config.get("domain"):
             username = f"{config['domain']}\\{username}"
-        kwargs: dict[str, Any] = {
+        session: dict[str, Any] = {
             "username": username,
             "password": config["password"],
+            "port": int(config.get("port") or 445),
+            "connection_cache": {},
         }
-        if config.get("port"):
-            kwargs["port"] = int(config["port"])
         encrypt = (config.get("encrypt") or "").strip().lower()
         if encrypt in {"true", "1", "yes"}:
-            kwargs["encrypt"] = True
+            session["encrypt"] = True
         try:
-            register_session(server, **kwargs)
-        except Exception as exc:  # noqa: BLE001
-            raise BackupDestinationError(f"SMB connect failed: {describe_exc(exc)}") from exc
-        return server
+            try:
+                register_session(config["server"], **session)
+            except Exception as exc:  # noqa: BLE001
+                raise BackupDestinationError(f"SMB connect failed: {describe_exc(exc)}") from exc
+            yield session
+        finally:
+            # Also after a sign-in that was refused: its connection is open.
+            # An error at the goodbye is logged by the library, not raised.
+            reset_connection_cache(
+                fail_on_error=False, connection_cache=session["connection_cache"]
+            )
 
     async def write(
         self,
@@ -188,31 +201,31 @@ class SmbDestination(BackupDestination):
         def _do() -> None:
             from smbclient import open_file, remove, rename  # noqa: PLC0415
 
-            self._register(config)
-            try:
-                with open_file(tmp, mode="wb") as fh:
-                    fh.write(archive_bytes)
+            with self._connection(config) as session:
                 try:
-                    remove(target)
-                except OSError:
-                    pass  # didn't exist
-                rename(tmp, target)
-            except Exception as exc:  # noqa: BLE001
-                # Best-effort cleanup of the staged file (#1570),
-                # mirroring the NFS driver: listing and retention only
-                # match ``*.zip``, so a leftover ``.tmp`` is invisible
-                # and is never pruned.
-                try:
-                    remove(tmp)
-                except FileNotFoundError:
-                    pass  # the failure predates the staged file
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    logger.warning(
-                        "smb_partial_cleanup_failed",
-                        path=tmp,
-                        error=str(cleanup_exc),
-                    )
-                raise BackupDestinationError(f"SMB write failed: {describe_exc(exc)}") from exc
+                    with open_file(tmp, mode="wb", **session) as fh:
+                        fh.write(archive_bytes)
+                    try:
+                        remove(target, **session)
+                    except OSError:
+                        pass  # didn't exist
+                    rename(tmp, target, **session)
+                except Exception as exc:  # noqa: BLE001
+                    # Best-effort cleanup of the staged file (#1570),
+                    # mirroring the NFS driver: listing and retention only
+                    # match ``*.zip``, so a leftover ``.tmp`` is invisible
+                    # and is never pruned.
+                    try:
+                        remove(tmp, **session)
+                    except FileNotFoundError:
+                        pass  # the failure predates the staged file
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        logger.warning(
+                            "smb_partial_cleanup_failed",
+                            path=tmp,
+                            error=str(cleanup_exc),
+                        )
+                    raise BackupDestinationError(f"SMB write failed: {describe_exc(exc)}") from exc
 
         await asyncio.to_thread(_do)
 
@@ -220,26 +233,30 @@ class SmbDestination(BackupDestination):
         root = _unc(config)
 
         def _do() -> list[ArchiveListing]:
-            from smbclient import scandir  # noqa: PLC0415
+            from smbclient import scandir, stat  # noqa: PLC0415
 
-            self._register(config)
             rows: list[ArchiveListing] = []
-            try:
-                for entry in scandir(root):
-                    if not entry.is_file() or not ARCHIVE_NAME_RE.match(entry.name):
-                        continue
-                    stat = entry.stat()
-                    rows.append(
-                        ArchiveListing(
-                            filename=entry.name,
-                            size_bytes=int(stat.st_size or 0),
-                            created_at=datetime.fromtimestamp(stat.st_mtime, UTC),
+            with self._connection(config) as session:
+                try:
+                    for entry in scandir(root, **session):
+                        if not ARCHIVE_NAME_RE.match(entry.name) or not entry.is_file():
+                            continue
+                        # Not ``entry.stat()``: smbprotocol 1.17 asks for that
+                        # on port 445 and without the user.
+                        about = stat(_unc(config, entry.name), **session)
+                        rows.append(
+                            ArchiveListing(
+                                filename=entry.name,
+                                size_bytes=int(about.st_size or 0),
+                                created_at=datetime.fromtimestamp(about.st_mtime, UTC),
+                            )
                         )
-                    )
-            except FileNotFoundError as exc:
-                raise BackupDestinationError(f"SMB path {root!r} not found") from exc
-            except Exception as exc:  # noqa: BLE001
-                raise BackupDestinationError(f"SMB scandir failed: {describe_exc(exc)}") from exc
+                except FileNotFoundError as exc:
+                    raise BackupDestinationError(f"SMB path {root!r} not found") from exc
+                except Exception as exc:  # noqa: BLE001
+                    raise BackupDestinationError(
+                        f"SMB scandir failed: {describe_exc(exc)}"
+                    ) from exc
             rows.sort(key=lambda r: r.created_at, reverse=True)
             return rows
 
@@ -253,20 +270,20 @@ class SmbDestination(BackupDestination):
         def _do() -> bytes:
             from smbclient import open_file  # noqa: PLC0415
 
-            self._register(config)
-            try:
-                with open_file(target, mode="rb") as fh:
-                    return read_capped(
-                        fh.read, filename=safe_filename(filename), max_bytes=max_bytes
-                    )
-            except ArchiveTooLargeError:
-                raise
-            except FileNotFoundError as exc:
-                raise BackupDestinationError(
-                    f"archive {safe_filename(filename)!r} not found at {target}"
-                ) from exc
-            except Exception as exc:  # noqa: BLE001
-                raise BackupDestinationError(f"SMB read failed: {describe_exc(exc)}") from exc
+            with self._connection(config) as session:
+                try:
+                    with open_file(target, mode="rb", **session) as fh:
+                        return read_capped(
+                            fh.read, filename=safe_filename(filename), max_bytes=max_bytes
+                        )
+                except ArchiveTooLargeError:
+                    raise
+                except FileNotFoundError as exc:
+                    raise BackupDestinationError(
+                        f"archive {safe_filename(filename)!r} not found at {target}"
+                    ) from exc
+                except Exception as exc:  # noqa: BLE001
+                    raise BackupDestinationError(f"SMB read failed: {describe_exc(exc)}") from exc
 
         return await asyncio.to_thread(_do)
 
@@ -276,13 +293,13 @@ class SmbDestination(BackupDestination):
         def _do() -> None:
             from smbclient import remove  # noqa: PLC0415
 
-            self._register(config)
-            try:
-                remove(target)
-            except FileNotFoundError:
-                return  # idempotent
-            except Exception as exc:  # noqa: BLE001
-                raise BackupDestinationError(f"SMB delete failed: {describe_exc(exc)}") from exc
+            with self._connection(config) as session:
+                try:
+                    remove(target, **session)
+                except FileNotFoundError:
+                    return  # idempotent
+                except Exception as exc:  # noqa: BLE001
+                    raise BackupDestinationError(f"SMB delete failed: {describe_exc(exc)}") from exc
 
         await asyncio.to_thread(_do)
 
@@ -295,36 +312,21 @@ class SmbDestination(BackupDestination):
         probe_target = _unc(config, probe_name)
 
         def _do() -> dict[str, Any]:
-            from smbclient import (  # noqa: PLC0415
-                delete_session,
-                open_file,
-                remove,
-                stat,
-            )
+            from smbclient import open_file, remove, stat  # noqa: PLC0415
 
             try:
-                self._register(config)
-            except BackupDestinationError as exc:
-                return {"ok": False, "error": str(exc)}
-            try:
-                with open_file(probe_target, mode="wb") as fh:
-                    fh.write(os.urandom(16))
-                head = stat(probe_target)
-                ok = (head.st_size or 0) == 16
-                remove(probe_target)
+                with self._connection(config) as session:
+                    with open_file(probe_target, mode="wb", **session) as fh:
+                        fh.write(os.urandom(16))
+                    head = stat(probe_target, **session)
+                    ok = (head.st_size or 0) == 16
+                    remove(probe_target, **session)
             except FileNotFoundError as exc:
                 return {"ok": False, "error": f"path missing: {exc}"}
             except OSError as exc:
                 return {"ok": False, "error": f"smb: {exc}"}
             except Exception as exc:  # noqa: BLE001
                 return {"ok": False, "error": str(exc)}
-            finally:
-                # Tear down the session test-connection opened so a
-                # fresh probe doesn't accumulate stale cached creds.
-                try:
-                    delete_session(config["server"])
-                except Exception:  # noqa: BLE001
-                    pass
             if not ok:
                 return {"ok": False, "error": "wrote probe but stat disagreed on size"}
             return {

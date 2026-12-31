@@ -356,6 +356,7 @@ def _smb(monkeypatch: pytest.MonkeyPatch, inner: Any) -> None:
     fake = types.ModuleType("smbclient")
     fake.register_session = lambda *_a, **_k: None  # type: ignore[attr-defined]
     fake.open_file = lambda *_a, **_k: _File()  # type: ignore[attr-defined]
+    fake.reset_connection_cache = lambda **_k: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "smbclient", fake)
 
 
