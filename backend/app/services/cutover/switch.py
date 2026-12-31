@@ -45,7 +45,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dhcp_group_channel, flush_collected_wakes
@@ -53,10 +53,11 @@ from app.drivers._winrm import ps_error_text
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
 from app.models.auth import User
 from app.models.cutover import CutoverEvent, CutoverItem, CutoverPlan
-from app.models.dhcp import DHCPScope, DHCPServer
+from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.dns import DNSZone
 from app.services.cutover.canonical import BLOCKER_POOL_CLASS_UNAVAILABLE, Blocker, blocking
 from app.services.dhcp.windows_writethrough import WindowsPushError
+from app.services.dhcp_import.options import normalise_mac
 
 logger = structlog.get_logger(__name__)
 
@@ -661,6 +662,78 @@ async def execute_rollback(
     raise ValueError(f"Unsupported cutover item kind {item.kind!r}")
 
 
+async def _clients_windows_does_not_know(
+    db: AsyncSession,
+    driver: WindowsDHCPReadOnlyDriver,
+    server: DHCPServer,
+    scope: DHCPScope,
+    source_ref: str,
+) -> tuple[list[dict[str, str]], bool]:
+    """``(clients, windows_was_read)`` for a way back (#7394).
+
+    The clients that hold a lease from SpatiumDDI on an address for which
+    Windows has neither a lease nor a reservation of theirs: Windows has that
+    address as free and may give it to a second device. Those are the devices
+    that came after the switch, and also earlier ones whose Windows lease has
+    run out since (the handover's reservations are on the SpatiumDDI scope
+    only). When Windows cannot be read, every holder is listed. Never raises
+    for the Windows side: it is serving again by now.
+    """
+    from app.services.cutover.parity import match_source_scope  # noqa: PLC0415
+
+    rows = (
+        await db.execute(
+            select(DHCPLease.ip_address, DHCPLease.mac_address, DHCPLease.hostname)
+            .where(
+                DHCPLease.scope_id == scope.id,
+                DHCPLease.state == "active",
+                DHCPLease.mac_address.is_not(None),
+                or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > datetime.now(UTC)),
+            )
+            .order_by(DHCPLease.ip_address)
+        )
+    ).all()
+    # Keyed, because both members of an HA pair report the same lease.
+    held = {
+        (str(ip), normalise_mac(str(mac)) or str(mac)): hostname or "" for ip, mac, hostname in rows
+    }
+    if not held:
+        return [], True
+
+    was_read = True
+    try:
+        known = await driver.get_scope_leases(server, source_ref)
+        source = match_source_scope(
+            await driver.get_scopes(server), subnet_cidr="", source_scope_id=source_ref
+        )
+        known = known + list((source or {}).get("statics") or [])
+    except Exception as exc:  # noqa: BLE001 — the list is then the whole of it
+        logger.warning("cutover_rollback_windows_leases_unread", error=str(exc))
+        known, was_read = [], False
+    on_windows = {
+        (str(k.get("ip_address")), normalise_mac(str(k.get("mac_address") or ""))) for k in known
+    }
+    return [
+        {"ip_address": ip, "mac_address": mac, "hostname": name}
+        for (ip, mac), name in held.items()
+        if (ip, mac) not in on_windows
+    ], was_read
+
+
+def _way_back_client_steps(source_ref: str) -> list[str]:
+    return [
+        "On each device listed, renew its address so that it asks the Windows server: "
+        "'ipconfig /release' then 'ipconfig /renew' on a Windows client, otherwise reconnect "
+        "it to the network.",
+        "Or let it keep its address: on the Windows server, check with 'Get-DhcpServerv4Lease "
+        f"-ScopeId {source_ref}' that no other device has it by now, then run "
+        f"'Add-DhcpServerv4Reservation -ScopeId {source_ref} -IPAddress <address> -ClientId "
+        "<MAC as aa-bb-cc-dd-ee-ff>'.",
+        "'Set-DhcpServerv4Setting -ConflictDetectionAttempts 1' makes the Windows server ping "
+        "an address before it offers it. It does not find a device that answers no ping.",
+    ]
+
+
 async def _rollback_dhcp(
     db: AsyncSession,
     *,
@@ -790,6 +863,20 @@ async def _rollback_dhcp(
         raise WindowsPushError(f"{said} {state}") from exc
 
     actions.append(f"Re-activated scope {ref} on {server_name}")
+    clients, windows_was_read = await _clients_windows_does_not_know(
+        db, driver, source_server, scope, ref
+    )
+    warnings: list[str] = []
+    if clients:
+        warnings.append(
+            f"{len(clients)} device(s) hold an address from SpatiumDDI for which "
+            f"{server_name} has no lease or reservation of theirs. It has those addresses as "
+            "free and may give one to a second device."
+            if windows_was_read
+            else f"The leases of {server_name} could not be read, so all {len(clients)} "
+            "device(s) holding a SpatiumDDI lease are listed. Windows may have their "
+            "addresses as free."
+        )
 
     now = datetime.now(UTC)
     item.stage = "rolled_back"
@@ -812,8 +899,14 @@ async def _rollback_dhcp(
             "Reservations created by the lease handover are still on the managed scope. They are "
             "stamped import_source=windows_cutover and are harmless while the scope is inactive; "
             "delete them only if you do not intend to retry the cutover.",
+            *(_way_back_client_steps(ref) if clients else []),
         ],
-        "recovery_estimate_seconds": 0,
+        # A device moves back when it asks again: half a lease for most, a whole
+        # one at the most.
+        "recovery_estimate_seconds": scope.lease_time,
+        # From the leases the agents have reported.
+        "clients_to_check": clients,
+        "warnings": warnings,
     }
     _record_event(
         db,
@@ -823,6 +916,7 @@ async def _rollback_dhcp(
         summary=(
             f"Rolled DHCP scope {ref} back: deactivated in SpatiumDDI, "
             f"re-activated on {server_name}"
+            + (f"; {len(clients)} device(s) to check" if clients else "")
         ),
         detail=result,
         current_user=current_user,

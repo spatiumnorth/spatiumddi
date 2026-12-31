@@ -1247,7 +1247,19 @@ moved removes the thing that is still serving.
 `POST …/items/{id}/rollback` reverses it. DHCP: deactivate the managed
 scope, re-activate the Windows one — the mirror image of the cutover
 ordering, with its own compensation. DNS: restore the TTL snapshot and
-return the revert instructions. Rollback deliberately does **not**
+return the revert instructions.
+
+A DHCP way back is not invisible to clients. A device that got its
+address after the switch is unknown to Windows, which has the address as
+free; so is, once its Windows lease has run out, a device that the lease
+handover reserved on the SpatiumDDI scope. The answer lists them in
+`clients_to_check` (also kept in the timeline): every active SpatiumDDI
+lease of the scope for which Windows has no lease or reservation with the
+same address and MAC, or all of them when Windows cannot be read. For
+each, renew its address on the device, or reserve it on Windows after
+checking that nobody else has it by now.
+
+Rollback deliberately does **not**
 re-evaluate blockers — it is the escape hatch, and gating it on
 readiness would mean the state that made the switch go wrong is also
 the state that stops you undoing it.
@@ -1256,7 +1268,8 @@ Both cutover and rollback return `recovery_estimate_seconds`, so the
 recovery-time expectation is a number rather than a hope: the zone's
 current TTL for DNS (which is exactly what the pre-flight exists to
 shrink — cutting over without it earns a warning saying a rollback will
-propagate at the zone's full TTL), and the scope's lease time for DHCP.
+propagate at the zone's full TTL), and the scope's lease time for DHCP,
+on the way back too.
 The generated runbook states the same figure in prose per item, derived
 from that item's real pre-flight TTL or lease time, and says so
 explicitly when it is falling back to an assumed default.

@@ -9563,6 +9563,12 @@ export interface CutoverSwitchResult {
   acknowledged_warnings?: CutoverBlocker[];
   records_restored?: number;
   ttl_lowered_at?: string | null;
+  // DHCP way back: holders of a SpatiumDDI lease Windows does not know of.
+  clients_to_check?: {
+    ip_address: string;
+    mac_address: string;
+    hostname: string;
+  }[];
   warnings?: string[];
 }
 

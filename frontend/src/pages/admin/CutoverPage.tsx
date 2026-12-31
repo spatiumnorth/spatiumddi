@@ -1819,7 +1819,7 @@ function SwitchControls({
         title={`Roll ${item.source_ref} back?`}
         message={
           item.kind === "dhcp_scope"
-            ? "Deactivates the managed scope, then re-activates the Windows scope. Reservations minted by the lease handover stay in place — they are harmless while the scope is inactive."
+            ? "Deactivates the managed scope, then re-activates the Windows scope. Windows does not know the addresses that SpatiumDDI has given out since the switch and has them as free: the answer names those devices and says what to do. Reservations minted by the lease handover stay in place — they are harmless while the scope is inactive."
             : "Restores the pre-flight TTL snapshot and returns the steps for reverting the delegation."
         }
         confirmLabel="Roll back"
@@ -1827,6 +1827,29 @@ function SwitchControls({
         onConfirm={() => rollbackMut.mutate()}
         onClose={() => setRollbackOpen(false)}
       />
+    </div>
+  );
+}
+
+function ClientsToCheck({
+  clients,
+}: {
+  clients: NonNullable<CutoverSwitchResult["clients_to_check"]>;
+}) {
+  if (clients.length === 0) return null;
+  return (
+    <div>
+      <div className="mt-1 font-medium text-foreground">
+        Devices to check ({clients.length})
+      </div>
+      <ul className="max-h-48 space-y-0.5 overflow-auto font-mono">
+        {clients.map((c) => (
+          <li key={`${c.ip_address} ${c.mac_address}`} className="break-all">
+            {c.ip_address} · {c.mac_address}
+            {c.hostname ? ` · ${c.hostname}` : ""}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -1847,6 +1870,7 @@ function SwitchResultPanel({ result }: { result: CutoverSwitchResult }) {
           ))}
         </ul>
       )}
+      <ClientsToCheck clients={result.clients_to_check ?? []} />
       {result.instructions.length > 0 && (
         <div>
           <div className="mt-1 font-medium text-foreground">
@@ -1863,7 +1887,10 @@ function SwitchResultPanel({ result }: { result: CutoverSwitchResult }) {
       )}
       {result.recovery_estimate_seconds != null && (
         <div className="text-muted-foreground">
-          Expected recovery once reversed: ~{result.recovery_estimate_seconds}s.
+          {result.stage === "rolled_back"
+            ? "Expected recovery: within "
+            : "Expected recovery once reversed: "}
+          ~{result.recovery_estimate_seconds}s.
         </div>
       )}
       <WarningList warnings={result.warnings ?? []} />

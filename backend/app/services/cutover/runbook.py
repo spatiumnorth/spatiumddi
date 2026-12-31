@@ -595,10 +595,24 @@ def _dhcp_section(
         f"**Recovery time: ~{_humanise(t1)} ({t1}s), up to {_humanise(lease_seconds)} "
         f"({lease_seconds}s)** — derived from {lease_provenance}. Clients first try to "
         "renew at T1, half the lease, and a client that renewed moments before the "
-        "rollback waits until then. Nothing breaks in the meantime: an already-issued "
-        "lease stays valid for its full duration regardless of which server issued it, "
-        "which is why the lease handover in pre-flight matters so much — the addresses "
-        "are identical on both sides, so a rollback is invisible to the client.",
+        "rollback waits until then.",
+        "",
+        "**A rollback is not invisible to clients.** A device that got its address from "
+        "SpatiumDDI after the switch is unknown to Windows, which has that address as free "
+        "and may give it to a second device before the first asks again. The reservations of "
+        "the lease handover are on the SpatiumDDI scope only, so the same holds for a device "
+        "from before the switch once its Windows lease has run out. The answer of **Roll "
+        "back** (also kept in the plan's timeline) names these devices. For each one, either "
+        "renew its address on the device, or reserve it on Windows after you have checked "
+        "that no other device has it by now:",
+        "",
+        "```powershell",
+        f"Get-DhcpServerv4Lease -ComputerName {ps_single_quote(ps_one_line(host))} "
+        f"-ScopeId {ps_single_quote(ps_one_line(scope))}",
+        f"Add-DhcpServerv4Reservation -ComputerName {ps_single_quote(ps_one_line(host))} "
+        f"-ScopeId {ps_single_quote(ps_one_line(scope))} "
+        "-IPAddress '<address>' -ClientId '<aa-bb-cc-dd-ee-ff>'",
+        "```",
         "",
     ]
     return out
