@@ -9,6 +9,8 @@
   that signs with BIND9, the default engine, was told nothing. The line now
   covers all three engines, gives the true number of zones (it stopped
   counting at 11), and says that a server that still has its keys needs
-  nothing. A selective restore that brings back no zones no longer shows
-  it. The restore dialog and the guides say the same, and the DNS guide has
-  the steps ("After a restore or on a new DNS server").
+  nothing. One name that is signed in two views or two groups counts as two
+  zones, each named with its group and view. A selective restore that brings
+  back no zones no longer shows the line. The restore dialog and the guides
+  say the same, and the DNS guide has the steps ("After a restore or on a new
+  DNS server").

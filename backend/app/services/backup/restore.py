@@ -48,6 +48,7 @@ Safety rails:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -1095,13 +1096,19 @@ async def _collect_post_restore_warnings(db_url: str) -> list[str]:
     pg_env, _dbname = _pg_env_from_url(db_url)
     full_env = _pg_subprocess_env(pg_env)  # allowlisted env, not the full api env (#1572)
     drivers = ", ".join(f"'{d}'" for d in sorted(PER_SERVER_SIGNING_DRIVERS))
-    # The count is of all of them; the names are the first ten.
+    # The count is of all of them, the rows are the first ten. One name in two
+    # views or two groups is two zones, each with a DNSSEC card of its own, so a
+    # name that comes twice says where. As JSON: a group's name may hold anything.
     sql = (
-        "SELECT count(*) OVER (), z.name FROM dns_zone z "
+        "SELECT json_build_array(count(*) OVER (), z.name, "
+        "CASE WHEN count(*) OVER (PARTITION BY z.name) > 1 "
+        "THEN concat_ws(', ', 'group ' || g.name, 'view ' || v.name) END) "
+        "FROM dns_zone z JOIN dns_server_group g ON g.id = z.group_id "
+        "LEFT JOIN dns_view v ON v.id = z.view_id "
         "WHERE z.dnssec_enabled AND z.deleted_at IS NULL "
         "AND EXISTS (SELECT 1 FROM dns_server s "
         f"WHERE s.group_id = z.group_id AND s.driver IN ({drivers})) "
-        "GROUP BY z.name ORDER BY z.name LIMIT 10;"
+        "ORDER BY z.name, g.name, v.name LIMIT 10;"
     )
     proc = await asyncio.create_subprocess_exec(
         "psql",
@@ -1121,18 +1128,14 @@ async def _collect_post_restore_warnings(db_url: str) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    rows = [
-        line.strip().split("|", 1)
-        for line in stdout.decode(errors="replace").splitlines()
-        if "|" in line
-    ]
+    rows = [json.loads(line) for line in stdout.decode(errors="replace").split("\n") if line]
     if not rows:
         return []
-    total = int(rows[0][0])
+    total = rows[0][0]
     more = f" (and {total - len(rows)} more)" if total > len(rows) else ""
     return [
         f"DNSSEC: {total} signed zone{'' if total == 1 else 's'} restored: "
-        + ", ".join(name for _total, name in rows)
+        + ", ".join(f"{name} ({where})" if where else name for _total, name, where in rows)
         + more
         + ". The private signing keys are not in a backup: each DNS server keeps its own on "
         "its own disk. A server that still has them signs as before. A new or emptied server "

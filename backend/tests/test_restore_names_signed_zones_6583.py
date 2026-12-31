@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSServer, DNSServerGroup, DNSZone
+from app.models.dns import DNSServer, DNSServerGroup, DNSView, DNSZone
 from app.services.backup import restore, sections
 from app.services.dns.dnssec_signers import PER_SERVER_SIGNING_DRIVERS
 from tests.test_backup_leaves_out_sections_6582 import (  # noqa: F401
@@ -46,6 +46,27 @@ async def _zones(db: AsyncSession, driver: str | None, *names: str, **over: obje
         )
     for name in names:
         db.add(DNSZone(**{"group_id": group.id, "name": name, "dnssec_enabled": True, **over}))
+    await db.commit()
+
+
+async def _signed(db: AsyncSession, group: str, *zones: tuple[str | None, str]) -> None:
+    """Signed zones, each a (view, name), in the BIND9 group ``group``."""
+    row = DNSServerGroup(name=group)
+    db.add(row)
+    await db.flush()
+    db.add(DNSServer(group_id=row.id, name=f"ns-{row.id}", driver="bind9", host="192.0.2.53"))
+    views = {view: DNSView(group_id=row.id, name=view) for view, _name in zones if view}
+    db.add_all(views.values())
+    await db.flush()
+    for view, name in zones:
+        db.add(
+            DNSZone(
+                group_id=row.id,
+                view_id=views[view].id if view else None,
+                name=name,
+                dnssec_enabled=True,
+            )
+        )
     await db.commit()
 
 
@@ -78,6 +99,52 @@ async def test_all_engines_share_one_warning_with_the_true_count(db_session: Asy
     assert "15 signed zones restored: z00.example., z01.example." in said
     assert "z14.example. (and 5 more)" in said
     assert "z20.example." not in said
+
+
+@_needs_psql
+async def test_one_name_in_two_places_is_two_zones_and_each_says_where_it_is(
+    db_session: AsyncSession,
+) -> None:
+    """Each has a DNSSEC card of its own to open, so each one counts, and a name
+    that comes twice says in which group and view its zones are."""
+    await _signed(db_session, "main", ("inside", "corp.example."), ("outside", "corp.example."))
+    await _signed(db_session, "branch", ("inside", "corp.example."), (None, "lab.example."))
+    await _signed(db_session, "lab", (None, "lab.example."), ("inside", "once.example."))
+
+    (said,) = await _warnings()
+
+    assert (
+        "6 signed zones restored: corp.example. (group branch, view inside), "
+        "corp.example. (group main, view inside), corp.example. (group main, view outside), "
+        "lab.example. (group branch), lab.example. (group lab), once.example."
+    ) in said
+
+
+@_needs_psql
+async def test_the_names_that_are_not_shown_are_counted_by_zone_too(
+    db_session: AsyncSession,
+) -> None:
+    names = [f"z{n}.example." for n in range(6)]
+    await _signed(db_session, "main", *((view, n) for n in names for view in ("inside", "outside")))
+
+    (said,) = await _warnings()
+
+    assert "12 signed zones restored: z0.example. (group main, view inside)" in said
+    assert "z4.example. (group main, view outside) (and 2 more)" in said
+
+
+@_needs_psql
+async def test_a_groups_name_may_hold_any_character(db_session: AsyncSession) -> None:
+    """The API takes any text as a group's or a view's name."""
+    await _signed(db_session, "a|b\n\u2028c", (None, "corp.example."))
+    await _signed(db_session, 'd "e"', ("x|y", "corp.example."))
+
+    (said,) = await _warnings()
+
+    assert (
+        "2 signed zones restored: corp.example. (group a|b\n\u2028c), "
+        'corp.example. (group d "e", view x|y)'
+    ) in said
 
 
 @_needs_psql
