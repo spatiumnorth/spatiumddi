@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import smbclient
 from smbclient import _pool
-from smbprotocol.exceptions import SMBAuthenticationError
+from smbprotocol.exceptions import SMBAuthenticationError, SMBException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,11 +55,18 @@ class _Connection:
         self.transport.connected = True
         self.server.open.append(self)
 
-    def disconnect(self, *_a: Any, **_kw: Any) -> None:
+    def disconnect(self, close: bool = True, timeout: int | None = None) -> None:
+        """As the library does it: with ``close`` it asks the server to end each
+        session first, and when that fails, the connection stays open."""
+        if close and self.transport.connected:
+            for session in self.session_table.values():
+                self.server.asked_to_end += 1
+                if session.guest:
+                    raise SMBException("Received unexpected status from the server")
         self.transport.connected = False
         self.server.open.remove(self)
-        if self.server.goodbye_fails:
-            raise ConnectionResetError("the server went away at the goodbye")
+        if self.server.closing_fails:
+            raise ConnectionResetError("the connection was gone already")
 
 
 class _Session:
@@ -73,14 +80,17 @@ class _Session:
     ) -> None:
         self.connection, self.username, self.password = connection, username, password
         self.encrypt_data, self.encryption_key = require_encryption, b"key"
-        self.signing_required = True
+        self.signing_required, self.guest = True, False
         self.tree_connect_table: dict[int, _Tree] = {}
 
     def connect(self) -> None:
-        self.connection.server.sign_ins += 1
-        if self.password is None or (
-            self.connection.server.users.get(self.username or "") != self.password
-        ):
+        server = self.connection.server
+        server.sign_ins += 1
+        if server.takes_guests and self.username not in server.users:
+            # The library files the session and then refuses to use it.
+            self.connection.session_table[id(self)], self.guest = self, True
+            raise SMBException("session was authenticated as a guest")
+        if self.password is None or server.users.get(self.username or "") != self.password:
             raise SMBAuthenticationError("Failed to authenticate with server: logon failure")
         self.connection.session_table[id(self)] = self
 
@@ -106,12 +116,21 @@ class _Server:
         self.sign_ins = 0
         #: (port, user, encrypted) of every file call.
         self.touched: list[tuple[int, str | None, bool]] = []
-        self.goodbye_fails = False
+        #: The file server that a DFS path leads to.
+        self.sends_on_to: list[str] = []
+        #: Samba's "map to guest = bad user": a user it does not know is a guest.
+        self.takes_guests = False
+        #: How often it was asked to end a session before the connection went.
+        self.asked_to_end = 0
+        self.closing_fails = False
         self.disk_full = False
         #: Runs in the middle of an upload.
         self.while_writing: Callable[[str | None], None] = lambda _user: None
 
     def _reach(self, path: str, kw: dict[str, Any], *, must_exist: bool = True) -> tuple[Any, str]:
+        for server in self.sends_on_to:  # a DFS path: the library signs in there too
+            _pool.get_smb_tree(path, **kw)
+            path = path.replace("files.test", server)
         tree, name = _pool.get_smb_tree(path, **kw)
         session = tree.session
         assert session.connection in self.open, "a file call on a connection that was closed"
@@ -315,6 +334,15 @@ async def test_nothing_stays_open(server: _Server, operation: str) -> None:
 
 
 @every_operation
+async def test_nothing_stays_open_at_the_server_that_a_dfs_path_leads_to(
+    server: _Server, operation: str
+) -> None:
+    server.sends_on_to = ["far.test"]
+    assert await _do(operation, FIRST) == "ok"
+    assert (server.open, server.sign_ins) == ([], 2)
+
+
+@every_operation
 async def test_nothing_stays_open_after_a_refused_sign_in(server: _Server, operation: str) -> None:
     said = await _do(operation, {**FIRST, "password": "wrong"})
     assert said.startswith("SMB connect failed: ")
@@ -331,8 +359,27 @@ async def test_nothing_stays_open_after_a_failed_operation(server: _Server) -> N
 
 
 @every_operation
+async def test_nothing_stays_open_after_an_unknown_user_was_taken_as_a_guest(
+    server: _Server, operation: str
+) -> None:
+    """Such a server refuses the library's goodbye, and the connection stayed open."""
+    server.takes_guests = True
+    said = await _do(operation, {**FIRST, "username": "frist"})
+    assert said.startswith("SMB connect failed: ") and "as a guest" in said
+    assert (server.open, _pool._SMB_CONNECTIONS) == ([], {})
+
+
+@every_operation
+async def test_the_server_is_asked_nothing_at_the_end(server: _Server, operation: str) -> None:
+    """The library waits about 20 minutes for that answer. By then the work is
+    done, so a server that falls silent held a finished backup back."""
+    assert await _do(operation, FIRST) == "ok"
+    assert (server.asked_to_end, server.open) == (0, [])
+
+
+@every_operation
 async def test_a_goodbye_that_fails_changes_no_answer(server: _Server, operation: str) -> None:
-    server.goodbye_fails = True
+    server.closing_fails = True
     assert await _do(operation, FIRST) == "ok"
     said = await _do(operation, {**FIRST, "password": "wrong"})
     assert said.startswith("SMB connect failed: ") and "logon failure" in said

@@ -39,7 +39,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -161,7 +161,7 @@ class SmbDestination(BackupDestination):
         has to pass on. Without them the call reaches port 445, in a session
         that anybody may have opened (#7130).
         """
-        from smbclient import register_session, reset_connection_cache  # noqa: PLC0415
+        from smbclient import register_session  # noqa: PLC0415
 
         username = config["username"]
         if config.get("domain"):
@@ -183,10 +183,13 @@ class SmbDestination(BackupDestination):
             yield session
         finally:
             # Also after a sign-in that was refused: its connection is open.
-            # An error at the goodbye is logged by the library, not raised.
-            reset_connection_cache(
-                fail_on_error=False, connection_cache=session["connection_cache"]
-            )
+            # The library's goodbye (``close=True``) is left out. A server may
+            # refuse it, as it does for a guest, and then the connection stays
+            # open; or never answer it, and then the library waits for about 20
+            # minutes. The server ends the session with the connection.
+            for connection in session["connection_cache"].values():
+                with suppress(OSError):  # it is gone already
+                    connection.disconnect(close=False)
 
     async def write(
         self,

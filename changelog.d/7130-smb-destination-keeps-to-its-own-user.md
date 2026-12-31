@@ -10,6 +10,8 @@
   its connection afterwards. A path that a DFS server sends on to another
   file server works too. After the update, press Test connection on each
   SMB destination: one with a wrong password, which worked through another
-  one's session until now, fails from now on. An archive that was written
-  as another user stays that user's file. Where only its owner may delete
-  a file, the retention cannot remove it: delete it there yourself.
+  one's session until now, fails from now on, and so does one with Force
+  SMB3 encryption at a server that has none, which was used without
+  encryption. An archive that was written as another user stays that
+  user's file. Where only its owner may delete a file, the retention
+  cannot remove it: delete it there yourself.
