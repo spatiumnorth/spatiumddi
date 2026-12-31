@@ -630,7 +630,12 @@ reservation requires `write` / `delete` on `dhcp_static` (the built-in DHCP Edit
 The same sync runs on **Edit**, on **bulk-edit**, and in the **address
 importer**: flipping a row into `static_dhcp` creates its reservation,
 changing its MAC / hostname updates the reservation in place, and flipping
-it away (or clearing the reservation state) removes the reservation. A save
+it away (or clearing the reservation state) removes the reservation, with its
+options, client ID and description; it does not go to the Trash. The console
+says so before it saves (the status badge asks, Edit and Bulk edit show a
+notice, the import preview marks the row), and the answer of the save names each
+reservation that went (`dhcp_static_warning`, bulk edit's `warnings`, the
+import's `dhcp_warnings`). A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
 **A status change that gets no reservation says so (#6492).** Setting

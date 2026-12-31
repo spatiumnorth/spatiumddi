@@ -1561,6 +1561,27 @@ async def preview_address_import(
             )
         }
 
+    async def _dhcp_removal_flag(
+        canonical: str, fields: dict[str, Any], existing_ip: IPAddress
+    ) -> dict[str, Any]:
+        """#7396 — say on the row that the commit deletes its reservation."""
+        new_status = fields.get("status")
+        if not new_status or new_status in ("static_dhcp", existing_ip.status):
+            return {}
+        if current_user is not None:
+            from app.core.permissions import user_has_permission  # noqa: PLC0415
+
+            if not user_has_permission(current_user, "delete", "dhcp_static"):
+                return {}
+        if await _linked_static_for_row(db, existing_ip, include_deleted=True) is None:
+            return {}
+        return {
+            "dhcp_static_removes": (
+                f"Deletes the DHCP reservation of {canonical}: the file sets the "
+                f"status to '{new_status}'."
+            )
+        }
+
     def _dns_flag(fields: dict[str, Any], existing_ip: IPAddress | None) -> dict[str, Any]:
         """#6621 — say on the row that the commit writes it without DNS."""
         status = fields.get("status") or (existing_ip.status if existing_ip else None)
@@ -1680,6 +1701,7 @@ async def preview_address_import(
                 )
                 continue
             diff_details.update(await _dhcp_flag(canonical, fields, existing_ip))
+            diff_details.update(await _dhcp_removal_flag(canonical, fields, existing_ip))
             diff_details.update(_dns_flag(fields, existing_ip))
         if strategy == "overwrite":
             preview.updates.append(
