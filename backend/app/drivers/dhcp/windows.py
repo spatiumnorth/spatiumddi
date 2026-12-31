@@ -1158,6 +1158,12 @@ Set-DhcpServerv4Scope -ScopeId {_ps_literal(scope_id)} -State {_ps_literal(state
             skip.insert(0, "Name")
         set_name = "" if "Name" in skip else " -Name $name"
         set_desc = "" if "Description" in skip else " -Description $desc"
+        # With neither, Set- fails: it asks for at least one of them.
+        update = (
+            f"Set-DhcpServerv4Reservation -IPAddress $ip{set_name}{set_desc}"
+            if set_name or set_desc
+            else "# nothing to change"
+        )
         # A reservation moved by remove-then-add keeps the text it had.
         keep = "".join(
             f"\n    if ($existing) {{ {var} = [string]$existing.{field} }}"
@@ -1181,7 +1187,7 @@ $existing = Get-DhcpServerv4Reservation -ScopeId $scopeId -ErrorAction SilentlyC
 # Set- finds the reservation by -IPAddress and takes no -ScopeId (#6183). One
 # held at another address is moved, which Set- cannot do.
 if ($existing -and [string]$existing.IPAddress -eq $ip) {{
-    Set-DhcpServerv4Reservation -IPAddress $ip{set_name}{set_desc}
+    {update}
 }} else {{{keep}
     if ($existing) {{ Remove-DhcpServerv4Reservation -IPAddress $existing.IPAddress }}
     Add-DhcpServerv4Reservation -ScopeId $scopeId -IPAddress $ip `
@@ -2341,7 +2347,7 @@ if ($op.skip) {
     }
 }
 if ($existing -and [string]$existing.IPAddress -eq $op.ip) {
-    Set-DhcpServerv4Reservation -IPAddress $op.ip @set -ErrorAction Stop
+    if ($set.Count) { Set-DhcpServerv4Reservation -IPAddress $op.ip @set -ErrorAction Stop }
 } else {
     if ($existing) {
         Remove-DhcpServerv4Reservation -IPAddress $existing.IPAddress -ErrorAction Stop
