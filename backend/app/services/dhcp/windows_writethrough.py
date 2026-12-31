@@ -640,6 +640,14 @@ async def _scope_pools(
     return [p for p in res.scalars().all() if p.id not in (exclude_pool_ids or set())]
 
 
+def _host_range(net: ipaddress._BaseNetwork) -> tuple[str, str]:
+    """First and last of ``net.hosts()``, without listing them (#7441): a /8 has
+    16.7 million."""
+    if net.prefixlen >= net.max_prefixlen - 1:
+        return str(net[0]), str(net[-1])
+    return str(net[1]), str(net[-2] if net.max_prefixlen == 32 else net[-1])
+
+
 def _scope_range(pools: Sequence[DHCPPool], net: ipaddress._BaseNetwork) -> tuple[str, str, bool]:
     """The Windows scope's Start/End range, and whether all of it is excluded.
 
@@ -657,10 +665,7 @@ def _scope_range(pools: Sequence[DHCPPool], net: ipaddress._BaseNetwork) -> tupl
             "Collapse the overlapping dynamic pools or use exclusion "
             "ranges (pool_type='excluded') to carve out sub-ranges."
         )
-    hosts = list(net.hosts())
-    if not hosts:
-        raise WindowsPushError(f"Subnet {net} has no usable host range")
-    return str(hosts[0]), str(hosts[-1]), True
+    return *_host_range(net), True
 
 
 def _split_exclusions(
@@ -773,8 +778,8 @@ async def push_scope_upsert(
     net = await _scope_cidr(db, scope)
     pools = await _scope_pools(db, scope, exclude_pool_ids)
     start, end, serves_none = _scope_range(pools, net)
-    hosts = list(net.hosts())
-    block = f"{hosts[0]} {hosts[-1]}"
+    whole = _host_range(net)
+    block = " ".join(whole)
     keep, outside = ([], []) if serves_none else _split_exclusions(pools, start, end)
     plan = await _plan_scope_upsert(
         scope,
@@ -783,7 +788,7 @@ async def push_scope_upsert(
         new_range=(start, end),
         placement=placement,
         widens=not serves_none,
-        drop_exclusions=[(str(hosts[0]), str(hosts[-1])), *drop_exclusions],
+        drop_exclusions=[whole, *drop_exclusions],
     )
     create = {server.id: missing for server, missing in plan.targets}
     scope_id = str(net.network_address)

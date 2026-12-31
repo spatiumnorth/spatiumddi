@@ -163,6 +163,29 @@ async def _add_pool(client: AsyncClient, token: str, scope: Any, start: str, end
 # ── #7385 ──
 
 
+@pytest.mark.parametrize(
+    "cidr", ["10.0.0.0/24", "10.0.0.4/30", "10.0.0.4/31", "10.0.0.4/32", "2001:db8::/120"]
+)
+def test_the_host_range_is_that_of_hosts(cidr: str) -> None:
+    net = ipaddress.ip_network(cidr)
+    hosts = list(net.hosts())
+    assert wt._host_range(net) == (str(hosts[0]), str(hosts[-1]))
+
+
+@pytest.mark.asyncio
+async def test_a_save_does_not_list_the_addresses_of_the_subnet(
+    db_session, win, monkeypatch
+) -> None:
+    """A /8 has 16.7 million of them, which ended the API for lack of memory (#7441)."""
+
+    def _listed(self: ipaddress.IPv4Network) -> Any:
+        raise AssertionError("the subnet was listed")
+
+    scope = await _scope(db_session)
+    monkeypatch.setattr(ipaddress.IPv4Network, "hosts", _listed)
+    await wt.push_scope_upsert(db_session, scope)
+
+
 @pytest.mark.asyncio
 async def test_a_scope_without_a_pool_hands_out_nothing(db_session, win) -> None:
     scope = await _scope(db_session)
