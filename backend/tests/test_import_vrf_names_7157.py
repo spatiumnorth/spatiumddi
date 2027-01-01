@@ -28,6 +28,7 @@ from app.models.vrf import VRF
 from app.services.ai.operations import get_operation
 from app.services.netbox_import import commit as importer
 from app.services.netbox_import.canonical import (
+    ConflictAction,
     ImportedAddress,
     ImportedCustomer,
     ImportedSpace,
@@ -72,10 +73,16 @@ async def _preview(db: AsyncSession, **kw: Any) -> ImportPreview:
 
 
 async def _commit(
-    db: AsyncSession, admin: User, plan: ImportPreview, space_strategy: str = "per_vrf", **kw: Any
+    db: AsyncSession,
+    admin: User,
+    plan: ImportPreview,
+    space_strategy: str = "per_vrf",
+    action: ConflictAction = "skip",
+    **kw: Any,
 ) -> CommitResult:
+    actions = {c.key: action for c in plan.conflicts}
     done = await commit_import(
-        db, preview=plan, conflict_actions={}, space_strategy=space_strategy, actor=admin, **kw
+        db, preview=plan, conflict_actions=actions, space_strategy=space_strategy, actor=admin, **kw
     )
     assert done.total_failed == 0, [(e.kind, e.key, e.error) for e in done.entities if e.error]
     return done
@@ -975,6 +982,33 @@ async def test_the_second_does_not_move_in_when_the_first_is_gone(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["skip", "overwrite"])
+@pytest.mark.parametrize("rds", [(ACME, UMBRELLA), (None, None)])
+@pytest.mark.parametrize("names", [("MGMT", "ACME"), ("ACME", "MGMT")])
+async def test_a_vrf_renamed_in_netbox_leaves_the_others_ip_space_alone(
+    db_session: AsyncSession,
+    admin: User,
+    nb: NetBoxServer,
+    names: tuple[str, str],
+    rds: tuple[str | None, str | None],
+    action: ConflictAction,
+) -> None:
+    """The older one gives the name up, or takes it. Only its own networks come again."""
+    first, _ = _two_customers(nb, rds=rds)
+    first["name"] = names[0]
+    await _import(db_session, admin)
+    before = await _hosts(db_session)
+    assert sorted(before.values()) == [ACME_HOSTS, UMBRELLA_HOSTS]
+
+    first["name"] = names[1]
+    for _ in range(2):
+        await _commit(db_session, admin, await _preview(db_session), action=action)
+        after = await _hosts(db_session)
+        assert {space: after.pop(space) for space in before} == before
+        assert list(after.values()) == [ACME_HOSTS]
+
+
+@pytest.mark.asyncio
 async def test_a_rerun_after_an_import_that_joined_them(
     db_session: AsyncSession, admin: User, nb: NetBoxServer
 ) -> None:
@@ -1425,6 +1459,114 @@ async def test_phpipam_keeps_two_vrfs_of_one_name_apart(
     assert [s.name for s in again.spaces] == [s.name for s in plan.spaces]
     if rds[1]:
         assert (await _commit(db_session, admin, again, "per_section")).total_created == 0
+
+
+class _WithOffices(_Phpipam):
+    """Each section has a network in no VRF too, so each of its VRFs has its own IP space."""
+
+    gone: tuple[int, ...] = ()  # the VRFs that are not there, nor are their networks
+
+    async def get_list(self, path: str) -> list[dict[str, Any]]:
+        rows = await super().get_list(path)
+        for section, row in ((1, "12"), (2, "21")):
+            if path == f"/sections/{section}/subnets/":
+                rows.append({"id": row, "subnet": "10.232.0.0", "mask": "24", "vrfId": "0"})
+            if path == f"/subnets/{row}/addresses/":
+                rows = [{"id": row, "ip": "10.232.0.30", "hostname": f"office{section}"}]
+        return [r for r in rows if int(r.get("vrfId", "0")) not in self.gone]
+
+
+def _phpipam_has(
+    mp: pytest.MonkeyPatch, *names: str, rds: tuple[str, str], gone: tuple[int, ...] = ()
+) -> None:
+    mp.setattr(ipam_preview, "PhpipamClient", _WithOffices)
+    mp.setattr(_WithOffices, "names", names)
+    mp.setattr(_WithOffices, "rds", rds)
+    mp.setattr(_WithOffices, "gone", gone)
+
+
+_BOTH, _ACME, _UMBRELLA = (), (2,), (1,)  # who is there, as the one that is gone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["skip", "overwrite"])
+@pytest.mark.parametrize("rds", [(ACME, UMBRELLA), ("", "")])
+@pytest.mark.parametrize(
+    ("names", "there", "then", "there_then", "new"),
+    [
+        (("MGMT", "MGMT"), _BOTH, ("MGMT", "MGMT"), _UMBRELLA, []),
+        (("MGMT", "MGMT"), _BOTH, ("ACME", "MGMT"), _BOTH, ["acme"]),
+        (("ACME", "MGMT"), _BOTH, ("MGMT", "MGMT"), _BOTH, ["acme"]),
+        (("MGMT", "MGMT"), _ACME, ("MGMT", "MGMT"), _UMBRELLA, ["umbrella", "umbrella"]),
+    ],
+    ids=["deleted", "renamed", "renamed to the same", "replaced"],
+)
+async def test_phpipam_a_vrf_does_not_move_into_the_ip_space_of_its_namesake(
+    db_session: AsyncSession,
+    admin: User,
+    monkeypatch: pytest.MonkeyPatch,
+    names: tuple[str, str],
+    there: tuple[int, ...],
+    then: tuple[str, str],
+    there_then: tuple[int, ...],
+    new: list[str],
+    rds: tuple[str, str],
+    action: ConflictAction,
+) -> None:
+    """The name alone is free in phpIPAM then. What is here stays as it is."""
+    _phpipam_has(monkeypatch, *names, rds=rds, gone=there)
+    await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+    before = await _hosts(db_session)
+    second = "MGMT" if names[0] != names[1] else f"MGMT ({rds[1] or 'phpIPAM id 2'})"
+    assert before == {
+        "Customers": ["office1"],
+        "Umbrella only": ["office2"],
+        f"Customers / {names[0]}": ["acme10", "acme11"],
+    } | (
+        {}
+        if there == _ACME
+        else {
+            f"Customers / {second}": ["umbrella10", "umbrella12"],
+            f"Umbrella only / {second}": ["umbrella20"],
+        }
+    )
+
+    _phpipam_has(monkeypatch, *then, rds=rds, gone=there_then)
+    for _ in range(2):
+        again = await _phpipam_preview(db_session)
+        done = await _commit(db_session, admin, again, "per_section", action)
+        after = await _hosts(db_session)
+        assert {space: after.pop(space, None) for space in before} == before
+        # Each in an IP space of its own, that is linked to its own VRF.
+        assert sorted(hosts[0][:-2] for hosts in after.values()) == new
+        links = await _links(db_session)
+        assert len({links[space] for space in after}) == len(set(new))
+    assert done.total_created == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["RD corrected", "linked to another VRF by hand"])
+async def test_phpipam_an_ip_space_that_can_be_the_vrfs_own_is_kept(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch, what: str
+) -> None:
+    """Nothing says that its networks are another VRF's, so they do not come again."""
+    _phpipam_has(monkeypatch, "cust-a", "cust-b", rds=(ACME, ""))
+    await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+    before = await _hosts(db_session)
+
+    if what == "RD corrected":
+        _phpipam_has(monkeypatch, "cust-a", "cust-b", rds=("65010:11", ""))
+    else:
+        core = VRF(name="Core")
+        db_session.add(core)
+        await db_session.flush()
+        link = update(IPSpace).where(IPSpace.vrf_id.is_not(None))
+        await db_session.execute(link.values(vrf_id=core.id))
+        await db_session.commit()
+
+    again = await _phpipam_preview(db_session)
+    await _commit(db_session, admin, again, "per_section")
+    assert await _hosts(db_session) == before
 
 
 @pytest.mark.asyncio

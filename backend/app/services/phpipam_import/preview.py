@@ -196,22 +196,30 @@ async def preview_phpipam_import(
 
         # ── Spaces (decided before addresses, which carry their subnet's) ──
         # By the names phpIPAM has, made unique among themselves: a VRF that was
-        # renamed here must not rename its spaces on the next run.
+        # renamed here must not rename its spaces on the next run. Where that is
+        # another VRF's space here, by its link, it is not this one's.
         vrfs = [iv for v in raw_vrfs if (iv := map_vrf(v)) is not None]
         vrf_names = {to_int(v.get("vrfId")): "" for v in raw_vrfs}
         vrf_names |= {n.vrf.netbox_id: n.name for n in VRFNames(vrfs, source="phpipam").all}
+        names = await VRFNames.here(db, vrfs, source="phpipam")
         section_name = _section_names(sections)
         sec_vrfs: dict[int, set[int]] = {}
         for sec_id, row, _net in usable:
             sec_vrfs.setdefault(sec_id, set()).add(to_int(row.get("vrfId")) or 0)
+        split = {
+            sec_id: names.spaces_in(
+                section_name[sec_id], {v: vrf_names[v] for v in ids if vrf_names.get(v)}
+            )
+            for sec_id, ids in sec_vrfs.items()
+            if len(ids) > 1
+        }
 
         def space_for(sec_id: int, vrf_id: int) -> str:
             """The space name for a subnet of a section."""
             base = section_name[sec_id]
-            if len(sec_vrfs.get(sec_id, set())) <= 1 or not vrf_id:
+            if sec_id not in split or not vrf_id:
                 return base
-            vname = vrf_names.get(vrf_id)
-            return f"{base} / {vname}" if vname else f"{base} / VRF {vrf_id}"
+            return split[sec_id].get(vrf_id, f"{base} / VRF {vrf_id}")
 
         def space_name_of(sec_id: int, row: dict[str, Any]) -> str | None:
             if not use_sections:
@@ -267,7 +275,6 @@ async def preview_phpipam_import(
     for v in raw_vrfs:
         if not vrf_names[to_int(v.get("vrfId"))]:
             warnings.append(f"phpIPAM VRF id={v.get('vrfId')} has no name; skipped.")
-    names = await VRFNames.here(db, vrfs, source="phpipam")
     warnings[:0] = names.notes()
     vrfs = [replace(n.vrf, name=n.name) for n in names.all]
     vrf_here = {n.vrf.netbox_id: n.name for n in names.all}

@@ -830,7 +830,10 @@ owner and a MAC that is not a MAC are kept in `custom_fields`
   stay in `<section>`, the others go to `<section> / <vrf>`, which links
   that VRF. Overlapping CIDRs in different VRFs therefore stay apart.
   Two VRFs of one name are told apart as in the NetBox importer:
-  `<section> / MGMT` and `<section> / MGMT (65010:2)`.
+  `<section> / MGMT` and `<section> / MGMT (65010:2)`. At the next import
+  each keeps its IP space, also when the other one was deleted or renamed
+  in phpIPAM. A VRF without an RD that has another id than last time is
+  taken for a new one, and its networks come again.
   Nested sections are flattened (the preview says how many).
 - **`single`** — everything into one operator-chosen `target_space_id`.
   Preview warns, and commit refuses with 422, when it is missing.

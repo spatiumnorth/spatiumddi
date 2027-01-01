@@ -238,6 +238,37 @@ class VRFNames:
                     return name
         return None
 
+    def spaces_in(self, section: str, wanted: dict[int | None, str]) -> dict[int | None, str]:
+        """The IP spaces of a phpIPAM section that is in more than one VRF, by VRF id.
+
+        ``wanted`` is what each of the VRFs is called among phpIPAM's. One that has
+        an IP space here keeps it. The others get none that is surely another's:
+        a name can be free in phpIPAM because its VRF was deleted or renamed there.
+        """
+        mine = [n for n in self._oldest_first if n.vrf.netbox_id in wanted]
+        spaces: dict[int | None, str] = {}
+        for named in mine:
+            name = f"{section} / {named.vrf.name}"
+            linked = self._spaces_of.get(named.row.id, ()) if named.row else ()
+            named_so = (s for s in linked if s.startswith(name))
+            if its_own := [s for s in named_so if name in (s, _name_in_source(s))]:
+                spaces[named.vrf.netbox_id] = min(its_own)
+        taken = set(spaces.values())
+        for vrf in (n.vrf for n in mine if n.vrf.netbox_id not in spaces):
+            names = itertools.chain([wanted[vrf.netbox_id]], self._free_names(vrf))
+            free = (s for n in names if (s := f"{section} / {n}") not in taken)
+            spaces[vrf.netbox_id] = next(s for s in free if not self._is_anothers(vrf, s))
+            taken.add(spaces[vrf.netbox_id])
+        return spaces
+
+    def _is_anothers(self, vrf: ImportedVRF, space: str) -> bool:
+        """Whether the IP space called ``space`` is linked to what is surely not ``vrf``.
+
+        With its id it is ``vrf``, also when the RD was corrected on one side.
+        """
+        row = self._row_of_space.get(space)
+        return row is not None and _same_vrf(vrf, row) is False and not _same_id(vrf, row)
+
     async def may_use(self, db: AsyncSession, named: NamedVRF, name: str) -> bool:
         """Whether the IP space called ``name`` is, or can become, ``named``'s own."""
         space = await find_space_by_name(db, name)
