@@ -163,7 +163,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `dot_port` | yes | yes | yes |
 | `doh_enabled` | yes | yes | yes |
 | `doh_port` | yes | yes | yes |
-| `doh_path` | yes | yes | yes |
+| `doh_path` | yes | yes | no (`/dns-query` only) |
 | `doq_enabled` | no | no | yes |
 | `doq_port` | no | no | yes |
 | `tls_certificate_id` | yes | yes | yes |
