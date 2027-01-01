@@ -65,9 +65,18 @@ also keeps what the server was seen to hold that the database had too
 Such a value that the database no longer has is a leftover: it is not mirrored,
 and that server is sent a per-value delete. It is forgotten once a report lacks
 it, or once a delete of ours has applied, so a client that writes the same value
-again is taken as new. A writer's value that an engine never reported and now
-lacks went with the engine switch (PowerDNS refuses some types), not by anyone's
-delete: every engine's list forgets it, so the way back mirrors it again. Where the (name, type) is still managed nothing is sent:
+again is taken as new.
+
+**An engine switch** (#7517). The new engine starts from its cached configuration
+or none, so its first report says nothing about what is gone: it adds rows and
+takes none away. A writer's value this engine never reported and still lacks
+later was not taken over (PowerDNS refuses some types), nobody deleted it: no
+peer is sent a delete, and every engine's list forgets it, so the way back
+mirrors it again. And the engine a server leaves gets what the zone holds at that
+moment into its list: its store or cached configuration can have all of it,
+reported or not.
+
+Where the (name, type) is still managed nothing is sent:
 the render replaces that RRset. A snapshot from before this column says nothing,
 so the first report after an upgrade deletes nothing.
 
@@ -385,6 +394,9 @@ async def reconcile_external_records(
 # record identity, so a stored value and what the server prints for it match.
 _Identity = tuple[str, str, str, int | None, int | None, int | None]
 
+# The keys of ``managed_held`` that are not an engine's list.
+_STATE_KEYS = ("driver", "view", "retired")
+
 # A large zone's identities take seconds to work out: other requests run in between.
 _YIELD_EVERY = 500
 
@@ -401,7 +413,9 @@ class _Held:
     state: dict[str, Any]  # the new ``managed_held``
     leftovers: list[IncomingRecord] = field(default_factory=list)  # never mirrored
     to_delete: list[IncomingRecord] = field(default_factory=list)  # remove from the server
-    reported: set[_Identity] = field(default_factory=set)  # this engine's list before this report
+    # This engine's list before this report; None when nothing is known.
+    reported: set[_Identity] | None = None
+    first: bool = False  # the first report since the server's engine changed
 
 
 @dataclass(frozen=True)
@@ -461,9 +475,11 @@ async def _sort_out_deleted(
     # The deletes an Enabled on retired without sending them.
     unsent = [datetime.fromisoformat(t) for t in old.get("retired") or []]
 
-    out = _Held(state={k: v for k, v in old.items() if k not in ("driver", "view", "retired")})
+    out = _Held(state={k: v for k, v in old.items() if k not in _STATE_KEYS})
     out.state.update(driver=server.driver, view=view)
-    out.reported = set(evidence)
+    if old:
+        out.first = not same_engine
+        out.reported = set() if out.first else set(evidence)
     keep: dict[_Identity, str] = {}
     now = datetime.now(UTC)
     for i, rec in enumerate(incoming):
@@ -611,15 +627,51 @@ async def note_ops_retired(
 
 
 async def forget_reporting_engine(db: AsyncSession, server_id: Any) -> None:
-    """The server's DNS engine changed: ops applied from here on say nothing
-    about what the previous engine's store holds (#7517)."""
-    await db.execute(
-        text(
-            "UPDATE dns_ingest_snapshot SET managed_held = managed_held - 'driver' "
-            "WHERE server_id = :sid AND managed_held IS NOT NULL"
-        ),
-        {"sid": server_id},
-    )
+    """The server's DNS engine changes: ops applied from here on say nothing
+    about what the previous engine's store holds (#7517). Call it while the
+    server row still names that engine: its list gets what each zone holds now,
+    which is what its store or cached configuration comes back with."""
+    engine = await db.scalar(select(DNSServer.driver).where(DNSServer.id == server_id))
+    snaps = (
+        await db.scalars(
+            select(DNSIngestSnapshot)
+            .where(
+                DNSIngestSnapshot.server_id == server_id,
+                DNSIngestSnapshot.managed_held.is_not(None),
+            )
+            .order_by(DNSIngestSnapshot.zone_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    for snap in snaps:
+        state = {k: v for k, v in (snap.managed_held or {}).items() if k != "driver"}
+        zone = await db.get(DNSZone, snap.zone_id)
+        if zone is not None and engine:
+            known = {tuple(r[:6]): r[6] for r in state.get(engine) or []}
+            rows = await db.execute(
+                select(
+                    DNSRecord.name,
+                    DNSRecord.record_type,
+                    DNSRecord.value,
+                    DNSRecord.priority,
+                    DNSRecord.weight,
+                    DNSRecord.port,
+                    DNSRecord.import_source,
+                    DNSRecord.view_id,
+                ).where(DNSRecord.zone_id == zone.id, DNSRecord.deleted_at.is_(None))
+            )
+            view = state.get("view") or ""
+            for i, row in enumerate(rows):
+                if i % _YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
+                if view and row.view_id is not None and str(row.view_id) != view:
+                    continue
+                kind = "x" if row.import_source == EXTERNAL_IMPORT_SOURCE else "m"
+                known[_identity(row, zone)] = kind
+            state[engine] = [[*i, kind] for i, kind in sorted(known.items(), key=str)]
+        snap.managed_held = state
+    await db.flush()
 
 
 async def _full_reconcile(
@@ -648,7 +700,9 @@ async def _full_reconcile(
     for k, row in external_by_key.items():
         if k not in desired:
             if held is not None and _nt(k) not in (managed_nt or set()):
-                _forget_unreported(held, row, zone)
+                if held.first:
+                    continue
+                _never_reported(held, row, zone)
             await _drop_mirror(db, row, result)
 
 
@@ -730,8 +784,13 @@ async def _transition_reconcile(
             carried.add(k)  # still "held" until the next report decides
             result.deferred += 1
             continue
+        if held.first:
+            carried.add(k)
+            result.deferred += 1
+            continue
+        if _never_reported(held, row, zone):
+            continue  # never here: this server is behind, its peers are right
         peer_ops.append(learned_record_op("delete", row))
-        _forget_unreported(held, row, zone)
         await _drop_mirror(db, row, result)
         del external_by_key[k]
 
@@ -823,16 +882,17 @@ def _add_mirror(
     return row
 
 
-def _forget_unreported(held: _Held, row: DNSRecord, zone: DNSZone) -> None:
-    """A mirror this report lacks is about to go. If this engine never reported
-    it, nobody deleted it: take it out of the other engines' lists, or the way
+def _never_reported(held: _Held, row: DNSRecord, zone: DNSZone) -> bool:
+    """Whether a mirror this report lacks was never on this engine, so that
+    nobody deleted it there. Then the other engines' lists forget it, or the way
     back to one of them would delete the writer's record (#7517)."""
     ident = _identity(row, zone)
-    if ident in held.reported:
-        return
+    if held.reported is None or ident in held.reported:
+        return False
     for engine, rows in held.state.items():
-        if engine not in ("driver", "view", "retired"):
+        if engine not in _STATE_KEYS and engine != held.state["driver"]:
             held.state[engine] = [r for r in rows if tuple(r[:6]) != ident]
+    return True
 
 
 async def _drop_mirror(db: AsyncSession, row: DNSRecord, result: IngestResult) -> None:

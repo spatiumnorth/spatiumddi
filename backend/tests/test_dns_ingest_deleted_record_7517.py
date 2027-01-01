@@ -373,21 +373,67 @@ async def test_a_clients_record_the_other_engine_never_took_over_survives(
         ns1 = servers[0]
         for _ in range(2):
             await _post(client, ns1, [WWW, HTTPS])
+        await _apply_all(db_session, zone)
         await _switch_engine(db_session, ns1, "powerdns")
-        r = await _post(client, ns1, [WWW])
-        assert r["removed"] == 1, names
+        assert (await _post(client, ns1, [WWW]))["removed"] == 0, names
+        # Alone, the zone is what its one server answers. In a group the others
+        # go on serving the record.
+        assert (await _post(client, ns1, [WWW]))["removed"] == (2 - names)
+        for peer in servers[1:]:
+            assert await _deletes(db_session, zone, peer) == []
         await _apply_all(db_session, zone)
         await _age_ops(db_session, zone)
         await _switch_engine(db_session, ns1, "bind9")
 
         before = len(await _deletes(db_session, zone, ns1))
         r = await _post(client, ns1, [WWW, HTTPS])
-        assert (r["added"], r["removed"]) == (1, 0), names
+        assert (r["added"], r["removed"]) == (2 - names, 0), names
         assert len(await _deletes(db_session, zone, ns1)) == before, names
         assert await _live(db_session, zone) == [
             ("web", '1 . alpn="h2,h3"'),
             ("www", "192.0.2.10"),
         ]
+
+
+async def test_the_first_report_after_a_switch_takes_nothing_away(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The new engine has not taken the current configuration yet."""
+    for names in (1, 2):
+        zone, servers = await _group(db_session, *["bind9"] * names)
+        ns1 = servers[0]
+        await _post(client, ns1, [WWW])
+        await _apply_all(db_session, zone)
+        await _switch_engine(db_session, ns1, "powerdns")
+        assert (await _post(client, ns1, []))["removed"] == 0, names
+        assert await _live(db_session, zone) == [("www", "192.0.2.10")]
+        assert (await _post(client, ns1, [WWW]))["removed"] == 0, names
+        # From here on it holds the record, and a client can delete it.
+        assert (await _post(client, ns1, []))["removed"] == 1, names
+        assert len([d for s in servers[1:] for d in await _deletes(db_session, zone, s)]) == (
+            names - 1
+        )
+
+
+async def test_an_engine_that_comes_back_from_its_cache_with_a_deleted_record(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """PowerDNS never reported the record, but its cached configuration had it."""
+    zone, (ns1,) = await _group(db_session, "bind9")
+    await _post(client, ns1, [])
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _switch_engine(db_session, ns1, "powerdns")
+    await _post(client, ns1, [])
+    await _switch_engine(db_session, ns1, "bind9")
+    await _post(client, ns1, [WWW])
+    await _delete(client, db_session, zone, rec)
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    await _switch_engine(db_session, ns1, "powerdns")
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 1)
+    assert await _live(db_session, zone) == []
 
 
 async def test_a_clients_record_deleted_under_the_other_engine_stays_deleted(

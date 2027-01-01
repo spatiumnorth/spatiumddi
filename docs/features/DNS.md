@@ -3551,10 +3551,13 @@ What is never deleted, and so stays or comes back as a client's record:
   it;
 - anything on the first report after the upgrade that added `managed_held`;
 - a client's record that another DNS engine did not take over (PowerDNS refuses
-  some values, and prints others in another form): it is listed again after the
-  switch back;
+  some values, and prints others in another form): in a group the other servers
+  keep it, and with one server it is listed again after the switch back;
+- anything the first report after an engine switch lacks: the new engine may
+  still run on an older configuration, so that report only adds;
 - a record a server never reported and never got by a record op, and one made
-  and deleted before an engine switch with no read-back in between.
+  and deleted before an engine switch with no read-back in between. (What the
+  zone holds at the moment of a switch counts as held by the engine it leaves.)
 
 A client that writes the very value a switched-off server still holds cannot be
 told apart from the leftover, and that value is removed. Where the name and type
