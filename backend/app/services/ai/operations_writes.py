@@ -1291,6 +1291,16 @@ class SetZoneUpdateAclArgs(BaseModel):
         default=None,
         description="Optionally flip whether the zone accepts dynamic updates at all.",
     )
+    windows_updates: Literal["allow", "refuse_all"] | None = Field(
+        default=None,
+        description=(
+            "Windows DNS only, and only when the operator asks for it. 'refuse_all' sets "
+            "the server's zone to None: the computers and domain controllers of the domain "
+            "can no longer register their names in it. 'allow' lets updates in again. "
+            "Leave unset otherwise; the server then keeps its own setting when updates "
+            "are switched off."
+        ),
+    )
     entries: list[SetZoneUpdateAclEntry] = Field(
         default_factory=list,
         description="Full ordered ACL to set (replaces the existing one). Empty clears it.",
@@ -1323,6 +1333,7 @@ def _build_acl_replace(args: SetZoneUpdateAclArgs) -> Any:
         raise ValueError(f"invalid ACL entry: {exc}") from exc
     return ZoneUpdateAclReplace(
         dynamic_update_enabled=args.dynamic_update_enabled,
+        windows_updates=args.windows_updates,
         entries=entries,
         expected_version=args.expected_version,
     )
@@ -1383,8 +1394,16 @@ async def _preview_set_zone_update_acl(
         )
 
     flag = ""
-    if args.dynamic_update_enabled is not None:
-        flag = f", dynamic updates {'ON' if args.dynamic_update_enabled else 'OFF'}"
+    if body.dynamic_update_enabled is not None:
+        flag = f", dynamic updates {'ON' if body.dynamic_update_enabled else 'OFF'}"
+    if "windows_dns" in driver_names:
+        if body.windows_updates == "refuse_all":
+            flag += (
+                ". The Windows DNS zone will REFUSE ALL dynamic updates: computers and "
+                "domain controllers of the domain can no longer register their names in it"
+            )
+        elif body.dynamic_update_enabled is False:
+            flag += " (the Windows DNS server keeps its own setting)"
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1418,6 +1437,11 @@ async def _apply_set_zone_update_acl(
         await dns_router._lock_acl_and_check_version(  # noqa: SLF001
             db, zone, body.expected_version
         )
+        was_enabled = zone.dynamic_update_enabled
+        had_ip = any(
+            e.match_kind == "ip"
+            for e in await dns_router._load_acl_out(db, zone.id)  # noqa: SLF001
+        )
         _driver_names, warnings = await dns_router._replace_update_acl_rows(  # noqa: SLF001
             db, args.group_id, zone, body
         )
@@ -1436,7 +1460,11 @@ async def _apply_set_zone_update_acl(
         resource_type="dns_zone",
         resource_id=str(zone.id),
         resource_display=f"{zone.name} dynamic-update ACL",
-        new_value={"via": "ai_proposal", "entry_count": len(body.entries)},
+        new_value={
+            "via": "ai_proposal",
+            "entry_count": len(body.entries),
+            **({"windows_updates": body.windows_updates} if body.windows_updates else {}),
+        },
     )
     collect_wake(dns_group_channel(args.group_id))
     await db.commit()
@@ -1448,6 +1476,9 @@ async def _apply_set_zone_update_acl(
         zone,
         zone.dynamic_update_enabled,
         any(e.match_kind == "ip" for e in body.entries),
+        was_enabled=was_enabled,
+        had_ip=had_ip,
+        asked=body.windows_updates,
     )
     return {
         "id": str(zone.id),

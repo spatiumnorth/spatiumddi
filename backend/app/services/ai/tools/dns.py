@@ -1900,6 +1900,18 @@ async def find_zone_update_acls(
         "zone_id": str(zone.id),
         "name": zone.name,
         "dynamic_update_enabled": zone.dynamic_update_enabled,
+        **(
+            {
+                "windows_note": (
+                    "dynamic_update_enabled is what SpatiumDDI was asked, not what the "
+                    "Windows DNS server does: with it false the server may still accept "
+                    "updates from its domain. The zone's Dynamic Updates dialog shows "
+                    "the server's own setting."
+                )
+            }
+            if "windows_dns" in driver_names
+            else {}
+        ),
         "driver_names": driver_names,
         "caps": {
             "supports_ip_acl": caps.supports_ip_acl,

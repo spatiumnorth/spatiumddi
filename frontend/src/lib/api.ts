@@ -7176,10 +7176,20 @@ export interface ZoneUpdateAcl {
   caps: DynamicUpdateCaps;
   entries: UpdateAclEntry[];
   warnings: string[];
+  // #7389 — each Windows DNS server's own setting of the zone.
+  windows_servers?: WindowsDynamicUpdate[];
+}
+
+export interface WindowsDynamicUpdate {
+  server_name: string;
+  mode: "none" | "secure" | "nonsecure_and_secure" | null;
+  error: string | null;
 }
 
 export interface ZoneUpdateAclReplace {
   dynamic_update_enabled?: boolean | null;
+  // #7389 — "refuse_all" sets a Windows zone to None; nothing else does.
+  windows_updates?: "allow" | "refuse_all" | null;
   entries: UpdateAclEntryInput[];
   // The `version` last read; a stale one answers 409 (#3381). Omitted = unconditional.
   expected_version?: string | null;

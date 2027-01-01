@@ -1547,6 +1547,11 @@ async def _retract_zone_removed_mid_dispatch(
                 if r.zone_name == name and (c := _change_from_op_row(r)) is not None
             ]
             zone = DNSZone(id=uuid.uuid4(), group_id=claimed_group_id, name=name)
+            if server.driver == "windows_dns":
+                # #7388 — the deleted row's kind is not known here, and a late
+                # record write cannot make a zone on Windows: only an empty
+                # one may still go.
+                zone.zone_type = "forward"
             if isinstance(driver, CloudDNSDriverBase):
                 changed = await driver.apply_zone_change(
                     server, zone, "delete", managed_records=managed
@@ -1558,7 +1563,8 @@ async def _retract_zone_removed_mid_dispatch(
                 server=str(server.id),
                 driver=server.driver,
                 zone=name,
-                changed=changed is not False,
+                # Text means that the zone was left there (``ZoneLeft``).
+                changed=changed is not False and not isinstance(changed, str),
             )
     except Exception as exc:  # noqa: BLE001 — the dispatch itself already finished
         logger.warning(
