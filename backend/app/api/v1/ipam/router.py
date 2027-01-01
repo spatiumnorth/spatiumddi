@@ -8906,8 +8906,8 @@ class UnfinishedSweep(BaseModel):
     #: When it was stopped; while ``running`` or ``interrupted``, when it began.
     at: datetime
     #: ``running``, ``interrupted`` (worker stopped or the sweep failed),
-    #: ``do_not_probe``, ``discovery_disabled``, ``subnet_missing`` or
-    #: ``subnet_resized``.
+    #: ``do_not_probe``, ``discovery_disabled``, ``subnet_missing``,
+    #: ``subnet_resized``, ``too_large`` or ``ipv6`` (never swept).
     reason: str
 
 

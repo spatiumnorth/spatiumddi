@@ -904,7 +904,9 @@ export interface SubnetReconciliation {
       | "do_not_probe"
       | "discovery_disabled"
       | "subnet_missing"
-      | "subnet_resized";
+      | "subnet_resized"
+      | "too_large"
+      | "ipv6";
   } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;

@@ -1052,7 +1052,8 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
 
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
-(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped.
+(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped: no sweep time
+is recorded for them, and the reconciliation report says they are not swept.
 
 #### Pacing: the neighbour table (#6123)
 
