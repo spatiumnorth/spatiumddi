@@ -297,6 +297,14 @@ function ScopeModalForm({
     refetchOnMount: "always",
   });
 
+  // The subnet's domain name, which a scope with none of its own hands out
+  // (#7218). Same key as the pre-fill's read, and asked for on edit too.
+  const { data: clientSubnet } = useQuery({
+    queryKey: ["subnet", subnetId],
+    queryFn: () => ipamApi.getSubnet(subnetId),
+    enabled: !!subnetId,
+  });
+
   // Is this an IPv6 scope? On edit we trust the stored family; on create
   // we sniff the selected subnet's CIDR (": " ⇒ v6). Drives the DHCPv6
   // mode section + whether the initial-pool block applies.
@@ -1259,6 +1267,11 @@ function ScopeModalForm({
             key={prefillGeneration}
             value={options}
             onChange={setOptions}
+            subnetDomain={
+              clientSubnet?.domain_name && !(isV6 && v6Mode === "slaac")
+                ? { name: clientSubnet.domain_name, v6: isV6 }
+                : undefined
+            }
           />
         </div>
 

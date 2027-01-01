@@ -15,6 +15,7 @@ import { FormError } from "@/components/ui/form-error";
 import { DHCPSubnetPanel } from "@/pages/dhcp/DHCPSubnetPanel";
 import { CreateScopeModal } from "@/pages/dhcp/CreateScopeModal";
 import { Field } from "@/pages/dhcp/_shared";
+import { SubnetClientFields } from "./SubnetClientFields";
 import { ReprovisionAddressModal } from "@/pages/dhcp/ReprovisionLeaseModal";
 import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
@@ -3059,6 +3060,14 @@ function withTemplateTagRows(
   return add.length > 0 ? [...rows, ...add] : rows;
 }
 
+/** The comma-separated text of the DNS servers box as the list the API takes. */
+function splitServers(text: string): string[] {
+  return text
+    .split(/[,\s]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
 export function CreateSubnetModal({
   spaceId,
   defaultBlockId,
@@ -3077,6 +3086,8 @@ export function CreateSubnetModal({
   const [name, setName] = useState("");
   const [blockId, setBlockId] = useState(defaultBlockId ?? "");
   const [gateway, setGateway] = useState("");
+  const [domainName, setDomainName] = useState("");
+  const [dnsServers, setDnsServers] = useState("");
   const [vlanRefId, setVlanRefId] = useState<string | null>(null);
   const [vxlanId, setVxlanId] = useState<string>("");
   const [skipAuto, setSkipAuto] = useState(false);
@@ -3321,6 +3332,10 @@ export function CreateSubnetModal({
       const common = {
         name: name || undefined,
         gateway: gateway || undefined,
+        ...(domainName.trim() ? { domain_name: domainName.trim() } : {}),
+        ...(splitServers(dnsServers).length
+          ? { dns_servers: splitServers(dnsServers) }
+          : {}),
         vlan_ref_id: vlanRefId ?? undefined,
         vxlan_id: vxlanId.trim() ? Number(vxlanId.trim()) : null,
         status: "active",
@@ -3682,14 +3697,22 @@ export function CreateSubnetModal({
       )}
 
       {tab === "dhcp" && (
-        <DhcpSettingsSection
-          inherit={dhcpInherit}
-          serverGroupId={dhcpServerGroupId}
-          onInheritChange={setDhcpInherit}
-          onServerGroupIdChange={setDhcpServerGroupId}
-          parentBlockId={blockId || null}
-          fallbackSpaceId={spaceId}
-        />
+        <div className="space-y-4">
+          <DhcpSettingsSection
+            inherit={dhcpInherit}
+            serverGroupId={dhcpServerGroupId}
+            onInheritChange={setDhcpInherit}
+            onServerGroupIdChange={setDhcpServerGroupId}
+            parentBlockId={blockId || null}
+            fallbackSpaceId={spaceId}
+          />
+          <SubnetClientFields
+            domainName={domainName}
+            dnsServers={dnsServers}
+            onDomainNameChange={setDomainName}
+            onDnsServersChange={setDnsServers}
+          />
+        </div>
       )}
 
       {tab === "ddns" && (
@@ -9752,6 +9775,10 @@ function EditSubnetModalForm({
   const [name, setName] = useState(subnet.name ?? "");
   const [description, setDescription] = useState(subnet.description ?? "");
   const [gateway, setGateway] = useState(subnet.gateway ?? "");
+  const [domainName, setDomainName] = useState(subnet.domain_name ?? "");
+  const [dnsServers, setDnsServers] = useState(
+    (subnet.dns_servers ?? []).join(", "),
+  );
   const [vlanRefId, setVlanRefId] = useState<string | null>(
     subnet.vlan_ref_id ?? null,
   );
@@ -9980,6 +10007,9 @@ function EditSubnetModalForm({
         // Explicit null so the operator can clear the gateway (nullable
         // column); ``|| undefined`` was silently dropped (#502).
         gateway: gateway || null,
+        // "" and [] clear: a null is dropped by the API for both (#7218).
+        domain_name: domainName.trim(),
+        dns_servers: splitServers(dnsServers),
         vlan_ref_id: vlanRefId,
         vxlan_id: vxlanId.trim() ? Number(vxlanId.trim()) : null,
         status,
@@ -10035,6 +10065,8 @@ function EditSubnetModalForm({
         name: subnet.name ?? "",
         description: subnet.description ?? "",
         gateway: subnet.gateway || null,
+        domain_name: subnet.domain_name ?? "",
+        dns_servers: subnet.dns_servers ?? [],
         vlan_ref_id: subnet.vlan_ref_id ?? null,
         vxlan_id: subnet.vxlan_id ?? null,
         status: subnet.status,
@@ -10461,14 +10493,22 @@ function EditSubnetModalForm({
       )}
 
       {tab === "dhcp" && (
-        <DhcpSettingsSection
-          inherit={dhcpInherit}
-          serverGroupId={dhcpServerGroupId}
-          onInheritChange={setDhcpInherit}
-          onServerGroupIdChange={setDhcpServerGroupId}
-          parentBlockId={subnet.block_id}
-          fallbackSpaceId={subnet.space_id}
-        />
+        <div className="space-y-4">
+          <DhcpSettingsSection
+            inherit={dhcpInherit}
+            serverGroupId={dhcpServerGroupId}
+            onInheritChange={setDhcpInherit}
+            onServerGroupIdChange={setDhcpServerGroupId}
+            parentBlockId={subnet.block_id}
+            fallbackSpaceId={subnet.space_id}
+          />
+          <SubnetClientFields
+            domainName={domainName}
+            dnsServers={dnsServers}
+            onDomainNameChange={setDomainName}
+            onDnsServersChange={setDnsServers}
+          />
+        </div>
       )}
 
       {tab === "ddns" && (

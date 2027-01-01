@@ -381,7 +381,9 @@ subnet's `domain_name`. The two can no longer disagree. A scope's own
 **Domain name (option 15, #5895).** An IPv4 scope that sets no `domain-name`
 is sent its subnet's `domain_name` as option 15 (the v4 counterpart of the
 rule above; a value that fails the FQDN check is not sent). A scope's own
-`domain-name` always wins. This applies to Kea (the config bundle). The
+`domain-name` always wins. The field is set and shown as "Domain name" on the
+DHCP tab of New Subnet and Edit Subnet, and a scope's dialog names it in the
+empty "Domain Name (option 15)" field (#7218). This applies to Kea (the config bundle). The
 agentless write-through (Windows DHCP, FortiGate) pushes only the scope's own
 options, so on those members set `domain-name` on the scope itself.
 
