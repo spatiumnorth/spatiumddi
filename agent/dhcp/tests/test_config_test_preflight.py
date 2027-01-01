@@ -7,13 +7,13 @@ command. On Kea 3.0.3 that command leaves the running server's
 multi-threading manager in test mode, and from then on the HA hook's
 dedicated HTTP listener never binds — every config change broke HA (#1447).
 
-The preflight is now ``kea-dhcp4 -t <file>`` / ``kea-dhcp6 -t <file>`` in a
+The preflight is now ``kea-dhcp4 -T <file>`` / ``kea-dhcp6 -T <file>`` in a
 separate process, on the exact file ``config-reload`` reads. These tests pin:
 
 * nothing but ``config-reload`` goes to either daemon's control socket;
-* ``-t`` checks the same file, with the same bytes, the reload then loads;
-* a ``-t`` rejection blocks the reload and reads as a rejection;
-* a ``-t`` that could not run blocks the reload too, and never reads as OK.
+* ``-T`` checks the same file, with the same bytes, the reload then loads;
+* a ``-T`` rejection blocks the reload and reads as a rejection;
+* a ``-T`` that could not run blocks the reload too, and never reads as OK.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def _completed(rc: int, stderr: str = "", stdout: str = "") -> subprocess.Comple
 
 
 class _KeaWire:
-    """Records every control-socket command and every ``-t`` run.
+    """Records every control-socket command and every ``-T`` run.
 
     ``send_command`` is patched at the bottom of ``kea_ctrl`` so any command
     the agent sends — whichever helper sends it — lands here, and
@@ -101,10 +101,10 @@ class _KeaWire:
         return {"result": 0}
 
     def _run(self, argv, **kw):  # type: ignore[no-untyped-def]
-        assert argv[1] == "-t"
+        assert argv[1] == "-T"
         text = Path(argv[2]).read_text()
         self.checks.append((argv[0], argv[2], text))
-        assert kw.get("timeout"), "the -t subprocess must be bounded by a timeout"
+        assert kw.get("timeout"), "the -T subprocess must be bounded by a timeout"
         return self.check_result(argv, text)
 
 
@@ -117,7 +117,7 @@ def wire(agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch) -> _KeaWire:
         str(agent_cfg.kea_control_socket_v6): agent_cfg.kea_config_path_v6,
     }
     # The image ships both files; tests that call _reload_socket directly
-    # need something on disk for -t to read.
+    # need something on disk for -T to read.
     agent_cfg.kea_config_path.write_text('{"Dhcp4": {}}')
     agent_cfg.kea_config_path_v6.write_text('{"Dhcp6": {}}')
     return w
@@ -185,7 +185,7 @@ def test_the_check_sees_the_bytes_the_reload_loads(
     assert "198.51.100.0/24" in checked[str(agent_cfg.kea_config_path)]
 
 
-# ── A -t rejection blocks the reload ─────────────────────────────────────
+# ── A -T rejection blocks the reload ─────────────────────────────────────
 
 
 @pytest.mark.parametrize("family", ["dhcp4", "dhcp6"])
@@ -247,7 +247,7 @@ def test_a_rejected_bundle_is_reverted_and_reported(
     assert "10.9.9.0/24" not in wire.reloaded_bytes.get(str(agent_cfg.kea_control_socket), "")
 
 
-# ── A -t that could not run fails closed ─────────────────────────────────
+# ── A -T that could not run fails closed ─────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -308,7 +308,7 @@ def test_unvalidated_is_its_own_outcome(agent_cfg: AgentConfig, wire: _KeaWire) 
     assert result == sync_mod.RELOAD_UNVALIDATED
     assert wire.commands == []
     assert loop.heartbeat.daemon_status["reason"].startswith(
-        "config_apply_unvalidated: dhcp4: kea-dhcp4 -t timed out"
+        "config_apply_unvalidated: dhcp4: kea-dhcp4 -T timed out"
     )
 
 
@@ -339,7 +339,7 @@ def test_reload_socket_transient_kea_error_retries_then_succeeds(
 ) -> None:
     # During Kea's startup window the command channel can answer with a
     # *transient* KeaCtrlError that succeeds a moment later; within the retry
-    # deadline that is retried, and the -t check is not re-run for it.
+    # deadline that is retried, and the -T check is not re-run for it.
     loop = _loop(agent_cfg)
     calls = {"check": 0, "reload": 0}
 
@@ -377,8 +377,8 @@ def test_config_check_runs_the_family_binary_with_a_timeout(
     kea_ctrl.config_check("dhcp4", Path("/etc/kea/kea-dhcp4.conf"))
     kea_ctrl.config_check("dhcp6", Path("/etc/kea/kea-dhcp6.conf"), timeout=5)
     assert [a for a, _ in seen] == [
-        ["kea-dhcp4", "-t", "/etc/kea/kea-dhcp4.conf"],
-        ["kea-dhcp6", "-t", "/etc/kea/kea-dhcp6.conf"],
+        ["kea-dhcp4", "-T", "/etc/kea/kea-dhcp4.conf"],
+        ["kea-dhcp6", "-T", "/etc/kea/kea-dhcp6.conf"],
     ]
     assert seen[0][1]["timeout"] == kea_ctrl.CONFIG_CHECK_TIMEOUT
     assert seen[1][1]["timeout"] == 5
