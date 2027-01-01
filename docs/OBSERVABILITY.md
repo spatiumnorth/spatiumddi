@@ -913,8 +913,12 @@ scrape_configs:
 `/metrics?business=false` answers with the process metrics only and builds
 none of the business series below. It needs the same token.
 
+`/metrics?name[]=<sample name>`, repeated for each one, answers with those
+process samples only, as other Prometheus exporters do (#7327). It needs the
+same token, and never carries business series.
+
 The appliance console's API panel reads the scrape token from the
-chart's Secret, and asks with `business=false`.
+chart's Secret, and asks for the two samples it shows.
 `PROMETHEUS_METRICS_REQUIRE_AUTH=false` serves `/metrics`
 to anyone again; it isn't recommended for any deployment whose web port
 or API port is reachable.

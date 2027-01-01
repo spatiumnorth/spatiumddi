@@ -55,13 +55,14 @@ from urllib.parse import quote
 
 import httpx
 
-from app.drivers.dns._caa import caa_key, caa_presentation
+from app.drivers.dns._caa import caa_presentation
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSTTLNotSetError,
     CloudDNSZone,
     normalize_fqdn,
+    rdata_key,
 )
 from app.drivers.dns.base import RecordChange, RecordData
 
@@ -485,6 +486,30 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             # Every caller has written the values by now (#7300).
             raise CloudDNSTTLNotSetError(exc) from exc
 
+    def _made_there(
+        self,
+        rtype: str,
+        deleted: RecordData,
+        desired: list[str],
+        current: dict[str, Any] | None,
+        zone_fqdn: str,
+    ) -> list[str]:
+        """The held values that are neither ``deleted`` nor in ``desired``.
+
+        A TXT value is ours too when only its split into strings differs: an
+        older release split it in another way.
+        """
+        ours = [self._wire_value(deleted), *desired]
+        keys = {rdata_key(rtype, v, zone_fqdn) for v in ours}
+        texts = {self._read_value(rtype, v) for v in ours} if rtype == "TXT" else set()
+        return [
+            self._read_value_cmp(rtype, v)
+            for r in (current or {}).get("records") or []
+            if isinstance(v := r.get("value"), str)
+            and rdata_key(rtype, v, zone_fqdn) not in keys
+            and self._read_value(rtype, v) not in texts
+        ]
+
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(change.zone_name)
@@ -499,9 +524,17 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             # to exactly that in one write. Replaying the op is harmless.
             if change.rrset is not None:
                 desired = [self._wire_value(r) for r in change.rrset.as_records(rec)]
-                desired = list(dict.fromkeys(desired))  # API refuses duplicates
+                # The API refuses a value twice, in any spelling.
+                desired = self._distinct_rdata(rtype, desired, zone_fqdn)
                 ttl = change.rrset.ttl if change.rrset.ttl is not None else rec.ttl
                 current = await self._get_rrset(client, zone_fqdn, name, rtype)
+                if change.op == "delete":
+                    # Only ours goes: a value made there by hand stays, as at
+                    # the other providers.
+                    kept = self._made_there(rtype, rec, desired, current, zone_fqdn)
+                    if kept and not desired:
+                        ttl = None  # the TTL of what is left is not ours to set
+                    desired += kept
                 if not desired:
                     if current is not None:
                         await self._delete_rrset(client, zone_fqdn, name, rtype)
@@ -527,16 +560,15 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             value = self._wire_value(rec)
             current = await self._get_rrset(client, zone_fqdn, name, rtype)
             values = [r.get("value") for r in (current or {}).get("records") or []]
-            # A held CAA value may be spelled differently from ours (a release
-            # before #2959 sent the stored value as typed, e.g. unquoted). It
-            # is the same record, and Hetzner identifies a record by its exact
-            # value, so match by CAA key and remove the HELD spelling.
-            held = value
-            if rtype == "CAA":
-                held = next(
-                    (v for v in values if isinstance(v, str) and caa_key(v) == caa_key(value)),
-                    value,
-                )
+            # A held value may be spelled differently from ours (#7328, and a
+            # CAA value a release before #2959 sent as typed). It is the same
+            # record, and Hetzner identifies a record by its exact value, so
+            # match by key and remove the HELD spelling.
+            key = rdata_key(rtype, value, zone_fqdn)
+            held = next(
+                (v for v in values if isinstance(v, str) and rdata_key(rtype, v, zone_fqdn) == key),
+                value,
+            )
 
             if change.op == "delete":
                 if current is None or held not in values:
