@@ -7,7 +7,7 @@ API, then reads the database and the record ops.
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from httpx import AsyncClient
@@ -272,6 +272,45 @@ async def test_a_delete_that_waited_over_off_and_on_is_sent_again(
     # That one did reach the server, so the value is a client's again.
     r = await _post(client, ns1, [WWW])
     assert (r["added"], r["corrections"]) == (1, 0)
+
+
+async def test_each_off_and_on_before_the_next_report_counts(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Two in a row: the first one's delete is not taken for one that landed."""
+    zone, (ns1,) = await _group(db_session, "bind9")
+    mail = {**WWW, "name": "mail", "value": "192.0.2.20"}
+    first = await _create(client, db_session, zone)
+    second = await _create(client, db_session, zone, name="mail", value="192.0.2.20")
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW, mail])
+    for rec in (first, second):
+        await _delete(client, db_session, zone, rec)
+        for on in (False, True):
+            r = await client.put(
+                f"/api/v1/dns/groups/{zone.group_id}/servers/{ns1.id}",
+                json={"is_enabled": on},
+                headers=await _token(db_session),
+            )
+            assert r.status_code == 200, r.text
+        # Time passes: the ops, the last report and the windows move together.
+        await _age_ops(db_session, zone)
+        snap = await db_session.scalar(
+            select(DNSIngestSnapshot)
+            .where(DNSIngestSnapshot.zone_id == zone.id)
+            .execution_options(populate_existing=True)
+        )
+        assert snap is not None and snap.managed_held is not None
+        moved = [
+            (datetime.fromisoformat(t) - timedelta(seconds=180)).isoformat()
+            for t in snap.managed_held["retired"]
+        ]
+        snap.managed_held = {**snap.managed_held, "retired": moved}
+        await db_session.commit()
+
+    r = await _post(client, ns1, [WWW, mail])
+    assert (r["added"], r["corrections"]) == (0, 2)
+    assert await _live(db_session, zone) == []
 
 
 async def test_a_clients_other_value_at_a_managed_name_is_never_deleted(

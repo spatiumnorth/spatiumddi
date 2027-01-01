@@ -472,8 +472,10 @@ async def _sort_out_deleted(
     if baseline is not None:
         effects = await _op_effects(db, zone, server, since)
 
-    # The deletes an Enabled on retired without sending them.
-    unsent = [datetime.fromisoformat(t) for t in old.get("retired") or []]
+    # The times an Enabled on retired deletes without sending them: start, end,
+    # start, end, ... since the last report.
+    ends = [datetime.fromisoformat(t) for t in old.get("retired") or []]
+    unsent = list(zip(ends[::2], ends[1::2], strict=True))
 
     out = _Held(state={k: v for k, v in old.items() if k not in _STATE_KEYS})
     out.state.update(driver=server.driver, view=view)
@@ -508,7 +510,7 @@ async def _sort_out_deleted(
                 keep[ident] = kind
             continue
         if op is not None and not op.present and op.state == "applied":
-            if op.applied_at is not None and unsent and unsent[0] <= op.applied_at <= unsent[1]:
+            if op.applied_at is not None and any(a <= op.applied_at <= b for a, b in unsent):
                 op = None  # never reached the server: send a delete now
             elif op.applied_at is not None and op.applied_at < now - OP_ATTRIBUTION_SLACK:
                 continue  # our delete landed and it is back: written again
@@ -618,8 +620,8 @@ async def note_ops_retired(
     await db.execute(
         text(
             "UPDATE dns_ingest_snapshot SET managed_held = managed_held || "
-            "jsonb_build_object('retired', jsonb_build_array("
-            "CAST(:started AS text), CAST(:ended AS text))) "
+            "jsonb_build_object('retired', COALESCE(managed_held -> 'retired', '[]'::jsonb) || "
+            "jsonb_build_array(CAST(:started AS text), CAST(:ended AS text))) "
             "WHERE server_id = :sid AND managed_held IS NOT NULL"
         ),
         {"sid": server_id, "started": started.isoformat(), "ended": ended.isoformat()},
