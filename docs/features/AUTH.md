@@ -376,7 +376,8 @@ session alone doesn't prove and an SSO account has no local password.
   - Superadmin only, and always behind the caller's own step-up
     (`stepup_password`, or `stepup_totp_code` for an account without a
     password). A role that grants user management is not enough. An API
-    token needs write scope and the owner's step-up.
+    token works only if it has no scope limit and no resource binding (any
+    scoped token is refused `403`), and it still needs the owner's step-up.
   - Not for your own account (`400`): turn it off under Account, which
     asks for a current code.
   - Works for external accounts too (their authenticator is only used to
@@ -389,12 +390,12 @@ session alone doesn't prove and an SSO account has no local password.
   - The two-person approval module does not cover it (it covers deletes
     and feature modules), and the Operator Copilot has no tool for it.
   - If no superadmin can sign in, do it on the host: see
-    [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
+    [Resetting a second factor on the host](../TROUBLESHOOTING.md#resetting-a-second-factor-on-the-host).
 - **A stored factor that can no longer be decrypted** (the install's
-  encryption key changed) answers `409` at sign-in, disable and code
-  regeneration, naming the reset above, the host recipe and restoring the
-  previous key. It counts as no failed attempt. Recovery codes are under
-  the same key.
+  encryption key changed) answers `409` at sign-in, disable, code
+  regeneration and the step-up of an account without a password, naming the
+  reset above and the host recipe. It counts as no failed attempt. Recovery
+  codes are under the same key.
 - **Re-confirming sensitive reveals (#408)**: the secret-reveal
   endpoints (agent keys / SNMP community / appliance kubeconfig / pairing
   codes / block-sync and firewall-feed secrets) re-verify the operator right
