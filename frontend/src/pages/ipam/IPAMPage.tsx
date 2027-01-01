@@ -6234,6 +6234,28 @@ export function SubnetDetail({
     queryFn: () => ipamApi.listAddresses(subnet.id),
   });
 
+  // #6881 — the banner and the DNS column are the server's judgement of these
+  // addresses and of this subnet's DNS settings: read both again once either
+  // has changed, whichever save changed it.
+  const dnsSettings = JSON.stringify([
+    subnet.dns_zone_id,
+    subnet.dns_group_ids,
+    subnet.dns_inherit_settings,
+    subnet.dns_additional_zone_ids,
+  ]);
+  const dnsReadFor = useRef(new Map<string, [unknown, string]>());
+  useEffect(() => {
+    if (!addresses) return;
+    const was = dnsReadFor.current.get(subnet.id);
+    dnsReadFor.current.set(subnet.id, [addresses, dnsSettings]);
+    if (was && (was[0] !== addresses || was[1] !== dnsSettings)) {
+      qc.invalidateQueries({ queryKey: ["dns-sync-summary", subnet.id] });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", subnet.id],
+      });
+    }
+  }, [qc, subnet.id, addresses, dnsSettings]);
+
   // Per-IP DNS sync state derived from the same drift report the sync modal
   // uses. Refreshed alongside addresses; stale-while-revalidate is fine since
   // the column is informational.
@@ -8899,6 +8921,10 @@ export function DnsSyncModal({
       // Drop the drift-banner count so the subnet header refreshes after
       // the user applies the sync.
       qc.invalidateQueries({ queryKey: ["dns-sync-summary"] });
+      // #6881 — a block's or space's Apply changes the DNS column of subnet
+      // pages whose report is cached; this dialog reads its own below.
+      if (scope.kind !== "subnet")
+        qc.invalidateQueries({ queryKey: ["dns-sync-preview", "subnet"] });
       // Invalidate alone only marks stale — the modal's useQuery doesn't
       // pick that up while the component stays mounted. Force a refetch
       // so the missing/mismatched/stale lists reflect the new DB state.
