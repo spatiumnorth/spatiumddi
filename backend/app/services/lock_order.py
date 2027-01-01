@@ -130,9 +130,14 @@ within ``IPAM_SPACE_LOCK_TIMEOUT`` answers 423. After the tree gate comes
 the subnet's **allocation gate** (:func:`lock_subnet_allocation`): a request
 that creates, edits or deletes addresses takes it shared
 (:func:`share_address_write`), and "Next available" and the bulk allocate take
-it exclusively. Those two hold the subnet row ``FOR UPDATE``, and a delete
-holds the audit-chain lock and then recounts that row: without the gate each
-could wait on the other (#6448).
+it exclusively. "Next available" holds the subnet row ``FOR UPDATE``, and a
+delete holds the audit-chain lock and then recounts that row: without the gate
+each could wait on the other (#6448). The bulk allocate holds the row
+``FOR KEY SHARE`` only (#6334): it writes its audit rows last, and writers that
+take no gate (a lease mirror, a reservation) recount the subnet under the
+audit-chain lock while it is still working. A subnet edit, and the resize,
+split, merge, block move and deletes after their own locks, take the gate
+exclusively too, before their first row lock.
 
 A server group's **names lock** (#7485, :func:`lock_dns_group_names`) keeps
 apart the two halves of "DNS objects cite an ACL or a TSIG key by name": a
