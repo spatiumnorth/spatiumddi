@@ -528,6 +528,8 @@ DNSView
   order: int                     -- views are evaluated in order (first match wins)
 ```
 
+**Clients that no view matches are refused ([#7378](https://github.com/spatiumnorth/spatiumddi/issues/7378)).** Once a group has one view, BIND answers only clients that some view's `match_clients` admits. A view create, edit or delete, or an ACL edit, that takes clients out of every view is a `409` (`detail.code` `view_clients_refused`) unless it carries `acknowledge_refused_clients` (a query parameter on delete). Nothing is asked while a view matches `any` (or `0.0.0.0/0` and `::/0` together are covered), for a group with no server, or under geo steering, which has its own catch-all.
+
 ### Common View Pattern
 
 | View Name | match_clients | What It Returns |

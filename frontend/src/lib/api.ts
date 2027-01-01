@@ -7725,24 +7725,42 @@ export const dnsApi = {
   // Views
   listViews: (groupId: string) =>
     api.get<DNSView[]>(`/dns/groups/${groupId}/views`).then((r) => r.data),
-  createView: (groupId: string, data: Partial<DNSView>) =>
+  createView: (
+    groupId: string,
+    data: Partial<DNSView> & { acknowledge_refused_clients?: boolean },
+  ) =>
     api.post<DNSView>(`/dns/groups/${groupId}/views`, data).then((r) => r.data),
-  updateView: (groupId: string, viewId: string, data: Partial<DNSView>) =>
+  updateView: (
+    groupId: string,
+    viewId: string,
+    data: Partial<DNSView> & { acknowledge_refused_clients?: boolean },
+  ) =>
     api
       .put<DNSView>(`/dns/groups/${groupId}/views/${viewId}`, data)
       .then((r) => r.data),
   // #2275 — refused (409) while the view still scopes zones or records;
-  // blocking lists scoped to it need the explicit acknowledgement.
+  // blocking lists scoped to it need the explicit acknowledgement, as does
+  // refusing the clients no other view matches (#7378).
   deleteView: (
     groupId: string,
     viewId: string,
-    opts: { acknowledgeBlocklistDetach?: boolean } = {},
-  ) =>
-    api.delete(`/dns/groups/${groupId}/views/${viewId}`, {
-      params: opts.acknowledgeBlocklistDetach
+    opts: {
+      acknowledgeBlocklistDetach?: boolean;
+      acknowledgeRefusedClients?: boolean;
+    } = {},
+  ) => {
+    const params = {
+      ...(opts.acknowledgeBlocklistDetach
         ? { acknowledge_blocklist_detach: true }
-        : undefined,
-    }),
+        : {}),
+      ...(opts.acknowledgeRefusedClients
+        ? { acknowledge_refused_clients: true }
+        : {}),
+    };
+    return api.delete(`/dns/groups/${groupId}/views/${viewId}`, {
+      params: Object.keys(params).length ? params : undefined,
+    });
+  },
 
   // TLD registry (#986) — the IANA root-zone list behind zone name_scope.
   // Read by anyone who can read DNS; refresh is superadmin-only and is the
@@ -15417,6 +15435,8 @@ export interface ApplianceRolesUpdate {
   dhcp_group_id?: string | null;
   tags?: Record<string, string>;
   firewall_extra?: string | null;
+  /** #7379: accept that a server group is left without a server. */
+  acknowledge_service_loss?: boolean;
 }
 
 export interface MtuFinding {
@@ -15435,8 +15455,6 @@ export interface MtuFinding {
  *
  * `consistent` is true when nobody reported — the absence of a reading is
  * not a fault, and every appliance installed before #1017 reports
-  /** #7379: accept that a server group is left without a server. */
-  acknowledge_service_loss?: boolean;
  * nothing. `answers` maps each distinct answer ("1400", or the literal
  * "default") to the hostnames giving it; "default" is deliberately not
  * the number 1500, because that would be a guess about hardware nobody
