@@ -27,7 +27,7 @@ from onelogin.saml2.xml_utils import OneLogin_Saml2_XML
 from app.config import settings as app_settings
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 from app.models.auth_provider import AuthProvider
 
 logger = structlog.get_logger(__name__)
@@ -415,7 +415,9 @@ async def claim_assertion(consumed: SAMLConsumeResult) -> bool:
         return False  # the schema requires an ID; a strict parse never gets here
     key = f"saml_assertion:{consumed.assertion_id}:used"
     try:
-        r = make_async_redis(app_settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            app_settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             return bool(await r.set(key, "1", ex=consumed.replay_window_seconds(), nx=True))
         finally:

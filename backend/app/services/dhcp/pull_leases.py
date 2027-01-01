@@ -74,7 +74,7 @@ from app.core.dns_names import (
     sanitize_hostname,
     sanitize_hostname_keep_case,
 )
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 from app.drivers.dhcp import get_driver, is_agentless
 from app.models.audit import AuditLog
 from app.models.dhcp import (
@@ -248,7 +248,9 @@ async def _renew_loop(key: str, token: str) -> None:
         client: Any = None
         try:
             client = make_async_redis(
-                settings.redis_url, socket_connect_timeout=_PASS_CLAIM_CONNECT_TIMEOUT
+                settings.redis_url,
+                socket_connect_timeout=_PASS_CLAIM_CONNECT_TIMEOUT,
+                socket_timeout=ANSWER_TIMEOUT_SECONDS,
             )
             kept = await client.eval(_RENEW_IF_OWNER, 1, key, token, _CLAIM_TTL_MS)
             if not kept:
@@ -278,7 +280,9 @@ async def _claim_key(key: str) -> tuple[bool, str | None]:
     client: Any = None
     try:
         client = make_async_redis(
-            settings.redis_url, socket_connect_timeout=_PASS_CLAIM_CONNECT_TIMEOUT
+            settings.redis_url,
+            socket_connect_timeout=_PASS_CLAIM_CONNECT_TIMEOUT,
+            socket_timeout=ANSWER_TIMEOUT_SECONDS,
         )
         got = await client.set(key, token, nx=True, px=_CLAIM_TTL_MS)
     except Exception as exc:  # noqa: BLE001 — fail open, see the docstring
@@ -305,7 +309,9 @@ async def _release_key(key: str, token: str | None) -> None:
     client: Any = None
     try:
         client = make_async_redis(
-            settings.redis_url, socket_connect_timeout=_PASS_CLAIM_CONNECT_TIMEOUT
+            settings.redis_url,
+            socket_connect_timeout=_PASS_CLAIM_CONNECT_TIMEOUT,
+            socket_timeout=ANSWER_TIMEOUT_SECONDS,
         )
         await client.eval(_RELEASE_IF_OWNER, 1, key, token)
     except Exception as exc:  # noqa: BLE001 — the TTL expires it

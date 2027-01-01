@@ -213,9 +213,11 @@ async def _acquire_lock_or_raise() -> Any:
     Returns the redis client so the caller can release it.
     """
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis  # noqa: PLC0415
 
-    client = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    client = make_async_redis(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     acquired = await client.set(RESET_LOCK_KEY, "1", nx=True, ex=RESET_LOCK_TTL_SECONDS)
     if not acquired:
         await client.aclose()
