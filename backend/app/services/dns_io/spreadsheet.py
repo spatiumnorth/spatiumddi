@@ -63,7 +63,7 @@ from app.models.dns import DNSRecord, DNSView, DNSZone
 from app.services.dns.cname_conflict import NameRow, refused_by_cname_rule
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
 from app.services.integration_ownership import ACME_RECORD_TAG
-from app.services.ipam_io.export import sanitize_cell, unescape_cell
+from app.services.ipam_io.export import sanitize_cell, unescape_cell, xlsx_text
 
 RECORD_COLUMNS: list[str] = [
     "id",
@@ -223,7 +223,7 @@ def to_xlsx(rows: list[dict[str, Any]]) -> bytes:
     ws.title = SHEET_TITLE
     ws.append(RECORD_COLUMNS)
     for row in rows:
-        ws.append([sanitize_cell(row.get(k)) for k in RECORD_COLUMNS])
+        ws.append([xlsx_text(sanitize_cell(row.get(k))) for k in RECORD_COLUMNS])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()

@@ -298,7 +298,7 @@ _LOGIN_CLAIM_OPEN = LoginClaim(allowed=True)
 def _login_fail_keys(username: str) -> tuple[str, str]:
     # Case-folded so ``Admin`` and ``admin`` share a budget, and hashed so the
     # key length is bounded whatever was submitted.
-    digest = hashlib.sha256(taken_key(username).encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(taken_key(username).encode("utf-8", "surrogatepass")).hexdigest()[:32]
     return f"login_fail:user:{digest}", _LOGIN_FAIL_GLOBAL_KEY
 
 

@@ -66,6 +66,7 @@ from app.core.auth_throttle import (
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.denial_audit import note_denial_audited
 from app.core.jwt_compat import JWTError
+from app.core.line_text import is_storable
 from app.core.mfa_enrol_proof import (
     ProofUnavailable,
     claim_flow,
@@ -702,6 +703,13 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
             detail="Too many login attempts. Try again shortly.",
             headers={"Retry-After": str(claim.retry_after)},
         )
+
+    # A name the database cannot hold belongs to nobody, and looking it up would
+    # fail the request without an audit row (#7469). Refused like any other.
+    if not is_storable(body.username):
+        burn_password_check(body.password)
+        await _audit_login_failure(db, request, body.username, reason="no_match")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     result = await db.execute(select(User).where(User.username == body.username))
     user = result.scalar_one_or_none()
