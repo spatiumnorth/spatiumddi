@@ -6,12 +6,14 @@ import {
   asnsApi,
   type BGPHijackDetection,
   type BGPHijackRpkiStatus,
+  type BGPTrackedPrefix,
   type BGPTrackedPrefixSource,
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
 import { HeaderButton } from "@/components/ui/header-button";
+import { countNoun } from "@/lib/count-noun";
 import { cn } from "@/lib/utils";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 
@@ -66,10 +68,7 @@ export function BgpMonitorTab({
   const [newPrefix, setNewPrefix] = useState("");
   const [err, setErr] = useState<string | null>(null);
   // #4212 — Stop tracking deletes the watch, and no further alerts fire.
-  const [stopTarget, setStopTarget] = useState<{
-    id: string;
-    prefix: string;
-  } | null>(null);
+  const [stopTarget, setStopTarget] = useState<BGPTrackedPrefix | null>(null);
   const [ackTarget, setAckTarget] = useState<BGPHijackDetection | null>(null);
   const [allowTarget, setAllowTarget] = useState<BGPHijackDetection | null>(
     null,
@@ -94,8 +93,10 @@ export function BgpMonitorTab({
 
   const refreshM = useMutation({
     mutationFn: () => asnsApi.refreshBgp(asnId),
-    onSuccess: invalidate,
+    onMutate: () => setErr(null),
     onError: (e) => setErr(errMsg(e, "BGP check failed")),
+    // #6993 — a check that fails keeps what it had found until then.
+    onSettled: invalidate,
   });
 
   const addM = useMutation({
@@ -135,6 +136,19 @@ export function BgpMonitorTab({
 
   const prefixes = prefixesQ.data ?? [];
   const hijacks = hijacksQ.data ?? [];
+  // What the last "Check BGP now" asked RIPEstat and got no answer to.
+  const checked = refreshM.data;
+  const unanswered: string[] = [];
+  if (checked && !checked.announced_list_answered) {
+    unanswered.push(
+      "RIPEstat did not say which prefixes this ASN announces, so some may be missing below.",
+    );
+  }
+  if (checked && checked.prefixes_unanswered > 0) {
+    unanswered.push(
+      `RIPEstat did not answer for ${checked.prefixes_unanswered} of ${countNoun(checked.prefixes_evaluated, "prefix", "prefixes")}. What is shown there is from the last check that was answered.`,
+    );
+  }
   // A refused Add is said inside Track a prefix while it is open (#5124);
   // once it is closed (Cancel, or Esc while the Add was in flight) the tab
   // says it, so the reason is never dropped.
@@ -180,6 +194,15 @@ export function BgpMonitorTab({
             Check BGP now
           </HeaderButton>
         </div>
+        {/* #6993 / #6994 — a check without an answer is not a check. */}
+        {unanswered.length > 0 && (
+          <div
+            role="status"
+            className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            {unanswered.join(" ")}
+          </div>
+        )}
         <div className="rounded-lg border">
           {hijacksQ.isLoading ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
@@ -283,6 +306,12 @@ export function BgpMonitorTab({
             </table>
           )}
         </div>
+        {hijacks.some((h) => !h.resolved_at) && (
+          <p className="mt-2 text-xs text-muted-foreground">
+            A detection stays open until RIPEstat shows that the announcement is
+            gone. The prefix is no longer yours? Stop tracking it.
+          </p>
+        )}
       </section>
 
       {/* Tracked prefixes */}
@@ -352,9 +381,7 @@ export function BgpMonitorTab({
                         className="rounded p-1 hover:bg-muted"
                         title="Stop tracking"
                         aria-label="Stop tracking"
-                        onClick={() =>
-                          setStopTarget({ id: p.id, prefix: p.prefix })
-                        }
+                        onClick={() => setStopTarget(p)}
                         {...deleteGate}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -414,7 +441,11 @@ export function BgpMonitorTab({
         title="Stop tracking prefix?"
         message={
           stopTarget
-            ? `Stop tracking ${stopTarget.prefix}? The watch is deleted and no further hijack alerts fire for it.`
+            ? `Stop tracking ${stopTarget.prefix}? The watch is deleted, its open detections are closed, and no further hijack alerts fire for it.${
+                stopTarget.source === "manual"
+                  ? ""
+                  : " While a ROA or RIPEstat still names it for this ASN, the next check tracks it again."
+              }`
             : null
         }
         confirmLabel="Stop tracking"

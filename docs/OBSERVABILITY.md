@@ -1494,7 +1494,7 @@ threat-analytics rules.
 | `server_unreachable` | Any DNS / DHCP server whose status is `unreachable` or `error`. `server_type` filters the family. A server that is being removed is left out at first: a DNS server for an hour (#6943), a DHCP server for six (#6977). |
 | `asn_holder_drift` / `asn_whois_unreachable` / `rpki_roa_expiring` / `rpki_roa_expired` | ASN / RPKI signals from the WHOIS + ROA refresh tasks (#85). |
 | `bgp_prefix_hijack` / `bgp_more_specific_announced` | BGP prefix-hijack signals (#527) — an unexpected origin AS announcing a tracked prefix (exact) or a more-specific sub-prefix of it. Backed by the `bgp_hijack_detection` latch table (see §9.1a). Per-detection severity: `critical` when RPKI says the announcement is **invalid**, `warning` when RPKI coverage is **unknown**. Seeded disabled (external-signal rules are noisy). |
-| `bgp_lg_session_down` / `bgp_lg_rpki_invalid_route` / `bgp_lg_unexpected_origin` / `bgp_lg_more_specific` / `bgp_lg_route_flap` / `bgp_lg_missing_advertisement` | BGP Looking Glass internal-RIB signals (#566) — the companion to `bgp_prefix_hijack` above that reads the operator's OWN live table via the receive-only collector (`bgp_lg_peer` / `bgp_lg_route`) instead of the public table. `session_down` fires on an enabled peer that stays out of `established` past a 2 min grace window anchored on `BGPLGPeer.down_since` (watermark set on first non-established observation, cleared on re-establish), auto-resolving the moment the session recovers. `rpki_invalid_route` fires on any active learned route whose ingest-computed `rpki_status` is `invalid`, always at `critical` severity. `unexpected_origin` / `more_specific` reuse the same `bgp_tracked_prefix` owned-prefix list #527 curates, matching an owned prefix exactly (`==`) or strictly more-specific (`<<`) against a learned route whose origin ASN is outside the expected set. `route_flap` fires when a route's lifetime `flap_count` crosses `threshold_percent` (reused as a raw flap-count floor, default 5) AND its `last_flap_at` is within the trailing 10 min window, so it flags currently-unstable paths rather than permanent scars. `missing_advertisement` fires on a `Subnet` flagged `bgp_should_advertise` with no active learned route covering it (`>>=`) across any peer. Gated on the `network.looking_glass` module; all six seeded **disabled** (need an operator-configured peer, and the tracked-prefix rules need at least one enabled `bgp_tracked_prefix`). |
+| `bgp_lg_session_down` / `bgp_lg_rpki_invalid_route` / `bgp_lg_unexpected_origin` / `bgp_lg_more_specific` / `bgp_lg_route_flap` / `bgp_lg_missing_advertisement` | BGP Looking Glass internal-RIB signals (#566) — the companion to `bgp_prefix_hijack` above that reads the operator's OWN live table via the receive-only collector (`bgp_lg_peer` / `bgp_lg_route`) instead of the public table. `session_down` fires on an enabled peer that stays out of `established` past a 2 min grace window anchored on `BGPLGPeer.down_since` (watermark set on first non-established observation, cleared on re-establish), auto-resolving the moment the session recovers. A collector that stops reporting raises one `session_down` alert of its own after the same grace, which names the sessions it last reported `established` and ends when it reports again (#6995); a disabled collector raises none. `rpki_invalid_route` fires on any active learned route whose ingest-computed `rpki_status` is `invalid`, always at `critical` severity. `unexpected_origin` / `more_specific` reuse the same `bgp_tracked_prefix` owned-prefix list #527 curates, matching an owned prefix exactly (`==`) or strictly more-specific (`<<`) against a learned route whose origin ASN is outside the expected set. `route_flap` fires when a route's lifetime `flap_count` crosses `threshold_percent` (reused as a raw flap-count floor, default 5) AND its `last_flap_at` is within the trailing 10 min window, so it flags currently-unstable paths rather than permanent scars. `missing_advertisement` fires on a `Subnet` flagged `bgp_should_advertise` with no active learned route covering it (`>>=`) across any peer. Gated on the `network.looking_glass` module; all six seeded **disabled** (need an operator-configured peer, and the tracked-prefix rules need at least one enabled `bgp_tracked_prefix`). |
 | `dhcp_discover_flood` | One client MAC sending DHCPDISCOVERs at or above `threshold_percent` per minute (reused as a count, default 30), or — when `min_free_addresses` is set — one relay forwarding DISCOVERs for that many distinct MACs in a window (#4737). Reads the per-source counts the Kea agents' DISCOVER watch ships; enabling the rule starts the watch on every Kea agent through the config bundle (#5704; `DHCP_DISCOVER_WATCH_ENABLED=1` / `=0` on an agent overrides), and the rule's row says when no agent is running it (Windows DHCP cannot be watched); a source resolving to a trashed scope or one with no live dynamic pool is ignored. Seeded **disabled**. |
 | `rogue_ra` | Unexpected IPv6 Router Advertisement on a monitored segment (#524) — the passive RA sniffer observed an RA whose `(group, source_ip, source_mac)` identity isn't an allowlisted router. Seeded **disabled** (needs `DHCP_RA_SNIFFER_ENABLED` + the `ipv6.router_advertisements` module). |
 | `ip_blocklisted` | An IP in scope for DNSBL monitoring appears on a curated RBL (#528) — a **latch** rule that auto-resolves when the IP is delisted or de-scoped. Gated on the `security.dnsbl` module + the `dnsbl_monitoring_enabled` sweep switch. |
@@ -1569,8 +1569,13 @@ alert rules above.
 watches on the public routing table (one row per `(asn, prefix)`). The
 poll auto-populates them from each public ASN's **RPKI ROAs** + the
 **RIPEstat `announced-prefixes`** feed; operators can also add
-`source="manual"` rows (never auto-pruned). `expected_origin_asn` is
-denormalised from the AS number for a fast mismatch compare, and
+`source="manual"` rows (never auto-pruned). A prefix that neither
+source names any more is dropped, but not while a detection is open on
+it: a hijack can displace your own announcement. One that somebody
+allowed an origin for stays until somebody stops tracking it. When
+RIPEstat does not answer, the set stays as it is; only an answered list
+(an empty one too) can take a prefix away (#6994). `expected_origin_asn`
+is denormalised from the AS number for a fast mismatch compare, and
 `allowed_origins` is the operator allowlist of *additional* legitimate
 origins (intentional multi-origin / anycast / DDoS-scrubbing).
 
@@ -1595,13 +1600,28 @@ origin opens a detection (`prefix_hijack` for the exact CIDR,
   multi-origin, never persisted as a detection.
 
 **Latch / auto-resolve.** An ongoing announcement bumps `last_seen_at`
-on the same row (one stable `AlertEvent` subject); the poll resolves
-detections whose announcement has been absent for the delist window
-(default 12 h), which auto-resolves the mirrored `AlertEvent` — the
+on the same row (one stable `AlertEvent` subject). A detection is
+resolved when RIPEstat has answered for that very prefix, no longer
+shows the announcement, and last showed it longer ago than the delist
+window (12 h); that auto-resolves the mirrored `AlertEvent` — the
 same latch-and-auto-resolve shape as the `domain_*` / `circuit_*`
-rules. Operators can `acknowledge` a detection (mutes the alert now)
+rules. Without an answer (a timeout, an error, monitoring switched off)
+nothing is resolved, however long it lasts: the detection stays open
+with the time it was last seen, and *Last checked* of the tracked
+prefix is the last look that was answered (#6993). `Check BGP now`
+follows the same rule and says when RIPEstat did not answer. Every
+check asks again; only an answer of the last five minutes is used twice.
+With many prefixes the page can say that the api did not answer in time.
+The check goes on all the same: look at *Last checked*.
+Operators can `acknowledge` a detection (mutes the alert now)
 or `allowlist-origin` (appends the origin to the tracked prefix's
-allowlist so it never fires again).
+allowlist so it never fires again). *Stop tracking* closes the open
+detections of the prefix, because nothing looks at it any more.
+
+**The prefix is no longer yours? Stop tracking it.** Its new owner goes
+on announcing it, so no answer will ever end the detection. While a ROA
+of yours or RIPEstat's list still names the prefix, the next check tracks
+it again. The list covers the last two weeks.
 
 **Worker model — two delivery paths.** The **periodic RIPEstat poll**
 (`app.tasks.bgp_hijack_poll.poll_bgp_hijacks`, beat-fired hourly) is
@@ -1616,6 +1636,24 @@ An **optional RIS Live WebSocket consumer**
 tracked prefixes and writes into the **same** detection table via the
 **same** `app.services.bgp.hijack_monitor` helpers, so it never
 becomes load-bearing. The feature works fully without it.
+
+**What RIPEstat is asked.** One question for each ASN that is due and two
+for each of its prefixes, one after the other. For 100 prefixes of one
+ASN that is about 800 questions a day at the default interval, and about
+4,800 when it is set to 1 h. RIPEstat sets no limit, but
+[asks](https://stat.ripe.net/docs/data-api/ripestat-data-api) whoever
+regularly sends more than 1,000 a day to get in touch. Of one prefix it
+names at most 1,000 more-specifics. When there are more, a hijack among
+the others is not seen, and an open `more_specific` detection is not
+resolved by itself: *Stop tracking* closes it.
+
+**How fresh RIPEstat's own data is.** Who announces a part of a prefix it
+knows within minutes. Who announces the prefix itself, and what an ASN
+announces, it takes from the full tables of RIPE's collectors, and these
+come [every eight hours](https://ris.ripe.net/docs/mrt/). So a hijack of
+a part of your prefix is found by the next check, and one of the whole
+prefix not before the next table, however often you ask. The RIS Live
+consumer sees both as they happen.
 
 **Surfaces.** Per-ASN **BGP Monitoring** tab on the ASN detail page
 (tracked prefixes + detections + `Check BGP now` + acknowledge /

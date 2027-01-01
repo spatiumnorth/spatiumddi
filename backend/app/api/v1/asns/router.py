@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
+import anyio
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -1105,12 +1106,24 @@ async def create_tracked_prefix(
 
 @router.delete("/bgp/tracked-prefixes/{prefix_id:uuid}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_tracked_prefix(prefix_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
-    from app.models.bgp_monitor import BGPTrackedPrefix  # noqa: PLC0415
+    """Stop tracking a prefix. Its open detections are closed with it."""
+    from datetime import UTC  # noqa: PLC0415
 
-    row = await db.get(BGPTrackedPrefix, prefix_id)
+    from app.models.bgp_monitor import BGPTrackedPrefix  # noqa: PLC0415
+    from app.services.bgp.hijack_monitor import open_detections  # noqa: PLC0415
+
+    # Locked before its detections are read: a check that is just writing about
+    # this prefix is waited for, and what it opened is closed here too.
+    row = await db.get(BGPTrackedPrefix, prefix_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="tracked prefix not found")
     display = str(row.prefix)
+    # Only an answer about the prefix ends a detection, and from here on
+    # nobody asks about it: an open one would never end (#6993).
+    now = datetime.now(UTC)
+    closed = await open_detections(db, row)
+    for detection in closed:
+        detection.resolved_at = now
     await db.delete(row)
     write_audit(
         db,
@@ -1119,6 +1132,7 @@ async def delete_tracked_prefix(prefix_id: uuid.UUID, db: DB, user: CurrentUser)
         resource_type="bgp_tracked_prefix",
         resource_id=str(prefix_id),
         resource_display=display,
+        new_value={"detections_resolved": len(closed)},
     )
     await db.commit()
 
@@ -1190,7 +1204,8 @@ async def allowlist_bgp_hijack_origin(
         raise HTTPException(status_code=404, detail="detection not found")
 
     if row.tracked_prefix_id is not None:
-        tracked = await db.get(BGPTrackedPrefix, row.tracked_prefix_id)
+        # Locked: somebody else may be allowing another origin for it.
+        tracked = await db.get(BGPTrackedPrefix, row.tracked_prefix_id, with_for_update=True)
         if tracked is not None:
             allowed = list(tracked.allowed_origins or [])
             if int(row.observed_origin_asn) not in allowed:
@@ -1214,8 +1229,13 @@ async def allowlist_bgp_hijack_origin(
 class RefreshBgpResult(BaseModel):
     asn_id: uuid.UUID
     asn_number: int
+    # False: RIPEstat did not send the list of prefixes the AS announces, so
+    # none was removed and new ones may be missing (#6994).
+    announced_list_answered: bool
     prefixes_added: int
     prefixes_evaluated: int
+    # Of those, how many RIPEstat did not answer for. They keep their state.
+    prefixes_unanswered: int
     detections_opened: int
     detections_resolved: int
 
@@ -1234,7 +1254,6 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
     from app.services.bgp.hijack_monitor import (  # noqa: PLC0415
         evaluate_tracked_prefix,
         refresh_tracked_prefixes_for_asn,
-        resolve_stale_detections,
     )
 
     asn = await db.get(ASN, asn_id)
@@ -1243,8 +1262,10 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
     if asn.kind == "private":
         raise HTTPException(status_code=400, detail="private ASN — no public routing presence")
 
+    # Each step is committed by itself (#6993), so no row stays locked while
+    # RIPEstat is asked for the next one: that takes minutes for a long list.
     now = _dt.now(_UTC)
-    added = await refresh_tracked_prefixes_for_asn(db, asn, now=now)
+    refresh = await refresh_tracked_prefixes_for_asn(db, asn, now=now)
     await db.flush()
 
     rows = (
@@ -1259,38 +1280,54 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
         .scalars()
         .all()
     )
-    evaluated = 0
-    opened = 0
-    for tracked in rows:
-        summary = await evaluate_tracked_prefix(db, tracked, now=now)
-        evaluated += 1
-        opened += summary["opened"]
-        tracked.next_check_at = now
-    resolved = await resolve_stale_detections(db, asn_id=asn_id, now=now)
-
-    write_audit(
-        db,
-        user=user,
-        action="refresh_bgp",
-        resource_type="asn",
-        resource_id=str(asn_id),
-        resource_display=f"AS{asn.number}",
-        new_value={
-            "prefixes_added": added,
-            "prefixes_evaluated": evaluated,
-            "detections_opened": opened,
-            "detections_resolved": resolved,
-        },
-    )
     await db.commit()
-    return RefreshBgpResult(
+
+    done = RefreshBgpResult(
         asn_id=asn_id,
         asn_number=int(asn.number),
-        prefixes_added=added,
-        prefixes_evaluated=evaluated,
-        detections_opened=opened,
-        detections_resolved=resolved,
+        announced_list_answered=refresh.announced_answered,
+        prefixes_added=refresh.added,
+        prefixes_evaluated=0,
+        prefixes_unanswered=0,
+        detections_opened=0,
+        detections_resolved=0,
     )
+
+    async def _log(result: str) -> None:
+        write_audit(
+            db,
+            user=user,
+            action="refresh_bgp",
+            resource_type="asn",
+            resource_id=str(asn_id),
+            resource_display=f"AS{done.asn_number}",
+            new_value=done.model_dump(exclude={"asn_id", "asn_number"}),
+            result=result,
+        )
+        await db.commit()
+
+    try:
+        for tracked in rows:
+            summary = await evaluate_tracked_prefix(db, tracked, now=now)
+            if summary is None:
+                continue
+            tracked.next_check_at = now
+            await db.commit()
+            done.prefixes_evaluated += 1
+            done.prefixes_unanswered += int(summary["unavailable"])
+            done.detections_opened += summary["opened"]
+            done.detections_resolved += summary["resolved"]
+    except BaseException:
+        # What was written before the failure stays, so the log has it. A stop
+        # of the api cancels a check that runs too long for it, and would
+        # cancel these lines as well.
+        with anyio.CancelScope(shield=True):
+            await db.rollback()
+            await db.refresh(user)
+            await _log("error")
+        raise
+    await _log("success")
+    return done
 
 
 __all__ = ["router"]

@@ -119,10 +119,10 @@ async def test_evaluate_opens_detection_on_unexpected_origin(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64999, "holder": "EVIL"}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -148,14 +148,14 @@ async def test_evaluate_skips_expected_and_allowlisted_origins(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24", allowed=[64501])
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         # Both the expected origin and an allowlisted extra origin.
         return {
             "available": True,
             "asns": [{"asn": 64500}, {"asn": 64501}],
         }
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -183,10 +183,10 @@ async def test_evaluate_invalid_gets_critical_severity(
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
     await db_session.flush()
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64999}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -207,11 +207,11 @@ async def test_evaluate_detects_more_specific(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         # Exact prefix announced correctly by us.
         return {"available": True, "asns": [{"asn": 64500}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {
             "available": True,
             "prefixes": [
@@ -249,10 +249,10 @@ async def test_latch_dedup_and_resolve(
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64999}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)
@@ -271,11 +271,15 @@ async def test_latch_dedup_and_resolve(
     assert rows[0].last_seen_at == t1
     assert rows[0].resolved_at is None
 
-    # Now the announcement delists — no re-observation, then the sweep
-    # runs past the delist window.
+    # Now the announcement delists — an answer without it, past the
+    # delist window.
+    async def _gone(resource: str, **_: int) -> dict:
+        return {"available": True, "asns": [{"asn": 64500}]}
+
+    monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _gone)
     later = t1 + hm.DEFAULT_DELIST_WINDOW + timedelta(hours=1)
-    resolved = await hm.resolve_stale_detections(db_session, asn_id=asn.id, now=later)
-    assert resolved == 1
+    s3 = await hm.evaluate_tracked_prefix(db_session, tracked, now=later)
+    assert s3["resolved"] == 1
     rows = (await db_session.execute(select(BGPHijackDetection))).scalars().all()
     assert rows[0].resolved_at == later
 
@@ -385,9 +389,10 @@ async def test_alert_skips_acknowledged_detection(db_session: AsyncSession) -> N
 
 async def test_pruned_tracked_prefix_keeps_open_detection(db_session: AsyncSession) -> None:
     """The FK is ``ON DELETE SET NULL`` (not CASCADE) so pruning a tracked
-    prefix — which the poll does the moment a victim prefix drops out of
-    RIPEstat / ROA sources, i.e. mid-hijack — leaves every open detection
-    intact with a NULL ``tracked_prefix_id`` and keeps it latched."""
+    prefix — which the poll did, before #6993, the moment a victim prefix
+    dropped out of RIPEstat / ROA sources, i.e. mid-hijack — leaves every
+    open detection intact with a NULL ``tracked_prefix_id`` and keeps it
+    latched."""
     asn = await _asn(db_session, 64500)
     tracked = await _tracked(db_session, asn, "192.0.2.0/24")
     # Capture ids while the ORM objects are still live — they're expired
@@ -435,9 +440,15 @@ async def test_pruned_tracked_prefix_keeps_open_detection(db_session: AsyncSessi
     assert str(tracked_prefix) == "192.0.2.0/24"
     assert det_asn_id == asn_id
 
-    # resolve_stale_detections still keys off asn_id + last_seen_at, so a
-    # freshly-seen (NULL-FK) detection is NOT resolved before the window.
-    resolved = await hm.resolve_stale_detections(db_session, asn_id=asn_id, now=now)
+    # A detection is found by the prefix it names, not by the FK, and a
+    # freshly-seen one is NOT resolved before the window.
+    again = BGPTrackedPrefix(
+        asn_id=asn_id, prefix="192.0.2.0/24", expected_origin_asn=64500, source="announced"
+    )
+    assert [d.id for d in await hm.open_detections(db_session, again)] == [det_id]
+    resolved = await hm.resolve_stale_detections(
+        db_session, again, answered={hm.KIND_PREFIX_HIJACK}, now=now
+    )
     assert resolved == 0
 
     # The alert matcher renders off tracked_prefix / observed_prefix (never
@@ -513,13 +524,13 @@ async def test_poll_refresh_gated_by_cadence(
     await _enable_bgp(db_session)
     await db_session.commit()
 
-    async def _announced(number: int) -> dict:
+    async def _announced(number: int, **_: int) -> dict:
         return {"available": True, "prefixes": [{"prefix": "192.0.2.0/24"}]}
 
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64500}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_announced_prefixes", _announced)
@@ -529,7 +540,7 @@ async def test_poll_refresh_gated_by_cadence(
     calls = {"n": 0}
     real_refresh = poll_mod.refresh_tracked_prefixes_for_asn
 
-    async def _spy(db: AsyncSession, asn: ASN, *, now: datetime) -> int:
+    async def _spy(db: AsyncSession, asn: ASN, *, now: datetime) -> hm.TrackedRefresh:
         calls["n"] += 1
         return await real_refresh(db, asn, now=now)
 
@@ -581,10 +592,10 @@ async def test_poll_does_not_resolve_when_unavailable(
     det_id = det.id
 
     # RIPEstat soft outage — everything comes back unavailable.
-    async def _unavail(resource: str) -> dict:
+    async def _unavail(resource: str, **_: int) -> dict:
         return {"available": False}
 
-    async def _announced(number: int) -> dict:
+    async def _announced(number: int, **_: int) -> dict:
         return {"available": False}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _unavail)
@@ -632,13 +643,13 @@ async def test_poll_resolves_when_available_and_delisted(
     det_id = det.id
 
     # Available, but the hijacker origin is gone (only the legit origin).
-    async def _overview(resource: str) -> dict:
+    async def _overview(resource: str, **_: int) -> dict:
         return {"available": True, "asns": [{"asn": 64500}]}
 
-    async def _related(resource: str) -> dict:
+    async def _related(resource: str, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
-    async def _announced(number: int) -> dict:
+    async def _announced(number: int, **_: int) -> dict:
         return {"available": True, "prefixes": []}
 
     monkeypatch.setattr(bgp_pkg, "fetch_prefix_overview", _overview)

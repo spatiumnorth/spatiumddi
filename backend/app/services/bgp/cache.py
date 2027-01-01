@@ -12,7 +12,8 @@ Two TTLs are exported as constants:
 
 * :data:`RIPESTAT_TTL_SECONDS` — 6 h (RIPEstat data refreshes a few
   times a day; 6 h is comfortably below the upstream cadence and
-  caps the per-worker heat on the public API).
+  caps the per-worker heat on the public API). The hijack monitor
+  takes newer answers only: its ``MAX_ANSWER_AGE_SECONDS``.
 * :data:`PEERINGDB_TTL_SECONDS` — 24 h (PeeringDB asks consumers to
   cache; the registered-network metadata changes infrequently).
 """
@@ -32,13 +33,15 @@ _cache: dict[tuple[str, str], tuple[float, Any]] = {}
 def get(source: str, query_key: str, ttl_seconds: int) -> Any | None:
     """Return cached payload for the key, or ``None`` if missing /
     stale.
+
+    A stale entry stays until a new answer takes its place: it is too old for
+    this caller, and another one may take older answers (#6993).
     """
     entry = _cache.get((source, query_key))
     if entry is None:
         return None
     fetched_at, payload = entry
     if time.monotonic() - fetched_at > ttl_seconds:
-        _cache.pop((source, query_key), None)
         return None
     return payload
 

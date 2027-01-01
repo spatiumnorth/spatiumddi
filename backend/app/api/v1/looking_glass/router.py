@@ -82,6 +82,13 @@ from app.models.vrf import VRF
 from app.services.bgp.hijack_monitor import RPKI_INVALID
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
 from app.services.looking_glass.reverse_lookup import best_route_for_ip
+from app.services.looking_glass.session_state import (
+    SESSION_UNKNOWN,
+    collector_reports,
+    current_session_state,
+    last_reported_state,
+    lost_collector_subject_id,
+)
 from app.services.looking_glass.vrf_match import normalize_rt
 
 from .schemas import (
@@ -235,7 +242,7 @@ async def delete_collector(collector_id: uuid.UUID, db: DB, user: CurrentUser) -
 # ── Peers ───────────────────────────────────────────────────────────────
 
 
-def _peer_to_read(p: BGPLGPeer) -> PeerRead:
+def _peer_to_read(p: BGPLGPeer, collector: LookingGlassCollector) -> PeerRead:
     return PeerRead(
         id=p.id,
         name=p.name,
@@ -251,7 +258,8 @@ def _peer_to_read(p: BGPLGPeer) -> PeerRead:
         import_filter=p.import_filter or {"mode": "accept_all"},
         enabled=p.enabled,
         description=p.description,
-        session_state=p.session_state,
+        session_state=current_session_state(p, collector),
+        last_reported_state=last_reported_state(p, collector),
         uptime_started_at=p.uptime_started_at,
         prefixes_received=p.prefixes_received,
         prefixes_accepted=p.prefixes_accepted,
@@ -268,11 +276,15 @@ def _peer_to_read(p: BGPLGPeer) -> PeerRead:
 async def list_peers(
     db: DB, _: CurrentUser, collector_id: uuid.UUID | None = None
 ) -> list[PeerRead]:
-    q = select(BGPLGPeer).order_by(BGPLGPeer.name)
+    q = (
+        select(BGPLGPeer, LookingGlassCollector)
+        .join(LookingGlassCollector, LookingGlassCollector.id == BGPLGPeer.collector_id)
+        .order_by(BGPLGPeer.name)
+    )
     if collector_id is not None:
         q = q.where(BGPLGPeer.collector_id == collector_id)
-    rows = (await db.execute(q)).scalars().all()
-    return [_peer_to_read(p) for p in rows]
+    rows = (await db.execute(q)).all()
+    return [_peer_to_read(p, c) for p, c in rows]
 
 
 @router.post("/peers", response_model=PeerRead, status_code=status.HTTP_201_CREATED)
@@ -315,7 +327,7 @@ async def create_peer(body: PeerCreate, db: DB, user: CurrentUser) -> PeerRead:
     collect_wake(looking_glass_collector_channel(p.collector_id))
     await db.commit()
     await db.refresh(p)
-    return _peer_to_read(p)
+    return _peer_to_read(p, await db.get_one(LookingGlassCollector, p.collector_id))
 
 
 @router.get("/peers/{peer_id}", response_model=PeerRead)
@@ -323,7 +335,7 @@ async def get_peer(peer_id: uuid.UUID, db: DB, _: CurrentUser) -> PeerRead:
     p = await db.get(BGPLGPeer, peer_id)
     if p is None:
         raise HTTPException(status_code=404, detail="Peer not found")
-    return _peer_to_read(p)
+    return _peer_to_read(p, await db.get_one(LookingGlassCollector, p.collector_id))
 
 
 @router.get("/peers/{peer_id}/detail", response_model=PeerDetailResponse)
@@ -335,8 +347,9 @@ async def get_peer_detail(peer_id: uuid.UUID, db: DB, _: CurrentUser) -> PeerDet
     ASN/router links (when set), an aggregate view over its learned RIB
     (``bgp_lg_route`` rows for this peer), and any open ``bgp_lg_*`` alerts
     that reference it — either directly (``bgp_lg_session_down``, subject
-    type ``bgp_lg_peer``) or via one of its routes (every other
-    ``bgp_lg_*`` rule type, subject type ``bgp_lg_route``).
+    type ``bgp_lg_peer``, for the session or for its lost collector) or via
+    one of its routes (every other ``bgp_lg_*`` rule type, subject type
+    ``bgp_lg_route``).
     """
     p = await db.get(BGPLGPeer, peer_id)
     if p is None:
@@ -458,7 +471,10 @@ async def get_peer_detail(peer_id: uuid.UUID, db: DB, _: CurrentUser) -> PeerDet
         (await db.execute(select(BGPLGRoute.id).where(BGPLGRoute.peer_id == p.id))).scalars().all()
     )
     subject_match = [
-        and_(AlertEvent.subject_type == "bgp_lg_peer", AlertEvent.subject_id == str(p.id))
+        and_(
+            AlertEvent.subject_type == "bgp_lg_peer",
+            AlertEvent.subject_id.in_([str(p.id), lost_collector_subject_id(collector.id)]),
+        )
     ]
     if route_ids:
         route_id_strs = [str(rid) for rid in route_ids]
@@ -488,7 +504,7 @@ async def get_peer_detail(peer_id: uuid.UUID, db: DB, _: CurrentUser) -> PeerDet
     ]
 
     return PeerDetailResponse(
-        peer=_peer_to_read(p),
+        peer=_peer_to_read(p, collector),
         collector=PeerDetailCollector.model_validate(collector),
         matched_asn=matched_asn,
         peer_router=peer_router,
@@ -537,6 +553,10 @@ async def update_peer(peer_id: uuid.UUID, body: PeerUpdate, db: DB, user: Curren
 
     for k, v in changes.items():
         setattr(p, k, v)
+    if p.collector_id != old_collector_id:
+        # The new collector has not seen the session yet (#6995).
+        p.session_state = SESSION_UNKNOWN
+        p.uptime_started_at = None
 
     # md5_password: truthy -> rotate; "" -> clear; omitted/None -> keep
     # (mirrors NetworkDeviceUpdate's secret-rotation convention).
@@ -587,7 +607,7 @@ async def update_peer(peer_id: uuid.UUID, body: PeerUpdate, db: DB, user: Curren
         collect_wake(looking_glass_collector_channel(old_collector_id))
     await db.commit()
     await db.refresh(p)
-    return _peer_to_read(p)
+    return _peer_to_read(p, await db.get_one(LookingGlassCollector, p.collector_id))
 
 
 @router.delete("/peers/{peer_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
@@ -634,11 +654,14 @@ async def list_sessions(
             collector_id=c.id,
             collector_name=c.name,
             collector_status=c.status,
+            collector_enabled=c.enabled,
+            collector_last_seen_at=c.last_seen_at,
             local_asn=p.local_asn,
             peer_asn=p.peer_asn,
             peer_address=p.peer_address,
             enabled=p.enabled,
-            session_state=p.session_state,
+            session_state=current_session_state(p, c),
+            last_reported_state=last_reported_state(p, c),
             uptime_started_at=p.uptime_started_at,
             prefixes_received=p.prefixes_received,
             prefixes_accepted=p.prefixes_accepted,
@@ -966,10 +989,18 @@ async def dashboard_summary(db: DB, _: CurrentUser) -> LookingGlassDashboardSumm
     "low-thousands" RIB is never pulled client-side just to compute a
     KPI number.
     """
-    peers = (await db.execute(select(BGPLGPeer).where(BGPLGPeer.enabled.is_(True)))).scalars().all()
+    peers = (
+        await db.execute(
+            select(BGPLGPeer, LookingGlassCollector)
+            .join(LookingGlassCollector, LookingGlassCollector.id == BGPLGPeer.collector_id)
+            .where(BGPLGPeer.enabled.is_(True))
+        )
+    ).all()
+    seen = [p.session_state for p, c in peers if collector_reports(c)]
     peers_total = len(peers)
-    peers_established = sum(1 for p in peers if p.session_state == "established")
-    peers_down = peers_total - peers_established
+    peers_established = seen.count("established")
+    peers_down = len(seen) - peers_established
+    peers_unknown = peers_total - len(seen)
 
     rpki_invalid = (
         await db.execute(
@@ -991,6 +1022,7 @@ async def dashboard_summary(db: DB, _: CurrentUser) -> LookingGlassDashboardSumm
         peers_total=peers_total,
         peers_established=peers_established,
         peers_down=peers_down,
+        peers_unknown=peers_unknown,
         routes_rpki_invalid=rpki_invalid,
         routes_flapping=flapping,
     )

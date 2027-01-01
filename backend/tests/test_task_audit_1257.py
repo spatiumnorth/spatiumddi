@@ -144,7 +144,6 @@ async def test_blocklist_feed_refresh_is_audited_only_when_it_changes_entries(
 _NOT_AUDITED: dict[str, str] = {
     "acme.py": "order rows are internal state; the cert swap is audited in acme_client.orchestrator",
     "agent_bundles.py": "rebuilds a derived config cache; the mutation that caused it was audited",
-    "bgp_hijack_poll.py": "records observed events (monitor output), not operator state",
     "dhcp_lease_history_prune.py": "retention pruning of history rows",
     "looking_glass.py": "records observed BGP state from collectors (read-only mirror)",
     "pcap.py": "capture job lifecycle; start/stop are audited by the API handlers",

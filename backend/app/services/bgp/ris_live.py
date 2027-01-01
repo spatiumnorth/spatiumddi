@@ -139,6 +139,7 @@ async def _handle_message(raw: str, index: dict[int, list[BGPTrackedPrefix]]) ->
         return 0
 
     opened = 0
+    seen = False
     now = datetime.now(UTC)
     async with task_session() as db:
         for ann in announcements:
@@ -166,9 +167,11 @@ async def _handle_message(raw: str, index: dict[int, list[BGPTrackedPrefix]]) ->
                     source="ris_live",
                     detail={"peer": data.get("peer"), "path": data.get("path")},
                 )
+                seen = True
                 if was_opened:
                     opened += 1
-        if opened:
+        # Also when none was opened: one that is seen again is not over (#6993).
+        if seen:
             await db.commit()
     return opened
 

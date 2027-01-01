@@ -250,8 +250,12 @@ class PeerRead(BaseModel):
     import_filter: dict[str, Any]
     enabled: bool
     description: str
-    # Runtime state (collector-reported via heartbeat).
+    # Runtime state (collector-reported via heartbeat). ``session_state`` is
+    # "unknown" while the collector does not report (#6995); the other fields
+    # stay as reported last. ``last_reported_state`` is null until a collector
+    # has reported about the peer.
     session_state: str
+    last_reported_state: str | None
     uptime_started_at: datetime | None
     prefixes_received: int
     prefixes_accepted: int
@@ -284,11 +288,15 @@ class SessionRead(BaseModel):
     collector_id: uuid.UUID
     collector_name: str
     collector_status: str
+    collector_enabled: bool
+    collector_last_seen_at: datetime | None
     local_asn: int
     peer_asn: int
     peer_address: str
     enabled: bool
+    # "unknown" while the collector does not report, as in ``PeerRead``.
     session_state: str
+    last_reported_state: str | None
     uptime_started_at: datetime | None
     prefixes_received: int
     prefixes_accepted: int
@@ -380,8 +388,11 @@ class LookingGlassDashboardSummary(BaseModel):
     like DNSServer/DHCPServer)."""
 
     peers_total: int
+    # Each enabled peer is in one of these three counts. "Unknown": its
+    # collector does not report, so nobody sees the session (#6995).
     peers_established: int
     peers_down: int
+    peers_unknown: int
     routes_rpki_invalid: int
     routes_flapping: int
 
@@ -456,6 +467,7 @@ class PeerDetailCollector(BaseModel):
     host: str | None
     status: str
     last_seen_ip: str | None
+    last_seen_at: datetime | None
     agent_version: str | None
     enabled: bool
 

@@ -18,8 +18,9 @@ Two tables extend the ASN subsystem with route-origin monitoring:
   the latch/dedup state: the poll opens a row (``resolved_at`` NULL) the
   first time it sees an unexpected origin announcing a tracked prefix,
   bumps ``last_seen_at`` while the announcement persists, and resolves
-  the row (``resolved_at`` set) once the announcement has been absent
-  for the delisting window. The alert evaluator reads *active* rows and
+  the row (``resolved_at`` set) once an answer about that prefix shows
+  the announcement gone, past the delisting window. Without an answer it
+  stays open (#6993). The alert evaluator reads *active* rows and
   mirrors their lifecycle into ``AlertEvent`` — exactly the pattern the
   RPKI-ROA state ladder + the domain latch rules use.
 
@@ -81,7 +82,8 @@ class BGPTrackedPrefix(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # ``roa`` | ``announced`` | ``both`` | ``manual``. Manual rows are
     # never auto-pruned; auto rows (roa / announced / both) are
-    # reconciled against the live sources each pass.
+    # reconciled against the live sources each pass, and stay while a
+    # detection is open on them or an origin is allowed for them.
     source: Mapped[str] = mapped_column(
         String(16), nullable=False, default="roa", server_default=sa_text("'roa'")
     )
@@ -103,6 +105,7 @@ class BGPTrackedPrefix(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # purely informational for the UI (does not gate detection).
     last_seen_origins: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
+    # The last look that RIPEstat answered in full.
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Per-row gate: the poll only re-evaluates a prefix whose
     # ``next_check_at`` is NULL or elapsed, then bumps it forward by the
@@ -130,14 +133,14 @@ class BGPHijackDetection(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     # ``ON DELETE SET NULL`` (NOT cascade): the poll prunes a tracked
-    # prefix (``db.delete``) the moment it disappears from RIPEstat /
-    # ROA sources — which is EXACTLY what happens to a victim prefix
-    # while it's being hijacked (the legitimate announcement drops out
-    # of the routing table). A cascade would then delete every open
-    # detection + orphan its ``AlertEvent``, clearing the alarm at the
-    # worst moment. The detection carries ``tracked_prefix`` (the CIDR
-    # string) + ``asn_id`` independently, so it stays open/latched and
-    # keeps alerting even after the FK goes NULL.
+    # prefix (``db.delete``) that disappeared from RIPEstat / ROA sources,
+    # and a cascade would take the history of its detections with it. It
+    # does not prune one with an open detection (#6993): a victim prefix
+    # disappears from those sources WHILE it is being hijacked (the
+    # legitimate announcement drops out of the routing table), and a
+    # prefix that is not tracked is not looked at. The detection carries
+    # ``tracked_prefix`` (the CIDR string) + ``asn_id`` independently, so
+    # it is found without the FK too.
     tracked_prefix_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("bgp_tracked_prefix.id", ondelete="SET NULL"),

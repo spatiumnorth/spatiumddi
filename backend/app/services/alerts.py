@@ -97,6 +97,10 @@ from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 # deliberately not in ``RULE_TYPES`` (operators cannot create one).
 from app.services.ipam.mac_history import OBSERVED_SOURCES
 from app.services.ipam.new_device import TYPED_SOURCES
+from app.services.looking_glass.session_state import (
+    collector_reports,
+    lost_collector_subject_id,
+)
 from app.services.upgrades.alerts import (
     RULE_TYPE_CLUSTER_UPGRADE_FAILED as _CLUSTER_UPGRADE_FAILED,
 )
@@ -1047,6 +1051,8 @@ _CIRCUIT_STATUS_CHANGE_DESTS: frozenset[str] = frozenset({"suspended", "decom"})
 # _matching_bgp_lg_session_down_subjects) — mirrors
 # _FIREWALL_STALE_GRACE's stalled_since pattern exactly.
 _BGP_LG_SESSION_DOWN_GRACE = timedelta(minutes=2)
+# How many sessions of a lost collector its alert names before it counts the rest.
+_BGP_LG_UNSEEN_NAMED = 5
 
 # route_flap: a route counts as "flapping" once its lifetime
 # withdraw-count crosses the floor AND the most recent flap was within
@@ -2926,7 +2932,7 @@ async def _matching_bgp_hijack_subjects(
 
 async def _matching_bgp_lg_session_down_subjects(
     db: AsyncSession,
-    rule: AlertRule,  # noqa: ARG001 — symmetry with sibling evaluators
+    rule: AlertRule,
     now: datetime,
 ) -> list[tuple[str, str, str]]:
     """``bgp_lg_session_down`` — an enabled peer whose session is not
@@ -2939,20 +2945,33 @@ async def _matching_bgp_lg_session_down_subjects(
     pattern exactly. A converged session auto-resolves via
     ``evaluate_all``'s standard "subject no longer matches" diff; no
     explicit resolve logic needed here.
+
+    #6995: "established" says nothing once the collector that reported it is
+    lost. A lost collector matches once, however many sessions it held, and
+    only when one of them was established: a session that was down before has
+    a match of its own. It gets the same grace, for after an outage of the
+    control plane itself every collector is marked lost until its next
+    heartbeat. A collector that is switched off is meant to see nothing, like
+    a disabled peer.
     """
     rows = (
         await db.execute(
             select(BGPLGPeer, LookingGlassCollector)
             .join(LookingGlassCollector, LookingGlassCollector.id == BGPLGPeer.collector_id)
             .where(BGPLGPeer.enabled.is_(True))
+            .order_by(LookingGlassCollector.name, BGPLGPeer.name)
         )
     ).all()
 
     matches: list[tuple[str, str, str]] = []
+    unseen: dict[LookingGlassCollector, list[str]] = {}
     for peer, collector in rows:
-        if peer.session_state == "established":
+        display = f"{peer.name} (AS{peer.peer_asn} @ {peer.peer_address})"
+        if peer.session_state == "established" or not collector.enabled:
             if peer.down_since is not None:
                 peer.down_since = None
+            if collector.enabled and not collector_reports(collector):
+                unseen.setdefault(collector, []).append(display)
             continue
         if peer.down_since is None:
             peer.down_since = now  # first observation — start the grace clock
@@ -2964,7 +2983,6 @@ async def _matching_bgp_lg_session_down_subjects(
             if collector.status != "active"
             else f"collector '{collector.name}' is reporting normally"
         )
-        display = f"{peer.name} (AS{peer.peer_asn} @ {peer.peer_address})"
         message = (
             f"BGP Looking Glass session '{peer.name}' to AS{peer.peer_asn} "
             f"({peer.peer_address}) has been {peer.session_state} since "
@@ -2972,6 +2990,34 @@ async def _matching_bgp_lg_session_down_subjects(
             f"prefixes received; {collector_note}."
         )
         matches.append((str(peer.id), display, message))
+
+    raised: set[str] = set()
+    if unseen:
+        raised = set(
+            await db.scalars(
+                select(AlertEvent.subject_id).where(
+                    AlertEvent.rule_id == rule.id,
+                    or_(AlertEvent.resolved_at.is_(None), _resolved_by_hand()),
+                )
+            )
+        )
+    for collector, sessions in unseen.items():
+        subject_id = lost_collector_subject_id(collector.id)
+        # The last change of a lost collector's row is the sweep's mark, until
+        # somebody edits it. So the grace is for a new alert only: an edit does
+        # not end the one that stands, or repeat one that was resolved by hand.
+        if subject_id not in raised and (now - collector.modified_at) <= _BGP_LG_SESSION_DOWN_GRACE:
+            continue
+        since = collector.last_seen_at
+        named = ", ".join(sessions[:_BGP_LG_UNSEEN_NAMED])
+        if len(sessions) > _BGP_LG_UNSEEN_NAMED:
+            named += f" and {len(sessions) - _BGP_LG_UNSEEN_NAMED} more"
+        message = (
+            f"BGP Looking Glass collector '{collector.name}' ({collector.status}) has not "
+            f"reported{f' since {since.isoformat()}' if since else ''}, so nobody sees whether "
+            f"its sessions still stand. Last reported established: {named}."
+        )
+        matches.append((subject_id, f"collector {collector.name}", message))
     return matches
 
 
@@ -8575,6 +8621,8 @@ async def seed_bgp_lg_alert_rules() -> None:
                 "Established for longer than a short grace window. Shows the last "
                 "known prefix count and cross-references the owning collector's "
                 "own health. Auto-resolves the moment the session re-establishes. "
+                "Fires once for a collector that no longer reports, naming the "
+                "sessions it last reported Established. "
                 "Enable once you've configured at least one peer under "
                 "Network → BGP Looking Glass."
             ),

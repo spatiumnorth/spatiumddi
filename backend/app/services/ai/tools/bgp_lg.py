@@ -28,6 +28,11 @@ from app.models.auth import User
 from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
 from app.services.ai.tools.base import register_tool
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
+from app.services.looking_glass.session_state import (
+    current_session_state,
+    current_session_state_sql,
+    last_reported_state,
+)
 
 _MODULE = "network.looking_glass"
 
@@ -60,15 +65,21 @@ def _route_dict(row: BGPLGRoute) -> dict[str, Any]:
     }
 
 
-def _session_dict(peer: BGPLGPeer, collector_name: str | None) -> dict[str, Any]:
+def _session_dict(peer: BGPLGPeer, collector: LookingGlassCollector) -> dict[str, Any]:
     return {
         "id": str(peer.id),
         "name": peer.name,
         "collector_id": str(peer.collector_id),
-        "collector_name": collector_name,
+        "collector_name": collector.name,
+        "collector_status": collector.status,
+        "collector_enabled": collector.enabled,
+        "collector_last_seen_at": (
+            collector.last_seen_at.isoformat() if collector.last_seen_at else None
+        ),
         "peer_asn": int(peer.peer_asn),
         "peer_address": str(peer.peer_address),
-        "session_state": peer.session_state,
+        "session_state": current_session_state(peer, collector),
+        "last_reported_state": last_reported_state(peer, collector),
         "uptime_started_at": (
             peer.uptime_started_at.isoformat() if peer.uptime_started_at else None
         ),
@@ -323,7 +334,10 @@ class FindLgSessionsArgs(BaseModel):
     collector_id: UUID | None = Field(default=None, description="Restrict to one collector.")
     session_state: str | None = Field(
         default=None,
-        description="Filter by state: idle/connect/active/opensent/openconfirm/established.",
+        description=(
+            "Filter by state: idle/connect/active/opensent/openconfirm/established, or "
+            "unknown (nobody sees the session now)."
+        ),
     )
     limit: int = Field(default=100, ge=1, le=500)
 
@@ -334,7 +348,10 @@ class FindLgSessionsArgs(BaseModel):
     description=(
         "List BGP Looking Glass peer sessions with their current state "
         "(established/idle/etc.), uptime, and received/accepted prefix "
-        "counts — the Sessions-tab feed. Use for 'which BGP sessions are "
+        "counts — the Sessions-tab feed. State 'unknown' means that nobody "
+        "sees the session now, usually because its collector is unreachable or "
+        "disabled (see collector_status, collector_enabled): say so, and give "
+        "the last reported state as the past. Use for 'which BGP sessions are "
         "down?' or 'how many prefixes is each peer sending us?'."
     ),
     args_model=FindLgSessionsArgs,
@@ -345,17 +362,17 @@ class FindLgSessionsArgs(BaseModel):
 async def find_bgp_lg_sessions(
     db: AsyncSession, user: User, args: FindLgSessionsArgs
 ) -> dict[str, Any]:
-    stmt = select(BGPLGPeer, LookingGlassCollector.name).join(
+    stmt = select(BGPLGPeer, LookingGlassCollector).join(
         LookingGlassCollector, BGPLGPeer.collector_id == LookingGlassCollector.id
     )
     if args.collector_id is not None:
         stmt = stmt.where(BGPLGPeer.collector_id == args.collector_id)
     if args.session_state:
-        stmt = stmt.where(BGPLGPeer.session_state == args.session_state)
+        stmt = stmt.where(current_session_state_sql() == args.session_state)
     stmt = stmt.order_by(BGPLGPeer.name).limit(args.limit)
     rows = (await db.execute(stmt)).all()
     return {
-        "sessions": [_session_dict(peer, collector_name) for peer, collector_name in rows],
+        "sessions": [_session_dict(peer, collector) for peer, collector in rows],
         "count": len(rows),
     }
 

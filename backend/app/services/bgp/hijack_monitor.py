@@ -30,9 +30,9 @@ RPKI status semantics (reusing the ROA data already pulled by
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 import structlog
 from sqlalchemy import select
@@ -58,6 +58,15 @@ RPKI_VALID = "valid"
 # detection. Comfortably larger than one poll interval so a single
 # missed RIPEstat sample doesn't flap the alert.
 DEFAULT_DELIST_WINDOW = timedelta(hours=12)
+
+# The monitor says what is announced now, so it takes no answer from the
+# process's memory that is older than this (#6993). Not zero: two presses of
+# "Check BGP now" in a row are one question to RIPEstat.
+MAX_ANSWER_AGE_SECONDS = 5 * 60
+
+# RIPEstat sends at most this many more-specific prefixes of one prefix, and
+# does not say that it has left some out.
+RELATED_PREFIXES_CAP = 1000
 
 # Defensive per-pass caps so a badly-configured (huge) tracked-prefix
 # set can't fan out to thousands of external calls / detection rows.
@@ -224,7 +233,7 @@ async def record_detection(
     This is the dedup/latch chokepoint: while an announcement persists
     we bump ``last_seen_at`` on the same row so the alert evaluator sees
     one stable subject; the row resolves via
-    :func:`resolve_stale_detections` once the announcement delists.
+    :func:`resolve_stale_detections` once an answer shows it is gone.
     """
     existing = await db.scalar(
         select(BGPHijackDetection).where(
@@ -266,23 +275,19 @@ async def record_detection(
     return row, True
 
 
-async def resolve_stale_detections(
-    db: AsyncSession,
-    *,
-    asn_id: Any,
-    now: datetime,
-    delist_window: timedelta = DEFAULT_DELIST_WINDOW,
-) -> int:
-    """Resolve any open detection for this AS whose announcement hasn't
-    been re-observed within ``delist_window``. Returns the resolved
-    count. Mirrors the latch-and-auto-resolve behaviour of the
-    ``domain_*`` / ``circuit_*`` alert rules."""
-    cutoff = now - delist_window
-    open_rows = (
+async def open_detections(
+    db: AsyncSession, tracked: BGPTrackedPrefix
+) -> Sequence[BGPHijackDetection]:
+    """The unresolved detections of one tracked prefix, acknowledged or not.
+
+    Found by the prefix they name: ``tracked_prefix_id`` is NULL when the
+    tracked row was deleted and made again."""
+    return (
         (
             await db.execute(
                 select(BGPHijackDetection).where(
-                    BGPHijackDetection.asn_id == asn_id,
+                    BGPHijackDetection.asn_id == tracked.asn_id,
+                    BGPHijackDetection.tracked_prefix == str(tracked.prefix),
                     BGPHijackDetection.resolved_at.is_(None),
                 )
             )
@@ -290,9 +295,30 @@ async def resolve_stale_detections(
         .scalars()
         .all()
     )
+
+
+async def resolve_stale_detections(
+    db: AsyncSession,
+    tracked: BGPTrackedPrefix,
+    *,
+    answered: set[str],
+    now: datetime,
+    delist_window: timedelta = DEFAULT_DELIST_WINDOW,
+) -> int:
+    """Resolve the open detections of ``tracked`` that an answer shows to be
+    over: not re-observed within ``delist_window``. Returns the resolved
+    count. Mirrors the latch-and-auto-resolve behaviour of the
+    ``domain_*`` / ``circuit_*`` alert rules.
+
+    ``answered`` holds the kinds RIPEstat has just answered for, about this
+    prefix. A detection of another kind or of another prefix was not looked
+    at, so its age says nothing and it stays open (#6993): closing it would
+    clear the alert of a hijack that goes on.
+    """
+    cutoff = now - delist_window
     resolved = 0
-    for row in open_rows:
-        if row.last_seen_at < cutoff:
+    for row in await open_detections(db, tracked):
+        if row.detection_kind in answered and row.last_seen_at < cutoff:
             row.resolved_at = now
             resolved += 1
     return resolved
@@ -304,14 +330,20 @@ async def evaluate_tracked_prefix(
     *,
     now: datetime,
     source: str = "ripestat_poll",
-) -> dict[str, Any]:
-    """Fetch the current announcements of one tracked prefix and record
-    detections for every unexpected origin.
+) -> dict[str, Any] | None:
+    """Fetch the current announcements of one tracked prefix, record
+    detections for every unexpected origin, and resolve those whose
+    announcement is gone.
 
     * Exact-prefix origins come from RIPEstat ``prefix-overview``.
     * More-specific sub-prefixes come from RIPEstat ``related-prefixes``.
 
-    Returns a per-prefix summary for the caller's counters + audit.
+    A question that got no answer changes nothing (#6993). Returns a
+    per-prefix summary for the caller's counters + audit; ``unavailable``
+    when either question got none. ``None``: somebody stopped tracking the
+    prefix while RIPEstat was asked.
+
+    The row is locked from the answers on, so commit before the next prefix.
     """
     # Late import so the service module doesn't hard-depend on httpx at
     # import time (keeps the alert evaluator import light).
@@ -320,15 +352,36 @@ async def evaluate_tracked_prefix(
         fetch_related_prefixes,
     )
 
+    # Both questions first, with nothing locked: they can take half a minute.
+    prefix = str(tracked.prefix)
+    overview = await fetch_prefix_overview(prefix, max_age=MAX_ANSWER_AGE_SECONDS)
+    related = await fetch_related_prefixes(prefix, max_age=MAX_ANSWER_AGE_SECONDS)
+
+    # Then the row as it is now. Another check, or a person who allows an
+    # origin or stops tracking, comes before this one or after it.
+    row = await db.scalar(
+        select(BGPTrackedPrefix)
+        .where(BGPTrackedPrefix.id == tracked.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return None
+    tracked = row
+
     allowed = expected_origin_set(tracked)
     opened = 0
     observed_origins: list[int] = []
-    unavailable = False
+    # The kinds whose open detections the answers may close.
+    answered: set[str] = set()
 
     # ── exact-prefix hijack ───────────────────────────────────────────
-    overview = await fetch_prefix_overview(str(tracked.prefix))
     if overview.get("available"):
-        for entry in overview.get("asns") or []:
+        answered.add(KIND_PREFIX_HIJACK)
+        # An answer for the wider prefix around ours means that nobody
+        # announces ours, so its origins are no hijack (#7019).
+        exact = [] if overview.get("is_less_specific") else overview.get("asns") or []
+        for entry in exact:
             origin = entry.get("asn")
             if origin is None:
                 continue
@@ -355,17 +408,16 @@ async def evaluate_tracked_prefix(
             )
             if was_opened:
                 opened += 1
-    else:
-        unavailable = True
 
     # ── more-specific (sub-prefix) hijack ─────────────────────────────
-    related = await fetch_related_prefixes(str(tracked.prefix))
     if related.get("available"):
         tracked_net = _parse_net(str(tracked.prefix))
+        listed = 0
         for entry in related.get("prefixes") or []:
             rel = (entry.get("relationship") or "").lower()
             if "more specific" not in rel:
                 continue
+            listed += 1
             sub_prefix = entry.get("prefix")
             origin = entry.get("origin_asn")
             if not sub_prefix or origin is None:
@@ -402,19 +454,33 @@ async def evaluate_tracked_prefix(
             )
             if was_opened:
                 opened += 1
-    else:
-        unavailable = True
 
-    if observed_origins:
+        # A list that was cut does not say what is gone.
+        if listed < RELATED_PREFIXES_CAP:
+            answered.add(KIND_MORE_SPECIFIC)
+
+    resolved = await resolve_stale_detections(db, tracked, answered=answered, now=now)
+    unavailable = not (overview.get("available") and related.get("available"))
+    if KIND_PREFIX_HIJACK in answered:
         tracked.last_seen_origins = sorted(set(observed_origins))
-    tracked.last_checked_at = now
+    if not unavailable:
+        tracked.last_checked_at = now
 
     return {
         "prefix": str(tracked.prefix),
         "opened": opened,
+        "resolved": resolved,
         "observed_origins": sorted(set(observed_origins)),
         "unavailable": unavailable,
     }
+
+
+class TrackedRefresh(NamedTuple):
+    """What :func:`refresh_tracked_prefixes_for_asn` did."""
+
+    added: int
+    # False: RIPEstat did not say what the AS announces.
+    announced_answered: bool
 
 
 async def refresh_tracked_prefixes_for_asn(
@@ -422,7 +488,7 @@ async def refresh_tracked_prefixes_for_asn(
     asn: ASN,
     *,
     now: datetime,
-) -> int:
+) -> TrackedRefresh:
     """Reconcile the auto-managed tracked prefixes for one AS.
 
     Sources:
@@ -431,10 +497,13 @@ async def refresh_tracked_prefixes_for_asn(
     * ``announced`` — RIPEstat ``announced-prefixes`` for the AS.
 
     Manual rows (``source="manual"``) are never touched here. Auto rows
-    that vanish from BOTH sources are removed. ``expected_origin_asn``
-    is (re)stamped from ``asn.number`` so a correction propagates.
+    that vanish from BOTH sources are removed, unless a detection is open
+    on them (#6993) or somebody allowed an origin for them (#6994).
+    ``expected_origin_asn`` is (re)stamped from ``asn.number`` so a
+    correction propagates.
 
-    Returns the number of tracked-prefix rows added.
+    When the announced list does not come, that is not an empty list
+    (#6994): nothing is removed and no source is re-stamped.
     """
     from app.services.bgp import fetch_announced_prefixes  # noqa: PLC0415
 
@@ -451,8 +520,9 @@ async def refresh_tracked_prefixes_for_asn(
             roa_prefixes.add(str(net))
 
     announced_prefixes: set[str] = set()
-    ann = await fetch_announced_prefixes(int(asn.number))
-    if ann.get("available"):
+    ann = await fetch_announced_prefixes(int(asn.number), max_age=MAX_ANSWER_AGE_SECONDS)
+    answered = bool(ann.get("available"))
+    if answered:
         for entry in ann.get("prefixes") or []:
             net = _parse_net(entry.get("prefix"))
             if net is not None:
@@ -484,34 +554,62 @@ async def refresh_tracked_prefixes_for_asn(
         net = _parse_net(str(row.prefix))
         existing_by_prefix[str(net) if net else str(row.prefix)] = row
 
+    # A prefix with an open detection stays tracked, also when a hijack has
+    # displaced our own announcement and no source names it any more: only
+    # an answer about that prefix ends the detection, and only tracked
+    # prefixes are asked about (#6993). An older version deleted such rows,
+    # so one can be missing here: it is tracked again.
+    open_rows = (
+        (
+            await db.execute(
+                select(BGPHijackDetection).where(
+                    BGPHijackDetection.asn_id == asn.id,
+                    BGPHijackDetection.resolved_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    hijacked = {str(d.tracked_prefix) for d in open_rows}
+    for prefix in hijacked - existing_by_prefix.keys():
+        source_by_prefix.setdefault(prefix, "announced")
+
     added = 0
     for prefix, src in source_by_prefix.items():
         row = existing_by_prefix.get(prefix)
         if row is None:
-            db.add(
-                BGPTrackedPrefix(
-                    asn_id=asn.id,
-                    prefix=prefix,
-                    expected_origin_asn=int(asn.number),
-                    source=src,
-                    enabled=True,
-                )
+            row = existing_by_prefix[prefix] = BGPTrackedPrefix(
+                asn_id=asn.id,
+                prefix=prefix,
+                expected_origin_asn=int(asn.number),
+                source=src,
+                enabled=True,
             )
+            db.add(row)
             added += 1
         else:
             # Re-stamp derived fields; never touch a manual row's source.
             row.expected_origin_asn = int(asn.number)
-            if row.source != "manual":
+            if row.source != "manual" and answered:
                 row.source = src
 
-    # Prune auto rows that disappeared from both sources.
+    # Prune auto rows that disappeared from both sources. An allowed origin
+    # is a person's word about the prefix, like a row added by hand: only a
+    # person takes it back.
     for prefix, row in existing_by_prefix.items():
-        if row.source == "manual":
+        if row.source == "manual" or row.allowed_origins or prefix in hijacked:
             continue
-        if prefix not in source_by_prefix:
+        if answered and prefix not in source_by_prefix:
             await db.delete(row)
 
-    return added
+    unlinked = [d for d in open_rows if d.tracked_prefix_id is None]
+    if unlinked:
+        await db.flush()
+        for d in unlinked:
+            d.tracked_prefix_id = existing_by_prefix[str(d.tracked_prefix)].id
+
+    return TrackedRefresh(added, answered)
 
 
 __all__ = [
@@ -525,6 +623,7 @@ __all__ = [
     "severity_for_rpki",
     "expected_origin_set",
     "record_detection",
+    "open_detections",
     "resolve_stale_detections",
     "evaluate_tracked_prefix",
     "refresh_tracked_prefixes_for_asn",

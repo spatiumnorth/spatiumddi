@@ -14,8 +14,12 @@ depends on). It:
    ``bgp_hijack_detection`` for every unexpected origin (exact-prefix or
    more-specific), and bumps ``next_check_at`` forward by the configured
    interval.
-4. Resolves detections whose announcement has been absent past the
-   delist window.
+   A detection whose announcement an answer about that prefix no longer
+   shows, and that is older than the delist window, is resolved with it.
+
+Each AS and each prefix is committed by itself (#6993): no row stays locked
+while RIPEstat is asked about the next one, and a pass that dies keeps what
+it has found.
 
 The detection table is the latch/dedup state — an ongoing announcement
 keeps one open row and fires exactly one ``AlertEvent`` via the standard
@@ -40,7 +44,6 @@ from app.models.settings import PlatformSettings
 from app.services.bgp.hijack_monitor import (
     evaluate_tracked_prefix,
     refresh_tracked_prefixes_for_asn,
-    resolve_stale_detections,
 )
 from app.tasks.module_gate import module_gated
 
@@ -93,28 +96,33 @@ async def _run_poll() -> dict[str, Any]:
         # Present-with-zero-due → skip; absent (no prefixes) → default due.
         refresh_due_by_asn: dict[Any, bool] = {asn_id: due > 0 for asn_id, due in due_gate}
 
-        public_asns = (await db.execute(select(ASN).where(ASN.kind == "public"))).scalars().all()
+        public_asns = (
+            await db.execute(select(ASN.id, ASN.number).where(ASN.kind == "public"))
+        ).all()
         prefixes_added = 0
         refreshed = 0
-        for asn_row in public_asns:
-            if not refresh_due_by_asn.get(asn_row.id, True):
+        for asn_id, asn_number in public_asns:
+            if not refresh_due_by_asn.get(asn_id, True):
                 continue
             try:
-                prefixes_added += await refresh_tracked_prefixes_for_asn(db, asn_row, now=now)
+                asn_row = await db.get_one(ASN, asn_id)
+                refresh = await refresh_tracked_prefixes_for_asn(db, asn_row, now=now)
+                await db.commit()
+                prefixes_added += refresh.added
                 refreshed += 1
             except Exception as exc:  # noqa: BLE001 — one bad AS shouldn't poison the sweep
+                await db.rollback()
                 logger.warning(
                     "bgp_tracked_prefix_refresh_failed",
-                    asn=int(asn_row.number),
+                    asn=int(asn_number),
                     error=str(exc),
                 )
-        await db.flush()
 
         # (2) evaluate due, enabled tracked prefixes.
-        due_rows = (
+        due_ids = (
             (
                 await db.execute(
-                    select(BGPTrackedPrefix)
+                    select(BGPTrackedPrefix.id)
                     .where(
                         BGPTrackedPrefix.enabled.is_(True),
                         or_(
@@ -132,46 +140,42 @@ async def _run_poll() -> dict[str, Any]:
 
         evaluated = 0
         opened = 0
+        resolved = 0
         errors = 0
-        # ASNs that had at least one AVAILABLE evaluation this pass. Only
-        # these are eligible for stale-resolution — see the comment on the
-        # resolve step below.
-        resolvable_asn_ids: set[Any] = set()
-        for tracked in due_rows:
+        for prefix_id in due_ids:
+            tracked = await db.get(BGPTrackedPrefix, prefix_id)
+            if tracked is None:
+                continue
+            prefix = str(tracked.prefix)
             try:
                 summary = await evaluate_tracked_prefix(db, tracked, now=now)
+                if summary is not None:
+                    tracked.next_check_at = next_check_at
+                await db.commit()
             except Exception as exc:  # noqa: BLE001
+                await db.rollback()
                 errors += 1
                 logger.warning(
                     "bgp_prefix_evaluate_failed",
-                    prefix=str(tracked.prefix),
+                    prefix=prefix,
                     error=str(exc),
                 )
                 # Still push next_check_at forward so a persistently
                 # failing prefix doesn't monopolise every pass.
-                tracked.next_check_at = next_check_at
+                tracked = await db.get(BGPTrackedPrefix, prefix_id)
+                if tracked is not None:
+                    tracked.next_check_at = next_check_at
+                await db.commit()
+                continue
+            if summary is None:
                 continue
             evaluated += 1
             opened += summary["opened"]
-            tracked.next_check_at = next_check_at
-            # Only count an AS as resolvable when its data actually came
-            # back this pass. A soft RIPEstat outage returns
-            # ``unavailable=True`` without bumping ``last_seen_at`` on the
-            # open detections, so resolving off ``last_seen_at`` during an
-            # outage longer than the delist window would auto-clear an
-            # ONGOING hijack's alert while the hijack continues. Skipping
-            # resolution for unavailable ASNs keeps the detection open
-            # until we get a real "announcement is gone" observation.
-            if not summary["unavailable"]:
-                resolvable_asn_ids.add(tracked.asn_id)
-
-        # (3) resolve detections whose announcement delisted — but only
-        # for ASNs whose data was available this pass (see above).
-        resolved = 0
-        for asn_id in resolvable_asn_ids:
-            resolved += await resolve_stale_detections(db, asn_id=asn_id, now=now)
-
-        await db.commit()
+            # Resolved by the evaluation, for this prefix and only when
+            # RIPEstat answered about it: during an outage longer than the
+            # delist window ``last_seen_at`` alone would clear the alert of
+            # an ONGOING hijack (#6993).
+            resolved += summary["resolved"]
 
         logger.info(
             "bgp_hijack_poll_completed",

@@ -2875,7 +2875,8 @@ async def _apply_allowlist_bgp_origin(
     if row is None:
         raise ValueError("detection not found")
     if row.tracked_prefix_id is not None:
-        tracked = await db.get(BGPTrackedPrefix, row.tracked_prefix_id)
+        # Locked, as in the route: somebody else may be allowing another origin.
+        tracked = await db.get(BGPTrackedPrefix, row.tracked_prefix_id, with_for_update=True)
         if tracked is not None:
             allowed = list(tracked.allowed_origins or [])
             if int(row.observed_origin_asn) not in allowed:
