@@ -10877,6 +10877,9 @@ function DhcpSyncSummaryBody({
                 )}
               </dl>
             )}
+            {s.status === "done" && (
+              <WarningNotes notes={s.result.warnings} className="mt-2" />
+            )}
             {s.status === "error" && (
               <p
                 role="alert"
