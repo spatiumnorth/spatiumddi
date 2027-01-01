@@ -80,6 +80,10 @@ async def record_failed_restore(
         "size_bytes": len(archive_bytes),
         "sha256": digest,
     }
+    # The safety dump the restore wrote before it started, if it got that far.
+    dump = getattr(exc, "pre_restore_path", None)
+    if dump:
+        fields["pre_restore_safety_path"] = dump
     logger.warning("backup_restore_not_completed", user=username, reason=reason, **fields)
 
     async def write() -> bool:

@@ -582,7 +582,9 @@ function RestoreBackupCard() {
         </div>
 
         {outcome && <RestoreResultCard outcome={outcome} />}
-        {!outcome && lastRestore.data && (
+        {/* Not under a failed restore: its safety dump is another one, and
+            the error above names it (#7476). */}
+        {!outcome && !restoreMut.isError && lastRestore.data && (
           <RestoreResultCard
             outcome={lastRestore.data}
             heading={`Last restore, ${new Date(lastRestore.data.performed_at).toLocaleString()}${

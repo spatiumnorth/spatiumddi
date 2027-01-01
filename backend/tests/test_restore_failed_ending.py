@@ -1,4 +1,5 @@
-"""What a restore that fails leaves behind: no session still running on the server (#7475), and an answer about the end of
+"""What a restore that fails leaves behind: where its safety dump is (#7476),
+no session still running on the server (#7475), and an answer about the end of
 its transaction that the database agrees with."""
 
 # The fixtures are imported from the neighbouring test modules.
@@ -27,6 +28,7 @@ from tests.test_selective_restore_app_role_1693 import (  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not shutil.which("psql"), reason="needs psql")
 
+_DUMP = "/var/lib/spatiumddi/backups/pre-restore-20270101-000000-abc123.zip"
 _SLEEP = "SELECT pg_sleep(60);\n"
 
 
@@ -169,6 +171,83 @@ async def test_a_failed_selective_restore_leaves_no_sequence_behind_its_rows(
         assert await _sequences_behind_their_rows(conn) == []
     finally:
         await conn.close()
+
+
+async def _failed_restore_error(
+    monkeypatch: pytest.MonkeyPatch, dump: str | None, error: restore.BackupRestoreError
+) -> restore.BackupRestoreError:
+    async def _dump(_db: object) -> str | None:
+        return dump
+
+    async def _fails(*_args: Any) -> list[str]:
+        raise error
+
+    async def _no_snapshot(_url: str) -> None:
+        return None
+
+    class _Session:
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(restore, "_write_pre_restore_safety_dump", _dump)
+    monkeypatch.setattr(restore, "_run_psql", _fails)
+    monkeypatch.setattr(restore.appliance_identity, "snapshot", _no_snapshot)
+    monkeypatch.setattr(
+        restore,
+        "extract_archive_members",
+        lambda _bytes: ({"format_version": 1}, b"", "plain", b""),
+    )
+    monkeypatch.setattr(restore, "decrypt_secrets", lambda *_a, **_k: {})
+    monkeypatch.setattr(restore, "schema_direction_error", lambda _head: None)
+    with pytest.raises(restore.BackupRestoreError) as exc:
+        await restore._apply_backup_restore_inner(
+            _Session(),
+            archive_bytes=b"x",
+            passphrase="passphrase-123",
+            confirmation_phrase=restore.CONFIRM_PHRASE,
+            db_url=_url(),
+        )
+    return exc.value
+
+
+@pytest.mark.parametrize("dump", [_DUMP, None], ids=["written", "not-written"])
+async def test_the_answer_and_the_audit_row_name_the_safety_dump(
+    db_session, monkeypatch: pytest.MonkeyPatch, dump: str | None
+) -> None:
+    error = await _failed_restore_error(
+        monkeypatch, dump, restore._ended_transaction_error("ERROR:  division by zero")
+    )
+    message = str(error)
+    if dump:
+        assert dump in message
+        assert message.endswith("docs/features/SYSTEM_ADMIN.md")
+    else:
+        assert "No pre-restore safety dump could be written" in message
+    await restore_audit.record_failed_restore(
+        error,
+        user_id=None,  # type: ignore[arg-type]
+        username="restorer",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display="uploaded archive",
+        source="upload",
+        filename="a.zip",
+        archive_bytes=b"x",
+    )
+    (row,) = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "backup_restore_failed"))
+    ).scalars()
+    assert row.new_value.get("pre_restore_safety_path") == dump
+    assert _DUMP not in row.error_detail
+
+
+async def test_an_answer_that_applied_nothing_names_no_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = await _failed_restore_error(
+        monkeypatch, _DUMP, restore.BackupRestoreError("nothing was applied")
+    )
+    assert str(error) == "nothing was applied"
 
 
 async def test_a_row_that_cannot_be_written_is_tried_again(

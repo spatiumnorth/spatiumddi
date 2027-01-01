@@ -130,11 +130,41 @@ class BackupRestoreError(Exception):
     ``BackupArchiveError`` (zip-shape problem) and
     ``BackupCryptoError`` (passphrase wrong)."""
 
-    def __init__(self, message: str, *, audit_reason: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        audit_reason: str | None = None,
+        points_at_safety_dump: bool = False,
+    ) -> None:
         super().__init__(message)
         #: Set where the message quotes replay output, which the audit row
         #: must not repeat (:mod:`.restore_audit`).
         self.audit_reason = audit_reason
+        #: Set where the message tells the person to use the pre-restore
+        #: safety dump; ``str()`` then ends with where that file is (#7476).
+        self.points_at_safety_dump = points_at_safety_dump
+        self.pre_restore_path: str | None = None
+        self._replayed = False
+
+    def note_safety_dump(self, path: str | None) -> None:
+        """Say which safety dump the restore that raised this had written."""
+        self.pre_restore_path = path
+        self._replayed = True
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if not (self.points_at_safety_dump and self._replayed):
+            return message
+        dump = (
+            f"The pre-restore safety dump of this restore is {self.pre_restore_path}"
+            if self.pre_restore_path
+            else "No pre-restore safety dump could be written for this restore"
+        )
+        return f'{message}. {dump}; see "Pre-restore safety dump" in {_SAFETY_DUMP_DOC}'
+
+
+_SAFETY_DUMP_DOC = "docs/features/SYSTEM_ADMIN.md"
 
 
 @dataclass
@@ -550,6 +580,7 @@ def _ended_transaction_error(stderr: str) -> BackupRestoreError:
         "may have been applied. Restore the pre-restore safety dump, and do not use "
         f"this archive again ({_error_excerpt(stderr)})",
         audit_reason=_ENDED_TRANSACTION_REASON,
+        points_at_safety_dump=True,
     )
 
 
@@ -643,6 +674,7 @@ async def _replay_failure(
         return BackupRestoreError(
             f"{detail}; {_COMMITTED}",
             audit_reason=f"{reason}; the restore's transaction was committed",
+            points_at_safety_dump=True,
         )
     # No note means the prelude's first statement never ran, so nothing did.
     if (
@@ -654,6 +686,7 @@ async def _replay_failure(
     return BackupRestoreError(
         f"{detail}; {_STATE_UNKNOWN}",
         audit_reason=f"{reason}; {_STATE_UNKNOWN}",
+        points_at_safety_dump=True,
     )
 
 
@@ -1788,65 +1821,73 @@ async def _apply_backup_restore_inner(
         logger.error("backup_restore_identity_snapshot_failed", error=str(exc))
         identity_snapshot_error = str(exc)
 
-    with tempfile.TemporaryDirectory(prefix="spatium-restore-") as tmpdir:
-        if selective:
-            # Lazy import — keeps the section catalog out of the
-            # restore module's import graph for callers that don't
-            # touch selective.
-            from app.services.backup.sections import (  # noqa: PLC0415
-                cascade_closure,
-                tables_for_sections,
-            )
-
-            requested = list(sections or [])
-            # ``platform_internal`` (alembic_version + oui_vendor)
-            # always rides along — the schema head pin + the OUI
-            # cache are install-state, not user-data, and a
-            # selective restore that omits them yields a confusing
-            # half-state.
-            effective = list(requested)
-            if "platform_internal" not in effective:
-                effective.append("platform_internal")
-            selected_tables = tables_for_sections(effective)
-            restored_sections = effective
-
-            # The TRUNCATE below is CASCADE, so it also empties every
-            # table holding a foreign key into a selected one —
-            # catalogued or not, chosen or not. Restoring only the
-            # selection therefore DELETED the difference: measured on
-            # the shipped catalog, "auth" cascades into 130 tables and
-            # refilled 11 (#781). Restore the whole closure instead, so
-            # everything the operation touches ends consistent with the
-            # archive. Deliberately wider than the operator ticked —
-            # but the alternative is not "narrower", it is "emptied".
-            closure = cascade_closure(selected_tables)
-            cascade_widened = sorted(closure - set(selected_tables))
-            # Preserve the catalog's ordering for the selection, then
-            # append the widened set; pg_restore resolves its own
-            # dependency order, so this only affects readability.
-            restored_tables = selected_tables + cascade_widened
-            if cascade_widened:
-                logger.info(
-                    "backup_restore_cascade_widened",
-                    selected_sections=effective,
-                    selected_table_count=len(selected_tables),
-                    widened_table_count=len(cascade_widened),
-                    widened_tables=cascade_widened,
+    try:
+        with tempfile.TemporaryDirectory(prefix="spatium-restore-") as tmpdir:
+            if selective:
+                # Lazy import — keeps the section catalog out of the
+                # restore module's import graph for callers that don't
+                # touch selective.
+                from app.services.backup.sections import (  # noqa: PLC0415
+                    cascade_closure,
+                    tables_for_sections,
                 )
 
-            dump_path = Path(tmpdir) / "database.dump"
-            dump_path.write_bytes(db_bytes)
-            # Empty the selection + everything CASCADE reaches, and reload
-            # that same closure, in one transaction (#1693).
-            host_warnings = await _run_selective_restore(dump_path, db_url, restored_tables)
-        elif dump_format == "custom":
-            dump_path = Path(tmpdir) / "database.dump"
-            dump_path.write_bytes(db_bytes)
-            host_warnings = await _run_pg_restore(dump_path, db_url)
+                requested = list(sections or [])
+                # ``platform_internal`` (alembic_version + oui_vendor)
+                # always rides along — the schema head pin + the OUI
+                # cache are install-state, not user-data, and a
+                # selective restore that omits them yields a confusing
+                # half-state.
+                effective = list(requested)
+                if "platform_internal" not in effective:
+                    effective.append("platform_internal")
+                selected_tables = tables_for_sections(effective)
+                restored_sections = effective
+
+                # The TRUNCATE below is CASCADE, so it also empties every
+                # table holding a foreign key into a selected one —
+                # catalogued or not, chosen or not. Restoring only the
+                # selection therefore DELETED the difference: measured on
+                # the shipped catalog, "auth" cascades into 130 tables and
+                # refilled 11 (#781). Restore the whole closure instead, so
+                # everything the operation touches ends consistent with the
+                # archive. Deliberately wider than the operator ticked —
+                # but the alternative is not "narrower", it is "emptied".
+                closure = cascade_closure(selected_tables)
+                cascade_widened = sorted(closure - set(selected_tables))
+                # Preserve the catalog's ordering for the selection, then
+                # append the widened set; pg_restore resolves its own
+                # dependency order, so this only affects readability.
+                restored_tables = selected_tables + cascade_widened
+                if cascade_widened:
+                    logger.info(
+                        "backup_restore_cascade_widened",
+                        selected_sections=effective,
+                        selected_table_count=len(selected_tables),
+                        widened_table_count=len(cascade_widened),
+                        widened_tables=cascade_widened,
+                    )
+
+                dump_path = Path(tmpdir) / "database.dump"
+                dump_path.write_bytes(db_bytes)
+                # Empty the selection + everything CASCADE reaches, and reload
+                # that same closure, in one transaction (#1693).
+                host_warnings = await _run_selective_restore(dump_path, db_url, restored_tables)
+            elif dump_format == "custom":
+                dump_path = Path(tmpdir) / "database.dump"
+                dump_path.write_bytes(db_bytes)
+                host_warnings = await _run_pg_restore(dump_path, db_url)
+            else:
+                # Streamed from the bytes already in memory: staging them on
+                # disk only to read them back cost a full write of the dump.
+                host_warnings = await _run_psql(db_bytes, db_url)
+    except Exception as exc:
+        # The answer and the audit row name this restore's safety dump (#7476).
+        if isinstance(exc, BackupRestoreError):
+            exc.note_safety_dump(pre_restore_path)
         else:
-            # Streamed from the bytes already in memory: staging them on
-            # disk only to read them back cost a full write of the dump.
-            host_warnings = await _run_psql(db_bytes, db_url)
+            exc.pre_restore_path = pre_restore_path  # type: ignore[attr-defined]
+        raise
 
     # A restore ends every session, as its notice says (sessions). Right after
     # the replay commits, before the migration, the fold and the rewrap: a
