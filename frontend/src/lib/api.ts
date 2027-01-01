@@ -5836,6 +5836,11 @@ export interface ZoneMovePreview {
    *  doesn't define (#1316). Non-empty means the commit refuses, for the
    *  same reason as ``acl_names_lost``. */
   key_names_lost: string[];
+  /** #7392 — TSIG key names: another secret or algorithm in the target. */
+  keys_differ?: string[];
+  /** Missing in the target; ``copy_tsig_keys`` takes them along. */
+  keys_copyable?: string[];
+  keys_to_copy?: string[];
   /** #1784 — why the experimental technitium_api target refuses this zone.
    *  Non-null means the commit refuses — not waivable by acknowledgement. */
   technitium_api_refusal?: string | null;
@@ -7413,6 +7418,8 @@ export interface ZoneDnssecInfo {
   dnssec_policy_id: string | null;
   dnssec_ds_records: string[];
   dnssec_synced_at: string | null;
+  /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
+  unsigned_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;
@@ -7536,11 +7543,19 @@ export const dnsApi = {
   // #935 — move a zone to another server group. Preview is a pure read
   // and safe to call repeatedly; commit demands the typed zone name plus
   // an acknowledgement for each consequence the preview flagged.
-  previewZoneMove: (groupId: string, zoneId: string, targetGroupId: string) =>
+  previewZoneMove: (
+    groupId: string,
+    zoneId: string,
+    targetGroupId: string,
+    copyTsigKeys = false,
+  ) =>
     api
       .post<ZoneMovePreview>(
         `/dns/groups/${groupId}/zones/${zoneId}/move/preview`,
-        { target_group_id: targetGroupId },
+        {
+          target_group_id: targetGroupId,
+          ...(copyTsigKeys && { copy_tsig_keys: true }),
+        },
       )
       .then((r) => r.data),
   commitZoneMove: (
@@ -7550,6 +7565,7 @@ export const dnsApi = {
       target_group_id: string;
       confirmation_zone_name: string;
       acknowledgements: string[];
+      copy_tsig_keys?: boolean;
     },
   ) =>
     api

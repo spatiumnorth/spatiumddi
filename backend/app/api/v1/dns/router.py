@@ -8583,6 +8583,7 @@ async def update_zone(
     # (before mutating, so an incompatible group refuses the whole update);
     # the OFF direction is deliberately ungated — see _flip_dnssec_off.
     dnssec_flip: str | None = None
+    unsign_old_value: dict[str, Any] | None = None
     if "dnssec_enabled" in changes and changes["dnssec_enabled"] != zone.dnssec_enabled:
         dnssec_flip = "dnssec_sign" if changes["dnssec_enabled"] else "dnssec_unsign"
         if dnssec_flip == "dnssec_sign":
@@ -8677,7 +8678,7 @@ async def update_zone(
     if dnssec_flip == "dnssec_sign":
         await enqueue_dnssec_op(db, zone, "dnssec_sign")
     elif dnssec_flip == "dnssec_unsign":
-        await _flip_dnssec_off(db, zone)
+        unsign_old_value = await _flip_dnssec_off(db, zone)
     # #3389: write the zone row before the audit row, so this request takes
     # the zone row before the audit-chain lock, as every record writer does.
     # Left for the commit, this UPDATE ran after the lock and deadlocked with
@@ -8710,6 +8711,7 @@ async def update_zone(
             resource_id=str(zone.id),
             resource_display=zone.name,
             changed_fields=changed_keys(before, changes),
+            old_value=unsign_old_value,
             result="success",
         )
     )
@@ -9709,6 +9711,9 @@ class ZoneDNSSECInfo(BaseModel):
     # regenerated or rolled its keys), so it has to be published at the
     # parent again. None for the first DS after signing.
     dnssec_ds_changed_at: datetime | None = None
+    # #7391 — for an unsigned zone, the DS set it had when last unsigned: what
+    # to look for, and remove, at the parent.
+    unsigned_ds_records: list[str] = []
     keys: list[DNSSECKeyState] = []
     # #1762 — the zone is signed and its group has more than one DNS server,
     # each signing with its own keys; ``signing_servers`` is that count.
@@ -9821,6 +9826,7 @@ async def get_zone_dnssec_info(
     return ZoneDNSSECInfo.model_validate(
         {
             "dnssec_ds_changed_at": await dnssec_signers.ds_changed_at(db, zone),
+            "unsigned_ds_records": await dnssec_signers.unsigned_ds_records(db, zone),
             "dnssec_multi_signer": bool(zone.dnssec_enabled) and signers > 1,
             "signing_servers": signers,
             "signing_unmanaged": unmanaged,
@@ -9893,8 +9899,12 @@ class DNSSECSignRequest(BaseModel):
     policy_id: uuid.UUID | None = None
 
 
-async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
+async def _flip_dnssec_off(db: DB, zone: DNSZone) -> dict[str, Any]:
     """Turn DNSSEC off for a zone: flag, cached key state, driver-side op.
+
+    Returns the ``old_value`` the caller puts on its audit row: the DS set this
+    clears, so it stays readable for the registrar (#7391). The parent zone is
+    not asked, so nothing here refuses on a published DS.
 
     Deliberately UNGATED (#811 review): a flip-off on a group whose drivers
     could never have signed has nothing to unsign on the wire, and gating it
@@ -9910,6 +9920,9 @@ async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
     Copilot's unsign apply, so their choreography (flag + DS/key cleanup +
     conditional enqueue) cannot drift apart.
     """
+    old_value = {
+        dnssec_signers.UNSIGNED_DS_AUDIT_KEY: [str(d) for d in zone.dnssec_ds_records or []]
+    }
     zone.dnssec_enabled = False
     # Clear cached DS + per-key state now — the BIND9 agent only reports
     # signed zones, so it won't send a keys=[] report to clear these.
@@ -9918,6 +9931,7 @@ async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
     drivers = {d for d in res.scalars().all() if d}
     if drivers and drivers <= _DRIVER_GATED_OPERATIONS["dnssec_unsign"]:
         await enqueue_dnssec_op(db, zone, "dnssec_unsign")
+    return old_value
 
 
 @router.post("/groups/{group_id}/zones/{zone_id}/dnssec/sign", response_model=ZoneResponse)
@@ -9986,20 +10000,23 @@ async def unsign_zone_dnssec(
     db: DB,
     current_user: SuperAdmin,
 ) -> ZoneResponse:
-    """Disable PowerDNS DNSSEC signing for the zone (issue #127, Phase 3c).
+    """Disable DNSSEC signing for the zone (issue #127, Phase 3c).
+
+    Remove the zone's DS record at the parent (registrar) and wait for its TTL
+    first. The call does not ask the parent and does not refuse on it (#7391);
+    the DS set it clears is kept on the audit row and in ``dnssec/info``.
 
     Mirrors :func:`sign_zone_dnssec`, minus the driver gate: turning the
     flag OFF is allowed on any group (see :func:`_flip_dnssec_off` — a hard
     gate here would leave pre-#811 flagged-but-unsignable zones with no API
     remediation). On signing-capable groups the agent deletes the
     cryptokeys via REST, removes the ``PRESIGNED`` metadata, and the zone
-    reverts to unsigned answers. Operators with a parent registrar still
-    pointing at the old DS record will see SERVFAIL on validating
-    resolvers — this endpoint does NOT walk the parent zone for them.
+    reverts to unsigned answers. A parent that still holds the old DS makes
+    validating resolvers answer SERVFAIL.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
     _reject_if_synthesised_zone(zone, "dnssec_unsign")
-    await _flip_dnssec_off(db, zone)
+    old_value = await _flip_dnssec_off(db, zone)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -10009,6 +10026,7 @@ async def unsign_zone_dnssec(
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=zone.name,
+            old_value=old_value,
             result="success",
         )
     )
@@ -10083,6 +10101,9 @@ async def rollover_zone_dnssec_key(
 
 class ZoneMovePreviewRequest(BaseModel):
     target_group_id: uuid.UUID
+    #: #7392 — copy the TSIG keys the zone uses, and the target lacks, into the
+    #: target group (name, algorithm and secret). Never overwrites a key.
+    copy_tsig_keys: bool = False
 
 
 class ZoneMovePreviewResponse(BaseModel):
@@ -10119,6 +10140,13 @@ class ZoneMovePreviewResponse(BaseModel):
     acl_names_remapped: list[str]
     acl_names_lost: list[str]
     key_names_lost: list[str]
+    #: #7392 — TSIG key names only. ``keys_differ``: the target's key of that
+    #: name has another secret or algorithm (needs the ``tsig_key_differs``
+    #: acknowledgement). ``keys_copyable``: missing in the target and can be
+    #: copied. ``keys_to_copy``: the ones this request copies.
+    keys_differ: list[str] = []
+    keys_copyable: list[str] = []
+    keys_to_copy: list[str] = []
     #: #1784 — the experimental technitium_api target refuses this zone;
     #: non-null means the commit refuses, not waivable by acknowledgement.
     technitium_api_refusal: str | None = None
@@ -10185,6 +10213,9 @@ class ZoneMovePreviewResponse(BaseModel):
             acl_names_remapped=plan.acl_names_remapped,
             acl_names_lost=plan.acl_names_lost,
             key_names_lost=plan.key_names_lost,
+            keys_differ=plan.keys_differ,
+            keys_copyable=plan.keys_copyable,
+            keys_to_copy=plan.keys_to_copy,
             technitium_api_refusal=plan.technitium_api_refusal,
             tsig_algorithm_refusal=plan.tsig_algorithm_refusal,
             forward_transport_refusal=plan.forward_transport_refusal,
@@ -10240,7 +10271,7 @@ async def move_zone_preview(
     _reject_if_synthesised_zone(zone, "move")
     target_group = await _require_group(body.target_group_id, db)
     try:
-        plan = await preview_zone_move(db, zone, target_group)
+        plan = await preview_zone_move(db, zone, target_group, copy_tsig_keys=body.copy_tsig_keys)
     except ZoneMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     return ZoneMovePreviewResponse.from_plan(plan)
@@ -10266,6 +10297,16 @@ async def move_zone_commit(
     # sync would recreate it in the group the integration is bound to.
     _reject_if_synthesised_zone(zone, "move")
     target_group = await _require_group(body.target_group_id, db)
+    # #7392 — copying a key reads it in one group and creates it in the other,
+    # which a token bound to the zone alone may not do.
+    if body.copy_tsig_keys and not (
+        user_has_permission(current_user, "read", "dns_group", zone.group_id)
+        and user_has_permission(current_user, "write", "dns_group", target_group.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Copying TSIG keys needs read on the source dns_group and write on the target",
+        )
     # The same serviceability guard every create / update runs, applied to
     # the group the zone is landing in: a forwarders-less forward zone on a
     # Technitium group is accepted and then silently never created on the
@@ -10298,6 +10339,7 @@ async def move_zone_commit(
             target_group,
             confirmation_zone_name=body.confirmation_zone_name,
             acknowledgements=set(body.acknowledgements),
+            copy_tsig_keys=body.copy_tsig_keys,
         )
     except ZoneMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -10371,6 +10413,20 @@ async def move_zone_commit(
         # delete above drops it only for the servers it goes to (#7178).
         await agentless_held.forget_zone_creates(db, zone, owed)
 
+        for key_id, key_name, key_algorithm in plan.copied_keys:
+            db.add(
+                AuditLog(
+                    user_id=current_user.id,
+                    user_display_name=current_user.display_name,
+                    auth_source=current_user.auth_source,
+                    action="create",
+                    resource_type="dns_tsig_key",
+                    resource_id=str(key_id),
+                    resource_display=f"{key_name} ({key_algorithm})",
+                    new_value={"copied_from_group_id": str(plan.source_group_id)},
+                    result="success",
+                )
+            )
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -10389,6 +10445,8 @@ async def move_zone_commit(
                     "records_cleared_inert": plan.records_cleared_inert,
                     "acl_rows_remapped": plan.acl_rows_remapped,
                     "acl_keys_lost": plan.acl_keys_lost,
+                    "tsig_keys_copied": plan.keys_to_copy,
+                    "tsig_keys_differ": plan.keys_differ,
                     "pools_repointed": plan.pools_repointed,
                     "dnssec_signed": plan.dnssec_signed,
                     "acknowledgements": sorted(body.acknowledgements),
@@ -14109,10 +14167,12 @@ def _withhold_signed_zone_ttl_updates(zone: DNSZone, diff: ZoneDiff) -> None:
     diff.to_update = keep
 
 
-def _skipped_type_notes(parsed: ParsedZone) -> list[str]:
+def _skipped_notes(parsed: ParsedZone, zone_name: str) -> list[str]:
     """One line per record type the file carries that SpatiumDDI does not
-    store (#2914), so the preview and the result name what is not imported."""
-    return [
+    store (#2914), and one for the records outside the zone (#7404), so the
+    preview and the result name what is not imported."""
+    outside = parsed.outside_note(zone_name)
+    return ([outside] if outside else []) + [
         f"{rtype}: {n} record(s) skipped - SpatiumDDI does not store {rtype} records"
         for rtype, n in sorted(parsed.skipped_types.items())
     ]
@@ -14197,7 +14257,7 @@ async def import_zone_preview(
 
     existing = await _load_zone_records(zone_id, db)
     diff = await _diff_zone_file(db, zone, body, parsed.records, existing)
-    diff.skipped = _cap_skipped(_skipped_type_notes(parsed) + diff.skipped)
+    diff.skipped = _cap_skipped(_skipped_notes(parsed, zone.name) + diff.skipped)
 
     return ImportPreviewResponse(
         zone_id=zone.id,
@@ -14264,7 +14324,7 @@ async def import_zone_commit(
 
     existing = await _load_zone_records(zone_id, db)
     diff = await _diff_zone_file(db, zone, body, parsed.records, existing)
-    diff.skipped = _cap_skipped(_skipped_type_notes(parsed) + diff.skipped)
+    diff.skipped = _cap_skipped(_skipped_notes(parsed, zone.name) + diff.skipped)
 
     # #1861 — the route takes ``write`` on ``dns_record``; a ``replace`` that
     # would remove records also takes ``delete``, as the record DELETE does.

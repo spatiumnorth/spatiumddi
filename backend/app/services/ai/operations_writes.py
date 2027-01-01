@@ -61,6 +61,7 @@ from app.services.ai.operations import (
 )
 from app.services.appliance.syslog import validate_syslog_filter, validate_syslog_host
 from app.services.dns import dnssec_policy_support, signed_zone_ttl
+from app.services.dns.dnssec_signers import UNSIGN_ORDER
 
 # Re-declared here (tiny) rather than imported from the routers, so this
 # module doesn't drag the whole router import graph in at load time.
@@ -1192,12 +1193,14 @@ async def _preview_unsign_zone_dnssec(
         zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_unsign")
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
+    ds = "; ".join(str(d) for d in zone.dnssec_ds_records or [])
     return PreviewResult(
         ok=True,
         detail="ready",
         preview_text=(
-            f"Disable DNSSEC on zone {zone.name} — clears keys + DS; validating "
-            "resolvers will SERVFAIL until the parent DS is removed"
+            f"Disable DNSSEC on zone {zone.name} — clears keys + DS. {UNSIGN_ORDER} "
+            "SpatiumDDI does not look at the parent. "
+            + (f"DS records of the zone's keys: {ds}" if ds else "No DS records are reported.")
         ),
     )
 
@@ -1211,7 +1214,7 @@ async def _apply_unsign_zone_dnssec(
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_unsign")
     # Flag + DS/key cleanup + conditional enqueue, shared with the REST
     # unsign endpoint and the update-zone flip (#811 review).
-    await dns_router._flip_dnssec_off(db, zone)  # noqa: SLF001
+    old_value = await dns_router._flip_dnssec_off(db, zone)  # noqa: SLF001
     write_audit(
         db,
         user=user,
@@ -1219,6 +1222,7 @@ async def _apply_unsign_zone_dnssec(
         resource_type="dns_zone",
         resource_id=str(zone.id),
         resource_display=zone.name,
+        old_value=old_value,
         new_value={"via": "ai_proposal"},
     )
     await db.commit()
