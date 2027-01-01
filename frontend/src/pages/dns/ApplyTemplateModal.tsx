@@ -14,6 +14,7 @@ import {
 import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { FormError } from "@/components/ui/form-error";
 import { Field } from "@/components/ui/field";
+import { NameTargetHint } from "./NameTargetHint";
 import { ZoneWarning } from "./ZoneWarnings";
 
 const STATUS_LABEL: Record<ApplyTemplateStatus, string> = {
@@ -85,6 +86,9 @@ export function ApplyTemplateModal({
     dropPreview();
     setDone(null);
     setZoneWarning("");
+    // A refusal of the last template's fields is not about these ones.
+    previewMut.reset();
+    applyMut.reset();
   }
 
   const previewMut = useMutation({
@@ -125,8 +129,8 @@ export function ApplyTemplateModal({
 
   return (
     <Modal title={`Apply template to ${zone.name}`} onClose={onClose} wide>
-      <div className="grid grid-cols-[240px_1fr] gap-3 text-sm">
-        <div className="max-h-[60vh] overflow-y-auto rounded border bg-muted/20 p-1">
+      <div className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-[240px_minmax(0,1fr)]">
+        <div className="max-h-40 overflow-y-auto rounded border bg-muted/20 p-1 sm:max-h-[60vh]">
           {isLoading && (
             <p className="px-2 py-2 text-xs text-muted-foreground">
               <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
@@ -175,29 +179,37 @@ export function ApplyTemplateModal({
                   </>
                 )}
               </p>
-              {selected.parameters.map((p) => (
-                <Field
-                  key={p.key}
-                  label={p.required ? `${p.label} *` : p.label}
-                  hint={p.hint}
-                >
-                  <input
-                    type="text"
-                    value={params[p.key] ?? ""}
-                    onChange={(e) => {
-                      setParams((prev) => ({
-                        ...prev,
-                        [p.key]: e.target.value,
-                      }));
-                    }}
-                    placeholder={p.placeholder ?? ""}
-                    className="w-full rounded border bg-background px-2 py-1 text-xs"
-                  />
-                </Field>
-              ))}
+              {selected.parameters.map((p) => {
+                const set = (next: string) => {
+                  setParams((prev) => ({ ...prev, [p.key]: next }));
+                };
+                return (
+                  <div key={p.key}>
+                    <Field
+                      label={p.required ? `${p.label} *` : p.label}
+                      hint={p.hint}
+                    >
+                      <input
+                        type="text"
+                        value={params[p.key] ?? ""}
+                        onChange={(e) => set(e.target.value)}
+                        placeholder={p.placeholder ?? ""}
+                        className="w-full rounded border bg-background px-2 py-1 text-xs"
+                      />
+                    </Field>
+                    {p.name_target && (
+                      <NameTargetHint
+                        value={params[p.key] ?? ""}
+                        zoneName={zone.name}
+                        onChange={set}
+                      />
+                    )}
+                  </div>
+                );
+              })}
 
               {preview && (
-                <div className="rounded border">
+                <div className="overflow-x-auto rounded border">
                   <table className="w-full text-xs">
                     <thead className="bg-muted/40 text-left">
                       <tr>

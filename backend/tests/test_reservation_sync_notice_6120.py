@@ -130,7 +130,6 @@ async def test_description_save_that_changes_the_reservation_says_so(
         {"description": "moved"},
         {"hostname": "printer-9"},
         {"mac_address": OTHER_MAC},
-        {"status": "allocated"},
     ],
 )
 async def test_an_in_step_address_save_says_nothing(

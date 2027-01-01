@@ -27,6 +27,10 @@ const ALLOWED: Record<string, { count: number; why: string }> = {
     count: 2,
     why: "closes at the press; a refused re-save is the form's role=alert 'Failed to save' line",
   },
+  "pages/admin/AuthProvidersPage.tsx": {
+    count: 2,
+    why: "Save anyway (#7375) closes at the press and repeats the save; a refusal lands in the page's or the mapping section's FormError",
+  },
   "pages/admin/CutoverPage.tsx": {
     count: 2,
     why: "Cut over / Roll back close at the press; the refusal and its blockers land in the page's role=alert ErrorBanner",

@@ -275,6 +275,10 @@ class _Idle:
         # HeartbeatClient's (#4139): the pre-boot-apply announce heartbeat.
         pass
 
+    def goodbye(self) -> None:
+        # HeartbeatClient's (#7429): told to stop.
+        self.goodbyes = getattr(self, "goodbyes", 0) + 1
+
     def wait_quiescent(self, thread: Any, timeout_s: float) -> bool:
         # SyncLoop's (#5596): the exit waits for an apply in progress.
         self.quiesce_calls = getattr(self, "quiesce_calls", 0) + 1

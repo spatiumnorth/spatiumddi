@@ -150,6 +150,90 @@ def _keep_running_messages_unacked() -> None:
             delivered.pop(getattr(message, "delivery_tag", None), None)
 
 
+# ── A failed acknowledgement does not cost a worker place (#7606) ───────
+
+# Acknowledgements Redis did not take. For the process and not for a channel:
+# the next read after such a silence usually finds the connection lost, and a
+# new one replaces it. The tags are unique.
+_ACKS_TO_SEND_AGAIN: set[str] = set()
+
+
+def _install_ack_that_frees_its_place() -> None:
+    """Give a job's place back when Redis does not take its acknowledgement.
+
+    kombu 5.7.0 removes the message from Redis first and frees the place after
+    it. When Redis is silent for longer than ``REDIS_SOCKET_TIMEOUT_S`` the
+    first step raises, celery logs "Couldn't ack" and goes on, and the place
+    stays taken for as long as the connection lasts. Once all are taken the
+    worker runs nothing any more, while it answers every ping.
+
+    So the place is freed at once, and what Redis did not take is sent again
+    with the next acknowledgement that succeeds, on whatever connection;
+    without it the message of a finished job would be delivered again after
+    the visibility timeout. A
+    requeue that failed stays in ``_delivered``, so that closing the connection
+    still restores it, and is only left out of the count. Idempotent, so a
+    re-import does not wrap twice.
+    """
+    if getattr(RedisQoS, "_spatium_frees_place", False):
+        return
+    original_ack, original_reject = RedisQoS.ack, RedisQoS.reject
+
+    def requeues_of(self: Any) -> set[str]:
+        tags: set[str] = self.__dict__.setdefault("_spatium_requeue_later", set())
+        return tags
+
+    def send_waiting(self: Any) -> None:
+        requeues = requeues_of(self)
+        if not _ACKS_TO_SEND_AGAIN and not requeues:
+            return
+        try:
+            for tag in tuple(_ACKS_TO_SEND_AGAIN):
+                self._remove_from_indices(tag).execute()
+                _ACKS_TO_SEND_AGAIN.discard(tag)
+            for tag in tuple(requeues):
+                original_reject(self, tag, requeue=True)
+                requeues.discard(tag)
+        except Exception as exc:  # noqa: BLE001 — the ack this rides on has succeeded
+            structlog.get_logger(__name__).warning("celery_late_ack_failed", error=repr(exc))
+
+    @functools.wraps(original_ack)
+    def ack(self: Any, delivery_tag: str) -> None:
+        try:
+            original_ack(self, delivery_tag)
+        except Exception:
+            self._quick_ack(delivery_tag)
+            _ACKS_TO_SEND_AGAIN.add(delivery_tag)
+            raise
+        send_waiting(self)
+
+    @functools.wraps(original_reject)
+    def reject(self: Any, delivery_tag: str, requeue: bool = False) -> None:
+        try:
+            original_reject(self, delivery_tag, requeue=requeue)
+        except Exception:
+            if requeue:
+                requeues_of(self).add(delivery_tag)
+            else:
+                self._quick_ack(delivery_tag)
+                _ACKS_TO_SEND_AGAIN.add(delivery_tag)
+            raise
+        send_waiting(self)
+
+    def can_consume(self: Any) -> bool:
+        given_back = sum(tag in self._delivered for tag in requeues_of(self))
+        taken = len(self._delivered) - len(self._dirty) - given_back
+        return not self.prefetch_count or taken < self.prefetch_count
+
+    RedisQoS.ack = ack
+    RedisQoS.reject = reject
+    RedisQoS.can_consume = can_consume
+    RedisQoS._spatium_frees_place = True
+
+
+_install_ack_that_frees_its_place()
+
+
 # ── A retry the broker refused is requeued, not dropped (#1669) ─────────
 #
 # ``Task.retry`` publishes the retry and, if that publish raises anything,
@@ -745,14 +829,16 @@ celery_app.conf.update(
             "task": "app.tasks.acme.sweep_stale_acme_txt_records",
             "schedule": schedule(run_every=3600.0),
         },
-        # Daily DNSBL / RBL reputation sweep of every public-facing
+        # DNSBL / RBL reputation sweep of every public-facing
         # candidate IP against the enabled blocklists (issue #528). Gated
         # inside the task on the ``security.dnsbl`` module + the
         # ``dnsbl_monitoring_enabled`` master switch — no DNS queries fire
-        # until the operator opts in and enables at least one list.
-        "dnsbl-daily-sweep": {
+        # until the operator opts in and enables at least one list. Fired
+        # hourly; the task runs when ``dnsbl_check_interval_hours`` has
+        # passed since the last sweep (#7584), so a missed run catches up.
+        "dnsbl-sweep": {
             "task": "app.tasks.dnsbl_sweep.sweep_dnsbl",
-            "schedule": crontab(hour=4, minute=30),
+            "schedule": crontab(minute=30),
         },
         # Daily at 05:00 UTC (also once at beat start), check GitHub for the latest release tag. Gated
         # on ``PlatformSettings.github_release_check_enabled`` — so
@@ -1409,8 +1495,10 @@ class SpatiumConsumer(Consumer):
         """Remove a delivery from the unacked set, or put it back on its queue.
 
         Nothing may raise: this runs as an event loop callback, where any
-        exception but a lost connection stops the worker. A failure leaves the
-        message unacknowledged, to be redelivered after the visibility timeout.
+        exception but a lost connection stops the worker. An acknowledgement
+        that fails is sent again with the next one that succeeds (#7606). A
+        failed requeue leaves the message unacknowledged, to be redelivered
+        after the visibility timeout.
         """
         try:
             with self.app.connection_for_write() as connection:
@@ -1422,6 +1510,8 @@ class SpatiumConsumer(Consumer):
                 else:
                     qos._remove_from_indices(delivery_tag).execute()
         except Exception as exc:  # noqa: BLE001 — see above
+            if not requeue:
+                _ACKS_TO_SEND_AGAIN.add(delivery_tag)
             structlog.get_logger(__name__).warning(
                 "celery_late_ack_failed",
                 delivery_tag=delivery_tag,

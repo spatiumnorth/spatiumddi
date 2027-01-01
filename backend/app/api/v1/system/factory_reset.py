@@ -268,6 +268,7 @@ async def execute(body: ExecuteRequest, db: DB, current_user: SuperAdmin) -> Exe
             section_keys=body.section_keys,
             calling_user_id=current_user.id,
             calling_user_display=current_user.username,
+            calling_user_source=current_user.auth_source,
             db_url=str(settings.database_url),
         )
     except FactoryResetBlockedError as exc:

@@ -28,10 +28,11 @@ import {
 } from "@/lib/approvalQueue";
 import { CreateScopeModal } from "./CreateScopeModal";
 import { CreatePoolModal } from "./CreatePoolModal";
-import { DeleteConfirmModal, Modal, V6NoHaTag } from "./_shared";
+import { DeleteConfirmModal, isGone, Modal, V6NoHaTag } from "./_shared";
 import { scopeDeleteCopy } from "@/lib/dhcp-scope-delete";
 import { v6ScopeLacksHa } from "@/lib/dhcpHa";
 import { ScopeServingStrip } from "./WindowsFailoverPanel";
+import { useGroupFailover } from "./windowsFailover";
 
 // #1155 — the scope and pool writes, each on the check the server makes:
 // the DHCP scope and pool routers map POST / PUT to write and DELETE to
@@ -131,17 +132,36 @@ function SuggestRangeModal({
   );
 }
 
-function PoolRow({ pool, scope }: { pool: DHCPPool; scope: DHCPScope }) {
+function PoolRow({
+  pool,
+  scope,
+  hasOtherDynamic,
+}: {
+  pool: DHCPPool;
+  scope: DHCPScope;
+  hasOtherDynamic: boolean;
+}) {
   const qc = useQueryClient();
   const perms = usePermissions();
   const [edit, setEdit] = useState(false);
   const [suggest, setSuggest] = useState(false);
   const [del, setDel] = useState(false);
+  // #7385 — what Windows does without a dynamic pool is said before the delete.
+  const { data: failover } = useGroupFailover(scope.group_id);
+  const lastWindowsPool =
+    pool.pool_type === "dynamic" &&
+    scope.address_family !== "ipv6" &&
+    !hasOtherDynamic &&
+    (failover?.members.length ?? 0) > 0;
   const mut = useMutation({
     mutationFn: () => dhcpApi.deletePool(scope.id, pool.id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
       setDel(false);
+    },
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
     },
   });
   return (
@@ -208,7 +228,12 @@ function PoolRow({ pool, scope }: { pool: DHCPPool; scope: DHCPScope }) {
       {del && (
         <DeleteConfirmModal
           title="Delete Pool"
-          description={`Delete pool ${pool.start_ip} – ${pool.end_ip}?`}
+          description={
+            `Delete pool ${pool.start_ip} – ${pool.end_ip}?` +
+            (lastWindowsPool
+              ? " This is the scope's last dynamic pool: Windows will then hand out no address from it, except to devices with a reservation."
+              : "")
+          }
           onConfirm={() => mut.mutate()}
           onClose={() => {
             mut.reset();
@@ -287,6 +312,12 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
         queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
       });
       setDeleteScope(false);
+    },
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({
+          queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
+        });
     },
   });
 
@@ -391,7 +422,14 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
               </thead>
               <tbody className={zebraBodyCls}>
                 {pools.map((p) => (
-                  <PoolRow key={p.id} pool={p} scope={scope} />
+                  <PoolRow
+                    key={p.id}
+                    pool={p}
+                    scope={scope}
+                    hasOtherDynamic={pools.some(
+                      (o) => o.id !== p.id && o.pool_type === "dynamic",
+                    )}
+                  />
                 ))}
               </tbody>
             </table>

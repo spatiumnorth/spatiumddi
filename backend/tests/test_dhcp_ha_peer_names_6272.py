@@ -98,7 +98,7 @@ async def _pair(db: AsyncSession, *names: str) -> list[DHCPServer]:
             ha_peer_url=f"http://10.0.0.{i}:8000/",
             agent_capabilities=[INCREMENTAL_CAPABILITY],
             applied_subnet_ids=[i],
-            last_health_check_at=datetime.now(UTC),
+            agent_last_seen=datetime.now(UTC),
         )
         for i, (ident, name) in enumerate(zip((ID_A, ID_B), names, strict=True), start=1)
     ]
@@ -120,7 +120,12 @@ async def test_both_members_render_the_same_names(db_session: AsyncSession) -> N
     assert first.failover.this_server_name == "kea-a"
     assert second.failover.this_server_name == "server-bbbbbbbb"
     # #3790 — the pair still finds its partner and its own role.
-    assert first.incremental == {"ok": True, "role": "primary", "partner_applied_subnet_ids": [2]}
+    # #7221 — a primary's list holds its own ids too.
+    assert first.incremental == {
+        "ok": True,
+        "role": "primary",
+        "partner_applied_subnet_ids": [1, 2],
+    }
     assert second.incremental == {"ok": True, "role": "standby", "partner_applied_subnet_ids": [1]}
 
 

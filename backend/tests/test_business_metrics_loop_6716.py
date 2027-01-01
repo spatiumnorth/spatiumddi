@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import re
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -315,6 +316,37 @@ def test_business_false_answers_without_building_the_series(
     assert built == []
     r = client.get("/metrics", headers={"Authorization": f"Bearer {TOKEN}"})
     assert "spatiumddi_subnet" in r.text and len(built) == 1
+
+
+CONSOLE_QUERY = (
+    "/metrics?business=false"
+    "&name%5B%5D=spatiumddi_api_requests_total"
+    "&name%5B%5D=spatiumddi_api_active_requests"
+)
+
+
+def test_named_samples_only_are_answered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#7327 — what the appliance console asks, byte for byte."""
+    built: list[object] = []
+    client = _client(monkeypatch, built)
+    metrics_mod.REQUEST_COUNT.labels(method="GET", path_template="/x", status_code=200).inc()
+    metrics_mod.REQUEST_DURATION.labels(method="GET", path_template="/x").observe(0.1)
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+
+    for query in (CONSOLE_QUERY, CONSOLE_QUERY.replace("business=false&", "")):
+        r = client.get(query, headers=auth)
+        assert r.status_code == 200
+        names = {
+            re.split(r"[{ ]", line)[0] for line in r.text.splitlines() if not line.startswith("#")
+        }
+        assert names == {"spatiumddi_api_requests_total", "spatiumddi_api_active_requests"}
+    assert built == []
+
+
+def test_named_samples_still_need_the_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client(monkeypatch, [])
+    assert client.get(CONSOLE_QUERY).status_code == 401
+    assert client.get(CONSOLE_QUERY, headers={"Authorization": "Bearer no"}).status_code == 401
 
 
 def test_business_false_still_needs_the_token(monkeypatch: pytest.MonkeyPatch) -> None:

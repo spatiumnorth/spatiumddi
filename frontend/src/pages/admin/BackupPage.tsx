@@ -31,6 +31,7 @@ import { stepUpBody } from "@/lib/stepup";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { AccessRestrictionNotice } from "./AccessRestrictionNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
 import { FactoryResetSection } from "./FactoryResetSection";
 import { RestoreDrillsSection } from "./RestoreDrillsSection";
@@ -265,8 +266,8 @@ function CreateBackupCard() {
             re-enter integration / auth-provider creds and re-key appliances,
             and <strong>nobody can sign in after restoring it</strong> until a
             local password is reset by hand outside the console (see the
-            password-reset recipe in the troubleshooting guide; on the appliance
-            or Helm, run it inside the api container or pod).
+            recovery command in the troubleshooting guide, run inside the api
+            container or pod).
           </span>
         </label>
         {!excludeSecrets && (
@@ -482,6 +483,7 @@ function RestoreBackupCard() {
           </FormError>
         )}
         {preview && <ManifestPreview preview={preview} />}
+        <AccessRestrictionNotice preview={preview} />
         {secretsExcluded && (
           <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
         )}
@@ -526,7 +528,7 @@ function RestoreBackupCard() {
             onChange={(e) => setPassphrase(e.target.value)}
             placeholder="The passphrase used at backup time"
             className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-            autoComplete="off"
+            autoComplete="new-password"
           />
         </Field>
 

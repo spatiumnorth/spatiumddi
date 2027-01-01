@@ -775,7 +775,9 @@ function PoliciesSection() {
                       type="button"
                       onClick={() => toggle.mutate(p)}
                       className={cn(
-                        "rounded px-1.5 py-0.5 text-xs",
+                        // Nothing else on the row says whether the policy is
+                        // on, so it stays readable when off (#7299).
+                        "rounded px-1.5 py-0.5 text-xs disabled:opacity-100",
                         p.enabled
                           ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                           : "bg-muted text-muted-foreground",

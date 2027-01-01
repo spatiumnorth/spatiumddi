@@ -157,7 +157,7 @@ async def test_block_resize_refusal_speaks_of_the_block(db_session):
     space, block = await _space_block(db_session, "10.233.16.0/22")
     preview = await preview_block_resize(db_session, block, "10.233.16.0/23")
     text = " ".join(c.detail for c in preview.conflicts)
-    assert "reduce a block" in text and "reduce a subnet" not in text
+    assert "A block cannot be split" in text and "smaller subnet" not in text
 
 
 @pytest.mark.asyncio
@@ -165,7 +165,7 @@ async def test_subnet_resize_refusal_still_speaks_of_the_subnet(db_session):
     space, block = await _space_block(db_session, "10.233.0.0/16")
     s = await _subnet(db_session, space, block, "10.233.4.0/24")
     preview = await preview_subnet_resize(db_session, s, "10.233.4.0/25")
-    assert "reduce a subnet" in " ".join(c.detail for c in preview.conflicts)
+    assert "To get a smaller subnet" in " ".join(c.detail for c in preview.conflicts)
 
 
 @pytest.mark.asyncio

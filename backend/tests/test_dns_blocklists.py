@@ -183,6 +183,32 @@ async def test_bulk_add_entries_dedupes(client: AsyncClient, db_session: AsyncSe
 
 
 @pytest.mark.asyncio
+async def test_bulk_add_covers_subdomains_as_the_single_add_does(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#6753."""
+    _, token = await _make_user(db_session, superadmin=True, username="blbulksub")
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = await client.post("/api/v1/dns/blocklists", json={"name": "bulk-sub"}, headers=headers)
+    base = f"/api/v1/dns/blocklists/{resp.json()['id']}/entries"
+
+    await client.post(base, json={"domain": "one.example.com"}, headers=headers)
+    await client.post(f"{base}/bulk", json={"domains": ["two.example.com"]}, headers=headers)
+    await client.post(
+        f"{base}/bulk",
+        json={"domains": ["exact.example.com"], "is_wildcard": False},
+        headers=headers,
+    )
+
+    resp = await client.get(base, headers=headers)
+    assert {e["domain"]: e["is_wildcard"] for e in resp.json()["items"]} == {
+        "one.example.com": True,
+        "two.example.com": True,
+        "exact.example.com": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_bulk_add_skips_name_longer_than_stored_column(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

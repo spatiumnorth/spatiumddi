@@ -1,0 +1,3 @@
+### Fixed
+
+- **A waiting zone delete no longer goes to another account** ([#7155](https://github.com/spatiumnorth/spatiumddi/issues/7155)): a zone deleted while its hosted DNS server was off was deleted with whatever credentials the server had when it came back, so a token of another account deleted that account's zone of the same name. The delete is now sent only where the new credentials reach the same copy. Otherwise the server's *Sync* tab says that nothing was deleted. Replace a token before revoking the old one: with DigitalOcean, Linode, Vultr, Hetzner, Route 53 and Cloudflare without an account id, the two must be compared.

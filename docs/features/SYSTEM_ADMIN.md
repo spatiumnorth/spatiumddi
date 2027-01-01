@@ -40,6 +40,16 @@ is operator-configurable via
 `PlatformSettings.soft_delete_purge_days` (Settings → Data Retention,
 see [§2.7](#27-audit-log-and-data-retention)).
 
+Restore, Delete-permanently and the nightly purge exclude each other
+([#7488](https://github.com/spatiumnorth/spatiumddi/issues/7488)). A Restore
+that is accepted stays. One that meets a permanent delete waits up to 20
+seconds: 404 once the row is gone, or 423 (try again) while the delete or the
+purge is still running, for instance behind a slow DNS provider. A row the
+purge has not reached yet can still be restored if it is a DNS zone; other
+expired rows wait for the run to end. A Restore of a deletion batch that
+meets the permanent delete of one of its rows is refused (409); restoring again
+brings back the rest.
+
 ### Platform Insights (`/admin/platform-insights`) — landed in `2026.04.26-1`
 
 Read-only diagnostic surface so operators can see what their
@@ -512,7 +522,7 @@ An "exclude secrets" diagnostic archive blanks the leftover column along with th
 
 An "exclude secrets" archive removes every secret, not only the credentials an operator types in: the appliance CA private key, the k3s join tokens and the cluster kubeconfig, persistent pairing-code reveals, the ACME account key, and the stored digests of credentials (local password hashes, API-token, session, pairing-code and agent-token digests). Its `secrets.enc` carries no `SECRET_KEY` or `CREDENTIAL_ENCRYPTION_KEY`, only the archive metadata the passphrase check needs. Restoring one succeeds and leaves an install that regenerates what it can:
 
-- **Local sign-in.** Every local password is cleared, so sign in through an external provider or reset a password with the recipe in [Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password). API tokens and sessions no longer match anything; issue new tokens.
+- **Local sign-in.** Every local password is cleared, so sign in through an external provider or recover an account with the command in [Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password). API tokens and sessions no longer match anything; issue new tokens.
 - **Appliances.** The appliance CA is regenerated on the next approval, so appliances approved against the old one must be re-keyed. The supervisor re-reports the kubeconfig and the join token on its next heartbeat. Pairing codes cannot be claimed or revealed; create new ones.
 - **Agents** are refused on their next request and re-bootstrap from their pre-shared key.
 - **ACME.** The next certificate order mints a new account key and registers it with the CA.
@@ -970,6 +980,7 @@ Same code path is hit whether the archive comes from an upload or a destination 
    The two guards work differently because the two conventions do. `tests/test_rewrap_coverage.py` diffs `ENCRYPTED_COLUMNS` against the mapped metadata, which finds every `LargeBinary` column. That is structurally blind to the second convention — Fernet ciphertext stored as a *string* inside JSONB, which is neither `LargeBinary` nor named `*_encrypted` — so `tests/test_rewrap_jsonb.py` diffs `JSONB_ENCRYPTED_FIELDS` against the source instead: every `encrypt_str(...).decode(...)` call site in the app must be registered, that idiom being exactly the act of embedding ciphertext in a JSON-friendly field.
    A rewrap that dies part-way through is reported as such. Each column commits on its own, so an abort leaves the credential store genuinely half-migrated — some columns under the destination key, the rest under the source key. The walk absorbs its own failure and returns the accumulated counters with `aborted=true` plus how far it got, and raises an operator-facing warning. Previously the caller discarded those counters and substituted an empty result, so the audit row claimed `rewrapped_rows=0` on a half-migrated database — the one reading that makes an operator conclude nothing happened (#781).
 7. **Audit row.** Inserts a `backup_restored` row into the `audit_log` table on a fresh session — this row sits in the *restored* database (the trail of evidence survives the wipe), and carries the manifest, pre-restore safety path, migration counters, rewrap counters (including `aborted`), the selected sections, `cascade_widened_tables`, and whether `allow_newer_schema` was used.
+8. **The DNS servers write their zones** (#7319). The data replay has settled what that needs, in the same transaction. Each agent does it when it next asks for its configuration: see [DNS servers after a restore](#dns-servers-after-a-restore).
 
 ##### Pre-restore safety dump
 
@@ -991,6 +1002,29 @@ A plain-format dump is replayed in `psql`'s restricted mode, so a backslash comm
 A restore that fails or is refused after the archive was uploaded or fetched is recorded in the audit log as `backup_restore_failed`, with who asked, the destination, the archive's name, size and SHA-256, the reason, and the safety dump's path if one was written. If the row cannot be written at once, it is tried again for a few minutes.
 
 A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. A restore that failed after its safety dump was written is returned the same way, with `success: false` and the reason as `note`. The sign-in page says a restore signed you out, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+
+**A restore does not shut you out (#7376).** `platform_settings` carries the Web UI and SSH source restrictions, which every appliance applies at its next heartbeat. When one of the archive's would not include the address you are restoring from, and the install's current one does, it is not applied: the install keeps its own, and the restore's `warnings` name both lists. To apply the archive's list, set it afterwards under Appliance → Firewall (Web UI) or Appliance → Fleet → Services → SSH, which check your address first. The restore dialogs say so beforehand, from the manifest preview's `access_warnings`. A restore onto another machine is treated the same way, so a restriction can be missing there until you set it. The check judges one address, the one the restore request came from; it cannot know where you SSH from. Restore drills write a scratch database and touch neither list.
+
+#### DNS servers after a restore
+
+The DNS servers go back to the restored records by themselves (#7319, `services/backup/dns_servers.py`). A record that was added, changed or deleted in SpatiumDDI since the backup is served again as it was when the backup was made. A selective restore does the same when it reloads zones or records. What the clients of a zone wrote there themselves since the backup is not taken back (see below).
+
+**A server with an agent** (BIND9, PowerDNS, Technitium) writes all its zones once from the restored database, when its agent next asks for its configuration. A server that was turned off or out of reach does so when it is back.
+
+- **Serials.** Each zone gets a later serial than the last one it was served at, so a secondary follows it. SpatiumDDI cannot know that serial for a zone that was deleted since the backup, for a zone that clients update themselves, and after a restore on another install. There it goes 100,000 further.
+- **Sync state.** A server counts as *not reported* until it says that it serves the restored zone, and the zone does not read as synced before that. Until then **Sync with server** refuses the zone, because it would copy the records from before the restore back into SpatiumDDI.
+- **Records that clients wrote themselves** (dynamic updates). What a client wrote since the backup stays: a name that it registered, or its new address. A name that a client took away since the backup stays away too, if one of the servers that had reported the zone when the backup was made has reported it since. Only a change to such a record that somebody made in SpatiumDDI is undone: an edit, another name, or a move to the trash. A record that was deleted for good there stays deleted until its client registers it again.
+- **A name that a client took away can be back.** SpatiumDDI only knows that a client did it while the same server goes on reporting the same zone. If the servers were replaced since the backup, if the zone was deleted (and perhaps made again), or if a backup was restored here since (also this one), all names that clients had at the time of the backup are back, next to what they wrote since. Delete those that no client uses any more.
+- **Views that changed since the backup.** What a client wrote since stays in its view, if the restored zone is served there. If the restored zone is in one view at most, it is served there. A name that a client registered since in a view that the backup does not have is missing where the restored zone is in several others, until the client registers it again. A name that is new since views were removed is answered in every view.
+- **A new installation** gets the clients' records of the backup, also when an older backup was tried on it first.
+
+**A server without an agent** (a hosted provider, Windows DNS, a Technitium server used through its API) is sent nothing. A restore must not delete at a provider what nobody asked it to delete there. The answer of the restore names these servers. They go on serving the records from before it, so do this for each of their zones, in this order:
+
+1. Open the **Drift** tab of the zone. It compares the server with SpatiumDDI.
+2. Delete at the server what the zone should not have.
+3. Use **Data → Sync with server**, which adds what is missing there. A zone that was deleted at the server since the backup has to be made there again first.
+
+Sync with server only adds, on both sides. Used first, it brings what was added since the backup back into SpatiumDDI. The scheduled sync (**Settings → Zone ↔ Server Reconciliation**) does the same by itself. After a restore it waits one full interval; turn it off until you are done. A change that waited for such a server when the backup was made is not sent any more, unless it still waits at the time of the restore.
 
 #### Confirmation phrase + selective restore
 
@@ -1935,3 +1969,57 @@ full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
   - `restore_drill_failed` alert fires only on a verdict *about the archive* — never on "the drill couldn't run at all", which would train operators to ignore the rule. A target with drills switched off reports as **unverified**, not healthy
   - Restore Drills tab on the Backup admin page, `GET/POST /backup/drills` (list · get · run-now · readiness), 2 Copilot tools
 - Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `POST /backup/targets/{id}/archives/{filename}/download` · `POST /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**
+
+### Self-service request portal (#696)
+
+Low-privilege users *ask* for an IP address, a subnet, a DNS record or a DHCP
+reservation that they cannot create themselves. Module `governance.requests`,
+**default-off**.
+
+- **A request provisions nothing on its own.** An approver, who must hold the
+  underlying operation's own permission, reviews it against that operation's
+  real preview, and approving it **runs it**, identically to a manual create.
+- **It is not a second state machine.** Portal rows reuse the approval spine
+  (see [PERMISSIONS.md](../PERMISSIONS.md)): the self-approval block, the stale
+  re-preview guard, apply-under-approver, and both user IDs in the audit row.
+- **Roles.** The `Requester` built-in role (`write` + `read` on
+  `provisioning_request`) is meant to be granted broadly, to a whole
+  department. A requester sees their own requests and nothing else.
+- **No estate inventory.** The block, subnet, zone and scope fields in the form
+  are searchable pickers filtered to the requester's own read grants, not raw
+  UUID boxes. A scoped requester sees exactly their row, never a listing of the
+  estate.
+
+### Diagnostics: captured uncaught exceptions
+
+Every uncaught Python exception across the API and the Celery workers lands in
+a queryable `internal_error` table, so a failure that nobody reported is still
+visible.
+
+- **Fingerprint dedup.** The fingerprint is a sha256 of the exception class
+  and the top two frames; a repeat bumps an occurrence counter and the
+  last-seen time instead of adding a row.
+- **Redaction.** Headers and secret-shaped payload fields are redacted, and the
+  `context_json` blob is capped at 16 KB.
+- **Admin viewer** at `/admin/diagnostics/errors`, with Acknowledge, Suppress
+  (the row's button suppresses for 24 hours; the API takes 1 to 720 hours), Delete, and **Submit bug**, which opens a
+  pre-filled GitHub issue template URL.
+- **Retention.** A daily prune sweep deletes rows older than the configured
+  retention window. The Observability logs section of
+  [Factory reset](#10-factory-reset) wipes this table.
+
+### Branding and the login banner, in one place
+
+The acceptable-use **login banner**, the uploaded **custom logo**, the coloured
+**DEV / TEST / PROD environment strip** and the browser and product title are
+all described in §6, §6.1 and §6.2. Four design points are easy to miss:
+
+- The banner's acknowledgement checkbox gates the SSO buttons too, because
+  otherwise the notice is skipped by signing in through the identity provider.
+- The logo is stored in Postgres rather than on a volume, so it survives a
+  multi-node control plane. It is validated as PNG by magic bytes only: an SVG
+  served same-origin would run script for anonymous visitors.
+- The environment strip warns when its two colours do not contrast.
+- All of it is readable before a session exists, through an unauthenticated
+  `GET /settings/public` allow-list. Writes are superadmin-only because the
+  values render to anonymous visitors.

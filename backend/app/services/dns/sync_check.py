@@ -73,6 +73,9 @@ class MissingItem:
     expected_value: str
     zone_id: uuid.UUID
     zone_name: str
+    # #6229 — another address has this name too. Set for the preview only
+    # (``name_collisions.taken_record_keys``); applying is still allowed.
+    name_taken: bool = False
 
 
 @dataclass
@@ -158,6 +161,8 @@ class DriftReport:
     # while their reverse zone is pinned to one view: the PTR answers there
     # only, and the other views get none. None otherwise.
     reverse_view_gap: str | None = None
+    # #6882 — the reverse zones Sync DNS will create when it is applied.
+    reverse_zones_to_create: list[str] = field(default_factory=list)
     # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
     # nothing is created or deleted for them, and the operator is told.
     held_back: list[HeldBackItem] = field(default_factory=list)
@@ -862,7 +867,14 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         sub_ips = ips_by_subnet.get(sid, [])
         sub_recs = {ip.id: recs_by_ip.get(ip.id, []) for ip in sub_ips}
         sub_report = await compute_subnet_dns_drift(
-            db, sid, preloaded_ips=sub_ips, preloaded_recs_by_ip=sub_recs
+            db,
+            sid,
+            preloaded_ips=sub_ips,
+            preloaded_recs_by_ip=sub_recs,
+            honour_reverse_opt_out=True,
+        )
+        agg.reverse_zones_to_create.extend(
+            n for n in sub_report.reverse_zones_to_create if n not in agg.reverse_zones_to_create
         )
         agg.missing.extend(sub_report.missing)
         agg.mismatched.extend(sub_report.mismatched)
@@ -914,12 +926,33 @@ async def cname_names_in_zone(db: AsyncSession, zone_id: uuid.UUID) -> set[str]:
     return {n for (n,) in rows.all()}
 
 
+_NO_REVERSE_ZONE = (
+    "No reverse zone covers this subnet in the DNS groups it is bound to, "
+    "so its PTR records are not written."
+)
+
+
+def _drop_not_written(report: DriftReport) -> None:
+    """Take back "its PTR records are not written" where applying this report
+    creates the reverse zone and writes them (#6882). With nothing to apply,
+    nothing is created and the sentence stands."""
+    reason = report.reverse_zone_skipped_reason
+    if (
+        reason
+        and reason.startswith(_NO_REVERSE_ZONE)
+        and report.reverse_zones_to_create
+        and (report.missing or report.mismatched or report.stale)
+    ):
+        report.reverse_zone_skipped_reason = reason.removeprefix(_NO_REVERSE_ZONE).strip() or None
+
+
 async def compute_subnet_dns_drift(
     db: AsyncSession,
     subnet_id: uuid.UUID,
     *,
     preloaded_ips: list[IPAddress] | None = None,
     preloaded_recs_by_ip: dict[uuid.UUID, list[DNSRecord]] | None = None,
+    honour_reverse_opt_out: bool = False,
 ) -> DriftReport:
     # ``preloaded_*`` let ``_aggregate`` batch the IP + auto-record loads once
     # across a whole block/space instead of re-querying per subnet (#483). When
@@ -1000,10 +1033,7 @@ async def compute_subnet_dns_drift(
                 "records for it."
             )
         if report.reverse_zone_skipped_reason is None and bound_groups:
-            report.reverse_zone_skipped_reason = (
-                "No reverse zone covers this subnet in the DNS groups it is bound to, "
-                "so its PTR records are not written."
-            )
+            report.reverse_zone_skipped_reason = _NO_REVERSE_ZONE
             # #5692 — a subnet re-bound to another group leaves its PTRs in the
             # reverse zone of the group it came from; say where they are.
             elsewhere = await _reverse_zone_groups_elsewhere(db, subnet, bound_groups)
@@ -1014,6 +1044,23 @@ async def compute_subnet_dns_drift(
                     + ", where its existing PTR records stay until they are moved with "
                     "Move on that reverse zone."
                 )
+
+    # #6882 — the zones Apply's reverse-zone backfill will make, by the rule it
+    # follows: Sync DNS on this subnet overrides a create-time opt-out (#2735),
+    # on a block or a space it does not.
+    from app.services.dns.reverse_zone import (  # noqa: PLC0415
+        compute_reverse_zone_names,
+        plan_reverse_zones,
+    )
+
+    try:
+        rev_names = compute_reverse_zone_names(str(subnet.network))
+    except ValueError:
+        rev_names = []
+    if rev_names:
+        _, report.reverse_zones_to_create = await plan_reverse_zones(
+            db, subnet, rev_names, honour_opt_out=honour_reverse_opt_out
+        )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
@@ -1334,8 +1381,9 @@ async def compute_subnet_dns_drift(
 
         # ── A CNAME at the name (#6090) ──────────────────────────────────────
         # ``_sync_dns_record`` writes no host record beside one. An address
-        # that is published keeps all it has, so nothing else is offered for
-        # it; one with nothing published just has no A / AAAA and no PTR.
+        # that is published keeps all it has, so nothing is offered for it but
+        # an additional zone that has no record of it (#6230); one with nothing
+        # published just has no A / AAAA and no PTR.
         blocked_primary = False
         # Names an additional zone still serves, which its aliases stay on.
         kept_here: set[str] = set()
@@ -1358,7 +1406,14 @@ async def compute_subnet_dns_drift(
             held_names.add(fqdn_key(f"{ip.hostname.lower()}.{name_zone.name}"))
             held = [r for r in ip_forward_records if primary or r.zone_id == name_zone.id]
             # The record's own name: its zone may be one no address names now.
-            published = held[0].fqdn.rstrip(".") if held else None
+            # The old name before the present one, which an additional zone may
+            # hold, and always the same of several (#7540).
+            kept = min(
+                held,
+                key=lambda r: (r.name.lower() == (ip.hostname or "").lower(), r.fqdn.lower()),
+                default=None,
+            )
+            published = kept.fqdn.rstrip(".") if kept else None
             reason = (
                 f"{ip.hostname.lower()}.{name_zone.name.rstrip('.')} holds a CNAME, so no "
                 f"{forward_rtype} record can be published there. "
@@ -1389,6 +1444,25 @@ async def compute_subnet_dns_drift(
                     r for r in primary_forward_records if r.zone_id != name_zone.id
                 ]
         if blocked_primary and ip_forward_records:
+            # #6230 — the published records stay on the old name; an additional
+            # zone that has none is still owed the new one.
+            for xz in [] if is_default_gateway else extra_zones:
+                x_name, x_value = _expected_a(ip.hostname, str(ip.address), xz.name)
+                if not any(r.zone_id == xz.id for r in ip_forward_records) and not (
+                    _own_alias_serves(recs_by_ip.get(ip.id, []), xz.id, x_name, forward_rtype)
+                ):
+                    report.missing.append(
+                        MissingItem(
+                            ip_id=ip.id,
+                            ip_address=str(ip.address),
+                            hostname=ip.hostname,
+                            record_type=forward_rtype,
+                            expected_name=x_name,
+                            expected_value=x_value,
+                            zone_id=xz.id,
+                            zone_name=xz.name,
+                        )
+                    )
             continue
 
         # ── Forward A / AAAA ─────────────────────────────────────────────────
@@ -1678,6 +1752,7 @@ async def compute_subnet_dns_drift(
 
     report.missing = await _drop_operator_held(db, report.missing)
     _hold_back_released(report, ips, recs_by_ip)
+    _drop_not_written(report)
     return report
 
 

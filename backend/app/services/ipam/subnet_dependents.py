@@ -283,9 +283,17 @@ def _ip(value: Any) -> Any:
     return ipaddress.ip_address(str(value))
 
 
+def _child_at(value: Any, child_nets: list[Any]) -> int:
+    """The position of an address among a split's children, which are all one
+    size, adjacent and in address order. Out of range for an address outside."""
+    first = child_nets[0]
+    return (int(value) - int(first.network_address)) // int(first.num_addresses)
+
+
 def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict[str, Any]]]:
     """Per child index, the range fields of this set clipped to that child."""
     pieces: list[tuple[int, dict[str, Any]]] = []
+    version = child_nets[0].version
     if aset.range_kind == "explicit":
         buckets: dict[int, list[str]] = {}
         for raw in aset.explicit_addresses or []:
@@ -293,19 +301,21 @@ def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict
                 addr = _ip(raw)
             except ValueError:
                 continue
-            for i, net in enumerate(child_nets):
-                if addr.version == net.version and addr in net:
-                    buckets.setdefault(i, []).append(str(raw))
-                    break
+            i = _child_at(addr, child_nets)
+            if addr.version == version and 0 <= i < len(child_nets):
+                buckets.setdefault(i, []).append(str(raw))
         for i in sorted(buckets):
             pieces.append((i, {"explicit_addresses": buckets[i]}))
         return pieces
     if aset.start_address is None or aset.end_address is None:
         return [(0, {})]
     start, end = _ip(aset.start_address), _ip(aset.end_address)
-    for i, net in enumerate(child_nets):
-        if start.version != net.version:
-            continue
+    if start.version != version:
+        return pieces
+    lo_i = max(0, _child_at(start, child_nets))
+    hi_i = min(len(child_nets) - 1, _child_at(end, child_nets))
+    for i in range(lo_i, hi_i + 1):
+        net = child_nets[i]
         lo, hi = max(start, net[0]), min(end, net[-1])
         if lo <= hi:
             pieces.append((i, {"start_address": str(lo), "end_address": str(hi)}))
@@ -467,8 +477,12 @@ async def _split_reverse_zone_links(
         covered = reverse_zone_network(zone_name)
         if covered is None:
             continue
-        for net, child in zip(child_nets, children, strict=True):
-            if net.version == covered.version and net.overlaps(covered):
+        # The first child the zone overlaps: the one holding its first
+        # address, or the first of all when the zone starts below the parent.
+        i = max(0, _child_at(covered.network_address, child_nets))
+        if i < len(children) and child_nets[i].version == covered.version:
+            if child_nets[i].overlaps(covered):
+                child = children[i]
                 # A set-based UPDATE like _repoint_links, not an ORM write: the
                 # audit-chain lock is already held here, and a zone row flushed
                 # after it is the #3503 lock-order violation.
@@ -478,7 +492,6 @@ async def _split_reverse_zone_links(
                     .values(linked_subnet_id=child.id)
                     .execution_options(synchronize_session=False, include_deleted=True)
                 )
-                break
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:

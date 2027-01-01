@@ -1,6 +1,12 @@
 """CA directory URL comparison, shared by the account API and the order runner."""
 
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
+
+#: ``created_at`` of an account that a certificate request at another CA is
+#: still trying (#7582). The current account is the newest one, so this one is
+#: not it until an order through it succeeds and dates it.
+ON_TRIAL = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def same_directory(a: str, b: str) -> bool:

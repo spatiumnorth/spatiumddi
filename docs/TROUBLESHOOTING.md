@@ -367,22 +367,109 @@ the damaged lines) under the header of the live file.
 
 ## Resetting the admin password
 
-Documented inline in `CLAUDE.md` under *Development Commands → Reset
-admin password*. Reproduced here so operators don't need to open
-`CLAUDE.md`:
+**Symptom:** no superadmin can sign in: a lost password or second factor, a
+locked or disabled account, a removed superadmin right, a deleted `admin`.
+(While another superadmin can sign in, use the **Users** page instead.)
+
+One command in the api image makes one **local** superadmin able to sign in
+again. It needs a shell on the host or access to the cluster, and the database.
+The api itself may be down.
+
+**Docker Compose**, in a terminal (it asks for the new password twice, without
+showing it):
 
 ```bash
-docker compose exec api python - <<'EOF'
+docker compose exec api python -m app.core.recover_admin --username admin
+```
+
+**Docker Compose without a terminal** (a script, a pipe). `-T` is required, or
+`exec` stops with *cannot attach stdin to a TTY-enabled container*:
+
+```bash
+docker compose exec -T api python -m app.core.recover_admin --username admin --generate-password
+# or give the password on standard input:
+docker compose exec -T api python -m app.core.recover_admin --username admin --password-stdin < password.txt
+```
+
+With `-T`, Ctrl-C ends only your side: the command goes on in the container
+and may still repair the account. Running it again does no harm.
+
+If the api container is not running, use
+`docker compose run --rm api python -m app.core.recover_admin …` instead of
+`exec`.
+
+**Appliance**, on the console or over SSH:
+
+```bash
+sudo k3s kubectl -n spatium exec -it deploy/spatium-control-spatiumddi-api -c api -- \
+  python -m app.core.recover_admin --username admin
+```
+
+**Kubernetes / Helm.** The Deployment is `<release>-spatiumddi-api` (only
+`<release>-api` when the release name contains `spatiumddi`):
+
+```bash
+kubectl -n <namespace> exec -it deploy/<release>-spatiumddi-api -c api -- \
+  python -m app.core.recover_admin --username admin
+```
+
+**When no api pod runs**, on the appliance or on Kubernetes, use the worker's
+pod, which has the same image: `deploy/spatium-control-spatiumddi-worker` on the
+appliance, `deploy/<release>-spatiumddi-worker` elsewhere, both without `-c api`.
+
+What it does to the account, in one step:
+
+- sets the new password, which must be changed at the next sign-in. The
+  password policy applies; the password history is not consulted, as for a
+  reset on the Users page;
+- enables the account, makes it superadmin, lifts the lockout and the sign-in
+  throttle for the name;
+- removes the second factor and the recovery codes, also when they can no
+  longer be decrypted;
+- ends the account's open sessions. Its API tokens are kept, and work again once
+  you have changed the new password at the sign-in; until then they answer 403.
+  They are revoked if you add `--revoke-api-tokens`, or if the account was
+  disabled;
+- writes a `user.recovered` row to the audit log.
+
+Other cases:
+
+- **Which account?** Run the command without `--username` to list the local
+  superadmins. Names are compared as the sign-in form compares them, letter
+  case and spaces included.
+- **No such account** (`admin` was deleted, or renamed): add `--create`, and
+  `--email` if you want one.
+- **A directory account** (LDAP, OIDC, SAML, RADIUS, TACACS+) is refused.
+  Repair it in the directory, or make a separate local superadmin with
+  `--username <new name> --create`.
+- **The database is unreachable, or its schema does not match the image:** the
+  command says so and changes nothing. Start PostgreSQL, or run the
+  migrations, first.
+
+### Resetting a second factor on the host
+
+For an account whose authenticator is lost, or whose stored second factor can
+no longer be read, when no other superadmin can sign in to use *Reset second
+factor* on the Users page. It removes the authenticator and the recovery codes;
+the password is unchanged. Replace `admin` with the account's user name. On an
+appliance, use
+`sudo k3s kubectl -n spatium exec -i deploy/spatium-control-spatiumddi-api -- python -`
+in place of `docker compose exec -T api python -`.
+
+```bash
+docker compose exec -T api python - <<'EOF'
 import asyncio
-from sqlalchemy import update
-from app.core.security import hash_password
+from sqlalchemy import select
+import app.models  # noqa: F401
 from app.db import AsyncSessionLocal
 from app.models.auth import User
+from app.services.mfa import reset_second_factor
 async def reset():
     async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
+        user = (await db.execute(select(User).where(User.username == "admin"))).scalar_one()
+        reset_second_factor(user)
         await db.commit()
+        print("second factor removed for", user.username)
 asyncio.run(reset())
 EOF
 ```
@@ -1463,13 +1550,13 @@ The pod starts within seconds, the member reports to Fleet, and an upgrade asked
 
 **Fix.** *See details* names each one and what to do about it; most are entered again on the page where they were first set up. SpatiumDDI checks every 10 minutes and when the worker starts, and *Check again* checks at once. Do not put an earlier key back once anything has been saved since the change: those newer values would stop being readable.
 
-If the bar says the check *could not* run, look at the worker and Redis logs for `secrets_health_check_failed` or `secrets_health_read_failed`. At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
+If the bar says the check *could not* run, look in the api log for `secrets_health_read_failed` (the stored result could not be read, usually Redis), in the api and worker logs for `secrets_health_check_failed`, and in the api log for `secrets_health_store_failed` (*Check again* ran but its result could not be stored, usually Redis). At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
 
 The same report is at `GET /api/v1/diagnostics/secrets-health` (superadmin), and `POST /api/v1/diagnostics/secrets-health/check` runs it now.
 
 ## Appliance CA key unreadable {#appliance-ca-key-unreadable}
 
-**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
+**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances usually keep heartbeating, but their 90-day certificates cannot be renewed. **From 1.1.0**, a control-plane node whose supervisor has not pinned the current Web UI certificate stops heartbeating instead, and regenerating the CA does not bring it back: see step 4 ([#7255](https://github.com/spatiumnorth/spatiumddi/issues/7255)).
 
 **Cause.** The CA private key is stored encrypted. It was written under a credential key (or `SECRET_KEY`) that this install no longer holds, typically because the pods read a different key Secret than the one the CA was written with, or a restore changed the keys.
 
@@ -1505,5 +1592,24 @@ curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
 
 The request is refused (409, `appliance_ca_key_readable`) while the current CA key still decrypts, because replacing a working CA gains nothing and risks re-pairing every appliance that misses the swap. Add `"force": true` only if you mean to replace a working CA.
+
+**4. If the heartbeat does not come back after regenerating.** Since 1.1.0 the heartbeat uses TLS, and the supervisor accepts a new Web UI certificate only if its CA vouches for it. A supervisor that was already locked out still holds the old CA, and the new one only arrives in a heartbeat answer. Fleet then shows a valid certificate and a missing heartbeat. On the appliance:
+
+```sh
+sudo k3s kubectl -n spatium logs -l app.kubernetes.io/name=spatium-supervisor --tail=300 | grep repin_refused | tail -2
+```
+
+If the reason is *"the signature does not verify against the appliance CA"*, copy the new CA and certificate to the supervisor by hand. These steps are for a **single appliance** (one approved row in Fleet); they were tested on a one-node 1.1.0 appliance. No private key is copied, and the old files stay in `tls.bak`:
+
+```sh
+D=/var/persist/spatium-supervisor/tls
+P=$(sudo k3s kubectl -n spatium get pod -l cnpg.io/instanceRole=primary -o name)
+q() { sudo k3s kubectl -n spatium exec $P -c postgres -- psql -d spatiumddi -At -c "$1"; }
+q "select cert_pem from appliance_ca where id=1" > new-ca.pem
+q "select cert_pem from appliance where state='approved'" > new-cert.pem
+openssl verify -CAfile new-ca.pem new-cert.pem && sudo cp -a $D $D.bak && sudo tee $D/ca-chain.pem < new-ca.pem > /dev/null && sudo tee $D/cert.pem < new-cert.pem > /dev/null && sudo k3s kubectl -n spatium rollout restart ds/spatium-supervisor
+```
+
+It prints `new-cert.pem: OK` and then `restarted`; if the check fails, nothing is changed. The heartbeat is back within a minute, and the same log then holds `supervisor.tls.pin_vouched`.
 
 **What stays broken.** Regenerating fixes the CA only. Other unreadable values listed in step 1 (the Web UI certificate key, pairing codes, password history) stay unreadable until re-entered: re-upload the Web UI certificate and mint new pairing codes.

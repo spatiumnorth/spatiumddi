@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import { FreshEdit } from "@/components/FreshEdit";
 import { cloneElement, isValidElement, useId, useState } from "react";
 import {
@@ -475,6 +476,7 @@ function paramSummary(r: AlertRule, spec?: AlertRuleTypeSpec): string {
 const EVENTS_PAGE_SIZE = 100;
 
 export function AlertsPage() {
+  const singlePress = useSinglePress();
   // #1341 — every write on this page takes a superadmin (its handlers
   // take SuperAdmin), so a read-only user is offered none of them.
   const superadminGate = permissionGate(
@@ -702,10 +704,12 @@ export function AlertsPage() {
                         />
                         {!ev.resolved_at && (
                           <button
-                            onClick={() => {
-                              armRemovalFocus();
-                              resolve.mutate(ev.id);
-                            }}
+                            onClick={(click) =>
+                              singlePress(click, () => {
+                                armRemovalFocus();
+                                resolve.mutate(ev.id);
+                              })
+                            }
                             className="rounded border px-2 py-0.5 text-[11px] hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                             {...superadminGate}
                           >

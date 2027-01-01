@@ -101,6 +101,9 @@ class _FakeDHCPDriver:
     async def get_scope_leases(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
         return list(self._leases)
 
+    async def get_scope_holders(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
+        return list(self._leases)
+
     async def set_scope_state(self, server: Any, scope_id: str, *, active: bool) -> None:
         self.state_calls.append((scope_id, active))
 
@@ -1214,7 +1217,10 @@ async def test_checklist_read_is_read_only_and_patch_creates_the_row(
     await db_session.commit()
 
     views = await checklist_mod.read_checklist(db_session, plan=plan)
-    assert len(views) == len(checklist_mod.DECOMMISSION_CHECKLIST)
+    # A plan with a zone only: every step but the DHCP ones (#7393).
+    assert len(views) == sum(
+        s.applies_to != "dhcp_scope" for s in checklist_mod.DECOMMISSION_CHECKLIST
+    )
     assert all(v.is_done is False for v in views)
     stored = (
         await db_session.execute(
@@ -1242,12 +1248,12 @@ def test_runbook_and_preflight_share_one_powershell_generator() -> None:
     them ends up wrong. The runbook fences the preflight generator's output."""
     from app.services.cutover import runbook as runbook_mod
 
-    fenced = runbook_mod._ps_lower_ttls("dc01.corp.example", "corp.example", 300, 3600)
+    fenced = runbook_mod._ps_lower_ttls("dc01.corp.example", "corp.example", 300)
     body = "\n".join(fenced)
     assert body.startswith("```powershell")
     assert "-ComputerName $Server" in body
     # The same generator, without a computer name, is what the API returns.
-    inline = preflight_mod.windows_ttl_powershell("corp.example", 300, 3600)
+    inline = preflight_mod.windows_ttl_powershell("corp.example", 300)
     assert "-ComputerName" not in inline
     for marker in ("MinimumTimeToLive", "Set-DnsServerResourceRecord", "$NewTtl"):
         assert marker in body and marker in inline
@@ -2029,3 +2035,33 @@ async def test_dhcp_way_back_records_a_failure_to_reactivate(switch: _Switch) ->
     last = (await switch.events())[-1]
     assert last["kind"] == "rollback" and "could not be activated again" in last["summary"]
     assert (await switch.audit())[-1] == ("rollback_cutover_item_failed", "error")
+
+
+async def test_runbook_does_not_call_an_unverified_zone_in_sync(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#7025: a check that compared nothing has no differences to count."""
+    from app.services.cutover.runbook import render_runbook
+
+    user = await _user(db_session)
+    group, source, _m, zone = await _dns_side(db_session, import_source="windows_dns")
+    db_session.add(DNSRecord(zone_id=zone.id, name="www", record_type="A", value="10.0.0.1"))
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dns_zone",
+        source_ref="corp.example",
+        user=user,
+        source_dns=source,
+        dns_group_id=group.id,
+        zone=zone,
+    )
+    report = await _run_dns_parity(db_session, monkeypatch, zone=zone, source=source, wire=[])
+    assert report.status == "unverified"
+    item.last_parity = report.as_dict()
+    await db_session.commit()
+
+    for reports in (None, {str(item.id): report}):
+        text = render_runbook(plan, [item], reports=reports)
+        assert "in sync (" not in text
+        assert "not verified" in text
+        assert "returned no records at all" in text

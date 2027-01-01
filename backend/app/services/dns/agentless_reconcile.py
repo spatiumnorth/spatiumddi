@@ -9,7 +9,8 @@ So an op that waited, or that has unfinished business beside it, is not
 replayed. The name and type it is about is brought to what SpatiumDDI holds
 now:
 
-* the values SpatiumDDI lists are written, and
+* the values SpatiumDDI lists are written (not when only deletes waited: then
+  there is nothing to write, #7474), and
 * values that SpatiumDDI itself wrote or was told to replace, and no longer
   lists, are removed one by one. Those are the values named by the changes of
   the name that the provider never confirmed, what they replaced
@@ -37,6 +38,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.drivers.dns import get_driver
 from app.drivers.dns._caa import caa_key
 from app.drivers.dns._txt import txt_strings
 from app.drivers.dns.base import RecordChange, RecordData
@@ -55,6 +57,8 @@ from app.services.dns.rrset import (
 # even when the value is there), so "this value is present" is an ``update``.
 _UPSERT_BY_VALUE = frozenset({"digitalocean", "linode", "vultr"})
 # Types that hold one value per name: writing the new one replaces the old.
+#: Their removal of a TXT also takes a record of the same text in other strings.
+_TXT_BY_TEXT = frozenset({"azure_dns", "hetzner"})
 _SINGLE_VALUED = frozenset({"CNAME", "DNAME", "ALIAS"})
 
 
@@ -119,7 +123,8 @@ def _address(driver: str, rtype: str, member: dict[str, Any]) -> tuple[Any, ...]
     or CAA record."""
     value, priority, weight, port = _loose(rtype, member)
     if rtype == "TXT":
-        return (tuple(txt_strings(value)), priority)
+        strings = txt_strings(value)
+        return (tuple([b"".join(strings)] if driver in _TXT_BY_TEXT else strings), priority)
     if rtype == "CAA":
         return (caa_key(value), priority)
     if driver == "windows_dns":
@@ -127,6 +132,19 @@ def _address(driver: str, rtype: str, member: dict[str, Any]) -> tuple[Any, ...]
     if driver in _UPSERT_BY_VALUE:
         return (value, priority)
     return (value, priority, weight, port)
+
+
+def _removal_reach(driver: str, rtype: str, member: dict[str, Any]) -> set[tuple[Any, ...]]:
+    """Every :func:`_address` a removal of ``member`` can take out. A hosted
+    provider's driver also removes a TXT as an older release wrote it, which
+    may be another record by now."""
+    reach = {_address(driver, rtype, member)}
+    legacy = getattr(get_driver(driver), "legacy_txt_strings", None) if rtype == "TXT" else None
+    if legacy is not None:
+        for strings in legacy(str(member.get("value") or "")):
+            kept = [b"".join(strings)] if driver in _TXT_BY_TEXT else strings
+            reach.add((tuple(kept), member.get("priority")))
+    return reach
 
 
 def _values_of(rtype: str, op: str, record: dict[str, Any]) -> list[dict[str, Any]]:
@@ -172,13 +190,16 @@ def _changes(
     payload: dict[str, Any],
     stale: list[dict[str, Any]],
     *,
+    only_deletes: bool,
     whole: bool,
     replace: bool,
 ) -> list[RecordChange]:
     """The driver calls that bring one name and type to ``payload``.
 
-    ``whole``: the ops concerned wrote whole record sets. ``replace``: one of
-    them was an edit, which already replaces whatever the name holds.
+    ``only_deletes``: every change from the oldest unconfirmed one on is a
+    delete. ``whole``: the ops concerned wrote whole record sets.
+    ``replace``: one of them was an edit, which already replaces whatever the
+    name holds.
     """
     record = newest.record or {}
     rtype = str(record["type"]).upper()
@@ -204,6 +225,8 @@ def _changes(
         )
 
     # A removal names one value, so one added at the server by hand is left.
+    # A write of the set does not: at some providers it takes every other value
+    # away (see ``only_deletes`` below).
     # Windows reads a delete without a set as "everything at the name" for the
     # types it cannot match by value; those get the set to keep.
     keep_set = whole and server.driver == "windows_dns" and rtype not in _PS_VALUE_PROP
@@ -216,12 +239,16 @@ def _changes(
     # A removal that the server would also match against a value being written
     # goes first: sent after the write, it would take the new record with it.
     written = {_address(server.driver, rtype, m) for m in desired}
-    hits = [m for m in stale if _address(server.driver, rtype, m) in written]
+    hits = [m for m in stale if _removal_reach(server.driver, rtype, m) & written]
     first = [removal(m) for m in hits]
     deletes = [removal(m) for m in stale if m not in hits]
     if not desired:
         return [*first, *deletes]
     single = rtype in _SINGLE_VALUED
+    # #7474 — nothing was added or changed, and no removal touches a value that
+    # stays: there is nothing to write.
+    if only_deletes and whole and not hits and not single:
+        return deletes
     if server.driver in _UPSERT_BY_VALUE:
         writes = [change("update", m, rrset=rrset if whole else None) for m in desired]
         return [*first, *deletes, *writes] if single else [*first, *writes, *deletes]
@@ -416,6 +443,7 @@ async def plan_dispatch(bind: Any, server: DNSServer, rows: Sequence[DNSRecordOp
                     newest,
                     payload,
                     stale,
+                    only_deletes=all(h.op == "delete" for h in past if not _after(earliest, h)),
                     whole=any("rrset" in (h.record or {}) for h in open_ops),
                     replace=any(h.op == "update" and "rrset" in (h.record or {}) for h in open_ops),
                 ),
