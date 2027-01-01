@@ -323,6 +323,10 @@ def _xlsx_number(value: Any) -> Any:
     return value
 
 
+# XML has no U+FFFE and U+FFFF, and openpyxl does not look for them.
+_NOT_XML = {0xFFFE: " ", 0xFFFF: " "}
+
+
 def _xlsx_text(value: Any) -> Any:
     """``value`` without the control characters a sheet cannot hold: openpyxl
     refuses them, and one stored character failed the whole export. Tabs and
@@ -330,7 +334,7 @@ def _xlsx_text(value: Any) -> Any:
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # noqa: PLC0415
 
     if isinstance(value, str):
-        return ILLEGAL_CHARACTERS_RE.sub(" ", value)
+        return ILLEGAL_CHARACTERS_RE.sub(" ", value).translate(_NOT_XML)
     return value
 
 

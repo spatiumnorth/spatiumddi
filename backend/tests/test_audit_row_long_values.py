@@ -8,6 +8,7 @@ rows already stored keep their hash.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -260,3 +261,71 @@ async def test_a_refused_agent_path_is_cleaned_and_shortened(
     (row,) = await _rows(db_session, AuditLog.action == "dns.agent.auth_refused")
     assert row.resource_display.startswith("POST /api/v1/dns/agents/ops/__here___b___x__y_zz")
     assert len(row.resource_display) == len("POST ") + 200
+
+
+UNSTORABLE = ["a\x00b", "a\ud800b"]
+
+
+async def _post(client: AsyncClient, path: str, body: dict, headers: dict[str, str]) -> Any:
+    # As escapes: a lone surrogate has no UTF-8 form.
+    headers = {**headers, "Content-Type": "application/json"}
+    return await client.post(path, content=json.dumps(body), headers=headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", UNSTORABLE, ids=["nul", "surrogate"])
+async def test_refused_sign_in_with_an_unstorable_name_is_recorded(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    r = await _post(client, "/api/v1/auth/login", {"username": name, "password": "x"}, {})
+
+    assert (r.status_code, r.json()["detail"]) == (401, "Invalid credentials"), r.text
+    (row,) = await _rows(db_session, AuditLog.action == "login")
+    assert (row.result, row.user_display_name) in (("failure", "a b"), ("failure", "a\ufffdb"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", UNSTORABLE, ids=["nul", "surrogate"])
+async def test_refused_creates_with_unstorable_names_are_recorded(
+    client: AsyncClient, db_session: AsyncSession, name: str
+) -> None:
+    grants = [{"action": "admin", "resource_type": t} for t in ("role", "group")]
+    headers = await _user(db_session, permissions_=grants)
+    root = await _user(db_session, superadmin=True)
+    wildcard = [{"action": "*", "resource_type": "*"}]
+    star = Role(name="star", description="", permissions=wildcard)
+    db_session.add(star)
+    await db_session.commit()
+    star_id = str(star.id)
+    account = {
+        "username": name,
+        "email": "odd@example.test",
+        "display_name": "x",
+        "password": "Another-long-password-2!",
+        "is_superadmin": True,
+    }
+
+    for path, body, who in (
+        ("/roles", {"name": name, "description": "x", "permissions": wildcard}, headers),
+        ("/groups", {"name": name, "description": "x", "role_ids": [star_id]}, headers),
+        (f"/roles/{star_id}/clone", {"name": name}, headers),
+        ("/users", account, root),
+    ):
+        r = await _post(client, f"/api/v1{path}", body, who)
+        assert r.status_code == 403, (path, r.text)
+
+    rows = await _rows(db_session, AuditLog.result == "denied")
+    assert [x.resource_type for x in rows] == ["role", "group", "role", "user"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["roles", "groups"])
+@pytest.mark.parametrize("name", UNSTORABLE, ids=["nul", "surrogate"])
+async def test_an_allowed_create_with_an_unstorable_name_is_still_refused(
+    client: AsyncClient, db_session: AsyncSession, name: str, path: str
+) -> None:
+    root = await _user(db_session, superadmin=True)
+
+    r = await _post(client, f"/api/v1/{path}", {"name": name, "description": "x"}, root)
+
+    assert r.status_code == 422, r.text

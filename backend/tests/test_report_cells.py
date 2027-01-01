@@ -104,3 +104,12 @@ def test_dns_records_sheet_takes_a_control_character() -> None:
 
     sheet = load_workbook(io.BytesIO(data)).active
     assert "a b " in [c.value for c in sheet[2]]
+
+
+def test_a_sheet_takes_the_two_characters_xml_does_not_have() -> None:
+    data = to_xlsx(
+        [{"name": "www", "type": "A", "value": "192.0.2.1", "comment": "a\ufffeb\uffff"}]
+    )
+
+    sheet = load_workbook(io.BytesIO(data)).active
+    assert "a b " in [c.value for c in sheet[2]]

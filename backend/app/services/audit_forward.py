@@ -820,14 +820,19 @@ def _slack_payload(payload: dict[str, Any]) -> dict[str, Any]:
     # Truncate like the Discord flavor caps its fields.
     header = _truncate_with_ellipsis(f"{icon} *{title}*", _SLACK_TEXT_LIMIT)
     section_body = _truncate_with_ellipsis(body or "—", _SLACK_TEXT_LIMIT)
+    # ``verbatim``: plain words in a value stay words; the markup written here
+    # still works.
     return {
         "text": _truncate_with_ellipsis(f"{icon} *{title}*\n{body}", _SLACK_TEXT_LIMIT),
         "blocks": [
             {
                 "type": "section",
-                "text": {"type": "mrkdwn", "text": header},
+                "text": {"type": "mrkdwn", "text": header, "verbatim": True},
             },
-            {"type": "section", "text": {"type": "mrkdwn", "text": section_body}},
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": section_body, "verbatim": True},
+            },
         ],
     }
 

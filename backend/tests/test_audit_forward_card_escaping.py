@@ -37,6 +37,14 @@ def test_slack_values_are_entities() -> None:
         assert "<" not in text and ">" not in text
 
 
+def test_slack_leaves_plain_words_alone() -> None:
+    body = svc._shape_webhook_body(  # noqa: SLF001
+        "slack", _payload(resource_display="@here #general")
+    )
+
+    assert [b["text"]["verbatim"] for b in body["blocks"]] == [True, True]
+
+
 def test_teams_and_discord_values_are_backslash_escaped() -> None:
     teams = svc._shape_webhook_body("teams", _payload())  # noqa: SLF001
     discord = svc._shape_webhook_body("discord", _payload())  # noqa: SLF001
