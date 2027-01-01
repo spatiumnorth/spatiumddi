@@ -68,4 +68,30 @@ def parse_interface(text: str) -> Interface:
     return ipaddress.ip_interface(text)
 
 
-__all__ = ["parse_address", "parse_interface", "parse_network"]
+#: ``!``, an IPv6 address, its zone index and a prefix length.
+_ZONED_MATCH_RE = re.compile(
+    r"\s*(!?)\s*([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)%.*?(/[0-9]{1,3})?\s*", re.S
+)
+
+
+def without_zone_index(text: str) -> str:
+    """An entry of a list that matches clients, without its zone index.
+
+    BIND 9 loads ``fe80::1%eth0`` there when the interface exists, and then
+    matches the address on every link: the zone index is ignored. So the
+    address alone matches the same clients. Leaving the entry out would not:
+    a negated one is what keeps a client out. Text that holds no IPv6 address
+    is returned as it is.
+    """
+    match = _ZONED_MATCH_RE.fullmatch(text) if "%" in text else None
+    if match is None:
+        return text
+    bang, address, length = match.groups(default="")
+    try:
+        ipaddress.ip_network(address + length, strict=False)
+    except ValueError:
+        return text
+    return f"{bang}{address}{length}"
+
+
+__all__ = ["parse_address", "parse_interface", "parse_network", "without_zone_index"]

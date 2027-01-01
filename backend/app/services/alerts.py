@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, distinct, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -89,6 +89,7 @@ from app.services.bgp.hijack_monitor import (
     severity_for_rpki,
 )
 from app.services.dhcp.server_removal import REMOVAL_QUIET_FOR as DHCP_REMOVAL_QUIET_FOR
+from app.services.dhcp.stats import lease_identity
 from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
@@ -1262,10 +1263,9 @@ async def _matching_voice_lease_count_below_subjects(
         return []
 
     open_texts = await _open_event_texts(db, rule)
-    # Count active leases per voice subnet. ``DHCPLease`` carries
-    # ``ip_address`` (INET) + ``state`` — we count rows whose IP is
-    # inside the subnet CIDR and state == 'active'. PostgreSQL's
-    # ``<<`` (contained-by-network) is the natural operator.
+    # Count active leases per voice subnet: those whose IP is inside the
+    # subnet CIDR (PostgreSQL's ``<<``) and whose state is 'active'. Each
+    # lease once, not each row (#7248) — see ``lease_identity``.
     matches: list[tuple[str, str, str]] = []
     for s in voice_subnets:
         cidr = str(s.network) if s.network else None
@@ -1277,7 +1277,9 @@ async def _matching_voice_lease_count_below_subjects(
         # picks VARCHAR and Postgres rejects the operator.
         count = (
             await db.execute(
-                select(func.count(DHCPLease.id))
+                select(func.count(distinct(lease_identity())))
+                .select_from(DHCPLease)
+                .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
                 .where(DHCPLease.state == "active")
                 .where(text("ip_address << CAST(:c AS cidr)").bindparams(c=cidr))
             )
@@ -4954,14 +4956,15 @@ async def _matching_dns_agent_duplicate_instance_subjects(
             continue
         where = f" from {row.duplicate_agent_ip}" if row.duplicate_agent_ip else ""
         message = (
-            f"Two DNS agent processes are polling as server '{row.name}' at once. "
-            f"Only the most recent one is served; the other{where} is refused and "
-            "keeps answering from its last cached configuration, so record changes "
-            "never reach it. Usually a cloned VM or a copied agent state directory "
-            "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. A second machine "
-            "given the same server name needs a name of its own. Auto-resolves "
-            "ten minutes after the other agent stops polling."
+            f"A second DNS agent is claiming server '{row.name}'. Only one is "
+            f"served; the other{where} is refused. A cloned VM or a copied agent "
+            "state directory keeps the same agent_id: the refused agent answers from "
+            "its last cached configuration, so record changes never reach it; stop "
+            "it, or clear its state directory so it registers as a server of its "
+            "own. A second machine given the same server name gets no configuration "
+            "at all: give it a name of its own, and clear its agent state directory "
+            "if it has run as this server before. Auto-resolves ten minutes after "
+            "the refused agent stops asking."
         )
         matches.append((f"dns_server:{row.id}", f"{row.name} (DNS)", message, None))
     return matches
@@ -4999,14 +5002,15 @@ async def _matching_dhcp_agent_duplicate_instance_subjects(
             continue
         where = f" from {row.duplicate_agent_ip}" if row.duplicate_agent_ip else ""
         message = (
-            f"Two DHCP agent processes are polling as server '{row.name}' at once. "
-            f"Only the most recent one is served; the other{where} is refused and "
-            "keeps answering from its last cached configuration, so scope changes "
-            "never reach it. Usually a cloned VM or a copied agent state directory "
-            "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. A second machine "
-            "given the same server name needs a name of its own. Auto-resolves "
-            "ten minutes after the other agent stops polling."
+            f"A second DHCP agent is claiming server '{row.name}'. Only one is "
+            f"served; the other{where} is refused. A cloned VM or a copied agent "
+            "state directory keeps the same agent_id: the refused agent answers from "
+            "its last cached configuration, so scope changes never reach it; stop "
+            "it, or clear its state directory so it registers as a server of its "
+            "own. A second machine given the same server name gets no configuration "
+            "at all: give it a name of its own, and clear its agent state directory "
+            "if it has run as this server before. Auto-resolves ten minutes after "
+            "the refused agent stops asking."
         )
         matches.append((f"dhcp_server:{row.id}", f"{row.name} (DHCP)", message, None))
     return matches

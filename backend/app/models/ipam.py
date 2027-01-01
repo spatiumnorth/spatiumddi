@@ -1461,7 +1461,6 @@ class MACAllowlist(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "mac_address IS NOT NULL OR oui_prefix IS NOT NULL",
             name="ck_mac_allowlist_one_key",
         ),
-        Index("ix_mac_allowlist_mac", "mac_address"),
         # Partial-unique so an OUI prefix can't be allowlisted twice (the DB is
         # the source of truth, not a racy check-then-insert). NULLs are exempt
         # (rows keyed on mac_address only).

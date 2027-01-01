@@ -38,6 +38,7 @@ from app.services.dhcp.static_ipam import (
     settle_moved_reservation,
     static_aliases,
     static_hostname_cname_error,
+    static_hostname_taken_warnings,
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
@@ -104,6 +105,9 @@ class StaticCreate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
+    # #6229 — reserve the hostname although another address already answers for
+    # it (round robin on purpose). Not stored.
+    force: bool = False
 
     # #6488 / #6489: take the address although it is the subnet's gateway or
     # IPAM holds it for another host. Not stored.
@@ -151,7 +155,7 @@ class StaticUpdate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None
-    # #6488 / #6489: as on create, for a move to another address. Not stored.
+    # #6229 / #6488 / #6489: as on create, for a new name or a move. Not stored.
     force: bool = False
 
     # A reservation cannot be re-pointed at another scope: the scope is part of
@@ -236,7 +240,7 @@ def _same_value(field: str, current: Any, sent: Any) -> bool:
     return json_equal(_comparable(field, current), _comparable(field, sent))
 
 
-async def _confirm_takeover(
+async def _confirm_reservation(
     db: DB,
     scope: DHCPScope,
     ip: str,
@@ -246,10 +250,21 @@ async def _confirm_takeover(
     *,
     user: CurrentUser,
     static_id: uuid.UUID | None = None,
+    takeover: bool = True,
 ) -> None:
-    """The address form's "save anyway" 409 for a reservation (#6488, #6489)."""
-    warnings = await static_takeover_warnings(
-        db, scope, ip, mac, duid, hostname, user=user, static_id=static_id
+    """The address form's "save anyway" 409 for a reservation: taking the gateway
+    or another host's address (#6488, #6489), and a name already in use (#6229).
+
+    One answer carries both, because the ``force`` that follows skips both.
+    ``takeover`` is False for an edit that leaves the address alone.
+    """
+    warnings: list[dict[str, Any]] = []
+    if takeover:
+        warnings += await static_takeover_warnings(
+            db, scope, ip, mac, duid, hostname, user=user, static_id=static_id
+        )
+    warnings += await static_hostname_taken_warnings(
+        db, scope, hostname, ip, user=user, static_id=static_id
     )
     if warnings:
         raise HTTPException(
@@ -325,7 +340,7 @@ async def create_static(
     if cname_err is not None:
         raise HTTPException(status_code=409, detail=cname_err)
     if not body.force:
-        await _confirm_takeover(
+        await _confirm_reservation(
             db, scope, body.ip_address, body.mac_address, body.duid, body.hostname, user=user
         )
     # #6829 — the address row before the reservation, the order an import and
@@ -435,8 +450,9 @@ async def update_static(
         )
         if cname_err is not None:
             raise HTTPException(status_code=409, detail=cname_err)
-    if "ip_address" in changes and not body.force:
-        await _confirm_takeover(
+    # #6229 — a move can change the zone the name lands in, too.
+    if {"hostname", "ip_address"} & changes.keys() and not body.force:
+        await _confirm_reservation(
             db,
             scope,
             new_ip,
@@ -445,6 +461,7 @@ async def update_static(
             changes.get("hostname", st.hostname),
             user=user,
             static_id=st.id,
+            takeover="ip_address" in changes,
         )
     if changes:
         # #6828 — the address rows, then the reservation, the order an import
@@ -466,7 +483,14 @@ async def update_static(
         # Nothing differs from what is stored: no push, no IPAM / DNS write.
         await db.refresh(st)
         return st
-    removed = await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
+    removed = await push_static_change(
+        db,
+        st,
+        action="update",
+        prev_mac=prev_mac,
+        prev_ip=prev_ip,
+        hostname_changed="hostname" in changes,
+    )
     collect_wake(dhcp_group_channel(scope.group_id))
     notes: list[str] = []
     await upsert_ipam_for_static(

@@ -54,7 +54,14 @@ from app.core.permissions import user_has_permission
 from app.db import exists_including_deleted
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
-from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
+from app.drivers.dns._cloud_base import CloudDNSTTLNotSetError
+from app.drivers.dns.base import (
+    RecordChange,
+    RecordChangeRefused,
+    RecordData,
+    RRsetData,
+    RRsetMember,
+)
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
@@ -603,29 +610,13 @@ def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
     reaches only the primary leaves secondaries' queues behind, the fan-out
     bug #934 fixed).
 
-    **This predicate is name-scoped, and that is a decision, not an accident
-    of the schema (#964).** ``DNSRecordOp`` carries ``server_id`` +
-    ``zone_name`` and no view discriminator, while ``DNSZone`` is unique on
-    ``(group_id, view_id, name)`` — so under split-horizon (#24) the same name
-    legitimately exists twice in one group, and a sweep for ``internal``'s
-    ``example.com.`` also discards ``external``'s queued ops on the same
-    servers.
-
-    Why that is accepted rather than fixed with a view column: under
-    split-horizon the incremental op path does not run at all. When a group
-    has views (or geo steering) ``agent_config.build_config_bundle`` folds
-    records INTO the structural fingerprint, so every record change is a full
-    view-correct re-render from the database — and it ships no
-    ``pending_record_ops``, retiring every queued op for the server as
-    ``applied`` on each bundle build instead. A sibling view's op the sweep
-    discards was therefore never going to reach ``nsupdate``: the over-sweep
-    costs nothing. In a flat group the same name cannot exist twice (the
-    create route 409s it), so the predicate is exact there. Ops now carry
-    ``zone_id`` too (set on every enqueue path, used where per-view
-    attribution matters: the pending-ops list narrowed to a token's zones),
-    but rows queued before that column existed have it NULL, so keying this
-    predicate on it would need this name-scoped fallback anyway, to guard a
-    path the incremental op flow never takes under split-horizon.
+    **It takes this zone's own ops, not every op of its name (#7274).** A
+    zone can be made again while the old row is in the Trash, and two views
+    hold the same name. Purging or deleting one of them must not drop what
+    waits for the other: record changes of a live zone, or a DNSSEC rollover,
+    which a group with views sends by itself (#1946). So the match is on
+    ``zone_id``. The name alone decides only for rows that have none: queued
+    before the column existed, or for a zone not yet flushed (#964).
 
     Every zone-scoped sweep and count goes through here so the decision lives
     in one place; ``tests/test_dns_record_ops_sweep.py`` pins both the
@@ -634,6 +625,7 @@ def queued_zone_ops_where(zone: DNSZone, group_id: uuid.UUID) -> list[Any]:
     return [
         DNSRecordOp.server_id.in_(select(DNSServer.id).where(DNSServer.group_id == group_id)),
         DNSRecordOp.zone_name == zone.name,
+        or_(DNSRecordOp.zone_id == zone.id, DNSRecordOp.zone_id.is_(None)),
         DNSRecordOp.state.in_(QUEUED_OP_STATES),
         # A zone create / delete still owed to a turned-off server is about the
         # zone itself, not a record change waiting in it (#7084).
@@ -656,7 +648,8 @@ async def queued_op_counts(
     that starts from its cached bundle reports what it serves, which can match
     or pass the target while a record op is still undelivered. Until the op is
     acknowledged the server is not in sync for that zone, whatever its serial
-    says. Name-scoped like :func:`queued_zone_ops_where`, for the same reason.
+    says. Counted by name: the rows carry no view, and a server-state is per
+    name.
     The create of a zone in the Trash is left out (#7178): a live zone of the
     same name is not waiting for it.
     """
@@ -696,8 +689,8 @@ async def sweep_zone_ops(db: AsyncSession, zone: DNSZone, group_id: uuid.UUID) -
     Used when the ops can no longer apply: the zone is being permanently
     deleted, or moved out of the group whose servers they target (pass the
     OLD group). Applied / failed rows are history, not queued work, and are
-    kept. Name-scoped — see :func:`queued_zone_ops_where` for the
-    split-horizon caveat (#964).
+    kept. Another zone of the same name keeps its own — see
+    :func:`queued_zone_ops_where` (#7274).
     """
     # Locked ascending first (``row_locks``): a DELETE alone takes its rows in
     # scan order, which can cross a server move or a poll locking the same
@@ -1108,6 +1101,7 @@ async def _dispatch_claimed(
     jobs = plan.jobs
 
     errors: dict[uuid.UUID, str | None] = {}
+    refused: set[uuid.UUID] = set()
 
     def _record(job: agentless_reconcile.Job, error: str | None) -> None:
         for oid in job.op_ids:
@@ -1162,6 +1156,8 @@ async def _dispatch_claimed(
                 )
                 failed: dict[int, str] = {}
                 for (job, _c), res in zip(flat, results, strict=True):
+                    if res.refused:
+                        refused.update(job.op_ids)
                     if not res.ok:
                         failed.setdefault(id(job), ps_error_text(res.error or "unknown", 500))
                 for job in jobs:
@@ -1170,9 +1166,17 @@ async def _dispatch_claimed(
                 for job in jobs:
                     op_name = None
                     try:
+                        ttl_refused: CloudDNSTTLNotSetError | None = None
                         for change in job.changes:
                             op_name = change.op
-                            await driver.apply_record_change(server, change)
+                            try:
+                                await driver.apply_record_change(server, change)
+                            except CloudDNSTTLNotSetError as exc:
+                                # The value was written: the rest of the job
+                                # still goes, so the error stays true (#7300).
+                                ttl_refused = exc
+                        if ttl_refused is not None:
+                            raise ttl_refused
                         _record(job, None)
                     except Exception as exc:  # noqa: BLE001 — per-op wire error
                         logger.warning(
@@ -1186,6 +1190,8 @@ async def _dispatch_claimed(
                         # A timeout has no text, and no text reads as no
                         # error (#7179).
                         _record(job, ps_error_text(str(exc), 500) or exc.__class__.__name__)
+                        if isinstance(exc, RecordChangeRefused):
+                            refused.update(job.op_ids)
         except Exception as exc:  # noqa: BLE001 — whole-batch wire / auth failure
             logger.warning(
                 "record_op_batch_failed",
@@ -1284,7 +1290,16 @@ async def _dispatch_claimed(
                 if older is not None and older.state == "pending":
                     supersede(older, newest.id, now)
         if failures:
-            await fail_attempts(s, failures, now=now)
+            # A refusal is final: retried once the server's copy had changed,
+            # the same change could be allowed and put the old value there.
+            for row, message in failures:
+                if row.id in refused:
+                    row.attempts += 1
+                    row.state = "failed"
+                    row.last_error = message
+                    row.next_attempt_at = None
+                    row.updated_at = now
+            await fail_attempts(s, [f for f in failures if f[0].id not in refused], now=now)
             # The request's own audit row was committed before the provider
             # was called, so a provider refusal gets its own (#1539) — the
             # failure is never visible only in a log line.

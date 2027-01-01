@@ -277,7 +277,10 @@ def _render_allow_update(zone: dict[str, Any], group_key_name: str | None) -> st
                 continue
             kind = e.get("match_kind")
             if kind == "ip" and e.get("ip_cidr"):
-                items.extend(f"{c};" for c in _safe_conf_entries([e["ip_cidr"]]))
+                items.extend(
+                    f"{c};"
+                    for c in _safe_conf_entries([_without_zone_index(str(e["ip_cidr"]))])
+                )
             elif kind == "tsig_key" and e.get("tsig_key_name"):
                 name = e["tsig_key_name"]
                 if name in seen_keys:
@@ -463,6 +466,75 @@ _ZONED_SERVER = re.compile(
 )
 
 
+#: ``!``, an IPv6 address, its zone index and a prefix length.
+_ZONED_MATCH_RE = re.compile(
+    r"\s*(!?)\s*([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)%.*?(/[0-9]{1,3})?\s*", re.S
+)
+
+
+def _without_zone_index(text: str) -> str:
+    """An entry of a list that matches clients, without its zone index.
+
+    BIND 9 loads ``fe80::1%eth0`` there when the interface exists, and then
+    matches the address on every link: the zone index is ignored. So the
+    address alone matches the same clients. Leaving the entry out would not:
+    a negated one is what keeps a client out. Text that holds no IPv6 address
+    is returned as it is.
+    """
+    match = _ZONED_MATCH_RE.fullmatch(text) if "%" in text else None
+    if match is None:
+        return text
+    bang, address, length = match.groups(default="")
+    try:
+        ipaddress.ip_network(address + length, strict=False)
+    except ValueError:
+        return text
+    return f"{bang}{address}{length}"
+
+
+#: Bundle lists that name servers to talk to, not clients.
+_SERVER_LISTS = frozenset({"also_notify", "forwarders", "masters"})
+
+
+def _without_zone_indexes(bundle: dict[str, Any]) -> dict[str, Any]:
+    """``bundle`` with no zone index on an address that matches clients.
+
+    Returns ``bundle`` itself when it holds none.
+    """
+
+    def plain(holder: dict[str, Any]) -> dict[str, Any]:
+        changed = {}
+        for field, value in holder.items():
+            if field in _SERVER_LISTS or not isinstance(value, list):
+                continue
+            new = [_without_zone_index(v) if isinstance(v, str) else v for v in value]
+            if new != value:
+                changed[field] = new
+        return {**holder, **changed} if changed else holder
+
+    def plain_acl(acl: dict[str, Any]) -> dict[str, Any]:
+        entries = acl.get("entries") or []
+        if not any("%" in str(e.get("value", "")) for e in entries):
+            return acl
+        return {
+            **acl,
+            "entries": [
+                {**e, "value": _without_zone_index(str(e.get("value", "")))} for e in entries
+            ],
+        }
+
+    changed: dict[str, Any] = {}
+    options = bundle.get("options")
+    if isinstance(options, dict) and (new_options := plain(options)) is not options:
+        changed["options"] = new_options
+    for key, fix in (("acls", plain_acl), ("views", plain), ("zones", plain)):
+        old = bundle.get(key) or []
+        new = [fix(item) for item in old]
+        if any(a is not b for a, b in zip(new, old, strict=True)):
+            changed[key] = new
+    return {**bundle, **changed} if changed else bundle
+
+
 def _zone_index_ok(token: str, *, server: bool) -> bool:
     """Whether ``token`` has no zone index, or a usable one on a server."""
     return "%" not in token or (server and _ZONED_SERVER.fullmatch(token) is not None)
@@ -502,6 +574,66 @@ def _safe_match_list(entries: Any) -> list[str]:
     ):
         return ["none"]
     return kept
+
+
+def _deny_zone_losses(bundle: dict[str, Any]) -> dict[str, Any]:
+    """``bundle`` with every list closed that a dropped zone index would widen.
+
+    An ACL that loses an entry to its zone index matches less, so anything that
+    negates it admits more: such an ACL ships empty, and such a list ``none``.
+    ACLs citing a losing one lose too. Returns ``bundle`` itself when no ACL
+    holds a zone index.
+    """
+    acls = bundle.get("acls") or []
+    lost: set[str] = set()
+    emptied: set[str] = set()
+    for acl in acls:
+        for e in acl.get("entries") or []:
+            value = str(e.get("value", "")).strip()
+            if "%" in value and not _safe_conf_entries([value]):
+                lost.add(acl.get("name"))
+                if e.get("negate") or value.startswith("!"):
+                    emptied.add(acl.get("name"))
+    if not lost:
+        return bundle
+    grew = True
+    while grew:
+        grew = False
+        for acl in acls:
+            name = acl.get("name")
+            for e in acl.get("entries") or []:
+                value = str(e.get("value", "")).strip()
+                if value.lstrip("!").strip() not in lost:
+                    continue
+                if (e.get("negate") or value.startswith("!")) and name not in emptied:
+                    emptied.add(name)
+                    grew = True
+                if name not in lost:
+                    lost.add(name)
+                    grew = True
+
+    def close(holder: dict[str, Any]) -> dict[str, Any]:
+        out = dict(holder)
+        for field, value in holder.items():
+            if field != "also_notify" and isinstance(value, list):
+                if any(
+                    isinstance(v, str)
+                    and v.strip().startswith("!")
+                    and v.strip()[1:].strip() in lost
+                    for v in value
+                ):
+                    out[field] = ["none"]
+        return out
+
+    out = dict(bundle)
+    out["acls"] = [{**a, "entries": []} if a.get("name") in emptied else a for a in acls]
+    for key in ("options",):
+        if isinstance(out.get(key), dict):
+            out[key] = close(out[key])
+    for key in ("views", "zones"):
+        if out.get(key):
+            out[key] = [close(item) for item in out[key]]
+    return out
 
 
 def _screened_forwarders(zone: dict[str, Any]) -> dict[str, Any]:
@@ -4281,6 +4413,7 @@ class Bind9Driver(DriverBase):
     _unwritable_zones: tuple[HeldZone, ...] = ()
 
     def render(self, bundle: dict[str, Any]) -> None:
+        bundle = _deny_zone_losses(_without_zone_indexes(bundle))
         self._skipped_records = set()
         self._unwritable_zones = ()
         self._learned_rrsets = {}

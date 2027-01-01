@@ -45,7 +45,7 @@ import structlog
 
 from app.core.crypto import decrypt_dict
 from app.drivers.dns._caa import caa_key, caa_presentation
-from app.drivers.dns._txt import quote_txt
+from app.drivers.dns._txt import quote_strings, quote_txt, txt_strings
 from app.drivers.dns.base import (
     ConfigBundle,
     DNSDriver,
@@ -68,6 +68,18 @@ class CloudDNSError(Exception):
     """
 
 
+#: How ``last_error`` begins when a provider took the records and refused only
+#: their TTL (#7300): the values are served, so nothing reads as unpublished.
+TTL_NOT_SET = "The records were written, but not their TTL: "
+
+
+class CloudDNSTTLNotSetError(CloudDNSError):
+    """Raised by a driver whose TTL is a call of its own, after the write."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(f"{TTL_NOT_SET}{str(cause) or cause.__class__.__name__}")
+
+
 class CloudDNSConflictError(CloudDNSError):
     """The provider already holds a resource SpatiumDDI must not take over.
 
@@ -78,6 +90,62 @@ class CloudDNSConflictError(CloudDNSError):
     the explicit "Import existing zones" flow, which is the one
     sanctioned adoption path.
     """
+
+
+def parse_txt_rdata(rdata: str, base: int = 10) -> list[bytes]:
+    """The character-strings (octets) of TXT rdata as a zone file reads it.
+
+    A quoted string is one string and an unquoted word is one each, so
+    ``v=spf1 -all`` is two. ``\\nnn`` is one octet, in ``base`` 10 (RFC 1035)
+    or 8 (Route 53). Semicolons are text: rdata carries no comments.
+    """
+    strings: list[bytes] = []
+    buf = bytearray()
+    quoted = started = False
+    digits = "01234567" if base == 8 else "0123456789"
+    i, n = 0, len(rdata)
+    while i < n:
+        ch = rdata[i]
+        if ch == "\\" and i + 1 < n:
+            code = rdata[i + 1 : i + 4]
+            if len(code) == 3 and all(c in digits for c in code) and int(code, base) <= 255:
+                buf.append(int(code, base))
+                i += 4
+            else:
+                buf += rdata[i + 1].encode("utf-8")
+                i += 2
+            started = True
+            continue
+        if ch == '"':
+            if quoted or started:
+                strings.append(bytes(buf))
+                buf.clear()
+            quoted, started = not quoted, False
+        elif ch.isspace() and not quoted:
+            if started:
+                strings.append(bytes(buf))
+                buf.clear()
+                started = False
+        else:
+            buf += ch.encode("utf-8")
+            started = True
+        i += 1
+    if quoted or started:
+        strings.append(bytes(buf))
+    return strings or [b""]
+
+
+def render_txt_rdata(strings: list[bytes], base: int = 10) -> str:
+    """Quoted strings for a provider's rdata: printable ASCII as itself, every
+    other octet as ``\\nnn`` in ``base``."""
+    width = "03o" if base == 8 else "03d"
+
+    def _octet(c: int) -> str:
+        if c in (0x22, 0x5C):
+            return "\\" + chr(c)
+        return chr(c) if 0x20 <= c < 0x7F else "\\" + format(c, width)
+
+    return " ".join('"' + "".join(map(_octet, s)) + '"' for s in strings)
 
 
 def provider_value_candidates(record: RecordData) -> set[str]:
@@ -91,8 +159,12 @@ def provider_value_candidates(record: RecordData) -> set[str]:
     normalise host targets to FQDNs while DB rows may not.
     """
     value = record.value
-    candidates = {value, value.rstrip(".")}
     rtype = record.record_type.upper()
+    if rtype == "TXT":
+        # The character-strings, in one form; a live value is put in the same
+        # one before it is matched (``_live_value``).
+        return {quote_txt(value)}
+    candidates = {value, value.rstrip(".")}
     if record.priority is not None and rtype == "MX":
         baked = f"{record.priority} {value}"
         candidates.update({baked, baked.rstrip(".")})
@@ -117,6 +189,7 @@ def managed_value_index(
     records: list[RecordData],
     apex: str,
     absolutize: Callable[[str, str], str],
+    legacy: Callable[[str], list[list[bytes]]] | None = None,
 ) -> dict[tuple[str, str], set[str]]:
     """Index managed (DB) records by (absolute name, type) → value spellings.
 
@@ -128,6 +201,8 @@ def managed_value_index(
     for rec in records:
         key = (normalize_fqdn(absolutize(rec.name, apex)), rec.record_type.upper())
         index.setdefault(key, set()).update(provider_value_candidates(rec))
+        if legacy is not None and key[1] == "TXT":
+            index[key].update(quote_strings(s) for s in legacy(rec.value))
     return index
 
 
@@ -154,7 +229,9 @@ def _comparable_values(record: RecordData, apex: str) -> set[str]:
     rtype = record.record_type.upper()
     value = record.value.strip()
     if rtype == "TXT":
-        return {quote_txt(record.value)}
+        # The joined text too: a provider read that joins the strings (Hetzner,
+        # Azure before #7076) still names the same record.
+        return {quote_txt(record.value), "joined " + b"".join(txt_strings(record.value)).hex()}
     if rtype == "CAA":
         return {caa_key(value)}
     if rtype in ("A", "AAAA"):
@@ -194,7 +271,10 @@ def records_in_zone(records: Iterable[RecordData], apex: str) -> list[RecordData
 
 
 def unmanaged_records(
-    live: Iterable[RecordData], apex: str, managed: Iterable[RecordData]
+    live: Iterable[RecordData],
+    apex: str,
+    managed: Iterable[RecordData],
+    legacy: Callable[[str], list[list[bytes]]] | None = None,
 ) -> list[str]:
     """``"name TYPE"`` of every record at the provider that SpatiumDDI does not
     have (#7080). ``live`` are the zone's records as the driver reads them."""
@@ -203,6 +283,8 @@ def unmanaged_records(
     for rec in managed:
         key = (_absolute_owner(rec.name, apex), rec.record_type.upper())
         ours.setdefault(key, set()).update(_comparable_values(rec, apex))
+        if legacy is not None and key[1] == "TXT":
+            ours[key].update(quote_strings(s) for s in legacy(rec.value))
     foreign: set[str] = set()
     for rec in records_in_zone(live, apex):
         key = (_absolute_owner(rec.name, apex), rec.record_type.upper())
@@ -249,7 +331,7 @@ def normalize_fqdn(name: str) -> str:
     return n
 
 
-def compose_structured_rdata(record: RecordData) -> str:
+def compose_structured_rdata(record: RecordData, txt_base: int = 10) -> str:
     """Compose the provider rdata string for one record from the split form.
 
     The record API stores MX / SRV split: ``value`` is the bare target and
@@ -257,10 +339,13 @@ def compose_structured_rdata(record: RecordData) -> str:
     whose rdata is a single string (Route 53, Google Cloud DNS) need the
     composed wire form — ``"<pref> <target>"`` for MX,
     ``"<priority> <weight> <port> <target>"`` for SRV. Defaults mirror the
-    agent renderers: MX preference 10, SRV fields 0. Every other type's
-    rdata is the value verbatim.
+    agent renderers: MX preference 10, SRV fields 0. A TXT value is quoted and
+    cut into strings of at most 255 bytes (#7076), escapes in ``txt_base``.
+    Every other type's rdata is the value verbatim.
     """
     rtype = record.record_type.upper()
+    if rtype == "TXT":
+        return render_txt_rdata(txt_strings(record.value), txt_base)
     if rtype == "MX":
         pref = record.priority if record.priority is not None else 10
         return f"{pref} {record.value}"
@@ -356,6 +441,31 @@ class CloudDNSDriverBase(DNSDriver):
         except Exception:  # noqa: BLE001 — unknown identity, caller fails safe
             return None
         return f"{self.name}:{account}" if account else None
+
+    # ── TXT (#7076) ─────────────────────────────────────────────────────
+    #: The base of a ``\\nnn`` escape in the provider's TXT rdata.
+    txt_escape_base: int = 10
+    #: True where releases before #7076 read a TXT of several strings as one.
+    joined_txt_on_read: bool = False
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        """The strings a release before #7076 left at the provider for a
+        stored TXT ``value``. Empty when it could not write one wrong."""
+        return []
+
+    def _live_value(self, rtype: str, rdata: str) -> str:
+        """A live rdata in the form ``provider_value_candidates`` uses."""
+        if rtype != "TXT":
+            return rdata
+        return quote_strings(parse_txt_rdata(rdata, self.txt_escape_base))
+
+    def _legacy_keys(self, record: RecordData, members: Iterable[RecordData]) -> set[str]:
+        """Live values that are ``record`` as an older release wrote it, and
+        are not another record at the name (``members``) spelled that way."""
+        if record.record_type.upper() != "TXT":
+            return set()
+        old = {quote_strings(s) for s in self.legacy_txt_strings(record.value)}
+        return old - {quote_txt(m.value) for m in (record, *members)}
 
     # ── What the provider holds and SpatiumDDI does not write ───────────
     async def delete_refusals(
@@ -508,15 +618,25 @@ class CloudDNSDriverBase(DNSDriver):
         )
         return False
 
+    #: Added to a zone delete that fails after SpatiumDDI's records were
+    #: taken out to make way for it (#7306).
+    records_gone_note = (
+        "SpatiumDDI's records had already been removed from the zone there. To "
+        "publish them again, restore the zone from the Trash if it is in it, then "
+        "use Sync with Servers."
+    )
+
+    # Route 53 and Google, which do not delete a zone that holds records, ask
+    # this too, before they empty it (#7306).
     def _refuse_unmanaged_delete(
         self,
         zone_name: str,
         live: list[RecordData],
         managed_records: list[RecordData] | None,
-    ) -> None:
+    ) -> list[RecordData]:
         """Refuse a zone delete that would destroy records SpatiumDDI does not
         have. These providers delete a zone with everything in it."""
-        foreign = unmanaged_records(live, zone_name, managed_records or [])
+        foreign = unmanaged_records(live, zone_name, managed_records or [], self.legacy_txt_strings)
         if foreign:
             shown = ", ".join(foreign[:5]) + (
                 f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
@@ -526,6 +646,7 @@ class CloudDNSDriverBase(DNSDriver):
                 f"not manage ({shown}), so it was left in place. Remove those records at "
                 "the provider (or import them), then retry."
             )
+        return records_in_zone(live, zone_name)
 
     # ── Zone / record reads (import + drift sync) ───────────────────────
     async def pull_zones_from_server(self, server: Any) -> list[dict[str, Any]]:
@@ -675,7 +796,9 @@ __all__ = [
     "unmanaged_records",
     "managed_value_index",
     "normalize_fqdn",
+    "parse_txt_rdata",
     "provider_value_candidates",
+    "render_txt_rdata",
     "split_structured_rdata",
     "value_is_managed",
 ]
