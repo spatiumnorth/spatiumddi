@@ -426,9 +426,10 @@ class _ReplayOutput:
     finished: bool = False
     #: A statement in the ARCHIVE'S part of the script ended the transaction.
     ended_transaction: bool = False
-    #: The replay's transaction, as printed ahead of the archive's first
-    #: statement.
+    #: The replay's transaction and server session, as printed ahead of the
+    #: archive's first statement.
     xact_id: str | None = None
+    backend_pid: int | None = None
 
 
 # A replay of our own archives prints command tags and a few one-value results,
@@ -484,10 +485,11 @@ async def _watch_replay(
     it counts as the transaction having ended.
 
     The first line holding ``note`` is the prelude's: it names the replay's
-    transaction. It is taken into ``out``.
+    transaction and server session. It is taken into ``out`` as soon as it
+    arrives, so that a caller can read it when ``psql`` has to be stopped.
     """
     out = out if out is not None else _ReplayOutput()
-    noted = re.compile(re.escape(note) + rb" (\d+)$") if note else None
+    noted = re.compile(re.escape(note) + rb" (\d+) (\d+)$") if note else None
     ours = False
 
     def read_line(line: bytes) -> None:
@@ -497,6 +499,7 @@ async def _watch_replay(
             out.ended_transaction = True
         if noted is not None and out.xact_id is None and (found := noted.search(line)):
             out.xact_id = found[1].decode("ascii")
+            out.backend_pid = int(found[2])
         elif line.endswith(before_commit):
             ours = True
         elif line.endswith(finished):
@@ -558,6 +561,33 @@ async def _connect(db_url: str) -> asyncpg.Connection:
     )
 
 
+async def _end_replay_session(db_url: str, out: _ReplayOutput) -> None:
+    """End the server session of a replay whose ``psql`` did not stop by itself.
+
+    PostgreSQL goes on with the running statement of a client that is gone, and
+    the replay holds every table until it ends: nobody reads or writes, the row
+    about the failed restore included (#7475). Best effort; where it cannot be
+    done, the end of the transaction is reported as not known.
+    """
+    if out.backend_pid is None:
+        return
+    try:
+        conn = await _connect(db_url)
+        try:
+            await conn.execute(
+                "SELECT pg_catalog.pg_terminate_backend(pid) "
+                "FROM pg_catalog.pg_stat_activity WHERE pid = $1 "
+                "AND datname = current_database() AND usename = current_user",
+                out.backend_pid,
+            )
+        finally:
+            conn.terminate()
+    except Exception as exc:  # noqa: BLE001 — must not replace the error being reported
+        logger.warning("backup_restore_replay_session_not_ended", error=str(exc))
+        return
+    out.backend_pid = None
+
+
 async def _transaction_status(db_url: str, out: _ReplayOutput) -> str | None:
     """``committed`` or ``aborted``, as the database says of the replay's
     transaction; None when it cannot be asked or has not ended in time.
@@ -604,6 +634,8 @@ async def _replay_failure(
     ``psql`` stopped by itself, so that all it printed arrived, showed no end of
     the transaction, and the database agrees that it was not committed.
     """
+    if returncode not in _PSQL_OWN_EXITS:
+        await _end_replay_session(db_url, out)
     if out.ended_transaction:
         return _ended_transaction_error(stderr_text)
     status = await _transaction_status(db_url, out)
@@ -701,7 +733,10 @@ async def _replay_clean(
     token = f"spatium-replay-complete-{nonce}".encode("ascii")
     before_commit = f"spatium-replay-before-commit-{nonce}".encode("ascii")
     note = f"spatium-replay-xact-{secrets.token_hex(16)}"
-    note_statement = f"SELECT '{note} ' || pg_catalog.pg_current_xact_id()::pg_catalog.text;\n"
+    note_statement = (
+        f"SELECT '{note} ' || pg_catalog.pg_current_xact_id()::pg_catalog.text"
+        " || ' ' || pg_catalog.pg_backend_pid()::pg_catalog.text;\n"
+    )
     # The two end markers are echoed from files of their own, which psql is
     # told to include, so that the markers are never among the lines of its
     # input.
@@ -726,12 +761,15 @@ async def _replay_clean(
         # psql's stdout already has its reader (the acknowledgement task), so
         # it is drained through that rather than by ``_stop``: two readers
         # on one stream is an error.
-        if psql.returncode is None:
+        killed = psql.returncode is None
+        if killed:
             psql.kill()
         # Waits for the reader to hit EOF without re-raising anything it
         # failed with: cleanup must not replace the error being reported.
         await asyncio.wait({watched})
         await psql.wait()
+        if killed:
+            await _end_replay_session(db_url, output)
         if producer is not None:
             await _stop(producer)
 

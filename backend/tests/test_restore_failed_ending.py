@@ -1,4 +1,4 @@
-"""What a restore that fails leaves behind: an answer about the end of
+"""What a restore that fails leaves behind: no session still running on the server (#7475), and an answer about the end of
 its transaction that the database agrees with."""
 
 # The fixtures are imported from the neighbouring test modules.
@@ -13,9 +13,11 @@ from typing import Any
 
 import asyncpg
 import pytest
+from sqlalchemy import select
 
-from app.services.backup import restore
-from tests.test_restore_archive_script import _replay, marker  # noqa: F401
+from app.models.audit import AuditLog
+from app.services.backup import restore, restore_audit
+from tests.test_restore_archive_script import _replay, _sql, _url, marker  # noqa: F401
 from tests.test_selective_restore_app_role_1693 import (  # noqa: F401
     _dsn,
     _restore,
@@ -24,6 +26,55 @@ from tests.test_selective_restore_app_role_1693 import (  # noqa: F401
 )
 
 pytestmark = pytest.mark.skipif(not shutil.which("psql"), reason="needs psql")
+
+_SLEEP = "SELECT pg_sleep(60);\n"
+
+
+async def _sleeping() -> int:
+    rows = await _sql(
+        "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() "
+        "AND state = 'active' AND query LIKE 'SELECT pg_sleep(60)%'"
+    )
+    return rows[0]["n"]
+
+
+async def _until_asleep() -> None:
+    async with asyncio.timeout(20):
+        while not await _sleeping():
+            await asyncio.sleep(0.1)
+
+
+async def test_a_replay_stopped_by_its_time_limit_ends_its_session(
+    marker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(restore, "_PG_RESTORE_TIMEOUT_SECONDS", 3)
+    with pytest.raises(restore.BackupRestoreError) as exc:
+        await _replay(_SLEEP)
+    assert "time" in str(exc.value) and "not known" in str(exc.value)
+    assert await _sleeping() == 0
+
+
+async def test_a_replay_whose_psql_is_killed_ends_its_session(
+    marker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def _recording(program: str, *args: Any, **kwargs: Any) -> Any:
+        proc = await real_exec(program, *args, **kwargs)
+        if "--file=-" in args:
+            started.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _recording)
+    replay = asyncio.ensure_future(_replay(_SLEEP))
+    await _until_asleep()
+    started[0].kill()
+    with pytest.raises(restore.BackupRestoreError) as exc:
+        async with asyncio.timeout(40):
+            await replay
+    assert "not known" in str(exc.value)
+    assert await _sleeping() == 0
 
 
 async def test_a_committed_transaction_is_never_called_nothing_applied(
@@ -118,3 +169,35 @@ async def test_a_failed_selective_restore_leaves_no_sequence_behind_its_rows(
         assert await _sequences_behind_their_rows(conn) == []
     finally:
         await conn.close()
+
+
+async def test_a_row_that_cannot_be_written_is_tried_again(
+    db_session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = restore_audit.AsyncSessionLocal
+    attempts: list[int] = []
+
+    def _busy_once() -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise TimeoutError
+        return real()
+
+    monkeypatch.setattr(restore_audit, "AsyncSessionLocal", _busy_once)
+    monkeypatch.setattr(restore_audit, "_RETRY_DELAYS_SECONDS", (0,), raising=False)
+    await restore_audit.record_failed_restore(
+        restore.BackupRestoreError("stopped"),
+        user_id=None,  # type: ignore[arg-type]
+        username="restorer",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display="uploaded archive",
+        source="upload",
+        filename="a.zip",
+        archive_bytes=b"x",
+    )
+    await asyncio.gather(*getattr(restore_audit, "_retries", ()))
+    rows = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "backup_restore_failed"))
+    ).scalars()
+    assert len(list(rows)) == 1
