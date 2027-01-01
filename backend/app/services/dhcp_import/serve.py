@@ -54,11 +54,6 @@ async def write_imported_scopes(
     has it, so that no reservation of before stays there. ``skip_windows``: the
     import read these scopes from a Windows server of the target group.
     """
-    actor = {
-        "user_id": user.id,
-        "user_display_name": user.display_name,
-        "auth_source": user.auth_source,
-    }
     failures = 0
     for outcome in result.scopes:
         if outcome.scope_id is None or outcome.action_taken not in ("created", "overwrote"):
@@ -85,7 +80,7 @@ async def write_imported_scopes(
                         result,
                         outcome,
                         scope,
-                        actor,
+                        user,
                         f"not written to {names}: SpatiumDDI writes only DHCPv4 scopes there.",
                         skip_windows=skip_windows,
                         how="Put DHCPv6 scopes in a group with a Kea server.",
@@ -126,7 +121,7 @@ async def write_imported_scopes(
                 result,
                 outcome,
                 scope,
-                actor,
+                user,
                 f"not written to {names}: {reason.rstrip('.')}.",
                 skip_windows=skip_windows,
                 how=how,
@@ -148,7 +143,7 @@ async def _report(
     result: CommitResult,
     outcome: CommitScopeResult,
     scope: DHCPScope,
-    actor: dict,
+    user: User,
     what: str,
     *,
     skip_windows: bool,
@@ -172,7 +167,9 @@ async def _report(
         scope.is_active = False
         db.add(
             AuditLog(
-                **actor,
+                user_id=user.id,
+                user_display_name=user.display_name,
+                auth_source=user.auth_source,
                 action="update",
                 resource_type="dhcp_scope",
                 resource_id=str(scope.id),
