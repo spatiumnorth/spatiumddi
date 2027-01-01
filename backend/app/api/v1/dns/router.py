@@ -10133,6 +10133,9 @@ class ZoneMovePreviewResponse(BaseModel):
     records_widened_by_view: dict[str, int]
     acl_rows_remapped: int
     acl_keys_lost: list[str]
+    #: #7604 — TSIG key names the target's ACL of the same name does not let in
+    #: (needs the ``lost_update_grants`` acknowledgement).
+    acl_list_keys_lost: list[str] = []
     pools_repointed: int
     zone_state_rows: int
     pending_ops: int
@@ -10206,6 +10209,7 @@ class ZoneMovePreviewResponse(BaseModel):
             records_widened_by_view=plan.records_widened_by_view,
             acl_rows_remapped=plan.acl_rows_remapped,
             acl_keys_lost=plan.acl_keys_lost,
+            acl_list_keys_lost=plan.acl_list_keys_lost,
             pools_repointed=plan.pools_repointed,
             zone_state_rows=plan.zone_state_rows,
             pending_ops=plan.pending_ops,
@@ -10452,6 +10456,7 @@ async def move_zone_commit(
                     "records_cleared_inert": plan.records_cleared_inert,
                     "acl_rows_remapped": plan.acl_rows_remapped,
                     "acl_keys_lost": plan.acl_keys_lost,
+                    "acl_list_keys_lost": plan.acl_list_keys_lost,
                     "tsig_keys_copied": plan.keys_to_copy,
                     "tsig_keys_differ": plan.keys_differ,
                     "pools_repointed": plan.pools_repointed,

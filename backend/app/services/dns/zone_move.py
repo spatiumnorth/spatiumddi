@@ -191,6 +191,9 @@ class ZoneMovePlan:
     # with neither. So it is remapped by key name, or DELETED.
     acl_rows_remapped: int = 0
     acl_keys_lost: list[str] = field(default_factory=list)
+    #: #7604 — keys a named ACL of the zone's lists grants here and the
+    #: target's ACL of that name does not.
+    acl_list_keys_lost: list[str] = field(default_factory=list)
 
     # Pools follow their zone (they are attached by ``zone_id``, and their
     # health checks run from the control plane rather than the group's
@@ -727,6 +730,62 @@ async def _acl_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
     return names
 
 
+def _granted_keys(
+    elements: list[tuple[str, bool]],
+    acls: dict[str, list[tuple[str, bool]]],
+    seen: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Normalised names of the TSIG keys an address-match list lets in, with
+    ``*`` for ``any``.
+
+    First match wins, so a negated element takes its keys out of what follows.
+    A negation inside a nested ACL only means "no match" there, as in BIND.
+    """
+    granted: set[str] = set()
+    denied: set[str] = set()
+    for raw, negate in elements:
+        value = (raw or "").strip()
+        negated = negate or value.startswith("!")
+        value = value.lstrip("!").strip()
+        if key := key_reference(value):
+            keys = {normalize_tsig_name(key)}
+        elif value.lower() == "any":
+            keys = {"*"}
+        elif (name := is_name_reference(value)) and name not in seen:
+            keys = _granted_keys(acls.get(name, []), acls, seen | {name})
+        else:
+            continue
+        if negated:
+            denied |= keys
+        else:
+            granted |= keys - denied
+    return granted
+
+
+async def _acl_list_keys_lost(
+    db: AsyncSession, zone: DNSZone, target_group_id: uuid.UUID
+) -> set[str]:
+    """Keys one of the zone's lists lets in through a named ACL here, and no
+    longer does with the target's ACL of that name (#7604).
+
+    A name the target lacks altogether is ``acl_names_lost``, a refusal.
+    """
+    if not _acl_references(zone):
+        return set()
+    mine = await _acl_definitions(db, zone.group_id)
+    theirs = await _acl_definitions(db, target_group_id)
+    lost: set[str] = set()
+    for values in (zone.allow_query, zone.allow_transfer, zone.also_notify):
+        elements = [(str(v), False) for v in values or []]
+        names = {n for v, _ in elements if (n := is_name_reference(v))}
+        if not names <= theirs.keys():
+            continue
+        after = _granted_keys(elements, theirs)
+        if "*" not in after:
+            lost |= _granted_keys(elements, mine) - after - {"*"}
+    return lost
+
+
 async def _source_key_rows(db: AsyncSession, group_id: uuid.UUID) -> dict[str, DNSTSIGKey]:
     rows = (
         await db.execute(
@@ -761,6 +820,12 @@ async def _compare_keys(
         return
     source = await group_key_material(db, zone.group_id)
     target = await group_key_material(db, target_group.id)
+    # Only a key that is rendered today: defined here, with a secret that opens.
+    plan.acl_list_keys_lost = sorted(
+        name
+        for name in await _acl_list_keys_lost(db, zone, target_group.id)
+        if name in source and source[name][1] is not None
+    )
     rows = await _source_key_rows(db, zone.group_id)
     for name in sorted(used | by_acl):
         mine = source.get(name)
@@ -1410,6 +1475,17 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"first with the same name, algorithm and secret."
         )
         plan.required_acknowledgements.append(ACK_LOST_UPDATE_GRANTS)
+
+    if plan.acl_list_keys_lost:
+        plan.warnings.append(
+            f"TSIG key(s) {', '.join(plan.acl_list_keys_lost)} are let in by an ACL of the "
+            f"zone's lists here and not by the target group's ACL of the same name. After the "
+            f"move whatever holds such a key is refused by the target's servers. To keep them "
+            f"working, add them to that ACL in the target first (a key the target does not "
+            f"have is created there with the same name, algorithm and secret)."
+        )
+        if ACK_LOST_UPDATE_GRANTS not in plan.required_acknowledgements:
+            plan.required_acknowledgements.append(ACK_LOST_UPDATE_GRANTS)
 
     if plan.acl_names_lost:
         plan.warnings.append(

@@ -4758,7 +4758,7 @@ const ACK_LABELS: Record<string, string> = {
   dnssec_rollover:
     "I understand this zone will be re-signed with new keys, and DNSSEC validation fails until I publish the new DS record at the registrar.",
   lost_update_grants:
-    "I understand the listed dynamic-update grants will be deleted, and the clients using them can no longer update this zone.",
+    "I understand the listed grants to TSIG keys are lost: a dynamic-update grant is deleted, a key the target's ACL does not name is refused, and the clients using them are turned away.",
   tsig_key_differs:
     "I understand the listed TSIG keys have another secret or algorithm in the target group, and whatever holds the current one is refused after the move.",
 };

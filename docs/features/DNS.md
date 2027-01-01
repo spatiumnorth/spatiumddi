@@ -255,7 +255,7 @@ read the view one:
 |---|---|---|
 | `view_widening` | a view reference cannot be resolved in the target, which renders views | the zone or record goes from answering in one view to answering in all of them |
 | `dnssec_rollover` | the zone is signed | the private keys live on the **current** group's servers and do not move; the target signs from scratch, so the DS at the registrar is wrong until republished and validation fails in the interval |
-| `lost_update_grants` | a dynamic-update grant names a TSIG key absent from the target | the row cannot be kept (`num_nonnulls(tsig_key_id, ip_cidr) = 1` forbids clearing the key) so it is deleted, and the clients using it lose the ability to update the zone |
+| `lost_update_grants` | a dynamic-update grant names a TSIG key absent from the target, or a named ACL of the zone's lists lets a key in here and the target's ACL of that name does not (#7604) | the grant row cannot be kept (`num_nonnulls(tsig_key_id, ip_cidr) = 1` forbids clearing the key) so it is deleted, and the clients using it lose the ability to update the zone; a key the target's ACL does not name is refused by its servers (negated entries grant nothing and ask for nothing) |
 | `tsig_key_differs` | a key the zone uses exists in the target under the same name with another secret or algorithm (#7392) | the target's servers accept only their own key, so whatever holds the current one is refused (BADSIG) |
 
 **TSIG keys can travel with the zone** (#7392). A key of the same name is the
