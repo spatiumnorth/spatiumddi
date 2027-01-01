@@ -48,6 +48,7 @@ pytestmark = pytest.mark.asyncio
 class FakeWindows:
     """One Windows server's reservations for one scope."""
 
+    enforces_mac_blocks = True
     cidr = ""
     wire: list[dict[str, Any]] = []
 

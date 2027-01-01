@@ -13273,6 +13273,8 @@ export function BulkEditAddressesModal({
     qc.invalidateQueries({ queryKey: ["subnets"] });
     qc.invalidateQueries({ queryKey: ["blocks"] });
     qc.invalidateQueries({ queryKey: ["ip-aliases"] });
+    // The global search counts reservations from its rows (#7396).
+    qc.invalidateQueries({ queryKey: ["ip-search"] });
     if (subnetId)
       qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
   };
@@ -13346,25 +13348,7 @@ export function BulkEditAddressesModal({
     },
     onSuccess: (res) => {
       if (res === null) return;
-<<<<<<< HEAD
       refreshLists();
-=======
-      // Cross-subnet edit (no subnetId) → invalidate broadly so every
-      // affected subnet's list refetches.
-      qc.invalidateQueries({
-        queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
-      });
-      qc.invalidateQueries({ queryKey: ["dns-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-group-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-zones"] });
-      qc.invalidateQueries({ queryKey: ["subnets"] });
-      qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["ip-aliases"] });
-      // The global search counts reservations from its rows (#7396).
-      qc.invalidateQueries({ queryKey: ["ip-search"] });
-      if (subnetId)
-        qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
->>>>>>> c5873172455a116172eaf3ce69f2f9451cc87d65^
       const skippedReasons = [
         ...new Set(Object.values(res.skipped_reasons ?? {})),
       ];
