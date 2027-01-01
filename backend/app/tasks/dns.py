@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import socket
-import time
 import uuid
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -20,6 +19,7 @@ from sqlalchemy.orm import selectinload
 from app.celery_app import celery_app
 from app.config import settings
 from app.core.agent_wake import dns_group_channel, publish_wake
+from app.core.redis_client import make_async_redis
 from app.core.safe_fetch import FetchRefusedError, describe_fetch_error, safe_get_text
 from app.db import task_connect_args
 from app.models.dns import DNSBlockList, DNSBlockListEntry, DNSBlockListException, DNSServer
@@ -57,10 +57,10 @@ def _batched(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
 # Postgres advisory-lock namespace for feed refreshes (#4059). The two-int form
 # keeps it from colliding with any other advisory key in the tree.
 _REFRESH_LOCK_CLASS = 0x424C4631  # "BLF1"
-# Held by the one refresh that waits for the running one to end (#7486).
-_REFRESH_WAIT_CLASS = 0x424C4632  # "BLF2"
-_REFRESH_WAIT_POLL = 1.0
-_REFRESH_WAIT_SECONDS = 600.0
+# Redis key of "refresh this list once more" (#7486): left by a request that
+# finds the list busy, taken by the refresh that made it busy.
+_REFRESH_AGAIN_KEY = "spatium:blocklist:refresh-again:"
+_REFRESH_AGAIN_TTL = 6 * 3600
 #: Countdown of a refresh this worker gave up on and queued again.
 _REFRESH_REQUEUE_SECONDS = 60
 #: Times one refresh starts over because the list changed under it (#7486).
@@ -86,12 +86,12 @@ async def _try_lock_list(db: AsyncSession, list_id: str) -> bool:
     return bool(got)
 
 
-async def _unlock_list(db: AsyncSession, list_id: str, cls: int = _REFRESH_LOCK_CLASS) -> None:
+async def _unlock_list(db: AsyncSession, list_id: str) -> None:
     try:
         await db.rollback()  # a failed statement leaves the txn unusable
         await db.execute(
             text("SELECT pg_advisory_unlock(:cls, hashtext(:id))"),
-            {"cls": cls, "id": list_id},
+            {"cls": _REFRESH_LOCK_CLASS, "id": list_id},
         )
         await db.commit()
     except Exception as exc:  # noqa: BLE001
@@ -100,43 +100,58 @@ async def _unlock_list(db: AsyncSession, list_id: str, cls: int = _REFRESH_LOCK_
         logger.warning("blocklist_feed_unlock_failed", list_id=list_id, error=str(exc))
 
 
-def _queue_again(list_id: str) -> None:
+def _queue_again(list_id: str, countdown: int = _REFRESH_REQUEUE_SECONDS) -> None:
     try:
-        refresh_blocklist_feed.apply_async(args=[list_id], countdown=_REFRESH_REQUEUE_SECONDS)
+        refresh_blocklist_feed.apply_async(args=[list_id], countdown=countdown)
     except Exception as exc:  # noqa: BLE001
         logger.warning("blocklist_feed_requeue_failed", list_id=list_id, error=str(exc))
 
 
-async def _wait_for_turn(db: AsyncSession, list_id: str) -> bool:
-    """Take the per-list lock, after the running refresh if there is one (#7486).
+async def _set_again_mark(list_id: str, wanted: bool) -> bool | None:
+    """Leave the "once more" mark, or take it away. Says whether there was one
+    to take (True when leaving it); None when Redis does not answer."""
+    client = None
+    try:
+        client = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2.0, socket_timeout=2.0
+        )
+        key = _REFRESH_AGAIN_KEY + list_id
+        if wanted:
+            await client.set(key, "1", ex=_REFRESH_AGAIN_TTL)
+            return True
+        return bool(await client.delete(key))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("blocklist_feed_mark_failed", list_id=list_id, error=str(exc))
+        return None
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("blocklist_feed_mark_close_failed", error=str(exc))
+
+
+async def _take_turn(db: AsyncSession, list_id: str) -> bool:
+    """Take the per-list lock, or see to it that the running refresh is
+    followed by another one (#7486).
 
     A request that arrives while a refresh runs may be for something that
-    refresh has already read past, so it must not be dropped. One such request
-    waits; it reads the list only after it has the lock and has given up the
-    waiting place, so every further request made before then is covered by it
-    and returns at once. False when this one has nothing to do. A waiter holds
-    a worker slot, never a copy of the feed (#4059).
+    refresh has already read past, so it must not be dropped. Nor may it wait
+    here: a small node has two worker places for all its work. It leaves a
+    mark and ends. The mark comes before the second look at the lock, and the
+    running refresh looks for it after giving the lock back, so one of the two
+    always sees the other. Any number of requests leave one mark.
     """
     if await _try_lock_list(db, list_id):
         return True
-    waiting = await db.scalar(
-        text("SELECT pg_try_advisory_lock(:cls, hashtext(:id))"),
-        {"cls": _REFRESH_WAIT_CLASS, "id": list_id},
-    )
-    if not waiting:
-        logger.info("blocklist_feed_refresh_coalesced", list_id=list_id)
-        return False
-    try:
-        deadline = time.monotonic() + _REFRESH_WAIT_SECONDS
-        while time.monotonic() < deadline:
-            await db.commit()  # no transaction stays open across the sleep
-            await asyncio.sleep(_REFRESH_WAIT_POLL)
-            if await _try_lock_list(db, list_id):
-                return True
+    await db.commit()
+    marked = await _set_again_mark(list_id, True)
+    if await _try_lock_list(db, list_id):
+        return True
+    if marked is None:
         _queue_again(list_id)
-        return False
-    finally:
-        await _unlock_list(db, list_id, _REFRESH_WAIT_CLASS)
+    logger.info("blocklist_feed_refresh_coalesced", list_id=list_id)
+    return False
 
 
 def _feed_settings(bl: DNSBlockList) -> tuple[str | None, str, str]:
@@ -181,6 +196,8 @@ async def _lock_if_unchanged(
 async def _refresh_until_current(db: AsyncSession, list_id: str) -> dict[str, int | str]:
     """Run the refresh again for as long as the list changes under it (#7486)."""
     for _ in range(_SETTINGS_ATTEMPTS):
+        # The list is read after this, which covers every request made so far.
+        await _set_again_mark(list_id, False)
         try:
             result = await _refresh_locked(db, list_id)
         except DBAPIError as exc:
@@ -250,8 +267,8 @@ async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
         async with session_factory() as db:
             # One refresh per list at a time (#4059): a second one, queued by
             # a subscribe followed by Refresh, would hold a second copy of the
-            # feed beside the first and could OOM the worker. It waits its turn.
-            if not await _wait_for_turn(db, list_id):
+            # feed beside the first and could OOM the worker.
+            if not await _take_turn(db, list_id):
                 return {"status": "already_refreshing", "added": 0, "removed": 0}
             try:
                 return await _refresh_until_current(db, list_id)
@@ -279,6 +296,8 @@ async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
                 raise
             finally:
                 await _unlock_list(db, list_id)
+                if await _set_again_mark(list_id, False):
+                    _queue_again(list_id, countdown=0)
     finally:
         await engine.dispose()
 

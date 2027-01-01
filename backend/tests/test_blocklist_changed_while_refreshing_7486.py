@@ -36,8 +36,33 @@ OLD = "http://93.184.216.34/old.txt"
 NEW = "http://93.184.216.34/new.txt"
 
 
+class _Marks:
+    """The two Redis commands the marks need; ``down`` is a Redis that is away."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+        self.down = False
+
+    async def set(self, key: str, _value: str, **_kw: Any) -> None:
+        if self.down:
+            raise ConnectionError("away")
+        self.keys.add(key)
+
+    async def delete(self, key: str) -> int:
+        if self.down:
+            raise ConnectionError("away")
+        there = key in self.keys
+        self.keys.discard(key)
+        return int(there)
+
+    async def aclose(self) -> None:
+        return None
+
+
 class Feed:
     """The feed server. The first download waits for ``release``."""
+
+    marks: _Marks
 
     def __init__(self) -> None:
         self.bodies = {OLD: "old.example.com\n", NEW: "new.example.com\n"}
@@ -45,6 +70,7 @@ class Feed:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.refuse_first = False
+        self.queued: list[dict[str, Any]] = []
 
     async def get(self, url: str, **_kw: Any) -> str:
         self.fetched.append(url)
@@ -66,7 +92,13 @@ def feed(monkeypatch: pytest.MonkeyPatch) -> Feed:
 
     monkeypatch.setattr(dns_tasks, "safe_get_text", server.get)
     monkeypatch.setattr(dns_tasks, "publish_wake", _noop)
-    monkeypatch.setattr(dns_tasks, "_REFRESH_WAIT_POLL", 0.05, raising=False)
+    server.marks = _Marks()
+    monkeypatch.setattr(
+        dns_tasks, "make_async_redis", lambda *_a, **_kw: server.marks, raising=False
+    )
+    monkeypatch.setattr(
+        dns_tasks.refresh_blocklist_feed, "apply_async", lambda **kw: server.queued.append(kw)
+    )
     monkeypatch.setattr(blocklist_router, "_enqueue_initial_refresh", lambda _bl: None)
     return server
 
@@ -204,31 +236,74 @@ async def test_a_list_deleted_during_the_download_ends_quietly(
 async def test_a_refresh_pressed_during_one_runs_after_it(
     engine: AsyncEngine, db_session: AsyncSession, feed: Feed
 ) -> None:
-    """One press waits and fetches again; further ones are covered by it, and
-    the two never run side by side."""
+    """Presses during a refresh end at once, holding no worker place, and one
+    refresh is queued for all of them when the running one is done."""
     list_id = await _list(db_session)
     first = _refresh(list_id)
     await asyncio.wait_for(feed.started.wait(), timeout=30)
     feed.bodies[OLD] = "later.example.com\n"  # the feed moved on
-    second = _refresh(list_id)
-    async with AsyncSession(engine) as db:
-        async with asyncio.timeout(20):
-            while not await db.scalar(
-                text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = :c"),
-                {"c": 0x424C4632},
-            ):
-                if second.done():
-                    break
-                await asyncio.sleep(0.05)
-    third = _refresh(list_id)
-    done, _ = await asyncio.wait({third}, timeout=20)
-    assert done
-    assert (await third)["status"] == "already_refreshing"
+    for _press in range(2):
+        out = await asyncio.wait_for(_refresh(list_id), timeout=20)
+        assert out["status"] == "already_refreshing"
     assert feed.fetched == [OLD]  # nothing ran beside the first
+    assert feed.queued == []  # and nothing is queued before it has ended
     feed.release.set()
-    await asyncio.wait_for(asyncio.gather(first, second), timeout=60)
+    await asyncio.wait_for(first, timeout=60)
+    assert feed.queued == [{"args": [list_id], "countdown": 0}]
+
+    await _refresh(list_id)  # the queued one
     assert await _entries(engine, list_id) == {"later.example.com": True}
-    assert feed.fetched == [OLD, OLD]
+    assert len(feed.queued) == 1  # it asks for no further one
+    assert feed.marks.keys == set()
+
+
+async def test_a_refresh_that_fails_is_followed_by_the_one_asked_for(
+    db_session: AsyncSession, feed: Feed
+) -> None:
+    list_id = await _list(db_session)
+    feed.refuse_first = True
+    first = _refresh(list_id)
+    await asyncio.wait_for(feed.started.wait(), timeout=30)
+    await _refresh(list_id)
+    feed.release.set()
+    await asyncio.wait_for(first, timeout=60)
+    assert feed.queued == [{"args": [list_id], "countdown": 0}]
+
+
+async def test_a_press_as_the_refresh_ends_runs_itself(
+    engine: AsyncEngine,
+    db_session: AsyncSession,
+    feed: Feed,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The list is busy at the first look and free at the second: the refresh
+    that has gone looked for the mark too early to see it."""
+    list_id = await _list(db_session)
+    feed.release.set()
+    real, looks = dns_tasks._try_lock_list, []
+
+    async def _busy_once(db: AsyncSession, lid: str) -> bool:
+        looks.append(lid)
+        return False if len(looks) == 1 else await real(db, lid)
+
+    monkeypatch.setattr(dns_tasks, "_try_lock_list", _busy_once)
+    out = await dns_tasks._refresh_blocklist_feed_async(list_id)
+    assert out["status"] == "success"
+    assert await _entries(engine, list_id) == {"old.example.com": True}
+    assert feed.queued == []
+
+
+async def test_without_redis_the_press_is_queued_for_later(
+    db_session: AsyncSession, feed: Feed
+) -> None:
+    list_id = await _list(db_session)
+    feed.marks.down = True
+    first = _refresh(list_id)
+    await asyncio.wait_for(feed.started.wait(), timeout=30)
+    await asyncio.wait_for(_refresh(list_id), timeout=20)
+    assert feed.queued == [{"args": [list_id], "countdown": dns_tasks._REFRESH_REQUEUE_SECONDS}]
+    feed.release.set()
+    assert (await asyncio.wait_for(first, timeout=60))["status"] == "success"
 
 
 async def test_an_edit_restamping_while_the_result_is_written(
@@ -276,10 +351,6 @@ async def test_a_list_that_keeps_changing_is_queued_again(
 ) -> None:
     list_id = await _list(db_session)
     feed.release.set()
-    queued: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        dns_tasks.refresh_blocklist_feed, "apply_async", lambda **kw: queued.append(kw)
-    )
 
     async def _never(*_a: Any) -> bool:
         return False
@@ -288,4 +359,4 @@ async def test_a_list_that_keeps_changing_is_queued_again(
     out = await dns_tasks._refresh_blocklist_feed_async(list_id)
     assert out["status"] == "requeued"
     assert len(feed.fetched) == dns_tasks._SETTINGS_ATTEMPTS
-    assert queued == [{"args": [list_id], "countdown": dns_tasks._REFRESH_REQUEUE_SECONDS}]
+    assert feed.queued == [{"args": [list_id], "countdown": dns_tasks._REFRESH_REQUEUE_SECONDS}]
