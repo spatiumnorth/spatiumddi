@@ -861,15 +861,10 @@ async def test_names_taken_away_do_not_read_all_addresses_each(site: Site) -> No
             " '{}', '{}' FROM generate_series(1, 2000) n"
         ).bindparams(subnet=subnet.id)
     )
-    await site.execute(
-        text(
-            "INSERT INTO dns_record (id, zone_id, name, fqdn, record_type, value, auto_generated,"
-            " import_source) SELECT gen_random_uuid(), :zone, 'guest' || n, '', 'A', '10.9.0.1',"
-            " false, 'ddns_external' FROM generate_series(1, 300) n"
-        ).bindparams(zone=zone)
-    )
+    guests = [f"guest{n}" for n in range(1, 301)]
+    assert (await agent.clients_write(ZONE, **dict.fromkeys(guests, "10.9.0.1")))["added"] == 300
     dump = await site.backup()
-    assert (await agent.read_back(ZONE))["removed"] == 300
+    assert (await agent.clients_write(ZONE, **dict.fromkeys(guests)))["removed"] == 300
 
     outcome = await site.restore(dump)
 
