@@ -282,7 +282,9 @@ function ImportTab({ source }: { source: DHCPImportSource }) {
         ipam_block_id: preview.settings.blockId || null,
         plan: preview.value,
         conflict_actions: state.decisions,
-        enable_scopes: enableScopes,
+        enable_scopes: preview.value.keeps_source_state
+          ? undefined
+          : enableScopes,
       });
     },
     onSuccess: (answer) =>
@@ -1078,27 +1080,36 @@ export function PreviewPanel({
         )}
       </div>
 
-      {setEnableScopes && preview.scopes.length > 0 && (
-        <div className="rounded-md border bg-muted/20 p-3 text-xs">
-          <label className="flex items-center gap-2 font-medium">
-            <input
-              type="checkbox"
-              checked={enableScopes}
-              disabled={committing}
-              onChange={(e) => setEnableScopes(e.target.checked)}
-            />
-            Enable the imported scopes on commit
-          </label>
-          <p className="mt-1 text-muted-foreground">
-            {preview.source === "windows_dhcp"
-              ? "Windows is still serving these scopes. Left unticked, they are imported disabled, so two DHCP servers do not answer one subnet. Enable each once Windows has stopped answering it, or use the guided Windows cutover."
-              : "Ticked, each new scope is enabled or disabled as the file has it. Untick to import them disabled, for a server that is still serving them."}{" "}
-            {preview.source === "windows_dhcp"
-              ? "An overwritten scope that is not enabled this way keeps its current state."
-              : "An overwritten scope keeps its current state."}
-          </p>
-        </div>
+      {preview.keeps_source_state && preview.scopes.length > 0 && (
+        <p className="rounded-md border bg-muted/20 p-3 text-xs text-muted-foreground">
+          The target group holds the Windows server, so each scope is imported
+          enabled or disabled as Windows has it.
+        </p>
       )}
+
+      {setEnableScopes &&
+        !preview.keeps_source_state &&
+        preview.scopes.length > 0 && (
+          <div className="rounded-md border bg-muted/20 p-3 text-xs">
+            <label className="flex items-center gap-2 font-medium">
+              <input
+                type="checkbox"
+                checked={enableScopes}
+                disabled={committing}
+                onChange={(e) => setEnableScopes(e.target.checked)}
+              />
+              Enable the imported scopes on commit
+            </label>
+            <p className="mt-1 text-muted-foreground">
+              {preview.source === "windows_dhcp"
+                ? "Windows is still serving these scopes. Left unticked, they are imported disabled, so two DHCP servers do not answer one subnet. Enable each once Windows has stopped answering it, or use the guided Windows cutover."
+                : "Ticked, each new scope is enabled or disabled as the file has it. Untick to import them disabled, for a server that is still serving them."}{" "}
+              {preview.source === "windows_dhcp"
+                ? "An overwritten scope that is not enabled this way keeps its current state."
+                : "An overwritten scope keeps its current state."}
+            </p>
+          </div>
+        )}
 
       <div className="flex flex-wrap items-center justify-end gap-2">
         <HeaderButton icon={RotateCcw} onClick={onReset} disabled={committing}>

@@ -1784,9 +1784,10 @@ async def _apply_delete_scope(
     # (#3354).
     touched: set[UUID] = set()
     if args.permanent:
-        leases_removed, lease_mirrors = await delete_leases_for_scope(
-            db, scope.id, touched_subnets=touched
-        )
+        # Counted first, as addresses: the teardown answers in rows, one per
+        # HA peer (#7248).
+        leases_removed, _ = await scope_lease_counts(db, scope.id)
+        _, lease_mirrors = await delete_leases_for_scope(db, scope.id, touched_subnets=touched)
     else:
         leases_removed, lease_mirrors = await scope_lease_counts(db, scope.id)
     # A soft delete keeps a mirror an E911 binding names (#4286): the scope sits

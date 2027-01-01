@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -39,6 +39,7 @@ from app.core.agent_wake import collect_wake, dns_server_channel
 from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
+from app.drivers.dns._cloud_base import CloudDNSDriverBase
 from app.drivers.dns._damaged import (
     SYNC_FIRST,
     damaged_value,
@@ -46,7 +47,7 @@ from app.drivers.dns._damaged import (
     same_content,
     unreadable_row,
 )
-from app.drivers.dns._txt import quote_txt, txt_value
+from app.drivers.dns._txt import quote_txt, txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData, TsigKey
 from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
@@ -806,12 +807,61 @@ def _root_published_target_keys(
     return out
 
 
-def _not_importable(primary: Any, db_rows: list[DNSRecord], zone_name: str) -> set[RecordKey]:
+def _hosted_txt_keys(
+    driver: CloudDNSDriverBase,
+    db_rows: list[DNSRecord],
+    zone_name: str,
+    on_wire: Sequence[RecordData],
+    *,
+    relative_targets: bool,
+) -> set[RecordKey]:
+    """TXT records at a hosted provider that are a DB row, written or read wrong
+    by a release before #7076: Sync must not import them as new rows. The push
+    writes the row's own value, and the driver takes the wrong one away."""
+
+    def key(name: str, value: str) -> RecordKey:
+        record = RecordData(name=name, record_type="TXT", value=value)
+        return _key(record, zone_name, relative_targets=relative_targets)
+
+    rows = [r for r in db_rows if r.record_type.upper() == "TXT"]
+    out = {
+        key(row.name, txt_value(strings))
+        for row in rows
+        for strings in driver.legacy_txt_strings(row.value)
+    } - {key(row.name, row.value) for row in rows}
+    if driver.joined_txt_on_read:
+        # Imported as one joined value: the same record, still split there.
+        joined = {(r.name.lower(), b"".join(txt_strings(r.value))) for r in rows}
+        out |= {
+            key(w.name, w.value)
+            for w in on_wire
+            if w.record_type.upper() == "TXT"
+            and (w.name.lower(), b"".join(txt_strings(w.value))) in joined
+        }
+    return out
+
+
+def _not_importable(
+    primary: Any,
+    db_rows: list[DNSRecord],
+    zone_name: str,
+    on_wire: Sequence[RecordData] = (),
+) -> set[RecordKey]:
     """On-wire keys the import must skip for ``primary``'s driver: what an
     earlier version of that driver wrote wrong for a row the DB still holds."""
     driver = getattr(primary, "driver", None)
     if driver == "windows_dns" and getattr(primary, "credentials_encrypted", None):
         return _root_published_target_keys(db_rows, zone_name, relative_targets=False)
+    if driver in CLOUD_DNS_DRIVERS:
+        hosted = get_driver(driver)
+        if isinstance(hosted, CloudDNSDriverBase):
+            return _hosted_txt_keys(
+                hosted,
+                db_rows,
+                zone_name,
+                on_wire,
+                relative_targets=targets_are_relative(primary),
+            )
     if driver != "technitium_api":
         return set()
     return _legacy_technitium_txt_keys(
@@ -1059,7 +1109,7 @@ async def pull_zone_from_server(
     db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
     # Not imported either: it is the value the typed one takes the place of.
     db_keys |= {_key(w, zone.name, relative_targets=rel) for w in damage.typed_over}
-    skip = _not_importable(primary, db_rows, zone.name)
+    skip = _not_importable(primary, db_rows, zone.name, on_wire)
     repaired = await _repair_damaged(db, zone, damage, apply=apply)
 
     result = _additive_import(
@@ -1766,7 +1816,7 @@ async def sync_zone_with_server(
     damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight, edits)
     db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
     db_keys |= {_key(w, zone.name, relative_targets=rel) for w in damage.typed_over}
-    skip = _not_importable(primary, db_rows, zone.name)
+    skip = _not_importable(primary, db_rows, zone.name, on_wire)
     repaired_ids = {row.id for row, _ in damage.repairs}
     removed_ids = {row.id for row, _ in damage.leftovers}
     damaged_repaired = await _repair_damaged(db, zone, damage, apply=apply)

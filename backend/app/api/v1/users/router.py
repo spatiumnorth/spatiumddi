@@ -536,8 +536,8 @@ async def update_user(
         )
 
     # Disabling the account, or clearing its flag, must not leave the install
-    # without an active superadmin — only the CLI recovery recipe could then
-    # administer it. Checked before any field is touched.
+    # without an active superadmin — only ``app.core.recover_admin`` on the
+    # host could then bring it back. Checked before any field is touched.
     if body.is_active is False or body.is_superadmin is False:
         target_id = user.id
 

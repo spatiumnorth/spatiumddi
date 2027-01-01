@@ -244,13 +244,7 @@ function PoolCard({
     },
     { healthy: 0, unhealthy: 0, unknown: 0 } as Record<string, number>,
   );
-  const live = pool.members.filter(
-    (m) =>
-      m.enabled &&
-      m.last_check_state === "healthy" &&
-      !m.family_mismatch &&
-      !m.publish_error,
-  ).length;
+  const live = pool.members.filter(isLive).length;
   return (
     <div className="rounded-md border bg-card">
       <div className="flex items-start justify-between border-b px-4 py-2.5">
@@ -350,6 +344,16 @@ function PoolCard({
         </div>
       </div>
     </div>
+  );
+}
+
+// In the DNS: what the pool card counts and Delete Pool says it publishes.
+function isLive(m: DNSPoolMember): boolean {
+  return (
+    m.enabled &&
+    m.last_check_state === "healthy" &&
+    !m.family_mismatch &&
+    !m.publish_error
   );
 }
 
@@ -1236,11 +1240,7 @@ export function ConfirmDelete({
           recordType: pool.record_type,
           poolEnabled: pool.enabled,
           memberCount: pool.members.length,
-          publishedCount: pool.enabled
-            ? pool.members.filter(
-                (m) => m.enabled && m.last_check_state === "healthy",
-              ).length
-            : 0,
+          publishedCount: pool.enabled ? pool.members.filter(isLive).length : 0,
         })}
       </p>
       <FormError className="mt-2 text-sm">{error}</FormError>

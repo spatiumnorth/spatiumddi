@@ -185,8 +185,7 @@ UNREADABLE_SECOND_FACTOR: Final[str] = (
     "The stored second factor can no longer be read: the encryption key of this "
     "installation has changed since it was set up. Ask another superadmin to use "
     "Reset second factor on the Users page. If no superadmin can sign in, reset it "
-    "on the host (Troubleshooting, Resetting the admin password). Restoring the "
-    "previous encryption key also makes it readable again."
+    "on the host (Troubleshooting, Resetting a second factor on the host)."
 )
 
 

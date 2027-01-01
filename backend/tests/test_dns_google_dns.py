@@ -315,7 +315,7 @@ async def test_apply_record_apex_and_default_ttl(monkeypatch: pytest.MonkeyPatch
     await driver._apply_record(_server(), CREDS, change)
 
     # Apex absolutized to the zone FQDN, default TTL 300 when None.
-    assert zone.built_rrsets == [("example.com.", "TXT", 300, ["v=spf1 -all"])]
+    assert zone.built_rrsets == [("example.com.", "TXT", 300, ['"v=spf1 -all"'])]
 
 
 @pytest.mark.asyncio

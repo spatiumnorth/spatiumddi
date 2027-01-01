@@ -361,11 +361,27 @@ def _old_name(age: int) -> str:
     return f"{drill_mod.SCRATCH_DB_PREFIX}{int(time.time()) - age}_{uuid.uuid4().hex[:12]}"
 
 
+# The reapers of the tests in other xdist workers work on the same server, and take
+# any old drill name they find, these included.
+
+
+async def _lock_of(name: str) -> tuple[Any, Any]:
+    """The lock a drill holds on ``name``; no reaper touches it meanwhile."""
+    return await drill_mod._acquire_scratch_lock(name, live_db_url=LIVE_URL)
+
+
+async def _settled(name: str) -> None:
+    """Wait for a reaper of another worker that has ``name`` now: our own then
+    skipped it, and it may be half dropped."""
+    await drill_mod._close_maintenance(*await _lock_of(name))
+
+
 async def test_the_reaper_drops_a_role_left_without_its_database() -> None:
     name = _old_name(drill_mod._REAP_GRACE_SECONDS + 60)
     await drill_mod._create_drill_account(name, live_db_url=LIVE_URL)
 
     await drill_mod.reap_orphaned_scratch_dbs(live_db_url=LIVE_URL)
+    await _settled(name)
 
     assert await _leftovers(name) == (False, False)
 
@@ -390,12 +406,18 @@ async def test_the_reaper_ends_a_statement_only_past_the_replay_limit(
     backend on the scratch database."""
     age = drill_mod._REPLAY_TIMEOUT_SECONDS if past_the_limit else drill_mod._REAP_GRACE_SECONDS
     name = _old_name(age + 60)
-    url = await drill_mod._create_drill_account(name, live_db_url=LIVE_URL)
-    await drill_mod._create_scratch_db(name, live_db_url=LIVE_URL, owner=name)
-    engine = create_async_engine(drill_mod._scratch_url(url, name), poolclass=NullPool)
-    conn = await engine.connect()
+    # Until the backend is there, this is an old database nobody is on.
+    lock = await _lock_of(name)
+    try:
+        url = await drill_mod._create_drill_account(name, live_db_url=LIVE_URL)
+        await drill_mod._create_scratch_db(name, live_db_url=LIVE_URL, owner=name)
+        engine = create_async_engine(drill_mod._scratch_url(url, name), poolclass=NullPool)
+        conn = await engine.connect()
+    finally:
+        await drill_mod._close_maintenance(*lock)
     try:
         await drill_mod.reap_orphaned_scratch_dbs(live_db_url=LIVE_URL)
+        await _settled(name)
         assert await _leftovers(name) == ((False, False) if past_the_limit else (True, True))
     finally:
         try:

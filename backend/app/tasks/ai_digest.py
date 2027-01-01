@@ -32,7 +32,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, distinct, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.celery_app import celery_app
@@ -42,9 +42,10 @@ from app.drivers.llm import ChatMessage, ChatRequest, get_driver
 from app.models.ai import AIProvider
 from app.models.alerts import AlertEvent
 from app.models.audit import AuditLog
-from app.models.dhcp import DHCPLease
+from app.models.dhcp import DHCPLease, DHCPServer
 from app.models.settings import PlatformSettings
 from app.services import audit_forward
+from app.services.dhcp.stats import lease_identity
 from app.tasks.module_gate import module_gated
 
 logger = structlog.get_logger(__name__)
@@ -181,17 +182,17 @@ async def _gather_activity(db: AsyncSession, *, since: datetime, until: datetime
         .all()
     )
 
-    leases_active = (
-        await db.execute(
-            select(func.count()).select_from(DHCPLease).where(DHCPLease.expires_at > until)
-        )
-    ).scalar_one()
+    # Each lease once, not once per HA peer (#7248).
+    lease_count = (
+        select(func.count(distinct(lease_identity())))
+        .select_from(DHCPLease)
+        .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
+    )
+    leases_active = (await db.execute(lease_count.where(DHCPLease.expires_at > until))).scalar_one()
 
     leases_granted = (
         await db.execute(
-            select(func.count())
-            .select_from(DHCPLease)
-            .where(DHCPLease.starts_at >= since, DHCPLease.starts_at < until)
+            lease_count.where(DHCPLease.starts_at >= since, DHCPLease.starts_at < until)
         )
     ).scalar_one()
 

@@ -25,7 +25,7 @@ const SITES: [string, string, string, string][] = [
     "approve changed",
   ],
   [
-    "ipam/IPAMPage.tsx",
+    "../components/CollisionWarnings.tsx",
     "Heads up — this assignment conflicts",
     "alert",
     "collision warning",

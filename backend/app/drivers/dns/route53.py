@@ -23,6 +23,8 @@ A couple of Route-53-specific wrinkles the hooks paper over:
   ``"10 mail.example.com."`` string, so the driver composes it from
   ``priority`` / ``weight`` / ``port`` + the bare-target ``value`` on
   write and splits it back into those columns on read (#1526).
+* **TXT** goes as quoted strings of at most 255 bytes, every byte outside
+  printable ASCII as a three-digit OCTAL code, and is decoded on read (#7076).
 * **ALIAS records** (``AliasTarget``) have no ``ResourceRecords`` and no
   TTL (Route 53 inherits the target's TTL). We surface them as a record
   whose ``value`` is the alias target DNS name and ``ttl`` is ``None``.
@@ -52,10 +54,12 @@ from app.drivers.dns._cloud_base import (
     compose_structured_rdata,
     managed_value_index,
     normalize_fqdn,
+    parse_txt_rdata,
     provider_value_candidates,
     split_structured_rdata,
     value_is_managed,
 )
+from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 logger = structlog.get_logger(__name__)
@@ -95,6 +99,13 @@ class Route53DNSDriver(CloudDNSDriverBase):
     name: str = "route53"
     zone_create_tells_ours = True
     zone_id_is_opaque = True
+    txt_escape_base = 8
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        # Unquoted text was refused. Quoted text went as typed, so Route 53
+        # read any escape in it as octal.
+        v = value.strip()
+        return [parse_txt_rdata(v, 8)] if v.startswith('"') else []
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         key = str(creds.get("access_key_id") or "").strip()
@@ -247,6 +258,8 @@ class Route53DNSDriver(CloudDNSDriverBase):
             # split it into the structured columns so the stored shape
             # matches the record API's split contract (#1526).
             bare, priority, weight, port = split_structured_rdata(rtype, str(value))
+            if rtype == "TXT":
+                bare = txt_value(parse_txt_rdata(str(value), 8))
             out.append(
                 RecordData(
                     name=name,
@@ -320,11 +333,11 @@ class Route53DNSDriver(CloudDNSDriverBase):
             # the common single-value rrset (CNAME, a host with one A/TXT),
             # and unchanged from before.
             values = (
-                [{"Value": compose_structured_rdata(m)} for m in change.rrset.as_records(rr)]
+                [{"Value": self._compose(m)} for m in change.rrset.as_records(rr)]
                 if change.rrset is not None and change.rrset.members
                 # MX / SRV: compose the provider rdata from the split
                 # structured columns + bare target (#1526).
-                else [{"Value": compose_structured_rdata(rr)}]
+                else [{"Value": self._compose(rr)}]
             )
             ttl = int(
                 change.rrset.ttl
@@ -342,9 +355,12 @@ class Route53DNSDriver(CloudDNSDriverBase):
 
         existing = next((s for s in sets if not _is_protected(s)), None)
         # The op's value in provider form — MX / SRV compose the structured
-        # columns into the rdata string Route 53 stores (#1526). The live
-        # rrset's values are already in that form.
-        composed = compose_structured_rdata(rr)
+        # columns into the rdata string Route 53 stores (#1526), TXT is quoted
+        # (#7076). Live values are compared through ``_live_value``.
+        composed = self._compose(rr)
+        wanted = self._live_value(rtype, composed)
+        members = change.rrset.as_records(rr) if change.rrset else []
+        legacy = self._legacy_keys(rr, members)
 
         if change.op == "create":
             if protected:
@@ -356,7 +372,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     self._refusal(protected, absolute, rtype, "so this record was not published")
                 )
             existing_values = self._existing_values(existing)
-            if composed in existing_values:
+            kept = [v for v in existing_values if self._live_value(rtype, v) not in legacy]
+            present = wanted in {self._live_value(rtype, v) for v in kept}
+            if present and kept == existing_values:
                 # Value already present — the desired set is unchanged, so
                 # this is an idempotent no-op.
                 logger.info(
@@ -367,7 +385,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     rtype=rtype,
                 )
                 return
-            merged_values = existing_values + [composed]
+            merged_values = kept if present else kept + [composed]
             ttl = self._merge_ttl(rr.ttl, existing, default_ttl)
             rrset = {
                 "Name": absolute,
@@ -394,7 +412,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
             )
             return
         existing_values = self._existing_values(existing)
-        if composed not in existing_values:
+        doomed = legacy | {wanted}
+        remaining = [v for v in existing_values if self._live_value(rtype, v) not in doomed]
+        if remaining == existing_values:
             # Value isn't in the rrset — idempotent no-op.
             logger.info(
                 "route53.apply_record.delete_noop",
@@ -404,7 +424,6 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 rtype=rtype,
             )
             return
-        remaining = [v for v in existing_values if v != composed]
         if remaining:
             # Other values survive — UPSERT the reduced set, keeping the
             # rrset's live TTL.
@@ -472,7 +491,10 @@ class Route53DNSDriver(CloudDNSDriverBase):
             if alias:
                 if _fqdn(alias.get("DNSName", "")) == normalize_fqdn(record.value):
                     return True
-            elif any(value_is_managed(v, candidates) for v in self._existing_values(rrset)):
+            elif any(
+                value_is_managed(self._live_value(record.record_type.upper(), v), candidates)
+                for v in self._existing_values(rrset)
+            ):
                 return True
         return False
 
@@ -589,6 +611,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
         if label.endswith("." + apex) or label == apex:
             return label
         return normalize_fqdn(name.rstrip(".") + "." + apex.rstrip("."))
+
+    def _compose(self, record: RecordData) -> str:
+        return compose_structured_rdata(record, self.txt_escape_base)
 
     def stored_record_name(self, name: str) -> str:
         return _decode_name(name)
@@ -749,7 +774,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 zone_id=zone_id,
             )
             return
-        index = managed_value_index(managed_records, apex, self._absolutize)
+        index = managed_value_index(
+            managed_records, apex, self._absolutize, self.legacy_txt_strings
+        )
         apex_fqdn = normalize_fqdn(apex)
         changes: list[dict[str, Any]] = []
         next_name: str | None = None
@@ -819,14 +846,14 @@ class Route53DNSDriver(CloudDNSDriverBase):
             return None
 
         values = self._existing_values(rrset)
-        managed = [v for v in values if value_is_managed(v, candidates)]
+        managed = [v for v in values if value_is_managed(self._live_value(rtype, v), candidates)]
         if not managed:
             return None
         if len(managed) == len(values):
             # Every value is ours — delete the exact live rrset.
             return {"Action": "DELETE", "ResourceRecordSet": rrset}
         # Mixed rrset — reduce it to just the unmanaged values.
-        remaining = [v for v in values if not value_is_managed(v, candidates)]
+        remaining = [v for v in values if v not in managed]
         return {
             "Action": "UPSERT",
             "ResourceRecordSet": {

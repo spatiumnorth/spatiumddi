@@ -463,7 +463,7 @@ triggered on push to `main` and on every pull request:
 
 | Job | What it does |
 |---|---|
-| **Backend — Lint & Type Check** (`backend-lint`) | `pip install -c requirements.txt -e ".[dev]"` on Python 3.12 (the pinned set, #3693), then `ruff check`, `black --check`, `mypy app`, **plus the migration-shape linter** (`python3 scripts/lint_migrations.py` — see §8), the **version-pin manifest linter** (`python3 scripts/lint_versions.py` — see §9) and the **workflow shell-status linter** (`python3 scripts/lint_workflow_shell.py` — see §10). |
+| **Backend — Lint & Type Check** (`backend-lint`) | `pip install -c requirements.txt -e ".[dev]"` on Python 3.12 (the pinned set, #3693), then `ruff check`, `black --check`, `mypy app`, **plus the migration-shape linter** (`python3 scripts/lint_migrations.py` — see §8), the **migration order of every release** (`python3 scripts/release_schema_heads.py --order` — see §8), the **version-pin manifest linter** (`python3 scripts/lint_versions.py` — see §9) and the **workflow shell-status linter** (`python3 scripts/lint_workflow_shell.py` — see §10). |
 | **Backend — Tests** (`backend-test`) | A required-check aggregator over **twelve** parallel `backend-test-shard` jobs. Each shard spins up `postgres:16-alpine` + `redis:8.10.2-alpine` services, runs `alembic upgrade head`, then `pytest -n auto --splits 12 --group N --store-durations --clean-durations` (pytest-split selects the shard's slice, **balanced by duration** from the committed `backend/.test_durations` — see §Shard balancing; `-n auto` parallelizes it across the runner's vCPUs, each xdist worker on its own `spatiumddi_test_gw<N>` DB). On a PR the `changes` job may first narrow the run to the test files the diff can affect (#1020 — see §Test-impact selection). The aggregator passes only if all twelve shards pass; on a full run it also merges the shards' measured durations into a `test-durations` artifact, and on a full `main` run (a push that ran the shards, the daily schedule or a dispatch) it builds the `test-impact-map` artifact from the shards' coverage contexts. A push to `main` whose tree a green full PR run already tested skips the shards (#2429 — see §Skipping the shards on a push to main). Coverage is otherwise **not** collected here (#1019). |
 | **Frontend — Lint & Type Check** (`frontend-lint`) | Node 24, `npm install`, then `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm test`. |
 | **Frontend — Build** (`frontend-build`) | Node 24, `npm install`, `npm run build`. |
@@ -712,6 +712,21 @@ a finding the linter should accept, regenerate the baseline and commit it:
 python3 scripts/lint_migrations.py --baseline   # rewrite the baseline
 python3 scripts/lint_migrations.py              # what CI runs (exit 1 on non-baselined findings)
 python3 scripts/lint_migrations.py --show       # every finding, baselined or not
+```
+
+#### A released migration keeps its place (#7423)
+
+A database that a release brought up to date stands at that release's last
+migration, and Alembic takes everything before it as done. So a migration
+may only be added after the last one of every release. When a hotfix takes a
+migration out of the next release's branch, the branch gets the hotfix's
+order: that migration directly after the last released one, the others behind
+it. Otherwise an upgrade from the hotfix skips the others, ends at the newest
+revision, and `/health/ready` still says `"schema": "ok"`. The `backend-lint`
+job compares every release tag, candidates included:
+
+```bash
+python3 scripts/release_schema_heads.py --order   # exit 1 when an upgrade would skip one
 ```
 
 #### Safe DDL on large tables, and migration timeouts (#1253)

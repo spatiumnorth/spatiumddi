@@ -54,6 +54,7 @@ from app.core.permissions import user_has_permission
 from app.db import exists_including_deleted
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
+from app.drivers.dns._cloud_base import CloudDNSTTLNotSetError
 from app.drivers.dns.base import (
     RecordChange,
     RecordChangeRefused,
@@ -1165,9 +1166,17 @@ async def _dispatch_claimed(
                 for job in jobs:
                     op_name = None
                     try:
+                        ttl_refused: CloudDNSTTLNotSetError | None = None
                         for change in job.changes:
                             op_name = change.op
-                            await driver.apply_record_change(server, change)
+                            try:
+                                await driver.apply_record_change(server, change)
+                            except CloudDNSTTLNotSetError as exc:
+                                # The value was written: the rest of the job
+                                # still goes, so the error stays true (#7300).
+                                ttl_refused = exc
+                        if ttl_refused is not None:
+                            raise ttl_refused
                         _record(job, None)
                     except Exception as exc:  # noqa: BLE001 — per-op wire error
                         logger.warning(
@@ -1538,6 +1547,11 @@ async def _retract_zone_removed_mid_dispatch(
                 if r.zone_name == name and (c := _change_from_op_row(r)) is not None
             ]
             zone = DNSZone(id=uuid.uuid4(), group_id=claimed_group_id, name=name)
+            if server.driver == "windows_dns":
+                # #7388 — the deleted row's kind is not known here, and a late
+                # record write cannot make a zone on Windows: only an empty
+                # one may still go.
+                zone.zone_type = "forward"
             if isinstance(driver, CloudDNSDriverBase):
                 changed = await driver.apply_zone_change(
                     server, zone, "delete", managed_records=managed
@@ -1549,7 +1563,8 @@ async def _retract_zone_removed_mid_dispatch(
                 server=str(server.id),
                 driver=server.driver,
                 zone=name,
-                changed=changed is not False,
+                # Text means that the zone was left there (``ZoneLeft``).
+                changed=changed is not False and not isinstance(changed, str),
             )
     except Exception as exc:  # noqa: BLE001 — the dispatch itself already finished
         logger.warning(

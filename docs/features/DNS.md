@@ -83,6 +83,8 @@ Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](
 
 The modal renders a per-driver **in-modal setup guide** for the required credential fields and a **Test** button that does a cheap auth + list-zones probe before save. No cloud driver advertises *online* DNSSEC sign/unsign — cloud DNSSEC is a provider-level zone toggle, not the per-record online signing SpatiumDDI's `dnssec_sign`/`unsign` ops model, so those operations stay gated to BIND9 / PowerDNS (#29 follow-up). Full per-driver internals (credential shapes, capability matrix, per-provider wrinkles) are in [DNS_DRIVERS.md §4A](../drivers/DNS_DRIVERS.md).
 
+**TXT values** are typed as on any other server: without quotation marks for one string (SPF, DMARC, a DKIM key of any length), or as several quoted strings where the record needs them. SpatiumDDI quotes, escapes and cuts them as each provider expects ([DNS_DRIVERS.md §4A.4](../drivers/DNS_DRIVERS.md)).
+
 **Bringing existing zones in.** A cloud account that already hosts zones imports through the DNS importer's cloud source (preview → commit; see [MIGRATION.md](MIGRATION.md)). After that, ongoing drift is reconciled the same way as any other server — the **sync-from-server** path pulls the provider's live zone/record state via the driver's `pull_zones_from_server` / `pull_zone_records` reads.
 
 A **token-only tier** (DigitalOcean / Hetzner / Linode / Vultr, issue #327) ships alongside the four headline providers as agentless first-class drivers with the same import-existing-zones flow.
@@ -246,6 +248,13 @@ read the view one:
 
 The commit also requires the zone name typed back, the way the IPAM block move
 requires a typed CIDR.
+
+**BIND9 targets and host names (#7387).** BIND9 does not load a primary zone
+in which an A, AAAA or MX record has a name that is not a host name, such as
+`print_server`, or an MX, NS or SRV record points at one (`check-names`).
+Windows DNS and the hosted providers take such names. The move preview and
+commit refuse, naming the records, and so does putting a first BIND9 server
+into a group that holds them. Rename or delete them first.
 
 What the move does besides reassigning the row:
 
@@ -3201,7 +3210,10 @@ so control-plane record ops keep flowing.
 
 - `DNSZone.dynamic_update_enabled` (bool, default false) — the master
   gate. Off ⇒ only the internal loopback writer is authorized (today's
-  behaviour).
+  behaviour). That is BIND9 and PowerDNS: a Windows DNS zone keeps its own
+  setting, which the domain's computers use, until it is told to refuse every
+  update (`windows_updates: "refuse_all"`, the dialog's box unticked). The
+  dialog shows the server's setting (§19.2, #7389).
 - `dns_zone_update_acl` — one row per authorized writer, ordered by `seq`
   (first-match). Each row identifies a writer by *either* `tsig_key_id`
   (FK → `dns_tsig_key`) *or* `ip_cidr`; a `CHECK (num_nonnulls(...) = 1)`
@@ -3240,7 +3252,8 @@ entry is UDP-spoofable → recommend TSIG).
   `dynamic_update_enabled` + resolved `tsig_key_name`s + standing warnings +
   an opaque `version` (hash of the stored flag and ordered entries).
 - `PUT /dns/groups/{gid}/zones/{zid}/update-acl` — full ordered replace
-  (optionally flips `dynamic_update_enabled` in the same call). Superadmin;
+  (optionally flips `dynamic_update_enabled` in the same call, and for Windows
+  DNS takes `windows_updates`: `allow` or `refuse_all`). Superadmin;
   every mutation is audited; validation runs the driver capability gate.
   Send the `version` you read as `expected_version`: if the stored ACL has
   changed since, the call answers 409 (`ACL_VERSION_CONFLICT`) and changes
