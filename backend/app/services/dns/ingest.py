@@ -835,6 +835,11 @@ async def _transition_reconcile(
             continue  # shadowed mirrors are dropped below
         if ops.explains(k):
             carried.add(k)  # still "held" until the next report decides
+            ident = _identity(row, zone)
+            if held.reported is None or ident in held.reported:
+                # In this engine's list too, or the next report reads as "never
+                # here" and the server is sent what a client deleted on it.
+                held.state[held.state["driver"]].append([*ident, "x"])
             result.deferred += 1
             continue
         if held.first:

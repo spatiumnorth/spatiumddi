@@ -61,9 +61,7 @@ async def _create(
     return r.json()
 
 
-async def _delete(
-    client: AsyncClient, db: AsyncSession, zone: DNSZone, rec: dict
-) -> None:
+async def _delete(client: AsyncClient, db: AsyncSession, zone: DNSZone, rec: dict) -> None:
     r = await client.delete(f"{_url(zone)}/{rec['id']}", headers=await _token(db))
     assert r.status_code == 204, r.text
 
@@ -77,9 +75,7 @@ async def _live(db: AsyncSession, zone: DNSZone) -> list[tuple[str, str]]:
     return sorted((n, v) for n, v in rows)
 
 
-async def _deletes(
-    db: AsyncSession, zone: DNSZone, server: DNSServer
-) -> list[DNSRecordOp]:
+async def _deletes(db: AsyncSession, zone: DNSZone, server: DNSServer) -> list[DNSRecordOp]:
     return [
         o
         for o in await _ops(db, zone)
@@ -180,9 +176,7 @@ async def test_server_of_a_group_off_does_not_spread_the_deleted_record(
     assert await _deletes(db_session, zone, ns1) == []
 
 
-async def test_engine_switch_both_ways(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
+async def test_engine_switch_both_ways(client: AsyncClient, db_session: AsyncSession) -> None:
     zone, (ns1,) = await _group(db_session, "powerdns")
     rec = await _create(client, db_session, zone)
     await _apply_all(db_session, zone)
@@ -253,9 +247,7 @@ async def test_learned_record_deleted_after_its_first_report(
         assert (await _post(client, ns1, [WWW]))["added"] == 1
         await _set_enabled(db_session, ns1, False)
         row = (
-            await db_session.execute(
-                select(DNSRecord).where(DNSRecord.zone_id == zone.id)
-            )
+            await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
         ).scalar_one()
         await _delete(client, db_session, zone, {"id": row.id})
         await _set_enabled(db_session, ns1, True)
@@ -393,9 +385,7 @@ async def test_first_report_after_an_upgrade_deletes_nothing(
     assert await _deletes(db_session, zone, ns1) == []
 
 
-async def test_restored_record_is_left_alone(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
+async def test_restored_record_is_left_alone(client: AsyncClient, db_session: AsyncSession) -> None:
     zone, (ns1,) = await _group(db_session, "bind9")
     rec = await _held_then_disabled_and_deleted(client, db_session, zone, ns1)
     await _post(client, ns1, [WWW])
@@ -467,9 +457,9 @@ async def test_the_first_report_after_a_switch_takes_nothing_away(
         assert (await _post(client, ns1, [WWW]))["removed"] == 0, names
         # From here on it holds the record, and a client can delete it.
         assert (await _post(client, ns1, []))["removed"] == 1, names
-        assert len(
-            [d for s in servers[1:] for d in await _deletes(db_session, zone, s)]
-        ) == (names - 1)
+        assert len([d for s in servers[1:] for d in await _deletes(db_session, zone, s)]) == (
+            names - 1
+        )
 
 
 async def test_an_engine_that_comes_back_from_its_cache_with_a_deleted_record(
@@ -522,9 +512,7 @@ async def test_a_clients_txt_deleted_under_an_engine_that_spells_it_differently(
     for _ in range(2):
         r = await _post(client, ns1, [TXT_BARE])
         assert (r["added"], r["removed"]) == (0, 0)
-    (row,) = (
-        await db_session.scalars(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
-    ).all()
+    (row,) = (await db_session.scalars(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).all()
     await _delete(client, db_session, zone, {"id": str(row.id)})
     await _apply_all(db_session, zone)
     await _post(client, ns1, [])
@@ -610,9 +598,7 @@ async def test_a_delete_already_shipped_at_off_and_on_counts_as_landed(
     await _apply_all(db_session, zone)
     await _post(client, ns1, [WWW])
     await _delete(client, db_session, zone, rec)
-    await _hand_over_then_off_and_on(
-        client, db_session, zone, ns1, **{"last_seen_at": -20, by: 1}
-    )
+    await _hand_over_then_off_and_on(client, db_session, zone, ns1, **{"last_seen_at": -20, by: 1})
     assert (await _post(client, ns1, [WWW]))["corrections"] == 0
     await _age_ops(db_session, zone)
     r = await _post(client, ns1, [WWW])
@@ -747,9 +733,7 @@ async def test_a_record_deleted_after_a_switched_server_was_sent_it_stays_delete
     for _ in range(2):
         await _post(client, ns1, [])
         await _age_ops(db_session, zone)
-    (row,) = (
-        await db_session.scalars(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
-    ).all()
+    (row,) = (await db_session.scalars(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).all()
     await _delete(client, db_session, zone, {"id": str(row.id)})
     await _apply_all(db_session, zone)
     await _age_ops(db_session, zone)
@@ -767,3 +751,36 @@ async def test_a_record_deleted_after_a_switched_server_was_sent_it_stays_delete
         (ns1.id, "update"),
     }
     assert sent
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_a_client_deletes_at_the_second_server_what_it_was_just_sent(
+    known: bool, client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The first report without it is put off, as our own change is that young.
+    The next one is still a delete by the client."""
+    zone, (ns1, ns2) = await _group(db_session, "bind9", "bind9")
+    await _post(client, ns2, [])
+    await _post(client, ns1, [WWW])
+    await _apply_all(db_session, zone)
+    await _post(client, ns2, [WWW])
+    if not known:  # a snapshot from before the column
+        await db_session.execute(
+            update(DNSIngestSnapshot)
+            .where(DNSIngestSnapshot.server_id == ns2.id)
+            .values(managed_held=None)
+        )
+        await db_session.commit()
+    r = await _post(client, ns2, [])
+    assert (r["removed"], r["corrections"]) == (0, 0)
+    # Our change is out of the time that explains it.
+    await db_session.execute(
+        update(DNSRecordOp)
+        .where(DNSRecordOp.zone_id == zone.id)
+        .values(applied_at=DNSRecordOp.applied_at - timedelta(minutes=10))
+    )
+    await db_session.commit()
+    r = await _post(client, ns2, [])
+    assert (r["removed"], r["peer_ops"], r["corrections"]) == (1, 1, 0)
+    assert await _live(db_session, zone) == []
+    assert len(await _deletes(db_session, zone, ns1)) == 1
