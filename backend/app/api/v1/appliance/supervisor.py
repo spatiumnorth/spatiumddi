@@ -6225,6 +6225,12 @@ async def update_appliance_roles(
     # assignment, an omitted field leaves it alone. The downstream
     # role_assignment builder already handles a group-less role (no
     # AGENT_GROUP shipped), so clearing is a supported state.
+    if body.dns_group_id is None:
+        # #7429 / #7454 — a save that names no group, or clears it, can return
+        # to the previous engine too; one that names a group does so in the move.
+        from app.services.appliance.dns_group_move import restore_running_engine
+
+        await restore_running_engine(db, row, current_user)
     if "dns_group_id" in body.model_fields_set:
         if body.dns_group_id is None:
             row.assigned_dns_group_id = None

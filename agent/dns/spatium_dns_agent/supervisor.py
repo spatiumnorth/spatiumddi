@@ -110,6 +110,11 @@ def _select_driver(cfg: AgentConfig) -> DriverBase:
 #: charts' 60 s grace period even after the preStop sleep.
 QUIESCE_SECONDS = 20.0
 
+#: #7429 — how long, at most, the exit waits for the goodbye to the control
+#: plane, counted from the stop request (so an apply waited for above uses it
+#: up). Only a control plane that does not answer costs any of it.
+GOODBYE_WAIT_SECONDS = 2.0
+
 
 def _idle_wait(stopping: StopSignal, seconds: float) -> bool:
     """The main loop's tick: sleeps ``seconds``, or returns at once when a stop
@@ -385,6 +390,11 @@ def run(cfg: AgentConfig) -> int:
 
     log.info("dns_agent_signal_received")
     heartbeat.stop()
+    # #7429 — beside the stop below, on its own thread. The DNS daemon is not
+    # signalled here (#5596), and answers until the container ends.
+    goodbye = threading.Thread(target=heartbeat.goodbye, name="goodbye", daemon=True)
+    goodbye_until = time.monotonic() + GOODBYE_WAIT_SECONDS
+    goodbye.start()
     syncer.stop()
     if metrics is not None:
         metrics.stop()
@@ -413,6 +423,7 @@ def run(cfg: AgentConfig) -> int:
     # the directory swap or the fallback cache write (#882, non-negotiable #5)
     # is never cut in half. A long-poll in flight is not waited for.
     syncer.wait_quiescent(threads[0], QUIESCE_SECONDS)
+    goodbye.join(timeout=max(0.0, goodbye_until - time.monotonic()))
     log.info("dns_agent_exiting")
     return 0
 

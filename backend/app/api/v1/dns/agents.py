@@ -83,10 +83,15 @@ from app.services.agents.ingest_receipt import (
 )
 from app.services.agents.instance_ownership import (
     end_duplicate_episode,
-    engine_switch_marker,
+    engine_switch_of,
+    forget_goodbye,
+    held_fingerprint,
     lock_agent_name,
     name_in_use_response,
+    note_goodbye,
     refuse_name_takeover,
+    refused_elsewhere,
+    said_goodbye,
 )
 from app.services.agents.memory_status import apply_reported_memory
 from app.services.agents.metric_samples import add_counters
@@ -703,16 +708,21 @@ async def agent_register(
         )
         server = res.scalar_one_or_none()
         # #7220 — found by name. An appliance's engine switch comes this way
-        # too (#1856, a new state directory), and is let in at once (#7313):
-        # the appliance runs this engine now and the row is another one's, or
-        # the Fleet save marked the row for it.
-        engine_switch = server is not None and (
-            server.agent_fingerprint == engine_switch_marker(body.driver)
-            or (
-                appliance is not None
-                and server.driver != body.driver
-                and server.appliance_id in (None, appliance.id)
+        # too (#1856, a new state directory). It is let in at once (#7313) once
+        # the old engine's agent has said it is stopping (#7429): the appliance
+        # runs this engine now, and the row is another one's or was marked for
+        # it by the Fleet save. Without that goodbye (an older agent, or the
+        # call was lost) it waits like any other identity.
+        engine_switch = (
+            server is not None
+            and appliance is not None
+            and server.appliance_id in (None, appliance.id)
+            and (
+                server.driver != body.driver
+                or (engine_switch_of(server) or ("",))[0] == body.driver
             )
+            and said_goodbye(server)
+            and not refused_elsewhere(server, client_ip)
         )
         if (
             server is not None
@@ -792,13 +802,13 @@ async def agent_register(
         # don't want to lock the operator out of their own install.
         if (
             require_approval
-            and server.agent_fingerprint
-            and server.agent_fingerprint != body.fingerprint
+            and held_fingerprint(server)
+            and held_fingerprint(server) != body.fingerprint
         ):
             server.pending_approval = True
             pending_approval = True
             logger.warning("dns_agent_fingerprint_mismatch", server_id=str(server.id))
-        elif server.agent_fingerprint != body.fingerprint:
+        elif held_fingerprint(server) != body.fingerprint:
             end_duplicate_episode(server)  # #7313
         server.agent_fingerprint = body.fingerprint
         server.driver = body.driver
@@ -1531,6 +1541,10 @@ async def agent_heartbeat(
         )
     ):
         displaced = True
+    # An agent that names no process (an older image, after a rollback) is
+    # alive again; the others withdraw a goodbye by taking over (#7429).
+    if instance is None:
+        forget_goodbye(server)
     # #1929 — the ops this heartbeat writes are locked before the server row
     # (``row_locks``): its first write to the server row is flushed by the
     # next statement, so the lock has to come before any of them.
@@ -1689,7 +1703,7 @@ async def agent_heartbeat(
         rotated_token, rotated_exp = mint_agent_token(
             server_id=str(server.id),
             agent_id=str(server.agent_id),
-            fingerprint=server.agent_fingerprint or "",
+            fingerprint=held_fingerprint(server) or "",
         )
         server.agent_jwt_hash = hash_token(rotated_token)
 
@@ -1712,6 +1726,22 @@ async def agent_heartbeat(
     # switches the group and moves the serials.
     await _switch_soa_timers(db, group_id)
     return response
+
+
+@router.post("/goodbye", status_code=status.HTTP_204_NO_CONTENT)
+async def agent_goodbye(
+    db: DB,
+    authorization: str | None = Header(default=None),
+    agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+) -> None:
+    """The agent was told to stop (#7429). Noted on the server's row, where it
+    lets the new engine of an open Fleet engine switch register at once; with
+    no switch open it changes nothing."""
+    server, _payload = auth
+    token = (authorization or "").split(None, 1)[-1].strip()
+    if await note_goodbye(db, server, _agent_instance(agent_instance), hash_token(token)):
+        logger.info("dns_agent_goodbye", server_id=str(server.id), server=server.name)
 
 
 @router.get("/record-ops")
