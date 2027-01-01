@@ -16056,6 +16056,15 @@ export function BlockTreeRow({
 
 // ─── Block Detail View (right panel when block is selected) ──────────────────
 
+/** The API cuts the block and subnet lists to the rows the caller may read and
+ *  does not say so (#6495). Without `read` on both types, a short or empty list
+ *  is not the whole of a block or space. */
+function listsNarrowed(perms: ReturnType<typeof usePermissions>): boolean {
+  return !perms.can("read", "ip_block") || !perms.can("read", "subnet");
+}
+
+const NARROWED_NOTE = "Only the blocks and subnets you may read are listed.";
+
 export function BlockDetailView({
   block: initialBlock,
   spaceName,
@@ -16943,6 +16952,8 @@ export function BlockDetailView({
                     />
                   ) : hasBlockFilter || hasTagFilter || hasRoleFilter ? (
                     "No results match the active filters."
+                  ) : listsNarrowed(perms) ? (
+                    NARROWED_NOTE
                   ) : (
                     "This block has no child blocks or subnets yet."
                   )}
@@ -16961,6 +16972,11 @@ export function BlockDetailView({
                     error={readError}
                     what="all of this block's contents"
                   />
+                </p>
+              )}
+              {readError == null && listsNarrowed(perms) && (
+                <p className="px-4 py-2 text-xs text-muted-foreground">
+                  {NARROWED_NOTE}
                 </p>
               )}
               <table className="w-full min-w-[720px] text-sm">
@@ -18070,12 +18086,21 @@ export function SpaceTableView({
                       : "this space's subnets"
                 }
               />
+            ) : listsNarrowed(perms) ? (
+              NARROWED_NOTE
             ) : (
               "No blocks or subnets in this space yet."
             )}
           </p>
         ) : (
           <div className="overflow-x-auto">
+            {blocksError == null &&
+              subnetsError == null &&
+              listsNarrowed(perms) && (
+                <p className="px-6 py-2 text-xs text-muted-foreground">
+                  {NARROWED_NOTE}
+                </p>
+              )}
             {/* One of the two reads answered and the other was refused: the
                 rows shown are not the whole space (#3337). */}
             {(blocksError != null || subnetsError != null) && (
@@ -19240,7 +19265,7 @@ export function SpaceSection({
               blocksError == null &&
               subnetsError == null && (
                 <p className="py-1 pl-2 text-xs text-muted-foreground">
-                  No blocks yet.
+                  {listsNarrowed(perms) ? NARROWED_NOTE : "No blocks yet."}
                 </p>
               )}
           </div>
