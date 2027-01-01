@@ -583,7 +583,7 @@
     },
     "bind": {
       "network_facing": true,
-      "version": "9.20.29-r0",
+      "version": "9.20.30-r0",
       "pinned_in": [
         { "path": "agent/dns/images/bind9/Dockerfile", "match": "'bind>={version}' 'bind-tools>={version}'", "count": 1 },
         { "path": "agent/dns/images/powerdns/Dockerfile", "match": "'bind-tools>={version}'", "count": 1 },
@@ -594,7 +594,7 @@
     },
     "pdns": {
       "network_facing": true,
-      "version": "5.0.7-r0",
+      "version": "5.0.10-r0",
       "pinned_in": [
         { "path": "agent/dns/images/powerdns/Dockerfile", "match": "'pdns>={version}'", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "[PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= {version}` (Alpine)", "count": 1 }
@@ -603,7 +603,7 @@
       "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
     },
     "dnsdist": {
-      "version": "2.0.8-r0",
+      "version": "2.0.12-r0",
       "pinned_in": [
         { "path": "agent/dns/images/dnsdist/Dockerfile", "match": "'dnsdist>={version}'", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "[PowerDNS dnsdist](https://dnsdist.org/) | `>= {version}` (Alpine)", "count": 1 }

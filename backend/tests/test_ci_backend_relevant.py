@@ -111,6 +111,11 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
         "docs/.well-known/security.txt",
         "docs/_config.yml",
     ),
+    "test_check_engine_advisories.py": (
+        "scripts/check_engine_advisories.py",
+        "versions.json",
+        ".github/images.json",
+    ),
     "test_lint_workflow_shell.py": "scripts/lint_workflow_shell.py",
     "test_lint_image_upgrades.py": "scripts/lint_image_upgrades.py",
     "test_release_version_script.py": "scripts/release_version.py",
