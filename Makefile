@@ -1,4 +1,4 @@
-.PHONY: charts-lint perf-test versions-check versions-upstream nginx-fixed-check docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
+.PHONY: charts-lint perf-test versions-check versions-upstream nginx-fixed-check engine-advisories docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
         openapi \
         lint-untyped-routes \
         lint-untyped-routes-baseline \
@@ -86,6 +86,7 @@ help:
 	@echo "  make docs-drift         Weekly docs-vs-code drift check (not part of make ci)"
 	@echo "  make versions-upstream  Current-vs-latest table for every pinned component"
 	@echo "  make nginx-fixed-check  Is the pinned nginx in a range nginx.org lists as affected? (needs network)"
+	@echo "  make engine-advisories  Has a DNS / DHCP engine in the latest release, or its pin, a known fixed problem? (needs network)"
 	@echo "  make workflow-shell-check  Refuse \$$? captured after a bare command under set -e"
 	@echo "  make action-pins-check     Refuse a third-party action referenced by tag, not commit"
 	@echo "  make image-upgrade-check   Refuse a shipped image that never upgrades its packages"
@@ -486,6 +487,13 @@ versions-upstream:
 # runs it.
 nginx-fixed-check:
 	@python3 scripts/check_nginx_fixed_versions.py
+
+# BIND, PowerDNS, dnsdist and Kea against their security advisories (#1811):
+# the pins in versions.json and the published images of the latest release.
+# Exit 1 = something needs updating, 3 = a source could not be read.
+# Network-bound, so NOT part of `make ci`; engine-advisories.yml runs it daily.
+engine-advisories:
+	@python3 scripts/check_engine_advisories.py --tag latest
 
 # Docs drift (#3414). Do the docs diagrams and pages still match the code:
 # version labels vs versions.json, shipped workloads vs architecture.svg,

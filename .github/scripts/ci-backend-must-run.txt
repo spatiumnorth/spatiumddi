@@ -89,6 +89,11 @@ scripts/lint_migrations.py
 # reformatted, skip share, upstream diff -- over fixtures, with no network.
 scripts/check_blocklist_catalog.py
 
+# The daily engine advisory check (#1811), tested by
+# `backend/tests/test_check_engine_advisories.py`.
+scripts/check_engine_advisories.py
+.github/images.json
+
 # test_lint_workflow_shell.py (#1036) loads the workflow shell-status guard
 # and pins it against the real pre-fix trivy-scheduled.yml body, plus the
 # false-positive case that made the first draft unusable (a `set -e` inside a

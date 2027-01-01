@@ -1,0 +1,122 @@
+name: Engine advisories
+
+# Is a DNS or DHCP engine that people run from us in need of a security update?
+#
+# The weekly scan (trivy-scheduled.yml) builds the images afresh, so it answers
+# for the next release, not for the one that is out: an image published before a
+# fix keeps the old package until we publish again. This looks every day at the
+# images of the latest release and at the pins in versions.json, and keeps one
+# tracking issue. See scripts/check_engine_advisories.py for the sources.
+#
+# A run that could not check something and found nothing FAILS and leaves the
+# issue as it is: "could not tell" must never read as "clean" (#1030).
+
+on:
+  schedule:
+    - cron: "37 11 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: engine-advisories
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Engines in the latest release
+    if: github.repository_owner == 'spatiumnorth'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/install-trivy
+
+      - name: Scan the images of the latest release
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy"
+          for image in $(jq -r '.[].image' .github/images.json); do
+            # No report, or one that does not parse, is counted as "could not
+            # be checked" by the next step.
+            trivy image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+              --format json --output "$RUNNER_TEMP/trivy/$image.json" \
+              "ghcr.io/spatiumnorth/$image:latest" \
+              || { echo "::warning::could not scan $image"; echo '{}' > "$RUNNER_TEMP/trivy/$image.json"; }
+          done
+
+      - name: Compare the engines with their projects' advisories
+        id: check
+        run: |
+          set -uo pipefail
+          # The ``if`` form, not ``cmd; rc=$?``: Actions runs this under
+          # ``bash -e`` (#1036).
+          if python3 scripts/check_engine_advisories.py --tag latest \
+               --trivy "$RUNNER_TEMP"/trivy/*.json > "$RUNNER_TEMP/advisories.md"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          cat "$RUNNER_TEMP/advisories.md"
+          { echo "## Engine advisories"; echo; cat "$RUNNER_TEMP/advisories.md"; } >> "$GITHUB_STEP_SUMMARY"
+          case "$rc" in
+            0) echo "status=clean" >> "$GITHUB_OUTPUT" ;;
+            1) grep -q '^RESULT affected=' "$RUNNER_TEMP/advisories.md" \
+                 || { echo "::error::the check itself failed"; exit 1; }
+               echo "status=affected" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::some sources could not be read, and nothing was found in the others"
+               exit 1 ;;
+          esac
+
+      - name: Open, update or close the tracking issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATUS: ${{ steps.check.outputs.status }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const marker = '<!-- engine-advisories -->';
+            const label = 'dependencies';
+            const open = (await github.rest.issues.listForRepo({
+              owner, repo, state: 'open', labels: label, per_page: 100,
+            })).data.filter(i => !i.pull_request).find(i => (i.body || '').includes(marker));
+
+            if (process.env.STATUS === 'affected') {
+              const report = fs.readFileSync(`${process.env.RUNNER_TEMP}/advisories.md`, 'utf8');
+              // The table alone, so a comment is made when it changes and not every day.
+              const table = report.split('\n').filter(l => l.startsWith('| ')).join('\n');
+              let body = `${marker}\n\nThe latest release, or a pin in \`versions.json\`, has ` +
+                `software with a known problem that is fixed upstream. A pin needs raising; a ` +
+                `published image needs a new release.\n\nLast run: ${run}\n\n${report}\n\n---\n` +
+                `Reproduce with \`make engine-advisories\`. This issue closes by itself when ` +
+                `nothing is left.`;
+              if (body.length > 60000) body = body.slice(0, 60000) + '\n\n_…truncated._';
+              if (!open) {
+                await github.rest.issues.create({
+                  owner, repo, labels: [label], assignees: ['mzac'], body,
+                  title: 'A shipped engine needs a security update',
+                });
+              } else {
+                const changed = !open.body.includes(table.slice(0, 50000));
+                await github.rest.issues.update({ owner, repo, issue_number: open.number, body });
+                if (changed) {
+                  await github.rest.issues.createComment({
+                    owner, repo, issue_number: open.number, body: `The list has changed: ${run}`,
+                  });
+                }
+              }
+            } else if (process.env.STATUS === 'clean' && open) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: open.number, body: `Nothing is left: ${run}. Closing.`,
+              });
+              await github.rest.issues.update({
+                owner, repo, issue_number: open.number, state: 'closed',
+              });
+            }
