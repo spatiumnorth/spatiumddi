@@ -14137,7 +14137,7 @@ notes on GitHub carry the full upgrade checklist.
   differs still updates.
 
 - **Bulk delete requires the `delete` action, like deleting one row
-  does.** The router-level permission gates mapped every `POST` to
+  does (GHSA-grmf-8q92-6gf6).** The router-level permission gates mapped every `POST` to
   `write`, so a role holding `write` but not `delete` was refused
   `DELETE /x/{id}` yet could remove up to 500 rows through
   `POST /x/bulk-delete` (ASNs, VRFs, overlays, multicast groups,

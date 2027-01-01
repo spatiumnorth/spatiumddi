@@ -18,6 +18,7 @@
   <a href="docs/PRIVACY.md"><img src="https://img.shields.io/badge/telemetry-none-2ea44f" alt="Telemetry: none"/></a>
   <a href="https://catalog.redhat.com/en/software/container-stacks/detail/6af49e43879a2dda6c257559"><img src="https://img.shields.io/badge/Red%20Hat%20OpenShift-Partner%20Validated-EE0000?logo=redhatopenshift&logoColor=white" alt="Red Hat OpenShift: Partner Validated"/></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/spatiumnorth/spatiumddi"><img src="https://api.scorecard.dev/projects/github.com/spatiumnorth/spatiumddi/badge" alt="OpenSSF Scorecard"/></a>
+  <a href="https://www.bestpractices.dev/projects/19149"><img src="https://www.bestpractices.dev/projects/19149/badge" alt="OpenSSF Best Practices: passing"/></a>
   <a href="https://artifacthub.io/packages/search?repo=spatiumddi"><img src="https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi" alt="Artifact Hub"/></a>
   <a href="https://discord.com/invite/ANJAnvg2Dd"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white" alt="Discord"/></a>
 </p>

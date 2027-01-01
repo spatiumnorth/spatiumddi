@@ -356,6 +356,10 @@ description: SpatiumDDI documentation — setup, architecture, feature specs, de
       <span class="idx-card-title">Source, Releases &amp; Issues</span>
       <span class="idx-card-desc">The project on GitHub</span>
     </a>
+    <a class="idx-card" href="{{ site.links.github }}/blob/main/CONTRIBUTING.md">
+      <span class="idx-card-title">Contributing</span>
+      <span class="idx-card-desc">How to report a bug, suggest a feature or send a change</span>
+    </a>
     <a class="idx-card" href="{{ site.links.discord }}">
       <span class="idx-card-title">Community</span>
       <span class="idx-card-desc">Questions and discussion on Discord</span>
