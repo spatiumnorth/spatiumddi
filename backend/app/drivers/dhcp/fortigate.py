@@ -704,7 +704,9 @@ class FortiGateDHCPDriver(AgentlessDHCPDriverBase):
             if resp.status_code != 404:
                 self._unwrap(resp)
 
-    async def _scope_enabled(self, server: Any, creds: dict[str, Any], subnet_cidr: str) -> bool:
+    async def _scope_state(
+        self, server: Any, creds: dict[str, Any], subnet_cidr: str
+    ) -> tuple[bool, bool]:
         net = ipaddress.ip_network(subnet_cidr, strict=False)
         async with self._client(server, creds) as client:
             names = {
@@ -713,12 +715,10 @@ class FortiGateDHCPDriver(AgentlessDHCPDriverBase):
                 if ipaddress.ip_network(iface["cidr"], strict=False) == net
             }
             if not names:
-                return False
+                return False, False
             body = self._unwrap(await client.get("/cmdb/system.dhcp/server"))
-        return any(
-            srv.get("interface") in names and srv.get("status") != "disable"
-            for srv in body.get("results") or []
-        )
+        ours = [s for s in body.get("results") or [] if s.get("interface") in names]
+        return bool(ours), any(s.get("status") != "disable" for s in ours)
 
     async def _get_leases(self, server: Any, creds: dict[str, Any]) -> list[dict[str, Any]]:
         async with self._client(server, creds) as client:

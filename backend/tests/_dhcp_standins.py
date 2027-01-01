@@ -29,6 +29,10 @@ class Windows:
         self.refuse_ips: set[str] = set()
         self.calls: list[tuple[str, str]] = []
         self.leases: list[dict[str, Any]] = []
+        #: ``(server, op, scope_id)`` that raise.
+        self.fail_scope: set[tuple[str, str, str]] = set()
+        #: ``{scope_id: relationship}`` as every holder reports it.
+        self.relationships: dict[str, dict[str, Any]] = {}
 
     def scopes(self, name: str) -> dict[str, dict[str, Any]]:
         return self.servers.setdefault(name, {})
@@ -50,6 +54,46 @@ class Windows:
     def _after(self, server: Any, op: str) -> None:
         if (server.name, op) in self.lost:
             raise RuntimeError(f"the answer of {op} was lost")
+
+    async def probe_scopes(self, server: Any, scope_ids: list[str]) -> dict[str, Any]:
+        self._op(server, "probe")
+        out = {}
+        for sid in scope_ids:
+            sc = self.scopes(server.name).get(sid)
+            out[sid] = {
+                "present": sc is not None,
+                "is_active": sc["active"] if sc else None,
+                "start_ip": sid if sc else None,
+                "end_ip": sid if sc else None,
+                "exclusions": [],
+            }
+        rels = [r for sid, r in self.relationships.items() if sid in self.scopes(server.name)]
+        return {"scopes": out, "failover": {"ok": True, "error": None, "relationships": rels}}
+
+    async def remove_scope(self, server: Any, scope_id: str) -> bool:
+        self._op(server, "remove_scope")
+        if (server.name, "remove_scope", scope_id) in self.fail_scope:
+            raise RuntimeError(f"remove_scope failed on {server.name}")
+        return self.scopes(server.name).pop(scope_id, None) is not None
+
+    async def add_failover_scopes(self, server: Any, *, name: str, scope_ids: list[str]) -> Any:
+        self._op(server, "add_failover_scopes")
+        for sid in scope_ids:
+            rel = next(r for r in self.relationships.values() if r["name"] == name)
+            self.relationships[sid] = {**rel, "scope_ids": [sid]}
+            for other, scopes in self.servers.items():
+                if other != server.name and other != SOURCE:
+                    scopes[sid] = copy.deepcopy(self.scopes(server.name)[sid])
+        return {"ok": True, "error": None, "relationships": []}
+
+    async def remove_failover_scopes(self, server: Any, *, name: str, scope_ids: list[str]) -> Any:
+        self._op(server, "remove_failover_scopes")
+        for sid in scope_ids:
+            self.relationships.pop(sid, None)
+            for other, scopes in self.servers.items():
+                if other != server.name:
+                    scopes.pop(sid, None)
+        return {"ok": True, "error": None, "relationships": []}
 
     # ── what the cutover asks of its source ──
     async def get_scopes(self, server: Any) -> list[dict[str, Any]]:
@@ -76,6 +120,8 @@ class Windows:
 
     async def apply_scope(self, server: Any, *, scope_id: str, **kw: Any) -> bool:
         self._op(server, "apply_scope")
+        if (server.name, "apply_scope", scope_id) in self.fail_scope:
+            raise RuntimeError(f"apply_scope failed on {server.name}")
         scopes = self.scopes(server.name)
         if scope_id not in scopes:
             if not kw.get("create_if_missing", True):
@@ -168,8 +214,21 @@ class Forti:
     def __init__(self, address: str = "10.20.0.1", mask: str = "255.255.255.0") -> None:
         self.interfaces = [{"name": "port2", "ip": [address, mask]}]
         self.dhcp: dict[int, dict[str, Any]] = {}
+        self._last = 0
+        #: ``(verb, interface)`` that fail.
+        self.fail_on: set[tuple[str, str]] = set()
         #: HTTP verbs that fail.
         self.fail: set[str] = set()
+
+    def add_interface(self, name: str, address: str) -> None:
+        self.interfaces.append({"name": name, "ip": [address, "255.255.255.0"]})
+
+    def on(self, interface: str) -> dict[str, Any] | None:
+        return next((s for s in self.dhcp.values() if s["interface"] == interface), None)
+
+    def _on(self, verb: str, interface: str) -> None:
+        if (verb, interface) in self.fail_on:
+            raise httpx.ConnectError(f"{verb} of {interface} failed on the FortiGate")
 
     def enabled(self) -> bool:
         return any(s.get("status") != "disable" for s in self.dhcp.values())
@@ -199,18 +258,27 @@ class Forti:
 
     async def post(self, path: str, json: Any = None) -> _Answer:
         self._op("post")
-        mkey = len(self.dhcp) + 1
+        self._on("post", str(json["interface"]))
+        self._last += 1
+        mkey = self._last
         self.dhcp[mkey] = {**copy.deepcopy(json), "id": mkey}
         return _Answer(mkey=mkey)
 
     async def put(self, path: str, json: Any = None) -> _Answer:
         self._op("put")
         mkey = int(path.rsplit("/", 1)[1])
+        self._on("put", self.dhcp[mkey]["interface"])
         self.dhcp[mkey] = {**copy.deepcopy(json), "id": mkey}
         return _Answer(mkey=mkey)
 
     async def delete(self, path: str, params: Any = None) -> _Answer:
         self._op("delete")
+        parts = path.split("/")
+        if parts[-2] == "server":
+            mkey = int(parts[-1])
+            if mkey in self.dhcp:
+                self._on("delete", self.dhcp[mkey]["interface"])
+                del self.dhcp[mkey]
         return _Answer()
 
 
@@ -222,8 +290,9 @@ def install(monkeypatch: Any, windows: Windows, forti: Forti) -> None:
         return windows if name == "windows_dhcp" else real_get_driver(name)
 
     monkeypatch.setattr(wt, "get_driver", _driver)
-    if importlib.util.find_spec("app.services.dhcp.server_write"):
-        monkeypatch.setattr("app.services.dhcp.server_write.get_driver", _driver)
+    for module in ("server_write", "scope_removal"):
+        if importlib.util.find_spec(f"app.services.dhcp.{module}"):
+            monkeypatch.setattr(f"app.services.dhcp.{module}.get_driver", _driver)
     monkeypatch.setattr(switch, "WindowsDHCPReadOnlyDriver", lambda: windows)
     monkeypatch.setattr(leases, "WindowsDHCPReadOnlyDriver", lambda: windows)
     monkeypatch.setattr(readiness, "get_dhcp_driver", lambda _d: windows)

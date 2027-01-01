@@ -296,6 +296,9 @@ class ScopeRewrite:
     #: Write the FortiGate-type members only: a Windows member already has
     #: what is being written (it is where an import read it).
     skip_windows: bool = False
+    #: Put a scope back on exactly these members, which held it until a delete
+    #: that was then refused (#7575). No placement is asked for.
+    restore_to: frozenset[Any] | None = None
 
 
 @dataclass
@@ -806,6 +809,7 @@ async def push_scope_upsert(
         adopt_existing=adopt_existing,
         exclude_pool_ids=exclude_pool_ids,
         keep_state=rewrite is not None and rewrite.keep_state,
+        only=rewrite.restore_to if rewrite is not None else None,
     )
 
     win_servers = await _windows_servers_for_group(db, scope.group_id)
@@ -823,14 +827,19 @@ async def push_scope_upsert(
     whole = _host_range(net)
     block = " ".join(whole)
     keep, outside = ([], []) if serves_none else _split_exclusions(pools, start, end)
-    plan = await _plan_scope_upsert(
-        scope,
-        net,
-        win_servers,
-        new_range=(start, end),
-        placement=placement,
-        widens=not serves_none,
-        drop_exclusions=[whole, *drop_exclusions],
+    only = rewrite.restore_to if rewrite is not None else None
+    plan = (
+        ScopePlan([(s, True) for s in win_servers if s.id in only])
+        if only is not None
+        else await _plan_scope_upsert(
+            scope,
+            net,
+            win_servers,
+            new_range=(start, end),
+            placement=placement,
+            widens=not serves_none,
+            drop_exclusions=[whole, *drop_exclusions],
+        )
     )
     create = {server.id: missing for server, missing in plan.targets}
     scope_id = str(net.network_address)
@@ -989,7 +998,9 @@ async def _join_relationship(
         ) from exc
 
 
-async def push_scope_delete(db: AsyncSession, scope: DHCPScope) -> None:
+async def push_scope_delete(
+    db: AsyncSession, scope: DHCPScope, *, check_only: bool = False
+) -> ScopeServing | None:
     """Remove the scope from the agentless members of its group that hold it.
 
     Fires on the soft-delete path too (via ``_push_agentless_scope_deletes``)
@@ -1006,12 +1017,16 @@ async def push_scope_delete(db: AsyncSession, scope: DHCPScope) -> None:
     partner is NOT a member of this group, the delete is refused (409): that
     step deletes a copy on a server SpatiumDDI does not manage, which is the
     operator's call to make on Windows, not a side effect of a delete here.
+
+    ``check_only`` refuses what the delete would refuse on a Windows member and
+    changes nothing anywhere (#7575); it returns how the members serve it.
     """
-    await push_cloud_scope_delete(db, scope)
+    if not check_only:
+        await push_cloud_scope_delete(db, scope)
 
     win_servers = await _windows_servers_for_group(db, scope.group_id)
     if not win_servers:
-        return
+        return None
     net = await _scope_cidr(db, scope)
     scope_id = str(net.network_address)
     serving, _probes = await _probe_serving(win_servers, net)
@@ -1031,6 +1046,8 @@ async def push_scope_delete(db: AsyncSession, scope: DHCPScope) -> None:
         )
         keep = by_id[keep_holder.member.server_id]
         if failover_management_blocker(keep) is None:
+            if check_only:
+                return serving
             driver = get_driver(keep.driver)
             try:
                 await driver.remove_failover_scopes(  # type: ignore[attr-defined]
@@ -1050,7 +1067,7 @@ async def push_scope_delete(db: AsyncSession, scope: DHCPScope) -> None:
                     f"'{rel.get('name')}', the partner's copy is gone and {keep.name} still "
                     f"serves it alone; retry the delete."
                 ) from exc
-            return
+            return serving
     if in_relationship:
         holder = sorted(in_relationship, key=lambda h: h.member.name)[0]
         rel = holder.relationship or {}
@@ -1078,6 +1095,8 @@ async def push_scope_delete(db: AsyncSession, scope: DHCPScope) -> None:
             f"survivors serving it alone.",
             status_code=409,
         )
+    if check_only:
+        return serving
     for holder in serving.holders:
         server = by_id[holder.member.server_id]
         driver = get_driver(server.driver)
@@ -1091,6 +1110,7 @@ async def push_scope_delete(db: AsyncSession, scope: DHCPScope) -> None:
                 error=str(exc),
             )
             raise WindowsPushError(str(exc)) from exc
+    return serving
 
 
 async def push_scope_restore(db: AsyncSession, scope: DHCPScope) -> None:

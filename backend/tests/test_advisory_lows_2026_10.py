@@ -580,7 +580,7 @@ async def test_a_failed_reservation_push_aborts_before_any_change(
     )
     row_id, _ = await _linked_row(db_session)
     # Patched only after setup: creating the linked row syncs its DNS too.
-    monkeypatch.setattr(ipam_router, "push_statics_bulk_delete", _refuse)
+    monkeypatch.setattr("app.services.dhcp.windows_writethrough.push_statics_bulk_delete", _refuse)
     monkeypatch.setattr(ipam_router, "_sync_dns_record", _record_dns)
 
     if path == "single":

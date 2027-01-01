@@ -15,6 +15,7 @@ and the FortiGate in sync.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 from typing import Any
 
@@ -180,6 +181,7 @@ async def push_cloud_scope_upsert(
     adopt_existing: bool = False,
     active: bool | None = None,
     keep_state: bool = False,
+    only: Collection[Any] | None = None,
 ) -> None:
     """Re-push the whole scope object to every cloud member of its group.
 
@@ -195,8 +197,11 @@ async def push_cloud_scope_upsert(
 
     ``active`` writes the object switched on or off whatever the scope says;
     ``keep_state`` leaves each member's as it is, and off where there is none.
+    ``only`` limits the write to the members with these ids.
     """
     servers = await cloud_servers_for_group(db, scope.group_id)
+    if only is not None:
+        servers = [s for s in servers if s.id in only]
     if not servers:
         return
     scope_def = await build_scope_def(

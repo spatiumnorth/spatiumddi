@@ -189,7 +189,11 @@ class AgentlessDHCPDriverBase(DHCPDriver):
         False when it has no DHCP object for the subnet, or a disabled one.
         Raises when the provider cannot be read.
         """
-        return await self._scope_enabled(server, self._load_credentials(server), subnet_cidr)
+        return (await self.scope_state(server, subnet_cidr))[1]
+
+    async def scope_state(self, server: Any, subnet_cidr: str) -> tuple[bool, bool]:
+        """``(has a DHCP object for the subnet, serves it)``, read live."""
+        return await self._scope_state(server, self._load_credentials(server), subnet_cidr)
 
     # ── Lease read (plugs into services.dhcp.pull_leases) ───────────────
     async def get_leases(self, server: Any) -> list[dict[str, Any]]:
@@ -239,7 +243,9 @@ class AgentlessDHCPDriverBase(DHCPDriver):
         """
 
     @abstractmethod
-    async def _scope_enabled(self, server: Any, creds: dict[str, Any], subnet_cidr: str) -> bool:
+    async def _scope_state(
+        self, server: Any, creds: dict[str, Any], subnet_cidr: str
+    ) -> tuple[bool, bool]:
         """Provider read behind :meth:`scope_is_enabled`."""
 
     @abstractmethod

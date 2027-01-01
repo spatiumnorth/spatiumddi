@@ -956,6 +956,19 @@ type added to `_collect_descendants` cannot silently skip it. Order is
 load-bearing: the push runs *before* `apply_soft_delete` stamps the batch, or the
 global filter would hide the subnet the push needs to resolve the scope's CIDR.
 
+**A delete that a server refuses half way is put back** (#7575). A Delete of a
+block, space or subnet, and of a single scope with more than one agentless
+server, first reads every scope on every Windows DHCP server and FortiGate and
+refuses, with nothing changed, one it can see will not go (a failover
+relationship it cannot take the scope out of, a server that does not answer).
+When a removal is refused later, what this Delete had already removed is written
+again from SpatiumDDI's rows, to the servers that held it, switched on or off as
+it was there. A scope that cannot be written again, or for which there is no
+time left (about 50 s after the start, and at least 15 s), is **stored switched
+off** and named in the answer: switch it on in Edit Scope once the server can
+take it. A write that timed out may still arrive on the server. A Delete of
+several addresses refused by a FortiGate sends the reservations again.
+
 **Restore pushes the inverse** — `push_scope_restore` re-creates the scope, its
 exclusions, and its reservations on every Windows member. It is
 best-effort by design (failures are logged, not raised): a `502` from an

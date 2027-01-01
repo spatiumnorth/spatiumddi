@@ -97,15 +97,13 @@ from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.pool_ranges import subnet_served_ranges
+from app.services.dhcp.scope_removal import delete_statics_or_put_back
 from app.services.dhcp.static_ipam import (
     audit_static_removed,
     settle_refused_reservation,
     sync_static_for_ipam_row,
 )
 from app.services.dhcp.sync_notes import address_state
-from app.services.dhcp.windows_writethrough import (
-    push_statics_bulk_delete,
-)
 from app.services.dns.alias_targets import (
     cname_alias_target,
     fqdn_key,
@@ -2164,7 +2162,7 @@ async def _remove_linked_statics(
     anything commits), then audit and delete the rows."""
     # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
     # its scope's delete already retracted it.
-    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
+    await delete_statics_or_put_back(db, [st for st in statics if st.deleted_at is None], user=user)
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
