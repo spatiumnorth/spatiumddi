@@ -50,12 +50,12 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
-import socket
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import structlog
 
+from .ha_peers import PeerCache, resolve_peer_urls
 from .ha_tls import credential_from_failover, tls_paths
 from .lease_files import lease_file_v6 as derive_lease_file_v6
 
@@ -1283,43 +1283,6 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _resolve_peer_url(url: str) -> str:
-    """Kea's HA hook parses peer URLs with Boost asio directly, so
-    ``url`` must resolve to a literal IP address — hostnames aren't
-    looked up by Kea itself. We resolve agent-side via the container's
-    resolver (Docker DNS on compose, k8s DNS on Kubernetes) so operator-
-    friendly hostnames like ``http://dhcp-kea-2:8000/`` keep working.
-
-    Already-IP hosts are passed through unchanged. Resolution failures
-    return the original URL so Kea surfaces a readable error instead of
-    us silently swallowing a misconfig.
-    """
-    if not url:
-        return url
-    try:
-        p = urlparse(url)
-        host = p.hostname
-        if not host:
-            return url
-        # Already a valid IPv4/IPv6 literal — nothing to do.
-        try:
-            ipaddress.ip_address(host)
-            return url
-        except ValueError:
-            pass
-        ip = socket.gethostbyname(host)
-        port_part = f":{p.port}" if p.port else ""
-        netloc = f"{ip}{port_part}"
-        resolved = urlunparse(
-            (p.scheme, netloc, p.path or "/", p.params, p.query, p.fragment)
-        )
-        _log.info("ha_peer_url_resolved", hostname=host, ip=ip, url=resolved)
-        return resolved
-    except (OSError, ValueError) as exc:
-        _log.warning("ha_peer_url_resolve_failed", url=url, error=str(exc))
-        return url
-
-
 # Where ``sync`` writes the HA peer credential (``<state_dir>/ha-tls``) when
 # the caller does not say otherwise.
 DEFAULT_HA_TLS_DIR = "/var/lib/spatium-dhcp-agent/ha-tls"
@@ -1346,7 +1309,11 @@ def _https(url: str) -> str:
     return urlunparse(("https", netloc, p.path or "/", p.params, p.query, p.fragment))
 
 
-def _ha_hook(failover: dict[str, Any], ha_tls_dir: str = DEFAULT_HA_TLS_DIR) -> dict[str, Any]:
+def _ha_hook(
+    failover: dict[str, Any],
+    ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
+    peer_cache: PeerCache | None = None,
+) -> dict[str, Any]:
     """Render the ``libdhcp_ha.so`` hook entry from a failover payload.
 
     Shape mirrors Kea's HA hook reference (ARM §14.3): the hook takes
@@ -1366,9 +1333,13 @@ def _ha_hook(failover: dict[str, Any], ha_tls_dir: str = DEFAULT_HA_TLS_DIR) -> 
     listener (``CmdResponseCreator::http_auth_config_`` is left unset).
     """
     use_tls = credential_from_failover(failover) is not None
+    # #7209 — Kea takes addresses only; see ``ha_peers``.
+    resolved = resolve_peer_urls(failover, peer_cache or PeerCache())
+    for host, address in resolved.unresolved.items():
+        _log.warning("ha_peer_unresolved", hostname=host, using=address)
     peers = []
     for p in failover["peers"]:
-        url = _resolve_peer_url(p["url"])
+        url = resolved.urls[str(p["name"])]
         peers.append(
             {
                 "name": p["name"],
@@ -1920,6 +1891,7 @@ def render(
     v6_unicast: list[tuple[str, str]] | None = None,
     ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
     extra_hooks: list[dict[str, str]] | None = None,
+    peer_cache: PeerCache | None = None,
 ) -> dict[str, Any]:
     """Render a ConfigBundle into a Kea config document.
 
@@ -2041,7 +2013,7 @@ def render(
     dhcp4["hooks-libraries"].extend(extra_hooks or [])
     failover = bundle.get("failover")
     if isinstance(failover, dict) and failover.get("peers"):
-        dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir))
+        dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir, peer_cache))
 
     opts = _options_from_mapping(bundle.get("global_options"))
     if opts:

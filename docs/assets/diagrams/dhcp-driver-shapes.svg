@@ -36,7 +36,7 @@
     <rect x="54" y="252" width="236" height="100" rx="8" fill="#fff7ed" stroke="#fed7aa" stroke-width="1.5"/>
     <text x="68" y="276" font-size="13" font-weight="600" fill="#9a3412">Agent (in the Kea container)</text>
     <text x="68" y="298" font-size="11" fill="#9a3412">fetch bundle → render_kea</text>
-    <text x="68" y="316" font-size="11" fill="#9a3412">kea-dhcp4 -t (check only)</text>
+    <text x="68" y="316" font-size="11" fill="#9a3412">kea-dhcp4 -T (check only)</text>
     <text x="68" y="334" font-size="11" fill="#9a3412">config-reload (control socket)</text>
   </g>
 

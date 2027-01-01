@@ -1481,6 +1481,28 @@ The left-side IPAM menu expands into a unified tree view. There are no separate 
 
 Clicking a subnet opens its IP address list panel on the right. Unallocated ranges inside the subnet appear there as gap rows; for large subnets (larger than a /16) free ranges are hidden by default behind a "Hide free ranges" toggle.
 
+### Keyboard shortcuts
+
+`?` opens a help overlay listing every binding. It is rendered from one
+shared map (`frontend/src/lib/shortcuts.ts`) rather than a hand-written
+copy that goes stale: the global-search handler and its trigger keycap both
+read the same definition, so retuning a combo moves the handler, the keycap
+and the help together. Shortcuts stand down inside text inputs and do not
+stack over an open dialog.
+
+### Saved views
+
+A saved view is a per-user, named filter / sort / column preset: "every
+circuit with this provider whose term expires inside 90 days" becomes one
+click.
+
+- Set a **default** view per page, applied when the page opens.
+- Views are **personal only** and never shared across users.
+- Wired into the Services, Circuits, Sites and Certificates list pages
+  today; other pages opt in with two props.
+- REST: `/api/v1/saved-views` (module `ui.saved_views`, see
+  [API.md](../API.md#5-feature-module-gating)).
+
 ### Subnet Column Customization
 
 The subnet list table supports:
@@ -1955,6 +1977,17 @@ addresses. You can set them in:
   template is picked);
 - **import** (CSV / JSON / XLSX) and the REST API / MCP.
 
+**Platform-wide.** The same `tags JSONB` column exists across IPAM (spaces,
+blocks, subnets, addresses), network modeling (ASNs, VRFs, circuits,
+services, overlays, customers, sites, providers), DNS (zones, records) and
+DHCP (scopes, static assignments; pools carry no tags). Every list view shows tag chips,
+and the pills on the IP detail modal navigate to a filtered IPAM view. Most
+REST list endpoints accept a `?tag=` filter (see
+[API.md](../API.md#63-filtering-by-tag)); the customers, sites and providers
+lists do not, and ignore it. `GET /api/v1/tags/keys` and
+`/tags/values` feed the tag-picker typeahead from the tables the filter covers,
+so they never offer a customer's, site's or provider's tags.
+
 The update endpoints replace the whole `tags` object, so a dialog sends `tags`
 only when you changed it; an edit that leaves the field alone keeps the stored
 tags. Removing a row removes the key.
@@ -2086,6 +2119,11 @@ neither A / AAAA nor PTR.
 A lease whose client asks for a CNAME's name keeps the name the address is
 already published under.
 
+An additional zone that has no record of the address has nothing to keep, so it
+takes the **new** name at once, and Sync DNS offers it when it is missing, unless
+a CNAME holds the name in that zone too
+([#6230](https://github.com/spatiumnorth/spatiumddi/issues/6230)).
+
 The old name stays taken while DNS still has it: creating, Next available,
 renaming or bulk allocating another address at it answers the same name
 collision as before (`force` still goes past it).
@@ -2157,8 +2195,8 @@ Resize is a **restricted, validated, audited** operation with two
 explicit guarantees:
 
 1. The new CIDR is strictly **larger** than the old (smaller prefix
-   length). Shrinking is rejected with a 422 that explains the workflow
-   (delete + recreate is the safer path).
+   length). Shrinking is rejected with a 422 that names the way to a smaller
+   size (see "A smaller subnet or block" below).
 2. The old CIDR is a **sub-network** of the new CIDR (``old.subnet_of(new)``
    in Python ``ipaddress`` semantics). A "resize" that would move the
    network address to an entirely different range is really a recreate
@@ -2173,6 +2211,18 @@ POST requires ``write`` on subnet / ip_block):
 | POST | `/api/v1/ipam/subnets/{id}/resize` | Commit under advisory lock |
 | POST | `/api/v1/ipam/blocks/{id}/resize/preview` | Same for blocks |
 | POST | `/api/v1/ipam/blocks/{id}/resize` | Same for blocks |
+
+**A smaller subnet or block.** A subnet becomes smaller through **Split**
+(Tools → Split…, §15.15): split it into parts of the size you want and delete
+the parts you do not need. What is in the parts you keep stays, with its DNS
+records and DHCP reservations; Split's preview names what is in the way (a host
+on a part's network or broadcast address, a DHCP pool or reservations that cross
+two parts). Split makes nothing smaller than a /30 (IPv6: /126) and only divides
+the subnet's own range. Deleting the subnet and creating it again is not the same:
+its addresses, their DNS records and its DHCP reservations go with it, and it
+cannot be restored while the new subnet holds the range. A block has no Split,
+and deleting it takes every child block and subnet in it, with their addresses,
+DNS records and DHCP reservations.
 
 **Validation rules** (every rule re-run at commit time — TOCTOU guard):
 
@@ -2272,7 +2322,7 @@ preview → confirm flow with:
 
 **Out of scope** (deliberate non-goals):
 
-- Shrinking — explicit 422 rejection with guidance.
+- Shrinking — explicit 422 rejection with guidance (below).
 - Cross-space moves — rejected; space is invariant.
 - Chain-resizing parent blocks — rejected; the operator must resize the
   parent first.
@@ -2291,7 +2341,7 @@ hard rejections. The user's options either way are "fix the input" or
 
 | Collision | Trigger |
 |---|---|
-| **FQDN** | Same ``(lower(hostname), forward_zone_id)`` on another IP anywhere in SpatiumDDI. Common accident: two people naming a host ``web``. Occasionally deliberate: round-robin A records. |
+| **FQDN** | Same ``(lower(hostname), forward_zone_id)`` on another IP anywhere in SpatiumDDI, or a record IPAM still has published for one under that name. Common accident: two people naming a host ``web``. Occasionally deliberate: round-robin A records. |
 | **MAC** | Same normalised MAC anywhere in IPAM. Usually means the MAC was cloned / moved and the old row should be decommissioned before re-use. |
 
 **Server side.** ``_normalize_mac`` canonicalises colons / dashes /
@@ -2320,6 +2370,27 @@ existing IP + subnet, or MAC + existing IP + hostname + subnet), and
 flip the submit button to "Allocate anyway" / "Save anyway". Editing
 any collision-relevant field clears the pending warning so the next
 submit re-checks fresh.
+
+**The other paths that name an address** ([#6229](https://github.com/spatiumnorth/spatiumddi/issues/6229)).
+A second address under one name is allowed on every one of them; what differs
+is whether the path can ask first.
+
+| Path | What happens with a taken name |
+|---|---|
+| Address create / edit, Next available | 409, `force` (above) |
+| DHCP reservation create, and an edit that changes its name or address | 409 with the same body, `force` to reserve it anyway. An edit that leaves both alone is not asked |
+| Copilot `propose_create_dhcp_static` | refused unless `force: true` |
+| Request portal (a DHCP reservation) | refused at submit; `force` is not available on a request |
+| IPAM address import | `name_warnings` in the preview and in the result; the import writes |
+| Bulk edit, DNS zone | `POST /ipam/addresses/bulk-edit/preview` lists them and writes nothing; the edit returns `name_warnings` |
+| Sync DNS | the preview marks a missing A / AAAA record `name_taken` |
+| Restore a subnet or DHCP scope from Trash | listed in the restore's `warnings` |
+
+The paths in the table other than the address form compare within one address
+family: a dual-stack host's IPv4 and IPv6 address share a name on purpose.
+A reservation for an address that already has the name is not a collision. On
+those paths, a user who may not read the other address, or whose API token is
+bound to other subnets, is told the name is taken, not where or by how many.
 
 **What's intentionally not a collision.**
 
@@ -2492,7 +2563,9 @@ advisory locks held through commit:
   Service layer in `app.services.ipam.free_space`.
 
 - `POST /ipam/subnets/{id}/split/preview` + `/commit` — break a
-  subnet into 2^k aligned children at a longer prefix. Preview
+  subnet into 2^k aligned children at a longer prefix, at most 1,024
+  of them in one split (a /16 into /26, an IPv6 /48 into /58); more is
+  refused, in the preview and the commit, before any is made. Preview
   reports the prospective children + any IP-address conflicts
   (rows that wouldn't fit cleanly into one child or the other);
   commit refuses if the typed CIDR doesn't match. A host sitting on
@@ -2510,14 +2583,29 @@ advisory locks held through commit:
   contiguous siblings back into one supernet via
   `ipaddress.collapse_addresses`. Preview reports the prospective
   merged CIDR + any conflicts. Single-source gateways are
-  preserved; differing source gateways are nulled (operator must
-  re-set). PCI scope, HIPAA scope, internet-facing and do-not-probe
+  preserved; for differing source gateways the merged subnet takes
+  the one a new subnet of that size gets, or is left without one (the
+  preview says which). PCI scope, HIPAA scope, internet-facing and do-not-probe
   are the safe union (true when any source has it, and the preview
   says so); sources that disagree on kind, customer or site are a
   conflict; any other disagreeing setting (role, discovery, tags, custom
   fields, VXLAN ID, domain, DNS servers, ...) is a
   preview warning naming each value and the target's value is kept. Service in
   `app.services.ipam.subnet_merge`.
+
+  Merge takes **at most one DHCP scope** across the source subnets, in one
+  server group or in several, and a scope cannot be moved or combined. So two
+  subnets that both have DHCP cannot be merged without losing something: the
+  extra scope's pools and settings. To keep its reserved addresses, with their
+  host names and DNS names: (1) in that subnet, set the `static_dhcp` addresses
+  to `allocated` with Bulk edit; (2) delete the scope, then delete it
+  permanently in Administration → Trash; (3) merge; (4) set the addresses to
+  `static_dhcp` again with Bulk edit, and add the pools again. A reservation's
+  own description, options, client ID and tags are lost, and the devices have
+  no reservation between steps 1 and 4. A scope deleted with its reservations
+  still in it takes their addresses and DNS names with it. With a Windows DHCP
+  server in the group, that server keeps the remaining scope's old range: change
+  it on the server.
 
 UI surfaces all three on the subnet-detail header, *and* via the
 bulk-action toolbar on the block- and space-level subnet tables:

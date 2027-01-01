@@ -587,6 +587,8 @@ re-create it under the target scope.
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
 
+**A taken name is confirmed first** ([#6229](https://github.com/spatiumnorth/spatiumddi/issues/6229)). Creating a reservation, or changing its hostname or address, answers 409 with `detail = {warnings, requires_confirmation: true}` when another address of the same family already has that name in the zone; send `force: true` to reserve it anyway. Automation that reserves one name for several addresses on purpose must send it. See [IPAM §15.11](IPAM.md#-1511-ip-assignment-collision-warnings).
+
 On upgrade, migration `f3a7c1d94e52` rewrites a DUID stored before validation in the canonical form when it parses, clears a blank one, and, where two live reservations of one scope share a DUID, keeps it on the oldest and leaves the others keyed on their MAC. An IPAM address linked to a reservation that carries a DUID gets that DUID too.
 
 ### Static Assignment UI Workflow
@@ -630,7 +632,12 @@ reservation requires `write` / `delete` on `dhcp_static` (the built-in DHCP Edit
 The same sync runs on **Edit**, on **bulk-edit**, and in the **address
 importer**: flipping a row into `static_dhcp` creates its reservation,
 changing its MAC / hostname updates the reservation in place, and flipping
-it away (or clearing the reservation state) removes the reservation. A save
+it away (or clearing the reservation state) removes the reservation, with its
+options, client ID and description; it does not go to the Trash. The console
+says so before it saves (the status badge asks, Edit and Bulk edit show a
+notice, the import preview marks the row), and the answer of the save names each
+reservation that went (`dhcp_static_warning`, bulk edit's `warnings`, the
+import's `dhcp_warnings`). A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
 **A status change that gets no reservation says so (#6492).** Setting
@@ -950,7 +957,7 @@ load-bearing: the push runs *before* `apply_soft_delete` stamps the batch, or th
 global filter would hide the subnet the push needs to resolve the scope's CIDR.
 
 **Restore pushes the inverse** — `push_scope_restore` re-creates the scope, its
-non-dynamic pools, and its reservations on every Windows member. It is
+exclusions, and its reservations on every Windows member. It is
 best-effort by design (failures are logged, not raised): a `502` from an
 unreachable Windows box would roll the DB restore back and make the row
 *unrestorable*, which is the opposite of what a recovery action should do.
@@ -1773,7 +1780,7 @@ How the kill is seen depends on the deployment:
   reports it on every heartbeat, over the sync loop's own `ok`. The
   record clears when the counter has been still for 10 minutes. The
   counter says a process in the container was OOM-killed, not which one,
-  and Kea is not the only candidate: the agent's own `kea-dhcpX -t`
+  and Kea is not the only candidate: the agent's own `kea-dhcpX -T`
   config preflight loads the whole config, and radvd runs there too. So
   a move is recorded only when Kea did not survive it, read from Kea's
   pid files (`/run/kea/kea-dhcp{4,6}.kea-dhcp{4,6}.pid`): a pid gone, or
@@ -2129,8 +2136,11 @@ no token is issued, and the same chip and alert follow. A replaced machine, a
 lost state directory or a re-made container has a new identity too, and is let
 in by itself once the old agent has been silent for a minute (its next retry,
 so up to about 90 seconds). With `DHCP_REQUIRE_AGENT_APPROVAL=true` a new
-identity waits for approval instead, as before. Give every machine its own
-server name (`DHCP_HOSTNAME` in `docker-compose.agent-dhcp.yml`).
+identity waits for approval instead, as before. Being let in also clears the
+duplicate episode. Give every machine its own server name (`DHCP_HOSTNAME` in
+`docker-compose.agent-dhcp.yml`). A machine that has already run as that
+server keeps its `agent_id` in the agent state directory and is refused under
+a new name too: clear the state directory (or volume) when renaming it.
 
 Kea HA pairs are not affected: each peer has its own `agent_id` and its own
 server name. An agent
@@ -2173,7 +2183,7 @@ whichever bundle came before this one — that rotation destroyed the fallback
 after two poll cycles), and `quarantine.json` records an etag whose apply
 failed so it is not re-rendered on every poll.
 
-The preflight (`kea-dhcp4 -t` / `kea-dhcp6 -t` on the written file, in a
+The preflight (`kea-dhcp4 -T` / `kea-dhcp6 -T` on the written file, in a
 separate process) is what makes the distinction usable: a rejection is a
 verdict about the config, whereas an unreachable control socket says nothing
 about it — Kea may simply be restarting. A rejection reverts; reverting on an
@@ -2186,7 +2196,7 @@ quarantined and retried on the backoff. The agent does not use Kea's
 start the HA listener (#1447).
 
 The revert rewrites the on-disk `kea-dhcp4.conf` / `kea-dhcp6.conf`, not just
-the agent's bookkeeping. The `-t` check rejects *without* disturbing the
+the agent's bookkeeping. The `-T` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
@@ -2210,7 +2220,7 @@ unreachable or a config was rejected — lands on `dhcp_server.daemon_status`
 read by nothing before), is exposed on the server row, drives a chip and a
 detail banner, and feeds the `agent_daemon_degraded` alert rule once a
 daemon that is not serving has stayed that way past a five-minute grace. A
-rejected config is not that: the `-t` check refuses without disturbing the
+rejected config is not that: the `-T` check refuses without disturbing the
 running Kea, so a `degraded` whose reason is `config_apply_reverted: …` or
 Kea's own `dhcp4_config_rejected: …` / `dhcp6_…` is the verdict above,
 reported by `agent_config_rejected`. The server response's
@@ -2520,7 +2530,13 @@ Kea state names pass through verbatim (`normal` / `hot-standby` / `load-balancin
 
 ### Peer IP drift self-healing
 
-Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals — hostnames aren't looked up by Kea itself. The agent resolves hostnames at render time via `_resolve_peer_url`, but the IP can change afterwards (compose `--force-recreate`, k8s pod restart, bridge-IP reshuffle), leaving Kea pointing at a stale peer. A fifth thread (`PeerResolveWatcher`, `agent/dhcp/spatium_dhcp_agent/peer_resolve.py`) re-resolves peer hostnames every 30 s and, if any have drifted, triggers a render + config-reload with the fresh URL. Resolution failures are treated as transient (keep the cached IP, try again next tick), so a brief DNS outage doesn't thrash reloads.
+Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals — hostnames aren't looked up by Kea itself. The agent resolves hostnames at render time (`agent/dhcp/spatium_dhcp_agent/ha_peers.py`), but the IP can change afterwards (compose `--force-recreate`, k8s pod restart, bridge-IP reshuffle), leaving Kea pointing at a stale peer. A fifth thread (`PeerResolveWatcher`, `agent/dhcp/spatium_dhcp_agent/peer_resolve.py`) re-resolves peer hostnames every 30 s and, when an address differs from the one in Kea's file, triggers a render + config-reload with the fresh URL. A name never reaches Kea's file, because Kea then refuses the whole configuration, scopes included (#7209):
+
+- A **partner** whose name does not resolve is treated as away. It keeps the last address its name had (remembered in `ha-peers.json` in the agent's state directory), or gets `192.0.2.1`, an address that never answers, when there is none or when that address is now this server's own. Kea starts, finds the partner silent and after `max-response-delay` serves alone (`partner-down`). The agent's log names the unresolved host (`ha_peer_unresolved`); check it for a typing error if the pair never forms.
+- **This server's own** listener takes the address of its own interface. It does not need DNS for it, and never takes a loopback address.
+- When a name resolves again, or for the first time, the address is written within 30 s, and a configuration Kea had refused is tried again then.
+
+A brief DNS outage changes nothing: the last address stands.
 
 ### Not yet shipped (follow-up)
 
@@ -2618,7 +2634,7 @@ Per poll:
 
 6. The existing time-based `dhcp_lease_cleanup` sweep still handles leases that drift past `expires_at` between polls (e.g. when lease pull is disabled). The two mechanisms overlap harmlessly.
 
-**Scope absence** — not yet deleted. If an operator removes a scope on the Windows server, the `DHCPScope` row stays in SpatiumDDI's DB until deleted via the UI. Scope-absence cleanup is tracked separately.
+**Scope absence** — not yet deleted. If an operator removes a scope on the Windows server, the `DHCPScope` row stays in SpatiumDDI's DB until deleted via the UI. Scope-absence cleanup is tracked separately. The next save of the scope (with or without a change) creates it on the server again, with its exclusions and reservations.
 
 ### 15.4 Manual "Sync Leases" button
 
@@ -2633,6 +2649,14 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 A lease pull against a Windows DHCP server also reads its scopes — a scope found on the server whose CIDR matches an IPAM subnet is created (or updated) with its options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
 
 **The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, the network's scope, reservations and IPAM addresses are not imported or updated, and the sync warns. The leases are still listed, and one that ends is removed as usual. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
+
+### 15.5-1 A scope without a dynamic pool
+
+A Windows scope always has one range and hands out all of it that is not excluded. SpatiumDDI writes the dynamic pool as that range. A scope with **no dynamic pool** gets the whole subnet as its range and one exclusion over all of it (#7385), so that the server gives no address to anyone but a device with a reservation. This covers a scope made without a pool, one whose last dynamic pool was deleted and one whose pool was changed to **excluded**. The excluded pools listed in SpatiumDDI are inside that one exclusion; they are written on their own again once the scope gets a dynamic pool, where they lie inside it. The sync reads such a scope as having no pool and leaves its pool rows alone. While exclusion ranges change, the scope is switched off for the moment in between.
+
+A scope that an earlier release wrote without a pool keeps handing out the whole subnet until it is saved again. If a sync has stored that range as a dynamic pool, delete the pool.
+
+**A server that does not have the scope** (a replaced server, one that joined the group later, or a scope deleted on Windows) gets it from the next save together with its exclusions and reservations, all or nothing, and it is switched on only once they are there (#7386).
 
 ### 15.5a When a write fails
 
@@ -3028,7 +3052,7 @@ but Kea rejects a malformed config **whole**, so an unbalanced paren
 would stop every other class, scope and reservation in the group
 converging, not just this policy. Same blast radius `named.conf`
 validation exists for in #876 / #899. The agent still runs Kea's own
-`kea-dhcp4 -t` check before applying, and #882's quarantine means a rejected
+`kea-dhcp4 -T` check before applying, and #882's quarantine means a rejected
 bundle is reverted rather than re-applied in a loop.
 
 ### Rendering

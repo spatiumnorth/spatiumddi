@@ -75,6 +75,7 @@ from app.services.agents.instance_ownership import (
     AGENT_INSTANCE_HEADER,
     claim_poll,
     duplicate_instance_response,
+    end_duplicate_episode,
     is_displaced,
     is_refused,
     lock_agent_name,
@@ -1022,6 +1023,8 @@ async def agent_register(
             server.agent_approved = False
             pending_approval = True
             logger.warning("dhcp_agent_fingerprint_mismatch", server_id=str(server.id))
+        elif server.agent_fingerprint != body.fingerprint:
+            end_duplicate_episode(server)  # #7313
         server.agent_fingerprint = body.fingerprint
         server.driver = body.driver
         server.roles = body.roles

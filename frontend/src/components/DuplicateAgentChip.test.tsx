@@ -34,13 +34,13 @@ describe("DuplicateAgentChip", () => {
     render(<DuplicateAgentChip server={ACTIVE} kind="DHCP" />);
     const chip = screen.getByText("Duplicate agent");
     const title = chip.getAttribute("title") ?? "";
-    expect(title).toMatch(/^Two DHCP agent processes/);
+    expect(title).toMatch(/^A second DHCP agent/);
     expect(title).toContain("10.0.0.9");
   });
 
   it("still names DNS agents by default", () => {
     render(<DuplicateAgentChip server={ACTIVE} />);
     const title = screen.getByText("Duplicate agent").getAttribute("title");
-    expect(title).toMatch(/^Two DNS agent processes/);
+    expect(title).toMatch(/^A second DNS agent/);
   });
 });

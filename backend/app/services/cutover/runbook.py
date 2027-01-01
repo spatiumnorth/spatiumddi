@@ -33,7 +33,10 @@ from typing import Any, NamedTuple
 from app.drivers._winrm import ps_one_line, ps_single_quote
 from app.models.cutover import CutoverItem, CutoverPlan
 from app.services.cutover.canonical import ParityReport
-from app.services.cutover.preflight import windows_ttl_powershell
+from app.services.cutover.preflight import (
+    windows_ttl_powershell,
+    windows_ttl_restore_powershell,
+)
 
 #: Used when an item has no TTL evidence at all — matches ``DNSZone.ttl``'s
 #: model default, so it is the value a freshly-created zone really carries.
@@ -328,7 +331,11 @@ def _parity_block(facts: dict[str, Any] | None) -> list[str]:
     return out
 
 
-def _ps_lower_ttls(host: str, zone: str, ttl: int, current_ttl: int) -> list[str]:
+def _fence(block: str) -> list[str]:
+    return ["```powershell", *block.rstrip("\n").split("\n"), "```", ""]
+
+
+def _ps_lower_ttls(host: str, zone: str, ttl: int) -> list[str]:
     """Fence the canonical Windows-side TTL script for the runbook.
 
     The script itself lives in :func:`app.services.cutover.preflight.windows_ttl_powershell`
@@ -336,8 +343,11 @@ def _ps_lower_ttls(host: str, zone: str, ttl: int, current_ttl: int) -> list[str
     every pre-flight preview and apply, and handing an operator two subtly
     different versions of the same step is how one of them ends up wrong.
     """
-    block = windows_ttl_powershell(zone, ttl, current_ttl, computer_name=host)
-    return ["```powershell", *block.rstrip("\n").split("\n"), "```", ""]
+    return _fence(windows_ttl_powershell(zone, ttl, computer_name=host))
+
+
+def _ps_restore_ttls(host: str, zone: str) -> list[str]:
+    return _fence(windows_ttl_restore_powershell(zone, computer_name=host))
 
 
 def _ps_disable_scavenging(host: str, zone: str) -> list[str]:
@@ -433,23 +443,16 @@ def _dns_section(
         "now, and lowering only our side buys nothing.",
         "",
     ]
-    out += _ps_lower_ttls(host, zone, ttls.target, ttls.recovery)
-    if ttls.lowered:
-        step5 = (
-            "5. Confirm the short TTL is actually being served before you rely on it — "
-            f"`dig +noall +answer {zone} SOA` against both sides should show {ttls.target}. "
-            "A cache that fetched an answer just before step 4 still holds the old value "
-            "until that older TTL elapses."
-        )
-    else:
-        step5 = (
-            f"5. Wait out the **old** TTL ({_humanise(ttls.recovery)}) before continuing. "
-            "Caches that fetched an answer just before step 4 keep it for the old "
-            f"duration; until that has elapsed, the {_humanise(ttls.target)} recovery "
-            "time below is not real yet."
-        )
+    out += _ps_lower_ttls(host, zone, ttls.target)
     out += [
-        step5,
+        (
+            "5. Wait out the **old** TTL before continuing: it is the number that the script "
+            "of step 4 prints, read from Windows, and SpatiumDDI's copy of the zone can hold "
+            "another one. Caches that fetched an answer just before step 4 keep it for that "
+            f"long; until it has passed, a {_humanise(ttls.target)} recovery time is not "
+            f"real. Then `dig +noall +answer {zone} SOA` against both sides should show a "
+            f"TTL of {ttls.target} at most."
+        ),
         (
             "6. Run the shadow comparison and confirm the managed servers answer identically "
             "to Windows for real production query names."
@@ -481,9 +484,14 @@ def _dns_section(
         "#### Rollback",
         "",
         "1. Revert the delegation / forwarder change made in step 1 of the switch.",
-        "2. Restore the TTLs from the snapshot (the item's **Restore TTLs** action).",
+        "2. Restore the TTLs from the snapshot (the item's **Restore TTLs** action). That "
+        "restores SpatiumDDI's copy only.",
+        "3. Put the Windows-side TTLs back with the block below, on the machine that ran "
+        "step 4 of the pre-flight. It reads the file that step wrote. If you will try the "
+        "switch again soon, leave them low.",
         "",
     ]
+    out += _ps_restore_ttls(host, zone)
     if ttls.lowered:
         applied_at = (
             item.ttl_lowered_at.strftime("%Y-%m-%d %H:%M UTC")
@@ -587,47 +595,128 @@ def _dhcp_section(
         f"**Recovery time: ~{_humanise(t1)} ({t1}s), up to {_humanise(lease_seconds)} "
         f"({lease_seconds}s)** — derived from {lease_provenance}. Clients first try to "
         "renew at T1, half the lease, and a client that renewed moments before the "
-        "rollback waits until then. Nothing breaks in the meantime: an already-issued "
-        "lease stays valid for its full duration regardless of which server issued it, "
-        "which is why the lease handover in pre-flight matters so much — the addresses "
-        "are identical on both sides, so a rollback is invisible to the client.",
+        "rollback waits until then.",
+        "",
+        "**A rollback is not invisible to clients.** A device that got its address from "
+        "SpatiumDDI after the switch is unknown to Windows, which has that address as free "
+        "and may give it to a second device before the first asks again. The reservations of "
+        "the lease handover are on the SpatiumDDI scope only, so the same holds for a device "
+        "from before the switch once its Windows lease has run out. The answer of **Roll "
+        "back** (also kept in the plan's timeline) names these devices. For each one, either "
+        "renew its address on the device, or reserve it on Windows after you have checked "
+        "that no other device has it by now (Windows does not refuse such an address, it "
+        "replaces the other device's lease without a word):",
+        "",
+        "```powershell",
+        f"Get-DhcpServerv4Lease -ComputerName {ps_single_quote(ps_one_line(host))} "
+        f"-ScopeId {ps_single_quote(ps_one_line(scope))}",
+        f"Add-DhcpServerv4Reservation -ComputerName {ps_single_quote(ps_one_line(host))} "
+        f"-ScopeId {ps_single_quote(ps_one_line(scope))} "
+        "-IPAddress '<address>' -ClientId '<aa-bb-cc-dd-ee-ff>'",
+        "```",
         "",
     ]
     return out
 
 
-def _decommission_section(dns_host: str, dhcp_host: str, *, has_dhcp: bool) -> list[str]:
+def _ps_stop_service(name: str) -> list[str]:
+    return [
+        "```powershell",
+        "# Stop and disable rather than uninstall — the role and its data stay on",
+        "# disk, which is what makes a late rollback possible.",
+        f"Stop-Service -Name {name} -Force ; Set-Service -Name {name} -StartupType Disabled",
+        "```",
+        "",
+    ]
+
+
+def _ps_list_dns_zones(host: str) -> list[str]:
+    return [
+        "```powershell",
+        "# What the DNS server still holds. Changes nothing.",
+        f"Get-DnsServerZone -ComputerName {ps_single_quote(ps_one_line(host))}",
+        "```",
+        "",
+    ]
+
+
+def _ps_list_dhcp_scopes(host: str) -> list[str]:
+    host = ps_single_quote(ps_one_line(host))
+    return [
+        "```powershell",
+        "# What the DHCP server still serves, IPv6 included. Changes nothing.",
+        f"Get-DhcpServerv4Scope -ComputerName {host}",
+        f"Get-DhcpServerv6Scope -ComputerName {host}",
+        "```",
+        "",
+    ]
+
+
+def _decommission_section(
+    dns_host: str, dhcp_host: str, *, has_dns: bool, has_dhcp: bool
+) -> list[str]:
+    """Commands for the services this plan moved, and no other (#7393).
+
+    Each of them acts on a whole server, while a plan holds single zones and
+    scopes, so each is preceded by the check that nothing else is left on it.
+    One Windows server often runs both services, and the other one may be
+    moving on another day, or never.
+    """
     out = [
         "## After the window — decommission",
         "",
         (
             "Work the plan's decommission checklist in the UI; it tracks the ticks and notes "
-            "per plan. Two steps are worth having the exact command for."
+            "per plan."
         ),
         "",
-        "### Deauthorize the Windows DHCP server in AD",
+        (
+            "**Every command below acts on a whole server, and this plan holds single zones "
+            "or scopes.** Run one only when nothing in use is left on the server it acts on: "
+            "run **Discover** and account for every entry that is not on this plan and cut "
+            "over, here or in another plan. A zone or scope that stays on Windows keeps its "
+            "service running."
+        ),
         "",
     ]
     if has_dhcp:
+        out += [
+            "### Deauthorize the Windows DHCP server in AD",
+            "",
+            (
+                "Only when no scope in use is left on it: afterwards Windows hands out no "
+                "lease from this server, for any scope. Discover lists IPv4 scopes only."
+            ),
+            "",
+        ]
+        out += _ps_list_dhcp_scopes(dhcp_host)
         out += _ps_deauthorize_dhcp(dhcp_host)
-    else:
-        out += ["This plan migrates no DHCP scopes; nothing to deauthorize.", ""]
+        out += [
+            "### Stop the Windows DHCP service (only after a full soak)",
+            "",
+            (
+                f"Run on `{dhcp_host}`, only when no scope in use is left on it (the list "
+                "above), and after at least one full DHCP lease cycle."
+            ),
+            "",
+        ]
+        out += _ps_stop_service("DHCPServer")
+    if has_dns:
+        out += [
+            "### Stop the Windows DNS service (only after a full soak)",
+            "",
+            (
+                f"Run on `{dns_host}`, only when no zone in use is left on it: a forwarder "
+                "or stub zone counts, and so does a zone that was kept on Windows for its "
+                "secure updates. A DNS server can also resolve names for clients and for "
+                "Active Directory without holding their zone. Stopping it ends that too."
+            ),
+            "",
+        ]
+        out += _ps_list_dns_zones(dns_host)
+        out += _ps_stop_service("DNS")
     out += [
-        "### Stop the Windows services (only after a full soak)",
-        "",
-        "```powershell",
-        "# Stop and disable rather than uninstall — the role, its zone data and its",
-        "# scope database stay on disk, which is what makes a late rollback possible.",
-        "Stop-Service -Name DNS -Force ; Set-Service -Name DNS -StartupType Disabled",
-        (
-            "Stop-Service -Name DHCPServer -Force ; Set-Service -Name DHCPServer "
-            "-StartupType Disabled"
-        ),
-        "```",
-        "",
-        f"Run those on `{dns_host}` / `{dhcp_host}` respectively. Do not uninstall the "
-        "roles until the checklist is complete and the plan has soaked for at least one "
-        "full DHCP lease cycle.",
+        "Do not uninstall the roles until the checklist is complete and the plan has soaked.",
         "",
     ]
     return out
@@ -722,6 +811,9 @@ def render_runbook(
             )
 
     lines += _decommission_section(
-        dns_host, dhcp_host, has_dhcp=any(i.kind == "dhcp_scope" for i in ordered)
+        dns_host,
+        dhcp_host,
+        has_dns=any(i.kind == "dns_zone" for i in ordered),
+        has_dhcp=any(i.kind == "dhcp_scope" for i in ordered),
     )
     return "\n".join(lines).rstrip() + "\n"

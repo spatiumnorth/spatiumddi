@@ -111,6 +111,16 @@ def _audit(
             "source_ip": client_ip(request),
             "user_agent": clean_user_agent(request.headers.get("user-agent")),
         }
+    from app.services.ai.operations_control import CONTROL_OPERATION_NAMES  # noqa: PLC0415
+
+    if cr.operation in CONTROL_OPERATION_NAMES:
+        # A request about the approval controls names only the object ("Approval
+        # self-protection lock"); the forwarded message says what is asked (#7250).
+        change = _plain_text(cr.preview_text)
+        display = _plain_text(cr.resource_display)
+        if change == "Delete approval policy":  # already gone: the preview lost the name
+            change = f"{change} {display}"
+        new_value = {**(new_value or {}), "change": change}
     if action != _ACTION_REQUESTED:
         # Who asked: the forwarded message about the decision names them (#7058).
         new_value = {**(new_value or {}), "requested_by_name": cr.requested_by_display}
@@ -1232,7 +1242,12 @@ async def approve_change_request(
     )
 
     if cr.operation in CONTROL_OPERATION_NAMES and isinstance(args, ModifyApprovalControlArgs):
-        if await control_gate_premise_lost(db, args):
+        # A change already in place (break-glass got there first) is not one
+        # that was "not made": step 5a resolves that (#7250).
+        if (
+            await control_gate_premise_lost(db, args)
+            and not (await op.preview(db, approver, args)).idempotent
+        ):
             requester_id = cr.requested_by_user_id
             await mark_approved(db, cr, approver=approver, request=request, note=note)
             await mark_executed(
@@ -1244,6 +1259,9 @@ async def approve_change_request(
                 result={
                     "idempotent": True,
                     "note": "self-protection lock already off; gated change no longer applies",
+                    # The forwarded message gives this as the reason (#7250).
+                    "not_made": "the approval lock was lifted before the decision, "
+                    "so the request no longer applies",
                 },
             )
             await db.commit()

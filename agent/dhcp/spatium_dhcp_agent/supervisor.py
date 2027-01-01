@@ -29,6 +29,7 @@ from .log_shipper import LogShipper
 from .mac_sighting import MacSightingShipper
 from .metrics import MetricsPoller
 from .oom_watch import OomWatch, cgroup_memory_limit_bytes
+from .ha_peers import CACHE_FILE_NAME
 from .peer_resolve import PeerResolveWatcher
 from .ra_sniffer import RASnifferShipper
 from .spool import SpoolManager
@@ -125,7 +126,10 @@ def run(cfg: AgentConfig) -> int:
     # list if anything in SyncLoop ever invoked the apply path during
     # construction; the explicit ``set_apply_fn`` setter rules that
     # footgun out at compile time.
-    peer_watcher = PeerResolveWatcher()
+    peer_watcher = PeerResolveWatcher(
+        config_path=cfg.kea_config_path,
+        cache_path=cfg.state_dir / CACHE_FILE_NAME,
+    )
     # Per-MAC / per-relay DISCOVER rate watch (issue #4737) — opt-in for the
     # same CAP_NET_RAW + scapy reasons as fingerprinting. Counts DISCOVERs per
     # window and ships the sources above a floor; the control plane's
@@ -152,9 +156,7 @@ def run(cfg: AgentConfig) -> int:
     # re-render Kea refuses must be reverted and reported like any other,
     # and must never put an older bundle back over a newer one.
     peer_watcher.set_apply_fn(
-        lambda _bundle, reload_kea=True: syncer.reapply_current_bundle(
-            "ha_peer_ip_changed"
-        )
+        lambda _bundle, reload_kea=True: syncer.peer_addresses_changed()
     )
     # #4428 — Kea binds a socket per interface address at load time and never
     # again; re-open them when a served interface's address changes.

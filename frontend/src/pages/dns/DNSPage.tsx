@@ -2835,6 +2835,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
  * via the mutation's onError. Operators get the message inline rather
  * than the button being mysteriously absent.
  */
+// #7391 — the order that keeps a zone answering. SpatiumDDI does not look at
+// the parent zone, so every text that says "unsign" says this instead.
+const UNSIGN_ORDER =
+  "Before unsigning, remove the DS record at the parent (registrar) and wait for its TTL to run out: with a DS and no signatures, validating resolvers answer SERVFAIL for every name in the zone.";
+
 function DnssecCard({
   groupId,
   zoneId,
@@ -2853,6 +2858,7 @@ function DnssecCard({
   const [error, setError] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [policyId, setPolicyId] = useState<string>("");
+  const [confirmUnsign, setConfirmUnsign] = useState(false);
   // #1861 — the zone is editable by a DNS Editor, but DNSSEC signing and key
   // management stay superadmin-only (the sign / unsign / rollover routes).
   const { isSuperadmin } = usePermissions();
@@ -2897,6 +2903,7 @@ function DnssecCard({
     mutationFn: () => dnsApi.unsignZoneDnssec(groupId, zoneId),
     onSuccess: () => {
       setError(null);
+      setConfirmUnsign(false);
       invalidate();
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Unsign failed")),
@@ -2921,6 +2928,7 @@ function DnssecCard({
 
   const enabled = info.data?.dnssec_enabled ?? initiallyEnabled;
   const dsRecords = info.data?.dnssec_ds_records ?? [];
+  const unsignedDs = info.data?.unsigned_ds_records ?? [];
   const syncedAt = info.data?.dnssec_synced_at ?? null;
   const dsChangedAt = info.data?.dnssec_ds_changed_at ?? null;
   const keys = info.data?.keys ?? [];
@@ -2960,8 +2968,8 @@ function DnssecCard({
           below matches at most one of them and validating resolvers get
           SERVFAIL from the others. Keep a single DNS server in the group
           (delete or move the others — disabling a server does not stop it
-          serving the zone), or unsign the zone. Re-signing is refused until
-          then.
+          serving the zone), or unsign the zone. {UNSIGN_ORDER} Re-signing is
+          refused until then.
         </div>
       )}
       {info.data?.unapplied_warning && (
@@ -3038,8 +3046,11 @@ function DnssecCard({
               )}
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => unsignMut.mutate()}
+                disabled={busy || info.isLoading}
+                onClick={() => {
+                  setError(null);
+                  setConfirmUnsign(true);
+                }}
                 className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs text-destructive hover:bg-destructive/20 disabled:opacity-50"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
               >
@@ -3081,10 +3092,80 @@ function DnssecCard({
         </div>
       </div>
 
-      {error && (
+      {error && !confirmUnsign && (
         <FormError className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5">
           {error}
         </FormError>
+      )}
+
+      <ConfirmModal
+        open={confirmUnsign}
+        title={`Unsign ${zoneName.replace(/\.$/, "")}`}
+        tone="destructive"
+        autoFocusCancel
+        confirmLabel="Unsign"
+        loading={unsignMut.isPending}
+        error={error}
+        requireCheckboxLabel="The parent zone holds no DS record for this zone, or I removed it and its TTL has run out."
+        onConfirm={() => unsignMut.mutate()}
+        onClose={() => {
+          setError(null);
+          setConfirmUnsign(false);
+        }}
+        message={
+          <div className="space-y-2">
+            <p>{UNSIGN_ORDER}</p>
+            <p>SpatiumDDI does not look at the parent zone.</p>
+            {dsRecords.length > 0 ? (
+              <>
+                <p>The DS records of this zone&apos;s keys:</p>
+                <ul className="space-y-1">
+                  {dsRecords.map((ds, idx) => (
+                    <li key={idx}>
+                      <code className="break-all font-mono text-[11px]">
+                        {ds}
+                      </code>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <p>
+                No DS records are reported for this zone here. A DS published
+                earlier, or for a zone signed elsewhere, can still be at the
+                parent.
+              </p>
+            )}
+          </div>
+        }
+      />
+
+      {!enabled && unsignedDs.length > 0 && (
+        <div>
+          <div className="mb-1 text-xs text-muted-foreground">
+            DS records the zone had when it was unsigned. None of them may stay
+            at the parent: remove any that is still there.
+          </div>
+          <ul className="space-y-1">
+            {unsignedDs.map((ds, idx) => (
+              <li
+                key={idx}
+                className="flex items-center gap-2 rounded border bg-background px-2 py-1.5"
+              >
+                <code className="flex-1 break-all font-mono text-[11px]">
+                  {ds}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => copyDs(idx, ds)}
+                  className="shrink-0 rounded border px-2 py-0.5 text-[10px] hover:bg-accent"
+                >
+                  {copiedIdx === idx ? "Copied" : "Copy"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {enabled && keys.length > 0 && (
@@ -4678,7 +4759,13 @@ const ACK_LABELS: Record<string, string> = {
     "I understand this zone will be re-signed with new keys, and DNSSEC validation fails until I publish the new DS record at the registrar.",
   lost_update_grants:
     "I understand the listed dynamic-update grants will be deleted, and the clients using them can no longer update this zone.",
+  tsig_key_differs:
+    "I understand the listed TSIG keys have another secret or algorithm in the target group, and whatever holds the current one is refused after the move.",
 };
+
+/** A group's own generated key (the server's reserved ``spatium-`` prefix). */
+const isGeneratedTsigKey = (name: string) =>
+  name.trim().toLowerCase().startsWith("spatium-");
 
 export function MoveZoneModal({
   zone,
@@ -4691,6 +4778,7 @@ export function MoveZoneModal({
 }) {
   const [targetGroupId, setTargetGroupId] = useState("");
   const [acks, setAcks] = useState<Record<string, boolean>>({});
+  const [copyKeys, setCopyKeys] = useState(false);
   const [confirmName, setConfirmName] = useState("");
   const [error, setError] = useState("");
 
@@ -4700,17 +4788,26 @@ export function MoveZoneModal({
   });
 
   // Preview is a pure read, so it re-runs freely as the target changes.
-  const { data: preview, isFetching: previewing } = useQuery({
-    queryKey: ["zone-move-preview", zone.id, targetGroupId],
+  const {
+    data: preview,
+    isFetching: previewing,
+    isPlaceholderData,
+  } = useQuery({
+    queryKey: ["zone-move-preview", zone.id, targetGroupId, copyKeys],
     queryFn: () =>
-      dnsApi.previewZoneMove(zone.group_id, zone.id, targetGroupId),
+      dnsApi.previewZoneMove(zone.group_id, zone.id, targetGroupId, copyKeys),
     enabled: !!targetGroupId,
+    // Ticking "copy the keys" keeps the plan on screen while it is re-read;
+    // another target group starts from nothing.
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === targetGroupId ? previous : undefined,
   });
 
   // Clear stale acknowledgements when the target changes — a box ticked
   // for one group's consequences must not carry over to another's.
   useEffect(() => {
     setAcks({});
+    setCopyKeys(false);
   }, [targetGroupId]);
 
   const mut = useMutation({
@@ -4719,6 +4816,7 @@ export function MoveZoneModal({
         target_group_id: targetGroupId,
         confirmation_zone_name: confirmName,
         acknowledgements: Object.keys(acks).filter((k) => acks[k]),
+        ...(copyKeys && { copy_tsig_keys: true }),
       }),
     onSuccess: () => onMoved(targetGroupId),
     onError: (e: ApiError) => setError(formatApiError(e)),
@@ -4747,6 +4845,7 @@ export function MoveZoneModal({
   const canSubmit =
     !!targetGroupId &&
     !!preview &&
+    !isPlaceholderData &&
     !blocked &&
     allAcked &&
     nameOk &&
@@ -4802,7 +4901,7 @@ export function MoveZoneModal({
                 <code>{preview.dnssec_unsupported_drivers.join(", ")}</code>,
                 which cannot sign. It would keep reporting as signed while being
                 served unsigned. Unsign it first, or pick a BIND9 / PowerDNS
-                group.
+                group. {UNSIGN_ORDER}
               </div>
             )}
             {preview.technitium_api_refusal && (
@@ -4910,7 +5009,20 @@ export function MoveZoneModal({
                 Moving it would leave an undefined symbol in that group&rsquo;s{" "}
                 <code>named.conf</code>, which BIND rejects whole &mdash; the
                 entire target group would stop converging, not just this zone.
-                Create keys with those names there first.
+                {preview.key_names_lost.some((n) => !isGeneratedTsigKey(n)) &&
+                  "Copy the keys with this move, or create keys there first with the same name, algorithm and secret. "}
+                {preview.key_names_lost.some(isGeneratedTsigKey) && (
+                  <>
+                    <code>
+                      {preview.key_names_lost
+                        .filter(isGeneratedTsigKey)
+                        .join(", ")}
+                    </code>{" "}
+                    is this group&rsquo;s own generated key, which cannot be
+                    copied or created: take it out of the zone&rsquo;s
+                    address-match lists first, through the API.
+                  </>
+                )}
               </div>
             )}
 
@@ -4965,6 +5077,23 @@ export function MoveZoneModal({
                 )}
               </div>
             </div>
+
+            {(preview.keys_copyable?.length ?? 0) > 0 && (
+              <label className="flex items-start gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={copyKeys}
+                  onChange={(e) => setCopyKeys(e.target.checked)}
+                />
+                <span>
+                  Copy TSIG key(s){" "}
+                  <code>{preview.keys_copyable?.join(", ")}</code>, with their
+                  secret and algorithm, into{" "}
+                  <strong>{preview.target_group_name}</strong>.
+                </span>
+              </label>
+            )}
 
             {preview.warnings.length > 0 && (
               <ul className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
@@ -5534,7 +5663,7 @@ export function ZoneDetailView({
             {zone.dnssec_multi_signer && (
               <span
                 className="inline-flex items-center rounded px-1.5 py-0.5 text-xs bg-destructive/15 text-destructive"
-                title="This zone is DNSSEC-signed on a group with more than one DNS server. Each server signs it with its own keys, so the DS published at the parent matches at most one of them and validating resolvers get SERVFAIL from the others. Keep one server in the group (disabling a server does not stop it serving the zone), or unsign the zone."
+                title={`This zone is DNSSEC-signed on a group with more than one DNS server. Each server signs it with its own keys, so the DS published at the parent matches at most one of them and validating resolvers get SERVFAIL from the others. Keep one server in the group (disabling a server does not stop it serving the zone), or unsign the zone. ${UNSIGN_ORDER}`}
               >
                 DNSSEC: multiple signers
               </span>
@@ -5826,7 +5955,7 @@ export function ZoneDetailView({
                 onSelect: () => setConfirmDelete(true),
                 disabled: !!zone.tailscale_tenant_id,
                 title: zone.tailscale_tenant_id
-                  ? "Delete the Tailscale tenant or unbind its DNS group to release this zone."
+                  ? "Unbind the DNS group on the Tailscale tenant to release this zone."
                   : undefined,
                 ...permissionGate(can("delete", "dns_zone"), NEEDS_ZONE_DELETE),
               },
@@ -15357,6 +15486,13 @@ export function SyncWithServersResultModal({
               />
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-2 text-xs">
+              {(result.total_repaired ?? 0) > 0 && (
+                <SyncStat
+                  label="Records repaired"
+                  value={result.total_repaired ?? 0}
+                  accent="good"
+                />
+              )}
               <SyncStat
                 label="Records pushed"
                 value={result.total_pushed - (result.total_queued ?? 0)}
@@ -15410,7 +15546,10 @@ export function SyncWithServersResultModal({
                   (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0 ||
                   (srv.result?.notes?.length ?? 0) > 0 ||
                   (srv.result?.items ?? []).some(
-                    (it) => (it.push_errors?.length ?? 0) > 0 || !!it.error,
+                    (it) =>
+                      (it.push_errors?.length ?? 0) > 0 ||
+                      !!it.error ||
+                      !!it.repaired,
                   )
                 }
               >
@@ -15570,10 +15709,9 @@ export function SyncWithServersResultModal({
                                     {item.server_records}
                                   </td>
                                   <td className="px-3 py-1 tabular-nums text-emerald-600">
-                                    {item.imported || "—"}
                                     {item.repaired
-                                      ? `, ${item.repaired} repaired`
-                                      : ""}
+                                      ? `${item.imported ? `${item.imported}, ` : ""}${item.repaired} repaired`
+                                      : item.imported || "—"}
                                   </td>
                                   <td
                                     className={`px-3 py-1 tabular-nums ${item.queued_for_agent ? "text-amber-600" : "text-emerald-600"}`}

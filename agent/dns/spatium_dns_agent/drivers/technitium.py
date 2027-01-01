@@ -4505,7 +4505,8 @@ class TechnitiumDriver(DriverBase):
             log.warning("technitium_dnssec_policy_mismatch", zone=zone, differs=mismatches)
             self._note_apply_failure(
                 f"{zone}: signed with a different {' and '.join(mismatches)} than its DNSSEC "
-                "policy; unsign and re-sign the zone to apply it (this changes the keys, so "
+                "policy; unsign and re-sign the zone to apply it, after removing its DS record "
+                "at the parent and waiting out its TTL (this changes the keys, so "
                 "re-publish the DS)"
             )
 
