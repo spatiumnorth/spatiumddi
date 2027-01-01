@@ -4763,6 +4763,10 @@ const ACK_LABELS: Record<string, string> = {
     "I understand the listed TSIG keys have another secret or algorithm in the target group, and whatever holds the current one is refused after the move.",
 };
 
+/** A group's own generated key (the server's reserved ``spatium-`` prefix). */
+const isGeneratedTsigKey = (name: string) =>
+  name.trim().toLowerCase().startsWith("spatium-");
+
 export function MoveZoneModal({
   zone,
   onClose,
@@ -5005,8 +5009,20 @@ export function MoveZoneModal({
                 Moving it would leave an undefined symbol in that group&rsquo;s{" "}
                 <code>named.conf</code>, which BIND rejects whole &mdash; the
                 entire target group would stop converging, not just this zone.
-                Copy the keys with this move, or create keys there first with
-                the same name, algorithm and secret.
+                {preview.key_names_lost.some((n) => !isGeneratedTsigKey(n)) &&
+                  "Copy the keys with this move, or create keys there first with the same name, algorithm and secret. "}
+                {preview.key_names_lost.some(isGeneratedTsigKey) && (
+                  <>
+                    <code>
+                      {preview.key_names_lost
+                        .filter(isGeneratedTsigKey)
+                        .join(", ")}
+                    </code>{" "}
+                    is this group&rsquo;s own generated key, which cannot be
+                    copied or created: take it out of the zone&rsquo;s
+                    address-match lists first, through the API.
+                  </>
+                )}
               </div>
             )}
 

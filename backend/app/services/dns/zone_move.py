@@ -1429,8 +1429,7 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"secret or algorithm than here. After the move the target's servers accept only the "
             f"target's key: update clients, secondaries and primaries that hold the current one "
             f"are refused (BADSIG). The move never overwrites a key of the target group. To keep "
-            f"them working, delete the target's key (if nothing else uses it) and copy this one "
-            f"with the move, or give them the target's secret."
+            f"them working, give them the target's secret."
         )
         plan.required_acknowledgements.append(ACK_TSIG_KEY_DIFFERS)
 

@@ -118,6 +118,21 @@ describe("Move zone and TSIG keys (#7392)", () => {
     );
   });
 
+  it.each([
+    [["spatium-a"], false, true],
+    [["upd.example.com"], true, false],
+    [["upd.example.com", "spatium-a"], true, true],
+  ])("says what helps with missing keys %j", async (lost, copy, takeOut) => {
+    answer = { ...BASE, key_names_lost: lost };
+    await pickTarget();
+
+    const text = screen.getByRole("alert").textContent ?? "";
+    expect(text.includes("Copy the keys with this move")).toBe(copy);
+    expect(/spatium-a is this group.s own generated key/.test(text)).toBe(
+      takeOut,
+    );
+  });
+
   it("words the acknowledgement for a key that differs", async () => {
     answer = {
       ...BASE,
