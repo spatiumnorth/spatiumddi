@@ -738,21 +738,24 @@ function ScopeModalForm({
       // existing scope that previously had a profile bound.
       if (pxeProfileId) data.pxe_profile_id = pxeProfileId;
       poolNoticeRef.current = null;
-      return dhcpApi
-        .createScope(subnetId, data, adoptExisting)
-        .then(async (created) => {
-          if (poolStart && poolEnd) {
-            const pool = await dhcpApi.createPool(created.id, {
-              name: "default",
-              start_ip: poolStart,
-              end_ip: poolEnd,
-              pool_type: "dynamic",
-            });
-            const existing = pool.existing_ips_in_range;
-            poolNoticeRef.current = existing?.length ? existing : null;
-          }
-          return created;
-        });
+      // #6758 — one request: a refused pool leaves no half-made scope.
+      const created = await dhcpApi.createScope(
+        subnetId,
+        poolStart && poolEnd
+          ? {
+              ...data,
+              initial_pool: {
+                name: "default",
+                start_ip: poolStart,
+                end_ip: poolEnd,
+              },
+            }
+          : data,
+        adoptExisting,
+      );
+      const existing = created.initial_pool_existing_ips;
+      poolNoticeRef.current = existing?.length ? existing : null;
+      return created;
     },
     onSuccess: () => {
       // Invalidate every shape of the scope query so the DHCP page

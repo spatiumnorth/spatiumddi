@@ -10479,6 +10479,11 @@ export interface DHCPScope {
   pxe_profile_id?: string | null;
   created_at: string;
   modified_at: string;
+  // Set by a create with ``initial_pool`` only: IPAM addresses already in use
+  // inside that pool's range.
+  initial_pool_existing_ips?:
+    | { address: string; status: string; hostname: string }[]
+    | null;
 }
 
 // ── PXE / iPXE profiles (issue #51) ─────────────────────────────
@@ -10978,7 +10983,10 @@ export const dhcpApi = {
   // isAdoptionRequired) so the modal can offer an adopt-and-retry.
   createScope: (
     subnetId: string,
-    data: Partial<DHCPScope>,
+    // #6758 — ``initial_pool`` is stored with the scope or not at all.
+    data: Partial<DHCPScope> & {
+      initial_pool?: { name?: string; start_ip: string; end_ip: string };
+    },
     adoptExisting = false,
   ) =>
     api
