@@ -12810,6 +12810,8 @@ export const alertsApi = {
     params: {
       open_only?: boolean;
       rule_id?: string;
+      subject_type?: string;
+      subject_id?: string;
       limit?: number;
       offset?: number;
     } = {},

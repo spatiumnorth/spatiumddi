@@ -205,8 +205,10 @@ export function AsnDetailPage() {
   });
 
   const { data: alertEvents } = useQuery({
-    queryKey: ["alert-events"],
-    queryFn: () => alertsApi.listEvents({ limit: 500 }),
+    queryKey: ["alert-events", { subject: "asn", id }],
+    queryFn: () =>
+      // Asked for by subject: newer alerts of other kinds hide none (#6811).
+      alertsApi.listEvents({ subject_type: "asn", subject_id: id, limit: 500 }),
     enabled: !!id && tab === "alerts",
   });
 
@@ -284,9 +286,7 @@ export function AsnDetailPage() {
     (b) => (b as { asn_id?: string | null }).asn_id === id,
   );
 
-  const asnAlerts = (alertEvents ?? []).filter(
-    (e) => e.subject_type === "asn" && e.subject_id === id,
-  );
+  const asnAlerts = alertEvents ?? [];
 
   const TABS: Array<[Tab, string]> = [
     ["whois", "WHOIS"],
