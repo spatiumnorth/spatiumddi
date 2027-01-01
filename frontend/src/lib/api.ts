@@ -7359,7 +7359,7 @@ export interface ResolverInfo {
 export interface PropagationResolverResult {
   resolver: string;
   name: string | null;
-  status: "ok" | "nxdomain" | "timeout" | "error";
+  status: "ok" | "nodata" | "nxdomain" | "timeout" | "error";
   rtt_ms: number | null;
   answers: string[];
   error: string | null;

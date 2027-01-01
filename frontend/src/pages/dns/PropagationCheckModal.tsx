@@ -36,7 +36,10 @@ export function PropagationCheckModal({
   recordType: string;
   onClose: () => void;
 }) {
-  const [activeType, setActiveType] = useState(recordType);
+  // ALIAS and LUA are not query types; their answers are addresses (#6560).
+  const [activeType, setActiveType] = useState(
+    recordType === "ALIAS" || recordType === "LUA" ? "A" : recordType,
+  );
 
   const { data: resolvers = [] } = useQuery({
     queryKey: ["dns", "default-resolvers"],
@@ -68,7 +71,11 @@ export function PropagationCheckModal({
           <select
             id="propagation-check-record-type"
             value={activeType}
-            onChange={(e) => setActiveType(e.target.value)}
+            onChange={(e) => {
+              setActiveType(e.target.value);
+              // The answers on screen were for the type asked before.
+              checkMut.reset();
+            }}
             className="rounded border bg-background px-2 py-1 text-xs"
           >
             {[
@@ -83,6 +90,12 @@ export function PropagationCheckModal({
               "SRV",
               "CAA",
               "TLSA",
+              "SSHFP",
+              "NAPTR",
+              "LOC",
+              "SVCB",
+              "HTTPS",
+              "DNAME",
             ].map((t) => (
               <option key={t} value={t}>
                 {t}
@@ -218,13 +231,21 @@ function ResultsTable({
 function StatusBadge({
   status,
 }: {
-  status: "ok" | "nxdomain" | "timeout" | "error";
+  status: PropagationResolverResult["status"];
 }) {
   if (status === "ok") {
     return (
       <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-400">
         <CheckCircle2 className="h-3 w-3" />
         OK
+      </span>
+    );
+  }
+  if (status === "nodata") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-400">
+        <AlertCircle className="h-3 w-3" />
+        No record
       </span>
     );
   }
