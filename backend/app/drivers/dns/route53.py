@@ -93,6 +93,18 @@ def _is_protected(rrset: dict[str, Any]) -> bool:
     return bool(rrset.get("AliasTarget") or rrset.get("SetIdentifier"))
 
 
+def _exists_message(name: str, matches: list[dict[str, Any]]) -> str:
+    existing = sorted(matches, key=lambda m: (m["private"], m["id"]))[0]
+    return (
+        f"route53: a hosted zone named {name!r} already exists in this "
+        f"AWS account (hosted zone id {existing['id']}); SpatiumDDI will "
+        "not adopt a zone it did not create. Use 'Import existing zones' "
+        "(POST /api/v1/dns/import/cloud/preview, then "
+        "POST /api/v1/dns/import/cloud/commit) to bring the existing "
+        "zone under management, or delete it in the AWS console and retry."
+    )
+
+
 class Route53DNSDriver(CloudDNSDriverBase):
     """Agentless driver for Amazon Route 53 hosted zones."""
 
@@ -619,6 +631,13 @@ class Route53DNSDriver(CloudDNSDriverBase):
         return _decode_name(name)
 
     # ── Zone write ──────────────────────────────────────────────────────
+    async def existing_zone_refusal(self, server: Any, zone_name: str) -> str | None:
+        """Route 53 refuses any zone of the name, an empty one too (#7266)."""
+        client = self._client(self._load_credentials(server))
+        name = normalize_fqdn(zone_name)
+        matches = await self._find_zones_by_name(client, name)
+        return _exists_message(name, matches) if matches else None
+
     async def _apply_zone(
         self,
         server: Any,
@@ -660,15 +679,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 # adopting it would put a foreign zone under management,
                 # and a later delete here would tear it down. Refuse and
                 # point at the explicit adoption path instead.
-                existing = sorted(matches, key=lambda m: (m["private"], m["id"]))[0]
-                raise CloudDNSConflictError(
-                    f"route53: a hosted zone named {name!r} already exists in this "
-                    f"AWS account (hosted zone id {existing['id']}); SpatiumDDI will "
-                    "not adopt a zone it did not create. Use 'Import existing zones' "
-                    "(POST /api/v1/dns/import/cloud/preview, then "
-                    "POST /api/v1/dns/import/cloud/commit) to bring the existing "
-                    "zone under management, or delete it in the AWS console and retry."
-                )
+                raise CloudDNSConflictError(_exists_message(name, matches))
             try:
                 await asyncio.to_thread(
                     client.create_hosted_zone,

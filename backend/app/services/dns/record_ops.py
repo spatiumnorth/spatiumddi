@@ -1581,7 +1581,7 @@ AGENTLESS_SWEEP_ZONE_CREATES = 32
 
 
 async def _create_zone_at_provider(
-    server: DNSServer, zone: DNSZone, *, only_ours: bool = False
+    server: DNSServer, zone: DNSZone, *, only_ours: bool = False, take_live: bool = False
 ) -> tuple[str | None, bool]:
     """Create ``zone`` on one agentless server. Returns ``(error, created)``:
     ``error`` is None when the zone is there afterwards; ``created`` is True
@@ -1589,11 +1589,12 @@ async def _create_zone_at_provider(
     "SpatiumDDI created it here" fact (#1771) that a later retire needs.
     Never raises: callers are past a commit.
 
-    A provider that already holds a zone of this name counts as present —
-    whether the driver adopts it (an empty Technitium zone, a Route 53 zone
-    from this row's own earlier attempt) or refuses to adopt it
-    (``CloudDNSConflictError``): either way the record ops have a zone to
-    write into, and a foreign zone is the operator's to resolve.
+    A zone of this name that the driver takes (an empty one, a Route 53 zone
+    from this row's own earlier attempt) counts as present. One it refuses to
+    adopt (``CloudDNSConflictError``) is a live zone nobody was asked about, so
+    that is an error and nothing is written into it (#7266). ``take_live``
+    takes it all the same, for a zone that was read from it (see
+    :func:`_zones_to_take_live`).
 
     ``only_ours`` (a zone an operator made while the server was off, #7084):
     a refusal to adopt stays an error, as it is on the create request of a
@@ -1616,6 +1617,21 @@ async def _create_zone_at_provider(
     except CloudDNSConflictError as exc:
         if only_ours:
             return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
+        if not take_live:
+            logger.warning(
+                "dns.zone.provision_agentless_live",
+                server=str(server.id),
+                zone=zone.name,
+                detail=ps_error_text(str(exc), 500),
+            )
+            # First what to do: the answer is cut to a length.
+            return (
+                ps_error_text(
+                    "nothing was written to it; Sync with Servers takes the zone over. " f"{exc}",
+                    500,
+                ),
+                False,
+            )
         logger.info(
             "dns.zone.provision_agentless_exists",
             server=str(server.id),
@@ -1690,6 +1706,35 @@ async def _servers_sharing_our_copy(
     }
 
 
+async def _zones_to_take_live(
+    s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], in_place: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """Those of ``servers`` where a zone found holding records is SpatiumDDI's
+    to write into (#7266):
+
+    * ``zone`` was imported from a provider of that kind and no server has it
+      yet. An import from before #7114 waits for exactly that; a later one is
+      checked before it is committed, and marks the server it was read from.
+    * an earlier zone of this name, now in the Trash, was created there by
+      SpatiumDDI."""
+    rows = await s.scalars(
+        select(DNSZone)
+        .where(
+            DNSZone.group_id == zone.group_id,
+            DNSZone.name == zone.name,
+            DNSZone.id != zone.id,
+            DNSZone.deleted_at.is_not(None),
+        )
+        .execution_options(include_deleted=True)
+    )
+    made = {uuid.UUID(x) for z in rows for x in (z.agentless_created_server_ids or [])}
+    return {
+        srv.id
+        for srv in servers
+        if srv.id in made or (not in_place and zone.import_source == srv.driver)
+    }
+
+
 async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.UUID, str | None]:
     """Create an outstanding zone on its group's enabled agentless servers.
 
@@ -1714,6 +1759,7 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             in_place |= held_back & (
                 moved | await _servers_sharing_our_copy(s, zone, servers, in_place)
             )
+        take_live = await _zones_to_take_live(s, zone, servers, in_place)
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
             apex = await technitium_api_apex.zone_apex_for(s, zone)
@@ -1751,7 +1797,10 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                     outcomes[server.id] = None
                 else:
                     outcomes[server.id], made = await _create_zone_at_provider(
-                        server, zone, only_ours=server.id in held_back
+                        server,
+                        zone,
+                        only_ours=server.id in held_back,
+                        take_live=server.id in take_live,
                     )
                     if made:
                         created.append(str(server.id))
