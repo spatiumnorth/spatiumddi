@@ -3156,6 +3156,8 @@ server in the group.
 to `pxe_profile`. The scope create / edit modal surfaces a "PXE
 profile" picker; null = no PXE on this scope.
 
+**What Kea accepts (#6543, #6554, #6547).** `next_server` must be an IPv4 address; a stored host name is not sent, and the console says so. A boot file name is at most 127 bytes; a stored one of more than 128 bytes is not sent. Kea also sends a scope's own Bootfile Name (option 67) to clients that ask for it, which UEFI firmware does, so that name wins over the profile's there. The scope dialog warns when both are set.
+
 **Kea render.** When a scope has a PXE profile attached, each rule
 (arch-match) selects its clients by vendor class (option 60) and
 architecture (option 93). A rule of the kind `ipxe_chain` also requires the

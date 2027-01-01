@@ -37,6 +37,7 @@ import { Modal } from "@/components/ui/modal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { mergeList } from "./dhcpOptionKeys";
+import { isIpv4 } from "@/lib/ipv4";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -271,6 +272,12 @@ function ProfileCard({
         <p>
           <span className="text-muted-foreground">next-server:</span>{" "}
           <code className="font-mono">{profile.next_server}</code>
+          {!isIpv4(profile.next_server) && (
+            <span className="text-amber-700 dark:text-amber-400">
+              {" "}
+              (not sent: not an IPv4 address)
+            </span>
+          )}
         </p>
         {profile.matches.length === 0 ? (
           <p className="text-muted-foreground">
@@ -515,6 +522,9 @@ function ProfileEditorForm({
               required
               placeholder="10.0.0.5"
             />
+            <span className="block text-muted-foreground">
+              An IPv4 address; Kea takes no host name here.
+            </span>
           </Field>
         </div>
         <Field label="Description (optional)">

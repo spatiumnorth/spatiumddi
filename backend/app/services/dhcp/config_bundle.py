@@ -759,8 +759,8 @@ async def _assemble_pxe_classes(
                 match_expression=_build_pxe_match_expression(
                     m.vendor_class_match, m.arch_codes, m.match_kind
                 ),
-                next_server=str(prof.next_server),
-                boot_file_name=m.boot_filename,
+                next_server=_loadable_next_server(prof),
+                boot_file_name=_loadable_boot_file(prof, m),
                 is_ipxe_chain=(m.match_kind == "ipxe_chain"),
                 # Chain rules sort first, so ``chained`` is complete here.
                 excludes_ipxe=(m.match_kind != "ipxe_chain" and prof.id in chained),
@@ -770,6 +770,24 @@ async def _assemble_pxe_classes(
             chained.add(prof.id)
         names.setdefault(prof.id, []).append(name)
     return tuple(out), {pid: tuple(n) for pid, n in names.items()}
+
+
+def _loadable_next_server(prof: Any) -> str:
+    """The profile's next-server if Kea can be given it (#6554), else ""."""
+    value = str(prof.next_server).strip()
+    if is_ipv4(value):
+        return value
+    _log_left_out("pxe_next_server", f"{prof.name} ({prof.id})", f"{value!r} is no IPv4 address")
+    return ""
+
+
+def _loadable_boot_file(prof: Any, match: Any) -> str:
+    """The rule's boot file, or "" when Kea cannot take it (#6543). The class
+    stays, so a pool restricted to it keeps serving."""
+    if len(match.boot_filename.encode("utf-8")) <= BOOT_FILE_KEA_REFUSES_ABOVE:
+        return str(match.boot_filename)
+    _log_left_out("pxe_boot_filename", f"{prof.name} ({match.id})", "longer than Kea's field")
+    return ""
 
 
 async def _assemble_phone_classes(

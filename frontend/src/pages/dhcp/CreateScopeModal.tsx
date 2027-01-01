@@ -9,6 +9,7 @@ import {
   type DHCPScope,
   type DHCPOption,
 } from "@/lib/api";
+import { isIpv4 } from "@/lib/ipv4";
 import {
   Modal,
   Field,
@@ -1415,6 +1416,12 @@ export function PXEProfileSection({
           <p>
             <strong>next-server:</strong>{" "}
             <code className="font-mono">{selected.next_server}</code>
+            {!isIpv4(selected.next_server) && (
+              <span className="text-amber-700 dark:text-amber-400">
+                {" "}
+                (not sent: not an IPv4 address)
+              </span>
+            )}
           </p>
           <p className="mt-0.5">
             <strong>matches</strong> (priority order):
