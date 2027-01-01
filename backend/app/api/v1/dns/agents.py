@@ -114,6 +114,7 @@ from app.services.dns.agent_token import (
 )
 from app.services.dns.blocklist_pack import renders_packed_blocklists
 from app.services.dns.bundle_dirty import enqueue_renders, mark_bundles_dirty
+from app.services.dns.ingest import forget_reporting_engine
 from app.services.dns.new_object_defaults import add_group_with_defaults
 from app.services.dns.record_ops import (
     ack_op,
@@ -787,6 +788,8 @@ async def agent_register(
             pending_approval = True
             logger.warning("dns_agent_fingerprint_mismatch", server_id=str(server.id))
         server.agent_fingerprint = body.fingerprint
+        if server.driver != body.driver:
+            await forget_reporting_engine(db, server.id)
         server.driver = body.driver
         server.roles = body.roles
         server.status = "active"

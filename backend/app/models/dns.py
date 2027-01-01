@@ -142,6 +142,13 @@ class DNSIngestSnapshot(Base):
     ``(name, type, value)`` keys the server held, after the managed-name and
     daemon-owned filters. See ``app.services.dns.ingest``.
 
+    ``managed_held`` is what each engine of this server was seen to hold that
+    the database had too, so a record deleted here that a server still holds is
+    not taken back as a writer's (#7517): ``{"driver": <engine of the last
+    report>, "view": <view id or "">, <engine>: [[name, TYPE, value, priority,
+    weight, port, "m" managed | "x" mirror], ...]}``. NULL: a row from before
+    the column, which says nothing.
+
     One row per ``(server, zone)``, replaced on every report from an enabled
     server (a paused one keeps its pre-pause row). Purged with the other
     per-server zone state when a server or zone changes group. Never aged
@@ -166,6 +173,7 @@ class DNSIngestSnapshot(Base):
     record_keys: Mapped[list] = mapped_column(
         JSONB, nullable=False, server_default=sa_text("'[]'::jsonb")
     )
+    managed_held: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     reported_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

@@ -3532,6 +3532,32 @@ agents. A record arriving on two servers in the same sweep is mirrored once
 * **A correction that keeps failing** (the op reaches `failed` after its
   retry budget) is queued again after 6 hours, not on every 180 s report.
 
+**A record deleted here is not taken back (#7517).** A server can still hold a
+record after it was deleted in SpatiumDDI: it was disabled when the delete went
+out, or its PowerDNS store is from before an engine switch (a render never
+removes RRsets from a zone that accepts updates). The read-back used to mirror
+it as a writer's record, and it was answered again. The stored report now also
+keeps, per engine, what the server was seen to hold that the database had too
+(`managed_held`), and our record ops say what else was put there since. A value
+from either that the database no longer has is a leftover, in groups of any size:
+it is not mirrored or sent to other servers, and that server is sent a per-value
+delete once it is enabled (`dns_ingest_deleted_record_held` in the API log).
+
+What is never deleted, and so stays or comes back as a client's record:
+
+- a value SpatiumDDI never had, including another value a client added at a
+  managed name;
+- a value written again after our delete was applied, or after a report without
+  it;
+- anything on the first report after the upgrade that added `managed_held`;
+- a record a server never reported and never got by a record op, and one made
+  and deleted before an engine switch with no read-back in between.
+
+A client that writes the very value a switched-off server still holds cannot be
+told apart from the leftover, and that value is removed. Where the name and type
+are still managed (an edited value) no delete is sent: the re-render on
+re-enable or engine switch replaces the RRset.
+
 **Sync with server(s) imports reach the other servers too (#2654).** A
 record that *Sync with server* / *Sync with servers* or the scheduled pull
 imports from one agent server is queued to the group's other enabled agent

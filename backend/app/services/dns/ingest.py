@@ -56,6 +56,19 @@ the whole-RRset replace an operator's edit sends: the database only knows the
 values that have been reported, and a replace would wipe any other value the
 target server holds at that name.
 
+**Deleted records** (#7517). A server can still hold a record that was
+deleted here: it was disabled when the delete went out, or its PowerDNS store
+is from before an engine switch (a render never sweeps a dynamic zone's absent
+RRsets). Taken as a writer's, the record came straight back. So the snapshot
+also keeps what the server was seen to hold that the database had too
+(``managed_held``, per engine), plus what our record ops applied to it since.
+Such a value that the database no longer has is a leftover: it is not mirrored,
+and that server is sent a per-value delete. It is forgotten once a report lacks
+it, or once a delete of ours has applied, so a client that writes the same value
+again is taken as new. Where the (name, type) is still managed nothing is sent:
+the render replaces that RRset. A snapshot from before this column says nothing,
+so the first report after an upgrade deletes nothing.
+
 **Split-horizon.** A zone rendered into several views has one copy per view,
 and an RFC 2136 write lands in one of them. The report names the view whose
 copy the agent read (the endpoint files it under that view's zone row), and a
@@ -69,7 +82,7 @@ before the view field) mirrors exactly as before: every mirror row of the
 zone is in play and new rows are unscoped. A learned row's view never moves
 the zone itself (``pool_geo.places_zone``).
 
-The server a record came from is never sent an op for it: it already holds
+The server a record came from is never sent an op to add it: it already holds
 the record. A disabled server's report is ignored and its snapshot is kept
 as it was when it was paused, so on re-enable the changes a writer made on it
 meanwhile read as changes. The re-render a re-enable forces (#2281) waits
@@ -84,7 +97,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import is_agentless
@@ -303,12 +316,8 @@ async def reconcile_external_records(
         await _full_reconcile(db, zone, desired, external_by_key, result, mirror_view_id)
         return result
 
-    if not await _enabled_agent_peers(db, zone, server):
-        await _full_reconcile(db, zone, desired, external_by_key, result, mirror_view_id)
-        await _save_snapshot(db, server, zone, set(desired))
-        return result
-
-    if not server.is_enabled:
+    has_peers = bool(await _enabled_agent_peers(db, zone, server))
+    if has_peers and not server.is_enabled:
         # A paused server is sent no ops, so what it holds says nothing about
         # what its peers should serve: it does not drive the mirror. Its
         # snapshot is deliberately NOT updated. When it is enabled again its
@@ -319,11 +328,252 @@ async def reconcile_external_records(
         result.mode = "disabled_reporter"
         return result
 
-    result.mode = "multi"
-    await _transition_reconcile(
-        db, zone, server, desired, external_by_key, managed_nt, result, mirror_view_id
+    # #7517 — what this server still holds of records deleted here. Taken out
+    # of the report before either path can read it as a writer's record.
+    visible = [
+        r
+        for r in existing
+        if report_view_id is None or r.view_id is None or r.view_id == report_view_id
+    ]
+    held = await _sort_out_deleted(
+        db, zone, server, incoming, visible, managed_nt, report_view_id, placeholder_in_use
     )
+    for rec in held.leftovers:
+        k = _key(rec.name, rec.record_type, rec.value)
+        if k in desired and _identity(desired[k], zone) == _identity(rec, zone):
+            del desired[k]
+
+    if has_peers:
+        result.mode = "multi"
+        await _transition_reconcile(
+            db,
+            zone,
+            server,
+            desired,
+            external_by_key,
+            managed_nt,
+            result,
+            mirror_view_id,
+            held.state,
+        )
+    else:
+        await _full_reconcile(db, zone, desired, external_by_key, result, mirror_view_id)
+        await _save_snapshot(db, server, zone, set(desired), held.state)
+
+    # A disabled server is sent nothing; it gets the delete on a later report.
+    if held.to_delete and server.is_enabled:
+        await _delete_leftovers(db, zone, server, held.to_delete, result)
     return result
+
+
+# (name, type, canonical value, priority, weight, port): ``pull_from_server``'s
+# record identity, so a stored value and what the server prints for it match.
+_Identity = tuple[str, str, str, int | None, int | None, int | None]
+
+
+def _identity(rec: Any, zone: DNSZone) -> _Identity:
+    from app.services.dns.pull_from_server import _key as record_key  # noqa: PLC0415
+
+    # Agent engines read a target with no trailing dot against the zone.
+    return record_key(rec, zone.name, relative_targets=True)
+
+
+@dataclass
+class _Held:
+    state: dict[str, Any]  # the new ``managed_held``
+    leftovers: list[IncomingRecord] = field(default_factory=list)  # never mirrored
+    to_delete: list[IncomingRecord] = field(default_factory=list)  # remove from the server
+
+
+@dataclass(frozen=True)
+class _OpEffect:
+    present: bool  # whether the op leaves the value on the server
+    state: str
+    applied_at: datetime | None
+
+
+async def _sort_out_deleted(
+    db: AsyncSession,
+    zone: DNSZone,
+    server: DNSServer,
+    incoming: list[IncomingRecord],
+    visible: list[DNSRecord],
+    managed_nt: set[tuple[str, str]],
+    view_id: Any,
+    placeholder_glue: bool,
+) -> _Held:
+    """Find the reported values that are left over from a delete here (#7517).
+
+    ``visible``: the live rows the reported copy can hold.
+    """
+    snap = await db.get(DNSIngestSnapshot, (server.id, zone.id))
+    old: dict[str, Any] = dict((snap.managed_held if snap else None) or {})
+    view = str(view_id or "")
+    if old.get("view", view) != view:
+        old = {}
+    # None: nothing to go by (a snapshot from before the column). No snapshot at
+    # all is a server that never reported, so only our own ops can have put a
+    # value there.
+    baseline = [] if snap is None else old.get(server.driver)
+    # Applied ops only say what this engine holds if it also sent the previous
+    # report (``forget_reporting_engine`` clears it on a switch).
+    same_engine = snap is None or old.get("driver") == server.driver
+    since: datetime | None = None
+    if snap is None:
+        since = datetime.min.replace(tzinfo=UTC)
+    elif same_engine:
+        since = snap.reported_at - OP_ATTRIBUTION_SLACK
+
+    in_db: dict[_Identity, str] = {}
+    for row in visible:
+        kind = "x" if row.import_source == EXTERNAL_IMPORT_SOURCE else "m"
+        in_db[_identity(row, zone)] = kind
+
+    evidence: dict[_Identity, str] = {}
+    for n, t, v, prio, weight, port, kind in baseline or []:
+        evidence[(n, t, v, prio, weight, port)] = kind
+
+    effects: dict[_Identity, _OpEffect] = {}
+    if baseline is not None:
+        effects = await _op_effects(db, zone, server, since)
+
+    out = _Held(state={k: v for k, v in old.items() if k not in ("driver", "view")})
+    out.state.update(driver=server.driver, view=view)
+    keep: dict[_Identity, str] = {}
+    now = datetime.now(UTC)
+    for rec in incoming:
+        if rec.record_type.upper() in _IGNORED_TYPES or _is_apex_ns(rec.name, rec.record_type):
+            continue
+        # The renderer's own glue, never a leftover to delete.
+        if placeholder_glue and _is_placeholder_glue(rec.name, rec.record_type, rec.value):
+            continue
+        ident = _identity(rec, zone)
+        if ident in in_db:
+            keep[ident] = in_db[ident]
+            continue
+        op = effects.get(ident)
+        kind = evidence.get(ident)
+        if kind is None and op is not None and op.present and op.state == "applied":
+            kind = "m"  # put there by us since the last report
+        if kind is None:
+            continue  # a writer's
+        managed_name = (ident[0] or "@", ident[1]) in managed_nt
+        if managed_name:
+            # The render replaces this RRset. A mirror a managed record took
+            # the name from is not remembered: it was a writer's value.
+            if kind == "m":
+                keep[ident] = kind
+            continue
+        if op is not None and not op.present and op.state == "applied":
+            if op.applied_at is not None and op.applied_at < now - OP_ATTRIBUTION_SLACK:
+                continue  # our delete landed and it is back: written again
+        keep[ident] = kind
+        out.leftovers.append(rec)
+        # A delete that is queued, just landed or failed lately is not repeated.
+        if op is None or op.present:
+            out.to_delete.append(rec)
+
+    out.state[server.driver] = [[*ident, kind] for ident, kind in sorted(keep.items(), key=str)]
+    return out
+
+
+async def _op_effects(
+    db: AsyncSession, zone: DNSZone, server: DNSServer, since: datetime | None
+) -> dict[_Identity, _OpEffect]:
+    """What the newest of ``server``'s record ops does to each value: queued
+    ones, ones failed within ``FAILED_OP_BACKOFF`` and, with ``since``, ones
+    applied after it."""
+    from app.services.dns.record_ops import QUEUED_OP_STATES  # noqa: PLC0415
+
+    conds = [
+        DNSRecordOp.state.in_(QUEUED_OP_STATES),
+        (DNSRecordOp.state == "failed")
+        & (DNSRecordOp.updated_at >= datetime.now(UTC) - FAILED_OP_BACKOFF),
+    ]
+    if since is not None:
+        conds.append((DNSRecordOp.state == "applied") & (DNSRecordOp.applied_at >= since))
+    rows = (
+        await db.execute(
+            select(DNSRecordOp.op, DNSRecordOp.record, DNSRecordOp.state, DNSRecordOp.applied_at)
+            .where(
+                DNSRecordOp.server_id == server.id,
+                DNSRecordOp.zone_id == zone.id,
+                or_(*conds),
+            )
+            .order_by(DNSRecordOp.created_at, DNSRecordOp.seq)
+        )
+    ).all()
+
+    out: dict[_Identity, _OpEffect] = {}
+    # The values seen so far at each (name, type), for a whole-RRset op that
+    # removes them.
+    seen: dict[tuple[str, str], set[_Identity]] = {}
+    for op, record, state, applied_at in rows:
+        name, rtype = str(record.get("name") or "@"), str(record.get("type") or "").upper()
+
+        def ident(value: dict[str, Any]) -> _Identity:
+            return _identity(
+                IncomingRecord(
+                    name=name,  # noqa: B023 — called within this iteration
+                    record_type=rtype,  # noqa: B023
+                    value=str(value.get("value") or ""),
+                    priority=value.get("priority"),
+                    weight=value.get("weight"),
+                    port=value.get("port"),
+                ),
+                zone,
+            )
+
+        own = ident(record)
+        touched = {own: op != "delete" and record.get("rrset_action") != "delete_value"}
+        rrset = record.get("rrset")
+        at_name = seen.setdefault((own[0], rtype), set())
+        if rrset is not None:
+            members = {ident(m) for m in rrset.get("members") or []}
+            touched = {i: i in members for i in at_name | members | {own}}
+        at_name.update(touched)
+        for i, present in touched.items():
+            out[i] = _OpEffect(present, state, applied_at)
+    return out
+
+
+async def _delete_leftovers(
+    db: AsyncSession,
+    zone: DNSZone,
+    server: DNSServer,
+    records: list[IncomingRecord],
+    result: IngestResult,
+) -> None:
+    from app.services.dns.record_ops import enqueue_agent_record_ops  # noqa: PLC0415
+    from app.services.dns.serial import bump_zone_serial  # noqa: PLC0415
+
+    ops = [learned_record_op("delete", r) for r in records]
+    serial = bump_zone_serial(zone)
+    for o in ops:
+        o["target_serial"] = serial
+    await db.flush()
+    queued = await enqueue_agent_record_ops(db, zone, ops, only_server_ids={server.id})
+    result.corrections += queued
+    logger.info(
+        "dns_ingest_deleted_record_held",
+        zone=zone.name,
+        server=str(server.id),
+        queued=queued,
+        records=[f"{r.name} {r.record_type.upper()} {r.value}" for r in records[:10]],
+        detail="the server still holds records deleted here; not taken back, delete sent",
+    )
+
+
+async def forget_reporting_engine(db: AsyncSession, server_id: Any) -> None:
+    """The server's DNS engine changed: ops applied from here on say nothing
+    about what the previous engine's store holds (#7517)."""
+    await db.execute(
+        text(
+            "UPDATE dns_ingest_snapshot SET managed_held = managed_held - 'driver' "
+            "WHERE server_id = :sid AND managed_held IS NOT NULL"
+        ),
+        {"sid": server_id},
+    )
 
 
 async def _full_reconcile(
@@ -389,6 +639,7 @@ async def _transition_reconcile(
     managed_nt: set[tuple[str, str]],
     result: IngestResult,
     view_id: Any = None,
+    managed_held: dict[str, Any] | None = None,
 ) -> None:
     """Several agent servers: act on what changed on ``server`` (#2654)."""
     from app.services.dns.record_ops import (  # noqa: PLC0415 — record_ops imports models heavily
@@ -470,7 +721,7 @@ async def _transition_reconcile(
         result.corrections = await enqueue_agent_record_ops(
             db, zone, self_ops, only_server_ids={server.id}
         )
-    await _save_snapshot(db, server, zone, carried)
+    await _save_snapshot(db, server, zone, carried, managed_held)
     if result.peer_ops or result.corrections or result.deferred:
         logger.info(
             "dns_ingest_multi_server",
@@ -633,7 +884,11 @@ async def server_ops_touching(
 
 
 async def _save_snapshot(
-    db: AsyncSession, server: DNSServer, zone: DNSZone, keys: set[tuple[str, str, str]]
+    db: AsyncSession,
+    server: DNSServer,
+    zone: DNSZone,
+    keys: set[tuple[str, str, str]],
+    managed_held: dict[str, Any] | None,
 ) -> None:
     """Replace ``server``'s stored report for ``zone``. The caller holds the
     zone row lock, so two reports for one (server, zone) cannot race."""
@@ -645,11 +900,13 @@ async def _save_snapshot(
                 server_id=server.id,
                 zone_id=zone.id,
                 record_keys=payload,
+                managed_held=managed_held,
                 reported_at=datetime.now(UTC),
             )
         )
     else:
         snap.record_keys = payload
+        snap.managed_held = managed_held
         snap.reported_at = datetime.now(UTC)
     await db.flush()
 
@@ -671,6 +928,7 @@ __all__ = [
     "FAILED_OP_BACKOFF",
     "OP_ATTRIBUTION_SLACK",
     "ServerOps",
+    "forget_reporting_engine",
     "learned_record_op",
     "server_ops_touching",
     "IncomingRecord",

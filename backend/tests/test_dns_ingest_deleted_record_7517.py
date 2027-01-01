@@ -1,0 +1,310 @@
+"""A record deleted here is not taken back from a server that still holds it (#7517).
+
+Drives the real ingest endpoint as an agent and deletes through the real record
+API, then reads the database and the record ops.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import timedelta
+from typing import Any
+
+from httpx import AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import create_access_token, hash_password
+from app.models.auth import User
+from app.models.dns import DNSIngestSnapshot, DNSRecord, DNSRecordOp, DNSServer, DNSZone
+from app.services.dns.ingest import forget_reporting_engine
+from tests.test_dns_ingest_multi_server_2654 import (
+    _apply_all,
+    _group,
+    _mirrors,
+    _ops,
+    _post,
+    _set_enabled,
+)
+
+WWW = {"name": "www", "record_type": "A", "value": "192.0.2.10", "ttl": 300}
+
+
+async def _token(db: AsyncSession) -> dict[str, str]:
+    tag = uuid.uuid4().hex[:8]
+    user = User(
+        username=f"a-{tag}",
+        email=f"{tag}@example.com",
+        display_name="A",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db.add(user)
+    await db.commit()
+    return {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+
+def _url(zone: DNSZone) -> str:
+    return f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}/records"
+
+
+async def _create(
+    client: AsyncClient, db: AsyncSession, zone: DNSZone, **body: Any
+) -> dict[str, Any]:
+    body = {"name": "www", "record_type": "A", "value": "192.0.2.10", "ttl": 300} | body
+    r = await client.post(_url(zone), json=body, headers=await _token(db))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+async def _delete(client: AsyncClient, db: AsyncSession, zone: DNSZone, rec: dict) -> None:
+    r = await client.delete(f"{_url(zone)}/{rec['id']}", headers=await _token(db))
+    assert r.status_code == 204, r.text
+
+
+async def _live(db: AsyncSession, zone: DNSZone) -> list[tuple[str, str]]:
+    rows = await db.execute(
+        select(DNSRecord.name, DNSRecord.value)
+        .where(DNSRecord.zone_id == zone.id, DNSRecord.deleted_at.is_(None))
+        .execution_options(populate_existing=True)
+    )
+    return sorted((n, v) for n, v in rows)
+
+
+async def _deletes(db: AsyncSession, zone: DNSZone, server: DNSServer) -> list[DNSRecordOp]:
+    return [
+        o
+        for o in await _ops(db, zone)
+        if o.server_id == server.id and o.record.get("rrset_action") == "delete_value"
+    ]
+
+
+async def _age_ops(db: AsyncSession, zone: DNSZone) -> None:
+    """Move applied ops and reports back, as if a sweep interval had passed."""
+    gap = timedelta(seconds=180)
+    await db.execute(
+        update(DNSRecordOp)
+        .where(DNSRecordOp.zone_id == zone.id)
+        .values(applied_at=DNSRecordOp.applied_at - gap)
+    )
+    await db.execute(
+        update(DNSIngestSnapshot)
+        .where(DNSIngestSnapshot.zone_id == zone.id)
+        .values(reported_at=DNSIngestSnapshot.reported_at - gap)
+    )
+    await db.commit()
+
+
+async def _held_then_disabled_and_deleted(
+    client: AsyncClient, db: AsyncSession, zone: DNSZone, server: DNSServer
+) -> dict:
+    rec = await _create(client, db, zone)
+    await _apply_all(db, zone)
+    await _post(client, server, [WWW])
+    await _set_enabled(db, server, False)
+    await _delete(client, db, zone, rec)
+    return rec
+
+
+async def test_single_server_off_then_delete_stays_deleted(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "powerdns")
+    await _held_then_disabled_and_deleted(client, db_session, zone, ns1)
+
+    for _ in range(2):  # still off
+        r = await _post(client, ns1, [WWW])
+        assert (r["added"], r["corrections"]) == (0, 0)
+    assert await _live(db_session, zone) == []
+
+    await _set_enabled(db_session, ns1, True)
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 1)
+    (op,) = await _deletes(db_session, zone, ns1)
+    assert (op.op, op.record["name"], op.record["value"]) == ("delete", "www", "192.0.2.10")
+    r = await _post(client, ns1, [WWW])  # queued: not repeated
+    assert (r["added"], r["corrections"]) == (0, 0)
+
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    await _post(client, ns1, [])
+    # A client writes the same value later: it is new.
+    r = await _post(client, ns1, [WWW])
+    assert r["added"] == 1
+    assert await _mirrors(db_session, zone) == [("www", "192.0.2.10")]
+
+
+async def test_record_created_and_deleted_between_two_reports(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _set_enabled(db_session, ns1, False)
+    await _delete(client, db_session, zone, rec)
+    r = await _post(client, ns1, [WWW])
+    assert r["added"] == 0
+    assert await _live(db_session, zone) == []
+
+
+async def test_server_of_a_group_off_does_not_spread_the_deleted_record(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1, ns2) = await _group(db_session, "bind9", "bind9")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await _post(client, ns2, [WWW])
+    await _set_enabled(db_session, ns2, False)
+    await _delete(client, db_session, zone, rec)
+    await _apply_all(db_session, zone)
+    await _set_enabled(db_session, ns2, True)
+    await _age_ops(db_session, zone)
+
+    r = await _post(client, ns2, [WWW])
+    assert (r["added"], r["peer_ops"], r["corrections"]) == (0, 0, 1)
+    assert await _live(db_session, zone) == []
+    assert len(await _deletes(db_session, zone, ns2)) == 1
+    assert await _deletes(db_session, zone, ns1) == []
+
+
+async def test_engine_switch_both_ways(client: AsyncClient, db_session: AsyncSession) -> None:
+    zone, (ns1,) = await _group(db_session, "powerdns")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+
+    # To BIND9, delete there (BIND9 applies it; PowerDNS' store is untouched),
+    # and back without BIND9 ever having reported.
+    async def _switch(driver: str) -> None:
+        await forget_reporting_engine(db_session, ns1.id)
+        ns1.driver = driver
+        await db_session.commit()
+
+    await _switch("bind9")
+    await _delete(client, db_session, zone, rec)
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    await _switch("powerdns")
+
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 1)
+    assert await _live(db_session, zone) == []
+
+
+async def test_old_value_of_an_edit_then_deleted_name(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "powerdns")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await _set_enabled(db_session, ns1, False)
+    r = await client.put(
+        f"{_url(zone)}/{rec['id']}",
+        json={"value": "192.0.2.20"},
+        headers=await _token(db_session),
+    )
+    assert r.status_code == 200, r.text
+    await _post(client, ns1, [WWW])  # managed name: skipped, remembered
+    await _delete(client, db_session, zone, rec)
+    r = await _post(client, ns1, [WWW])
+    assert r["added"] == 0
+    assert await _live(db_session, zone) == []
+
+
+async def test_learned_record_deleted_by_a_person(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    await _post(client, ns1, [WWW])
+    await _post(client, ns1, [WWW])
+    await _set_enabled(db_session, ns1, False)
+    row = (
+        await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
+    ).scalar_one()
+    await _delete(client, db_session, zone, {"id": row.id})
+    await _set_enabled(db_session, ns1, True)
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 1)
+
+
+async def test_a_clients_other_value_at_a_managed_name_is_never_deleted(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    theirs = {**WWW, "value": "192.0.2.99"}
+    await _post(client, ns1, [WWW, theirs])
+    await _delete(client, db_session, zone, rec)
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    r = await _post(client, ns1, [theirs])
+    assert (r["added"], r["corrections"]) == (1, 0)
+    assert await _live(db_session, zone) == [("www", "192.0.2.99")]
+
+
+async def test_written_again_before_the_first_report_after_our_delete(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await _delete(client, db_session, zone, rec)
+    await _apply_all(db_session, zone)  # the server dropped it
+    await _age_ops(db_session, zone)
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (1, 0)
+
+
+async def test_a_report_taken_while_the_delete_landed_is_not_mirrored(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await _delete(client, db_session, zone, rec)
+    await _apply_all(db_session, zone)
+    r = await _post(client, ns1, [WWW])  # read just before the apply
+    assert (r["added"], r["corrections"]) == (0, 0)
+
+
+async def test_first_report_after_an_upgrade_deletes_nothing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await db_session.execute(
+        update(DNSIngestSnapshot).where(DNSIngestSnapshot.zone_id == zone.id)
+        # A row from before the column existed.
+        .values(managed_held=None)
+    )
+    await db_session.commit()
+    await _set_enabled(db_session, ns1, False)
+    await _delete(client, db_session, zone, rec)
+    await _set_enabled(db_session, ns1, True)
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (1, 0)
+    assert await _deletes(db_session, zone, ns1) == []
+
+
+async def test_restored_record_is_left_alone(client: AsyncClient, db_session: AsyncSession) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    rec = await _held_then_disabled_and_deleted(client, db_session, zone, ns1)
+    await _post(client, ns1, [WWW])
+    await db_session.execute(
+        update(DNSRecord)
+        .where(DNSRecord.id == uuid.UUID(rec["id"]))
+        .values(deleted_at=None, deletion_batch_id=None)
+        .execution_options(include_deleted=True)
+    )
+    await db_session.commit()
+    await _set_enabled(db_session, ns1, True)
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 0)
+    assert await _live(db_session, zone) == [("www", "192.0.2.10")]
