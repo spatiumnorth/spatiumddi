@@ -4402,6 +4402,26 @@ def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> s
     return f"{name} ({kind} zone on the server)"
 
 
+def _windows_primary_in_place_of(
+    server: DNSServer, zone: DNSZone, meta: dict[str, Any]
+) -> str | None:
+    """Why the Windows server's zone of this name is not the one SpatiumDDI
+    holds, or None (#7390): a primary zone where ours is a forward, stub or
+    secondary one, as a version before #6170 made it. A conditional forwarder
+    or a secondary zone on the server is not reported."""
+    if server.driver != "windows_dns" or meta.get("zone_type") != "Primary":
+        return None
+    if zone.zone_type not in ("forward", "stub", "secondary"):
+        return None
+    does = "forwards nothing" if zone.zone_type == "forward" else "transfers nothing"
+    return (
+        f"the server has a primary zone of this name, which answers for these names "
+        f"itself and {does}, while SpatiumDDI holds a {zone.zone_type} zone. An earlier "
+        "version made such a zone empty: delete it in DNS Manager on the server and "
+        f"make the {zone.zone_type} zone there by hand."
+    )
+
+
 async def _sync_single_server(
     db: DB,
     server: DNSServer,
@@ -4564,6 +4584,10 @@ async def _sync_single_server(
         for zone in db_zones_res.scalars().all():
             bare = zone.name.rstrip(".")
             if bare in server_zone_set:
+                # #7390 — say it; nothing is changed on the server.
+                wrong = _windows_primary_in_place_of(server, zone, zone_meta_by_name.get(bare, {}))
+                if wrong is not None:
+                    zones_push_to_server_errors.append(f"{bare}: {wrong}")
                 seen.append((zone, None, False))
                 continue
             try:
@@ -4637,6 +4661,10 @@ async def _sync_single_server(
                 zones_skipped_system.append(
                     _skipped_zone_label(server, zone.name.rstrip("."), meta)
                 )
+                continue
+            # #7390 — its records are not those of the zone SpatiumDDI holds,
+            # so none is read into it (step 3 has said so).
+            if _windows_primary_in_place_of(server, zone, meta) is not None:
                 continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()

@@ -2600,7 +2600,7 @@ Remove-DnsServerZone -Name "corp.example.com" -Force
 
 Both are idempotent: the driver probes for the zone first, so a missing zone on delete is a no-op.
 
-- Only **primary** zones are created on Windows; a forward, stub or secondary zone is refused ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). On a server that is not a domain controller the zone is file-backed.
+- Only **primary** zones are created on Windows; a forward, stub or secondary zone is refused ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). On a server that is not a domain controller the zone is file-backed. A version before 1.1.2 made an empty primary zone for such a zone instead. **Sync with Servers** reports each one the server still holds as a primary zone, and reads and writes nothing there ([#7390](https://github.com/spatiumnorth/spatiumddi/issues/7390)): delete it in DNS Manager and make the forward, stub or secondary zone on the server by hand.
 - Only a primary zone is ever removed from Windows. Sync does not import Windows secondary, stub or forwarder zones ([#6164](https://github.com/spatiumnorth/spatiumddi/issues/6164)).
 - Moving a zone out of a Windows group deletes it there, so the move is refused while the server holds records SpatiumDDI does not: ones not synced yet, or types it cannot read ([#6171](https://github.com/spatiumnorth/spatiumddi/issues/6171)).
 
