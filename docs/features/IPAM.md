@@ -1338,7 +1338,9 @@ NULL or empty, as a DHCP reservation made without one has it),
 issues a PTR lookup against the configured resolvers, and fills:
 
 - `hostname` ← the **short, leftmost label** of the PTR FQDN
-  (`server01` from `server01.corp.example.com`);
+  (`server01` from `server01.corp.example.com`). A label that is not a
+  legal host name is folded into one (`web_01` is stored as `web-01`),
+  and a row whose label has nothing usable stays without a name;
 - `description` ← the **full PTR FQDN**, but **only when the description
   is currently empty** so an operator's note is never clobbered. (The
   dedicated `fqdn` column is intentionally left to the forward-DNS sync,

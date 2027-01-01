@@ -264,3 +264,59 @@ async def test_populate_names_rows_whose_hostname_is_empty(
 
     assert result["updated"] == 2
     assert [r.hostname for r in rows] == ["h31", "h32", "kept"]
+
+
+async def test_populate_folds_a_label_that_is_no_host_name(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subnet = await _make_subnet(db_session)
+    rows = [
+        IPAddress(subnet_id=subnet.id, address=f"192.0.2.{n}", status="discovered")
+        for n in (41, 42, 43, 44)
+    ]
+    db_session.add_all(rows)
+    await db_session.flush()
+    monkeypatch.setattr(
+        reverse_dns,
+        "resolve_ptr",
+        _fake_ptr(
+            {
+                "192.0.2.41": "web_01.example.com",
+                "192.0.2.42": "_lab2.example.com",
+                "192.0.2.43": "PC-9.example.com",
+                "192.0.2.44": "_.example.com",
+            }
+        ),
+    )
+
+    await populate_reverse_dns(db_session, resolvers=RESOLVERS)
+
+    assert [r.hostname for r in rows] == ["web-01", "lab2", "PC-9", None]
+    assert rows[0].description == "web_01.example.com"
+
+
+async def test_a_stored_name_the_rule_refuses_does_not_block_an_edit(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#7171: rows an earlier sweep named ``web_01`` can still be saved."""
+    _user, token = await _make_user(db_session)
+    headers = {"Authorization": f"Bearer {token}"}
+    subnet = await _make_subnet(db_session)
+    row = IPAddress(
+        subnet_id=subnet.id, address="192.0.2.50", status="discovered", hostname="web_01"
+    )
+    db_session.add(row)
+    await db_session.commit()
+    url = f"/api/v1/ipam/addresses/{row.id}"
+
+    r = await client.put(
+        url, headers=headers, json={"hostname": "web_01", "description": "front desk"}
+    )
+    assert r.status_code == 200, r.text
+    assert (r.json()["hostname"], r.json()["description"]) == ("web_01", "front desk")
+
+    # A changed name is still judged, in the same shape as before.
+    r = await client.put(url, headers=headers, json={"hostname": "web_02"})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"][0]["loc"] == ["body", "hostname"]
+    assert "not a valid host label" in r.json()["detail"][0]["msg"]

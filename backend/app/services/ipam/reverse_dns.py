@@ -25,7 +25,8 @@ Skipped:
 The sweep only ever touches rows with no name (``hostname`` NULL, or empty:
 a DHCP reservation made without one is stored as ``""``, #7170) so it never
 overwrites an existing name; once filled, a row drops out of the next
-sweep's candidate set.
+sweep's candidate set. A PTR label that is no legal host name is folded
+into one (``web_01`` is stored as ``web-01``, #7171).
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import sanitize_hostname_keep_case
 from app.models.ipam import IPAddress
 
 # Statuses worth a PTR lookup — real allocations / sightings an operator
@@ -151,7 +153,10 @@ async def populate_reverse_dns(
         # Re-check in case a concurrent writer filled it mid-sweep.
         if (ip_row.hostname or "").strip():
             continue
-        ip_row.hostname = short_label(fqdn)
+        name = sanitize_hostname_keep_case(short_label(fqdn))
+        if not name:
+            continue
+        ip_row.hostname = name
         # Never clobber an operator note — only write the FQDN when blank.
         if not (ip_row.description or "").strip():
             ip_row.description = fqdn

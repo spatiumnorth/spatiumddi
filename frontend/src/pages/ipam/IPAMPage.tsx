@@ -11424,8 +11424,12 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   }, [hostname, macAddress, dnsZoneId]);
 
   // Hostname is optional on edit (clearing it is allowed) — only validate
-  // when non-empty.
-  const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
+  // a changed, non-empty one: a stored name the rule refuses must not block
+  // an edit of something else (#7171).
+  const hostnameErr =
+    hostname.trim() && hostname !== (address.hostname ?? "")
+      ? hostnameError(hostname)
+      : null;
 
   // ── Tabs ────────────────────────────────────────────────────────────
   // EditAddressModal is also the "IP detail panel" surface — the
