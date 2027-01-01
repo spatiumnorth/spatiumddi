@@ -381,9 +381,11 @@ async def reconcile_external_records(
             held,
         )
     else:
-        await _full_reconcile(
+        behind = await _full_reconcile(
             db, zone, desired, external_by_key, result, mirror_view_id, held, managed_nt
         )
+        if behind and server.is_enabled:
+            await _send_lacked(db, zone, server, behind, result)
         await _save_snapshot(db, server, zone, set(desired), held.state)
 
     # A disabled server is sent nothing; it gets the delete on a later report.
@@ -418,9 +420,6 @@ class _Held:
     # This engine's list before this report; None when nothing is known.
     reported: set[_Identity] | None = None
     first: bool = False  # the first report since the server's engine changed
-    # Mirrors this report lacks that were never on this engine: every engine's
-    # list forgets them (``_forget_unreported``).
-    unreported: set[_Identity] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -720,8 +719,13 @@ async def _full_reconcile(
     view_id: Any = None,
     held: _Held | None = None,
     managed_nt: set[tuple[str, str]] | None = None,
-) -> None:
-    """The report is the whole truth: one agent server in the group (#641)."""
+) -> list[DNSRecord]:
+    """The report is the whole truth: one agent server in the group (#641).
+
+    Returns the mirrors it lacks that were never on the server's engine. Nobody
+    deleted those there, so they stay and the server is sent them: dropped, they
+    would be gone for good once the engine they came from starts from the
+    current configuration (#7517)."""
     for i, (k, rec) in enumerate(desired.items()):
         if i % _YIELD_EVERY == 0:
             await asyncio.sleep(0)
@@ -736,6 +740,7 @@ async def _full_reconcile(
     # "restoring" it would resurrect a record the writer withdrew, and a
     # churning writer would pile up soft-deleted rows. The trail is the audit
     # row the caller writes from ``removed_records`` (#2302).
+    behind: list[DNSRecord] = []
     for i, (k, row) in enumerate(external_by_key.items()):
         if i % _YIELD_EVERY == 0:
             await asyncio.sleep(0)
@@ -743,10 +748,39 @@ async def _full_reconcile(
             if held is not None and _nt(k) not in (managed_nt or set()):
                 if held.first:
                     continue
-                _never_reported(held, row, zone)
+                if _never_reported(held, row, zone):
+                    behind.append(row)
+                    continue
             await _drop_mirror(db, row, result)
-    if held is not None:
-        _forget_unreported(held)
+    return behind
+
+
+async def _send_lacked(
+    db: AsyncSession,
+    zone: DNSZone,
+    server: DNSServer,
+    rows: list[DNSRecord],
+    result: IngestResult,
+) -> None:
+    """Send ``server`` the mirrors its engine never had, unless an op for one is
+    queued or failed lately."""
+    from app.services.dns.record_ops import enqueue_agent_record_ops  # noqa: PLC0415
+    from app.services.dns.serial import bump_zone_serial  # noqa: PLC0415
+
+    # Only what blocks a correction is asked for, so no applied ops.
+    touching = await server_ops_touching(db, zone, server, None)
+    ops = [
+        learned_record_op("create", r)
+        for r in rows
+        if not touching.blocks_correction(_key(r.name, r.record_type, r.value))
+    ]
+    if not ops:
+        return
+    serial = bump_zone_serial(zone)
+    for o in ops:
+        o["target_serial"] = serial
+    await db.flush()
+    result.corrections += await enqueue_agent_record_ops(db, zone, ops, only_server_ids={server.id})
 
 
 def learned_record_op(op: str, rec: IncomingRecord | DNSRecord) -> dict[str, Any]:
@@ -858,7 +892,6 @@ async def _transition_reconcile(
         peer_ops.append(learned_record_op("delete", row))
         await _drop_mirror(db, row, result)
         del external_by_key[k]
-    # Nothing for ``_forget_unreported``: what was never here keeps its row.
 
     # A managed record now owns a mirror's (name, type): the operator's
     # declared state wins, exactly as in the single-server path. Drop the row
@@ -952,21 +985,7 @@ def _add_mirror(
 def _never_reported(held: _Held, row: DNSRecord, zone: DNSZone) -> bool:
     """Whether a mirror this report lacks was never on this engine, so that
     nobody deleted it there."""
-    ident = _identity(row, zone)
-    if held.reported is None or ident in held.reported:
-        return False
-    held.unreported.add(ident)
-    return True
-
-
-def _forget_unreported(held: _Held) -> None:
-    """The other engines' lists forget what was never on this one, or the way
-    back to one of them would delete the writer's record (#7517)."""
-    if not held.unreported:
-        return
-    for engine, rows in held.state.items():
-        if engine not in _STATE_KEYS and engine != held.state["driver"]:
-            held.state[engine] = [r for r in rows if tuple(r[:6]) not in held.unreported]
+    return held.reported is not None and _identity(row, zone) not in held.reported
 
 
 async def _drop_mirror(db: AsyncSession, row: DNSRecord, result: IngestResult) -> None:

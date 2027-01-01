@@ -3552,8 +3552,9 @@ What is never deleted, and so stays or comes back as a client's record:
   and on counts as applied;
 - anything on the first report after the upgrade that added `managed_held`;
 - a client's record that another DNS engine did not take over (PowerDNS refuses
-  some values): in a group the other servers keep it and this one is sent it
-  again, and with one server it is listed again after the switch back;
+  some values, or still ran on an older configuration): it stays listed, the
+  other servers of a group keep it, and this one is sent it again. So does one a
+  client deletes on the new engine before that engine has reported it once;
 - anything the first report after an engine switch lacks: the new engine may
   still run on an older configuration, so that report only adds;
 - a record a server never reported and never got by a record op, and one made

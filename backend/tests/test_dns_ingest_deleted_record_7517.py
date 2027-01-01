@@ -9,7 +9,6 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
@@ -19,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSIngestSnapshot, DNSRecord, DNSRecordOp, DNSServer, DNSZone
-from app.services.dns import ingest
 from app.services.dns.agent_instance import claim_poll
 from app.services.dns.ingest import forget_reporting_engine
 from tests.test_dns_ingest_multi_server_2654 import (
@@ -423,9 +421,13 @@ async def test_a_clients_record_the_other_engine_never_took_over_survives(
         await _apply_all(db_session, zone)
         await _switch_engine(db_session, ns1, "powerdns")
         assert (await _post(client, ns1, [WWW]))["removed"] == 0, names
-        # Alone, the zone is what its one server answers. In a group the others
-        # go on serving the record.
-        assert (await _post(client, ns1, [WWW]))["removed"] == (2 - names)
+        # It was never there, so it is sent: once, while that is on its way.
+        assert (await _post(client, ns1, [WWW]))["removed"] == 0, names
+        assert (await _post(client, ns1, [WWW]))["corrections"] == 0, names
+        sent = [o for o in await _ops(db_session, zone) if o.state == "pending"]
+        assert [(o.server_id, o.op, o.record["type"]) for o in sent] == [
+            (ns1.id, "create", "HTTPS")
+        ], names
         for peer in servers[1:]:
             assert await _deletes(db_session, zone, peer) == []
         await _apply_all(db_session, zone)
@@ -434,7 +436,7 @@ async def test_a_clients_record_the_other_engine_never_took_over_survives(
 
         before = len(await _deletes(db_session, zone, ns1))
         r = await _post(client, ns1, [WWW, HTTPS])
-        assert (r["added"], r["removed"]) == (2 - names, 0), names
+        assert (r["added"], r["removed"]) == (0, 0), names
         assert len(await _deletes(db_session, zone, ns1)) == before, names
         assert await _live(db_session, zone) == [
             ("web", '1 . alpn="h2,h3"'),
@@ -662,41 +664,48 @@ async def test_a_poll_after_a_hand_over_is_recorded_at_once(
     assert ns1.agent_instance_seen_at == t3
 
 
-async def test_a_switch_that_loses_many_records_does_not_hold_the_api(
+async def test_one_server_alone_keeps_and_is_sent_what_the_new_engine_never_had(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """Every engine's list is filtered once, not once for each record."""
-    many = [
-        {
-            "name": f"h{i}",
-            "record_type": "A",
-            "value": f"10.0.{i // 250}.{i % 250 + 1}",
-            "ttl": 60,
-        }
-        for i in range(3000)
-    ]
+    """Dropped, they were gone for good when the first engine started from the
+    current configuration on the way back."""
     zone, (ns1,) = await _group(db_session, "bind9")
-    await _post(client, ns1, many)
+    await _post(client, ns1, [WWW, TXT, HTTPS])
     await _switch_engine(db_session, ns1, "powerdns")
-    assert (await _post(client, ns1, []))["removed"] == 0
+    assert (await _post(client, ns1, []))["corrections"] == 0  # an older configuration
+    r = await _post(client, ns1, [])
+    assert (r["removed"], r["corrections"]) == (0, 3)
+    assert {(o.op, o.record["rrset_action"]) for o in await _ops(db_session, zone)} == {
+        ("create", "add")
+    }
+    assert len(await _live(db_session, zone)) == 3
+    await _apply_all(db_session, zone)
+    # It took two of them; the client then deletes one of those there.
+    await _post(client, ns1, [WWW, TXT_BARE])
+    await _age_ops(db_session, zone)
+    r = await _post(client, ns1, [TXT_BARE])
+    assert r["removed"] == 1
+    assert sorted(n for n, _ in await _live(db_session, zone)) == ["note", "web"]
+    # Back: BIND9 comes up with what the zone holds now.
+    await _switch_engine(db_session, ns1, "bind9")
+    for _ in range(2):
+        r = await _post(client, ns1, [TXT, HTTPS])
+        assert (r["added"], r["removed"]) == (0, 0)
+    assert await _deletes(db_session, zone, ns1) == []
 
-    class Counted(list):
-        reads = 0
 
-        def __iter__(self):  # type: ignore[no-untyped-def]
-            Counted.reads += 1
-            return super().__iter__()
-
-    real = ingest._sort_out_deleted
-
-    async def counted(*args: Any, **kwargs: Any) -> Any:
-        held = await real(*args, **kwargs)
-        held.state["bind9"] = Counted(held.state["bind9"])
-        return held
-
-    with patch.object(ingest, "_sort_out_deleted", counted):
-        assert (await _post(client, ns1, []))["removed"] == 3000
-    assert Counted.reads == 1
+async def test_a_switched_off_server_is_not_sent_what_it_lacks(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    zone, (ns1,) = await _group(db_session, "bind9")
+    await _post(client, ns1, [WWW])
+    await _switch_engine(db_session, ns1, "powerdns")
+    await _set_enabled(db_session, ns1, False)
+    for _ in range(2):
+        r = await _post(client, ns1, [])
+        assert (r["removed"], r["corrections"]) == (0, 0)
+    await _set_enabled(db_session, ns1, True)
+    assert (await _post(client, ns1, []))["corrections"] == 1
 
 
 async def test_a_switched_server_that_lacks_everything_is_sent_it_and_the_peer_is_not_touched(
