@@ -111,6 +111,9 @@ class BlockResult(BaseModel):
     # one for two-person approval).
     upstream_block_created: bool = False
     upstream_change_request_id: str | None = None
+    # #7468 — servers in the chosen groups that are never told of the block
+    # (FortiGate): the device can still get a lease from them.
+    not_enforced_by: list[str] = []
 
 
 class AllowlistOut(BaseModel):
@@ -594,12 +597,15 @@ async def block_mac(body: BlockBody, db: DB, user: WriteUser, request: Request) 
     if body.block_upstream:
         upstream_created, upstream_cr = await _maybe_block_upstream(db, user, request, body)
 
+    from app.services.dhcp.mac_block_support import unenforced_mac_block_servers  # noqa: PLC0415
+
     return BlockResult(
         mac_address=body.mac_address,
         blocked_group_ids=blocked,
         already_blocked_group_ids=list(already),
         upstream_block_created=upstream_created,
         upstream_change_request_id=upstream_cr,
+        not_enforced_by=await unenforced_mac_block_servers(db, group_ids),
     )
 
 

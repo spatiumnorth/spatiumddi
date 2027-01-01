@@ -541,6 +541,11 @@ class DHCPDriver(ABC):
     # than decided in a router, so a new driver states its own spelling
     # instead of silently getting Kea's.
     raw_option_spelling: str = "code"
+    # #7468 — whether a server of this driver is ever told of its group's MAC
+    # blocks, by the ConfigBundle or by ``sync_mac_blocks``. False unless the
+    # driver says so, so a new one is reported as not enforcing them rather
+    # than shown as if it did.
+    enforces_mac_blocks: bool = False
 
     @abstractmethod
     def render_config(self, bundle: ConfigBundle) -> str:
@@ -657,9 +662,10 @@ class DHCPDriver(ABC):
         drivers do NOT implement this: their blocklist ships via the
         ConfigBundle + rendered DROP class, not as a per-object write.
 
-        Drivers that don't need to push per-object MAC filters (everything
-        except Windows) inherit this default no-op — the bundle path covers
-        them.
+        Drivers that push no per-object MAC filter inherit this default no-op.
+        Whether the blocks reach their servers by another way is what
+        ``enforces_mac_blocks`` says: they do for Kea (the bundle), and not
+        for FortiGate (#7468).
         """
         return MACSyncResult()
 

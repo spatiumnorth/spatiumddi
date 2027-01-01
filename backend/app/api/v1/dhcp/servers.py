@@ -41,7 +41,7 @@ from app.core.stored_secret_guard import (
 )
 from app.core.update_nulls import changed_keys, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
-from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
+from app.drivers.dhcp import enforces_mac_blocks, is_agentless, is_cloud, is_read_only
 from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.fortigate import test_fortigate_credentials
 from app.drivers.dhcp.registry import _DRIVERS as _DHCP_DRIVERS
@@ -74,6 +74,7 @@ from app.services.dhcp.deny_filter import (
     other_entries_warning,
     try_lock_deny_sync,
 )
+from app.services.dhcp.mac_block_support import has_active_mac_blocks, not_enforced_text
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.server_removal import groups_left, mark_removing, start_removals
@@ -263,6 +264,12 @@ class ServerResponse(BaseModel):
     config_pushed_at: datetime | None
     has_credentials: bool
     is_agentless: bool
+    enforces_mac_blocks: bool = Field(
+        description=(
+            "False when the group's MAC blocks are never sent to this server (FortiGate): "
+            "a blocked device can still get a lease from it."
+        ),
+    )
     # The name predates per-object writes (#6201). Kept, with its value, for
     # the clients that read it.
     is_read_only: bool = Field(
@@ -406,6 +413,7 @@ class ServerResponse(BaseModel):
             config_pushed_at=s.config_pushed_at,
             has_credentials=bool(s.credentials_encrypted),
             is_agentless=agentless,
+            enforces_mac_blocks=enforces_mac_blocks(s.driver),
             is_read_only=is_read_only(s.driver),
             vdom=vdom,
             verify_tls=verify_tls,
@@ -1530,7 +1538,11 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     mac_removed = 0
     # #6281 — one deny-list sync per server at a time, locked before the
     # blocks are read. The lock lasts until this request commits.
-    sync_mac = s.server_group_id is not None
+    sync_mac = s.server_group_id is not None and enforces_mac_blocks(s.driver)
+    if s.server_group_id is not None and not enforces_mac_blocks(s.driver):
+        # #7468 — nothing is sent; say so when there is a block to enforce.
+        if await has_active_mac_blocks(db, s.server_group_id):
+            result.warnings.append(not_enforced_text([s.name]))
     if sync_mac and not await try_lock_deny_sync(db, s.id):
         result.warnings.append(
             f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."

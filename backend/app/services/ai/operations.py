@@ -6668,6 +6668,10 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
         )
     ).scalar_one()
     warn = f" Note: {active} active lease(s) currently held by this MAC." if active else ""
+    from app.services.dhcp import mac_block_support as support  # noqa: PLC0415
+
+    if unenforced := await support.unenforced_mac_block_servers(db, groups):
+        warn += " " + support.not_enforced_text(unenforced)
     return PreviewResult(
         ok=True,
         detail="ready",
