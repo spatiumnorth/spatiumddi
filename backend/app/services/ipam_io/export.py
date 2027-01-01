@@ -323,6 +323,17 @@ def _xlsx_number(value: Any) -> Any:
     return value
 
 
+def _xlsx_text(value: Any) -> Any:
+    """``value`` without the control characters a sheet cannot hold: openpyxl
+    refuses them, and one stored character failed the whole export. Tabs and
+    line breaks stay. CSV and JSON carry the value as stored."""
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # noqa: PLC0415
+
+    if isinstance(value, str):
+        return ILLEGAL_CHARACTERS_RE.sub(" ", value)
+    return value
+
+
 def _col_cell(key: str, value: Any) -> Any:
     """A fixed-column value as a CSV / XLSX cell. ``tags`` is an object, written
     as compact JSON text (empty as a blank cell) that the importer decodes
@@ -347,6 +358,7 @@ def _cf_cell(value: Any) -> Any:
 # #2139), so the escape stays one rule rather than a copy per exporter.
 FORMULA_TRIGGERS = _FORMULA_TRIGGERS
 sanitize_cell = _sanitize_cell
+xlsx_text = _xlsx_text
 
 
 def unescape_cell(value: Any) -> Any:
@@ -451,11 +463,11 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
                 seen.add(k)
                 cf_keys.append(k)
     headers = SUBNET_COLUMNS + [_cf_header(k, SUBNET_COLUMNS) for k in cf_keys]
-    ws.append([_sanitize_cell(h) for h in headers])
+    ws.append([_xlsx_text(_sanitize_cell(h)) for h in headers])
     for row in bundle.subnets:
         base = [_xlsx_number(_col_cell(k, row.get(k))) for k in SUBNET_COLUMNS]
         cf = row.get("custom_fields") or {}
-        ws.append(base + [_cf_cell(cf.get(k)) for k in cf_keys])
+        ws.append([_xlsx_text(v) for v in base + [_cf_cell(cf.get(k)) for k in cf_keys]])
 
     # Blocks sheet
     blocks_ws = wb.create_sheet("blocks")
@@ -471,17 +483,16 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
         ]
     )
     for b in bundle.blocks:
-        blocks_ws.append(
-            [
-                b.get("id"),
-                b.get("parent_block_id"),
-                _sanitize_cell(b.get("network")),
-                _sanitize_cell(b.get("name")),
-                _sanitize_cell(b.get("description")),
-                b.get("utilization_percent"),
-                _col_cell("tags", b.get("tags")),
-            ]
-        )
+        row = [
+            b.get("id"),
+            b.get("parent_block_id"),
+            _sanitize_cell(b.get("network")),
+            _sanitize_cell(b.get("name")),
+            _sanitize_cell(b.get("description")),
+            b.get("utilization_percent"),
+            _col_cell("tags", b.get("tags")),
+        ]
+        blocks_ws.append([_xlsx_text(v) for v in row])
 
     # Addresses sheet — column order matches ADDRESS_COLUMNS so a
     # subnet XLSX export can be fed straight back into the importer.
@@ -496,7 +507,7 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
                     addr_cf_keys.append(k)
         addr_ws.append(
             [
-                _sanitize_cell(h)
+                _xlsx_text(_sanitize_cell(h))
                 for h in ADDRESS_COLUMNS
                 + [_cf_header(k, ADDRESS_COLUMNS, _ADDRESS_RESERVED) for k in addr_cf_keys]
             ]
@@ -504,7 +515,8 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
         for a in bundle.addresses:
             base = [_col_cell(k, a.get(k)) for k in ADDRESS_COLUMNS]
             cf = a.get("custom_fields") or {}
-            addr_ws.append(base + [_cf_cell(cf.get(k)) for k in addr_cf_keys])
+            values = base + [_cf_cell(cf.get(k)) for k in addr_cf_keys]
+            addr_ws.append([_xlsx_text(v) for v in values])
 
     buf = io.BytesIO()
     wb.save(buf)
