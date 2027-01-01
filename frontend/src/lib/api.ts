@@ -11330,6 +11330,8 @@ export interface NewDeviceBlockResult {
   mac_address: string;
   blocked_group_ids: string[];
   already_blocked_group_ids: string[];
+  // Part of ``blocked_group_ids``: an earlier block switched on again.
+  reactivated_group_ids: string[];
   // #601 — set when ``block_upstream`` also pushed an L2 quarantine into
   // the active block-sync set (or queued it for two-person approval).
   upstream_block_created: boolean;

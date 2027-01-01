@@ -1269,7 +1269,9 @@ target DHCP group, and is refused whole (403, audited `denied`) otherwise
 — with `group_id` omitted that means every group). The
 **Tools → New Devices** review queue lists sightings with one-click
 **Acknowledge / Add to allowlist / Block** (block creates a
-`DHCPMACBlock` — arpwatch with teeth). Run a **baseline import** when
+`DHCPMACBlock` — arpwatch with teeth; where a group already has one for the
+device that is switched off or has ended, block switches it on again with no
+end and the new reason, and audits it as an update). Run a **baseline import** when
 arming the feature to mark the existing fleet as `known` so day-one isn't
 a wall of alerts. Operator-Copilot tools: `find_new_devices` /
 `count_new_devices` / `find_mac_allowlist` (read) +
