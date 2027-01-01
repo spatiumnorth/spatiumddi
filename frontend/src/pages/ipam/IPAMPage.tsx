@@ -6554,7 +6554,11 @@ export function SubnetDetail({
       let str = "";
       let ip: bigint | null = null;
       if (key === "last_seen") {
-        num = addr.last_seen_at ? Date.parse(addr.last_seen_at) : null;
+        // Unknown sorts with never seen: its stamp says nothing (#6155).
+        num =
+          addr.last_seen_at && !addr.seen_unknown_reason
+            ? Date.parse(addr.last_seen_at)
+            : null;
       } else if (key === "address") {
         ip = ipToBigInt(String(addr.address));
         str = String(addr.address);
@@ -7503,6 +7507,7 @@ export function SubnetDetail({
                           <SeenDot
                             lastSeenAt={addr.last_seen_at}
                             lastSeenMethod={addr.last_seen_method}
+                            unknownReason={addr.seen_unknown_reason}
                             withLabel
                           />
                         </div>
@@ -8289,6 +8294,7 @@ export function SubnetDetail({
                                 <SeenDot
                                   lastSeenAt={addr.last_seen_at}
                                   lastSeenMethod={addr.last_seen_method}
+                                  unknownReason={addr.seen_unknown_reason}
                                   withLabel
                                 />
                               </td>

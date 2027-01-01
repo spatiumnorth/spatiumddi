@@ -194,6 +194,7 @@ from app.services.ipam.orphan_aliases import (
     zone_none_alias_batch_id,
 )
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.renewal_blind import blind_address_ids, mark_unknown_presence
 from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
@@ -6459,6 +6460,9 @@ class IPAddressResponse(BaseModel):
     owner_user_id: uuid.UUID | None
     last_seen_at: datetime | None
     last_seen_method: str | None
+    # #6155 — set on list / get / search when whether the device is there
+    # cannot be told: its lease shows no renewals and nothing else saw it.
+    seen_unknown_reason: str | None = None
     custom_fields: dict[str, Any]
     tags: dict[str, Any]
     # Linkage (§3) — populated by Wave 3 DDNS/DHCP integration.
@@ -9360,6 +9364,7 @@ async def deprecate_stale_ips(
     )
     deprecated = 0
     skipped_count = unwritable_count
+    blind = await blind_address_ids(db, [ip.id for ip in rows])
 
     def _skip(ip: IPAddress) -> None:
         nonlocal skipped_count
@@ -9387,6 +9392,9 @@ async def deprecate_stale_ips(
         # under a live host. The all_matching path already filtered on this,
         # so the re-check is a no-op there and the real guard for explicit
         # ip_ids (the frontend passes the filter it showed the operator).
+        if ip.id in blind:  # #6155 — unknown, not stale
+            _skip(ip)
+            continue
         is_stale = ip.last_seen_at is not None and ip.last_seen_at < stale_cutoff
         if not is_stale and not (body.include_never_seen and ip.last_seen_at is None):
             _skip(ip)
@@ -12253,7 +12261,8 @@ def _validate_sort_order(sort: str | None, order: str) -> None:
 
 
 async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
-    """Stamp alias / NAT-mapping counts + OUI vendor onto a page of IP rows.
+    """Stamp alias / NAT-mapping counts, OUI vendor and unknown presence onto a
+    page of IP rows.
 
     Mutates the ORM objects in place (the response schema reads the extra
     attributes via ``from_attributes``). Only ever called on the returned
@@ -12276,6 +12285,7 @@ async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
         vendor = vendors.get(key) if key else None
         ip.vendor = vendor  # type: ignore[attr-defined]
         ip.is_voip_phone = is_voip_phone_vendor(vendor)  # type: ignore[attr-defined]
+    await mark_unknown_presence(db, rows)
 
 
 async def _readable_subnet_ids(
