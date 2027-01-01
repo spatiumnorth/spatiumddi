@@ -777,6 +777,14 @@ async def _apply_records(
     summary: ReconcileSummary,
 ) -> None:
     if cluster.dns_group_id is None:
+        # No DNS group any more: the names this cluster made go (#7611).
+        changes = MirrorRecordChanges()
+        own = select(DNSRecord).where(DNSRecord.kubernetes_cluster_id == cluster.id)
+        for row in (await db.execute(own)).scalars().all():
+            changes.delete(row)
+            await db.delete(row)
+            summary.records_deleted += 1
+        await queue_mirror_record_changes(db, changes)
         return
 
     zone_rows = (
@@ -807,6 +815,12 @@ async def _apply_records(
         zone = _find_zone_for_fqdn(zones, d.fqdn)
         if zone is None:
             summary.skipped_no_zone += 1
+            # A name left in a zone of the group the cluster had before (#7611).
+            row = current.get(key)
+            if row is not None and row.zone_id not in {z.id for z in zones}:
+                changes.delete(row)
+                await db.delete(row)
+                summary.records_deleted += 1
             continue
         label = _relative_label(d.fqdn, zone)
         full_fqdn = d.fqdn.rstrip(".").lower() + "."
