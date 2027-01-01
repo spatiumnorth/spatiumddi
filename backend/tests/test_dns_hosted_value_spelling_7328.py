@@ -50,6 +50,7 @@ AZURE_FIELDS = {
     "MX": ("mx_records", ("preference", "exchange")),
     "SRV": ("srv_records", ("priority", "weight", "port", "target")),
     "TXT": ("txt_records", ("value",)),
+    "CAA": ("caa_records", ("flags", "tag", "value")),
 }
 
 
@@ -242,6 +243,36 @@ async def test_azure_delete_of_a_split_txt_keeps_the_joined_one(
     await world.apply("delete", {"value": '"a" "b"'}, survivors=[{"value": "ab"}])
 
     assert world.cloud.entries == [{"value": ["ab"]}]
+
+
+def _caa(value: str) -> dict[str, object]:
+    return {"flags": 0, "tag": "issue", "value": value}
+
+
+@pytest.mark.parametrize("held", ("CA.Example.NET", "ca.example.net.", '"ca.example.net"'))
+async def test_azure_delete_finds_a_caa_in_the_spelling_it_holds(
+    monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    world = _World(monkeypatch, "azure_dns", "CAA")
+    world.cloud.entries = [_caa(held), _caa("other.example")]
+
+    await world.apply("delete", {"value": '0 issue "ca.example.net"'}, survivors=[])
+
+    assert world.cloud.entries == [_caa("other.example")]
+
+
+async def test_azure_deleting_both_spellings_of_a_caa_leaves_neither(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = _World(monkeypatch, "azure_dns", "CAA")
+    upper, lower = '0 issue "CA.Example.NET"', '0 issue "ca.example.net"'
+    world.cloud.entries = [_caa("CA.Example.NET"), _caa("ca.example.net"), _caa("other.example")]
+
+    await world.apply("delete", {"value": upper}, survivors=[{"value": lower}])
+    assert _caa("ca.example.net") in world.cloud.entries
+    await world.apply("delete", {"value": lower}, survivors=[])
+
+    assert world.cloud.entries == [_caa("other.example")]
 
 
 @pytest.mark.parametrize("driver", ("route53", "google_dns"))

@@ -36,7 +36,7 @@ from urllib.parse import quote
 
 import structlog
 
-from app.drivers.dns._caa import caa_value_octets, parse_caa
+from app.drivers.dns._caa import caa_text, caa_value_octets, parse_caa
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
@@ -129,7 +129,13 @@ def _entry_record(rtype: str, entry: dict[str, Any]) -> RecordData:
     if rtype == "TXT":
         value = quote_strings([s.encode("utf-8") for s in entry.get("value", [])])
     elif rtype == "CAA":
-        value = f"{entry.get('flags') or 0} {entry.get('tag')} {entry.get('value')}"
+        # A value written with its literal quotes before #2943 is the same record
+        # as the bare one, so an upgrade can still delete or correct it.
+        value = caa_text(
+            int(entry.get("flags") or 0),
+            str(entry.get("tag") or ""),
+            caa_value_octets(str(entry.get("value") or "")),
+        )
     else:
         field = {
             "A": "ipv4_address",
@@ -725,8 +731,8 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
         Used for dedupe (create) and removal (delete) so the same value
         compares equal regardless of incidental representation: an address in
-        any spelling, a host name in any case, with or without its root dot
-        (``record_key``, #7328). The TXT case
+        any spelling, a host name or a CAA record's CA in any case, with or
+        without its root dot (``record_key``, #7328). The TXT case
         joins the value chunks: Azure may store a long TXT string split into
         several 255-byte chunks (``["v=spf1 ", "-all"]``) while a freshly
         built entry has a single chunk (``["v=spf1 -all"]``) — both denote
@@ -734,16 +740,6 @@ class AzureDNSDriver(CloudDNSDriverBase):
         """
         if rtype == "TXT":
             return ("TXT", "".join(entry.get("value", [])))
-        if rtype == "CAA":
-            # Tag case-insensitive (RFC 8659 §4.1); a value written with its
-            # literal quotes before #2943 is the same record as the bare one,
-            # so an upgrade can still delete or correct it.
-            return (
-                "CAA",
-                int(entry.get("flags") or 0),
-                str(entry.get("tag") or "").lower(),
-                caa_value_octets(str(entry.get("value") or "")),
-            )
         return record_key(_entry_record(rtype, entry), "")
 
     def _build_record_set_params(self, record: RecordData) -> dict[str, Any]:
