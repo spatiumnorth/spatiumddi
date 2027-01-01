@@ -85,6 +85,12 @@ logger = structlog.get_logger(__name__)
 _LOGIN_RL_MAX = 30
 _LOGIN_RL_WINDOW_SECONDS = 60
 
+# Bound the Redis answer as well as the connect for the auth throttles. They
+# only issue request/response commands and must not hold a sign-in or an
+# unauthenticated endpoint when Redis accepts the connection and never answers
+# (#7547).
+_REDIS_SOCKET_TIMEOUT_SECONDS = 2.0
+
 # Matches create_mfa_challenge_token's _MFA_TOKEN_TTL_MINUTES (5 min) —
 # once the challenge JWT expires the used-marker is moot.
 _MFA_USED_TTL_SECONDS = 5 * 60
@@ -216,7 +222,11 @@ async def login_rate_limited(ip: str | None) -> bool:
         return False
     key = f"login_rl:{login_throttle_key(ip)}"
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             count = await incr_with_window(r, key, _LOGIN_RL_WINDOW_SECONDS)
             return int(count) > _LOGIN_RL_MAX
@@ -322,7 +332,11 @@ async def claim_login_attempt(username: str) -> LoginClaim:
         return _LOGIN_CLAIM_OPEN
     user_key, global_key = _login_fail_keys(username)
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             allowed, user_charged, global_charged, ttl = await r.eval(
                 _LOGIN_CLAIM_LUA,
@@ -362,7 +376,11 @@ async def refund_login_attempt(username: str, claim: LoginClaim) -> None:
     if not keys:
         return
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             for key in keys:
                 await r.eval(_REFUND_LUA, 1, key)
@@ -404,7 +422,11 @@ async def e911_self_query_rate_limited(ip: str | None) -> bool:
         return True
     key = f"e911_self_rl:{ip}"
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             count = await incr_with_window(r, key, _E911_SELF_RL_WINDOW_SECONDS)
             return int(count) > _E911_SELF_RL_MAX
@@ -432,7 +454,11 @@ async def e911_lookup_log_rate_limited(actor: str, budget: int) -> bool:
     """
     key = f"e911_log_rl:{actor}"
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             count = await incr_with_window(r, key, _E911_LOG_RL_WINDOW_SECONDS)
             return int(count) > budget
@@ -448,7 +474,11 @@ async def e911_lookup_retry_after(actor: str) -> int:
     ``Retry-After`` header. Falls back to the full window when it cannot be
     read: a client told to wait a bit too long is better than one told 0."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             pttl = int(await r.pttl(f"e911_log_rl:{actor}"))
         finally:
@@ -471,7 +501,11 @@ async def mfa_challenge_consume(jti: str | None) -> bool:
         return True
     key = _mfa_challenge_used_key(jti)
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             # SET key 1 EX ttl NX — returns truthy only when the key did
             # not already exist, i.e. this is the first (winning) claim.
@@ -502,7 +536,11 @@ async def mfa_challenge_spent(jti: str | None) -> bool:
     if not jti:
         return False
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             if await r.exists(_mfa_challenge_used_key(jti)):
                 return True
@@ -523,7 +561,11 @@ async def record_mfa_challenge_failure(jti: str | None) -> bool:
         return False
     key = _mfa_challenge_fail_key(jti)
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             # Open the window before the INCR (which keeps the TTL) so the
             # counter can never be left without an expiry.
@@ -556,7 +598,11 @@ async def stepup_password_blocked(user_id: object) -> bool:
     Fails CLOSED: raises ``StepupThrottleUnavailable`` when Redis cannot
     answer, unlike the login throttle."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             count = await r.get(_stepup_key(user_id))
             return count is not None and int(count) >= _STEPUP_FAIL_MAX
@@ -652,7 +698,11 @@ async def claim_stepup_attempt(user_id: object) -> str | None:
     holds_stalled_place = False
     try:
         # ``Any``: redis-py types ``eval`` as sync-or-async.
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             while True:
                 answer = int(
@@ -697,7 +747,11 @@ async def settle_stepup_attempt(user_id: object, attempt_id: str, *, wrong: bool
 
     Best-effort: a claim that cannot be closed lapses into a counted one."""
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             await r.eval(
                 _STEPUP_SETTLE_LUA,
@@ -721,7 +775,11 @@ async def stepup_block_seconds_left(user_id: object) -> int:
     TTL: a ``Retry-After`` that is too long only delays a retry, while one
     that is too short sends the client back while it is still blocked."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             pttl = int(await r.pttl(_stepup_key(user_id)))
         finally:
@@ -756,7 +814,11 @@ async def claim_pairing_attempt(ip: str | None) -> tuple[bool, int, int]:
     """
     ip_key, global_key = _pairing_keys(ip)
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             ip_count, global_count = await r.eval(
                 _CLAIM_LUA,
@@ -780,7 +842,11 @@ async def claim_pairing_attempt(ip: str | None) -> tuple[bool, int, int]:
 async def refund_pairing_attempt(ip: str | None) -> None:
     """Give back the attempt a successful registration spent. Best-effort."""
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=_REDIS_SOCKET_TIMEOUT_SECONDS,
+        )
         try:
             for key in _pairing_keys(ip):
                 await r.eval(_REFUND_LUA, 1, key)
