@@ -32,7 +32,7 @@ import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dns_server_channel
@@ -40,7 +40,13 @@ from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
 from app.drivers.dns._cloud_base import CloudDNSDriverBase
-from app.drivers.dns._damaged import damaged_value, garbled, holds_replacement, same_content
+from app.drivers.dns._damaged import (
+    SYNC_FIRST,
+    damaged_value,
+    garbled,
+    same_content,
+    unreadable_row,
+)
 from app.drivers.dns._txt import quote_txt, txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData, TsigKey
 from app.models.audit import AuditLog
@@ -48,7 +54,12 @@ from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
 from app.services.dns.ingest import learned_record_op, server_ops_touching
 from app.services.dns.record_ops import (
     QUEUED_OP_STATES,
+    _op_name_sql,
+    _op_type_sql,
+    edit_arrived,
     enqueue_agent_record_ops,
+    forget_replaced,
+    replaced_members,
     resolve_primary_server,
     rrset_from_payload,
 )
@@ -872,9 +883,42 @@ class _Damage:
     leftovers: list[tuple[DNSRecord, RecordData]] = field(default_factory=list)
     # Rows left as they are and not sent: row id -> what to tell the operator.
     held: dict[uuid.UUID, str] = field(default_factory=dict)
+    # Rows that only look damaged: a person typed them over the server record,
+    # and the change never arrived (#7417). Row id -> what the edit replaced.
+    typed: dict[uuid.UUID, list[dict[str, Any]]] = field(default_factory=dict)
+    typed_over: list[RecordData] = field(default_factory=list)
 
     def row_ids(self) -> set[uuid.UUID]:
         return {row.id for row, _ in [*self.repairs, *self.leftovers]} | set(self.held)
+
+
+#: (name, type, value) of an edited row -> the values its edit replaced.
+_Edits = dict[tuple[str, str, str], list[dict[str, Any]]]
+
+
+async def _unsent_edits(db: AsyncSession, server: Any, zone: DNSZone) -> _Edits:
+    """The edits of ``zone`` that were given up on for ``server``, until a later
+    change at the name reached it."""
+    records = (
+        await db.execute(
+            select(DNSRecordOp.record).where(
+                DNSRecordOp.server_id == server.id,
+                DNSRecordOp.zone_id == zone.id,
+                DNSRecordOp.state.in_(("failed", "superseded")),
+                DNSRecordOp.record.has_key("replaces"),
+                ~edit_arrived(),
+            )
+        )
+    ).scalars()
+    edits: _Edits = {}
+    for record in records:
+        key = (
+            str(record.get("name") or "@").lower(),
+            str(record.get("type") or "").upper(),
+            str(record.get("value") or ""),
+        )
+        edits.setdefault(key, []).extend(record["replaces"])
+    return edits
 
 
 def _damaged_rows(
@@ -883,6 +927,7 @@ def _damaged_rows(
     on_wire: list[RecordData],
     zone_name: str,
     in_flight: Callable[[str, str], bool] | None = None,
+    edits: _Edits | None = None,
 ) -> _Damage:
     """Rows with no counterpart on a Windows server that are a damaged copy of
     a record it does hold: a TXT cut to its first string (#6166), or non-ASCII
@@ -951,6 +996,16 @@ def _damaged_rows(
         if not found:
             continue
         label = f"{row.name} {rtype}"
+        replaced = (edits or {}).get((name, rtype, row.value), [])
+        typed_over = [
+            wire
+            for wire in found.values()
+            if any(same_content(rtype, old.get("value") or "", wire.value) for old in replaced)
+        ]
+        if typed_over and not (in_flight is not None and in_flight(row.name, rtype)):
+            plan.typed[row.id] = replaced
+            plan.typed_over += typed_over
+            continue
         if len(found) > 1:
             plan.held[row.id] = (
                 f"{label}: stored damaged and matches more than one record on the "
@@ -1055,8 +1110,11 @@ async def pull_zone_from_server(
     on_wire = without_agent_ns_glue(on_wire, primary, zone.name, db_keys)
     on_wire = without_server_apex_ns(on_wire, primary, zone.name, db_keys)
     in_flight = (await server_ops_touching(db, zone, primary, None)).queued_at
-    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight)
+    edits = await _unsent_edits(db, primary, zone)
+    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight, edits)
     db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
+    # Not imported either: it is the value the typed one takes the place of.
+    db_keys |= {_key(w, zone.name, relative_targets=rel) for w in damage.typed_over}
     skip = _not_importable(primary, db_rows, zone.name, on_wire)
     repaired = await _repair_damaged(db, zone, damage, apply=apply)
 
@@ -1216,6 +1274,7 @@ async def _additive_push(
     wire: WireRead | None = None,
     matched: set[uuid.UUID] | None = None,
     held: dict[uuid.UUID, str] | None = None,
+    replaced: dict[uuid.UUID, list[dict[str, Any]]] | None = None,
 ) -> PushResult:
     """For every DB row whose key isn't on the wire, send a create op via
     the driver. Errors are collected, not raised, so one bad record
@@ -1292,12 +1351,18 @@ async def _additive_push(
         if (
             reason is None
             and primary.driver == "windows_dns"
-            and holds_replacement(row.name, row.value)
+            and unreadable_row(rtype, row.name, row.value)
         ):
-            # #6168 — never sent: it is not what was ever on a server.
+            # #6168 / #7416 — never sent: it is not what was ever on a server,
+            # and there was nothing to repair it from.
+            remedy = (
+                "correct the host name in IPAM, or delete it there"
+                if row.ip_address_id is not None
+                else "retype or delete it"
+            )
             reason = (
-                f"{row.name} {rtype}: holds a character that could not be read (U+FFFD), "
-                "so it was not sent: retype or delete it"
+                f"{row.name} {rtype}: holds a character that could not be read "
+                f"(U+FFFD or ?), so it was not sent: {remedy}"
             )
         if reason is not None:
             if len(push_errors) < 10:
@@ -1365,6 +1430,9 @@ async def _additive_push(
         for row in candidate_rows
     ]
     await stamp_rrsets_for_ops(db, zone, payloads)
+    for row, payload in zip(candidate_rows, payloads, strict=True):
+        if replaces := (replaced or {}).get(row.id):
+            payload["record"]["replaces"] = replaces
 
     # ``inline_only`` (a zone move, a rollback restore) never queues: those
     # callers act on the zone elsewhere in the same request (a move deletes
@@ -1395,6 +1463,7 @@ async def _additive_push(
             ),
             target_serial=target_serial,
             rrset=rrset_from_payload(payload["record"]),
+            replaces=replaced_members(payload["record"].get("replaces") or []),
         )
         for row, payload in zip(candidate_rows, payloads, strict=True)
     ]
@@ -1434,7 +1503,11 @@ async def _additive_push(
                 }
             )
             continue
-        err = f"{row.name} {rtype}: {result.error}"
+        error = result.error or ""
+        if result.refused:
+            # #7416 — this is the sync: telling its reader to run it leads nowhere.
+            error = error.replace(SYNC_FIRST, "correct or delete the damaged record at this name")
+        err = f"{row.name} {rtype}: {error}"
         logger.warning(
             "dns.push_drift_failed",
             zone=zone.name,
@@ -1445,6 +1518,21 @@ async def _additive_push(
         )
         if len(push_errors) < 10:
             push_errors.append(err)
+
+    arrived = {
+        ((row.name or "@").lower(), row.record_type.upper())
+        for row, result in zip(candidate_rows, results, strict=True)
+        if result.ok and row.id in (replaced or {})
+    }
+    if arrived:
+        # The sync wrote them itself, with no op that says so.
+        await db.execute(
+            forget_replaced(
+                DNSRecordOp.server_id == primary.id,
+                DNSRecordOp.zone_id == zone.id,
+                tuple_(_op_name_sql(), _op_type_sql()).in_(sorted(arrived)),
+            )
+        )
 
     return PushResult(
         candidates=candidates,
@@ -1745,8 +1833,10 @@ async def sync_zone_with_server(
     in_flight = (await server_ops_touching(db, zone, primary, None)).queued_at
     # #6168 — before the import, so a damaged row is repaired instead of
     # being imported beside itself and then sent back to the server.
-    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight)
+    edits = await _unsent_edits(db, primary, zone)
+    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight, edits)
     db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
+    db_keys |= {_key(w, zone.name, relative_targets=rel) for w in damage.typed_over}
     skip = _not_importable(primary, db_rows, zone.name, on_wire)
     repaired_ids = {row.id for row, _ in damage.repairs}
     removed_ids = {row.id for row, _ in damage.leftovers}
@@ -1782,6 +1872,7 @@ async def sync_zone_with_server(
         wire=wire,
         matched=repaired_ids,
         held=damage.held,
+        replaced=damage.typed,
     )
 
     logger.info(

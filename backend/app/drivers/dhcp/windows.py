@@ -70,7 +70,7 @@ import base64
 import ipaddress
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -556,6 +556,19 @@ def _damaged_fields(name: str, description: str) -> list[str]:
     """The cmdlet parameters whose stored text cannot be written (#6168)."""
     fields = [("Name", name), ("Description", description)]
     return [field for field, text in fields if "\ufffd" in (text or "")]
+
+
+def lost_letters(stored: str, held: str) -> bool:
+    """Whether ``stored`` is ``held`` as 1.1.1 read it on a server whose console
+    code page lacks the letters (#7413): the same text, but for a "?" where
+    Windows holds a character that is not ASCII."""
+    # One "?" for each UTF-16 unit.
+    units = "".join(c * (len(c.encode("utf-16-le", "replace")) // 2) for c in held)
+    return (
+        stored != units
+        and len(stored) == len(units)
+        and all(s == w or (s == "?" and not w.isascii()) for s, w in zip(stored, units))
+    )
 
 
 def _warn_unreadable(what: str, ref: str, fields: list[str]) -> None:
@@ -1047,6 +1060,7 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         is_active: bool,
         options: dict[str, Any],
         create_if_missing: bool = True,
+        typed: Collection[str] = (),
         exclusions: dict[str, Any] | None = None,
     ) -> bool:
         """Create or update a scope on Windows DHCP. Returns whether it applied.
@@ -1064,6 +1078,9 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         scope already lives on another member, uncoordinated with this one.
         The check sits in the same script as the write, so a plan made from a
         probe a few seconds old still cannot create what it did not intend to.
+
+        ``typed`` names the text fields (``name``, ``description``) the request
+        has just set; they are written as they are.
 
         ``exclusions`` changes the scope's exclusion ranges with the same
         write (#7385, #7386), each range a ``"<start> <end>"`` string. With
@@ -1086,6 +1103,19 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
         # #6168 — an update leaves Windows' own text alone; a create writes
         # what can be read.
         skip = _damaged_fields(name, description)
+        # #7413 — a "?" may be meant, so only what Windows holds can tell. A
+        # scope that is not there has nothing to lose.
+        unsure = [
+            (field, key, text)
+            for field, key, text in (
+                ("Name", "name", name),
+                ("Description", "description", description),
+            )
+            if "?" in text and field not in skip and key not in typed
+        ]
+        if unsure:
+            held = await self.read_scope_state(server, scope_id)
+            skip += [f for f, k, text in unsure if lost_letters(text, str(held.get(k) or ""))]
         if skip:
             _warn_unreadable("scope", scope_id, skip)
         set_name = "" if "Name" in skip else " -Name $name"
@@ -1209,6 +1239,7 @@ Set-DhcpServerv4Scope -ScopeId {_ps_literal(scope_id)} -State {_ps_literal(state
         hostname: str = "",
         description: str = "",
         keep_name: bool = False,
+        typed: Collection[str] = (),
     ) -> bool:
         """Upsert a DHCP reservation. Windows keys reservations by ClientId
         (MAC with dashes); if one exists for that MAC we Set-, else Add-.
@@ -1221,6 +1252,16 @@ Set-DhcpServerv4Scope -ScopeId {_ps_literal(scope_id)} -State {_ps_literal(state
         """
         client_id = mac_address.lower().replace(":", "-")
         skip = _damaged_fields(hostname, description)
+        # #7413 — as for a scope. A host name cannot hold a "?".
+        if "?" in description and "Description" not in skip and "description" not in typed:
+            held = await self.read_reservations(
+                server, scope_id=scope_id, mac_addresses=[mac_address]
+            )
+            if any(
+                lost_letters(description, str(row.get("description") or ""))
+                for row in held.get("rows", [])
+            ):
+                skip.append("Description")
         if skip:
             _warn_unreadable("reservation", ip_address, skip)
         if keep_name and "Name" not in skip:

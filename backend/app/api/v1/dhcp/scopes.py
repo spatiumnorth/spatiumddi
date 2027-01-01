@@ -839,6 +839,7 @@ async def create_scope(
         scope,
         adopt_existing=adopt_existing,
         placement=_placement(body.windows_placement),
+        typed=("name", "description"),
     )
     collect_wake(dhcp_group_channel(group_id))
     write_audit(
@@ -1058,6 +1059,9 @@ async def update_scope(
             )
     placement_in = body.windows_placement
     changes.pop("windows_placement", None)
+    # #7413 — text this request changes was typed; the form sends both fields
+    # on every save.
+    typed = [k for k in ("name", "description") if k in changes and changes[k] != getattr(scope, k)]
     for k, v in changes.items():
         setattr(scope, k, v)
     await db.flush()
@@ -1066,6 +1070,7 @@ async def update_scope(
         scope,
         adopt_existing=adopt_existing,
         placement=_placement(placement_in),
+        typed=typed,
     )
     collect_wake(dhcp_group_channel(scope.group_id))
     write_audit(

@@ -10,7 +10,8 @@ and for every record-set write:
 * **garbled**: the text holds U+FFFD or ``?`` where the server's text holds
   non-ASCII characters, and is otherwise the same.
 
-A write must never replace a correct server value with such a copy, and
+A write must never replace a correct server value with such a copy, unless
+the edit being written replaced that very value (a person typed it), and
 must never send U+FFFD. Where more than one server value fits, nothing is
 guessed: the write is refused.
 """
@@ -31,7 +32,11 @@ from app.drivers.dns.base import RecordChange, RecordData, RRsetMember
 logger = structlog.get_logger(__name__)
 
 REPLACEMENT = "\ufffd"
-SYNC_FIRST = "run Sync with Servers on this zone first"
+# A sync does not clear every damaged row, so the refusal says what comes after.
+SYNC_FIRST = "run Sync with Servers on this zone, then correct or delete what it still lists"
+
+# Types whose value is a host name, where "?" is never meant.
+_HOST_VALUED = frozenset({"CNAME", "DNAME", "NS", "PTR", "MX", "SRV"})
 
 _DAMAGE_RUN = re.compile("([\ufffd?]+)")
 
@@ -42,6 +47,15 @@ class DamagedRefusal(ValueError):
 
 def holds_replacement(*texts: str | None) -> bool:
     return any(REPLACEMENT in (t or "") for t in texts)
+
+
+def unreadable_row(rtype: str, name: str, value: str) -> bool:
+    """Whether a stored record cannot be sent as it is, whatever the server
+    holds: its name or host-name value lost a character, or its value holds
+    U+FFFD. A "?" in any other value (a TXT "really?") is ordinary."""
+    if "?" in name or holds_replacement(name, value):
+        return True
+    return rtype.upper() in _HOST_VALUED and "?" in (value or "")
 
 
 def garbled(damaged: str, wire: str) -> bool:
@@ -155,6 +169,16 @@ def suspect(change: RecordChange) -> bool:
     return any(REPLACEMENT in (t or "") or "?" in (t or "") for t in texts)
 
 
+def _replaced_by_edit(rtype: str, held: RecordData, change: RecordChange) -> bool:
+    """Whether the edit behind ``change`` replaced ``held`` itself. The row held
+    the server's value in full, so a new value that looks like a cut or garbled
+    copy of it was typed (#7417)."""
+    return any(
+        _struct(rtype, old) == _struct(rtype, held) and same_content(rtype, old.value, held.value)
+        for old in change.replaces
+    )
+
+
 def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChange | None:
     """``change`` as it may be written over ``current``, what the server holds
     at its name and type. ``None`` means there is nothing to write. Raises
@@ -179,7 +203,9 @@ def reconcile(change: RecordChange, current: Sequence[RecordData]) -> RecordChan
                 f"the new value of {where} holds a character that could not be read "
                 f"(U+FFFD), so nothing was written: retype it, or {SYNC_FIRST}"
             )
-        if matches(rtype, record, current):
+        if any(
+            not _replaced_by_edit(rtype, held, change) for held in matches(rtype, record, current)
+        ):
             raise DamagedRefusal(
                 f"the value of {where} is a cut or garbled copy of what the server "
                 f"holds, so nothing was written: {SYNC_FIRST}"
@@ -290,4 +316,5 @@ __all__ = [
     "matches",
     "reconcile",
     "suspect",
+    "unreadable_row",
 ]

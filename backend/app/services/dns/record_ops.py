@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
 from sqlalchemy import (
+    ColumnElement,
     Select,
     Text,
+    Update,
     and_,
     any_,
     cast,
@@ -41,7 +43,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import delete as sa_delete
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, aliased, object_session, selectinload
@@ -323,6 +325,43 @@ def queued_after(
     if created != other_created:
         return created > other_created
     return seq is not None and other_seq is not None and seq > other_seq
+
+
+def edit_arrived() -> ColumnElement[bool]:
+    """Whether a later change at the op's name and type has reached its server:
+    what an edit replaced (``record["replaces"]``) says nothing from then on."""
+    later = aliased(DNSRecordOp)
+    return (
+        select(later.id)
+        .where(
+            later.server_id == DNSRecordOp.server_id,
+            later.zone_id == DNSRecordOp.zone_id,
+            later.state == "applied",
+            func.lower(func.coalesce(func.nullif(later.record["name"].astext, ""), "@"))
+            == _op_name_sql(),
+            func.upper(later.record["type"].astext) == _op_type_sql(),
+            # ``queued_after``
+            or_(
+                later.created_at > DNSRecordOp.created_at,
+                and_(later.created_at == DNSRecordOp.created_at, later.seq > DNSRecordOp.seq),
+            ),
+        )
+        .exists()
+    )
+
+
+def forget_replaced(*where: Any) -> Update:
+    """Close the edits that were given up on: they count as sent."""
+    return (
+        update(DNSRecordOp)
+        .where(
+            DNSRecordOp.state.in_(("failed", "superseded")),
+            DNSRecordOp.record.has_key("replaces"),
+            *where,
+        )
+        .values(record=DNSRecordOp.record.op("-", return_type=JSONB)(cast("replaces", Text)))
+        .execution_options(synchronize_session=False)
+    )
 
 
 async def _successors(db: AsyncSession, ops: Collection[DNSRecordOp]) -> dict[uuid.UUID, uuid.UUID]:
@@ -3415,6 +3454,19 @@ async def _apply_agentless_batch(
     return list(op_rows)
 
 
+def replaced_members(replaces: Iterable[dict[str, Any]]) -> tuple[RRsetMember, ...]:
+    """A payload's ``replaces`` as the neutral type."""
+    return tuple(
+        RRsetMember(
+            value=old.get("value") or "",
+            priority=old.get("priority"),
+            weight=old.get("weight"),
+            port=old.get("port"),
+        )
+        for old in replaces
+    )
+
+
 def _change_from_op_row(op_row: DNSRecordOp) -> RecordChange | None:
     """Rebuild the driver change an agentless op row describes, for replay.
 
@@ -3441,6 +3493,7 @@ def _change_from_op_row(op_row: DNSRecordOp) -> RecordChange | None:
         target_serial=op_row.target_serial or 0,
         rrset=rrset_from_payload(record),
         rrset_action=record.get("rrset_action") or None,
+        replaces=replaced_members(record.get("replaces") or []),
     )
 
 

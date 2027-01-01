@@ -3752,6 +3752,7 @@ async def sync_static_for_ipam_row(
                 prev_mac=prev_mac,
                 prev_ip=prev_ip,
                 hostname_changed="hostname" in changed_fields,
+                description_changed="description" in changed_fields,
             )
             collect_wake(dhcp_group_channel(scope.group_id))
         await upsert_ipam_for_static(db, scope, linked, action="update", user=acting_user)

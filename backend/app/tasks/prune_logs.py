@@ -155,6 +155,19 @@ async def _prune_table(
         return FAILED
 
 
+async def _close_arrived_edits(db: AsyncSession) -> None:
+    """A given-up edit is kept longer than the applied change that says it has
+    arrived since (#7417): note that before the applied change goes."""
+    from app.services.dns.record_ops import edit_arrived, forget_replaced  # noqa: PLC0415
+
+    try:
+        await db.execute(forget_replaced(edit_arrived()))
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        logger.error("log_prune_close_edits_failed", error=repr(exc))
+
+
 async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     """Run the prune against an explicit session.
 
@@ -176,6 +189,7 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     def chunk(model: Any, where: Any) -> Callable[[], Delete]:
         return lambda: _batched(model, where, batch_size=BATCH_SIZE)
 
+    await _close_arrived_edits(db)
     counts = {
         "dns_query_log_removed": await _prune_table(
             db, "dns_query_log_entry", chunk(DNSQueryLogEntry, DNSQueryLogEntry.ts < cutoff)
