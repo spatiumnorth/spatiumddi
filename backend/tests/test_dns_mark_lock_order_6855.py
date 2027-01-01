@@ -468,14 +468,19 @@ async def test_a_report_that_a_deadlock_cancelled_publishes_once_more(
         await _until_waiting(1, [report])
         ask = asyncio.ensure_future(other.execute(_row(estate.low)))
         await _until_waiting(2, [report])
+        if meanwhile != "nothing":
+            # Committed before the cycle closes. The report runs again as soon
+            # as it is cancelled, and a change made then raced its read of the
+            # lease: when the second run won, it published the old name.
+            async with _TestSessionLocal() as moved:
+                await moved.execute(
+                    update(DHCPLease)
+                    .where(DHCPLease.server_id == estate.reporter)
+                    .values(mac_address="02:00:00:00:00:99", hostname="another")
+                )
+                await moved.commit()
         await slow_commit.rollback()
         await asyncio.wait_for(ask, _STEP)
-        if meanwhile != "nothing":
-            await other.execute(
-                update(DHCPLease)
-                .where(DHCPLease.server_id == estate.reporter)
-                .values(mac_address="02:00:00:00:00:99", hostname="another")
-            )
         await other.commit()
         answer = await asyncio.wait_for(report, _STEP)
     assert answer.status_code == 200, answer.text
