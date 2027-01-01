@@ -240,7 +240,7 @@ import {
 } from "@/lib/approvalQueue";
 import { countNoun } from "@/lib/count-noun";
 import { useTestResult } from "@/lib/testResult";
-import { assertBoxesComplete } from "@/lib/incompleteBoxes";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -2856,6 +2856,9 @@ function DnssecCard({
   const [error, setError] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [policyId, setPolicyId] = useState<string>("");
+  // Picked here and not applied (#6919). A policy the zone has stored fills
+  // the picker too, and must not hold back a Save.
+  const [policyPicked, setPolicyPicked] = useState(false);
   // #1861 — the zone is editable by a DNS Editor, but DNSSEC signing and key
   // management stay superadmin-only (the sign / unsign / rollover routes).
   const { isSuperadmin } = usePermissions();
@@ -2892,6 +2895,7 @@ function DnssecCard({
       dnsApi.signZoneDnssec(groupId, zoneId, policy),
     onSuccess: () => {
       setError(null);
+      setPolicyPicked(false);
       invalidate();
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Sign failed")),
@@ -3053,11 +3057,14 @@ function DnssecCard({
             <>
               <select
                 value={policyId}
-                onChange={(e) => setPolicyId(e.target.value)}
+                onChange={(e) => {
+                  setPolicyId(e.target.value);
+                  setPolicyPicked(e.target.value !== "");
+                }}
                 className="min-w-0 max-w-full rounded border bg-background px-2 py-1 text-xs"
                 aria-label="DNSSEC signing policy"
                 data-unadded={
-                  policyId
+                  policyPicked
                     ? "The DNSSEC signing policy is picked and the zone is not signed. Press Sign zone, or set the picker back to the default policy."
                     : undefined
                 }
@@ -3459,13 +3466,10 @@ function ZoneModalForm({
     primaryNsErr !== null && (!zone || primaryNs !== (zone.primary_ns ?? ""));
 
   const mut = useMutation({
-    mutationFn: (d: Record<string, unknown>) => {
-      // A signing policy picked and not applied would be dropped (#6919).
-      assertBoxesComplete();
-      return zone
+    mutationFn: (d: Record<string, unknown>) =>
+      zone
         ? dnsApi.updateZone(groupId, zone.id, d)
-        : dnsApi.createZone(groupId, d);
-    },
+        : dnsApi.createZone(groupId, d),
     onSuccess: (saved) => {
       if (zone) patchCachedRow(qc, ["dns-zones", groupId], saved);
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
@@ -3480,6 +3484,13 @@ function ZoneModalForm({
     // Both checks run, so a zone wrong in two ways names both reasons at
     // once instead of making the operator fix one to discover the other.
     const problems: string[] = [];
+    // A signing policy picked and not applied would be dropped (#6919), also
+    // when nothing else has changed.
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setError(unfinished);
+      return;
+    }
     // #2075 — a Primary NS that is not a host name stops BIND loading the
     // zone; a stored legacy value saved unchanged is let through (flagged).
     if (primaryNsBlocks && primaryNsErr) problems.push(primaryNsErr);
