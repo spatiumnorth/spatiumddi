@@ -22,7 +22,8 @@ Skipped:
   * unallocated / placeholder rows — only ``allocated`` / ``reserved`` /
     ``static_dhcp`` / ``discovered`` statuses are resolved.
 
-The sweep only ever touches rows where ``hostname IS NULL`` so it never
+The sweep only ever touches rows with no name (``hostname`` NULL, or empty:
+a DHCP reservation made without one is stored as ``""``, #7170) so it never
 overwrites an existing name; once filled, a row drops out of the next
 sweep's candidate set.
 """
@@ -32,7 +33,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAddress
@@ -102,7 +103,7 @@ async def populate_reverse_dns(
     limit: int = DEFAULT_LIMIT,
     concurrency: int = DEFAULT_CONCURRENCY,
 ) -> dict[str, int]:
-    """Resolve + fill hostname/description for hostname-NULL candidate rows.
+    """Resolve + fill hostname/description for candidate rows without a name.
 
     Returns counts: ``scanned`` / ``resolved`` / ``updated`` / ``no_ptr``.
     The caller owns the transaction (commit + audit).
@@ -114,7 +115,7 @@ async def populate_reverse_dns(
     stmt = (
         select(IPAddress)
         .where(
-            IPAddress.hostname.is_(None),
+            or_(IPAddress.hostname.is_(None), func.btrim(IPAddress.hostname) == ""),
             IPAddress.auto_from_lease.is_(False),
             IPAddress.status.in_(REVERSE_DNS_CANDIDATE_STATUSES),
             IPAddress.docker_host_id.is_(None),
@@ -147,8 +148,8 @@ async def populate_reverse_dns(
         if not fqdn:
             continue
         resolved += 1
-        # Re-check NULL in case a concurrent writer filled it mid-sweep.
-        if ip_row.hostname:
+        # Re-check in case a concurrent writer filled it mid-sweep.
+        if (ip_row.hostname or "").strip():
             continue
         ip_row.hostname = short_label(fqdn)
         # Never clobber an operator note — only write the FQDN when blank.

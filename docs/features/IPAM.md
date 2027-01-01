@@ -1333,7 +1333,8 @@ A subnet's reverse zone is made where its PTRs are written:
 
 A scheduled, platform-opt-in sweep that names IP rows from reverse DNS.
 The reverse-DNS beat task (every 60 s, gated on `reverse_dns_enabled` +
-`reverse_dns_interval_minutes`) finds rows where `hostname IS NULL`,
+`reverse_dns_interval_minutes`) finds rows without a name (`hostname`
+NULL or empty, as a DHCP reservation made without one has it),
 issues a PTR lookup against the configured resolvers, and fills:
 
 - `hostname` ← the **short, leftmost label** of the PTR FQDN
@@ -1349,7 +1350,7 @@ integration are skipped — anything carrying an integration provenance FK
 (Docker / Kubernetes / Proxmox / Tailscale / UniFi) or `auto_from_lease`
 (a DHCP lease mirror). `discovered` rows *are* included because
 ping/ARP/nmap discovery (#23) never provides a hostname. The sweep only
-ever touches `hostname IS NULL` rows, so it never overwrites a name.
+ever touches rows without a name, so it never overwrites one.
 
 Configured under **Settings → IPAM → Reverse DNS (PTR)**: enable toggle,
 sweep interval, and a comma-separated resolver list (blank = the

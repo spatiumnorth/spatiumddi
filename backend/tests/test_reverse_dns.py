@@ -234,3 +234,33 @@ async def test_run_endpoint_queues_and_audits(
         .all()
     )
     assert len(audit) == 1
+
+
+# ── #7170 / #7171 ──────────────────────────────────────────────────────
+
+
+async def test_populate_names_rows_whose_hostname_is_empty(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reservation made without a host name stores ``""``: that is no name."""
+    subnet = await _make_subnet(db_session)
+    rows = [
+        IPAddress(subnet_id=subnet.id, address=f"192.0.2.{n}", status=status, hostname=name)
+        for n, status, name in (
+            (31, "static_dhcp", ""),
+            (32, "allocated", "  "),
+            (33, "static_dhcp", "kept"),
+        )
+    ]
+    db_session.add_all(rows)
+    await db_session.flush()
+    monkeypatch.setattr(
+        reverse_dns,
+        "resolve_ptr",
+        _fake_ptr({f"192.0.2.{n}": f"h{n}.example.com" for n in (31, 32, 33)}),
+    )
+
+    result = await populate_reverse_dns(db_session, resolvers=RESOLVERS)
+
+    assert result["updated"] == 2
+    assert [r.hostname for r in rows] == ["h31", "h32", "kept"]
