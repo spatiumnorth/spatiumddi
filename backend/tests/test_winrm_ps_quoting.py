@@ -241,13 +241,19 @@ def _one_line_payloads() -> list[str]:
 
 @pytest.mark.parametrize("value", _one_line_payloads())
 def test_cutover_ttl_script_keeps_value_out_of_code(value: str) -> None:
-    from app.services.cutover.preflight import windows_ttl_powershell
+    from app.services.cutover.preflight import (
+        windows_ttl_powershell,
+        windows_ttl_restore_powershell,
+    )
 
     for computer_name in (None, value):
-        script = windows_ttl_powershell(value + ".com", 60, 3600, computer_name=computer_name)
-        assert MARKER not in _executable_outside_literals(script)
-        for line in script.splitlines():
-            assert not line.startswith("```")
+        for script in (
+            windows_ttl_powershell(value + ".com", 60, computer_name=computer_name),
+            windows_ttl_restore_powershell(value + ".com", computer_name=computer_name),
+        ):
+            assert MARKER not in _executable_outside_literals(script)
+            for line in script.splitlines():
+                assert not line.startswith("```")
 
 
 @pytest.mark.parametrize("value", _one_line_payloads())
@@ -258,7 +264,8 @@ def test_cutover_runbook_blocks_keep_value_out_of_code(value: str) -> None:
         runbook._ps_disable_scavenging(value, value),
         runbook._ps_scope_state(value, value, active=False),
         runbook._ps_deauthorize_dhcp(value),
-        runbook._ps_lower_ttls(value, value, 60, 3600),
+        runbook._ps_lower_ttls(value, value, 60),
+        runbook._ps_restore_ttls(value, value),
     ]
     for lines in blocks:
         # A value must not open or close the Markdown fence the block sits in.

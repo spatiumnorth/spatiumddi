@@ -9404,6 +9404,8 @@ export interface CutoverTTLPreflightPlan {
   // PowerShell the operator runs on the Windows side — SpatiumDDI never
   // writes TTLs there, and an unexplained one-sided drop is worse than none.
   source_side_instructions: string;
+  // Its way back, a separate script so that one paste cannot run both.
+  source_side_restore_instructions: string;
 }
 
 export interface CutoverLeaseEntry {
@@ -9552,6 +9554,8 @@ export interface CutoverDiscoverSide {
 export interface CutoverDiscoverResult {
   dns: CutoverDiscoverSide;
   dhcp: CutoverDiscoverSide;
+  // Items already on the plan that this discovery linked to a zone / scope.
+  linked: string[];
 }
 
 export interface CutoverItemIn {
@@ -9593,6 +9597,12 @@ export interface CutoverSwitchResult {
   acknowledged_warnings?: CutoverBlocker[];
   records_restored?: number;
   ttl_lowered_at?: string | null;
+  // DHCP way back: holders of a SpatiumDDI lease Windows does not know of.
+  clients_to_check?: {
+    ip_address: string;
+    mac_address: string;
+    hostname: string;
+  }[];
   warnings?: string[];
 }
 
