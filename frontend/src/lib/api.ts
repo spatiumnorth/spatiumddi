@@ -6061,6 +6061,10 @@ export interface DNSServerSyncResult {
   /** Per-zone error strings when the DB→server zone push failed. */
   zones_push_to_server_errors: string[];
   items: DNSZoneSyncItem[];
+  /** From a sync job, which lists at most 100 zones of each kind: how many
+   *  failed zones, and zones with repaired records, it only counted (#7614). */
+  failed_items_more?: number;
+  repaired_items_more?: number;
 }
 
 export interface DNSPerServerSyncItem {
@@ -6182,6 +6186,11 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
         ? {
             ...s.result,
             zones_on_server: [],
+            failed_items_more:
+              (s.result.failed_items_total ?? 0) - s.result.failed_items.length,
+            repaired_items_more:
+              (s.result.repaired_items_total ?? 0) -
+              (s.result.repaired_items?.length ?? 0),
             items: [
               ...s.result.failed_items,
               ...(s.result.repaired_items ?? []),

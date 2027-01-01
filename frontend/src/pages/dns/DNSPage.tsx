@@ -174,6 +174,7 @@ import {
   type DNSTSIGKey,
   type WindowsDNSCredentials,
   type DNSGroupSyncResult,
+  type DNSServerSyncResult,
   type DNSSyncJob,
   isSyncJobFinished,
   syncJobToGroupResult,
@@ -15416,9 +15417,13 @@ export function SyncWithServersResultModal({
   progress?: DNSSyncJob | null;
   onClose: () => void;
 }) {
-  // Zones whose own sync failed, across every server (#4953).
+  // Zones whose own sync failed, across every server (#4953). A job lists
+  // only the first 100 of a server; the rest are counted too (#7614).
+  const failedOf = (res: DNSServerSyncResult | null) =>
+    (res?.items ?? []).filter((it) => it.error).length +
+    Math.max(0, res?.failed_items_more ?? 0);
   const failedZones = (result?.items ?? []).reduce(
-    (n, srv) => n + (srv.result?.items ?? []).filter((it) => it.error).length,
+    (n, srv) => n + failedOf(srv.result),
     0,
   );
   return (
@@ -15547,6 +15552,7 @@ export function SyncWithServersResultModal({
                 key={srv.server_id}
                 className="rounded-md border"
                 open={
+                  failedOf(srv.result) > 0 ||
                   !!srv.error ||
                   (srv.result?.zones_pushed_to_server?.length ?? 0) > 0 ||
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
@@ -15576,8 +15582,8 @@ export function SyncWithServersResultModal({
                       ? "failed"
                       : srv.result
                         ? `${srv.result.zones_attempted} zone${srv.result.zones_attempted === 1 ? "" : "s"}${
-                            srv.result.items.some((it) => it.error)
-                              ? `, ${srv.result.items.filter((it) => it.error).length} failed`
+                            failedOf(srv.result)
+                              ? `, ${failedOf(srv.result)} failed`
                               : ""
                           }`
                         : "—"}
@@ -15750,6 +15756,24 @@ export function SyncWithServersResultModal({
                             </tbody>
                           </table>
                         </div>
+                      )}
+                      {(srv.result.failed_items_more ?? 0) > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          and {srv.result.failed_items_more} more failed{" "}
+                          {srv.result.failed_items_more === 1
+                            ? "zone"
+                            : "zones"}{" "}
+                          not listed
+                        </p>
+                      )}
+                      {(srv.result.repaired_items_more ?? 0) > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          and {srv.result.repaired_items_more} more{" "}
+                          {srv.result.repaired_items_more === 1
+                            ? "zone"
+                            : "zones"}{" "}
+                          with repaired records not listed
+                        </p>
                       )}
                     </>
                   )}

@@ -19,7 +19,7 @@ afterEach(cleanup);
 
 const group = { id: "g1", name: "win" } as unknown as DNSServerGroup;
 
-function show(repaired: number) {
+function show(repaired: number, totals: Record<string, number> = {}) {
   const item = {
     zone: "corp.example.com",
     imported: 0,
@@ -53,6 +53,7 @@ function show(repaired: number) {
             failed_items: [],
             failed_items_total: 0,
             repaired_items: repaired ? [item] : [],
+            ...totals,
           },
         },
       ],
@@ -85,5 +86,23 @@ describe("Sync with servers repaired records", () => {
     show(0);
     expect(screen.queryByText("Records repaired")).toBeNull();
     expect(screen.queryByText("corp.example.com")).toBeNull();
+  });
+});
+
+describe("Sync with servers, a cut list (#7614)", () => {
+  it("says how many zones it does not list", () => {
+    show(2, { failed_items_total: 3, repaired_items_total: 106 });
+    expect(
+      screen.getByText("and 105 more zones with repaired records not listed"),
+    ).toBeTruthy();
+    expect(screen.getByText("and 3 more failed zones not listed")).toBeTruthy();
+    expect(screen.getByText("Zones failed").parentElement?.textContent).toBe(
+      "Zones failed3",
+    );
+  });
+
+  it("says nothing when every zone is listed", () => {
+    show(2, { repaired_items_total: 1 });
+    expect(document.body.textContent).not.toContain("not listed");
   });
 });
