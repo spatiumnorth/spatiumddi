@@ -13684,7 +13684,8 @@ async def profile_address(
 
     Bypasses the subnet-level dedupe window — the operator just told us
     to scan again — but still respects the per-subnet concurrency cap
-    (returns 429 when exceeded). The dispatched scan flows through the
+    (returns 429 when exceeded), and 503 says that the job queue did
+    not answer (#7253). The dispatched scan flows through the
     same NmapScan pipeline as auto-profiles and operator-initiated
     scans; on success the runner stamps ``last_profiled_at`` +
     ``last_profile_scan_id`` back on the IP.
@@ -13694,6 +13695,7 @@ async def profile_address(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
     _enforce_subnet_token_scope(current_user, ip.subnet_id, "write")
 
+    from app.services.nmap.jobs import JOB_NOT_SENT, send_scan_job
     from app.services.profiling.auto_profile import ProbeSuppressed, enqueue_now
 
     try:
@@ -13725,6 +13727,8 @@ async def profile_address(
     )
     await db.commit()
     await db.refresh(scan)
+    if not await send_scan_job(db, scan):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, JOB_NOT_SENT)
     return ProfileScanResponse(scan_id=scan.id, preset=scan.preset, status=scan.status)
 
 

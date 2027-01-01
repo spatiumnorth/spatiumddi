@@ -141,6 +141,29 @@ async def test_the_scan_form_says_that_the_scan_was_not_started(
 
 
 @pytest.mark.asyncio
+async def test_re_profile_now_says_that_the_scan_was_not_started(
+    client: AsyncClient, db_session: AsyncSession, queue: _Queue
+) -> None:
+    _, token = await _make_superadmin(db_session)
+    _subnet, ip = await _profiled_subnet(db_session)
+    profile = f"/api/v1/ipam/addresses/{ip.id}/profile"
+    await db_session.commit()
+    queue.away = True
+
+    r = await client.post(profile, headers={"Authorization": f"Bearer {token}"}, json={})
+
+    assert r.status_code == 503, r.text
+    assert "not started" in r.json()["detail"]
+    (scan,) = await _scans(db_session)
+    assert (scan.status, scan.error_message) == ("failed", r.json()["detail"])
+
+    queue.away = False
+    r = await client.post(profile, headers={"Authorization": f"Bearer {token}"}, json={})
+    assert r.status_code == 202, r.text
+    assert queue.asked[-1] == r.json()["scan_id"]
+
+
+@pytest.mark.asyncio
 async def test_the_copilots_scan_can_be_approved_again(
     client: AsyncClient, db_session: AsyncSession, queue: _Queue
 ) -> None:

@@ -241,11 +241,12 @@ async def enqueue_now(
     ipam_row: IPAddress,
     preset: str | None = None,
 ) -> NmapScan:
-    """Operator-triggered "Re-profile now" dispatch.
+    """Store the scan of an operator-triggered "Re-profile now".
 
     Bypasses the refresh-window guard — the operator just told us to
     scan again — but still respects the per-subnet concurrency cap.
-    Caller owns the commit.
+    The caller commits, and then sends its job
+    (:func:`~app.services.nmap.jobs.send_scan_job`).
 
     Raises ``ValueError`` if the cap is exceeded so the API endpoint
     can return a 429-style response, and :class:`ProbeSuppressed` when
@@ -286,10 +287,6 @@ async def enqueue_now(
     )
     db.add(scan)
     await db.flush()
-
-    from app.tasks.nmap import run_scan_task
-
-    run_scan_task.delay(str(scan.id))
 
     logger.info(
         "auto_profile_enqueue_now",

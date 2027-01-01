@@ -8,7 +8,8 @@
   device there was profiled, and "Re-profile now" was refused. Now a
   lease whose scan cannot be sent leaves nothing behind, and its next
   renewal asks again. The nmap page and the Copilot say that the scan was
-  not started, instead of leaving it queued. And every hour the scans
+  not started, instead of leaving it queued, and **Re-profile now** says it
+  in the same words. And every hour the scans
   that have had no result for two days are ended with the reason. So a
   subnet whose places are full of scans older than that is free again
   within an hour of the upgrade.
