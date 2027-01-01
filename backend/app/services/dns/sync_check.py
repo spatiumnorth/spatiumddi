@@ -1362,7 +1362,14 @@ async def compute_subnet_dns_drift(
             held_names.add(fqdn_key(f"{ip.hostname.lower()}.{name_zone.name}"))
             held = [r for r in ip_forward_records if primary or r.zone_id == name_zone.id]
             # The record's own name: its zone may be one no address names now.
-            published = held[0].fqdn.rstrip(".") if held else None
+            # The old name before the present one, which an additional zone may
+            # hold, and always the same of several (#7540).
+            kept = min(
+                held,
+                key=lambda r: (r.name.lower() == ip.hostname.lower(), r.fqdn.lower()),
+                default=None,
+            )
+            published = kept.fqdn.rstrip(".") if kept else None
             reason = (
                 f"{ip.hostname.lower()}.{name_zone.name.rstrip('.')} holds a CNAME, so no "
                 f"{forward_rtype} record can be published there. "
