@@ -111,6 +111,16 @@ def _audit(
             "source_ip": client_ip(request),
             "user_agent": clean_user_agent(request.headers.get("user-agent")),
         }
+    from app.services.ai.operations_control import CONTROL_OPERATION_NAMES  # noqa: PLC0415
+
+    if cr.operation in CONTROL_OPERATION_NAMES:
+        # A request about the approval controls names only the object ("Approval
+        # self-protection lock"); the forwarded message says what is asked (#7250).
+        change = _plain_text(cr.preview_text)
+        display = _plain_text(cr.resource_display)
+        if change == "Delete approval policy":  # already gone: the preview lost the name
+            change = f"{change} {display}"
+        new_value = {**(new_value or {}), "change": change}
     if action != _ACTION_REQUESTED:
         # Who asked: the forwarded message about the decision names them (#7058).
         new_value = {**(new_value or {}), "requested_by_name": cr.requested_by_display}
@@ -1151,6 +1161,56 @@ async def scope_drift_refusal(
     return DecisionConflict(SCOPE_CHANGED_MESSAGE)
 
 
+# Why a control request approved after the lock was lifted changes nothing
+# (#7250), and the note such a row carried before it had ``not_made``.
+LOCK_LIFTED_REASON = (
+    "the approval lock was lifted before the decision, so the request no longer applies"
+)
+_LOCK_LIFTED_NOTE = "self-protection lock already off; gated change no longer applies"
+
+
+def not_made_reason(result: dict[str, Any] | None) -> str | None:
+    """Why an ``executed`` request's change was not carried out, else ``None``.
+
+    Reads both the ``not_made`` key and the older rows that only carry the note.
+    """
+    if not result:
+        return None
+    if result.get("not_made"):
+        return str(result["not_made"])
+    return LOCK_LIFTED_REASON if result.get("note") == _LOCK_LIFTED_NOTE else None
+
+
+async def approve_noop_reason(db: AsyncSession, approver: User, cr: ChangeRequest) -> str | None:
+    """Why approving this pending request would change nothing, read without pressing (#7424).
+
+    Only approval-control requests can resolve that way: the lock was lifted
+    (step 4c) or the change is already in place (step 5a). Read-only; ``None``
+    when unsure, which leaves the press to decide.
+    """
+    from app.services.ai import operations  # noqa: PLC0415
+    from app.services.ai.operations_control import (  # noqa: PLC0415
+        CONTROL_OPERATION_NAMES,
+        is_controls_protected,
+    )
+
+    if cr.state != "pending" or cr.operation not in CONTROL_OPERATION_NAMES:
+        return None
+    op = operations.get_operation(cr.operation)
+    if op is None:
+        return None
+    try:
+        args = op.args_model.model_validate(cr.args or {})
+        preview = await op.preview(db, approver, args)
+    except Exception:  # noqa: BLE001 — the press answers a failing preview itself
+        return None
+    if preview.idempotent:
+        return "the change is already in place"
+    if getattr(args, "kind", None) != "unlock" and not await is_controls_protected(db):
+        return LOCK_LIFTED_REASON
+    return None
+
+
 async def approve_change_request(
     db: AsyncSession,
     cr_id: UUID,
@@ -1232,7 +1292,12 @@ async def approve_change_request(
     )
 
     if cr.operation in CONTROL_OPERATION_NAMES and isinstance(args, ModifyApprovalControlArgs):
-        if await control_gate_premise_lost(db, args):
+        # A change already in place (break-glass got there first) is not one
+        # that was "not made": step 5a resolves that (#7250).
+        if (
+            await control_gate_premise_lost(db, args)
+            and not (await op.preview(db, approver, args)).idempotent
+        ):
             requester_id = cr.requested_by_user_id
             await mark_approved(db, cr, approver=approver, request=request, note=note)
             await mark_executed(
@@ -1243,7 +1308,10 @@ async def approve_change_request(
                 request=request,
                 result={
                     "idempotent": True,
-                    "note": "self-protection lock already off; gated change no longer applies",
+                    "note": _LOCK_LIFTED_NOTE,
+                    # The forwarded message and the console give this as the
+                    # reason (#7250, #7424).
+                    "not_made": LOCK_LIFTED_REASON,
                 },
             )
             await db.commit()

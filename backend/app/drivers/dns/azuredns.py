@@ -36,14 +36,15 @@ from urllib.parse import quote
 
 import structlog
 
-from app.drivers.dns._caa import caa_value_octets, parse_caa
+from app.drivers.dns._caa import caa_text, caa_value_octets, parse_caa
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
     normalize_fqdn,
+    record_key,
 )
-from app.drivers.dns._txt import txt_strings, txt_value
+from app.drivers.dns._txt import quote_strings, txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Azure record-set ``type`` is the full ARM resource type. Map the suffix
@@ -121,6 +122,47 @@ def _txt_list(value: str) -> list[str]:
         return [s.decode("utf-8") for s in txt_strings(value)]
     except UnicodeDecodeError as exc:
         raise CloudDNSError(_TXT_NOT_TEXT) from exc
+
+
+def _entry_record(rtype: str, entry: dict[str, Any]) -> RecordData:
+    """One record-list entry (``_build_record_entry``'s shape) as a record."""
+    if rtype == "TXT":
+        value = quote_strings([s.encode("utf-8") for s in entry.get("value", [])])
+    elif rtype == "CAA":
+        # A value written with its literal quotes before #2943 is the same record
+        # as the bare one, so an upgrade can still delete or correct it.
+        value = caa_text(
+            int(entry.get("flags") or 0),
+            str(entry.get("tag") or ""),
+            caa_value_octets(str(entry.get("value") or "")),
+        )
+    else:
+        field = {
+            "A": "ipv4_address",
+            "AAAA": "ipv6_address",
+            "MX": "exchange",
+            "NS": "nsdname",
+            "PTR": "ptrdname",
+            "SRV": "target",
+        }[rtype]
+        value = entry[field]
+    return RecordData(
+        name="@",
+        record_type=rtype,
+        value=value,
+        ttl=None,
+        priority=entry.get("priority", entry.get("preference")),
+        weight=entry.get("weight"),
+        port=entry.get("port"),
+    )
+
+
+def _distinct(members: Sequence[RecordData]) -> list[RecordData]:
+    """``members`` with one spelling of each value: a set holds a value once."""
+    out: dict[tuple[Any, ...], RecordData] = {}
+    for member in members:
+        out.setdefault(record_key(member, ""), member)
+    return list(out.values())
 
 
 def _relative_name(name: str) -> str:
@@ -435,7 +477,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
                     if change.rrset.ttl is not None
                     else (change.record.ttl if change.record.ttl is not None else 3600)
                 ),
-                attr: [self._build_record_entry(r) for r in change.rrset.as_records(change.record)],
+                attr: [self._build_record_entry(r) for r in _distinct(members)],
             }
         else:
             params = self._build_record_set_params(change.record)
@@ -565,7 +607,15 @@ class AzureDNSDriver(CloudDNSDriverBase):
             target_key = self._entry_key(rtype, self._build_record_entry(record))
             entries = self._existing_entries(existing, rtype)
             doomed = self._legacy_entry_keys(record, members) | {target_key}
-            remaining = [e for e in entries if self._entry_key(rtype, e) not in doomed]
+            # A value a record that stays also has is kept (#7328). Compared
+            # string by string for TXT, unlike ``_entry_key``.
+            spared = {record_key(m, "") for m in members}
+            remaining = [
+                e
+                for e in entries
+                if self._entry_key(rtype, e) not in doomed
+                or record_key(_entry_record(rtype, e), "") in spared
+            ]
             if len(remaining) == len(entries):
                 # Value isn't present — idempotent no-op.
                 return
@@ -680,7 +730,9 @@ class AzureDNSDriver(CloudDNSDriverBase):
         """A hashable, comparison-stable identity for one record entry.
 
         Used for dedupe (create) and removal (delete) so the same value
-        compares equal regardless of incidental representation. The TXT case
+        compares equal regardless of incidental representation: an address in
+        any spelling, a host name or a CAA record's CA in any case, with or
+        without its root dot (``record_key``, #7328). The TXT case
         joins the value chunks: Azure may store a long TXT string split into
         several 255-byte chunks (``["v=spf1 ", "-all"]``) while a freshly
         built entry has a single chunk (``["v=spf1 -all"]``) — both denote
@@ -688,17 +740,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         """
         if rtype == "TXT":
             return ("TXT", "".join(entry.get("value", [])))
-        if rtype == "CAA":
-            # Tag case-insensitive (RFC 8659 §4.1); a value written with its
-            # literal quotes before #2943 is the same record as the bare one,
-            # so an upgrade can still delete or correct it.
-            return (
-                "CAA",
-                int(entry.get("flags") or 0),
-                str(entry.get("tag") or "").lower(),
-                caa_value_octets(str(entry.get("value") or "")),
-            )
-        return (rtype, tuple(sorted(entry.items(), key=lambda kv: kv[0])))
+        return record_key(_entry_record(rtype, entry), "")
 
     def _build_record_set_params(self, record: RecordData) -> dict[str, Any]:
         """Build the create_or_update body for one neutral record.

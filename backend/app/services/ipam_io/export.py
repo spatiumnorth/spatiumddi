@@ -37,6 +37,8 @@ SUBNET_COLUMNS = [
     "vlan_id",
     "vxlan_id",
     "status",
+    "domain_name",
+    "dns_servers",
     "tags",
     "total_ips",
     "allocated_ips",
@@ -230,6 +232,8 @@ async def _collect(
             "vlan_id": s.vlan_id,
             "vxlan_id": s.vxlan_id,
             "status": s.status,
+            "domain_name": s.domain_name or None,
+            "dns_servers": [str(a) for a in s.dns_servers or []],
             "total_ips": _true_total_ips(s),
             "allocated_ips": s.allocated_ips,
             "utilization_percent": s.utilization_percent,
@@ -326,9 +330,12 @@ def _xlsx_number(value: Any) -> Any:
 def _col_cell(key: str, value: Any) -> Any:
     """A fixed-column value as a CSV / XLSX cell. ``tags`` is an object, written
     as compact JSON text (empty as a blank cell) that the importer decodes
-    (#5381); every other column is a scalar."""
+    (#5381); ``dns_servers`` is a list, written comma-separated; every other
+    column is a scalar."""
     if key == "tags":
         return custom_field_json(value) if value else None
+    if key == "dns_servers":
+        return ", ".join(value) if value else None
     return _sanitize_cell(value)
 
 

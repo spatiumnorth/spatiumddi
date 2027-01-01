@@ -587,9 +587,17 @@ servers. A scope that is disabled on Windows stays disabled either way. A Kea
 or ISC file import keeps each new scope's state from the file, as before;
 unticking the box (`enable_scopes: false`) imports them disabled.
 
-**Overwrite** keeps the scope's enabled or disabled state. The one exception
-is a Windows import with enabling asked for, where the scope takes the state
-it has on Windows: a `dhcpd.conf` or Kea file has no such state.
+**Into the group the Windows server is in**, each scope keeps the state it has on
+Windows and the box is not offered: a scope stored as disabled there would be
+switched off on Windows by its next save. `enable_scopes: false` is not used
+there, and the result says why. Into the group of another Windows server, the
+scopes arrive disabled as described above, since the next save of a scope
+creates it on that server too.
+
+**Overwrite** keeps the scope's enabled or disabled state. The exceptions are a
+Windows import with enabling asked for, or one into the Windows server's own
+group, where the scope takes the state it has on Windows: a `dhcpd.conf` or Kea
+file has no such state.
 
 ### Not imported
 
@@ -896,6 +904,14 @@ so nobody types a zone name. The two halves are independent: a WinRM
 failure on the DHCP side is reported as an `error` string on that side
 while the DNS candidates still come back.
 
+A zone or scope that is imported or created after its item was added is
+linked by running Discover again: every item without a target (or whose
+target is gone) takes the match in the plan's target group, the answer
+names them in `linked`, and the plan's timeline records it. An item that
+is not cut over yet starts over from `pending`, without the TTL snapshot,
+lease handover or parity report of an earlier target. `POST …/items` with
+a `zone_id` / `scope_id` does the same for one item.
+
 Every mutating endpoint writes an `audit_log` row *and* a per-plan
 timeline event (`GET …/events`) — the audit row is the compliance
 record, the timeline is the operator's narrative of what was done to
@@ -1128,10 +1144,26 @@ snapshot, so a restore always returns the true pre-migration values.
 > done and buys nothing, which is why the instructions are part of
 > every response rather than an optional extra.
 
-Both sides then need waiting out. The preview warns with the real
-number: resolvers may keep serving the previous values for up to the
-zone's *current* TTL, so the drop has to happen at least that long
-before the window.
+The Windows script writes each record's old TTL to a file under
+`%ProgramData%\SpatiumDDI` on the machine that runs it, before it
+changes anything. The way back is a second script
+(`source_side_restore_instructions`) that reads that file, so it does
+not depend on the TTL a record has now. A value already in the file is
+never replaced: a second run, or one that stopped half way, keeps the
+first values. After a full restore the file is renamed, and running the
+restore again changes nothing. Both scripts are for Windows PowerShell
+5.1, and each is pasted as one block.
+
+It leaves two kinds of record alone: those Windows makes itself to sign
+a zone, and dynamically registered ones, because setting a TTL turns such
+a record into a static one that is never scavenged again. For the second
+kind it prints how many there are and their longest TTL: resolvers can
+hold those answers that long after the switch.
+
+Both sides then need waiting out. The Windows script prints how long:
+the longest TTL that Windows handed out for the zone. SpatiumDDI's copy
+can hold other values, so its own warning speaks for its side only. The
+drop has to happen at least that long before the window.
 
 ### Phase 3b — DHCP lease handover
 
@@ -1237,7 +1269,21 @@ moved removes the thing that is still serving.
 `POST …/items/{id}/rollback` reverses it. DHCP: deactivate the managed
 scope, re-activate the Windows one — the mirror image of the cutover
 ordering, with its own compensation. DNS: restore the TTL snapshot and
-return the revert instructions. Rollback deliberately does **not**
+return the revert instructions.
+
+A DHCP way back is not invisible to clients. A device that got its
+address after the switch is unknown to Windows, which has the address as
+free; so is, once its Windows lease has run out, a device that the lease
+handover reserved on the SpatiumDDI scope. The answer lists them in
+`clients_to_check`: every active SpatiumDDI
+lease of the scope for which Windows has no lease or reservation with the
+same address and MAC, or all of them when Windows cannot be read, or
+not within 45 seconds. The plan's timeline in the console lists them
+too. For
+each, renew its address on the device, or reserve it on Windows after
+checking that nobody else has it by now.
+
+Rollback deliberately does **not**
 re-evaluate blockers — it is the escape hatch, and gating it on
 readiness would mean the state that made the switch go wrong is also
 the state that stops you undoing it.
@@ -1246,7 +1292,8 @@ Both cutover and rollback return `recovery_estimate_seconds`, so the
 recovery-time expectation is a number rather than a hope: the zone's
 current TTL for DNS (which is exactly what the pre-flight exists to
 shrink — cutting over without it earns a warning saying a rollback will
-propagate at the zone's full TTL), and the scope's lease time for DHCP.
+propagate at the zone's full TTL), and the scope's lease time for DHCP,
+on the way back too.
 The generated runbook states the same figure in prose per item, derived
 from that item's real pre-flight TTL or lease time, and says so
 explicitly when it is falling back to an assumed default.
@@ -1273,6 +1320,13 @@ zones, reverse-zone ownership, zone-transfer ACLs, WINS / GlobalNames,
 the Windows DHCP failover relationship, DHCP option 6, monitoring and
 alerting, a retained final export, and stopping (not uninstalling) each
 Windows service.
+
+A plan shows the steps of what it moves (DNS zones, DHCP scopes) and
+the general ones; a step that was already ticked or annotated stays. The
+runbook's last chapter is the same: it has the commands for the services
+the plan moved, and no other. Each of those commands acts on a whole
+server, so both say to run it only when no zone or scope in use is left
+there, the ones outside the plan included.
 
 The catalog is versioned code and the ticks are data: seeding is an
 idempotent upsert on `(plan, key)` that refreshes an item's wording and

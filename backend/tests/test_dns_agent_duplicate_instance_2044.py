@@ -230,7 +230,7 @@ async def test_a_persisting_duplicate_is_surfaced_on_the_row_and_alerts(
     assert agent_instance.duplicate_active(srv)
     hits = await _matching_dns_agent_duplicate_instance_subjects(db_session, None)  # type: ignore[arg-type]
     assert [h[0] for h in hits] == [f"dns_server:{server_id}"]
-    assert "Two DNS agent processes" in hits[0][2]
+    assert "A second DNS agent" in hits[0][2]
 
     listed = await client.get(f"/api/v1/dns/groups/{group_id}/servers", headers=user)
     assert listed.status_code == 200, listed.text

@@ -143,8 +143,25 @@ function stateBadge(state: ChangeRequestState): StateMeta {
   }
 }
 
-function StateChip({ state }: { state: ChangeRequestState }) {
-  const { label, className, Icon } = stateBadge(state);
+// An approved request whose change was not carried out is "executed" to the
+// server (#7424); it must not read as done.
+const NOT_CARRIED_OUT: StateMeta = {
+  label: "not carried out",
+  className:
+    "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30",
+  Icon: AlertTriangle,
+};
+
+function StateChip({
+  state,
+  notMade,
+}: {
+  state: ChangeRequestState;
+  notMade?: string | null;
+}) {
+  const { label, className, Icon } = notMade
+    ? NOT_CARRIED_OUT
+    : stateBadge(state);
   return (
     <span
       className={cn(
@@ -201,7 +218,9 @@ function DecisionModal({
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(mode === "reject");
   const [error, setError] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  // The approval went through but the request cannot be decided again: it
+  // failed (#5140) or its change was not made (#7424).
+  const [settled, setSettled] = useState(false);
 
   const mutation = useMutation({
     mutationFn: () =>
@@ -222,7 +241,14 @@ function DecisionModal({
             /[.!?]$/.test(reason) ? "" : "."
           } The request is now marked failed.`,
         );
-        setFailed(true);
+        setSettled(true);
+        return;
+      }
+      if (mode === "approve" && done.not_made) {
+        setError(
+          `Approved, but the change was not made: ${plainText(done.not_made)}.`,
+        );
+        setSettled(true);
         return;
       }
       onClose();
@@ -253,6 +279,10 @@ function DecisionModal({
     recheck.data.state === "pending" &&
     !recheck.data.can_approve
       ? (recheck.data.approve_blocked_reason ?? "You cannot approve this")
+      : null;
+  const noop =
+    mode === "approve" && recheck.data?.state === "pending"
+      ? recheck.data.approve_noop_reason
       : null;
 
   const title =
@@ -334,11 +364,21 @@ function DecisionModal({
           </p>
         )}
 
+        {!settled && !refusal && noop && (
+          <p
+            role="alert"
+            className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-600 dark:text-amber-400"
+          >
+            Approving will change nothing: {plainText(noop)}. It only closes the
+            request.
+          </p>
+        )}
+
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
           <HeaderButton variant="secondary" onClick={onClose}>
-            {failed ? "Close" : "Cancel"}
+            {settled ? "Close" : "Cancel"}
           </HeaderButton>
           <HeaderButton
             variant={mode === "approve" ? "primary" : "destructive"}
@@ -346,7 +386,7 @@ function DecisionModal({
             disabled={
               !confirmed ||
               mutation.isPending ||
-              failed ||
+              settled ||
               rechecking ||
               refusal !== null
             }
@@ -416,13 +456,15 @@ function RequestRow({
   return (
     <tr className="border-b align-top">
       <td className="px-3 py-2">
-        <StateChip state={cr.state} />
+        <StateChip state={cr.state} notMade={cr.not_made} />
       </td>
       <td
         className={cn(
           "px-3 py-2",
           breakLongWords(
-            [cr.resource_display, cr.error, otherRefusal].join(" "),
+            [cr.resource_display, cr.error, cr.not_made, otherRefusal].join(
+              " ",
+            ),
           ),
         )}
       >
@@ -433,6 +475,18 @@ function RequestRow({
         </div>
         {cr.error && (
           <div className="mt-1 text-[11px] text-destructive">{cr.error}</div>
+        )}
+        {cr.not_made ? (
+          <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400 break-words">
+            Not carried out: {plainText(cr.not_made)}.
+          </div>
+        ) : (
+          cr.state === "executed" &&
+          cr.result?.idempotent === true && (
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              Nothing left to change.
+            </div>
+          )
         )}
         {isPending && otherRefusal && !scopeChanged && (
           <div className="mt-1 text-[11px] text-destructive">

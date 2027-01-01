@@ -82,6 +82,8 @@ from app.services.agents.ingest_receipt import (
     duplicate_response,
 )
 from app.services.agents.instance_ownership import (
+    end_duplicate_episode,
+    engine_switch_marker,
     lock_agent_name,
     name_in_use_response,
     refuse_name_takeover,
@@ -702,10 +704,20 @@ async def agent_register(
         )
         server = res.scalar_one_or_none()
         # #7220 — found by name. An appliance's engine switch comes this way
-        # too (#1856, a new state directory): its agent waits until the old
-        # engine's has been quiet, like any replacement.
+        # too (#1856, a new state directory), and is let in at once (#7313):
+        # the appliance runs this engine now and the row is another one's, or
+        # the Fleet save marked the row for it.
+        engine_switch = server is not None and (
+            server.agent_fingerprint == engine_switch_marker(body.driver)
+            or (
+                appliance is not None
+                and server.driver != body.driver
+                and server.appliance_id in (None, appliance.id)
+            )
+        )
         if (
             server is not None
+            and not engine_switch
             and server.removing_at is None
             and not require_approval
             and await refuse_name_takeover(
@@ -790,6 +802,8 @@ async def agent_register(
             server.pending_approval = True
             pending_approval = True
             logger.warning("dns_agent_fingerprint_mismatch", server_id=str(server.id))
+        elif server.agent_fingerprint != body.fingerprint:
+            end_duplicate_episode(server)  # #7313
         server.agent_fingerprint = body.fingerprint
         server.driver = body.driver
         server.roles = body.roles

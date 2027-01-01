@@ -141,4 +141,19 @@ describe("UnreadableSecretsBanner", () => {
     mount(<UnreadableSecretsUpgradeNotice />);
     await screen.findByText(/Regenerate the appliance CA before upgrading/);
   });
+
+  it("offers no list when the last finished check found nothing", async () => {
+    calls.get.mockResolvedValue({ ...base, state: "failed" });
+    mount(
+      <>
+        <UnreadableSecretsBanner />
+        <UnreadableSecretsUpgradeNotice />
+      </>,
+    );
+    await screen.findByText(/Check again before upgrading/);
+    expect(screen.queryByText(/Repair them/)).toBeNull();
+    fireEvent.click(screen.getByText("See details"));
+    expect(screen.getByText(/found nothing unreadable/)).toBeTruthy();
+    expect(screen.queryByText(/the list below/)).toBeNull();
+  });
 });

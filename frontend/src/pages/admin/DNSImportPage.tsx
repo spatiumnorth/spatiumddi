@@ -2268,6 +2268,12 @@ export function PreviewPanel({
                           ))}
                         </ul>
                       )}
+                      {preview.provider_refusals?.[z.name] && (
+                        <div className="mt-1 max-w-md font-sans text-[11px] text-amber-700 [overflow-wrap:anywhere] dark:text-amber-400">
+                          Will not be imported:{" "}
+                          {preview.provider_refusals[z.name]}
+                        </div>
+                      )}
                       {conflict?.overwrite && (
                         <OverwriteDetails overwrite={conflict.overwrite} />
                       )}
@@ -2291,6 +2297,11 @@ export function PreviewPanel({
                           <AlertTriangle className="h-3 w-3" />
                           conflicts (
                           {countNoun(conflict.existing_record_count, "record")})
+                        </span>
+                      ) : preview.provider_refusals?.[z.name] ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                          <AlertTriangle className="h-3 w-3" />
+                          not imported
                         </span>
                       ) : z.parse_warnings.length > 0 ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">

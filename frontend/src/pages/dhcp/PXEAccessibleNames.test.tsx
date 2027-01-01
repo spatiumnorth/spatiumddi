@@ -76,7 +76,7 @@ describe("New PXE profile match rows", () => {
       for (const l of [
         "Priority",
         "Match kind",
-        "Vendor class (option 60 substring)",
+        "Vendor class (option 60 prefix)",
         "Boot filename / URL",
       ])
         expect(screen.getAllByLabelText(`Match ${n}: ${l}`)).toHaveLength(1);

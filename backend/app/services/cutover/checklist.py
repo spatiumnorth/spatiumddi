@@ -140,7 +140,9 @@ DECOMMISSION_CHECKLIST: tuple[ChecklistSpec, ...] = (
         category="ad",
         label="Windows DHCP server deauthorized in Active Directory",
         description=(
-            "Run 'Remove-DhcpServerInDC' for the retired server. Deactivating its scopes is "
+            "Only when no scope in use is left on the server, in this plan or outside it: "
+            "deauthorization stops it leasing for every scope. Then run "
+            "'Remove-DhcpServerInDC' for the retired server. Deactivating its scopes is "
             "not enough: an authorized Windows DHCP server that is merely idle will start "
             "answering again the first time the service restarts — a patch Tuesday reboot is "
             "all it takes — and then two servers are leasing the same subnet. "
@@ -265,7 +267,8 @@ DECOMMISSION_CHECKLIST: tuple[ChecklistSpec, ...] = (
         category="general",
         label="Windows DNS Server service stopped (not uninstalled)",
         description=(
-            "Once every zone in the plan is cut over and the old TTLs have expired, stop the "
+            "Once every zone in the plan is cut over, the old TTLs have expired and no other "
+            "zone in use is left on the server (Discover lists what it holds), stop the "
             "DNS Server service — and stop there. Stopping is the real test that nothing "
             "still depends on it, and it is reversible in seconds; removing the role is not. "
             "Leave the removal to a separate change once the zones have been quiet for a "
@@ -279,6 +282,7 @@ DECOMMISSION_CHECKLIST: tuple[ChecklistSpec, ...] = (
         category="general",
         label="Windows DHCP Server service stopped after the longest lease",
         description=(
+            "Only when no scope in use is left on the server, in this plan or outside it. "
             "Wait out the longest lease time on the migrated scopes before stopping the "
             "service. A client that has not renewed still holds an address Windows issued; "
             "stopping sooner leaves it with an address, no way to renew it, and no record of "
@@ -329,6 +333,9 @@ def _view(spec: ChecklistSpec, row: CutoverChecklistItem | None) -> ChecklistVie
 async def read_checklist(db: AsyncSession, *, plan: CutoverPlan) -> list[ChecklistView]:
     """The plan's checklist, merged from the catalog and any stored state.
 
+    Only the steps of what the plan moves (DNS zones, DHCP scopes) and the
+    general ones.
+
     **Read-only.** Rows are created lazily by :func:`upsert_checklist_row` when
     the operator first ticks or annotates a line — a plan with an untouched
     checklist has no rows at all. That is deliberate: a GET that writes would
@@ -352,8 +359,21 @@ async def read_checklist(db: AsyncSession, *, plan: CutoverPlan) -> list[Checkli
     )
     by_key: dict[str, CutoverChecklistItem] = {row.key: row for row in rows}
     catalog_keys = {spec.key for spec in DECOMMISSION_CHECKLIST}
+    moved = set(
+        (await db.execute(select(CutoverItem.kind).where(CutoverItem.plan_id == plan.id)))
+        .scalars()
+        .all()
+    )
 
-    out = [_view(spec, by_key.get(spec.key)) for spec in DECOMMISSION_CHECKLIST]
+    # #7393 — a step of the half this plan does not move is left out, unless the
+    # operator already ticked or annotated it. A plan with no item yet shows all.
+    out = [
+        _view(spec, by_key.get(spec.key))
+        for spec in DECOMMISSION_CHECKLIST
+        if not moved
+        or spec.applies_to in moved | {"general"}
+        or ((row := by_key.get(spec.key)) is not None and (row.is_done or row.notes))
+    ]
     out.extend(
         ChecklistView(
             key=row.key,

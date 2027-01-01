@@ -1575,12 +1575,25 @@ export function ProposalCard({
   // An approve whose execution failed (#5280): the change request ended
   // ``failed`` and the server recorded the reason in ``error``.
   const execFailed = applied && proposal?.result?.state === "failed";
+  // An approve that ran nothing: the request ended "executed" but its change
+  // was not made (#7424).
+  const outcome = proposal?.result?.result as
+    | { not_made?: unknown }
+    | null
+    | undefined;
+  const notMade =
+    applied && typeof outcome?.not_made === "string" ? outcome.not_made : null;
 
   let badge: { text: string; cls: string };
   if (execFailed) {
     badge = {
       text: "failed",
       cls: "bg-destructive/10 text-destructive border-destructive/30",
+    };
+  } else if (notMade) {
+    badge = {
+      text: "not carried out",
+      cls: "bg-amber-500/10 text-amber-600 border-amber-500/30",
     };
   } else if (queued) {
     badge = {
@@ -1630,6 +1643,14 @@ export function ProposalCard({
             className="mt-2 rounded border border-blue-500/30 bg-blue-500/5 p-2 text-xs text-blue-600 dark:text-blue-400"
           >
             {APPROVAL_QUEUED_MESSAGE}
+          </div>
+        )}
+        {notMade && (
+          <div
+            role="alert"
+            className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            Approved, but the change was not made: {notMade}.
           </div>
         )}
         {applied && typeof proposal?.result?.warning === "string" && (

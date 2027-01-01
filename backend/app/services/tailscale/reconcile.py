@@ -39,6 +39,8 @@ from app.services.dns.cname_conflict import find_record_insert_conflict
 from app.services.dns.mirror_record_ops import (
     MirrorRecordChanges,
     queue_mirror_record_changes,
+    release_unbound_mirror_zones,
+    remove_mirror_names,
 )
 from app.services.dns.record_ops import (
     provision_zone_at_agentless_servers,
@@ -570,8 +572,21 @@ async def _apply_synthetic_dns(
         summary.dns_skipped = True
         return
     if not summary.tailnet_domain:
+        # No machine has a name: the names of the last sync go (#7395).
+        summary.dns_records_deleted += await remove_mirror_names(
+            db, own_fk="tailscale_tenant_id", target_id=tenant.id, group_id=tenant.dns_group_id
+        )
         summary.dns_skipped = True
         return
+    # #7395 — a zone of a domain the source has left is handed to the operator.
+    await release_unbound_mirror_zones(
+        db,
+        own_fk="tailscale_tenant_id",
+        target_id=tenant.id,
+        bound_group_id=tenant.dns_group_id,
+        domain=summary.tailnet_domain,
+        host_names=[d.name or "" for d in devices],
+    )
 
     # BIND9 zone names canonically end with a trailing dot. Other
     # subsystems in this repo round-trip both shapes; we follow the
@@ -690,6 +705,15 @@ async def _apply_synthetic_dns(
 
 async def reconcile_tenant(db: AsyncSession, tenant: TailscaleTenant) -> ReconcileSummary:
     summary = ReconcileSummary(ok=False)
+    # #7395 — zones left behind by an unbind or a rebind. Needs nothing from the
+    # source, so it comes first, and commits before the fetch.
+    if await release_unbound_mirror_zones(
+        db,
+        own_fk="tailscale_tenant_id",
+        target_id=tenant.id,
+        bound_group_id=tenant.dns_group_id,
+    ):
+        await db.commit()
     # #2577 — a target whose IP space is in Trash syncs nothing: it would
     # rebuild its rows as live rows inside the trashed space.
     if await refuse_sync_into_trashed_space(db, tenant, summary):
@@ -741,6 +765,8 @@ async def reconcile_tenant(db: AsyncSession, tenant: TailscaleTenant) -> Reconci
     # DNS group. Skipped silently when the operator hasn't bound a
     # group; an existing operator-managed zone with the same name
     # is left alone (warning surfaced via summary.warnings).
+    # The group as it is now: it may have been changed during the fetch (#7395).
+    await db.refresh(tenant, ["dns_group_id"])
     await _apply_synthetic_dns(db, tenant, devices, summary)
 
     tenant.last_synced_at = datetime.now(UTC)
