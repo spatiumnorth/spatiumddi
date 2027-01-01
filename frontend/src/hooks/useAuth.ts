@@ -13,12 +13,19 @@ import {
   setMustChangePassword,
   subscribe,
 } from "@/lib/authToken";
+import {
+  markSignOut,
+  signOutPending,
+  signOutSettled,
+} from "@/lib/pendingSignOut";
 import { queryClient } from "@/lib/queryClient";
 
 // A sign-in starts with an empty query cache: the sign-out button does not
 // reload the page.
 function startSession(accessToken: string, mustChange: boolean): void {
   queryClient.clear();
+  // The cookie is the new session's now.
+  markSignOut(false);
   setAccessToken(accessToken);
   setMustChangePassword(mustChange);
   markBooted();
@@ -48,6 +55,13 @@ let bootstrapPromise: Promise<void> | null = null;
 
 function bootstrapAuth(): Promise<void> {
   if (bootstrapPromise) return bootstrapPromise;
+  // Signed out while the server did not answer: never restore that session.
+  // The sign-in page ends it (lib/pendingSignOut.ts).
+  if (signOutPending()) {
+    markBooted();
+    bootstrapPromise = Promise.resolve();
+    return bootstrapPromise;
+  }
   // Shared across tabs (#2960): reloading several tabs makes one refresh,
   // which supersedes the tradeoff above wherever Web Locks + BroadcastChannel
   // exist. A boot refresh may adopt a token another tab already minted: it is
@@ -101,6 +115,7 @@ export function useAuth() {
    * establishing a session on a half-completed login. */
   const login = useCallback(
     async (username: string, password: string): Promise<LoginResponse> => {
+      await signOutSettled();
       const resp = await authApi.login(username, password);
       if (!resp.mfa_required && resp.access_token) {
         startSession(resp.access_token, !!resp.force_password_change);
@@ -118,6 +133,7 @@ export function useAuth() {
       mfa_token: string,
       body: { code?: string; recovery_code?: string },
     ): Promise<LoginResponse> => {
+      await signOutSettled();
       const resp = await authApi.loginMfa(mfa_token, body);
       if (resp.access_token) {
         startSession(resp.access_token, !!resp.force_password_change);
@@ -127,9 +143,15 @@ export function useAuth() {
     [],
   );
 
+  /** Sign out of this browser. Never rejects: when the server does not
+   * confirm it, the sign-in page says so and repeats it. */
   const logout = useCallback(async () => {
+    markSignOut(true);
     try {
       await authApi.logout();
+      markSignOut(false);
+    } catch {
+      // The mark stays; see lib/pendingSignOut.ts.
     } finally {
       setAccessToken(null);
       // Every other tab signs out too (#2960).
