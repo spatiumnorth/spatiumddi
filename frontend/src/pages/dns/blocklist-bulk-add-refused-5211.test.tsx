@@ -285,3 +285,22 @@ describe("blocking list walk follow-up (#5211)", () => {
     }
   });
 });
+
+describe("blocking list remove button (#6912)", () => {
+  it("takes one entry at a double click", async () => {
+    deleteEntry.mockResolvedValue({});
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <BlocklistsTab group={{ id: "g1", name: "G" } as never} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByText("my-list"));
+    await userEvent.dblClick(
+      await screen.findByRole("button", { name: "Remove entry" }),
+    );
+    expect(deleteEntry).toHaveBeenCalledTimes(1);
+  });
+});

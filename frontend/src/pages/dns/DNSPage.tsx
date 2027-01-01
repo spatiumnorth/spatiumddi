@@ -1,4 +1,5 @@
 import { recordTypeServable } from "@/lib/recordTypeGates";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import {
   armRemovalFocus,
   handOffFocusOnRemove,
@@ -9554,6 +9555,7 @@ function TrustAnchorEditor({
   locked: boolean;
   canWrite: boolean;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [zone, setZone] = useState(".");
   const [algorithm, setAlgorithm] = useState("8");
@@ -9628,7 +9630,7 @@ function TrustAnchorEditor({
                 aria-label={`Delete trust anchor ${a.zone_name} ${a.key_tag}`}
                 disabled={delMut.isPending || !canWrite}
                 {...permissionGate(canWrite, NEEDS_SUPERADMIN)}
-                onClick={() => delMut.mutate(a.id)}
+                onClick={(ev) => singlePress(ev, () => delMut.mutate(a.id))}
                 className="text-destructive hover:underline disabled:opacity-50"
               >
                 Delete
@@ -14248,6 +14250,7 @@ export function BlocklistDetail({
   list: DNSBlockList;
   onBack: () => void;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   // Every blocklist write takes a superadmin (blocklist_router.py).
   const { isSuperadmin, can } = useDnsGrants();
@@ -14668,10 +14671,12 @@ export function BlocklistDetail({
                       )}
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          armRemovalFocus();
-                          deleteEntry.mutate(e.id);
-                        }}
+                        onClick={(ev) =>
+                          singlePress(ev, () => {
+                            armRemovalFocus();
+                            deleteEntry.mutate(e.id);
+                          })
+                        }
                         title={
                           e.source === "manual"
                             ? "Remove entry"
@@ -14820,10 +14825,12 @@ export function BlocklistDetail({
                       </button>
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          armRemovalFocus();
-                          deleteException.mutate(ex.id);
-                        }}
+                        onClick={(ev) =>
+                          singlePress(ev, () => {
+                            armRemovalFocus();
+                            deleteException.mutate(ex.id);
+                          })
+                        }
                         title="Remove exception"
                         aria-label="Remove exception"
                         {...permissionGate(

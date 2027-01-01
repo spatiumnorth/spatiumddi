@@ -1,4 +1,5 @@
 import { poolCovering } from "@/lib/dhcpPools";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -11071,6 +11072,7 @@ export function EditAddressModal(props: EditAddressModalProps) {
 }
 
 function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [hostname, setHostname] = useState(address.hostname ?? "");
   const [description, setDescription] = useState(address.description ?? "");
@@ -11850,7 +11852,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                       )}
                       <button
                         type="button"
-                        onClick={() => delAliasMut.mutate(a.id)}
+                        onClick={(ev) =>
+                          singlePress(
+                            ev,
+                            () => delAliasMut.mutate(a.id),
+                            delAliasMut.isError,
+                          )
+                        }
                         className="flex-shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive"
                         title="Delete alias"
                       >
