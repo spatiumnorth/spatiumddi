@@ -1570,22 +1570,66 @@ async def test_phpipam_an_ip_space_that_can_be_the_vrfs_own_is_kept(
 
 
 @pytest.mark.asyncio
-async def test_phpipam_vrfs_with_one_rd_can_be_imported_again(
+@pytest.mark.parametrize("gone", [_BOTH, _ACME, _UMBRELLA])
+@pytest.mark.parametrize("names", [("RED", "BLUE"), ("MGMT", "MGMT")])
+async def test_phpipam_two_vrfs_with_one_rd_stay_two(
+    db_session: AsyncSession,
+    admin: User,
+    monkeypatch: pytest.MonkeyPatch,
+    names: tuple[str, str],
+    gone: tuple[int, ...],
+) -> None:
+    """phpIPAM asks no RD to be unique, and VRFs here need not have one of their own either."""
+    _phpipam_has(monkeypatch, *names, rds=(ACME, ACME))
+    plan = await _phpipam_preview(db_session)
+    await _commit(db_session, admin, plan, "per_section")
+
+    # Each has its own VRF, as the preview says, and each IP space the one that it names.
+    assert len(plan.vrfs) == 2
+    assert await _vrfs(db_session) == {v.name: ACME for v in plan.vrfs}
+    links = {s.name: s.vrf_name and f"{s.vrf_name} {ACME}" for s in plan.spaces}
+    assert await _links(db_session) == links
+    before = await _hosts(db_session)
+    assert sorted(before.values()) == [
+        ["acme10", "acme11"],
+        ["office1"],
+        ["office2"],
+        ["umbrella10", "umbrella12"],
+        ["umbrella20"],
+    ]
+
+    # The next time each finds its own, also when the other one is not there any more.
+    _phpipam_has(monkeypatch, *names, rds=(ACME, ACME), gone=gone)
+    done = await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+    assert done.total_created == 0
+    assert (await _hosts(db_session), await _links(db_session)) == (before, links)
+
+
+@pytest.mark.asyncio
+async def test_phpipam_vrfs_with_one_rd_that_shared_a_vrf_can_be_imported_again(
     db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """phpIPAM asks no RD to be unique. The two share a VRF here, but no IP space."""
-    monkeypatch.setattr(ipam_preview, "PhpipamClient", _Phpipam)
-    monkeypatch.setattr(_Phpipam, "names", ("RED", "BLUE"))
-    monkeypatch.setattr(_Phpipam, "rds", (ACME, ACME))
-    apart = {
-        "Customers / RED": ["acme10", "acme11"],
-        "Customers / BLUE": ["umbrella10", "umbrella12"],
-        "Umbrella only": ["umbrella20"],
-    }
-    for _ in range(2):
-        done = await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
-        assert await _hosts(db_session) == apart
-    assert done.total_created == 0
+    """Older releases made one VRF of the two, and an IP space for each of them."""
+    _phpipam_has(monkeypatch, "RED", "BLUE", rds=(ACME, ACME))
+    await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+    before = await _hosts(db_session)
+    red = (await db_session.execute(select(VRF.id).where(VRF.name == "RED"))).scalar_one()
+    link = update(IPSpace).where(IPSpace.vrf_id.is_not(None))
+    await db_session.execute(link.values(vrf_id=red))
+    await db_session.execute(delete(VRF).where(VRF.name == "BLUE"))
+    await db_session.commit()
+
+    plan = await _phpipam_preview(db_session)
+    assert [c.existing_id for c in plan.conflicts if c.kind == "vrf"] == [str(red)]
+    done = await _commit(db_session, admin, plan, "per_section")
+    created = [(e.kind, e.action_taken) for e in done.entities if e.action_taken != "skipped"]
+    assert created == [("vrf", "created")]
+    assert await _vrfs(db_session) == {"RED": ACME, "BLUE": ACME}
+    assert await _hosts(db_session) == before
+
+    plan = await _phpipam_preview(db_session)
+    assert len({c.existing_id for c in plan.conflicts if c.kind == "vrf"}) == 2
+    assert (await _commit(db_session, admin, plan, "per_section")).total_created == 0
 
 
 @pytest.mark.asyncio

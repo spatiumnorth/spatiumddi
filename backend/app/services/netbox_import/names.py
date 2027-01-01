@@ -168,8 +168,9 @@ class VRFNames:
     def _find_rows(self) -> None:
         """Find each VRF's own row, one row for one VRF.
 
-        By RD, then by a name where the row's RD or id says that it is the one:
-        that of its IP space, which has the networks, then its own. (Without an
+        By RD, the one with its id first, as two VRFs of a phpIPAM can have one.
+        Then by a name where the row's RD or id says that it is the one: that of
+        its IP space, which has the networks, then its own. (Without an
         RD the older releases did not find a VRF that was renamed here, and made
         an empty one of the old name.) Only then by its own name where nothing
         says that it is not: a VRF made by hand has no id, and may have no RD.
@@ -182,11 +183,15 @@ class VRFNames:
         def with_its_rd(vrf: ImportedVRF) -> list[VRFRow]:
             return by_rd.get(vrf.rd or "", [])
 
+        def with_its_rd_and_id(vrf: ImportedVRF) -> list[VRFRow]:
+            return [row for row in with_its_rd(vrf) if _same_id(vrf, row)]
+
         def with_its_name(vrf: ImportedVRF) -> list[VRFRow]:
             return self._rows_named.get(vrf.name, [])
 
         free = set(self._rows)
         for rows_for, answer in (
+            (with_its_rd_and_id, True),
             (with_its_rd, True),
             (self._rows_of_spaces, True),
             (self._rows_called, True),

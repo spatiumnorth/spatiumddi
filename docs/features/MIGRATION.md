@@ -758,8 +758,9 @@ An import deletes nothing, so look for these and put them right by hand:
   the VRF: take the link off.
 - After an import with the tenant filter, networks in `Global` that belong
   to a VRF which is not the tenant's. They come again in that VRF's IP space.
-- phpIPAM: a section that has only the second VRF. Its IP space stays linked
-  to the first one, so link it to the second.
+- phpIPAM: a section that has only the second VRF, and the second of two VRFs
+  that have one RD. The IP space stays linked to the first VRF, so link it to
+  the second.
 
 ### Provenance + idempotent re-run
 
@@ -833,7 +834,8 @@ owner and a MAC that is not a MAC are kept in `custom_fields`
   `<section> / MGMT` and `<section> / MGMT (65010:2)`. At the next import
   each keeps its IP space, also when the other one was deleted or renamed
   in phpIPAM. A VRF without an RD that has another id than last time is
-  taken for a new one, and its networks come again.
+  taken for a new one, and its networks come again. Two VRFs with one RD,
+  which phpIPAM allows, are two VRFs here as well.
   Nested sections are flattened (the preview says how many).
 - **`single`** — everything into one operator-chosen `target_space_id`.
   Preview warns, and commit refuses with 422, when it is missing.

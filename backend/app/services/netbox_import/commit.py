@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from collections.abc import Collection
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -90,7 +91,7 @@ from .canonical import (
     ImportedVRF,
     ImportPreview,
 )
-from .names import PlanOutOfDate, check_names, is_another
+from .names import PlanOutOfDate, VRFNames, check_names, is_another
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -513,9 +514,9 @@ async def detect_conflicts(
                 )
             )
 
-    # VRFs — rd|name.
-    for v in preview.vrfs:
-        existing_vrf = await _find_vrf(db, v.name, v.rd)
+    # VRFs — rd|name, each its own row, as the commit's ``check_names`` finds them.
+    for named in (await VRFNames.here(db, preview.vrfs, source=preview.source)).all:
+        v, existing_vrf = named.vrf, named.row
         if existing_vrf is not None:
             out.append(
                 EntityConflict(
@@ -935,16 +936,22 @@ async def _commit_site(
 
 
 async def _vrf_here(
-    db: AsyncSession, imported: ImportedVRF, here: uuid.UUID | None = None
+    db: AsyncSession,
+    imported: ImportedVRF,
+    here: uuid.UUID | None = None,
+    others: Collection[uuid.UUID] = (),
 ) -> VRF | None:
     """The VRF that ``imported`` is already: ``here``, or one made since the check.
 
     Another import may be running beside this one, and take the name for a VRF
-    of its own.
+    of its own. ``others`` are what the plan's other VRFs are here. Two of them
+    can have one RD in phpIPAM, and here.
     """
     if here and (row := await db.get(VRF, here)):
         return row
     row = await _find_vrf(db, imported.name, imported.rd)
+    if row is not None and row.id in others:
+        row = await _find_vrf(db, imported.name, None)
     if row is not None and is_another(imported, row, source=_src()):
         raise PlanOutOfDate(imported.name)
     return row
@@ -959,10 +966,11 @@ async def _commit_vrf(
     now: datetime,
     customer_id: uuid.UUID | None,
     here: uuid.UUID | None,
+    others: Collection[uuid.UUID],
 ) -> tuple[CommitEntityResult, uuid.UUID | None]:
     """``here`` is the VRF that the check found it to be (it may have another name)."""
     key = _vrf_key(imported.name, imported.rd)
-    existing = await _vrf_here(db, imported, here)
+    existing = await _vrf_here(db, imported, here, others)
     if existing is not None:
         if action == "skip":
             return (
@@ -1013,10 +1021,17 @@ async def _commit_vrf(
             await db.flush()
     except IntegrityError:
         # The other import was quicker by a moment, so look again.
-        if await _vrf_here(db, imported) is None:
+        if await _vrf_here(db, imported, None, others) is None:
             raise
         return await _commit_vrf(
-            db, imported, action=action, actor=actor, now=now, customer_id=customer_id, here=None
+            db,
+            imported,
+            action=action,
+            actor=actor,
+            now=now,
+            customer_id=customer_id,
+            here=None,
+            others=others,
         )
     _audit(
         db,
@@ -1853,6 +1868,7 @@ async def _commit_import(
 
     # ── 3. VRFs ───────────────────────────────────────────────────────
     vrf_name_to_id: dict[str, uuid.UUID] = {}
+    vrfs_taken = set(vrfs_here.values())  # by a VRF of this plan
     names_taken: set[str] = set()  # by another import, since the check above
     for v in preview.vrfs:
         key = _vrf_key(v.name, v.rd)
@@ -1867,9 +1883,11 @@ async def _commit_import(
                     now=now,
                     customer_id=cust_id,
                     here=vrfs_here.get(v.name),
+                    others=vrfs_taken,
                 )
                 if vid is not None:
                     vrf_name_to_id[v.name] = vid
+                    vrfs_taken.add(vid)
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, PlanOutOfDate):
                 names_taken.add(v.name)
