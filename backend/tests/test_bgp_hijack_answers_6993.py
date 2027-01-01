@@ -737,6 +737,46 @@ async def test_a_check_that_fails_on_one_prefix_keeps_the_others(
         assert all(r.next_check_at and r.next_check_at > start for r in rows.values())
 
 
+async def test_a_check_that_a_restart_cuts_off_is_in_the_log(
+    ripe: RipeStat,
+    clock: Clock,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long check is cancelled when the API stops. What it wrote by then stays."""
+    prefixes = (P, OTHER, PLAIN)
+    ripe.announces(OURS, *prefixes)
+    for prefix in prefixes:
+        ripe.routed(prefix, OURS, STRANGER)
+    headers = await _admin(db_session)
+    real, looks, at_the_second = hm.open_detections, [], asyncio.Event()
+
+    async def hangs(db: AsyncSession, tracked: BGPTrackedPrefix) -> Any:
+        looks.append(str(tracked.prefix))
+        if len(looks) == 2:
+            at_the_second.set()
+            await db.execute(text("SELECT pg_sleep(60)"))
+        return await real(db, tracked)
+
+    monkeypatch.setattr(hm, "open_detections", hangs)
+    url = f"/api/v1/asns/{clock.asn_id}/refresh-bgp"
+    request = asyncio.create_task(client.post(url, headers=headers))
+    await asyncio.wait_for(at_the_second.wait(), 20)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    # The request has this test's session, and it was in the middle of a query.
+    await db_session.rollback()
+
+    log = select(AuditLog).where(AuditLog.action == "refresh_bgp")
+    entry = (await db_session.execute(log)).scalars().one()
+    assert (entry.result, entry.user_display_name) == ("error", "Admin")
+    assert entry.new_value is not None
+    assert (entry.new_value["prefixes_added"], entry.new_value["detections_opened"]) == (3, 1)
+    assert {p for p, _origin, _kind in await clock.open()} == {looks[0]}
+
+
 async def test_an_as_that_fails_does_not_stop_the_others(
     ripe: RipeStat, clock: Clock, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

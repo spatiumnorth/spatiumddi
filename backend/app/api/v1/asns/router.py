@@ -20,6 +20,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
+import anyio
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -1316,11 +1317,14 @@ async def refresh_asn_bgp(asn_id: uuid.UUID, db: DB, user: CurrentUser) -> Refre
             done.prefixes_unanswered += int(summary["unavailable"])
             done.detections_opened += summary["opened"]
             done.detections_resolved += summary["resolved"]
-    except Exception:
-        # What was written before the failure stays, so the log has it.
-        await db.rollback()
-        await db.refresh(user)
-        await _log("error")
+    except BaseException:
+        # What was written before the failure stays, so the log has it. A stop
+        # of the api cancels a check that runs too long for it, and would
+        # cancel these lines as well.
+        with anyio.CancelScope(shield=True):
+            await db.rollback()
+            await db.refresh(user)
+            await _log("error")
         raise
     await _log("success")
     return done
