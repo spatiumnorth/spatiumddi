@@ -482,6 +482,30 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             client, f"{self._rrset_path(zone_fqdn, name, rtype)}/actions/change_ttl", {"ttl": ttl}
         )
 
+    def _made_there(
+        self,
+        rtype: str,
+        deleted: RecordData,
+        desired: list[str],
+        current: dict[str, Any] | None,
+        zone_fqdn: str,
+    ) -> list[str]:
+        """The held values that are neither ``deleted`` nor in ``desired``.
+
+        A TXT value is ours too when only its split into strings differs: an
+        older release split it in another way.
+        """
+        ours = [self._wire_value(deleted), *desired]
+        keys = {rdata_key(rtype, v, zone_fqdn) for v in ours}
+        texts = {self._read_value(rtype, v) for v in ours} if rtype == "TXT" else set()
+        return [
+            self._read_value_cmp(rtype, v)
+            for r in (current or {}).get("records") or []
+            if isinstance(v := r.get("value"), str)
+            and rdata_key(rtype, v, zone_fqdn) not in keys
+            and self._read_value(rtype, v) not in texts
+        ]
+
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(change.zone_name)
@@ -500,6 +524,13 @@ class HetznerDNSDriver(CloudDNSDriverBase):
                 desired = self._distinct_rdata(rtype, desired, zone_fqdn)
                 ttl = change.rrset.ttl if change.rrset.ttl is not None else rec.ttl
                 current = await self._get_rrset(client, zone_fqdn, name, rtype)
+                if change.op == "delete":
+                    # Only ours goes: a value made there by hand stays, as at
+                    # the other providers.
+                    kept = self._made_there(rtype, rec, desired, current, zone_fqdn)
+                    if kept and not desired:
+                        ttl = None  # the TTL of what is left is not ours to set
+                    desired += kept
                 if not desired:
                     if current is not None:
                         await self._delete_rrset(client, zone_fqdn, name, rtype)
