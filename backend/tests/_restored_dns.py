@@ -8,6 +8,7 @@ serves, not what was sent to it.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import shutil
 import uuid
@@ -30,6 +31,7 @@ from app.services.backup import restore
 from app.services.backup.migrations import MigrationOutcome
 from app.services.backup.rewrap import RewrapOutcome
 from app.services.dns.agent_token import mint_agent_token
+from app.services.dns.server_resync import resync_stamp
 from tests.test_dns_server_reenable_resync import _headers
 from tests.test_restore_clears_newer_schema import _URL, _pg_dump
 
@@ -86,10 +88,14 @@ class Agent:
         # A PowerDNS agent from before this release: in a zone that clients write to it
         # leaves out a record that PowerDNS refuses beside the one it holds.
         self.is_older = False
+        self.registered: int | None = None
 
     async def register(self, group: str, name: str) -> None:
         """When it starts for the first time, or its token is refused. It is a new server,
-        or takes over the one of that name."""
+        or takes over the one of that name. There is a restore between two of these, and on
+        an install that takes more than the second that a new server's number counts in."""
+        while resync_stamp() == self.registered:
+            await asyncio.sleep(0.05)
         resp = await self.client.post(
             "/api/v1/dns/agents/register",
             json={
@@ -102,6 +108,7 @@ class Agent:
             headers={"X-DNS-Agent-Key": "psk"},
         )
         assert resp.status_code == 200, resp.text
+        self.registered = resync_stamp()
         self.server_id = uuid.UUID(resp.json()["server_id"])
         self.headers = {"Authorization": f"Bearer {resp.json()['agent_token']}"}
 
