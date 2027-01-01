@@ -47,6 +47,11 @@ async def test_a_second_refresh_of_the_same_list_coalesces(
             {"c": dns_tasks._REFRESH_LOCK_CLASS, "i": str(bl.id)},
         )
         assert got is True
+        # Another request already waits for that worker (#7486).
+        assert await holder.scalar(
+            text("SELECT pg_try_advisory_lock(:c, hashtext(:i))"),
+            {"c": dns_tasks._REFRESH_WAIT_CLASS, "i": str(bl.id)},
+        )
         out = await dns_tasks._refresh_blocklist_feed_async(str(bl.id))
         assert out["status"] == "already_refreshing"
         assert fetched == []
