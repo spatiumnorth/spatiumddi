@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect } from "react";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListEmpty } from "@/components/ui/list-read-error";
@@ -42,6 +42,10 @@ import {
   NetworkImportModal,
   exportDevicesCsv,
 } from "./NetworkImportExportModal";
+import { Pager } from "@/components/ui/pager";
+import { allNetworkDevices } from "@/lib/allNetworkDevices";
+
+const PAGE_SIZE = 100;
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 
 // ── Filter chip helper ────────────────────────────────────────────────
@@ -229,8 +233,9 @@ export function NetworkPage() {
     result: BulkResult;
   } | null>(null);
 
-  const queryParams = useMemo<NetworkDeviceListQuery>(() => {
-    const p: NetworkDeviceListQuery = { page: 1, page_size: 100 };
+  const [page, setPage] = useState(1);
+  const filters = useMemo(() => {
+    const p: Omit<NetworkDeviceListQuery, "page" | "page_size"> = {};
     if (typeFilter !== "all") p.device_type = typeFilter;
     if (statusFilter !== "all") p.last_poll_status = statusFilter;
     if (activeFilter === "active") p.active = true;
@@ -238,6 +243,14 @@ export function NetworkPage() {
     if (tagFilters.length > 0) p.tag = tagFilters;
     return p;
   }, [typeFilter, statusFilter, activeFilter, tagFilters]);
+  // Another filter or page starts over: a row that is no longer shown must
+  // not stay selected for a bulk action.
+  useEffect(() => setPage(1), [filters]);
+  useEffect(() => setSelected(new Set()), [filters, page]);
+  const queryParams = useMemo<NetworkDeviceListQuery>(
+    () => ({ ...filters, page, page_size: PAGE_SIZE }),
+    [filters, page],
+  );
 
   const {
     data,
@@ -248,6 +261,20 @@ export function NetworkPage() {
     queryFn: () => networkApi.listDevices(queryParams),
   });
   const devices = data?.items ?? [];
+  const total = data?.total ?? 0;
+  const pager = (
+    <Pager
+      page={page}
+      total={total}
+      pageSize={PAGE_SIZE}
+      onChange={setPage}
+      answered={data !== undefined && !isFetching}
+    />
+  );
+  // #6757: the file holds every device the filters let through.
+  const exportMut = useMutation({
+    mutationFn: async () => exportDevicesCsv(await allNetworkDevices(filters)),
+  });
 
   const toggleActiveMut = useMutation({
     mutationFn: (d: NetworkDeviceRead) =>
@@ -339,7 +366,7 @@ export function NetworkPage() {
               <span className="text-xs text-muted-foreground">
                 {listError
                   ? "devices unavailable"
-                  : `${devices.length} device${devices.length === 1 ? "" : "s"}`}
+                  : `${total} device${total === 1 ? "" : "s"}`}
                 {selected.size > 0 && (
                   <span className="ml-2 text-primary">
                     {selected.size} selected
@@ -372,8 +399,8 @@ export function NetworkPage() {
             </HeaderButton>
             <HeaderButton
               icon={Download}
-              onClick={() => exportDevicesCsv(devices)}
-              disabled={devices.length === 0}
+              onClick={() => exportMut.mutate()}
+              disabled={total === 0 || exportMut.isPending}
             >
               Export
             </HeaderButton>
@@ -482,6 +509,13 @@ export function NetworkPage() {
       </div>
 
       <div className="flex-1 overflow-auto p-6">
+        {exportMut.isError && (
+          <p role="alert" className="mb-3 text-xs text-destructive">
+            Could not export the devices:{" "}
+            {formatApiError(exportMut.error, "the request failed")}
+          </p>
+        )}
+        <div className="mb-2 flex justify-end">{pager}</div>
         {toggleActiveMut.isError && (
           <p role="alert" className="mb-3 text-xs text-destructive">
             Could not change the device's Active setting:{" "}
@@ -674,6 +708,7 @@ export function NetworkPage() {
             </div>
           )}
         </div>
+        <div className="mt-2 flex justify-end">{pager}</div>
       </div>
 
       {showCreate && <DeviceFormModal onClose={() => setShowCreate(false)} />}
