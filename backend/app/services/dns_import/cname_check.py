@@ -7,8 +7,9 @@ at the zone apex (#1381, ``app.services.dns.cname_conflict``); the importers
 stored such rows anyway, and the server then refused the zone (BIND's
 "CNAME and other data", PowerDNS's "Conflicts with pre-existing RRset").
 
-Every importer creates its zone fresh (an overwrite deletes and recreates),
-so the only clashes to find are inside the imported set itself. They are
+This module finds the clashes inside the imported set itself; an overwrite of
+an existing zone also applies the rule against the records that zone keeps
+(``overwrite.py``, #6662). They are
 resolved with the shared rule: the non-CNAME data is kept and the CNAME is
 skipped; of several CNAMEs at one name the first is kept; an apex CNAME is
 skipped. The preview reports each such record (``annotate_cname_conflicts``)

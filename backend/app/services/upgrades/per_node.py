@@ -113,10 +113,24 @@ from app.services.appliance.slot_image_target import (
     desired_slot_image_url,
     stamp_desired_slot_image,
 )
-from app.services.upgrades import chart_bump, lb_exclusion, preflight, redis_master, safety
+from app.services.upgrades import (
+    chart_bump,
+    lb_exclusion,
+    mutex,
+    preflight,
+    redis_master,
+    safety,
+)
 
 # The classifier moved to kubeapi_retry (#2767) so the plan path shares it.
-from app.services.upgrades.kubeapi_retry import _kubeapi_transient
+from app.services.upgrades.kubeapi_retry import (
+    FORBIDDEN_RETRIES,
+    READ_RETRY_INTERVAL_S,
+    _kubeapi_forbidden,
+    _kubeapi_transient,
+    read_with_retry,
+    request_deadline,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -210,6 +224,13 @@ _DB_MAX_OUTAGES_PER_STEP = 3
 KUBEAPI_RETRY_STEPS: frozenset[StepName] = frozenset({"cnpg_maintenance_on", "cordon", "uncordon"})
 KUBEAPI_RETRY_BUDGET_S = 300.0
 _KUBEAPI_RETRY_INTERVAL_S = 15.0
+
+# #7249 — giving a node back after a failed step is tried again as well: the API
+# server that was away when the step failed is often still away right after it. The
+# cordon and the maintenance window share this time. It is short because the run says
+# that it failed only after it. A try that has begun is finished, and nothing rests on
+# the exact end: each try looks first whether the Lease is still the run's.
+RELEASE_RETRY_BUDGET_S = 60.0
 
 
 @dataclass
@@ -419,6 +440,10 @@ async def _wait_control_plane_ready(
     an empty result means the selector or namespace is wrong; reporting it
     as "skipped" would turn the gate off without anyone noticing. Other
     kubeapi errors (5xx, unreachable) keep polling until ``timeout_s``.
+
+    #7249 — a 403 is final after ``FORBIDDEN_RETRIES`` more polls, counted over
+    the whole wait: an API server that has just started gives one for a moment
+    (#7149).
     """
     if not release:
         return True, {"control_plane_wait": "skipped: no release"}
@@ -427,6 +452,7 @@ async def _wait_control_plane_ready(
     selector = control_plane_selector(release)
     deadline = time.monotonic() + timeout_s
     last = "not read yet"
+    forbidden = 0
     while True:
         try:
             status, items = k8s.list_deployments(selector, namespace=namespace)
@@ -451,6 +477,9 @@ async def _wait_control_plane_ready(
             if not pending:
                 return True, {"control_plane_deployments": len(items)}
             last = "; ".join(pending)
+        elif status == 403 and forbidden < FORBIDDEN_RETRIES:
+            forbidden += 1
+            last = f"kubeapi status {status}"
         elif status in (401, 403, 404):
             logger.error(
                 "upgrade_control_plane_list_refused",
@@ -668,8 +697,16 @@ async def _step_verify_primary_moved(
     )
     deadline = time.monotonic() + timeout_s
     last_primary: str | None = None
+    # Why the last poll learned nothing from the API server, if it did not.
+    unanswered: str | None = None
     while time.monotonic() < deadline:
-        status, body = k8s.get_cnpg_cluster(cluster_name, namespace=namespace)
+        try:
+            status, body = k8s.get_cnpg_cluster(cluster_name, namespace=namespace)
+            unanswered = None if status == 200 else f"kubeapi status {status}"
+        except k8s.KubeapiUnavailableError as exc:
+            # #7151: a refused connection or a timeout is another poll, as a 503
+            # is below. One of them used to crash the step, and end the run.
+            status, body, unanswered = 0, None, str(exc)
         if status == 404:
             # No CNPG Cluster — single-node docker-compose / plain
             # k8s shape. Nothing to switch over.
@@ -691,7 +728,10 @@ async def _step_verify_primary_moved(
         # switchover. A pod we cannot read proves nothing either way, so it
         # is another poll, never a pass.
         if current_primary:
-            pod_status, pod = k8s.get_pod(current_primary, namespace=namespace)
+            try:
+                pod_status, pod = k8s.get_pod(current_primary, namespace=namespace)
+            except k8s.KubeapiUnavailableError as exc:
+                pod_status, pod, unanswered = 0, None, str(exc)
             primary_node = (
                 ((pod or {}).get("spec") or {}).get("nodeName") if pod_status == 200 else None
             )
@@ -703,12 +743,10 @@ async def _step_verify_primary_moved(
                     instances=instances,
                 )
         await asyncio.sleep(_POLL_INTERVAL_S)
-    return step.finish(
-        False,
-        error=(
-            f"primary still on {node_name} after {timeout_s:.0f}s " f"(last seen: {last_primary})"
-        ),
-    )
+    error = f"primary still on {node_name} after {timeout_s:.0f}s (last seen: {last_primary})"
+    if unanswered:
+        error += f"; the last question to the API server failed: {unanswered}"
+    return step.finish(False, error=error)
 
 
 # ── Step 8b: move the Redis master off (#2815) ────────────────────────
@@ -722,7 +760,7 @@ async def _step_move_redis_master(
     remaining_nodes: list[str] | None = None,
 ) -> StepResult:
     """Fail the Redis master over to another node before the drain evicts it,
-    so the broker never waits out a split Sentinel vote (~128 s) with the
+    so the broker never waits out a split Sentinel vote with the
     worker driving this upgrade cut off from it.
 
     Always ``ok``: a master that could not be moved is a ``warning`` in the
@@ -783,8 +821,11 @@ async def _step_drain(
     )
     exclusion: dict[str, Any] = {}
     step.detail["lb_exclusion"] = exclusion
+    # The label has to outlast the loop, with the time it may wait for the API
+    # server (#7151).
+    longest_s = timeout_s + KUBEAPI_RETRY_BUDGET_S
     try:
-        exclusion.update(await lb_exclusion.withdraw(node_name, drain_timeout_s=timeout_s))
+        exclusion.update(await lb_exclusion.withdraw(node_name, drain_timeout_s=longest_s))
         return await _evict_node_pods(node_name, step, timeout_s=timeout_s)
     finally:
         # Unless nothing was written: a label that may have landed comes off
@@ -794,18 +835,56 @@ async def _step_drain(
 
 
 async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float) -> StepResult:
-    """``_step_drain``'s eviction loop, finishing ``step``."""
+    """``_step_drain``'s eviction loop, finishing ``step``.
+
+    #7151: a question for the node's pods that fails is asked again, by the rule
+    of the other reads of an upgrade (``read_with_retry``): one refused connection
+    used to end the step, and the run with it. The pods have ``timeout_s`` to
+    leave. Time spent waiting for the API server is not theirs: without it no pod
+    can be told to go, or be seen to have gone. That time has the limit of the
+    steps beside this one, ``KUBEAPI_RETRY_BUDGET_S``, once for the whole step. So
+    the step still ends, and it ends before the run's Lease runs out, which cannot
+    be renewed either while the API server is away.
+    """
     deadline = time.monotonic() + timeout_s
+    waited_s = 0.0
     evicted: list[str] = []
     blocked: list[dict[str, Any]] = []
     # The evictable pods the last poll still found on the node (#1804).
     remaining: list[str] = []
 
+    def _waited_since(asked_at: float) -> None:
+        nonlocal deadline, waited_s
+        took = min(time.monotonic() - asked_at, KUBEAPI_RETRY_BUDGET_S - waited_s)
+        waited_s += took
+        deadline += took
+        step.detail["kubeapi_waited_s"] = round(waited_s)
+
     while time.monotonic() < deadline:
+        asked_at = time.monotonic()
         try:
-            pods = k8s.list_pods_on_node(node_name)
+            pods = await read_with_retry(
+                lambda: k8s.list_pods_on_node(node_name),
+                what="pods_on_node",
+                budget_s=KUBEAPI_RETRY_BUDGET_S - waited_s,
+            )
         except k8s.KubeapiUnavailableError as exc:
-            return step.finish(False, error=f"list pods failed: {exc}")
+            _waited_since(asked_at)
+            error = f"list pods failed: {exc}"
+            if _kubeapi_transient(str(exc)):
+                error = (
+                    f"the API server did not say which pods are left on {node_name}, "
+                    f"asked again for {waited_s:.0f}s: {exc}"
+                )
+            return step.finish(
+                False,
+                error=error,
+                evicted_count=len(set(evicted)),
+                evicted=list(set(evicted)),
+                blocked=blocked,
+                remaining=remaining,
+            )
+        _waited_since(asked_at)
 
         # Filter to evictable pods.
         candidates: list[tuple[str, str]] = []  # [(name, namespace)]
@@ -861,6 +940,7 @@ async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float
         # next poll iteration.
         cycle_blocked: list[dict[str, Any]] = []
         for name, ns in candidates:
+            asked_at = time.monotonic()
             status, err = k8s.evict_pod(name, ns)
             if status in (200, 201, 404):
                 evicted.append(f"{ns}/{name}")
@@ -868,6 +948,8 @@ async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float
                 cycle_blocked.append({"pod": f"{ns}/{name}", "reason": "PDB", "error": err})
             else:
                 cycle_blocked.append({"pod": f"{ns}/{name}", "status": status, "error": err})
+                if _kubeapi_transient(err):  # nobody answered: up to 10 s for each pod
+                    _waited_since(asked_at)
         blocked = cycle_blocked
         remaining = sorted(f"{ns}/{name}" for name, ns in candidates)
         await asyncio.sleep(_POLL_INTERVAL_S)
@@ -876,11 +958,14 @@ async def _evict_node_pods(node_name: str, step: StepResult, *, timeout_s: float
     # cycle had refused. A node whose kubelet is down accepts every eviction
     # and removes nothing, so the old count read "0 pod(s) still present"
     # while all of them were.
-    refused = {b["pod"] for b in blocked}
-    not_removed = [p for p in remaining if p not in refused]
+    unanswered = {b["pod"] for b in blocked if _kubeapi_transient(b["error"])}
+    refused = {b["pod"] for b in blocked} - unanswered
+    not_removed = [p for p in remaining if p not in refused | unanswered]
     why: list[str] = []
     if refused:
         why.append(f"{len(refused)} eviction(s) refused")
+    if unanswered:
+        why.append(f"{len(unanswered)} eviction(s) not answered by the API server")
     if not_removed:
         why.append(
             f"{len(not_removed)} evicted but never removed from the node, "
@@ -1483,6 +1568,41 @@ async def _step_uncordon(
 # ── Compensation: release the node after a failure ───────────────────
 
 
+async def _release_write(
+    what: str,
+    write: Callable[[], tuple[bool, str | None]],
+    *,
+    lease_holder: str | None,
+    landed: Callable[[], bool] | None = None,
+) -> str | None:
+    """One write of ``_step_release_node``, tried again after a passing answer by
+    the rule of the other steps (#7249). None once it is done, else why it is not.
+
+    Every try first makes sure that the run still holds the upgrade Lease: the step
+    that failed may have waited for longer than the Lease lives, and another drive
+    may have the node by now. A second try first asks ``landed`` whether the one
+    before got through and only its answer was lost."""
+    sent = False
+
+    def _try() -> tuple[int, None]:
+        nonlocal sent
+        if lease_holder is not None:
+            mutex.confirm_held(lease_holder)
+        if sent and landed is not None and landed():
+            return 200, None
+        sent = True
+        ok, error = write()
+        if not ok:
+            raise k8s.KubeapiUnavailableError(error or f"{what} failed")
+        return 200, None
+
+    try:
+        await read_with_retry(_try, what=what)
+    except (k8s.KubeapiUnavailableError, mutex.LeaseLostError) as exc:
+        return str(exc)
+    return None
+
+
 async def _step_release_node(
     node_name: str,
     cluster_name: str,
@@ -1490,6 +1610,7 @@ async def _step_release_node(
     *,
     clear_window: bool,
     uncordon_skip_reason: str | None = None,
+    lease_holder: str | None = None,
 ) -> StepResult:
     """Compensating step for #1542 — best-effort release of a node
     whose upgrade failed once this run had started holding it.
@@ -1508,37 +1629,57 @@ async def _step_release_node(
     the window already set), or the node was already unschedulable before
     the upgrade cordoned it, so uncordoning would undo an operator's
     cordon. The window clear still runs.
+
+    #7249 — both are tried again while the API server does not answer, for
+    ``RELEASE_RETRY_BUDGET_S`` together, and only while ``lease_holder``, the
+    drive of this run, holds the upgrade Lease (``_release_write``). No second
+    uncordon goes to a node that is schedulable again, so a cordon that somebody
+    sets after that stays.
     """
     step = StepResult(
         name="release_node",
         started_at=_now_iso(),
         detail={"node": node_name, "cluster": cluster_name},
     )
+    clear_window = clear_window and bool(cluster_name)
+
+    def _uncordoned() -> bool:
+        status, node = k8s.get_node(node_name)
+        if node is None:
+            raise k8s.KubeapiUnavailableError(f"kubeapi status {status}: read of node {node_name}")
+        return not (node.get("spec") or {}).get("unschedulable")
+
     done: dict[str, Any] = {}
-    if uncordon_skip_reason is not None:
-        done["uncordon_skipped"] = uncordon_skip_reason
-    else:
-        ok, err = k8s.uncordon_node(node_name)
-        if not ok:
-            # The window clear is not attempted after a failed uncordon, so
-            # a window this run set is still on as well (#1542).
-            stuck = ["cordon"] + (["maintenance_window"] if clear_window and cluster_name else [])
-            return step.finish(
-                False,
-                error=f"compensating uncordon failed: {err}",
-                uncordon_ok=False,
-                stuck=stuck,
+    with request_deadline(RELEASE_RETRY_BUDGET_S):
+        if uncordon_skip_reason is not None:
+            done["uncordon_skipped"] = uncordon_skip_reason
+        else:
+            err = await _release_write(
+                "uncordon",
+                lambda: k8s.uncordon_node(node_name),
+                lease_holder=lease_holder,
+                landed=_uncordoned,
             )
-        done["uncordon_ok"] = True
-    if not (clear_window and cluster_name):
-        return step.finish(True, maintenance_window_clear_skipped=True, **done)
-    ok, err = k8s.patch_cnpg_maintenance_window(
-        cluster_name,
-        in_progress=False,
-        reuse_pvc=True,
-        namespace=namespace,
-    )
-    if not ok:
+            if err is not None:
+                # The window clear is not attempted after a failed uncordon, so
+                # a window this run set is still on as well (#1542).
+                return step.finish(
+                    False,
+                    error=f"compensating uncordon failed: {err}",
+                    uncordon_ok=False,
+                    stuck=["cordon"] + (["maintenance_window"] if clear_window else []),
+                )
+            done["uncordon_ok"] = True
+        if not clear_window:
+            return step.finish(True, maintenance_window_clear_skipped=True, **done)
+        err = await _release_write(
+            "maintenance_window_clear",
+            lambda: k8s.patch_cnpg_maintenance_window(
+                cluster_name, in_progress=False, reuse_pvc=True, namespace=namespace
+            ),
+            lease_holder=lease_holder,
+        )
+    if err is not None:
         prefix = "uncordon ok, " if done.get("uncordon_ok") else ""
         return step.finish(
             False,
@@ -1663,7 +1804,8 @@ async def single_node_upgrade(
         start_step: skip-ahead-to. Useful for resume + tests.
         lease_holder: identity holding the upgrade lease for this run, so
             the per-node preflight does not count that lease as another
-            upgrade in flight.
+            upgrade in flight, and the release of a failed node stops once
+            the lease is no longer this run's (#7249).
         mirror_deployment: the slot-image mirror Deployment that serves an
             uploaded image; defaults to the default release's
             (``slot_image_mirror_deployment``).
@@ -1785,6 +1927,7 @@ async def single_node_upgrade(
                     cnpg_namespace,
                     clear_window=window_set,
                     uncordon_skip_reason=skip,
+                    lease_holder=lease_holder,
                 )
             except Exception as exc:  # noqa: BLE001 — never mask the real failure
                 # The compensation is best-effort: an exception here must
@@ -2077,6 +2220,10 @@ async def _run_step_riding_db_failover(
     was between endpoints used to fail the run. Only the idempotent writes retry,
     and a kubeapi error still failing once the budget is spent is returned as it
     was, as before.
+
+    #7149 — such a step whose write got a 403 is tried again too, but only
+    ``FORBIDDEN_RETRIES`` times and ``READ_RETRY_INTERVAL_S`` apart: an API server
+    that has just started gives one for a moment, and one that stays has to be said.
     """
     budget = DB_FAILOVER_BUDGET_S if budget_s is None else budget_s
     first_failure: float | None = None
@@ -2084,6 +2231,7 @@ async def _run_step_riding_db_failover(
     attempt = 0
     kubeapi_first: float | None = None
     kubeapi_attempt = 0
+    forbidden = 0
     while True:
         attempt_started = _db_retry_clock()
         try:
@@ -2148,6 +2296,23 @@ async def _run_step_riding_db_failover(
         # A step whose error wraps the helper's answer (uncordon's window clear)
         # carries the answer itself as ``detail["kubeapi_error"]``.
         kubeapi_error = result.detail.get("kubeapi_error", result.error)
+        if (
+            not result.ok
+            and step in KUBEAPI_RETRY_STEPS
+            and _kubeapi_forbidden(kubeapi_error)
+            and forbidden < FORBIDDEN_RETRIES
+        ):
+            forbidden += 1
+            logger.warning(
+                "single_node_upgrade_step_kubeapi_forbidden",
+                step=step,
+                node=node_name,
+                attempt=forbidden,
+                retry_in_s=READ_RETRY_INTERVAL_S,
+                error=result.error,
+            )
+            await _db_retry_sleep(READ_RETRY_INTERVAL_S)
+            continue
         if not result.ok and step in KUBEAPI_RETRY_STEPS and _kubeapi_transient(kubeapi_error):
             now = _db_retry_clock()
             if kubeapi_first is None:

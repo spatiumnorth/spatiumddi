@@ -86,7 +86,7 @@ def describe(net: Network, offset: int, count: int) -> str:
     return f"{first} - {first + (count - 1)}"
 
 
-def _replied(host: ET.Element) -> bool:
+def replied(host: ET.Element) -> bool:
     """Whether an ``<host>`` element shows the address answered anything."""
     status = host.find("status")
     if status is None or status.get("state") != "up":
@@ -109,7 +109,7 @@ def answered_count(xml_str: str | None, open_only: bool = False) -> int | None:
         root = ET.fromstring(xml_str)
     except ET.ParseError:
         return None
-    listed = sum(1 for host in root.findall("host") if _replied(host))
+    listed = sum(1 for host in root.findall("host") if replied(host))
     stats = root.find("runstats/hosts")
     if open_only and stats is not None:
         return max(listed, int(stats.get("up", "0")))
@@ -178,10 +178,17 @@ class MergedXml:
 
     def hosts_up(self) -> int:
         """nmap's own count: with ``--open`` not every host up is listed."""
+        return self._hosts("up")
+
+    def hosts_total(self) -> int:
+        """The addresses nmap says it scanned: 0 when it could use no target."""
+        return self._hosts("total")
+
+    def _hosts(self, key: str) -> int:
         if self._root is None:
             return 0
         stats = self._root.find("runstats/hosts")
-        return int(stats.get("up", "0")) if stats is not None else 0
+        return int(stats.get(key, "0")) if stats is not None else 0
 
 
 __all__ = [

@@ -12,9 +12,11 @@
  * On boot the app performs one silent /auth/refresh (the HttpOnly cookie
  * rides that request) to mint a fresh access token — see ``useAuth``.
  *
- * Kept dependency-free (no import from ``lib/api``) so it can be imported by
- * both the axios client and the auth hook without a circular import.
+ * Kept free of ``lib/api`` so it can be imported by both the axios client and
+ * the auth hook without a circular import.
  */
+
+import { claimSessionStorage } from "@/lib/sessionOwner";
 
 type AuthSnapshot = {
   /** The current access token, or null when unauthenticated. */
@@ -62,6 +64,10 @@ export function getAccessToken(): string | null {
 
 export function setAccessToken(token: string | null): void {
   if (snapshot.accessToken === token) return;
+  // Every way in comes through here (password, MFA, SSO, the boot refresh,
+  // another tab's token): another person's saved state goes before any
+  // component can read it.
+  if (token !== null) claimSessionStorage(token);
   // Signing out forgets the flag with the token.
   snapshot = {
     ...snapshot,

@@ -45,16 +45,24 @@ Cardinality: one series per subnet, scope, dynamic pool, server or appliance
 disk per family (three per DNS server for the query rate), never per IP,
 lease or client, and each family is capped at ``MAX_SERIES_PER_FAMILY``. A
 capped family is reported by ``spatiumddi_business_metrics_truncated``.
+
+The API serves this from its one event loop, so the families that grow with
+the estate (subnets, scopes, pools) read only what they publish, capped in the
+query, and are turned into text in a worker thread (#6716). Only plain rows go
+to the thread, never the session or an ORM object.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
-from collections.abc import Iterable, Mapping, Sequence
+import uuid
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -66,19 +74,21 @@ from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer, DNSServerGroup
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
-from app.services.dhcp.pool_occupancy import compute_pool_occupancy_batch
+from app.services.dhcp.pool_occupancy import PoolOccupancy, compute_pool_occupancy_batch
 from app.services.influxdb.collect import (
-    MEASUREMENT_SCOPE_LEASES,
-    MEASUREMENT_SUBNET,
     collect_dhcp_scope_lease_points,
     collect_subnet_utilization_points,
 )
+from app.services.influxdb.line_protocol import Point
 
 if TYPE_CHECKING:
     from app.models.auth import User
 
 # Seconds a rendered block is reused.
 CACHE_TTL_SECONDS = 15.0
+
+# The longest a build may hold the garbage collector.
+GC_PAUSE_MAX_SECONDS = 15.0
 # Per-family cap, so an enormous estate cannot make a scrape unbounded.
 MAX_SERIES_PER_FAMILY = 10000
 # Same windows and verdicts as ``GET /summary`` (#2143).
@@ -131,7 +141,8 @@ class _Section:
     truncated: bool
 
 
-_cache: tuple[float, dict[str, _Section]] | None = None
+# (build started, build finished, sections)
+_cache: tuple[float, float, dict[str, _Section]] | None = None
 _lock = asyncio.Lock()
 
 
@@ -176,12 +187,12 @@ def _section(families: Sequence[tuple[str, str, Iterable[_Series]]]) -> _Section
 
 
 async def _ipam(db: AsyncSession, now: datetime) -> _Section:
-    points = [
-        p
-        for p in await collect_subnet_utilization_points(db, now)
-        if p.measurement == MEASUREMENT_SUBNET
-    ]
+    # One past the cap, so that ``_family`` can still tell it was truncated.
+    points = await collect_subnet_utilization_points(db, now, MAX_SERIES_PER_FAMILY + 1)
+    return await asyncio.to_thread(_ipam_section, points)
 
+
+def _ipam_section(points: Sequence[Point]) -> _Section:
     def series(field: str) -> list[_Series]:
         return [
             _Series(
@@ -209,12 +220,11 @@ async def _ipam(db: AsyncSession, now: datetime) -> _Section:
 
 
 async def _dhcp_scopes(db: AsyncSession, now: datetime) -> _Section:
-    points = [
-        p
-        for p in await collect_dhcp_scope_lease_points(db, now)
-        if p.measurement == MEASUREMENT_SCOPE_LEASES
-    ]
+    points = await collect_dhcp_scope_lease_points(db, now, MAX_SERIES_PER_FAMILY + 1)
+    return await asyncio.to_thread(_dhcp_scopes_section, points)
 
+
+def _dhcp_scopes_section(points: Sequence[Point]) -> _Section:
     def series(field: str) -> list[_Series]:
         return [
             _Series(
@@ -248,7 +258,15 @@ async def _dhcp_pools(db: AsyncSession) -> _Section:
     # soft-delete listener, which cannot see every query shape (#3492).
     rows = (
         await db.execute(
-            select(DHCPPool, DHCPScope.name, DHCPServerGroup.name)
+            select(
+                DHCPPool.id,
+                DHCPPool.scope_id,
+                DHCPPool.name,
+                DHCPPool.start_ip,
+                DHCPPool.end_ip,
+                DHCPScope.name.label("scope_name"),
+                DHCPServerGroup.name.label("group_name"),
+            )
             .join(DHCPScope, DHCPScope.id == DHCPPool.scope_id)
             .outerjoin(DHCPServerGroup, DHCPServerGroup.id == DHCPScope.group_id)
             .where(
@@ -257,19 +275,24 @@ async def _dhcp_pools(db: AsyncSession) -> _Section:
                 DHCPScope.deleted_at.is_(None),
             )
             .order_by(DHCPPool.id)
+            .limit(MAX_SERIES_PER_FAMILY + 1)
         )
     ).all()
-    occ = await compute_pool_occupancy_batch(db, [r[0] for r in rows])
+    occ = await compute_pool_occupancy_batch(db, rows)
+    return await asyncio.to_thread(_dhcp_pools_section, rows, occ)
+
+
+def _dhcp_pools_section(rows: Sequence[Any], occ: Mapping[uuid.UUID, PoolOccupancy]) -> _Section:
     series: list[_Series] = []
-    for pool, scope_name, group_name in rows:
+    for pool in rows:
         series.append(
             _Series(
                 {
                     "pool_id": str(pool.id),
                     "pool": pool.name or f"{pool.start_ip}-{pool.end_ip}",
                     "scope_id": str(pool.scope_id),
-                    "scope": scope_name or "",
-                    "group": group_name or "",
+                    "scope": pool.scope_name or "",
+                    "group": pool.group_name or "",
                 },
                 round(occ[pool.id].percent / 100.0, 6),
             )
@@ -550,6 +573,28 @@ async def _alerts(db: AsyncSession) -> _Section:
     )
 
 
+@contextmanager
+def _no_garbage_collection() -> Iterator[None]:
+    """Hold Python's garbage collector for the length of a build (#6716).
+
+    A build makes tens of thousands of objects that live only as long as it
+    does, which sets off a full collection, and that holds the event loop from
+    whatever thread it starts in. Reference counting still frees everything
+    that is not a cycle. It ends after ``GC_PAUSE_MAX_SECONDS`` even if the
+    build hangs on the database.
+    """
+    if not gc.isenabled():
+        yield
+        return
+    limit = asyncio.get_running_loop().call_later(GC_PAUSE_MAX_SECONDS, gc.enable)
+    gc.disable()
+    try:
+        yield
+    finally:
+        limit.cancel()
+        gc.enable()
+
+
 async def _render(db: AsyncSession) -> dict[str, _Section]:
     now = datetime.now(UTC)
     return {
@@ -577,10 +622,19 @@ async def business_metrics_text(db: AsyncSession, sections: Iterable[str] = ALL_
     wanted = [s for s in SECTIONS if s in allowed]
     if not wanted:
         return ""
+    asked = time.monotonic()
     async with _lock:
-        if _cache is None or time.monotonic() - _cache[0] >= CACHE_TTL_SECONDS:
-            _cache = (time.monotonic(), await _render(db))
-        rendered = _cache[1]
+        # One build at a time. A scrape that waited for a build takes its
+        # result even if the build alone outlasted the TTL, so scrapes that
+        # arrive together never build one after another.
+        if _cache is None or (
+            _cache[1] < asked and time.monotonic() - _cache[0] >= CACHE_TTL_SECONDS
+        ):
+            started = time.monotonic()
+            with _no_garbage_collection():
+                sections_text = await _render(db)
+            _cache = (started, time.monotonic(), sections_text)
+        rendered = _cache[2]
     parts = [rendered[s] for s in wanted]
     truncated = any(p.truncated for p in parts)
     return (

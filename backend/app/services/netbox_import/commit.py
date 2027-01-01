@@ -74,6 +74,7 @@ from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.ipam.resize import _total_ips
 from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
@@ -772,12 +773,11 @@ def _fit_name[Named: (ImportedBlock, ImportedSubnet)](
     return replace(imported, name=imported.name[:_NAME_MAX])
 
 
-def _owned_skip(
-    kind: str, key: str, row: IPBlock | Subnet | IPAddress
-) -> CommitEntityResult | None:
-    """The ledger row for an overwrite of a row an integration owns.
+def _owned_skip(kind: str, key: str, row: IPBlock | Subnet) -> CommitEntityResult | None:
+    """The ledger row for an overwrite of a block or subnet an integration owns.
 
-    Its reconciler writes it, so the import leaves it as it is.
+    Its reconciler writes it, so the import leaves it as it is. An address is
+    not skipped: an overwrite locks it against the sync (#6870).
     """
     owner = owning_integration(row)
     if owner is None:
@@ -1551,6 +1551,7 @@ async def _commit_subnet(
         # A VLAN already linked here stays.
         if vlan_id is not None and existing.vlan_ref_id is None:
             values["vlan_ref_id"] = vlan_id
+            values["vlan_id"] = imported.vlan_vid  # the tag goes with the row (#6533)
         changed = _apply(existing, values)
         existing.import_source = _src()
         existing.imported_at = now
@@ -1595,6 +1596,7 @@ async def _commit_subnet(
         space_id=space_id,
         block_id=block_id,
         vlan_ref_id=vlan_id,
+        vlan_id=imported.vlan_vid if vlan_id is not None else None,
         network=cidr,
         name=imported.name or "",
         description=imported.description or "",
@@ -1686,9 +1688,7 @@ async def _commit_address(
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
             )
-        owned = _owned_skip("ip_address", key, existing)
-        if owned is not None:
-            return owned
+        before_edit = edit_snapshot(existing)
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role
         # Fold a NetBox device/dns name to a valid LDH host name (#597) — a
@@ -1707,6 +1707,7 @@ async def _commit_address(
             existing.mac_address = _clean_mac(imported.mac_address)
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
+        stamp_operator_edit(existing, before_edit)  # #6870
         existing.import_source = _src()
         existing.imported_at = now
         _audit(

@@ -633,7 +633,8 @@ async def test_a_weaker_tls_check_in_a_server_credential_needs_it_again(
         assert secret in r.json()["detail"]
     await db_session.refresh(server)
     assert decrypt_dict(server.credentials_encrypted) == stored
-    r = await client.put(url, headers=h, json={key: {**weaker[0], secret: "fresh"}})
+    login = {"username": "svc"} if secret == "password" else {}  # a WinRM login is both
+    r = await client.put(url, headers=h, json={key: {**weaker[0], **login, secret: "fresh"}})
     assert r.status_code == 200, r.text
 
 

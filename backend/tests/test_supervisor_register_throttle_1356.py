@@ -189,7 +189,7 @@ async def redis_keys(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untype
     tag = uuid.uuid4().hex
     ip_key, global_key = f"pair_rl_test:ip:{tag}", f"pair_rl_test:global:{tag}"
     monkeypatch.setattr(throttle, "_pairing_keys", lambda _ip: (ip_key, global_key))
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(settings.redis_url, socket_connect_timeout=20)
     try:
         yield r, ip_key, global_key
         await r.delete(ip_key, global_key)

@@ -83,4 +83,52 @@ describe("NetBox import confirmation (#6431)", () => {
     const sentence = await screen.findByText(/This writes/);
     expect(sentence.textContent).toMatch(/This writes (up to )?1 new entities/);
   });
+
+  it("offers the commit when every row exists and one is set to Overwrite", async () => {
+    preview.mockResolvedValue({
+      source: "netbox",
+      customers: [],
+      sites: [],
+      vrfs: [],
+      spaces: [],
+      vlans: [],
+      blocks: [{ network: "10.0.0.0/16", space_name: "S" }],
+      subnets: [{ network: "10.0.1.0/24", space_name: "S" }],
+      addresses: [],
+      conflicts: [
+        collision("ip_block", "ip_block:S:10.0.0.0/16"),
+        collision("subnet", "subnet:S:10.0.1.0/24"),
+      ],
+      warnings: [],
+      counts: {},
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <NetBoxImportPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByPlaceholderText(/https:\/\//), {
+      target: { value: "https://netbox.example" },
+    });
+    fireEvent.change(document.querySelector('input[type="password"]')!, {
+      target: { value: "t" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /preview/i }));
+    const commit = await screen.findByRole("button", { name: /commit/i });
+    expect(commit).toHaveProperty("disabled", true);
+    expect(screen.getByText(/Choose Overwrite on a row above/)).toBeTruthy();
+
+    fireEvent.change(screen.getAllByDisplayValue("Skip")[1], {
+      target: { value: "overwrite" },
+    });
+    expect(commit).toHaveProperty("disabled", false);
+    expect(screen.queryByText(/Choose Overwrite on a row above/)).toBeNull();
+    fireEvent.click(commit);
+    const sentence = await screen.findByText(/This writes/);
+    expect(sentence.textContent).toMatch(
+      /up to 0 new entities.*overwrites 1 that already exist/,
+    );
+  });
 });

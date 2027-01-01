@@ -108,7 +108,7 @@ async def find_services(db: AsyncSession, user: User, args: FindServicesArgs) ->
     description=(
         "Prepare a proposal to restart one SpatiumDDI service — a compose "
         "container or a Kubernetes workload rollout. The operator must click "
-        "Apply; the restart interrupts whatever that service serves. Returns "
+        "Approve; the restart interrupts whatever that service serves. Returns "
         "kind='proposal'; surface the preview and wait for the decision. Get "
         "the service id from find_services — ids differ between docker-compose "
         "and Kubernetes."

@@ -201,8 +201,13 @@ def _open(cfg: LDAPConfig, user: str, password: str) -> Connection:
         receive_timeout=10,
     )
     if cfg.start_tls and not cfg.use_ssl:
-        conn.open()
-        conn.start_tls()
+        # Nothing is asked of the directory before the bind (#6683): left to
+        # itself ldap3 reads the schema here, which Active Directory / Samba
+        # refuse with operationsError to anyone not bound yet. ``bind`` reads
+        # the same facts afterwards. Never bind before StartTLS instead: that
+        # sends the password in clear text.
+        conn.open(read_server_info=False)
+        conn.start_tls(read_server_info=False)
     conn.bind()
     return conn
 

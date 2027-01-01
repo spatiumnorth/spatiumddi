@@ -1378,6 +1378,8 @@ function LogStreamsSection({
   const dhcpServers = useQuery({
     queryKey: ["dhcp-servers-all"],
     queryFn: () => dhcpApi.listServers(),
+    // One that is being removed is taken out of every filter (#6977).
+    select: (servers) => servers.filter((s) => !s.removing),
     enabled: !!form.stream_dhcp_activity_log,
   });
   const get = (k: AuditForwardLogFilterKey) => filters[k] ?? [];

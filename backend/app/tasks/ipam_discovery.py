@@ -13,7 +13,8 @@ Three tasks:
   its per-subnet ``discovery_interval_minutes`` (gating in the task, not in
   beat, so interval changes in the UI take effect without restarting beat —
   same pattern as the SNMP poller and the IPAM↔DNS auto-sync), oldest first
-  and only a few at a time (``sweep_queue``, #6123).
+  and only a few at a time (``sweep_queue``, #6123), fewer on a small worker
+  (#6268).
 * No janitor here — discovered rows are reclaimed by the stale-IP
   sweep (#45) / the existing trash + lease-cleanup paths.
 
@@ -31,7 +32,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.celery_app import celery_app
@@ -41,6 +42,7 @@ from app.db import task_connect_args
 from app.models.audit import AuditLog
 from app.models.ipam import Subnet
 from app.services.ipam.discovery import (
+    DISCOVERY_LOCK_NS,
     SweepAborted,
     pack_ranges,
     reconcile_subnet,
@@ -52,25 +54,40 @@ from app.services.ipam.sweep_queue import SweepQueue
 
 logger = structlog.get_logger(__name__)
 
-# Namespace for the per-subnet discovery advisory lock (#515). The second key
-# is hashtext(subnet_id); this int just separates the keyspace from any other
-# two-int advisory lock in the app.
-_DISCOVERY_LOCK_NS = 0x1DA_D15C  # "IPAM DISC"
-
 
 # Longest an operator-asked sweep holds its worker slot waiting for other sweeps
 # before its first ping; past that it is queued again instead (#6123). Scheduled
 # sweeps wait where they are: only a few are ever out at once.
 _MAX_START_WAIT_S = 15.0
 _MAX_BUSY_DEFERS = 1000
-_STAMPED_SKIPS = frozenset({"do_not_probe", "unsweepable"})
+# Skips after which the next due subnet can be queued at once: this one will
+# not be picked straight up again.
+_SETTLED_SKIPS = frozenset({"do_not_probe", "unsweepable"})
+
+
+async def _mark_unfinished(db: AsyncSession, subnet_id: uuid.UUID, reason: str) -> None:
+    """Record on the subnet that its latest sweep has not finished (#6268).
+
+    A statement of its own rather than the loaded row: the subnet may have been
+    deleted, and this is not an edit of it. Does not commit."""
+    await db.execute(
+        update(Subnet)
+        .where(Subnet.id == subnet_id)
+        .values(
+            discovery_unfinished_at=datetime.now(UTC),
+            discovery_unfinished_reason=reason,
+            modified_at=Subnet.modified_at,
+        )
+        .execution_options(synchronize_session=False, include_deleted=True)
+    )
 
 
 async def _skip_do_not_probe(
     db: AsyncSession, subnet: Subnet, probe: ProbeVerdict
 ) -> dict[str, Any]:
-    """Record a sweep withheld by the flag (#722)."""
-    subnet.last_discovery_at = datetime.now(UTC)
+    """Record a sweep withheld by the flag (#722). ``last_discovery_at``
+    stays: nothing was swept (#6268)."""
+    await _mark_unfinished(db, subnet.id, "do_not_probe")
     db.add(
         AuditLog(
             user_id=None,
@@ -122,7 +139,7 @@ async def _run_subnet_discovery_async(
             # engine.dispose() closes the connection in the finally below.
             locked = await lock_conn.scalar(
                 text("SELECT pg_try_advisory_lock(:ns, hashtext(:sid))"),
-                {"ns": _DISCOVERY_LOCK_NS, "sid": subnet_id_str},
+                {"ns": DISCOVERY_LOCK_NS, "sid": subnet_id_str},
             )
             if not locked:
                 logger.info("ipam.discovery.already_running", subnet_id=subnet_id_str)
@@ -152,11 +169,10 @@ async def _run_subnet_discovery_async(
             # Fragile-device suppression (#722). Checked here rather than
             # only in the dispatcher because on-demand runs and re-tried
             # tasks reach this function directly — the sweep must not be
-            # reachable by any path that skipped the gate. Stamp
-            # last_discovery_at so a flagged-but-still-enabled subnet
-            # doesn't get re-queued every 60 s tick, and record the
-            # reason on the audit row so the operator can see the sweep
-            # is being deliberately withheld rather than silently failing.
+            # reachable by any path that skipped the gate. The reason goes
+            # on the subnet and an audit row, so the operator can see the
+            # sweep is being deliberately withheld rather than silently
+            # failing. The dispatcher does not queue a flagged subnet.
             probe = await resolve_probe_policy(db, subnet)
             if probe.blocked:
                 return await _skip_do_not_probe(db, subnet, probe)
@@ -164,23 +180,34 @@ async def _run_subnet_discovery_async(
             scheduled = dispatched_at is not None
             stop: list[str | ProbeVerdict] = []
             was_enabled = subnet.discovery_enabled
+            network = str(subnet.network)
+            marked = False
 
             async def still_wanted() -> bool:
                 # A session of its own: this one would hand back the rows it
                 # already holds.
+                nonlocal marked
                 async with factory() as check:
                     row = await check.get(Subnet, subnet_id)
                     if row is None or row.deleted_at is not None:
                         stop.append("subnet_missing")
+                    elif str(row.network) != network:
+                        # Resized: these addresses are no longer the subnet's.
+                        stop.append("subnet_resized")
                     elif scheduled and was_enabled and not row.discovery_enabled:
                         stop.append("discovery_disabled")
                     else:
                         verdict = await resolve_probe_policy(check, row)
                         if verdict.blocked:
                             stop.append(verdict)
+                    # Asked before the first ping: from here a sweep that does
+                    # not reach its end has to show, a killed worker's too.
+                    if not stop and not marked:
+                        await _mark_unfinished(check, subnet_id, "running")
+                        await check.commit()
+                        marked = True
                 return not stop
 
-            network = str(subnet.network)
             # Nothing is held open in the database while the sweep runs.
             await db.commit()
             try:
@@ -191,8 +218,8 @@ async def _run_subnet_discovery_async(
                     still_wanted=still_wanted,
                 )
                 if sweep is not None:
-                    await still_wanted()  # deleted since the last step?
-                    if "subnet_missing" in stop:
+                    await still_wanted()  # deleted or resized since the last step?
+                    if stop and stop[0] in ("subnet_missing", "subnet_resized"):
                         raise SweepAborted
             except SweepBusy as busy:
                 logger.info(
@@ -204,6 +231,8 @@ async def _run_subnet_discovery_async(
                 if isinstance(why, ProbeVerdict):
                     await db.refresh(subnet)
                     return await _skip_do_not_probe(db, subnet, why)
+                await _mark_unfinished(db, subnet_id, why)
+                await db.commit()
                 logger.info("ipam.discovery.stopped", subnet_id=subnet_id_str, reason=why)
                 return {"status": "skipped", "reason": why}
             await db.refresh(subnet)
@@ -212,6 +241,7 @@ async def _run_subnet_discovery_async(
                 # the dispatcher doesn't re-pick it every tick, but do no
                 # writes.
                 subnet.last_discovery_at = datetime.now(UTC)
+                subnet.discovery_unfinished_at = subnet.discovery_unfinished_reason = None
                 await db.commit()
                 logger.info(
                     "ipam.discovery.skipped_unsweepable",
@@ -222,6 +252,13 @@ async def _run_subnet_discovery_async(
 
             counts = await reconcile_subnet(db, subnet, sweep)
             subnet.last_discovery_at = datetime.now(UTC)
+            # The session's copy predates the mark, which another one wrote.
+            await db.execute(
+                update(Subnet)
+                .where(Subnet.id == subnet_id)
+                .values(discovery_unfinished_at=None, discovery_unfinished_reason=None)
+                .execution_options(synchronize_session=False)
+            )
             db.add(
                 AuditLog(
                     user_id=None,
@@ -294,9 +331,8 @@ def run_subnet_discovery(
     if scheduled:
         queue.release(subnet_id_str)
         queue.close()
-        # The subnet was stamped, so the next due one can go now rather than at
-        # the next beat tick.
-        if outcome.get("status") == "ok" or outcome.get("reason") in _STAMPED_SKIPS:
+        # The next due one can go now rather than at the next beat tick.
+        if outcome.get("status") == "ok" or outcome.get("reason") in _SETTLED_SKIPS:
             try:
                 dispatch_due_subnets.delay()
             except Exception as exc:  # noqa: BLE001 — the beat tick covers it

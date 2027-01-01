@@ -203,6 +203,9 @@ export function FreeSpaceBand({
             }}
             className={cn(
               "absolute top-0 h-full overflow-hidden border-r border-background/60 last:border-r-0",
+              // A used slice is a disabled button whose colour says what it
+              // is, so it is not dimmed (#6809).
+              "disabled:cursor-default disabled:opacity-100",
               // Mid-saturation background = the slice exists; the inner fill
               // (below) shows how much of it is allocated.
               seg.kind === "block" && "bg-violet-600/40 hover:bg-violet-600/55",

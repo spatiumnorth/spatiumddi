@@ -19,6 +19,7 @@ import {
   tenantsApi,
 } from "@/lib/api";
 import { apiErrorStatus } from "@/lib/refusal";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -318,7 +319,7 @@ function GroupForm({
 
         {needsStepUp && (
           <StepUpSection
-            reason="This change makes one or more members superadmins. Confirm it's you to save it."
+            reason="This change makes accounts superadmins: members of this group, or directory accounts that a group mapping brings into it when they sign in. Confirm it's you to save it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}
@@ -515,8 +516,20 @@ export function GroupsPage() {
                   key={group.id}
                   className="border-b last:border-0 hover:bg-muted/20"
                 >
-                  <td className="px-4 py-3 font-medium">{group.name}</td>
-                  <td className="px-4 py-3 text-muted-foreground">
+                  <td
+                    className={cn(
+                      "px-4 py-3 font-medium",
+                      breakLongWords(group.name),
+                    )}
+                  >
+                    {group.name}
+                  </td>
+                  <td
+                    className={cn(
+                      "px-4 py-3 text-muted-foreground",
+                      breakLongWords(group.description),
+                    )}
+                  >
                     {group.description || <span className="opacity-40">—</span>}
                   </td>
                   <td className="px-4 py-3">
@@ -532,7 +545,10 @@ export function GroupsPage() {
                         {(group.role_ids ?? []).map((rid) => (
                           <span
                             key={rid}
-                            className="rounded bg-primary/10 px-1.5 py-0.5 text-primary"
+                            className={cn(
+                              "rounded bg-primary/10 px-1.5 py-0.5 text-primary",
+                              breakLongWords(roleById.get(rid)?.name),
+                            )}
                           >
                             {roleById.get(rid)?.name ?? rid}
                           </span>

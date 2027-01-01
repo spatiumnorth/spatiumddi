@@ -36,13 +36,14 @@ import structlog
 from fastapi import HTTPException
 from sqlalchemy import case, exists, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased
 
 from app.core.agent_wake import collecting_wakes
 from app.core.permissions import user_has_permission
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.dns import DNSRecord, DNSScheduledChange, DNSZone
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -118,13 +119,7 @@ async def _apply(db: AsyncSession, change: DNSScheduledChange) -> tuple[str, str
             return "failed", "The record changed after this change was scheduled; not applied."
 
     user = (
-        (
-            await db.execute(
-                select(User)
-                .where(User.id == change.created_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-            )
-        ).scalar_one_or_none()
+        await load_user_with_grants(db, change.created_by_user_id)
         if change.created_by_user_id
         else None
     )

@@ -29,6 +29,7 @@ const conflict: DHCPImportScopeConflict = {
   overwrite_removes: Array.from({ length: 12 }, (_, i) => `10.0.0.${i + 1}`),
   overwrite_keeps: ["10.0.0.20"],
   overwrite_frees: ["10.0.0.30"],
+  overwrite_returns: ["10.0.0.40"],
 };
 
 const preview: DHCPImportPreview = {
@@ -91,6 +92,8 @@ describe("DHCP import Overwrite of a live scope (#6000)", () => {
     expect(said).toContain("10.0.0.20");
     expect(said).toMatch(/frees 1 IP address with an E911/);
     expect(said).toContain("10.0.0.30");
+    expect(said).toMatch(/gives back 1 IP address that a reservation/);
+    expect(said).toContain("10.0.0.40");
   });
 
   it("says nothing of it while Skip is chosen", () => {
@@ -113,6 +116,7 @@ describe("DHCP import Overwrite of a live scope (#6000)", () => {
           error: null,
           addresses_kept: ["10.0.0.20"],
           addresses_freed: ["10.0.0.30"],
+          addresses_returned: ["10.0.0.40"],
         },
       ],
       client_classes_created: 0,
@@ -131,6 +135,9 @@ describe("DHCP import Overwrite of a live scope (#6000)", () => {
     );
     expect(screen.getByText(/E911 binding deactivated/).textContent).toContain(
       "10.0.0.30",
+    );
+    expect(screen.getByText(/Gave back 1 IP address/).textContent).toContain(
+      "10.0.0.40",
     );
   });
 });

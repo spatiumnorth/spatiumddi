@@ -26,6 +26,7 @@ from app.models.dns import DNSServer, DNSServerGroup
 from app.services.appliance.dns_group_move import retire_stale_engine_rows
 from app.services.log_stream_forward import accepts, prune_filter_ids
 from app.tasks.dns_server_removal import remove_server_with_session
+from tests.test_appliance_delete_dependents import finish_removals
 from tests.test_dns_server_group_move import _fleet_appliance_roles, _group, _server
 from tests.test_log_stream_forward_4545 import _add_target, _admin
 
@@ -161,7 +162,8 @@ async def test_deleting_a_dhcp_group_and_server_prunes_target_filters(
     )
     keep = t.log_stream_filters["dhcp_server_ids"][1]
     r = await client.delete(f"/api/v1/dhcp/servers/{srv.id}", headers=h)
-    assert r.status_code == 204, r.text
+    assert r.status_code == 202, r.text
+    await finish_removals(db_session)
     assert await _filters(db_session, t) == {
         "dhcp_server_group_ids": [str(g.id)],
         "dhcp_server_ids": [keep],

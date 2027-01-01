@@ -1,9 +1,10 @@
 """Beat-driven DNS threat rollup (issue #699).
 
 Runs every 15 minutes, recomputing the current and previous hourly
-buckets. Far more often than the bucket width on purpose: each run
-upserts, so frequent runs mean the current hour's picture is close to
-live rather than up to an hour stale, without any extra rows.
+buckets, and once an hour any older one that was not scored whole. Far
+more often than the bucket width on purpose: each run upserts, so
+frequent runs mean the current hour's picture is close to live rather
+than up to an hour stale, without any extra rows.
 
 Double-gated, and both gates matter:
 
@@ -36,8 +37,8 @@ async def _run() -> dict[str, object]:
     # Long bound (#1719): ``aggregate_window`` streams an hour of raw query
     # log ORDER BY client_ip, and the sort completes before the first row
     # arrives, so on a busy install that first fetch is one statement that
-    # can run past the 120 s default. The once-per-process backfill repeats
-    # it for up to 24 buckets in this same session.
+    # can run past the 120 s default. After a break the first run repeats it
+    # for every hour that was missed, up to a day of them, in this session.
     async with task_session(command_timeout=settings.task_db_long_command_timeout) as db:
         if not await is_module_enabled(db, "security.dns_threat"):
             return {"status": "module_disabled"}

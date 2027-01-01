@@ -11,10 +11,9 @@ the UI under the audited download endpoint).
 * ``get_packet_capture``    — one capture's full metadata (incl. live
                               byte progress + the parsed summary).
 
-The matching write — ``propose_run_packet_capture`` — is a gated
-propose→apply Operation registered in
-:mod:`app.services.ai.operations` (model proposes, operator clicks
-Apply; capturing traffic is never silent).
+There is no write tool: a capture is started from the Packet Capture page.
+:mod:`app.services.ai.operations` registers a ``run_packet_capture``
+Operation, but no ``propose_*`` tool stages it.
 """
 
 from __future__ import annotations

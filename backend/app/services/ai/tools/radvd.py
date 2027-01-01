@@ -171,7 +171,7 @@ async def count_rogue_ra_routers(
     description=(
         "Prepare a proposal to add an IPv6 router (by source IP or MAC) to a DHCP "
         "group's expected-RA-router allowlist so it stops classifying as a rogue "
-        "RA. The operator must click Apply to commit. Returns a kind='proposal' "
+        "RA. The operator must click Approve to commit. Returns a kind='proposal' "
         "payload — surface the preview and wait for their decision."
     ),
     args_model=AllowlistRARouterArgs,

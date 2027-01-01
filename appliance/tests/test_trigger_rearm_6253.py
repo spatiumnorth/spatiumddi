@@ -2,8 +2,8 @@
 
 A trigger written during a ``systemctl daemon-reload`` is never seen by a
 ``PathChanged=`` unit. ``spatiumddi-trigger-rearm`` runs from a timer and starts
-such a runner. These tests run it against the shipped ``.path`` units and a fake
-``systemctl``.
+such a runner, and first its path unit when that has failed (#6610). These tests
+run it against the shipped ``.path`` units and a fake ``systemctl``.
 
     python3 -m pytest appliance/tests/test_trigger_rearm_6253.py -v
 """
@@ -11,6 +11,7 @@ such a runner. These tests run it against the shipped ``.path`` units and a fake
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from datetime import UTC, datetime
 from importlib.machinery import SourceFileLoader
@@ -39,11 +40,16 @@ def _shipped() -> dict[str, tuple[str, list[tuple[str, str]]]]:
     return units
 
 
-PATH_CHANGED = {
-    name: (service, [p for p, _k in watches])
-    for name, (service, watches) in _shipped().items()
-    if any(kind == "PathChanged" for _p, kind in watches)
-}
+def _with(wanted: str) -> dict[str, tuple[str, list[str]]]:
+    return {
+        name: (service, [p for p, _k in watches])
+        for name, (service, watches) in _shipped().items()
+        if any(kind == wanted for _p, kind in watches)
+    }
+
+
+PATH_CHANGED = _with("PathChanged")
+GLOB = _with("PathExistsGlob")
 
 
 class Node:
@@ -55,6 +61,8 @@ class Node:
         self.started: list[str] = []
         self.calls: list[tuple[str, ...]] = []
         self.path_state = "active"
+        self.path_file = "enabled"
+        self.broken: set[str] = set()
         self.queued: set[str] = set()
 
     def local(self, path: str) -> Path:
@@ -70,11 +78,13 @@ class Node:
     def systemctl(self, verb: str, *args: str) -> str:
         self.calls.append((verb, *args))
         if verb == "start":
+            if args[-1] in self.broken:
+                raise subprocess.CalledProcessError(1, ["systemctl", verb, *args])
             self.started.append(args[-1])
             return ""
         unit = args[0]
         if unit.endswith(".path"):
-            return f"ActiveState={self.path_state}\n"
+            return f"ActiveState={self.path_state}\nUnitFileState={self.path_file}\n"
         stamp = ""
         if unit in self.started_at:
             when = datetime.fromtimestamp(self.started_at[unit], UTC)
@@ -120,6 +130,8 @@ JOIN_UNIT = "spatiumddi-cluster-join.service"
 def test_the_path_units_under_test_are_all_of_them() -> None:
     assert len(PATH_CHANGED) >= 24
     assert "spatiumddi-cluster-join.path" in PATH_CHANGED
+    assert len(GLOB) >= 2
+    assert PATH_CHANGED.keys() | GLOB.keys() == _shipped().keys()
 
 
 @pytest.mark.parametrize(
@@ -238,6 +250,78 @@ def test_a_stopped_path_unit_starts_nothing(node: Node) -> None:
     node.boot()
     node.write(JOIN, age=45)
     node.path_state = "inactive"
+    assert node.tick() == []
+
+
+@pytest.mark.parametrize(
+    ("unit", "path"),
+    [(unit, path) for unit, (_s, paths) in PATH_CHANGED.items() for path in paths],
+)
+def test_a_failed_path_unit_is_started_again_and_then_its_runner(
+    node: Node, unit: str, path: str
+) -> None:
+    """#6610: with no inotify instance left it fails as its runner ends."""
+    node.boot()
+    node.path_state = "failed"
+    node.write(path, age=45)
+    assert node.tick() == [unit, PATH_CHANGED[unit][0]]
+
+
+JOIN_PATH = "spatiumddi-cluster-join.path"
+
+
+def test_the_runner_starts_when_its_path_unit_cannot(node: Node) -> None:
+    """The instances are still used up. The runner needs none."""
+    node.boot()
+    node.path_state = "failed"
+    node.broken.add(JOIN_PATH)
+    node.write(JOIN, age=45)
+    assert node.tick() == [JOIN_UNIT]
+    assert ("start", JOIN_PATH) in node.calls
+
+
+@pytest.mark.parametrize("file_state", ["disabled", "masked", "masked-runtime"])
+def test_a_failed_path_unit_that_was_switched_off_stays_off(node: Node, file_state: str) -> None:
+    node.boot()
+    node.path_state, node.path_file = "failed", file_state
+    node.write(JOIN, age=45)
+    assert node.tick() == []
+
+
+def test_a_failed_path_unit_waits_for_a_trigger(node: Node) -> None:
+    """Looking for failed units every 20 s would cost a ``systemctl`` each time."""
+    node.boot()
+    node.path_state = "failed"
+    assert node.tick() == []
+    assert node.calls == []
+
+
+def test_a_failed_path_unit_is_started_for_a_trigger_left_in_place(node: Node) -> None:
+    """The k3s token stays for good. Its runner is not run again."""
+    node.boot()
+    node.path_state = "failed"
+    node.write(JOIN, age=600)
+    node.started_at[JOIN_UNIT] = time.time() - 599
+    assert node.tick() == [JOIN_PATH]
+    assert node.tick() == []
+
+
+@pytest.mark.parametrize("unit", GLOB)
+def test_a_failed_glob_unit_is_all_that_is_started(node: Node, unit: str) -> None:
+    """It sees a request that is already there, and starts its runner itself."""
+    node.boot()
+    for pattern in GLOB[unit][1]:
+        node.write(pattern.replace("*", "one"), age=45)
+    assert node.tick() == []  # up, it needs no help
+    node.path_state = "failed"
+    assert [node.tick() for _ in range(5)] == [[unit], [unit], [unit], [], []]
+
+
+@pytest.mark.parametrize("unit", GLOB)
+def test_a_request_left_by_an_earlier_boot_starts_no_glob_unit(node: Node, unit: str) -> None:
+    node.write(GLOB[unit][1][0].replace("*", "one"), age=45)
+    node.boot()
+    node.path_state = "failed"
     assert node.tick() == []
 
 

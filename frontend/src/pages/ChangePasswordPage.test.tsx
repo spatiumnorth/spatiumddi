@@ -48,6 +48,11 @@ vi.mock("@tanstack/react-query", () => ({
   useQuery: ({ queryFn }: { queryFn: () => unknown }) => ({ data: queryFn() }),
 }));
 
+// Reads the branding query; its own test is ChangePasswordBanner6592.
+vi.mock("@/components/layout/EnvironmentBanner", () => ({
+  EnvironmentBanner: () => null,
+}));
+
 const { ChangePasswordPage } = await import("./ChangePasswordPage");
 
 const POLICY: PasswordPolicy = {
@@ -239,6 +244,21 @@ describe("a refused change is announced (#4970)", () => {
     fireEvent.click(submit);
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Password was used recently");
+  });
+});
+
+describe("the password attempt limit says how long to wait", () => {
+  it.each([true, false])("voluntary=%s", async (voluntary) => {
+    const wait = "Too many incorrect attempts. Try again in 15 minute(s).";
+    changePassword.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 429, data: { detail: wait } },
+    });
+    locationState = voluntary ? { voluntary: true } : null;
+    const { submit, type } = setup();
+    fill(type, "old", "Abcdefghij12");
+    fireEvent.click(submit);
+    expect((await screen.findByRole("alert")).textContent).toContain(wait);
   });
 });
 

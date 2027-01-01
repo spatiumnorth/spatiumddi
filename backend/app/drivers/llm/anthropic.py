@@ -163,10 +163,9 @@ class AnthropicDriver(LLMDriver):
         }
         if system:
             kwargs["system"] = system
-        if request.temperature is not None:
-            kwargs["temperature"] = request.temperature
-        if request.top_p is not None:
-            kwargs["top_p"] = request.top_p
+        # ``temperature`` and ``top_p`` are left out (#6985): API version
+        # 2026-10-21, which SDK 2.x speaks, refuses a request that carries
+        # either, for every model, and the SDK's methods no longer take them.
         if request.stop:
             kwargs["stop_sequences"] = list(request.stop)
         if request.tools:

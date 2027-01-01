@@ -12,6 +12,7 @@ import {
   type AuthProvider,
   type AuthProviderUpdate,
   type AuthProviderType,
+  type StepUp,
   type AuthGroupMapping,
   type AuthGroupMappingCreate,
   type AuthGroupMappingUpdate,
@@ -52,60 +53,6 @@ const TYPE_BADGE: Record<AuthProviderType, string> = {
   saml: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
   radius: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
   tacacs: "bg-rose-500/15 text-rose-700 dark:text-rose-400",
-};
-
-// JSON scaffolds — still used for OIDC/SAML (structured forms arrive with
-// Waves A.3 / A.4) and as the default for new LDAP providers before the user
-// switches to the structured form.
-const CONFIG_EXAMPLES: Record<AuthProviderType, string> = {
-  ldap: `{
-  "host": "ldap.example.com",
-  "port": 636,
-  "use_ssl": true,
-  "start_tls": false,
-  "bind_dn": "CN=spatium-svc,OU=ServiceAccounts,DC=example,DC=com",
-  "user_base_dn": "OU=Users,DC=example,DC=com",
-  "user_filter": "(&(objectClass=user)(sAMAccountName={username}))",
-  "group_base_dn": "OU=Groups,DC=example,DC=com",
-  "attr_username": "sAMAccountName",
-  "attr_email": "mail",
-  "attr_display_name": "displayName",
-  "attr_member_of": "memberOf"
-}`,
-  oidc: `{
-  "discovery_url": "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration",
-  "client_id": "00000000-0000-0000-0000-000000000000",
-  "scopes": ["openid", "profile", "email", "groups"],
-  "claim_username": "preferred_username",
-  "claim_email": "email",
-  "claim_display_name": "name",
-  "claim_groups": "groups"
-}`,
-  saml: `{
-  "idp_metadata_url": "https://idp.example.com/metadata.xml",
-  "idp_entity_id": "https://idp.example.com/",
-  "idp_sso_url": "https://idp.example.com/sso",
-  "idp_x509_cert": "-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----",
-  "sp_entity_id": "https://ddi.example.com/saml",
-  "attr_username": "NameID",
-  "attr_email": "email",
-  "attr_display_name": "displayName",
-  "attr_groups": "groups"
-}`,
-  radius: `{
-  "server": "radius.example.com",
-  "port": 1812,
-  "timeout": 5,
-  "retries": 3,
-  "nas_identifier": "spatiumddi",
-  "attr_groups": "Filter-Id"
-}`,
-  tacacs: `{
-  "server": "tacacs.example.com",
-  "port": 49,
-  "timeout": 5,
-  "attr_groups": "priv-lvl"
-}`,
 };
 
 const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
@@ -187,6 +134,50 @@ const TACACS_DEFAULTS = {
   timeout: 5,
   attr_groups: "priv-lvl",
 };
+
+// What each type's form starts with, and the settings it has. LDAP's port has
+// a box and no starting value.
+const TYPE_DEFAULTS: Record<AuthProviderType, Record<string, unknown>> = {
+  ldap: LDAP_DEFAULTS,
+  oidc: OIDC_DEFAULTS,
+  saml: SAML_DEFAULTS,
+  radius: RADIUS_DEFAULTS,
+  tacacs: TACACS_DEFAULTS,
+};
+
+const settingsOf = (type: AuthProviderType) => [
+  ...new Set([
+    ...Object.keys(TYPE_DEFAULTS[type]),
+    ...(type === "ldap" ? ["port"] : []),
+  ]),
+];
+
+/**
+ * The config of a new provider whose type changes (#6771). The new type starts
+ * as it always does, plus what the operator typed into a setting it also has.
+ * ``typed`` collects those across changes, so that going back to a type finds
+ * them again; a value left at its type's start is not one of them.
+ */
+function configForType(
+  from: AuthProviderType,
+  to: AuthProviderType,
+  configJson: string,
+  typed: Record<string, unknown>,
+): string {
+  const current: Record<string, unknown> = JSON.parse(configJson || "{}");
+  for (const key of settingsOf(from)) {
+    const value = current[key];
+    if (
+      value === undefined ||
+      JSON.stringify(value) === JSON.stringify(TYPE_DEFAULTS[from][key])
+    )
+      delete typed[key];
+    else typed[key] = value;
+  }
+  const next = { ...TYPE_DEFAULTS[to] };
+  for (const key of settingsOf(to)) if (key in typed) next[key] = typed[key];
+  return JSON.stringify(next, null, 2);
+}
 
 type ModalMode = "create" | "edit";
 
@@ -322,6 +313,14 @@ function emptyForm(): ProviderForm {
     radius_secret: "",
     tacacs_secret: "",
   };
+}
+
+// Why the server asks for a step-up. A password-type provider may be asked
+// about for another provider's superadmins: it is handed what they type.
+function stepUpReason(type: AuthProviderType): string {
+  return type === "oidc" || type === "saml"
+    ? "This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
+    : "Password providers are tried in order, and each one tried is handed what was typed at sign-in, which here can be a superadmin's password. This change affects who signs in as a superadmin or who is handed that password. Confirm it's you to save it.";
 }
 
 // The one secret each provider type has: the form field that holds it, the key
@@ -684,8 +683,8 @@ function OidcConfigFields({
           className={cn(input, "font-mono text-xs")}
         />
         <p className="mt-1 text-xs text-muted-foreground">
-          The IdP's OIDC metadata URL. Fetched at provider save + cached for one
-          hour.
+          The IdP's OIDC metadata URL. Sign-in caches it for one hour; the Test
+          button fetches it each time.
         </p>
       </div>
 
@@ -1864,17 +1863,21 @@ function ProviderModal({
   onSave,
   saving,
   error,
+  needsStepUp,
 }: {
   mode: ModalMode;
   initial: ProviderForm;
   initialProvider: AuthProvider | null;
   onClose: () => void;
-  onSave: (form: ProviderForm) => void;
+  onSave: (form: ProviderForm, stepUp?: StepUp) => void;
   saving: boolean;
   error?: string;
+  needsStepUp: boolean;
 }) {
   const [form, setForm] = useState<ProviderForm>(initial);
   const [jsonError, setJsonError] = useState<string>("");
+  const [stepPassword, setStepPassword] = useState("");
+  const [stepTotp, setStepTotp] = useState("");
 
   function set<K extends keyof ProviderForm>(key: K, value: ProviderForm[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -1950,42 +1953,23 @@ function ProviderModal({
     setJsonError("");
   }
 
+  const typedSettings = useRef<Record<string, unknown>>({});
+
+  // Add only: the type of a saved provider cannot change.
   function handleTypeChange(newType: AuthProviderType) {
-    // Swap the scaffolds for the new type if the user hasn't meaningfully
-    // edited them. Structured-form defaults (LDAP_DEFAULTS, OIDC_DEFAULTS,
-    // …) count as "example" too so switching away from them does the right
-    // thing.
-    const ldapStructured = JSON.stringify(LDAP_DEFAULTS, null, 2);
-    const oidcStructured = JSON.stringify(OIDC_DEFAULTS, null, 2);
-    const samlStructured = JSON.stringify(SAML_DEFAULTS, null, 2);
-    const radiusStructured = JSON.stringify(RADIUS_DEFAULTS, null, 2);
-    const tacacsStructured = JSON.stringify(TACACS_DEFAULTS, null, 2);
-    const unchangedConfigs = [
-      ldapStructured,
-      oidcStructured,
-      samlStructured,
-      radiusStructured,
-      tacacsStructured,
-      ...Object.values(CONFIG_EXAMPLES),
-    ];
-    const configIsExample = unchangedConfigs.includes(form.config_json);
+    const configJson = configForType(
+      form.type,
+      newType,
+      form.config_json,
+      typedSettings.current,
+    );
     const secretsIsExample = Object.values(SECRETS_EXAMPLES).includes(
       form.secrets_json,
     );
-    const newConfig =
-      newType === "ldap"
-        ? ldapStructured
-        : newType === "oidc"
-          ? oidcStructured
-          : newType === "saml"
-            ? samlStructured
-            : newType === "radius"
-              ? radiusStructured
-              : tacacsStructured;
     setForm((prev) => ({
       ...prev,
       type: newType,
-      config_json: configIsExample ? newConfig : prev.config_json,
+      config_json: configJson,
       secrets_json: secretsIsExample
         ? SECRETS_EXAMPLES[newType]
         : prev.secrets_json,
@@ -1996,6 +1980,15 @@ function ProviderModal({
       tacacs_secret: newType === "tacacs" ? prev.tacacs_secret : "",
     }));
   }
+
+  // A new provider that is off, or a redirect one, is handed no password, so a
+  // prompt the server raised before that no longer applies.
+  const askStepUp =
+    needsStepUp &&
+    !(
+      mode === "create" &&
+      (!form.is_enabled || form.type === "oidc" || form.type === "saml")
+    );
 
   function handleSubmit() {
     if (mustEnterSecret) {
@@ -2009,7 +2002,7 @@ function ProviderModal({
       return;
     }
     setJsonError("");
-    onSave(form);
+    onSave(form, askStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
   }
 
   const typeHint = null;
@@ -2347,6 +2340,16 @@ function ProviderModal({
             </div>
           )}
 
+          {askStepUp && (
+            <StepUpSection
+              reason={stepUpReason(form.type)}
+              password={stepPassword}
+              onPassword={setStepPassword}
+              totp={stepTotp}
+              onTotp={setStepTotp}
+            />
+          )}
+
           {(jsonError || error) && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
               {jsonError || error}
@@ -2363,7 +2366,12 @@ function ProviderModal({
           </button>
           <button
             onClick={handleSubmit}
-            disabled={saving || !form.name.trim() || mustEnterSecret}
+            disabled={
+              saving ||
+              !form.name.trim() ||
+              mustEnterSecret ||
+              (askStepUp && !stepPassword && !stepTotp)
+            }
             className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             {saving
@@ -2400,6 +2408,8 @@ export function AuthProvidersPage() {
   const [editing, setEditing] = useState<AuthProvider | null>(null);
   const [initialForm, setInitialForm] = useState<ProviderForm>(emptyForm());
   const [mutateError, setMutateError] = useState<string>("");
+  // Shown once the server says the edit changes who can be a superadmin.
+  const [needsStepUp, setNeedsStepUp] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<AuthProvider | null>(null);
 
   const createMut = useMutation({
@@ -2411,6 +2421,11 @@ export function AuthProvidersPage() {
       setMutateError("");
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
@@ -2429,6 +2444,11 @@ export function AuthProvidersPage() {
       setMutateError("");
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
@@ -2483,6 +2503,7 @@ export function AuthProvidersPage() {
     setEditing(null);
     setInitialForm(emptyForm());
     setMutateError("");
+    setNeedsStepUp(false);
     setModalMode("create");
   }
 
@@ -2503,11 +2524,12 @@ export function AuthProvidersPage() {
       return;
     }
     setEditing(p);
+    setNeedsStepUp(false);
     setInitialForm(initialFormFromProvider(p));
     setModalMode("edit");
   }
 
-  function handleSave(form: ProviderForm) {
+  function handleSave(form: ProviderForm, stepUp?: StepUp) {
     const config = JSON.parse(form.config_json || "{}");
     // A blank field leaves `secrets` out, which keeps the stored one; only the
     // "Clear stored secret" box sends the empty dict that removes it (#6083).
@@ -2526,6 +2548,7 @@ export function AuthProvidersPage() {
         auto_update_users: form.auto_update_users,
         config,
         secrets: secrets ?? null,
+        ...stepUp,
       });
     } else if (editing) {
       // Send only what the operator changed against what the dialog read
@@ -2558,7 +2581,7 @@ export function AuthProvidersPage() {
         setEditing(null);
         return;
       }
-      updateMut.mutate({ id: editing.id, body });
+      updateMut.mutate({ id: editing.id, body: { ...body, ...stepUp } });
     }
   }
 
@@ -2695,6 +2718,7 @@ export function AuthProvidersPage() {
           onSave={handleSave}
           saving={createMut.isPending || updateMut.isPending}
           error={mutateError}
+          needsStepUp={needsStepUp}
         />
       )}
       {mutateError && !modalMode && (

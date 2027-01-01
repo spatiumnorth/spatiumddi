@@ -226,7 +226,7 @@ async def test_a_description_longer_than_a_name_shortens_the_name(
 
 
 @pytest.mark.asyncio
-async def test_overwrite_leaves_an_integration_owned_row_as_it_is(
+async def test_overwrite_leaves_an_integration_owned_block_and_subnet_as_they_are(
     db_session: AsyncSession,
 ) -> None:
     actor, space, block, subnet, _vlan = await _seed(db_session)
@@ -266,11 +266,14 @@ async def test_overwrite_leaves_an_integration_owned_row_as_it_is(
         actor=actor,
     )
 
-    owned = [e for e in result.entities if e.kind in ("ip_block", "subnet", "ip_address")]
-    assert [e.action_taken for e in owned] == ["skipped"] * 3
+    owned = [e for e in result.entities if e.kind in ("ip_block", "subnet")]
+    assert [e.action_taken for e in owned] == ["skipped"] * 2
     assert all("docker integration manages it" in (e.error or "") for e in owned)
-    for row in (block, subnet, address):
+    for row in (block, subnet):
         await db_session.refresh(row)
         assert row.import_source is None
     assert (block.name, subnet.name, subnet.status) == ("my block", "my subnet", "deprecated")
-    assert (address.hostname, address.status) == ("theirs", "reserved")
+    # An address is overwritten, and locked against the integration's sync (#6870).
+    await db_session.refresh(address)
+    assert (address.hostname, address.status) == ("other", "allocated")
+    assert address.user_modified_at is not None

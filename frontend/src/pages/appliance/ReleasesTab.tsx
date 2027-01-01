@@ -19,7 +19,11 @@ import {
 import { pollUnlessRefused } from "@/lib/refusal";
 import { Modal } from "@/components/ui/modal";
 import { safeExternalHref } from "@/lib/safeUrl";
-import { helmChartVersion } from "@/lib/versions";
+import {
+  compareReleases,
+  helmChartVersion,
+  parseRelease,
+} from "@/lib/versions";
 import { FormError } from "@/components/ui/form-error";
 
 // Number of most-recent releases rendered as full cards. Anything older
@@ -117,7 +121,11 @@ export function ReleasesTab({
           <p className="mt-1 text-xs">{releasesEmptyText(data?.fetch_error)}</p>
         </div>
       ) : (
-        <ReleasesList releases={data.releases} applianceMode={applianceMode} />
+        <ReleasesList
+          releases={data.releases}
+          installedVersion={data.installed_version}
+          applianceMode={applianceMode}
+        />
       )}
     </div>
   );
@@ -125,9 +133,11 @@ export function ReleasesTab({
 
 function ReleasesList({
   releases,
+  installedVersion,
   applianceMode,
 }: {
   releases: ApplianceRelease[];
+  installedVersion: string;
   applianceMode: boolean;
 }) {
   // Always render the top ``FULL_CARDS`` as full-detail cards. The
@@ -148,6 +158,7 @@ function ReleasesList({
         <ReleaseCard
           key={rel.tag}
           release={rel}
+          installedVersion={installedVersion}
           applianceMode={applianceMode}
         />
       ))}
@@ -170,6 +181,7 @@ function ReleasesList({
               <CompactReleaseRow
                 key={rel.tag}
                 release={rel}
+                installedVersion={installedVersion}
                 applianceMode={applianceMode}
               />
             ))}
@@ -186,9 +198,11 @@ function ReleasesList({
 // release's notes preview.
 function CompactReleaseRow({
   release,
+  installedVersion,
   applianceMode,
 }: {
   release: ApplianceRelease;
+  installedVersion: string;
   applianceMode: boolean;
 }) {
   const [manualOpen, setManualOpen] = useState(false);
@@ -250,6 +264,7 @@ function CompactReleaseRow({
       {manualOpen && (
         <ManualApplyModal
           tag={release.tag}
+          installedVersion={installedVersion}
           onClose={() => setManualOpen(false)}
         />
       )}
@@ -259,9 +274,11 @@ function CompactReleaseRow({
 
 function ReleaseCard({
   release,
+  installedVersion,
   applianceMode,
 }: {
   release: ApplianceRelease;
+  installedVersion: string;
   applianceMode: boolean;
 }) {
   const [manualOpen, setManualOpen] = useState(false);
@@ -334,6 +351,7 @@ function ReleaseCard({
       {manualOpen && (
         <ManualApplyModal
           tag={release.tag}
+          installedVersion={installedVersion}
           onClose={() => setManualOpen(false)}
         />
       )}
@@ -343,18 +361,32 @@ function ReleaseCard({
 
 // Shown on docker / k8s control planes (no host-side update mechanism,
 // and no A/B slot flow either). The operator copies a command + runs it
-// against the deployment they manage.
+// against the deployment they manage. A release older than the running one
+// gets no command: database changes only go forward (#7185).
 export function ManualApplyModal({
   tag,
+  installedVersion,
   onClose,
 }: {
   tag: string;
+  installedVersion: string;
   onClose: () => void;
 }) {
+  // A running version that names no release (dev, nightly, latest) is not
+  // known to be newer than anything.
+  const target = parseRelease(tag);
+  const installed = parseRelease(installedVersion);
+  const isOlder =
+    target !== null &&
+    installed !== null &&
+    compareReleases(target, installed) < 0;
+  // The version goes into .env, not in front of the command: a later plain
+  // `docker compose up -d` would put the old release back (#7185).
   const dockerCmd = [
     "# On the control-plane host, in the directory holding docker-compose.yml:",
-    `SPATIUMDDI_VERSION=${tag} docker compose pull && \\`,
-    `SPATIUMDDI_VERSION=${tag} docker compose up -d`,
+    `# set SPATIUMDDI_VERSION=${tag} in .env, then`,
+    "# (if you start DNS/DHCP with --profile flags, add them to both commands)",
+    "docker compose pull && docker compose up -d",
   ].join("\n");
   // --version is required, not optional (#1182): every CalVer chart is a
   // SemVer pre-release, and Helm's unversioned resolution skips those, so
@@ -367,51 +399,64 @@ export function ManualApplyModal({
     "  oci://ghcr.io/spatiumnorth/charts/spatiumddi \\",
     "  -n <namespace> \\",
     ...(chartVersion ? [`  --version ${chartVersion} \\`] : []),
-    `  --set image.tag=${tag} \\`,
+    // Empty, so the images follow the chart version. It also clears a tag
+    // that --reuse-values would otherwise keep from an earlier command (#7189).
+    "  --set image.tag= \\",
     "  --reuse-values",
   ].join("\n");
   return (
     <Modal title={`Manual upgrade — ${tag}`} onClose={onClose} wide>
       <div className="space-y-3 text-sm">
-        <p className="text-muted-foreground">
-          This control plane runs on docker / kubernetes — pick the deploy shape
-          that matches your install, copy the command, and run it on the
-          control-plane host.
-        </p>
-        <div>
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <span className="text-xs font-medium">Docker compose</span>
-            <button
-              type="button"
-              className="text-xs text-muted-foreground hover:text-foreground"
-              onClick={() => {
-                void copyOrAlert(dockerCmd);
-              }}
-            >
-              Copy
-            </button>
-          </div>
-          <pre className="overflow-x-auto rounded-md border bg-muted/40 p-2 font-mono text-[11px] leading-tight">
-            {dockerCmd}
-          </pre>
-        </div>
-        <div>
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <span className="text-xs font-medium">Kubernetes (helm)</span>
-            <button
-              type="button"
-              className="text-xs text-muted-foreground hover:text-foreground"
-              onClick={() => {
-                void copyOrAlert(k8sCmd);
-              }}
-            >
-              Copy
-            </button>
-          </div>
-          <pre className="overflow-x-auto rounded-md border bg-muted/40 p-2 font-mono text-[11px] leading-tight">
-            {k8sCmd}
-          </pre>
-        </div>
+        {isOlder ? (
+          <p className="text-muted-foreground">
+            {tag} is older than the running release, {installedVersion}.
+            Database changes only go forward, so going back needs the database
+            of that release. For Docker Compose, follow “Going back to the
+            release before” in docs/deployment/DOCKER.md.
+          </p>
+        ) : (
+          <>
+            <p className="text-muted-foreground">
+              This control plane runs on docker / kubernetes — pick the deploy
+              shape that matches your install, copy the command, and run it on
+              the control-plane host.
+            </p>
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium">Docker compose</span>
+                <button
+                  type="button"
+                  className="text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    void copyOrAlert(dockerCmd);
+                  }}
+                >
+                  Copy
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-md border bg-muted/40 p-2 font-mono text-[11px] leading-tight">
+                {dockerCmd}
+              </pre>
+            </div>
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium">Kubernetes (helm)</span>
+                <button
+                  type="button"
+                  className="text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    void copyOrAlert(k8sCmd);
+                  }}
+                >
+                  Copy
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-md border bg-muted/40 p-2 font-mono text-[11px] leading-tight">
+                {k8sCmd}
+              </pre>
+            </div>
+          </>
+        )}
         <div className="flex justify-end">
           <button
             type="button"

@@ -35,6 +35,8 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { useTestResult } from "@/lib/testResult";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 
 // NetBox is a single live-API source (test-connection → preview → commit),
 // so there's no tab bar — just a full-page three-phase flow. Clones the
@@ -141,7 +143,6 @@ interface NetBoxState {
   spaceStrategy: NetBoxSpaceStrategy;
   targetSpaceId: string;
   filters: NetBoxPreviewFilters;
-  testInfo: NetBoxTestOut | null;
   preview: NetBoxImportPreview | null;
   decisions: Record<string, NetBoxImportConflictDecision>;
   result: NetBoxImportCommitResult | null;
@@ -157,7 +158,6 @@ function emptyState(): NetBoxState {
     spaceStrategy: "per_vrf",
     targetSpaceId: "",
     filters: {},
-    testInfo: null,
     preview: null,
     decisions: {},
     result: null,
@@ -171,13 +171,35 @@ function extractError(err: unknown): string {
 }
 
 export function NetBoxImportPage() {
-  const [state, setState] = useState<NetBoxState>(emptyState());
+  const [fields, setState] = useState<NetBoxState>(emptyState());
+  // #6913 — the preview lasts only while everything it was pulled with stays
+  // as it was. It is not part of `fields`; `state` puts the two together.
+  const settings = {
+    baseUrl: fields.baseUrl,
+    token: fields.token,
+    verifyTls: fields.verifyTls,
+    spaceStrategy: fields.spaceStrategy,
+    targetSpaceId:
+      fields.spaceStrategy === "single" ? fields.targetSpaceId : "",
+    filters: cleanFilters(fields.filters),
+  };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    NetBoxImportPreview
+  >(settings);
+  const state: NetBoxState = { ...fields, preview: preview?.value ?? null };
   const [confirmOpen, setConfirmOpen] = useState(false);
 
   const spacesQ = useQuery({
     queryKey: ["ipam-spaces"],
     queryFn: () => ipamApi.listSpaces(),
   });
+
+  // The last test's answer, shown only while the form holds what was tested.
+  const [test, setTest, startTest] = useTestResult<{
+    info?: NetBoxTestOut;
+    error?: string;
+  }>([state.baseUrl, state.token, state.verifyTls]);
 
   const testMut = useMutation({
     mutationFn: () => {
@@ -190,36 +212,40 @@ export function NetBoxImportPage() {
         verify_tls: state.verifyTls,
       });
     },
-    onSuccess: (info) => {
-      setState((s) => ({ ...s, testInfo: info, error: null }));
+    onMutate: () => {
+      startTest();
+      setState((s) => ({ ...s, error: null }));
     },
-    onError: (err: unknown) => {
-      setState((s) => ({ ...s, testInfo: null, error: extractError(err) }));
-    },
+    onSuccess: (info) => setTest({ info }),
+    onError: (err: unknown) => setTest({ error: extractError(err) }),
   });
 
   const previewMut = useMutation({
-    mutationFn: () => {
-      if (!state.baseUrl || !state.token) {
+    mutationFn: ({
+      settings: sent,
+    }: PreviewRequest<typeof settings, NetBoxImportPreview>) => {
+      if (!sent.baseUrl || !sent.token) {
         throw new Error("Provide a NetBox base URL and API token first");
       }
-      if (state.spaceStrategy === "single" && !state.targetSpaceId) {
+      if (sent.spaceStrategy === "single" && !sent.targetSpaceId) {
         throw new Error(
           "Pick a target IP space when collapsing into a single space",
         );
       }
-      const filters = cleanFilters(state.filters);
       return netboxImportApi.preview({
-        base_url: state.baseUrl,
-        token: state.token,
-        verify_tls: state.verifyTls,
-        space_strategy: state.spaceStrategy,
-        target_space_id:
-          state.spaceStrategy === "single" ? state.targetSpaceId : null,
-        filters,
+        base_url: sent.baseUrl,
+        token: sent.token,
+        verify_tls: sent.verifyTls,
+        space_strategy: sent.spaceStrategy,
+        target_space_id: sent.targetSpaceId || null,
+        filters: sent.filters,
       });
     },
-    onSuccess: (preview) => {
+    onSuccess: (preview, req) => {
+      if (!req.accept(preview)) {
+        setState((s) => ({ ...s, phase: "select" }));
+        return;
+      }
       // Seed conflict decisions from whatever the server suggested
       // (defaults to "skip"). Operator edits per-row before commit.
       const decisions: Record<string, NetBoxImportConflictDecision> = {};
@@ -228,26 +254,25 @@ export function NetBoxImportPage() {
       }
       setState((s) => ({
         ...s,
-        preview,
         decisions,
         phase: "ready",
         error: null,
       }));
     },
-    onError: (err: unknown) => {
-      setState((s) => ({ ...s, phase: "select", error: extractError(err) }));
+    onError: (err: unknown, req) => {
+      const error = req.current() ? extractError(err) : null;
+      setState((s) => ({ ...s, phase: "select", error }));
     },
   });
 
   const commitMut = useMutation({
     mutationFn: () => {
-      if (!state.preview) throw new Error("Preview the NetBox install first");
+      if (!preview) throw new Error("Preview the NetBox install first");
       return netboxImportApi.commit({
-        plan: state.preview,
+        plan: preview.value,
         conflict_actions: state.decisions,
-        space_strategy: state.spaceStrategy,
-        target_space_id:
-          state.spaceStrategy === "single" ? state.targetSpaceId : null,
+        space_strategy: preview.settings.spaceStrategy,
+        target_space_id: preview.settings.targetSpaceId || null,
       });
     },
     onSuccess: (result) => {
@@ -286,7 +311,7 @@ export function NetBoxImportPage() {
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="mb-4 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
           <div className="mb-1 font-medium text-foreground">
             NetBox — live API pull
@@ -298,13 +323,13 @@ export function NetBoxImportPage() {
         </div>
 
         <div className="space-y-4">
-          {state.error && (
+          {(state.error ?? test?.error) && (
             <div
               role="alert"
               className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
               <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-              <div className="break-all">{state.error}</div>
+              <div className="break-all">{state.error ?? test?.error}</div>
             </div>
           )}
 
@@ -312,19 +337,27 @@ export function NetBoxImportPage() {
             <CommitResultPanel result={state.result} onReset={reset} />
           ) : (
             <>
-              <ConnectForm
-                state={state}
-                setState={setState}
-                spaces={spacesQ.data ?? []}
-                spacesLoading={spacesQ.isLoading}
-                onTest={() => testMut.mutate()}
-                testing={testMut.isPending}
-                onPreview={() => {
-                  setState((s) => ({ ...s, phase: "previewing", error: null }));
-                  previewMut.mutate();
-                }}
-                previewing={previewMut.isPending}
-              />
+              <fieldset disabled={commitMut.isPending} className="min-w-0">
+                <ConnectForm
+                  state={state}
+                  setState={setState}
+                  spaces={spacesQ.data ?? []}
+                  spacesLoading={spacesQ.isLoading}
+                  testInfo={test?.info}
+                  onTest={() => testMut.mutate()}
+                  testing={testMut.isPending}
+                  onPreview={() => {
+                    if (test?.error) setTest(null); // a failed test's message goes too
+                    setState((s) => ({
+                      ...s,
+                      phase: "previewing",
+                      error: null,
+                    }));
+                    previewMut.mutate(beginPreview());
+                  }}
+                  previewing={previewMut.isPending}
+                />
+              </fieldset>
 
               {state.preview && state.phase !== "previewing" && (
                 <PreviewPanel
@@ -349,9 +382,10 @@ export function NetBoxImportPage() {
         message={
           <span>
             This writes up to <strong>{totalCreatable(state.preview)}</strong>{" "}
-            new entities into native IPAM rows. Rows that already exist follow
-            your per-row skip / overwrite decisions. This cannot be undone in
-            one click.
+            new entities into native IPAM rows and overwrites{" "}
+            <strong>{overwriteCount(state.preview, state.decisions)}</strong>{" "}
+            that already exist. The other existing rows are skipped. This cannot
+            be undone in one click.
           </span>
         }
         confirmLabel="Commit import"
@@ -396,6 +430,16 @@ function totalCreatable(preview: NetBoxImportPreview | null): number {
   );
 }
 
+/** How many of the rows that exist already are set to Overwrite. */
+function overwriteCount(
+  preview: NetBoxImportPreview | null,
+  decisions: Record<string, NetBoxImportConflictDecision>,
+): number {
+  return (preview?.conflicts ?? []).filter(
+    (c) => decisions[c.key]?.action === "overwrite",
+  ).length;
+}
+
 // ── Connect form ─────────────────────────────────────────────────────
 
 function ConnectForm({
@@ -403,6 +447,7 @@ function ConnectForm({
   setState,
   spaces,
   spacesLoading,
+  testInfo,
   onTest,
   testing,
   onPreview,
@@ -412,6 +457,7 @@ function ConnectForm({
   setState: React.Dispatch<React.SetStateAction<NetBoxState>>;
   spaces: IPSpace[];
   spacesLoading: boolean;
+  testInfo?: NetBoxTestOut;
   onTest: () => void;
   testing: boolean;
   onPreview: () => void;
@@ -461,7 +507,6 @@ function ConnectForm({
                 setState((s) => ({
                   ...s,
                   baseUrl: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="https://netbox.internal:8080"
@@ -488,7 +533,6 @@ function ConnectForm({
                 setState((s) => ({
                   ...s,
                   token: e.target.value,
-                  testInfo: null,
                 }))
               }
               placeholder="netbox api token"
@@ -503,7 +547,6 @@ function ConnectForm({
                 setState((s) => ({
                   ...s,
                   verifyTls: e.target.checked,
-                  testInfo: null,
                 }))
               }
               className="h-4 w-4 rounded border focus:ring-2 focus:ring-ring"
@@ -520,16 +563,14 @@ function ConnectForm({
             >
               {testing ? "Testing…" : "Test connection"}
             </HeaderButton>
-            {state.testInfo?.ok && (
+            {testInfo?.ok && (
               <span
                 role="status"
                 className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
               >
                 <CheckCircle2 className="h-3 w-3" />
-                NetBox {state.testInfo.netbox_version || ""}
-                {state.testInfo.api_version
-                  ? ` · API ${state.testInfo.api_version}`
-                  : ""}
+                NetBox {testInfo.netbox_version || ""}
+                {testInfo.api_version ? ` · API ${testInfo.api_version}` : ""}
               </span>
             )}
           </div>
@@ -561,7 +602,6 @@ function ConnectForm({
                     setState((s) => ({
                       ...s,
                       spaceStrategy: "per_vrf",
-                      preview: null,
                     }))
                   }
                   className="mt-0.5 h-4 w-4"
@@ -585,7 +625,6 @@ function ConnectForm({
                     setState((s) => ({
                       ...s,
                       spaceStrategy: "single",
-                      preview: null,
                     }))
                   }
                   className="mt-0.5 h-4 w-4"
@@ -617,7 +656,6 @@ function ConnectForm({
                   setState((s) => ({
                     ...s,
                     targetSpaceId: e.target.value,
-                    preview: null,
                   }))
                 }
                 disabled={spacesLoading}
@@ -795,6 +833,7 @@ function PreviewPanel({
   }, [preview.conflicts]);
 
   const totalRows = totalCreatable(preview);
+  const overwrites = overwriteCount(preview, decisions);
 
   return (
     <div className="space-y-4">
@@ -805,7 +844,7 @@ function PreviewPanel({
           </div>
           <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <span>
-              <strong>{totalRows}</strong> entit
+              <strong>{totalRows}</strong> new entit
               {totalRows === 1 ? "y" : "ies"}
             </span>
             <span>·</span>
@@ -919,6 +958,13 @@ function PreviewPanel({
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-2">
+        {totalRows === 0 && overwrites === 0 && (
+          <span className="text-xs text-muted-foreground">
+            {preview.conflicts.length > 0
+              ? "Nothing new to import. Choose Overwrite on a row above to update it from the source."
+              : "Nothing to import."}
+          </span>
+        )}
         <HeaderButton icon={RotateCcw} onClick={onReset} disabled={committing}>
           Start over
         </HeaderButton>
@@ -927,7 +973,7 @@ function PreviewPanel({
           icon={committing ? Loader2 : Database}
           iconClassName={committing ? "animate-spin" : undefined}
           onClick={onCommit}
-          disabled={committing || totalRows === 0}
+          disabled={committing || (totalRows === 0 && overwrites === 0)}
         >
           {committing ? "Committing…" : "Commit import"}
         </HeaderButton>

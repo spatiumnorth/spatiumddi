@@ -43,9 +43,13 @@ async def test_digitalocean_split_and_round_trip(
     assert '"' not in payload["data"]
     flags, tag, data = stored.split(" ", 2)
     assert (payload["flags"], payload["tag"]) == (int(flags), tag)
-    assert payload["data"] == data.strip('"')
+    # A bare domain goes out with the root dot DigitalOcean wants (#7089).
+    plain = data.strip('"')
+    assert payload["data"] == (plain if ";" in plain else plain + ".")
 
+    # DigitalOcean gives the domain back without the dot.
     row = {"id": 1, "name": "@", "type": "CAA", "ttl": 300, **payload}
+    row["data"] = row["data"].removesuffix(".")
     fake = do._FakeClient({"get": [do._FakeResponse(200, do._records([row]))]})
     driver = do._patch_client(monkeypatch, fake)
     pulled = await driver._list_zone_records(do._Server(), do._CREDS, "example.com.")
@@ -109,11 +113,16 @@ async def test_linode_delete_matches_by_tag_and_target(monkeypatch: pytest.Monke
         {"id": 1, "name": "", "type": "CAA", "tag": "issuewild", "target": "ca.org"},
         {"id": 2, "name": "", "type": "CAA", "tag": "issue", "target": "ca.org"},
     ]
-    fake = ln._FakeClient({"get": [ln._FakeResponse(200, ln._env(rows))]})
+    domain = ln._env([{"id": 42, "domain": "example.com"}])
+    fake = ln._FakeClient(
+        {
+            "get": [ln._FakeResponse(200, domain), ln._FakeResponse(200, ln._env(rows))],
+            "delete": [ln._FakeResponse(200, {})],
+        }
+    )
     driver = ln._patch_client(monkeypatch, fake)
-    async with driver._client("t") as client:
-        rid = await driver._find_record_id(client, 42, "", "CAA", target='0 issue "ca.org"')
-    assert rid == 2
+    await driver._apply_record(ln._Server(), ln._CREDS, _change('0 issue "ca.org"', "delete"))
+    assert [c["path"] for c in fake.calls if c["method"] == "delete"] == ["/domains/42/records/2"]
 
 
 # ── Vultr / Hetzner: one zone-file value field ──────────────────────────
@@ -184,11 +193,16 @@ async def test_digitalocean_quoted_data_keys_the_same(monkeypatch: pytest.Monkey
 
 async def test_linode_finds_a_pre_2959_row(monkeypatch: pytest.MonkeyPatch) -> None:
     rows = [{"id": 5, "name": "", "type": "CAA", "tag": None, "target": "0 issue ca.org"}]
-    fake = ln._FakeClient({"get": [ln._FakeResponse(200, ln._env(rows))]})
+    domain = ln._env([{"id": 42, "domain": "example.com"}])
+    fake = ln._FakeClient(
+        {
+            "get": [ln._FakeResponse(200, domain), ln._FakeResponse(200, ln._env(rows))],
+            "delete": [ln._FakeResponse(200, {})],
+        }
+    )
     driver = ln._patch_client(monkeypatch, fake)
-    async with driver._client("t") as client:
-        rid = await driver._find_record_id(client, 42, "", "CAA", target='0 issue "ca.org"')
-    assert rid == 5
+    await driver._apply_record(ln._Server(), ln._CREDS, _change('0 issue "ca.org"', "delete"))
+    assert [c["path"] for c in fake.calls if c["method"] == "delete"] == ["/domains/42/records/5"]
     assert caa_key(LinodeDNSDriver._read_value(rows[0])) == caa_key('0 issue "ca.org"')
 
 
@@ -200,15 +214,15 @@ async def test_vultr_finds_a_pre_2959_row(monkeypatch: pytest.MonkeyPatch, held:
             "get": [
                 vu._FakeResponse(200, vu._records_env([row])),
                 vu._FakeResponse(200, vu._records_env([row])),
-            ]
+            ],
+            "delete": [vu._FakeResponse(204, {})],
         }
     )
     driver = vu._patch_client(monkeypatch, fake)
     pulled = await driver._list_zone_records(vu._Server(), vu._CREDS, "example.com.")
     assert caa_key(pulled[0].value) == caa_key('0 issue "ca.org"')
-    async with driver._client("t") as client:
-        rid = await driver._find_record_id(client, "example.com", "", "CAA", '0 issue "ca.org"')
-    assert rid == "r9"
+    await driver._apply_record(vu._Server(), vu._CREDS, _change('0 issue "ca.org"', "delete"))
+    assert fake.calls[-1]["path"] == "/domains/example.com/records/r9"
 
 
 async def test_hetzner_per_value_delete_removes_the_held_spelling(

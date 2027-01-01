@@ -91,7 +91,9 @@ async def _records(db: AsyncSession, pool_id: uuid.UUID) -> list[DNSRecord]:
 
 
 async def _ops(db: AsyncSession, server_id: uuid.UUID) -> list[DNSRecordOp]:
-    res = await db.execute(select(DNSRecordOp).where(DNSRecordOp.server_id == server_id))
+    res = await db.execute(
+        select(DNSRecordOp).where(DNSRecordOp.server_id == server_id).order_by(DNSRecordOp.seq)
+    )
     return list(res.scalars().all())
 
 

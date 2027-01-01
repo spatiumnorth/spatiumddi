@@ -63,6 +63,7 @@ from app.services.dns.record_ops import (
     resolve_primary_server,
 )
 from app.services.dns.serial import bump_zone_serial
+from app.services.dns.signed_zone_ttl import capped_ttl
 
 logger = structlog.get_logger(__name__)
 
@@ -457,7 +458,11 @@ async def restore_ttl_preflight(
         if original is None:
             continue
         if getattr(zone, field_name) != int(original):
-            setattr(zone, field_name, int(original))
+            restored_value = int(original)
+            if field_name == "ttl":
+                # #6541 — the zone may have been signed since the pre-flight.
+                restored_value = await capped_ttl(db, zone, restored_value) or restored_value
+            setattr(zone, field_name, restored_value)
             zone_changed = True
 
     # ``ttl`` here is deliberately allowed to be None — that is the stored form
@@ -474,7 +479,7 @@ async def restore_ttl_preflight(
         r for r in records if str(r.id) in original_ttls and r.ttl != original_ttls[str(r.id)]
     ]
     for record in restored:
-        record.ttl = original_ttls[str(record.id)]
+        record.ttl = await capped_ttl(db, zone, original_ttls[str(record.id)])
 
     if restored or zone_changed:
         target_serial = bump_zone_serial(zone)

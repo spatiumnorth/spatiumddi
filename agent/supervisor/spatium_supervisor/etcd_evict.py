@@ -23,6 +23,13 @@ A member that appears for an evicted name after it was confirmed is removed
 too. That happens when the node's own re-join was already in flight when
 Replace landed. The name stays on the runner's list for ``WATCH_S`` after its
 confirmation. The list lives in memory, so a supervisor restart forgets it.
+
+Such a member brings its k8s Node back as well, and k3s does not delete a Node
+when its member is removed (#6703). It stayed, NotReady, and everything that
+goes by the list of nodes went on counting the box. ``no_member`` names the
+nodes on the list that etcd has just said it has no member for, and the
+heartbeat deletes their Node, if there is one.
+
 The window is short on purpose. Members are matched by hostname, and a
 replacement box installed under the same hostname must never be taken for a
 late arrival. Such a replacement needs an install, a pairing, an approval and
@@ -80,6 +87,10 @@ RUNNER_SILENT_S = 90.0
 # (dev-fccd273, 2026-09-29: the row settled only when the api came back).
 ANSWER_WAIT_S = 8.0
 
+# A late member that was removed keeps its name on the list at least this long:
+# its Node registers up to half a minute after the member (19 to 27 s, live).
+LATE_NODE_S = 60
+
 DONE_STATES = ("absent", "removed")
 
 
@@ -128,6 +139,8 @@ class EtcdEvictions:
         self.sleep, self.answer_wait_s = sleep, answer_wait_s
         self.pending: dict[str, float] = {}      # name -> when it was first asked
         self.watch: dict[str, float] = {}        # confirmed name -> watch until
+        # watched names that etcd has no member for, said in answer to this tick
+        self.no_member: set[str] = set()
         self.wanted: set[str] = set()            # names the backend asked to join
         self.addresses: dict[str, list[str]] = {}
         self.request_id = ""
@@ -174,6 +187,7 @@ class EtcdEvictions:
         arrival, so its watch ends. Returns the names etcd has now confirmed
         gone, and a reason for each one still waiting."""
         now = self.clock()
+        self.no_member = set()
         self.wanted = {str(n) for n in wanted if str(n)}
         for name in sorted(self.wanted & set(self.watch)):
             self.watch.pop(name)
@@ -212,6 +226,12 @@ class EtcdEvictions:
             self._write_request(active)
             fresh = self._await_answer()
             if fresh is not None:
+                # Never by an older answer: a node that was promoted since then can have
+                # a new member and a new Node. The ones confirmed now lost their Node
+                # just before, or a few ticks ago; they are looked at in the next one.
+                self.no_member = {
+                    n for n in self.watch if fresh.get(n, ("", ""))[0] in DONE_STATES
+                }
                 more, fresher = self._apply(fresh, self.request_id)
                 confirmed += more
                 reasons = {n: r for n, r in {**reasons, **fresher}.items() if n in self.pending}
@@ -259,6 +279,7 @@ class EtcdEvictions:
             for name in sorted(watched_before & set(self.watch)):
                 state, detail = results.get(name, ("", ""))
                 if state == "removed":
+                    self.watch[name] = max(self.watch[name], now + LATE_NODE_S)
                     log.warning("supervisor.etcd_evict.late_member_removed", node=name,
                                 detail=detail, watch_left_s=int(self.watch[name] - now))
         return confirmed, reasons
