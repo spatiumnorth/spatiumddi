@@ -12,7 +12,9 @@ it) is a documented future enhancement; v6 candidates are skipped.
 
 The engine never raises on a resolver error — a SERVFAIL / timeout is
 recorded as ``check_error`` on the row so a flaky list can't wedge the
-sweep or flip a listing off. Only a definitive NXDOMAIN means "not listed".
+sweep or flip a listing off. So is an answer in 127.255.255.0/24, which a
+list gives when it refuses the question (#7015). Only a definitive NXDOMAIN
+means "not listed".
 """
 
 from __future__ import annotations
@@ -59,6 +61,18 @@ _SOURCE_PRIORITY = {
     SOURCE_INTERNET_FACING: 1,
     SOURCE_IPAM: 0,
 }
+
+
+# Spamhaus answers a question it refuses (public resolver, over the limit,
+# mistyped zone) from this range. None of those says anything about the address.
+_REFUSAL_RANGE = ipaddress.ip_network("127.255.255.0/24")
+
+
+def _is_refusal(code: str) -> bool:
+    try:
+        return ipaddress.ip_address(code) in _REFUSAL_RANGE
+    except ValueError:
+        return False
 
 
 def is_ipv4(ip: str) -> bool:
@@ -231,6 +245,9 @@ async def check_one(
     try:
         answer = await rt.resolve(qname, "A", raise_on_no_answer=False)
         codes = [str(rr) for rr in answer] if answer.rrset is not None else []
+        if codes and all(_is_refusal(c) for c in codes):
+            return CheckResult(error=f"the list refused the query: {', '.join(codes)}")
+        codes = [c for c in codes if not _is_refusal(c)]
         if codes:
             result.listed = True
             result.return_codes = codes
@@ -300,6 +317,10 @@ async def _apply_result(
     # listing off on a transient failure — that would spuriously auto-resolve
     # the alert). Only a clean answer moves the latch.
     if res.error is not None:
+        # A listing stored from a refusal by an earlier release never was one.
+        if row.listed and row.return_codes and all(map(_is_refusal, row.return_codes)):
+            row.listed = False
+            row.resolved_at = now
         return
 
     row.return_codes = res.return_codes

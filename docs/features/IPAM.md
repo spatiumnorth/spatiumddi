@@ -1056,7 +1056,8 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
 
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
-(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped.
+(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped: no sweep time
+is recorded for them, and the reconciliation report says they are not swept.
 
 #### Pacing: the neighbour table (#6123)
 
@@ -1827,7 +1828,8 @@ candidate × enabled list it issues a reversed-octet lookup
 (`4.3.2.1.zen.spamhaus.org`, A + TXT) via dnspython's async resolver,
 jitter-throttled to stay list-friendly, `autoretry_for` transient
 DB/socket errors. NXDOMAIN = not listed; an A answer = listed (TXT
-fetched for the delist reason). A resolver error is recorded as
+fetched for the delist reason), except one in 127.255.255.0/24, which is the
+list refusing the question and counts as an error. A resolver error is recorded as
 `check_error` and never flips a listing off (so a transient failure
 can't spuriously auto-resolve an alert). Per-`(ip, list)` latch state
 persists to `dnsbl_listing` (`listed`, `return_codes`, `txt_reason`,

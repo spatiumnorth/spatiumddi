@@ -135,6 +135,7 @@ async def sync_calendar(
     horizon_days: int = DEFAULT_HORIZON_DAYS,
     force: bool = False,
     now: datetime | None = None,
+    fetch_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Refresh one calendar's cached event spans. See module docstring for the
     transient/permanent error contract.
@@ -144,6 +145,9 @@ async def sync_calendar(
     beat-driven sweep) a successful-but-empty fetch against a non-empty cache is
     treated as suspect — the mass-delete is skipped and last-known-good is kept
     (see the zero-result guard below).
+
+    ``fetch_deadline`` caps the whole fetch, for a caller someone is waiting
+    on (#6946); passing it counts as a transient failure.
 
     Returns a summary dict (``status`` / ``added`` / ``removed`` / ``total``).
     """
@@ -187,8 +191,9 @@ async def sync_calendar(
     shown_url = url_display(calendar.url)
     try:
         with secret_url_in_flight(calendar.url):
-            parsed = await _load_events_for_calendar(
-                calendar, horizon_days=horizon_days, today=today
+            parsed = await asyncio.wait_for(
+                _load_events_for_calendar(calendar, horizon_days=horizon_days, today=today),
+                fetch_deadline,
             )
     except _TRANSIENT as exc:
         # Never surface the raw fetch exception — an httpx error echoes the

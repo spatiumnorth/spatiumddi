@@ -568,8 +568,11 @@ function CloudSetupGuide({ driver }: { driver: CloudDNSDriver }) {
               <code className="font-mono">
                 route53:ChangeResourceRecordSets
               </code>{" "}
-              on the hosted zone for writes. Then generate an access key and
-              paste the key ID + secret above.
+              for record writes, and{" "}
+              <code className="font-mono">route53:CreateHostedZone</code> +{" "}
+              <code className="font-mono">route53:DeleteHostedZone</code> to add
+              zones and delete them for good (a key without these two cannot).
+              Then generate an access key and paste the key ID + secret above.
             </p>
           </div>
         )}
@@ -631,11 +634,11 @@ function CloudSetupGuide({ driver }: { driver: CloudDNSDriver }) {
               , give it a name and{" "}
               <span className="font-medium text-foreground">Write</span> scope
               (the DNS API rides the same personal access token), then paste it
-              above. The domains you manage must already be added under{" "}
+              above. Domains already under{" "}
               <span className="font-medium text-foreground">
                 Networking → Domains
-              </span>
-              .
+              </span>{" "}
+              can be imported; Add Zone adds a new one there for you.
             </p>
           </div>
         )}
