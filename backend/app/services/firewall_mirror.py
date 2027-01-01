@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import permitted_resource_ids
@@ -40,15 +41,17 @@ from app.models.ipam import IPAddress, IPBlock, NATMapping, Subnet
 from app.models.panos import FIREWALL_OBJECT_KINDS, FirewallObject
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
-from app.services.integration_claim import release_vanished
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP_FKS,
     ResizePlan,
     SpaceRelease,
+    addresses_in_space,
     drop_wrapper_block,
     follow_resized_networks,
     gateway_changed,
     owned_addresses_in_space,
+    owned_by_other_integration,
     retire_vanished_subnet,
 )
 from app.services.ipam.mirror_rows import (
@@ -62,6 +65,7 @@ from app.services.ipam.utilization import recount_subnets_and_blocks
 from app.services.lock_order import claim_mirror_subnets
 
 _BIGINT_MAX = 2**63 - 1
+_CHUNK = 5000  # asyncpg's bind-parameter limit is 32767
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,11 @@ class MirrorAddress:
 
     def __post_init__(self) -> None:
         normalize_desired_hostname(self)
+        # A device names itself, and its name is kept here as it wrote it. PostgreSQL
+        # stores no zero byte and no half of an emoji, and one of them ended the
+        # sync of the whole firewall (#6998).
+        text = self.description.replace("\x00", "")
+        self.description = text.encode(errors="ignore").decode()
 
 
 @dataclass
@@ -165,9 +174,117 @@ class MirrorSummary:
     addresses_deleted: int = 0
     skipped_no_subnet: int = 0
     warnings: list[str] = field(default_factory=list)
+    # #6998: entries the database refused, each with its reason.
+    left_out: list[str] = field(default_factory=list)
     # #2577 — what this sync released outside the target's IP space
     # (``integration_ownership.release_outside_space``).
     released: SpaceRelease = field(default_factory=SpaceRelease)
+
+    def left_out_text(self) -> str | None:
+        """For ``last_sync_error`` after a sync that went through. The target's
+        page shows no warnings, and nobody would look for what is missing. It
+        cuts the text to one line, so what was left out comes first."""
+        if not self.left_out:
+            return None
+        named = "; ".join(self.left_out[:_LEFT_OUT_NAMED])
+        more = len(self.left_out) - _LEFT_OUT_NAMED
+        if more > 0:
+            named += f"; and {more} more"
+        them = "it" if len(self.left_out) == 1 else "them"
+        return (
+            f"Left out: {named}. The database cannot store {them}. Correct {them} on the "
+            "firewall; the rest of this sync went through."
+        )
+
+
+# ── Writing what a firewall tells ────────────────────────────────────
+
+_LEFT_OUT_NAMED = 10
+
+
+@dataclass
+class _Write:
+    """One mirrored row to make, or (``row``) to change."""
+
+    name: str
+    row: Any
+    values: dict[str, Any]
+
+
+# The driver reads these as ``ipaddress`` objects, and a host without its ``/32``:
+# a bare ``!=`` with what a firewall says is always true, so that every sync
+# wrote every object with an address again (as #3596 for a gateway).
+_INET_COLUMNS = frozenset({"resolved_cidr", "internal_ip", "external_ip"})
+
+
+def _comparable(column: str, value: Any) -> Any:
+    if value and column in _INET_COLUMNS:
+        try:
+            return ipaddress.ip_interface(str(value))
+        except ValueError:
+            return value  # a firewall's word that is no address: the database refuses it
+    return value or None
+
+
+def _changes(row: Any, values: dict[str, Any]) -> dict[str, Any]:
+    return {
+        column: value
+        for column, value in values.items()
+        if _comparable(column, getattr(row, column)) != _comparable(column, value)
+    }
+
+
+def _refused_value(exc: DBAPIError) -> bool:
+    """Did the database refuse what the row holds: a value its column does not
+    take (SQLSTATE class 22) or one past a limit (54)? A constraint is not that:
+    another sync wrote the same row first, or the firewall was deleted."""
+    return str(getattr(exc.orig, "sqlstate", None) or "").startswith(("22", "54"))
+
+
+def _left_out(what: str, name: str, exc: DBAPIError) -> str:
+    """``name`` and the reason, without what cannot be stored in them either."""
+    reason = str(exc.orig).split("\n", 1)[0].split(">: ", 1)[-1]
+    shown = "".join(c if c.isprintable() else "?" for c in name)
+    if len(shown) > 80:
+        shown = shown[:79] + "…"
+    return f'{what} "{shown}" ({reason[:200]})'
+
+
+async def _write_rows(
+    db: AsyncSession, model: type[Any], writes: list[_Write], what: str, summary: MirrorSummary
+) -> tuple[int, int]:
+    """Store ``writes`` and return how many rows were made and changed (#6998).
+
+    One value the database refuses must not end the sync of the whole firewall.
+    So the rows go in under a savepoint, and when one is refused, by halves,
+    until it stands alone and is left out. A row that was to be changed stays as
+    it was. It is tried again at every sync. Any other fault of the database is
+    raised as it is.
+    """
+    made = changed = 0
+    parts = [writes] if writes else []
+    while parts:
+        part = parts.pop()
+        try:
+            async with db.begin_nested():
+                for w in part:
+                    if w.row is None:
+                        db.add(model(**w.values))
+                    else:
+                        for column, value in w.values.items():
+                            setattr(w.row, column, value)
+        except DBAPIError as exc:
+            if not _refused_value(exc):
+                raise
+            if len(part) == 1:
+                summary.left_out.append(_left_out(what, part[0].name, exc))
+            else:
+                half = len(part) // 2
+                parts += [part[half:], part[:half]]
+            continue
+        made += sum(w.row is None for w in part)
+        changed += sum(w.row is not None for w in part)
+    return made, changed
 
 
 # ── Parse helpers ────────────────────────────────────────────────────
@@ -284,44 +401,30 @@ async def apply_objects(
     ip_by_host, subnet_by_cidr = (
         await _load_ipam_resolve_maps(db, space_id) if desired_map else ({}, {})
     )
+    writes: list[_Write] = []
     for name, d in desired_map.items():
         kind = d.kind if d.kind in FIREWALL_OBJECT_KINDS else "host"
         resolved = resolved_cidr_for(kind, d.value)
         ip_id, subnet_id = _resolve_object_links(resolved, ip_by_host, subnet_by_cidr)
         row = existing.get(name)
+        values = {
+            "kind": kind,
+            "value": d.value,
+            "description": d.description,
+            "tags": list(d.tags),
+            "resolved_cidr": resolved,
+            "ip_address_id": ip_id,
+            "subnet_id": subnet_id,
+        }
         if row is None:
-            db.add(
-                FirewallObject(
-                    name=name,
-                    kind=kind,
-                    value=d.value,
-                    description=d.description,
-                    tags=list(d.tags),
-                    resolved_cidr=resolved,
-                    ip_address_id=ip_id,
-                    subnet_id=subnet_id,
-                    **{owner.fk_attr: target_id},
-                )
-            )
-            summary.objects_created += 1
+            values |= {"name": name, owner.fk_attr: target_id}
         else:
-            changed = False
-            if row.kind != kind:
-                row.kind, changed = kind, True
-            if (row.value or "") != d.value:
-                row.value, changed = d.value, True
-            if (row.description or "") != d.description:
-                row.description, changed = d.description, True
-            if list(row.tags or []) != list(d.tags):
-                row.tags, changed = list(d.tags), True
-            if (row.resolved_cidr or None) != resolved:
-                row.resolved_cidr, changed = resolved, True
-            if row.ip_address_id != ip_id:
-                row.ip_address_id, changed = ip_id, True
-            if row.subnet_id != subnet_id:
-                row.subnet_id, changed = subnet_id, True
-            if changed:
-                summary.objects_updated += 1
+            values = _changes(row, values)
+        if values:
+            writes.append(_Write(name, row, values))
+    made, changed = await _write_rows(db, FirewallObject, writes, "address object", summary)
+    summary.objects_created += made
+    summary.objects_updated += changed
 
 
 # ── NAT mirror ───────────────────────────────────────────────────────
@@ -350,44 +453,37 @@ async def apply_nat(
             await db.delete(row)
             summary.nat_deleted += 1
 
+    writes: list[_Write] = []
     for name, d in desired_map.items():
+        row = existing.get(name)
         # A rule whose endpoints resolve to no bare IPs (named objects / 'any')
         # is a content-free mapping — don't mirror it; drop a stale row if a
         # prior sync created one while the rule still had a literal IP.
         if d.internal_ip is None and d.external_ip is None:
-            row = existing.get(name)
             if row is not None:
                 await db.delete(row)
                 summary.nat_deleted += 1
             continue
-        description = d.description or f"NAT rule on {target_name}"
-        row = existing.get(name)
+        values: dict[str, Any] = {
+            "kind": d.kind,
+            "internal_ip": d.internal_ip,
+            "external_ip": d.external_ip,
+            "description": d.description or f"NAT rule on {target_name}",
+        }
         if row is None:
-            db.add(
-                NATMapping(
-                    name=name,
-                    kind=d.kind,
-                    internal_ip=d.internal_ip,
-                    external_ip=d.external_ip,
-                    protocol="any",
-                    device_label=target_name,
-                    description=description,
-                    **{owner.fk_attr: target_id},
-                )
-            )
-            summary.nat_created += 1
+            values |= {
+                "name": name,
+                "protocol": "any",
+                "device_label": target_name[:128],  # its column's length
+                owner.fk_attr: target_id,
+            }
         else:
-            changed = False
-            if row.kind != d.kind:
-                row.kind, changed = d.kind, True
-            if (str(row.internal_ip) if row.internal_ip else None) != d.internal_ip:
-                row.internal_ip, changed = d.internal_ip, True
-            if (str(row.external_ip) if row.external_ip else None) != d.external_ip:
-                row.external_ip, changed = d.external_ip, True
-            if (row.description or "") != description:
-                row.description, changed = description, True
-            if changed:
-                summary.nat_updated += 1
+            values = _changes(row, values)
+        if values:
+            writes.append(_Write(name, row, values))
+    made, changed = await _write_rows(db, NATMapping, writes, "NAT rule", summary)
+    summary.nat_created += made
+    summary.nat_updated += changed
 
 
 # ── Interface / VLAN → subnet mirror (opt-in) ────────────────────────
@@ -590,6 +686,51 @@ async def apply_subnets(
             summary.blocks_deleted += 1
 
 
+async def _leased_but_free(
+    db: AsyncSession,
+    owner: FirewallOwner,
+    target_id: Any,
+    subnets: list[Subnet],
+    rows: list[IPAddress],
+) -> tuple[list[IPAddress], set[uuid.UUID]]:
+    """The ``rows``, all at an address the firewall reports, that read
+    ``available`` and are the mirror's to take (#7040): its own ones, and
+    nobody's in the subnet its own row would go into. And the ids of those
+    among them that somebody else has locked, which this sync leaves alone."""
+
+    def ours_to_take(row: IPAddress) -> bool:
+        if row.status != "available":
+            return False
+        holder = getattr(row, owner.fk_attr)
+        if holder is not None:
+            return bool(holder == target_id)
+        subnet = _find_subnet_for_ip(subnets, str(row.address))
+        return (
+            subnet is not None
+            and subnet.id == row.subnet_id
+            and not owned_by_other_integration(row, owner.fk_attr)
+        )
+
+    # Somebody may be allocating the address this moment. So the rows are locked,
+    # and what counts is what they are then. A row that is locked already is not
+    # waited for. A request locks the row first and takes the audit chain's lock
+    # at its commit, and a sync that mirrors the interfaces has that lock since
+    # it recounted the subnets, so each would wait for the other. The row stays
+    # with the request, and the next sync looks at it again.
+    ids = sorted(row.id for row in rows if ours_to_take(row))
+    locked: list[IPAddress] = []
+    for at in range(0, len(ids), _CHUNK):
+        locked += await db.scalars(
+            select(IPAddress)
+            .where(IPAddress.id.in_(ids[at : at + _CHUNK]))
+            .order_by(IPAddress.id)
+            .with_for_update(key_share=True, skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+    busy = set(ids) - {row.id for row in locked}
+    return [row for row in locked if ours_to_take(row)], busy
+
+
 async def apply_addresses(
     db: AsyncSession,
     owner: FirewallOwner,
@@ -599,7 +740,9 @@ async def apply_addresses(
     summary: MirrorSummary,
 ) -> None:
     """Mirror DHCP leases / fixed reservations / clients as owner-owned IP rows.
-    Un-claims (rather than deletes) a row an operator has since edited
+    Takes a row that reads ``available`` at one of their addresses, and leaves
+    any other row of somebody else's alone (#7040). Un-claims (rather than
+    deletes) a row an operator has since edited
     (``integration_claim.release_vanished``), and frees (rather than deletes)
     one a registry entry names (#6952)."""
     subnets = list(
@@ -616,7 +759,21 @@ async def apply_addresses(
         if ma.address and ma.address not in desired:
             desired[ma.address] = ma
 
+    # Rows at a desired address that this target does not own: the subnet's
+    # reserved gateway row (#3347), an operator's row, another integration's.
+    # Inserting beside one would violate ``uq_ip_address_subnet_address`` and
+    # fail the whole sync, so that address is skipped with a warning. Not one
+    # that reads ``available``: IPAM would go on offering an address that is
+    # leased (#7040).
     dirty: set[Any] = set()
+    held = await addresses_in_space(db, space_id, [a for a in desired if a not in current])
+    reported = [*held, *(row for addr, row in current.items() if addr in desired)]
+    free, busy = await _leased_but_free(db, owner, target_id, subnets, reported)
+    for row in free:
+        dirty |= await claim_address(db, row, owner.fk_attr, target_id, desired, summary.warnings)
+        current[str(row.address)] = row
+    foreign_at = {(row.subnet_id, str(row.address)) for row in held}
+
     vanished = [row for addr, row in current.items() if addr not in desired]
     dirty.update(row.subnet_id for row in vanished)
     gone = await release_vanished(db, vanished, owner.fk_attr, summary, lease_mirror=True)
@@ -626,21 +783,6 @@ async def apply_addresses(
     for row in await free_registered_rows(db, gone, summary.warnings):
         await db.delete(row)
         summary.addresses_deleted += 1
-
-    # Rows at a desired address that this target does not own: the subnet's
-    # reserved gateway row (#3347), an operator's row, another integration's.
-    # Inserting beside one would violate ``uq_ip_address_subnet_address`` and
-    # fail the whole sync, so that address is skipped with a warning.
-    space_subnet_ids = [s.id for s in subnets]
-    new_addrs = [a for a in desired if a not in current]
-    foreign_at: set[tuple[Any, str]] = set()
-    if space_subnet_ids and new_addrs:
-        held = await db.execute(
-            select(IPAddress.subnet_id, IPAddress.address).where(
-                IPAddress.subnet_id.in_(space_subnet_ids), IPAddress.address.in_(new_addrs)
-            )
-        )
-        foreign_at = {(sid, str(a)) for sid, a in held.all()}
 
     replaced: list[IPAddress] = []
     for addr, ma in desired.items():
@@ -670,11 +812,11 @@ async def apply_addresses(
             )
             dirty.add(subnet.id)
             summary.addresses_created += 1
-        elif row.user_modified_at is None:
+        elif row.user_modified_at is None and row.id not in busy:
             changed = False
             if takes_another_mac(row, ma.mac):
                 replaced.append(row)
-            # A row freed above, and reported again.
+            # A row freed before and reported again, or a free one just taken.
             if row.status == "available" and row.static_assignment_id is None:
                 row.auto_from_lease = ma.auto_from_lease
             if row.status != ma.status:

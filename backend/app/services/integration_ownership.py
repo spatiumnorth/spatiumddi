@@ -260,6 +260,11 @@ def defer_audit(db: AsyncSession, row: AuditLog) -> None:
 
 @event.listens_for(Session, "before_commit")
 def _add_deferred_audit(session: Session) -> None:
+    # Fires at every SAVEPOINT release too. A row added there takes the chain
+    # lock in the middle of the work after all, and is gone when that savepoint
+    # is rolled back (#6998). So the rows wait for the outermost commit.
+    if session.in_nested_transaction():
+        return
     rows = session.info.pop(_DEFERRED_AUDIT_KEY, None)
     if rows:
         session.add_all(rows)
