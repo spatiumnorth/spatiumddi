@@ -442,6 +442,7 @@ async def test_a_waiting_removal_leaves_the_record_of_the_same_text(
         newest,  # type: ignore[arg-type]
         payload,
         [{"value": goes, **member}],
+        only_deletes=False,
         whole=whole,
         replace=False,
     ):
