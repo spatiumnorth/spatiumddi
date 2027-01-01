@@ -385,6 +385,14 @@ function DeleteModal({
       }
     },
   });
+  // #6831 — the delete also takes the sign-in mappings that point here.
+  const impact = useQuery({
+    queryKey: ["group-delete-impact", group.id],
+    queryFn: () => groupsApi.deleteImpact(group.id),
+    gcTime: 0,
+  });
+  const mappings = impact.data?.sign_in_mappings ?? [];
+  const grants = impact.data?.active_time_bound_grants ?? 0;
   return (
     <Modal title="Delete Group" onClose={onClose}>
       <div className="space-y-4">
@@ -393,6 +401,38 @@ function DeleteModal({
           ? Users will lose any permissions carried by this group's roles. This
           cannot be undone.
         </p>
+        {mappings.length > 0 && (
+          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-400">
+            <p>
+              These sign-in mappings point at the group and are deleted with it.
+              People who sign in only through them will be refused at their next
+              sign-in.
+            </p>
+            <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-4">
+              {mappings.map((m) => (
+                <li
+                  key={`${m.provider_name}:${m.external_group}`}
+                  className="break-all"
+                >
+                  {m.provider_name} ({m.provider_type.toUpperCase()}):{" "}
+                  {m.external_group}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {grants > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Its time-bound grants still in force ({grants}) are deleted with it.
+          </p>
+        )}
+        {impact.isError && (
+          <p className="text-xs text-amber-700 dark:text-amber-400">
+            Could not check for sign-in mappings. Any that point at the group
+            are deleted with it, and people who sign in only through them will
+            be refused.
+          </p>
+        )}
         {mutation.isError && apiErrorStatus(mutation.error) !== 404 && (
           <FormError className="text-xs text-destructive">
             {formatApiError(mutation.error)}
@@ -407,7 +447,7 @@ function DeleteModal({
           </button>
           <button
             onClick={() => mutation.mutate()}
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || impact.isLoading}
             className="rounded-md bg-destructive px-3 py-1.5 text-sm text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
           >
             {mutation.isPending ? "Deleting…" : "Delete"}

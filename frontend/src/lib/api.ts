@@ -5211,7 +5211,20 @@ export const groupsApi = {
   update: (id: string, body: InternalGroupUpdate) =>
     api.put<InternalGroup>(`/groups/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/groups/${id}`),
+  deleteImpact: (id: string) =>
+    api
+      .get<GroupDeleteImpact>(`/groups/${id}/delete-impact`)
+      .then((r) => r.data),
 };
+
+export interface GroupDeleteImpact {
+  sign_in_mappings: {
+    provider_name: string;
+    provider_type: string;
+    external_group: string;
+  }[];
+  active_time_bound_grants: number;
+}
 
 // ── Time-bound grants (#65) ─────────────────────────────────────────────────
 
