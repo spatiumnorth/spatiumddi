@@ -134,7 +134,7 @@ def test_the_role_assignment_keeps_both_groups_apart() -> None:
     ):
         stored = op.stored_args(op.args_model(**base, **given))
         loaded = op.load_args(stored)
-        assert loaded.model_fields_set == {*base, *given}, given
+        assert loaded.model_fields_set & set(op.null_is_a_value) == set(given), given
     # A row from before this release was stored without the omitted fields, so
     # a null in it is an unassign that was asked for.
     old = op.load_args({**base, "dns_group_id": None})

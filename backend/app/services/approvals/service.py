@@ -1200,7 +1200,7 @@ async def approve_noop_reason(db: AsyncSession, approver: User, cr: ChangeReques
     if op is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         preview = await op.preview(db, approver, args)
     except Exception:  # noqa: BLE001 — the press answers a failing preview itself
         return None
