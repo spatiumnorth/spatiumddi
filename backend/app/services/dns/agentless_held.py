@@ -14,10 +14,13 @@ queue and sent by the retry sweep once the server is on again, or resumed:
   one is the note that its server has the zone, kept as long as another server
   of the group is still owed it (``tasks/prune_logs``);
 * a zone deleted meanwhile, which the server holds, is a ``zone_delete`` op.
+  It goes by name, so it is sent only to the account it was queued for (#7155,
+  ``vouch_waiting_deletes``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Collection, Sequence
@@ -150,6 +153,57 @@ def _identity(server: DNSServer) -> str | None:
     ever compared."""
     identity = get_driver(server.driver).provider_identity(server)
     return None if identity is None else hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _destination(server: DNSServer) -> str | None:
+    """What a request of ``server`` goes to, as a digest that is only compared:
+    the account the driver can name, else ``unnamed_destination``. None when
+    neither can be read."""
+    driver = get_driver(server.driver)
+    key = driver.provider_identity(server)
+    if key is None:
+        other = driver.unnamed_destination(server)
+        if other is None:
+            return None
+        key = f"{server.driver}:{other}"
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+async def vouch_waiting_deletes(db: AsyncSession, before: Any, server: DNSServer) -> None:
+    """``server`` was ``before`` and is about to be saved as it is now.
+
+    This is the one moment both sets of credentials are at hand. A waiting zone
+    delete follows them only where both reach the same copy of the zone (a
+    replaced token of the same account). Every other one stays as it is, and
+    ``send_zone_delete`` does not send it."""
+    old, new = _destination(before), _destination(server)
+    if old is None or new is None or old == new or before.driver != server.driver:
+        return
+    with db.no_autoflush:
+        rows = await db.scalars(
+            select(DNSRecordOp).where(
+                DNSRecordOp.server_id == server.id,
+                DNSRecordOp.op == ZONE_DELETE,
+                DNSRecordOp.state.in_(_UNSENT),
+            )
+        )
+        waiting = [r for r in rows.all() if r.record.get("destination") == old]
+    driver = get_driver(server.driver)
+    for row in waiting:
+        try:
+            async with asyncio.timeout(20):
+                had = await driver.zone_copy_ids(before, row.zone_name)
+                has = await driver.zone_copy_ids(server, row.zone_name) if had else None
+        except Exception as exc:  # noqa: BLE001 — cannot tell: the delete is not sent
+            logger.warning(
+                "dns.zone.held_delete_account_unread",
+                server=str(server.id),
+                zone=row.zone_name,
+                error=ps_error_text(str(exc), 500),
+            )
+            continue
+        if had and has and had & has:
+            row.record = {**row.record, "destination": new}
 
 
 async def _waiting_ops(s: AsyncSession, zone: DNSZone) -> list[DNSRecordOp]:
@@ -377,6 +431,7 @@ async def queue_zone_delete(
                 ZONE_DELETE,
                 zone_id=None,
                 group_id=str(group_id),
+                destination=_destination(server),
                 managed=[{f: getattr(r, f) for f in _RECORD_FIELDS} for r in managed_records],
             )
         )
@@ -537,6 +592,15 @@ async def send_zone_delete(
         probe = DNSZone(id=replaced_by or uuid.uuid4(), group_id=group_id, name=row.zone_name)
         if server is None or server.group_id != group_id:
             skip = "the server left the zone's group"
+        elif record.get("destination") and _destination(server) not in (
+            None,  # unreadable: the send fails and says why
+            record["destination"],
+        ):
+            skip = (
+                "the server's credentials or address changed, and SpatiumDDI cannot tell "
+                "that they reach the account it had the zone in, so nothing was deleted. "
+                "If the zone is still there and is yours, delete it at the provider"
+            )
         elif new_zone_near:
             skip = "it would delete the new zone of this name that another server has"
         elif replaced_by is None and any(z.agentless_create_due_at for z in others_here):

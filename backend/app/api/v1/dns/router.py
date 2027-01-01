@@ -3516,6 +3516,15 @@ async def update_server(
     current_user: SuperAdmin,
 ) -> ServerResponse:
     server = await _require_server(group_id, server_id, db)
+    # #7155 — how the server reached its provider, before this request changes it.
+    was = SimpleNamespace(
+        id=server.id,
+        name=server.name,
+        driver=server.driver,
+        host=server.host,
+        port=server.port,
+        credentials_encrypted=server.credentials_encrypted,
+    )
     if body.group_id is not None and body.group_id != server.group_id:
         # #1703 — before ANY write to the row, or the first autoflush takes the
         # weaker lock and the move deadlocks against the worker's render.
@@ -3831,6 +3840,11 @@ async def update_server(
                 )
             server.is_primary = False
         changes["is_primary"] = server.is_primary
+
+    # #7155 — a waiting zone delete follows replaced credentials only where they
+    # reach the same copy. A server that left the group is sent none anyway.
+    if is_agentless(server.driver) and move_result is None:
+        await agentless_held.vouch_waiting_deletes(db, was, server)
 
     db.add(
         AuditLog(
