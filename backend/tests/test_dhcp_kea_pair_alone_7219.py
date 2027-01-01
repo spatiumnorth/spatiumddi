@@ -239,6 +239,19 @@ async def test_a_group_with_a_windows_member_is_left_to_its_report(
     assert f"{grp.id}:ha-alone" not in await _hits(db_session, LATER)
 
 
+async def test_a_group_made_a_pair_again_waits_anew(db_session: AsyncSession) -> None:
+    grp, _ = await _group(db_session, urls=False)
+    alone = f"{grp.id}:ha-alone"
+    await _hits(db_session, NOW)
+    assert alone in await _hits(db_session, LATER)
+    grp.mode = "standalone"
+    assert alone not in await _hits(db_session, LATER + timedelta(minutes=1))
+    grp.mode = "hot-standby"
+    again = LATER + timedelta(minutes=3)
+    assert alone not in await _hits(db_session, again)
+    assert alone in await _hits(db_session, again + timedelta(minutes=6))
+
+
 async def test_an_open_event_does_not_wait_again(
     db_session: AsyncSession, fake_redis: type[_Redis]
 ) -> None:

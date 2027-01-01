@@ -5206,21 +5206,17 @@ async def _unpaired_kea_group_matches(
     from app.services.dhcp.ha_members import kea_ha_members  # noqa: PLC0415
 
     groups = (
-        (
-            await db.execute(
-                select(DHCPServerGroup)
-                .where(DHCPServerGroup.mode.in_(HA_MODES))
-                .order_by(DHCPServerGroup.name)
-            )
-        )
-        .scalars()
-        .all()
+        (await db.execute(select(DHCPServerGroup).order_by(DHCPServerGroup.name))).scalars().all()
     )
-    # subject id -> (group name, message), or None where the pair is fine.
+    # subject id -> (group name, message), or None where the pair is fine or the
+    # group is no pair: that forgets its wait, so a group made a pair again
+    # waits anew.
     found: dict[str, tuple[str, str] | None] = {}
     for group in groups:
         subject = f"{group.id}:ha-alone"
         found[subject] = None
+        if group.mode not in HA_MODES:
+            continue
         servers = list(
             (await db.execute(select(DHCPServer).where(DHCPServer.server_group_id == group.id)))
             .scalars()
