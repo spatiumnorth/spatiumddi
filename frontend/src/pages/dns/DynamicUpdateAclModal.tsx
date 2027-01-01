@@ -41,16 +41,24 @@ type AclModalProps = {
   onClose: () => void;
 };
 
+const takesName = (scope: string | null | undefined) =>
+  !!scope && NAMED_SCOPES.includes(scope);
+
 // The canonical wire form of one entry, so the saved ACL and the edited rows
-// compare equal regardless of which side produced them.
+// compare equal regardless of which side produced them. It holds only what the
+// row shows (#6768): an address has no deny, scope or types, and a scope that
+// takes no name has no name, whatever was chosen before the row was changed.
 function wireEntry(r: UpdateAclEntryInput): UpdateAclEntryInput {
   return {
     match_kind: r.match_kind,
-    action: r.action ?? "grant",
+    action: r.match_kind === "tsig_key" ? (r.action ?? "grant") : "grant",
     ip_cidr: r.match_kind === "ip" ? (r.ip_cidr ?? null) : null,
     tsig_key_id: r.match_kind === "tsig_key" ? (r.tsig_key_id ?? null) : null,
     name_scope: r.match_kind === "tsig_key" ? r.name_scope || null : null,
-    name_pattern: r.match_kind === "tsig_key" ? r.name_pattern || null : null,
+    name_pattern:
+      r.match_kind === "tsig_key" && takesName(r.name_scope)
+        ? r.name_pattern || null
+        : null,
     record_types:
       r.match_kind === "tsig_key" && r.record_types && r.record_types.length
         ? r.record_types
@@ -136,12 +144,13 @@ function DynamicUpdateAclForm({
   const supported = caps?.supported ?? false;
   const fineGrained = caps?.supports_name_scoping ?? false;
   const hasIpEntry = rows.some((r) => r.match_kind === "ip");
-  const needsName = (r: Row) =>
-    !!r.name_scope && NAMED_SCOPES.includes(r.name_scope);
-  const rowIsFine = (r: Row) =>
-    r.action === "deny" ||
-    !!r.name_scope ||
-    !!(r.record_types && r.record_types.length);
+  const needsName = (r: Row) => takesName(r.name_scope);
+  const rowIsFine = (r: Row) => {
+    const sent = wireEntry(r);
+    return (
+      sent.action === "deny" || !!sent.name_scope || !!sent.record_types?.length
+    );
+  };
   // update-policy (any fine-grained row) is TSIG-only; mixing it with an IP
   // row is unsatisfiable — the backend 422s it, so block Save + warn.
   const mixingConflict = rows.some(rowIsFine) && hasIpEntry;
