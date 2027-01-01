@@ -15,7 +15,9 @@ stop the seventh from spelling it differently.
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
+from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -118,6 +120,42 @@ def winrm_settings_from_blob(credentials_encrypted: bytes | None) -> WinRMSettin
     except Exception:  # noqa: BLE001 — never break the listing on a bad blob
         return None
     return WinRMSettings(**effective_winrm_settings(creds))
+
+
+def readable_credentials(credentials_encrypted: bytes | None) -> dict[str, Any] | None:
+    """The stored credential blob, or None when nothing is stored or it cannot
+    be decrypted (a changed key, a restore without rewrap).
+
+    For an edit that merges typed fields into the stored ones (#7296): with
+    nothing readable, what was typed has to be the whole set.
+    """
+    if not credentials_encrypted:
+        return None
+    from app.core.crypto import decrypt_dict  # noqa: PLC0415
+
+    try:
+        return decrypt_dict(credentials_encrypted)
+    except ValueError:
+        return None
+
+
+def stored_credentials_or_422(credentials_encrypted: bytes, enter: str) -> dict[str, Any]:
+    """The stored credential blob for a request that has to use it; 422 saying
+    to enter ``enter`` again when it cannot be decrypted."""
+    creds = readable_credentials(credentials_encrypted)
+    if creds is None:
+        raise unreadable_credentials(enter)
+    return creds
+
+
+def unreadable_credentials(enter: str) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail=(
+            "The stored credentials cannot be read, so nothing can be kept from them. "
+            f"Enter {enter} again."
+        ),
+    )
 
 
 def verify_tls_from_blob(credentials_encrypted: bytes | None) -> bool | None:

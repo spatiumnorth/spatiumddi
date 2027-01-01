@@ -94,6 +94,7 @@ from app.services.integration_claim import MIRROR_CUSTOM_FIELDS, WAS_FREE
 from app.services.integration_ownership import MIRROR_STATUSES, owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.mac_history import record_mac_history
+from app.services.ipam.name_collisions import name_holders, same_family
 from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
 from app.services.ipam.orphan_aliases import freed_alias_batch_id
 from app.services.ipam.subnet_placeholders import (
@@ -492,6 +493,86 @@ async def static_hostname_cname_error(
     return await hostname_cname_refusal(
         db, subnet, (hostname or "").strip(), user=user, address=str(ip_address), ip=row
     )
+
+
+async def static_hostname_taken_warnings(
+    db: AsyncSession,
+    scope: DHCPScope,
+    hostname: str | None,
+    ip_address: str,
+    *,
+    user: User,
+    static_id: uuid.UUID | None = None,
+) -> list[dict[str, Any]]:
+    """The name-collision warnings a reservation is refused with unless forced
+    (#6229), in the shape the address create's 409 carries.
+
+    Two addresses with one name can be on purpose, so this is never more than a
+    confirmation. A name the reservation or the address it pins already carries
+    in that zone is not asked about again: nothing new is shared (#2467).
+
+    An address *user* may not see is not named or counted, nor is a zone it
+    cannot read named.
+    """
+    host = (hostname or "").strip().lower()
+    # The default gateway placeholder publishes no forward record.
+    if not host or host == "gateway":
+        return []
+    from app.api.v1.ipam.router import (  # noqa: PLC0415
+        _may_be_told_address,
+        _resolve_effective_zone,
+    )
+    from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
+
+    row = await db.scalar(
+        select(IPAddress).where(
+            IPAddress.subnet_id == scope.subnet_id, IPAddress.address == str(ip_address)
+        )
+    )
+    zone_id = await address_own_forward_zone_id(db, row) if row is not None else None
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if zone_id is None and subnet is not None:
+        zone_id = await _resolve_effective_zone(db, subnet)
+    if zone_id is None:
+        return []
+
+    mine = [row] if row is not None else []
+    if static_id is not None:
+        mine.extend(
+            (
+                await db.execute(
+                    select(IPAddress).where(IPAddress.static_assignment_id == str(static_id))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if any((r.hostname or "").lower() == host and r.forward_zone_id == zone_id for r in mine):
+        return []
+
+    holders = await name_holders(db, [(zone_id, host)], exclude_ip_ids={r.id for r in mine})
+    readable = user_has_permission(user, "read", "dns_zone", str(zone_id))
+    warnings: list[dict[str, Any]] = []
+    hidden: dict[str, Any] | None = None
+    for holder in holders.get((zone_id, host), []):
+        # A dual-stack host's two reservations share their name on purpose.
+        if not same_family(holder.ip.address, ip_address):
+            continue
+        fqdn = f"{holder.hostname}.{holder.zone_name.rstrip('.')}" if readable else holder.hostname
+        warning: dict[str, Any] = {"kind": "fqdn_collision", "fqdn": fqdn}
+        if not await _may_be_told_address(db, user, holder.ip):
+            # One line for all of them: their number is not the caller's to know.
+            hidden = warning
+            continue
+        warning.update(
+            existing_ip=str(holder.ip.address),
+            existing_subnet=holder.subnet_network,
+            existing_ip_id=str(holder.ip.id),
+        )
+        warnings.append(warning)
+    if hidden is not None and not warnings:
+        warnings.append(hidden)
+    return warnings
 
 
 # (subnet id, address): what two scopes' reservations share an IPAM row by.
@@ -1878,8 +1959,8 @@ async def remirror_available_rows_with_live_leases(
 
     Operator edits (``user_modified_at``) are respected the way the
     integration mirrors respect them. A row an operator edited AFTER the lease
-    was last seen (its grant or renewal, #6144; a polled lease's last poll) is
-    their later word, and the backstop leaves it alone
+    was last seen (its grant or renewal, #6144, #6155) is their later word, and
+    the backstop leaves it alone
     (the lease's own next report still takes it, as it always has). A row
     edited before that is mirrored, but its hostname stays the operator's.
 
@@ -3256,7 +3337,7 @@ async def _sync_trashed_static(
         if perm_warning is not None:
             return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
         row.static_assignment_id = None
-        notice = reservation_removed(acting_user, linked, address_state(row), was, in_trash=True)
+        notice = reservation_removed(acting_user, linked, address_state(row), in_trash=True)
         audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
@@ -3507,7 +3588,8 @@ async def sync_static_for_ipam_row(
 
     ``was`` is the row as it stood before the caller's edit (``None`` for a new
     address). It tells a change the caller asked for from one this sync makes
-    on its own, which the result's ``notice`` names (#6120).
+    on its own, which the result's ``notice`` names (#6120). A removed
+    reservation is named there either way (#7396).
 
     Driver push + agent wake mirror ``api/v1/dhcp/statics.py``; a Windows /
     cloud push failure propagates so the caller's transaction rolls back,
@@ -3559,7 +3641,7 @@ async def sync_static_for_ipam_row(
         # The row is the caller's to keep (it merely changed status) — do NOT
         # detach_ipam_for_static here, which would free the row itself.
         row.static_assignment_id = None
-        notice = reservation_removed(acting_user, linked, address_state(row), was)
+        notice = reservation_removed(acting_user, linked, address_state(row))
         audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()

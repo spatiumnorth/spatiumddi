@@ -39,13 +39,15 @@ least clever code in the package:
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dhcp_group_channel, flush_collected_wakes
@@ -53,10 +55,11 @@ from app.drivers._winrm import ps_error_text
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
 from app.models.auth import User
 from app.models.cutover import CutoverEvent, CutoverItem, CutoverPlan
-from app.models.dhcp import DHCPScope, DHCPServer
+from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.dns import DNSZone
 from app.services.cutover.canonical import BLOCKER_POOL_CLASS_UNAVAILABLE, Blocker, blocking
 from app.services.dhcp.windows_writethrough import WindowsPushError
+from app.services.dhcp_import.options import normalise_mac
 
 logger = structlog.get_logger(__name__)
 
@@ -156,13 +159,14 @@ async def _require_scope(db: AsyncSession, item: CutoverItem) -> DHCPScope:
     if item.scope_id is None:
         raise ValueError(
             f"Cutover item {item.source_ref!r} is not linked to a managed DHCP scope. "
-            "Link it to the SpatiumDDI scope that will take over before cutting over."
+            "Import or create the scope in the plan's target group and run Discover to link "
+            "it before cutting over."
         )
     scope = await db.get(DHCPScope, item.scope_id)
     if scope is None:
         raise ValueError(
             f"The managed DHCP scope for {item.source_ref!r} no longer exists. "
-            "Re-link the item to a live scope."
+            "Create it again in the plan's target group and run Discover."
         )
     return scope
 
@@ -171,13 +175,14 @@ async def _require_zone(db: AsyncSession, item: CutoverItem) -> DNSZone:
     if item.zone_id is None:
         raise ValueError(
             f"Cutover item {item.source_ref!r} is not linked to a managed DNS zone. "
-            "Import or create the zone in SpatiumDDI and link it before cutting over."
+            "Import or create the zone in the plan's target group and run Discover to link "
+            "it before cutting over."
         )
     zone = await db.get(DNSZone, item.zone_id)
     if zone is None:
         raise ValueError(
             f"The managed DNS zone for {item.source_ref!r} no longer exists. "
-            "Re-link the item to a live zone."
+            "Create it again in the plan's target group and run Discover."
         )
     return zone
 
@@ -253,6 +258,8 @@ def _dns_rollback_instructions(zone: DNSZone) -> list[str]:
         "(or at the registrar).",
         "Revert the conditional forwarder / stub zone on every recursive resolver you changed.",
         "Revert any DHCP option 6 (dns-servers) values changed for the switch.",
+        f"If you lowered the TTLs of {name} on the Windows server, put them back with the "
+        "restore script of the runbook, unless you will try the switch again soon.",
     ]
 
 
@@ -659,6 +666,82 @@ async def execute_rollback(
     raise ValueError(f"Unsupported cutover item kind {item.kind!r}")
 
 
+#: A way back answers within this time, counted from its start: the console's
+#: proxy gives up after 60 s, and the list of devices would be lost with it.
+_WAY_BACK_ANSWER_SECONDS = 45
+#: What the lease read gets at the least, however long the switch itself took.
+_WAY_BACK_READ_MIN_SECONDS = 5
+
+
+async def _clients_windows_does_not_know(
+    db: AsyncSession,
+    driver: WindowsDHCPReadOnlyDriver,
+    server: DHCPServer,
+    scope: DHCPScope,
+    source_ref: str,
+    read_seconds: float,
+) -> tuple[list[dict[str, str]], bool]:
+    """``(clients, windows_was_read)`` for a way back (#7394).
+
+    The clients that hold a lease from SpatiumDDI on an address for which
+    Windows has neither a lease nor a reservation of theirs: Windows has that
+    address as free and may give it to a second device. Those are the devices
+    that came after the switch, and also earlier ones whose Windows lease has
+    run out since (the handover's reservations are on the SpatiumDDI scope
+    only). When Windows cannot be read, every holder is listed. Never raises
+    for the Windows side: it is serving again by now.
+    """
+    rows = (
+        await db.execute(
+            select(DHCPLease.ip_address, DHCPLease.mac_address, DHCPLease.hostname)
+            .where(
+                DHCPLease.scope_id == scope.id,
+                DHCPLease.state == "active",
+                DHCPLease.mac_address.is_not(None),
+                or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > datetime.now(UTC)),
+            )
+            .order_by(DHCPLease.ip_address)
+        )
+    ).all()
+    # Keyed, because both members of an HA pair report the same lease.
+    held = {
+        (str(ip), normalise_mac(str(mac)) or str(mac)): hostname or "" for ip, mac, hostname in rows
+    }
+    if not held:
+        return [], True
+
+    was_read = True
+    try:
+        async with asyncio.timeout(read_seconds):
+            known = await driver.get_scope_holders(server, source_ref)
+    except Exception as exc:  # noqa: BLE001 — the list is then the whole of it
+        logger.warning("cutover_rollback_windows_leases_unread", error=str(exc))
+        known, was_read = [], False
+    on_windows = {
+        (str(k.get("ip_address")), normalise_mac(str(k.get("mac_address") or ""))) for k in known
+    }
+    return [
+        {"ip_address": ip, "mac_address": mac, "hostname": name}
+        for (ip, mac), name in held.items()
+        if (ip, mac) not in on_windows
+    ], was_read
+
+
+def _way_back_client_steps(source_ref: str) -> list[str]:
+    return [
+        "On each device listed, renew its address so that it asks the Windows server: "
+        "'ipconfig /release' then 'ipconfig /renew' on a Windows client, otherwise reconnect "
+        "it to the network.",
+        "Or let it keep its address: on the Windows server, check with 'Get-DhcpServerv4Lease "
+        f"-ScopeId {source_ref}' that no other device has it by now, then run "
+        f"'Add-DhcpServerv4Reservation -ScopeId {source_ref} -IPAddress <address> -ClientId "
+        "<MAC as aa-bb-cc-dd-ee-ff>'. Windows does not refuse an address that another device "
+        "has leased: it replaces that lease without a word.",
+        "'Set-DhcpServerSetting -ConflictDetectionAttempts 1' makes the Windows server ping "
+        "an address before it offers it. It does not find a device that answers no ping.",
+    ]
+
+
 async def _rollback_dhcp(
     db: AsyncSession,
     *,
@@ -673,6 +756,7 @@ async def _rollback_dhcp(
     Mirror image of the cutover ordering, for the same reason: a gap with no
     DHCP server is survivable, an overlap with two is not.
     """
+    started = time.monotonic()
     scope = await _require_scope(db, item)
     source_server = await _require_source_dhcp_server(db, plan)
     driver = WindowsDHCPReadOnlyDriver()
@@ -811,7 +895,11 @@ async def _rollback_dhcp(
             "stamped import_source=windows_cutover and are harmless while the scope is inactive; "
             "delete them only if you do not intend to retry the cutover.",
         ],
-        "recovery_estimate_seconds": 0,
+        # A device moves back when it asks again: half a lease for most, a whole
+        # one at the most.
+        "recovery_estimate_seconds": scope.lease_time,
+        "clients_to_check": [],
+        "warnings": [],
     }
     _record_event(
         db,
@@ -829,6 +917,46 @@ async def _rollback_dhcp(
     # If it fails the item still reads cut over and Roll back can be run again.
     if finalize is not None:
         await db.commit()
+
+    # #7394 — only now: Windows serves again and that is recorded, whatever
+    # becomes of the reads below.
+    clients, windows_was_read = await _clients_windows_does_not_know(
+        db,
+        driver,
+        source_server,
+        scope,
+        ref,
+        max(_WAY_BACK_READ_MIN_SECONDS, _WAY_BACK_ANSWER_SECONDS - (time.monotonic() - started)),
+    )
+    warnings: list[str] = []
+    if clients:
+        warnings.append(
+            f"{len(clients)} device(s) hold an address from SpatiumDDI for which "
+            f"{server_name} has no lease or reservation of theirs. It has those addresses as "
+            "free and may give one to a second device."
+            if windows_was_read
+            else f"The leases of {server_name} could not be read, so all {len(clients)} "
+            "device(s) holding a SpatiumDDI lease are listed. Windows may have their "
+            "addresses as free."
+        )
+        result = {
+            **result,
+            # From the leases the agents have reported.
+            "clients_to_check": clients,
+            "warnings": warnings,
+            "instructions": [*result["instructions"], *_way_back_client_steps(ref)],
+        }
+        _record_event(
+            db,
+            plan=plan,
+            item=item,
+            kind="rollback",
+            summary=f"Way back of DHCP scope {ref}: {len(clients)} device(s) to check",
+            detail=result,
+            current_user=current_user,
+        )
+        if finalize is not None:
+            await db.commit()
     return result
 
 
@@ -851,7 +979,8 @@ async def _rollback_dns(
 
     zone = await _require_zone(db, item)
     restored = 0
-    if item.ttl_snapshot:
+    had_snapshot = bool(item.ttl_snapshot)
+    if had_snapshot:
         restored = await restore_ttl_preflight(db, zone=zone, item=item, current_user=current_user)
 
     now = datetime.now(UTC)
@@ -871,9 +1000,12 @@ async def _rollback_dns(
         "stage": item.stage,
         "rolled_back_at": now.isoformat(),
         "actions": (
-            [f"Restored the pre-flight TTL snapshot ({restored} record(s)) on {zone.name}"]
-            if restored
-            else ["No TTL snapshot to restore — TTLs were never lowered for this zone."]
+            [
+                f"Restored the pre-flight TTLs on {zone.name}: the zone's own is {zone.ttl} s "
+                f"again, and {restored} record(s) have theirs back"
+            ]
+            if had_snapshot
+            else ["No TTLs to restore: this zone has no lowered TTLs on record."]
         ),
         "instructions": _dns_rollback_instructions(zone),
         "records_restored": restored,
@@ -884,7 +1016,11 @@ async def _rollback_dns(
         plan=plan,
         item=item,
         kind="rollback",
-        summary=f"Rolled DNS zone {zone.name} back — {restored} TTL(s) restored",
+        summary=(
+            f"Rolled DNS zone {zone.name} back — {result['actions'][0]}"
+            if had_snapshot
+            else f"Rolled DNS zone {zone.name} back"
+        ),
         detail=result,
         current_user=current_user,
     )

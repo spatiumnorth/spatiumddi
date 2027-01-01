@@ -696,7 +696,8 @@ def _change_request_sentence(payload: dict[str, Any], what: str, user: str) -> s
     requester = new.get("requested_by_name")
     by = f" (asked for by {requester})" if requester and requester != user else ""
     note = f" Reason: {new['note']}" if new.get("note") else ""
-    what = what.rstrip(".")
+    # A request about the approval controls says what it changes (#7250).
+    what = str(new.get("change") or what).rstrip(".")
     action = payload.get("action")
     if action == "requested":
         return f"{user} asks for: {what}. It waits for approval."
@@ -707,7 +708,13 @@ def _change_request_sentence(payload: dict[str, Any], what: str, user: str) -> s
     if action == "cancelled":
         return f"Withdrawn by {user}, not carried out: {what}{by}.{note}"
     if action == "executed":
-        if (new.get("result") or {}).get("idempotent"):
+        outcome = new.get("result") or {}
+        if outcome.get("not_made"):
+            return (
+                f"Approved by {user}, but the change was not made: {what}{by}."
+                f" Reason: {outcome['not_made']}."
+            )
+        if outcome.get("idempotent"):
             return f"Approved by {user}, nothing left to change: {what}{by}."
         return f"Carried out, approved by {user}: {what}{by}."
     if action == "failed":

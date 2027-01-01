@@ -153,6 +153,10 @@ class ImportPreview:
     # ``None`` for file-based and API-endpoint sources. The commit uses it
     # to not push the records back to the server they came from (#1456).
     source_server_id: uuid.UUID | None = None
+    # #7266 — zones a commit would refuse because they are live at a hosted
+    # provider of the target group, or that could not be checked: name -> why.
+    # Preview only; the commit asks again.
+    provider_refusals: dict[str, str] = field(default_factory=dict)
 
 
 def signed_at_source_note(zone_name: str, how: str) -> str:

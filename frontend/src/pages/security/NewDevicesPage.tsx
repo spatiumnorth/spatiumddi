@@ -982,13 +982,20 @@ function BlockSelectedModal({
       let upstreamCreated = 0;
       let upstreamQueued = 0;
       const notEnforcedBy = new Set<string>();
+      // Devices whose earlier block was off or had ended (#7281).
+      let reactivated = 0;
       for (const r of results) {
         if (r.status !== "fulfilled") continue;
+        if (r.value.reactivated_group_ids?.length) reactivated += 1;
         if (r.value.upstream_block_created) upstreamCreated += 1;
         if (r.value.upstream_change_request_id) upstreamQueued += 1;
         r.value.not_enforced_by?.forEach((name) => notEnforcedBy.add(name));
       }
       const parts: string[] = [];
+      if (reactivated > 0)
+        parts.push(
+          `${reactivated} earlier block(s) that were switched off or had ended are in force again`,
+        );
       if (upstreamCreated > 0)
         parts.push(`${upstreamCreated} upstream quarantine(s) pushed`);
       if (upstreamQueued > 0)

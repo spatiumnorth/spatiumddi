@@ -62,6 +62,7 @@ from app.services.ipam.zone_binding import (
     prune_dead_group_ids_asyncpg,
     prune_dead_zone_ids_asyncpg,
 )
+from app.services.superadmin_grant import load_model
 
 logger = structlog.get_logger(__name__)
 
@@ -241,6 +242,26 @@ async def _release_lock(client: Any) -> None:
 # ── Preview ──────────────────────────────────────────────────────────
 
 
+async def _sign_in_loss(
+    db: AsyncSession, targets: list[FactorySection], calling_user_id: UUID
+) -> str | None:
+    """Why the ``auth_rbac`` wipe would leave no superadmin able to sign in
+    (#7375), or None. It deletes every provider, group and mapping, and every
+    account but the flagged superadmins and the caller, so only a flagged
+    local account with a password can still sign in afterwards."""
+    if not any(s.kind == "auth_rbac" for s in targets):
+        return None
+    model = await load_model(db)
+    if not model.sign_in_capable_superadmins():
+        return None
+    if model.flagged & model.active & model.local_password:
+        return None
+    return (
+        "resetting users, groups and auth providers would leave no superadmin who can sign "
+        "in. Make a local account a superadmin first (Administration → Users)."
+    )
+
+
 async def preview_factory_reset(
     db: AsyncSession,
     *,
@@ -293,6 +314,9 @@ async def preview_factory_reset(
             preview.notes.append("platform_settings row reverted to model defaults")
         previews.append(preview)
     blockers = await _preview_blockers(db, targets)
+    sign_in = await _sign_in_loss(db, targets, calling_user_id)
+    if sign_in and previews:
+        previews[0].notes.append("REFUSED: " + sign_in)
     if blockers and previews:
         previews[0].notes.append("REFUSED until cleared: " + "; ".join(blockers))
     return previews
@@ -455,6 +479,10 @@ async def apply_factory_reset(
         raise FactoryResetBlockedError(
             "cannot reset: " + "; ".join(blockers) + " — reset or remove those first"
         )
+
+    sign_in = await _sign_in_loss(db, targets, calling_user_id)
+    if sign_in:
+        raise FactoryResetBlockedError("cannot reset: " + sign_in)
 
     # Snapshot pre-wipe counts for the audit row.
     previews = await preview_factory_reset(

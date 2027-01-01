@@ -4256,6 +4256,13 @@ class CreateDHCPStaticArgs(BaseModel):
     )
     hostname: str | None = Field(default=None, max_length=255, description="Optional hostname.")
     description: str = Field(default="", description="Free-form description.")
+    force: bool = Field(
+        default=False,
+        description=(
+            "Reserve the hostname even though another address already uses it in the "
+            "same DNS zone (round robin). Set only when the operator confirms that."
+        ),
+    )
 
     # The REST reservation create's rules (``StaticCreate``): a blank hostname
     # is no hostname, anything else a legal host name; the MAC is canonical.
@@ -4353,6 +4360,11 @@ async def _preview_create_dhcp_static(
     )
     if name_err is not None:
         return PreviewResult(ok=False, detail=name_err)
+    # #6229 — apply refuses a taken name unless forced, as the REST create does.
+    if not args.force:
+        taken = await _static_name_taken(db, scope, args, user)
+        if taken is not None:
+            return PreviewResult(ok=False, detail=taken)
 
     # Conflict probe — do NOT reject in preview; surface as a hint so
     # the operator can decide whether to abort or replace.
@@ -4410,22 +4422,53 @@ async def _validate_submit_create_dhcp_static(
     db: AsyncSession, user: User, args: CreateDHCPStaticArgs
 ) -> None:
     """Request-portal submit check: the REST create's reservation conflicts (#2903)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     if scope is None:  # preview already refused; defensive
         return
+    if args.force:
+        # #6229 — the portal has no override: an approver does not overrule a
+        # collision, and a stored ``force`` would overrule a later one unseen.
+        raise HTTPException(status_code=422, detail="force is not available on a request.")
     mac, duid = resolve_static_identity(scope, args.mac_address, args.duid)
     await check_static_conflicts(db, scope, args.ip_address, mac, name_other_scope=False, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
+
+
+async def _static_name_taken(
+    db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
+) -> str | None:
+    """Why the reservation's hostname needs ``force`` (#6229), or None.
+
+    Text a requester may read names no address and no zone.
+    """
+    from app.services.dhcp.static_ipam import static_hostname_taken_warnings  # noqa: PLC0415
+
+    warnings = await static_hostname_taken_warnings(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if not warnings:
+        return None
+    if preview_is_for_requester() or _PREVIEW_ZONE_FREE.get():
+        return f"The name {args.hostname} is already in use. Pick another hostname."
+    addresses = ", ".join(w["existing_ip"] for w in warnings if w.get("existing_ip"))
+    by = addresses or "another address"
+    return (
+        f"The name {warnings[0]['fqdn']} is already used by {by}. Pick another hostname, or "
+        "set force=true to reserve it anyway (the name then answers with several addresses)."
+    )
 
 
 async def _assert_static_hostname_fits_zone(
     db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
 ) -> None:
     """422 for a hostname the reservation's zone cannot hold, as REST create (#5258),
-    and its 409 for a name a CNAME holds (#6028, #6090).
+    its 409 for a name a CNAME holds (#6028, #6090), and, unless ``force`` is set,
+    for a name another address already uses (#6229).
 
     The refusal names the zone only to a user who can read it."""
     from fastapi import HTTPException  # noqa: PLC0415
@@ -4455,6 +4498,19 @@ async def _assert_static_hostname_fits_zone(
                 "use that name. Pick another hostname."
             ),
         )
+    if not args.force:
+        taken = await _static_name_taken(db, scope, args, user)
+        if taken is not None:
+            from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+            raise HTTPRefusal(
+                409,
+                taken,
+                requester_text=(
+                    f"The name {args.hostname} is already in use, so the reservation cannot "
+                    "use it. Pick another hostname."
+                ),
+            )
 
 
 async def _apply_create_dhcp_static(
@@ -6674,66 +6730,53 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
 
     if unenforced := await support.unenforced_mac_block_servers(db, groups):
         warn += " " + support.not_enforced_text(unenforced)
+    from app.services.dhcp.mac_blocks import block_in_force, blocks_by_group  # noqa: PLC0415
+
+    rows = await blocks_by_group(db, args.mac_address, groups)
+    in_force = sum(1 for row in rows.values() if block_in_force(row))
+    notes = ""
+    if len(rows) > in_force:
+        notes += (
+            f" {len(rows) - in_force} group(s) hold a block that is switched off or has "
+            "ended; it is switched on again, with no end."
+        )
+    if in_force:
+        notes += f" {in_force} group(s) block it already."
     return PreviewResult(
         ok=True,
         detail="ready",
-        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)." + warn,
+        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)."
+        + notes
+        + warn,
     )
 
 
 async def _apply_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -> dict[str, Any]:
-    from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
-    from app.core.agent_wake import collect_wake, dhcp_group_channel  # noqa: PLC0415
-    from app.models.dhcp import DHCPMACBlock  # noqa: PLC0415
+    from app.api.v1.dhcp.mac_blocks import _kick_windows_sync  # noqa: PLC0415
+    from app.services.dhcp.mac_blocks import put_blocks_in_force  # noqa: PLC0415
 
     enforce_operation_permission(user, _OPERATIONS["block_mac"])
     groups = await _block_target_groups(db, args)
     if not groups:
         raise ValueError("No DHCP server groups to block in")
-    already = {
-        r[0]
-        for r in (
-            await db.execute(
-                select(DHCPMACBlock.group_id).where(
-                    DHCPMACBlock.mac_address == args.mac_address,
-                    DHCPMACBlock.group_id.in_(groups),
-                )
-            )
-        ).all()
-    }
-    blocked: list[str] = []
-    for gid in groups:
-        if gid in already:
-            continue
-        db.add(
-            DHCPMACBlock(
-                group_id=gid,
-                mac_address=args.mac_address,
-                reason=args.reason,
-                description=args.description or "Blocked from new-device review (#459)",
-                enabled=True,
-                created_by_user_id=user.id,
-                updated_by_user_id=user.id,
-            )
-        )
-        collect_wake(dhcp_group_channel(gid))
-        blocked.append(str(gid))
-    if blocked:
-        write_audit(
-            db,
-            user=user,
-            action="create",
-            resource_type="dhcp_mac_block",
-            resource_id=args.mac_address,
-            resource_display=args.mac_address,
-            new_value={
-                "mac_address": args.mac_address,
-                "blocked_groups": len(blocked),
-                "via": "ai_proposal",
-            },
-        )
+    outcome = await put_blocks_in_force(
+        db,
+        user,
+        mac_address=args.mac_address,
+        group_ids=groups,
+        reason=args.reason,
+        description=args.description,
+        via="ai_proposal",
+    )
     await db.commit()
-    return {"mac_address": args.mac_address, "blocked_group_ids": blocked}
+    if outcome.changed:
+        _kick_windows_sync()
+    return {
+        "mac_address": args.mac_address,
+        "blocked_group_ids": [str(g) for g in outcome.changed],
+        "reactivated_group_ids": [str(g) for g in outcome.reactivated],
+        "already_blocked_group_ids": [str(g) for g in outcome.already],
+    }
 
 
 register(
@@ -6741,8 +6784,8 @@ register(
         name="block_mac",
         description=(
             "Block a MAC from getting a DHCP lease (creates a dhcp_mac_block in "
-            "one or every server group) — arpwatch with teeth. Always route via "
-            "propose_block_mac."
+            "one or every server group, or switches on again one that is off or "
+            "has ended) — arpwatch with teeth. Always route via propose_block_mac."
         ),
         args_model=BlockMacArgs,
         preview=_preview_block_mac,

@@ -232,6 +232,9 @@ class World:
     ) -> httpx.Response:
         done = httpx.Response(201, json={"action": {"id": 1, "status": "success"}})
         if parts == ["zones"]:
+            if req.method == "GET":
+                rows = [{"id": z, "name": z} for z in self.zones]
+                return httpx.Response(200, json={"zones": rows, "meta": {}})
             if not self._new(body["name"]):
                 return httpx.Response(
                     409, json={"error": {"code": "uniqueness_error", "message": "exists"}}

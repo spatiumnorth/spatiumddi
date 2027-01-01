@@ -30,6 +30,7 @@ from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.dhcp import DHCPMACBlock, DHCPServerGroup
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.deny_filter import server_deny_entries
+from app.services.dhcp.mac_blocks import block_in_force
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
 
 
@@ -254,8 +255,17 @@ async def create_mac_block(
             DHCPMACBlock.mac_address == body.mac_address,
         )
     )
-    if existing.scalar_one_or_none() is not None:
-        raise HTTPException(status_code=409, detail="This MAC is already blocked in the group")
+    held = existing.scalar_one_or_none()
+    if held is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This MAC is already blocked in the group"
+                if block_in_force(held)
+                else "The group has a block for this MAC that is switched off or has ended; "
+                "edit that block to put it in force again."
+            ),
+        )
 
     block = DHCPMACBlock(
         group_id=group_id,

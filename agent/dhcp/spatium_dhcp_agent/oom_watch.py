@@ -10,7 +10,7 @@ child of this process, so there is no exit status to read. The cgroup's own
 ``oom_kill`` counter is the signal instead: the agent samples it on every
 tick of its supervisor loop, and when it moved since the last look something
 in the container was killed by the OOM killer. That is not always Kea: the
-agent's own ``kea-dhcpX -t`` config preflight loads the whole config and can be
+agent's own ``kea-dhcpX -T`` config preflight loads the whole config and can be
 the victim, as can radvd. So a move is only recorded when Kea did not survive
 it, read from the entrypoint's pid files: a pid that is gone, or that changed
 since the previous tick, is a killed Kea (the supervise loop restarts it two

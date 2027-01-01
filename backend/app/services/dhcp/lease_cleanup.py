@@ -525,12 +525,15 @@ SCOPE_DELETE_INLINE_DEADLINE_S = 10.0
 
 
 async def scope_lease_counts(db: AsyncSession, scope_id: uuid.UUID) -> tuple[int, int]:
-    """``(leases, lease mirrors)`` a scope delete tears down: the scope's lease
-    rows, and the ``auto_from_lease`` rows of its subnet at their addresses.
-    Counted for the audit row before the teardown runs (#3733)."""
+    """``(leases, lease mirrors)`` a scope delete tears down: the addresses the
+    scope has leases for (each HA peer holds a row of its own, #7248), and the
+    ``auto_from_lease`` rows of its subnet at those addresses. Counted for the
+    audit row before the teardown runs (#3733)."""
     leases = (
         await db.execute(
-            select(func.count()).select_from(DHCPLease).where(DHCPLease.scope_id == scope_id)
+            select(func.count(func.distinct(DHCPLease.ip_address))).where(
+                DHCPLease.scope_id == scope_id
+            )
         )
     ).scalar_one()
     subnet_id = (

@@ -183,7 +183,7 @@ export function AboutPage() {
     staleTime: 60 * 60 * 1000,
     retry: 1,
   });
-  const version = versionInfo?.version ?? __APP_VERSION__;
+  const version = versionInfo?.version;
   const applianceMode = versionInfo?.appliance_mode ?? false;
   const tenantUser = useTenantUser();
   const notice = useText(NOTICE_PATH, !tenantUser);
@@ -200,7 +200,7 @@ export function AboutPage() {
             className="break-all font-mono text-sm"
             data-testid="about-version"
           >
-            Version {version}
+            {version && `Version ${version}`}
           </p>
         </header>
 

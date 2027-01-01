@@ -14,7 +14,13 @@ from sqlalchemy import func, or_, select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE, MAX_PAGE_SIZE, Page, paginate
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import (
+    WinRMSettings,
+    readable_credentials,
+    stored_credentials_or_422,
+    unreadable_credentials,
+    winrm_settings_from_blob,
+)
 from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._leases import LeaseResponse, apply_lease_filters, enrich_leases
 from app.core.agent_wake import (
@@ -782,6 +788,11 @@ def _queue_first_health_check(server_id: uuid.UUID) -> None:
         logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
+# The FortiGate settings the edit dialog fills in, and sends, when the stored
+# ones cannot be read.
+_FORTIGATE_UNREADABLE_FORM: dict[str, Any] = {"vdom": "root", "verify_tls": True}
+
+
 def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
     """422 when an edit keeps the stored WinRM password or FortiGate token but
     moves the WinRM port or checks the connection less strictly."""
@@ -797,7 +808,7 @@ def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
     try:
         stored = decrypt_dict(server.credentials_encrypted)
     except ValueError:
-        return  # nothing readable is kept; the merge below reports it
+        return  # nothing readable is kept; the merge below asks for the whole set
     if isinstance(windows, WindowsCredentialsInput):
         require_secret_for_weaker_tls(
             stored,
@@ -971,21 +982,21 @@ async def update_server(
             if not patch:
                 # Empty WindowsCredentialsInput — treat as no-op.
                 pass
-            elif s.credentials_encrypted:
-                from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
+            elif (existing := readable_credentials(s.credentials_encrypted)) is not None:
                 # Merge: a key the request does not carry keeps its stored
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
-                existing = decrypt_dict(s.credentials_encrypted)
                 before_creds = dict(existing)
                 existing.update(patch)
                 s.credentials_encrypted = encrypt_dict(existing)
                 changes["windows_credentials_updated"] = sorted(patch.keys())
                 winrm_diff = winrm_settings_diff(before_creds, existing)
             else:
-                # No stored creds — require a full username/password on first set.
+                # Nothing stored, or nothing that can be read (#7296): what
+                # was typed is the whole set.
                 if not patch.get("username") or not patch.get("password"):
+                    if s.credentials_encrypted:
+                        raise unreadable_credentials("both the user name and the password")
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -1012,23 +1023,25 @@ async def update_server(
             changes["cloud_credentials_cleared"] = True
         else:
             patch = {k: v for k, v in body.cloud_credentials.items() if v is not None}
-            if s.credentials_encrypted:
-                from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
-                existing = decrypt_dict(s.credentials_encrypted)
+            existing = readable_credentials(s.credentials_encrypted)
+            if existing is not None:
                 existing.update(patch)
                 s.credentials_encrypted = encrypt_dict(existing)
                 changes["cloud_credentials_updated"] = sorted(patch.keys())
-            else:
-                if not patch.get("api_token"):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="First-time cloud credentials require an 'api_token'.",
-                    )
+            elif patch.get("api_token"):
                 patch.setdefault("vdom", "root")
                 patch.setdefault("verify_tls", True)
                 s.credentials_encrypted = encrypt_dict(patch)
                 changes["cloud_credentials_set"] = True
+            elif not s.credentials_encrypted:
+                raise HTTPException(
+                    status_code=400,
+                    detail="First-time cloud credentials require an 'api_token'.",
+                )
+            elif any(_FORTIGATE_UNREADABLE_FORM.get(k) != v for k, v in patch.items()):
+                raise unreadable_credentials("the API token")
+            # Else: what the edit dialog sends with every save when it cannot
+            # read the settings; the stored blob stays as it is (#7296).
 
     audit_payload = body.model_dump(
         mode="json", exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
@@ -1224,8 +1237,6 @@ async def test_windows_credentials_endpoint(
       * **Post-save** (existing server) — pass ``server_id`` only;
         stored Fernet-encrypted credentials are decrypted and used.
     """
-    from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
     if body.credentials is not None:
         host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
@@ -1245,7 +1256,9 @@ async def test_windows_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(s.credentials_encrypted)
+            existing = stored_credentials_or_422(
+                s.credentials_encrypted, "the user name and the password"
+            )
             require_secret_for_changed_connection(
                 SimpleNamespace(
                     **{
@@ -1277,7 +1290,7 @@ async def test_windows_credentials_endpoint(
             raise HTTPException(status_code=404, detail="Server not found")
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(s.credentials_encrypted)
+        creds = stored_credentials_or_422(s.credentials_encrypted, "the user name and the password")
         require_secret_for_changed_connection(
             s,
             {"host": body.host},
@@ -1323,7 +1336,7 @@ async def test_fortigate_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(s.credentials_encrypted)
+            existing = stored_credentials_or_422(s.credentials_encrypted, "the API token")
             require_secret_for_changed_connection(
                 SimpleNamespace(
                     **{**VERIFY_TLS_DEFAULTS, **existing, "host": s.host, "port": s.port}
@@ -1358,7 +1371,7 @@ async def test_fortigate_credentials_endpoint(
             raise HTTPException(status_code=404, detail="Server not found")
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(s.credentials_encrypted)
+        creds = stored_credentials_or_422(s.credentials_encrypted, "the API token")
         require_secret_for_changed_connection(
             s,
             {"host": body.host, "port": body.port},

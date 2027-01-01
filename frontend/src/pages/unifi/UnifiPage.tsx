@@ -786,6 +786,7 @@ export function ControllerModal({
               hint={mustEnterKey ? reask.hint : undefined}
             >
               <input
+                autoComplete="new-password"
                 type="password"
                 className={`${inputCls} font-mono text-[11px]`}
                 value={apiKey}
@@ -827,6 +828,7 @@ export function ControllerModal({
                 hint={mustEnterPassword ? reask.hint : undefined}
               >
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={password}

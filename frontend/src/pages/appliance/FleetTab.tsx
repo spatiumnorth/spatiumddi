@@ -1760,6 +1760,9 @@ export function FleetTab({
                     onDelete={(row) => setDeleteTarget(row)}
                     onReauthorize={openApproval}
                     onPermanentDelete={(row) => setPermanentDeleteTarget(row)}
+                    // A node joining for the first time has no cluster_role
+                    // yet, so its row is in this table (#7308).
+                    onClearClusterState={(row) => setClearStateTarget(row)}
                   />
                 </div>
               )}

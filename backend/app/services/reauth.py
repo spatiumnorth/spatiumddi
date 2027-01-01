@@ -38,7 +38,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from app.core.security import verify_password
-from app.services.mfa import decrypt_secret, verify_totp
+from app.services.mfa import decrypt_secret, is_readable, verify_totp
 
 if TYPE_CHECKING:
     from app.models.auth import User
@@ -54,6 +54,7 @@ class ReauthOutcome(Enum):
     SIGN_IN_TOO_OLD = "sign_in_too_old"  # external-auth user; sign in again (#1241)
     REAUTH_REQUIRED = "reauth_required"  # OIDC / SAML user; re-authenticate at the IdP (#1354)
     PROVIDER_UNAVAILABLE = "provider_unavailable"  # directory could not answer (#1354)
+    FACTOR_UNREADABLE = "factor_unreadable"  # stored under a lost key (#7295)
 
 
 def _totp_ok(user: User, code: str | None, *, at: datetime | None = None) -> bool:
@@ -119,6 +120,10 @@ def reverify_operator(
     # the password check is never silently skipped for a credentialed account.
     if not user.totp_enabled:
         return ReauthOutcome.MFA_REQUIRED
+    # No code can match a secret that cannot be decrypted, so no answer is
+    # judged and none is counted as wrong (#7295).
+    if user.totp_secret_encrypted is not None and not is_readable(user.totp_secret_encrypted):
+        return ReauthOutcome.FACTOR_UNREADABLE
     if _totp_ok(user, totp_code, at=totp_at):
         return ReauthOutcome.OK
     return ReauthOutcome.BAD_CREDENTIAL

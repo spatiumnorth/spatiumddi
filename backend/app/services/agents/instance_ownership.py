@@ -32,7 +32,9 @@ A second MACHINE is a different case (#7220): it has its own identity, and
 reaches a server only by registering under the same name. That registration is
 refused while the server's own agent was heard from within
 :data:`NAME_HOLDER_QUIET_AFTER`, whether or not it names a process
-(:func:`refuse_name_takeover`, DNS and DHCP).
+(:func:`refuse_name_takeover`, DNS and DHCP). An appliance's DNS engine switch
+is not that case, and is not asked (#7313, :func:`engine_switch_marker`). A
+new identity that is let in ends the episode (:func:`end_duplicate_episode`).
 
 Shared by any agent-backed server model carrying the six ownership columns
 (``agent_instance`` / ``agent_instance_seen_at`` / ``agent_instances_displaced``
@@ -134,10 +136,32 @@ def name_in_use_response(kind: str, server_name: str) -> JSONResponse:
                 f"Another agent is registered as {kind} server '{server_name}' and was "
                 "heard from within the last minute. Every agent needs its own server "
                 "name: give this one another, or stop the other one. A replacement "
-                "is let in by itself about a minute after the old agent stops."
+                "is let in by itself about a minute after the old agent stops. An "
+                f"agent that has run as '{server_name}' before keeps that server's "
+                "identity under a new name too: clear its agent state directory (or "
+                "volume) along with renaming it."
             )
         },
     )
+
+
+def engine_switch_marker(driver: str) -> str:
+    """What a DNS server row holds in ``agent_fingerprint`` between a Fleet
+    save that hands it to an appliance's new engine and that engine's
+    registration (#7313). The save has to write the new driver on the row
+    (#1856), after which nothing else tells the new engine's agent from a
+    second machine. Not a SHA-256, so no agent sends it."""
+    return f"engine-switch:{driver}"
+
+
+def end_duplicate_episode(server: DNSServer | DHCPServer) -> None:
+    """Forget the refused registrations: the agent with another identity has
+    been let in (#7313), so there is no second one left to report. Left in
+    place, the next refusal within :data:`DUPLICATE_WINDOW` would join it and
+    the two would read as one long duplicate."""
+    server.duplicate_agent_first_at = None
+    server.duplicate_agent_last_at = None
+    server.duplicate_agent_ip = None
 
 
 async def lock_agent_name(db: AsyncSession, kind: str, name: str) -> None:
