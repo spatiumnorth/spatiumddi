@@ -130,6 +130,18 @@ if [ -r "$HOST_ENV" ]; then
     done < "$HOST_ENV"
 fi
 
+# #6790 — spatium-pair leaves role-config 0600 root (the pairing code stands
+# in it), so the unprivileged supervisor cannot read its role there. Read it
+# here, still as root, and pass on the ROLE= value and nothing else of that
+# file. It wins over the copy .env took of it at first boot.
+HOST_ROLE_CONFIG=/etc/spatiumddi-host/role-config
+if [ -r "$HOST_ROLE_CONFIG" ]; then
+    _role=$(sed -n 's/^ROLE=//p' "$HOST_ROLE_CONFIG" | tail -n 1 | tr -d "\"'")
+    if [ -n "$_role" ]; then
+        export APPLIANCE_ROLE="$_role"
+    fi
+fi
+
 # Drop privileges to the unprivileged spatium user. ``su-exec spatium``
 # (no ``:group`` suffix) calls initgroups() so the user's supplementary
 # group set comes through. Phase 7: no docker group. The one extra group

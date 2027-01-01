@@ -83,6 +83,10 @@ scripts/lint_docs_drift.py
 # the large-table list) over synthetic migration text.
 scripts/lint_migrations.py
 
+# test_release_migration_order_7423.py loads it (#7423): the comparison that
+# keeps an upgrade from a release from skipping a migration.
+scripts/release_schema_heads.py
+
 # test_check_blocklist_catalog.py (#3522) loads the monthly blocklist-catalog
 # feed check (and, through it, backend/app/services/dns_blocklist_parse.py)
 # and pins one finding per failure shape -- dead URL, HTML page, shrunken,
@@ -242,6 +246,10 @@ charts/spatiumddi/templates/api.yaml
 k8s/base/api.yaml
 docker-compose.yml
 docker-compose.dev.yml
+
+# test_compose_files_7191.py (#7191, #7197) reads the two above and the
+# standalone DHCP agent file.
+docker-compose.agent-dhcp.yml
 
 # test_check_contributors.py runs the weekly README Contributors check's
 # script as a subprocess, so editing it (or its ignore list) must run it.

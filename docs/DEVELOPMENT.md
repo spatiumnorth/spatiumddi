@@ -249,7 +249,7 @@ entirely normal and scans as nothing.
 `make test` runs `python -m pytest -n auto` (pytest-xdist), one worker
 per CPU. Each worker **carves its own throwaway database** off the same
 Postgres instance — `spatiumddi_test_gw0`, `spatiumddi_test_gw1`, … — so
-the session-scoped schema reset and per-test `TRUNCATE` can't step on
+the session-scoped schema reset and per-test reset (`tests/_db_reset.py`) can't step on
 another worker's data. The non-xdist case (`pytest` with no `-n`) falls
 back to the unsuffixed base database name.
 
@@ -413,6 +413,16 @@ above. Such a push run uploads
 `backend-skipped-tested-in-merge-queue-attempt-<n>`, and the release gate
 accepts the `merge_group` run itself as the full run of the tagged commit.
 
+A **release branch** has a merge queue of its own, so a push to
+`release/X.Y.Z` skips the shards in the same way, on a run from
+`gh-readonly-queue/release/X.Y.Z/` only. The PR-head path is for `main` only,
+and the release gate still accepts only the queue of `main`.
+
+In a merge group the `changes` job also runs `ruff check` before the shards
+start. Two PRs that each pass can break each other, for example when one
+removes a name that the other starts to use; the group then fails in a minute
+instead of after the whole suite.
+
 ### What a new endpoint needs
 
 Per [`CONTRIBUTING.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/CONTRIBUTING.md), every new API endpoint needs
@@ -453,7 +463,7 @@ triggered on push to `main` and on every pull request:
 
 | Job | What it does |
 |---|---|
-| **Backend — Lint & Type Check** (`backend-lint`) | `pip install -c requirements.txt -e ".[dev]"` on Python 3.12 (the pinned set, #3693), then `ruff check`, `black --check`, `mypy app`, **plus the migration-shape linter** (`python3 scripts/lint_migrations.py` — see §8), the **version-pin manifest linter** (`python3 scripts/lint_versions.py` — see §9) and the **workflow shell-status linter** (`python3 scripts/lint_workflow_shell.py` — see §10). |
+| **Backend — Lint & Type Check** (`backend-lint`) | `pip install -c requirements.txt -e ".[dev]"` on Python 3.12 (the pinned set, #3693), then `ruff check`, `black --check`, `mypy app`, **plus the migration-shape linter** (`python3 scripts/lint_migrations.py` — see §8), the **migration order of every release** (`python3 scripts/release_schema_heads.py --order` — see §8), the **version-pin manifest linter** (`python3 scripts/lint_versions.py` — see §9) and the **workflow shell-status linter** (`python3 scripts/lint_workflow_shell.py` — see §10). |
 | **Backend — Tests** (`backend-test`) | A required-check aggregator over **twelve** parallel `backend-test-shard` jobs. Each shard spins up `postgres:16-alpine` + `redis:8.10.2-alpine` services, runs `alembic upgrade head`, then `pytest -n auto --splits 12 --group N --store-durations --clean-durations` (pytest-split selects the shard's slice, **balanced by duration** from the committed `backend/.test_durations` — see §Shard balancing; `-n auto` parallelizes it across the runner's vCPUs, each xdist worker on its own `spatiumddi_test_gw<N>` DB). On a PR the `changes` job may first narrow the run to the test files the diff can affect (#1020 — see §Test-impact selection). The aggregator passes only if all twelve shards pass; on a full run it also merges the shards' measured durations into a `test-durations` artifact, and on a full `main` run (a push that ran the shards, the daily schedule or a dispatch) it builds the `test-impact-map` artifact from the shards' coverage contexts. A push to `main` whose tree a green full PR run already tested skips the shards (#2429 — see §Skipping the shards on a push to main). Coverage is otherwise **not** collected here (#1019). |
 | **Frontend — Lint & Type Check** (`frontend-lint`) | Node 24, `npm install`, then `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm test`. |
 | **Frontend — Build** (`frontend-build`) | Node 24, `npm install`, `npm run build`. |
@@ -704,6 +714,21 @@ python3 scripts/lint_migrations.py              # what CI runs (exit 1 on non-ba
 python3 scripts/lint_migrations.py --show       # every finding, baselined or not
 ```
 
+#### A released migration keeps its place (#7423)
+
+A database that a release brought up to date stands at that release's last
+migration, and Alembic takes everything before it as done. So a migration
+may only be added after the last one of every release. When a hotfix takes a
+migration out of the next release's branch, the branch gets the hotfix's
+order: that migration directly after the last released one, the others behind
+it. Otherwise an upgrade from the hotfix skips the others, ends at the newest
+revision, and `/health/ready` still says `"schema": "ok"`. The `backend-lint`
+job compares every release tag, candidates included:
+
+```bash
+python3 scripts/release_schema_heads.py --order   # exit 1 when an upgrade would skip one
+```
+
 #### Safe DDL on large tables, and migration timeouts (#1253)
 
 `alembic/env.py` bounds how long an `upgrade` can wait or run
@@ -932,7 +957,7 @@ entry would read under `## Unreleased` and starting with a section heading:
 - `abcdef012345` — #1234, what the migration does.
 ```
 
-Sections are `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+Sections are `Highlights`, `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
 `Security`, `Migrations` and `Breaking`; one fragment may use several. The
 issue number leads the name so fragments fold in issue order, and the slug
 keeps two PRs for one issue apart. A line starting with `#` in column 0 is
@@ -944,6 +969,14 @@ release gate, because the fold would otherwise skip it. CI's Backend Lint
 job validates the directory (`make changelog-check`, also part of
 `make ci`), and the `changes` job warns on a PR that edits `CHANGELOG.md`
 directly.
+
+**Highlights.** Every release section opens with `### Highlights`, three to
+eight changes a reader should not miss. A PR that makes such a change adds
+the section to its own fragment; release prep reads the whole list of
+changes for more, then picks, orders and trims. Figures must be measured,
+and say on what. `release.yml` refuses a final release whose section does
+not open with it (`scripts/changelog_assemble.py --require-highlights X`);
+a pre-release is not asked.
 
 **Screenshots for the release notes (#5623).** Every new UI feature in the
 notes carries a screenshot. Each `### Added` bullet that shows up in the UI

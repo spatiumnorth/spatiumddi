@@ -15,8 +15,15 @@ keeps the second case covered; a stale file is not wrong, it just answers
     python3 scripts/release_schema_heads.py            # print the table
     python3 scripts/release_schema_heads.py --write    # rewrite the JSON file
     python3 scripts/release_schema_heads.py --check    # exit 1 if the file is stale
+    python3 scripts/release_schema_heads.py --order    # exit 1 if a release's upgrade skips one
 
-Reads git objects only (never the working tree), and parses migration files
+``--order`` is the upgrade check CI runs (#7423). A database a release brought
+up to date stands at that release's head, and Alembic takes everything BEFORE
+that revision in this tree as done. So a migration put in front of a released
+head is never run there, and nothing reports it. The migrations before each
+release's head must therefore be the same here as at its tag.
+
+Reads git objects (only ``--order`` also reads the working tree), and parses migration files
 with ``ast`` rather than importing them, so it runs on any Python 3.9+ with
 no dependencies.
 """
@@ -41,6 +48,11 @@ VERSIONS_DIR = "backend/alembic/versions"
 # pre-release tags are left out: nightlies are versioned 0.0.0-<date>+<sha>
 # and record themselves at runtime.
 _RELEASE_TAG = re.compile(r"^(\d{4}\.\d{2}\.\d{2}-\d+|\d+\.\d+\.\d+)$")
+
+
+# ``--order`` also asks about candidates: people install them, and 1.1.2's were
+# the first to have the order that a branch lacked.
+_ORDER_TAG = re.compile(r"^\d+\.\d+\.\d+(-(rc|soak|beta)\.\d+)?$")
 
 
 def _git(*args: str) -> bytes:
@@ -85,14 +97,13 @@ def _parse_revision(source: str) -> tuple[str | None, tuple[str, ...]]:
     return revision, down
 
 
-def heads_at(ref: str) -> list[str]:
-    """The Alembic head(s) of the migration tree as it was at ``ref``."""
+def _graph_at(ref: str) -> dict[str, tuple[str, ...]]:
+    """``{revision: down_revisions}`` of the migration tree as it was at ``ref``."""
     try:
         archive = _git("archive", ref, VERSIONS_DIR)
     except subprocess.CalledProcessError:
-        return []
-    revisions: set[str] = set()
-    referenced: set[str] = set()
+        return {}
+    graph: dict[str, tuple[str, ...]] = {}
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         for member in tar.getmembers():
             if not member.isfile() or not member.name.endswith(".py"):
@@ -102,9 +113,59 @@ def heads_at(ref: str) -> list[str]:
                 continue
             rev, down = _parse_revision(handle.read().decode("utf-8"))
             if rev:
-                revisions.add(rev)
-                referenced.update(down)
-    return sorted(revisions - referenced)
+                graph[rev] = down
+    return graph
+
+
+def _working_graph() -> dict[str, tuple[str, ...]]:
+    graph: dict[str, tuple[str, ...]] = {}
+    for path in (REPO / VERSIONS_DIR).glob("*.py"):
+        rev, down = _parse_revision(path.read_text(encoding="utf-8"))
+        if rev:
+            graph[rev] = down
+    return graph
+
+
+def _upto(graph: dict[str, tuple[str, ...]], head: str) -> set[str]:
+    """``head`` and everything Alembic takes as done on a database that is at it."""
+    done: set[str] = set()
+    todo = [head]
+    while todo:
+        rev = todo.pop()
+        if rev not in done:
+            done.add(rev)
+            todo.extend(graph.get(rev, ()))
+    return done
+
+
+def order_problems(
+    tree: dict[str, tuple[str, ...]], releases: dict[str, dict[str, tuple[str, ...]]]
+) -> tuple[list[str], int]:
+    """What an upgrade from each release to ``tree`` would skip, and how many were compared.
+
+    A release whose head this tree does not have is left out: it is a newer
+    release, or one of a branch that is not merged here yet.
+    """
+    problems: list[str] = []
+    compared = 0
+    for tag, graph in releases.items():
+        heads = sorted(set(graph) - {d for downs in graph.values() for d in downs})
+        if len(heads) != 1 or heads[0] not in tree:
+            continue
+        compared += 1
+        ran = _upto(graph, heads[0])
+        for rev in sorted(_upto(tree, heads[0]) - ran):
+            problems.append(f"{tag}: an upgrade from it never runs {rev}")
+        for rev in sorted(ran - _upto(tree, heads[0])):
+            what = "runs it a second time" if rev in tree else "has no such migration any more"
+            problems.append(f"{tag}: it ran {rev}, and this tree {what}")
+    return problems, compared
+
+
+def heads_at(ref: str) -> list[str]:
+    """The Alembic head(s) of the migration tree as it was at ``ref``."""
+    graph = _graph_at(ref)
+    return sorted(set(graph) - {d for downs in graph.values() for d in downs})
 
 
 def build() -> dict[str, str]:
@@ -137,7 +198,21 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write", action="store_true", help=f"rewrite {OUT.relative_to(REPO)}")
     mode.add_argument("--check", action="store_true", help="exit 1 when the file is stale")
+    mode.add_argument(
+        "--order", action="store_true", help="exit 1 when an upgrade from a release skips one"
+    )
     args = parser.parse_args()
+
+    if args.order:
+        tags = [t for t in _git("tag", "-l").decode().split() if _ORDER_TAG.match(t)]
+        problems, compared = order_problems(_working_graph(), {t: _graph_at(t) for t in tags})
+        for line in problems:
+            print(line, file=sys.stderr)
+        if not compared:
+            print("no release tag to compare with: fetch the tags first", file=sys.stderr)
+            return 1
+        print(f"{compared} releases compared, {len(problems)} problem(s)")
+        return 1 if problems else 0
 
     text = render(build())
     if args.write:

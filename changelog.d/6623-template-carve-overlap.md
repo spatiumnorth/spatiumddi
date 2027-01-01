@@ -1,0 +1,3 @@
+### Fixed
+
+- **A block template no longer creates a subnet over a live one** ([#6623](https://github.com/spatiumnorth/spatiumddi/issues/6623)). New IP Block, Apply and Reapply to all only looked at the subnets directly under the block, so a template's child layout could put a second subnet over one held by the parent or a child block, and both then handed out the same addresses. A child that overlaps any live subnet of the IP space is now refused, as New Subnet refuses it; Reapply to all skips that block with the reason. A subnet the template carved earlier and a child block now holds is left as it is, not carved again. Existing overlapping pairs are not changed: move one of them to the Trash.

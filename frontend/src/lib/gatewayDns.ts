@@ -54,7 +54,7 @@ export function isDefaultGatewayHostnameInput(
 const STALE_REASON_TEXT: Record<string, string> = {
   "ip-deleted": "The IPAM address this record belonged to no longer exists.",
   "ip-orphan":
-    "The IPAM address is an orphan (no longer inside any managed subnet), so IPAM no longer publishes DNS for it.",
+    "The IPAM address was deleted (marked as orphan), so IPAM no longer publishes DNS for it.",
   "no-hostname":
     "The IPAM address has no hostname, so IPAM no longer publishes DNS for it.",
   "dynamic-lease-untracked":

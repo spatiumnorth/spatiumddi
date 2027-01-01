@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
   applianceClusterApi,
@@ -17,6 +17,8 @@ import {
  */
 
 const MAX_POINTS = 90; // ~3 min of history at the 2s stream cadence
+/** The width of the load chart in time: what its heading names. */
+export const HISTORY_WINDOW_MS = 3 * 60_000;
 
 // Shared palette — the Console view (#416) reuses these so its chips /
 // charts match the Overview exactly without re-declaring the hex.
@@ -28,7 +30,8 @@ export const VIOLET = "#8b5cf6";
 export const SLATE = "#64748b";
 
 export interface HistPoint {
-  i: number;
+  /** When the sample arrived, in ms since the epoch. */
+  t: number;
   cpu: number | null;
   mem: number | null;
 }
@@ -81,7 +84,6 @@ export function useClusterHealthStream() {
   const [snapshot, setSnapshot] = useState<ClusterHealthSnapshot | null>(null);
   const [history, setHistory] = useState<HistPoint[]>([]);
   const [connected, setConnected] = useState(false);
-  const seq = useRef(0);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -96,7 +98,7 @@ export function useClusterHealthStream() {
           snap.memory_capacity_bytes,
         );
         setHistory((prev) => {
-          const next = [...prev, { i: seq.current++, cpu, mem }];
+          const next = [...prev, { t: Date.now(), cpu, mem }];
           return next.length > MAX_POINTS
             ? next.slice(next.length - MAX_POINTS)
             : next;

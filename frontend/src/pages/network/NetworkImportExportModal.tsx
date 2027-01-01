@@ -11,6 +11,7 @@ import {
   type NetworkSnmpVersion,
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
+import { usePreviewResult } from "@/lib/previewResult";
 import { errMsg, inputCls } from "./_shared";
 
 const EXPORT_COLUMNS = [
@@ -241,20 +242,30 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
 
   const [csvText, setCsvText] = useState("");
   const [defaultCommunity, setDefaultCommunity] = useState("public");
-  const [parsed, setParsed] = useState<ParsedRow[] | null>(null);
-  const [results, setResults] = useState<
-    { rowIndex: number; ok: boolean; error?: string }[] | null
-  >(null);
+  // What an import did: the rows it sent, and how each one ended.
+  const [done, setDone] = useState<{
+    rows: ParsedRow[];
+    results: { rowIndex: number; ok: boolean; error?: string }[];
+  } | null>(null);
+  // #6913 — the rows carry the community, so they last only while the CSV and
+  // the default community stay as they were.
+  const [preview, beginPreview] = usePreviewResult<
+    { csvText: string; defaultCommunity: string },
+    ParsedRow[]
+  >({ csvText, defaultCommunity });
+  const parsed = done?.rows ?? preview?.value ?? null;
+  const results = done?.results;
 
   function handleFile(file: File) {
     file.text().then(setCsvText);
   }
 
   function handlePreview() {
-    setResults(null);
+    setDone(null);
+    const req = beginPreview();
     const rows = parseCsv(csvText);
     if (rows.length < 2) {
-      setParsed([]);
+      req.accept([]);
       return;
     }
     const headers = rows[0].map((h) => h.trim().toLowerCase());
@@ -271,17 +282,20 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
         ),
       );
     }
-    setParsed(out);
+    req.accept(out);
   }
 
   const validRows = parsed?.filter((p) => p.payload) ?? [];
+  // Only the rows of the preview that still matches can be imported.
+  const sendable = preview?.value.filter((p) => p.payload) ?? [];
 
   const importMut = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (rows: ParsedRow[]) => {
+      const sent = rows.filter((p) => p.payload);
       const settled = await Promise.allSettled(
-        validRows.map((r) => networkApi.createDevice(r.payload!)),
+        sent.map((r) => networkApi.createDevice(r.payload!)),
       );
-      return validRows.map((r, i) => {
+      return sent.map((r, i) => {
         const s = settled[i];
         if (s.status === "fulfilled") return { rowIndex: r.rowIndex, ok: true };
         return {
@@ -291,8 +305,8 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
         };
       });
     },
-    onSuccess: (out) => {
-      setResults(out);
+    onSuccess: (out, rows) => {
+      setDone({ rows, results: out });
       qc.invalidateQueries({ queryKey: ["network-devices"] });
     },
   });
@@ -300,138 +314,142 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Import Network Devices" onClose={onClose} wide>
       <div className="space-y-3 text-sm">
-        <p className="text-xs text-muted-foreground">
-          CSV columns: <span className="font-mono">name</span>,{" "}
-          <span className="font-mono">ip_address</span>,{" "}
-          <span className="font-mono">ip_space_name</span> (or{" "}
-          <span className="font-mono">ip_space_id</span>) are required.
-          Optional:{" "}
-          <span className="font-mono">
-            hostname, device_type, description, snmp_version, snmp_port,
-            community, is_active
-          </span>
-          .
-        </p>
-        <p className="text-xs text-amber-700 dark:text-amber-400">
-          Note: exports never include SNMP credentials. For v1/v2c rows missing
-          a <span className="font-mono">community</span> column, the default
-          below is used. For v3 rows, add{" "}
-          <span className="font-mono">v3_security_name</span>,{" "}
-          <span className="font-mono">v3_auth_key</span>, and{" "}
-          <span className="font-mono">v3_priv_key</span> columns explicitly.
-        </p>
+        <fieldset disabled={importMut.isPending} className="min-w-0 space-y-3">
+          <p className="text-xs text-muted-foreground">
+            CSV columns: <span className="font-mono">name</span>,{" "}
+            <span className="font-mono">ip_address</span>,{" "}
+            <span className="font-mono">ip_space_name</span> (or{" "}
+            <span className="font-mono">ip_space_id</span>) are required.
+            Optional:{" "}
+            <span className="font-mono">
+              hostname, device_type, description, snmp_version, snmp_port,
+              community, is_active
+            </span>
+            .
+          </p>
+          <p className="text-xs text-amber-700 dark:text-amber-400">
+            Note: exports never include SNMP credentials. For v1/v2c rows
+            missing a <span className="font-mono">community</span> column, the
+            default below is used. For v3 rows, add{" "}
+            <span className="font-mono">v3_security_name</span>,{" "}
+            <span className="font-mono">v3_auth_key</span>, and{" "}
+            <span className="font-mono">v3_priv_key</span> columns explicitly.
+          </p>
 
-        <div className="flex items-center gap-2">
-          <label
-            htmlFor="network-import-export-default-community-v1-v2c"
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Default community (v1/v2c)
-          </label>
-          <input
-            id="network-import-export-default-community-v1-v2c"
-            type="text"
-            value={defaultCommunity}
-            onChange={(e) => setDefaultCommunity(e.target.value)}
-            placeholder="public"
-            className={`${inputCls} max-w-[200px] py-1 text-xs`}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent">
-            <Upload className="h-3.5 w-3.5" /> Choose CSV file
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="network-import-export-default-community-v1-v2c"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              Default community (v1/v2c)
+            </label>
             <input
-              type="file"
-              accept=".csv,text/csv"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleFile(f);
-              }}
+              id="network-import-export-default-community-v1-v2c"
+              type="text"
+              value={defaultCommunity}
+              onChange={(e) => setDefaultCommunity(e.target.value)}
+              placeholder="public"
+              className={`${inputCls} max-w-[200px] py-1 text-xs`}
             />
-          </label>
-          <button
-            type="button"
-            onClick={handlePreview}
-            disabled={!csvText.trim()}
-            className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
-          >
-            Preview
-          </button>
-        </div>
+          </div>
 
-        <textarea
-          value={csvText}
-          onChange={(e) => setCsvText(e.target.value)}
-          rows={6}
-          placeholder="…or paste CSV here"
-          className={`${inputCls} font-mono text-[11px]`}
-        />
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent">
+              <Upload className="h-3.5 w-3.5" /> Choose CSV file
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleFile(f);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handlePreview}
+              disabled={!csvText.trim()}
+              className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
+            >
+              Preview
+            </button>
+          </div>
 
-        {parsed && (
-          <div className="rounded-md border">
-            <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-2 text-xs">
-              <span>
-                {validRows.length} valid · {parsed.length - validRows.length}{" "}
-                error{parsed.length - validRows.length === 1 ? "" : "s"}
-              </span>
-            </div>
-            <div className="max-h-64 overflow-auto">
-              <table className="w-full text-[11px]">
-                <thead>
-                  <tr className="border-b bg-muted/10 text-left">
-                    <th className="px-2 py-1">Row</th>
-                    <th className="px-2 py-1">Name</th>
-                    <th className="px-2 py-1">IP</th>
-                    <th className="px-2 py-1">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {parsed.map((r) => {
-                    const result = results?.find(
-                      (x) => x.rowIndex === r.rowIndex,
-                    );
-                    return (
-                      <tr key={r.rowIndex} className="border-b last:border-0">
-                        <td className="px-2 py-1 tabular-nums text-muted-foreground">
-                          {r.rowIndex}
-                        </td>
-                        <td className="px-2 py-1">{r.payload?.name ?? "—"}</td>
-                        <td className="px-2 py-1 font-mono">
-                          {r.payload?.ip_address ?? "—"}
-                        </td>
-                        <td className="px-2 py-1">
-                          {result ? (
-                            result.ok ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-600">
-                                <CheckCircle2 className="h-3 w-3" /> created
+          <textarea
+            value={csvText}
+            onChange={(e) => setCsvText(e.target.value)}
+            rows={6}
+            placeholder="…or paste CSV here"
+            className={`${inputCls} font-mono text-[11px]`}
+          />
+
+          {parsed && (
+            <div className="rounded-md border">
+              <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-2 text-xs">
+                <span>
+                  {validRows.length} valid · {parsed.length - validRows.length}{" "}
+                  error{parsed.length - validRows.length === 1 ? "" : "s"}
+                </span>
+              </div>
+              <div className="max-h-64 overflow-auto">
+                <table className="w-full text-[11px]">
+                  <thead>
+                    <tr className="border-b bg-muted/10 text-left">
+                      <th className="px-2 py-1">Row</th>
+                      <th className="px-2 py-1">Name</th>
+                      <th className="px-2 py-1">IP</th>
+                      <th className="px-2 py-1">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {parsed.map((r) => {
+                      const result = results?.find(
+                        (x) => x.rowIndex === r.rowIndex,
+                      );
+                      return (
+                        <tr key={r.rowIndex} className="border-b last:border-0">
+                          <td className="px-2 py-1 tabular-nums text-muted-foreground">
+                            {r.rowIndex}
+                          </td>
+                          <td className="px-2 py-1">
+                            {r.payload?.name ?? "—"}
+                          </td>
+                          <td className="px-2 py-1 font-mono">
+                            {r.payload?.ip_address ?? "—"}
+                          </td>
+                          <td className="px-2 py-1">
+                            {result ? (
+                              result.ok ? (
+                                <span className="inline-flex items-center gap-1 text-emerald-600">
+                                  <CheckCircle2 className="h-3 w-3" /> created
+                                </span>
+                              ) : (
+                                <span
+                                  role="alert"
+                                  className="inline-flex items-center gap-1 text-red-600"
+                                >
+                                  <AlertCircle className="h-3 w-3" />{" "}
+                                  {result.error}
+                                </span>
+                              )
+                            ) : r.error ? (
+                              <span role="alert" className="text-red-600">
+                                {r.error}
                               </span>
                             ) : (
-                              <span
-                                role="alert"
-                                className="inline-flex items-center gap-1 text-red-600"
-                              >
-                                <AlertCircle className="h-3 w-3" />{" "}
-                                {result.error}
-                              </span>
-                            )
-                          ) : r.error ? (
-                            <span role="alert" className="text-red-600">
-                              {r.error}
-                            </span>
-                          ) : (
-                            <span className="text-emerald-600">ready</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                              <span className="text-emerald-600">ready</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </fieldset>
 
         <div className="flex justify-end gap-2 pt-2">
           <button
@@ -442,10 +460,8 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
           </button>
           <button
             type="button"
-            onClick={() => importMut.mutate()}
-            disabled={
-              validRows.length === 0 || importMut.isPending || !!results
-            }
+            onClick={() => preview && importMut.mutate(preview.value)}
+            disabled={sendable.length === 0 || importMut.isPending || !!results}
             className="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             <Download className="mr-1 inline h-3 w-3 rotate-180" />

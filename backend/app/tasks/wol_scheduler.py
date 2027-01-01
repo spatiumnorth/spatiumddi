@@ -45,12 +45,11 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.orm import selectinload
 
 from app.celery_app import celery_app
 from app.db import task_session
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.wol_schedule import (
     STATUS_FAILED,
     STATUS_IN_PROGRESS,
@@ -66,9 +65,14 @@ from app.models.wol_schedule import (
     WolSchedule,
 )
 from app.services.feature_modules import get_enabled_modules
+from app.services.time_bound_grants import load_user_with_grants
 from app.services.wol_scheduler.dispatch import dispatch_wol_targets
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
-from app.services.wol_scheduler.resolver import WakeTarget, resolve_wol_targets
+from app.services.wol_scheduler.resolver import (
+    SKIP_NO_PERMISSION,
+    WakeTarget,
+    resolve_wol_targets,
+)
 from app.services.wol_scheduler.schedule import (
     InvalidCronExpression,
     InvalidTimezone,
@@ -227,22 +231,11 @@ def _write_audit(
 
 
 async def _load_owner(db: AsyncSession, schedule: WolSchedule) -> User | None:
-    """Load the schedule owner with groups → roles eager-loaded.
-
-    The resolver enforces the owner's readable-subnet scope (non-negotiable
-    #3) via the synchronous ``user_has_permission`` RBAC walk, which touches
-    ``user.groups`` / ``group.roles`` — those must be eager-loaded or the walk
-    raises on an async lazy load.
-    """
+    """The schedule owner, with what the resolver's permission walk reads
+    (groups, roles and live time-bound grants, #6875)."""
     if schedule.created_by_user_id is None:
         return None
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == schedule.created_by_user_id)
-        )
-    ).scalar_one_or_none()
+    return await load_user_with_grants(db, schedule.created_by_user_id)
 
 
 async def run_wol_schedule(
@@ -358,9 +351,9 @@ async def run_wol_schedule(
 
         # ── 3. Resolve the target fleet against the owner's read scope ─────
         owner = resolve_user if resolve_user is not None else await _load_owner(db, schedule)
-        if owner is None:
-            # No user to scope against (never-owned or owner deleted) — cannot
-            # safely resolve, so nothing wakes. Recorded, not silently dropped.
+        if owner is None or not owner.is_active:
+            # No user to scope against (never-owned, or the owner is deleted or
+            # disabled), so nothing wakes. Recorded, not silently dropped.
             return await _finalise_skip(
                 db,
                 schedule,
@@ -392,15 +385,24 @@ async def run_wol_schedule(
             )
 
         if not resolved.wakes:
+            # A missing grant is its own reason (#6868): "empty target set"
+            # sends the reader back to the selector, which may well be right.
+            reason = SKIP_EMPTY_TARGET_SET
+            refusal = None
+            if resolved.missing_permission:
+                reason = SKIP_NO_PERMISSION
+                who = "The schedule's owner" if resolve_user is None else "The user who ran this"
+                refusal = f"{who} lacks '{resolved.missing_permission}', which waking a host takes."
             return await _finalise_skip(
                 db,
                 schedule,
                 run,
-                skip_reason=SKIP_EMPTY_TARGET_SET,
+                skip_reason=reason,
                 trigger=trigger,
                 actor_id=actor_id,
                 actor_display=actor_display,
                 skipped_count=len(resolved.skipped),
+                error=refusal,
             )
 
         # ── 4. Dispatch — reuse the #533 send path via the dispatch loop ───
@@ -577,8 +579,8 @@ async def _finalise_skip(
     skipped_count: int = 0,
     error: str | None = None,
 ) -> dict[str, Any]:
-    """Persist a run-level skip (gate / empty-target-set): stamp the run +
-    schedule mirror, re-stamp ``next_run_at``, audit, commit.
+    """Persist a run-level skip (gate, empty target set or missing grant):
+    stamp the run + schedule mirror, re-stamp ``next_run_at``, audit, commit.
 
     A gated occurrence is visible history — "skipped because holiday" is a real
     ``wol_run`` row, not a no-op — and ``next_run_at`` still advances.
@@ -624,6 +626,7 @@ async def _finalise_skip(
         "sent": 0,
         "skipped": skipped_count,
         "failed": 0,
+        **({"error": error} if error else {}),
     }
 
 

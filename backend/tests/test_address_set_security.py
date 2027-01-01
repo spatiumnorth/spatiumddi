@@ -5,8 +5,9 @@ The read-model the fixes enforce:
 
 * **CREATE / RANGE-RESIZE** of an address set is a *subnet-owner* operation →
   requires ``write`` (or ``admin``, which implies write) on the PARENT SUBNET.
-* **READ** (get / list / MCP find / count) is scoped to the parent subnet →
-  a caller may see a set only if they can read its parent subnet.
+* **READ** (get / list / MCP find / count) needs a grant on address sets and
+  is scoped to the parent subnet → a caller may see a set only if they can read
+  its parent subnet.
 * **WRITE/ADMIN on a specific set** (the delegated grant) is unchanged — the
   per-IP gate handles "edit IPs in my set's range".
 
@@ -232,7 +233,7 @@ async def test_update_range_noop_resend_allowed(
 @pytest.mark.asyncio
 async def test_find_address_sets_scoped_to_subnet_read(db_session: AsyncSession) -> None:
     """find_address_sets returns nothing for a user with no subnet read, and the
-    set for a user who can read the subnet."""
+    set for a user who can read the subnet and address sets."""
     subnet = await _subnet(db_session)
     await _set(db_session, subnet, name="visible-only-to-readers")
     await db_session.flush()
@@ -245,7 +246,10 @@ async def test_find_address_sets_scoped_to_subnet_read(db_session: AsyncSession)
     can_read, _ = await _user(
         db_session,
         name="can-read",
-        permissions=[{"action": "read", "resource_type": "subnet"}],
+        permissions=[
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "read", "resource_type": "address_set"},
+        ],
     )
 
     out_none = await REGISTRY.call("find_address_sets", {}, db=db_session, user=no_read)
@@ -271,7 +275,10 @@ async def test_count_address_sets_scoped_to_subnet_read(db_session: AsyncSession
     can_read, _ = await _user(
         db_session,
         name="can-read-c",
-        permissions=[{"action": "read", "resource_type": "subnet"}],
+        permissions=[
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "read", "resource_type": "address_set"},
+        ],
     )
 
     out_none = await REGISTRY.call("count_address_sets", {}, db=db_session, user=no_read)

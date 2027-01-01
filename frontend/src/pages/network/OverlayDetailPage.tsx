@@ -2,7 +2,7 @@ import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useId } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -45,6 +45,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { RecordReadError } from "@/components/ui/list-read-error";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -140,8 +141,12 @@ export function OverlayDetailPage() {
   }
   if (overlayQ.isError || !overlayQ.data) {
     return (
-      <div className="p-6 text-sm text-destructive">
-        Overlay not found.{" "}
+      <div className="p-6 text-sm">
+        <RecordReadError
+          error={overlayQ.error}
+          what="this overlay"
+          notFound="Overlay not found."
+        />{" "}
         <Link to="/network/overlays" className="underline">
           Back to overlays
         </Link>
@@ -1238,6 +1243,9 @@ function PolicyEditorModal({
   onClose: () => void;
 }) {
   const qc = useQueryClient();
+  // One label, a different box for each kind (#6765).
+  const matchValueId = useId();
+  const actionTargetId = useId();
   const [name, setName] = useState(existing?.name ?? "");
   const [priority, setPriority] = useState(String(existing?.priority ?? 100));
   const [matchKind, setMatchKind] = useState<RoutingMatchKind>(
@@ -1273,7 +1281,11 @@ function PolicyEditorModal({
       if (!matchValue.trim()) throw new Error("Match value is required");
       const body: RoutingPolicyCreate | RoutingPolicyUpdate = {
         name,
-        priority: Number(priority) || 100,
+        // 0 is a priority (#6759); an emptied box keeps the stored one.
+        priority:
+          priority.trim() === ""
+            ? (existing?.priority ?? 100)
+            : Number(priority),
         match_kind: matchKind,
         match_value: matchValue,
         action,
@@ -1411,14 +1423,14 @@ function PolicyEditorModal({
         </div>
         <div>
           <label
-            htmlFor="overlay-detail-match-value"
+            htmlFor={matchValueId}
             className="text-xs font-medium text-muted-foreground"
           >
             Match value
           </label>
           {matchKind === "application" ? (
             <select
-              id="overlay-detail-match-value"
+              id={matchValueId}
               className={inputCls}
               value={matchValue}
               onChange={(e) => setMatchValue(e.target.value)}
@@ -1432,6 +1444,7 @@ function PolicyEditorModal({
             </select>
           ) : (
             <input
+              id={matchValueId}
               className={inputCls}
               value={matchValue}
               onChange={(e) => setMatchValue(e.target.value)}
@@ -1466,14 +1479,14 @@ function PolicyEditorModal({
         </div>
         <div>
           <label
-            htmlFor="overlay-detail-action-target"
+            htmlFor={actionTargetId}
             className="text-xs font-medium text-muted-foreground"
           >
             Action target
           </label>
           {action === "steer_to_transport_class" ? (
             <select
-              id="overlay-detail-action-target"
+              id={actionTargetId}
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}
@@ -1487,6 +1500,7 @@ function PolicyEditorModal({
             </select>
           ) : action === "steer_to_circuit" ? (
             <select
+              id={actionTargetId}
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}
@@ -1500,6 +1514,7 @@ function PolicyEditorModal({
             </select>
           ) : (
             <input
+              id={actionTargetId}
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}

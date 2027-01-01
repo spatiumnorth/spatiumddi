@@ -420,8 +420,10 @@ async def test_apply_record_create_duplicate_is_noop(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_apply_record_create_skips_alias_merge(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An ALIAS rrset is single-valued — create replaces, never merges."""
+async def test_apply_record_create_refuses_to_replace_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ALIAS rrset is read-only — a create never replaces it (#7079)."""
     driver = Route53DNSDriver()
     client = MagicMock()
     client.list_hosted_zones_by_name.return_value = {
@@ -444,14 +446,10 @@ async def test_apply_record_create_skips_alias_merge(monkeypatch: pytest.MonkeyP
         record=RecordData(name="app", record_type="A", value="10.0.0.5", ttl=120),
         target_serial=1,
     )
-    await driver._apply_record(_server(), CREDS, change)
+    with pytest.raises(CloudDNSError, match="alias"):
+        await driver._apply_record(_server(), CREDS, change)
 
-    rrset = client.change_resource_record_sets.call_args.kwargs["ChangeBatch"]["Changes"][0][
-        "ResourceRecordSet"
-    ]
-    # Replaced with the value-bearing rrset; no alias merge attempted.
-    assert "AliasTarget" not in rrset
-    assert rrset["ResourceRecords"] == [{"Value": "10.0.0.5"}]
+    client.change_resource_record_sets.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -694,8 +692,10 @@ async def test_apply_record_wraps_read_error(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
-async def test_apply_record_update_replaces_without_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Update keeps single-value replace — it never reads the live rrset."""
+async def test_apply_record_update_replaces_without_merging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Update keeps single-value replace — the live values are not merged in."""
     driver = Route53DNSDriver()
     client = MagicMock()
     client.list_hosted_zones_by_name.return_value = {
@@ -711,8 +711,7 @@ async def test_apply_record_update_replaces_without_read(monkeypatch: pytest.Mon
     )
     await driver._apply_record(_server(), CREDS, change)
 
-    # No read-merge for update (the op carries only the new value).
-    client.list_resource_record_sets.assert_not_called()
+    # The live set is read only to leave an alias alone (#7079).
     batch_change = client.change_resource_record_sets.call_args.kwargs["ChangeBatch"]["Changes"][0]
     assert batch_change["Action"] == "UPSERT"
     assert batch_change["ResourceRecordSet"]["ResourceRecords"] == [{"Value": "10.0.0.7"}]
@@ -937,12 +936,13 @@ async def test_apply_zone_delete_empties_only_managed_records(
     }
     _patch_client(monkeypatch, driver, client)
 
-    zone = SimpleNamespace(name="doomed.example.")
     managed = [
         RecordData(name="www", record_type="A", value="10.0.0.1", ttl=300),
         RecordData(name="sub", record_type="NS", value="ns.other.example.", ttl=300),
     ]
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=managed)
+    # The emptying itself: the delete refuses up front when it sees a foreign
+    # record (#7306), and this still spares one added after that check.
+    await driver._empty_zone(client, "Z42", "doomed.example.", managed)
 
     # One batched change carrying exactly the two managed rrsets — the
     # foreign TXT rrset is absent, so it survives the emptying.
@@ -951,7 +951,6 @@ async def test_apply_zone_delete_empties_only_managed_records(
         {"Action": "DELETE", "ResourceRecordSet": www},
         {"Action": "DELETE", "ResourceRecordSet": sub_ns},
     ]
-    assert client.delete_hosted_zone.call_args.kwargs["Id"] == "Z42"
 
 
 @pytest.mark.asyncio
@@ -978,9 +977,10 @@ async def test_apply_zone_delete_mixed_rrset_keeps_foreign_value(
     }
     _patch_client(monkeypatch, driver, client)
 
-    zone = SimpleNamespace(name="doomed.example.")
     managed = [RecordData(name="rr", record_type="A", value="10.0.0.1", ttl=300)]
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=managed)
+    # The emptying itself: the delete refuses up front when it sees a foreign
+    # record (#7306), and this still spares one added after that check.
+    await driver._empty_zone(client, "Z42", "doomed.example.", managed)
 
     batch = client.change_resource_record_sets.call_args.kwargs["ChangeBatch"]
     assert batch["Changes"] == [
@@ -994,7 +994,6 @@ async def test_apply_zone_delete_mixed_rrset_keeps_foreign_value(
             },
         }
     ]
-    assert client.delete_hosted_zone.call_args.kwargs["Id"] == "Z42"
 
 
 @pytest.mark.asyncio
@@ -1044,12 +1043,12 @@ async def test_apply_zone_delete_without_scoping_deletes_no_records(
     client.list_hosted_zones_by_name.return_value = {
         "HostedZones": [{"Id": "/hostedzone/Z42", "Name": "doomed.example."}]
     }
+    client.list_resource_record_sets.return_value = {"ResourceRecordSets": []}
     _patch_client(monkeypatch, driver, client)
 
     zone = SimpleNamespace(name="doomed.example.")
     await driver._apply_zone(_server(), CREDS, zone, "delete")
 
-    client.list_resource_record_sets.assert_not_called()
     client.change_resource_record_sets.assert_not_called()
     assert client.delete_hosted_zone.call_args.kwargs["Id"] == "Z42"
 

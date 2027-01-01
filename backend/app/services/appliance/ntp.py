@@ -30,11 +30,11 @@ Design notes:
 from __future__ import annotations
 
 import hashlib
-from ipaddress import ip_network
 from typing import Any
 
 import structlog
 
+from app.core.address_text import parse_network
 from app.core.config_text import has_control_chars
 from app.models.settings import PlatformSettings
 
@@ -157,7 +157,7 @@ def render_chrony_conf(settings: PlatformSettings) -> str:
                 # Written bare into an ``allow`` line; only a value that
                 # parses as a network is emitted.
                 try:
-                    net = ip_network(str(cidr).strip(), strict=False)
+                    net = parse_network(str(cidr).strip())
                 except ValueError:
                     logger.error("ntp_allow_network_dropped", network=repr(cidr))
                     continue

@@ -257,8 +257,8 @@ async def test_pull_that_reads_a_reservation_still_being_created(
     async with AsyncSession(engine) as db:
         scope_id = await db.scalar(select(DHCPScope.id).where(DHCPScope.group_id == w.group_id))
 
-    async def _pushed(*_args: Any, **_kwargs: Any) -> None:
-        return None
+    async def _pushed(*_args: Any, **_kwargs: Any) -> list[str]:
+        return []
 
     monkeypatch.setattr(statics, "push_static_change", _pushed)
 

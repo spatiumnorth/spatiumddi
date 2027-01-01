@@ -223,11 +223,11 @@ The repo's `k8s/ha/postgres-docker-compose.yaml` is **not a working HA path**. L
 
 ## 7. Redis High Availability (Docker Compose)
 
-The default single Redis container uses `maxmemory-policy allkeys-lru` for Celery task queues. For HA:
+The default single Redis container uses `maxmemory-policy allkeys-lru` for Celery task queues. For HA, run Redis with Sentinel yourself, on three hosts:
 
-- Use Redis Sentinel (3 nodes) — see `k8s/ha/redis-sentinel.yaml` for the manifest pattern
-- Or use Valkey Cluster (3+ nodes) for horizontal scale
-- Update `REDIS_URL`, `CELERY_BROKER_URL`, and `CELERY_RESULT_BACKEND` to point at the Sentinel/cluster endpoint
+- `k8s/ha/redis-sentinel.yaml` is the pattern for Redis' and Sentinel's own settings, and for what a copy does before it starts: it asks the Sentinels which copy is the master. Take that over too. A copy that starts as the master again, because it was the master before, is a second one after a failover, and what is written to it is lost (#6981). The script in the manifest expects the names that Kubernetes gives the pods.
+- Give `api`, `worker` and `beat` `sentinel://` URLs in `REDIS_URL`, `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND`, in an override file: `docker-compose.yml` sets all three itself. `k8s/base/api.yaml` shows what they look like. Name every Sentinel in each of the three. `REDIS_URL` takes them in one URL, with commas. The two Celery settings want a whole URL for each Sentinel, joined with `;`, and each with the password and the database. With one name in them, background jobs are not sent while that Sentinel does not answer (#7103).
+- Redis and Valkey in cluster mode do not work. SpatiumDDI connects to one master.
 
 ---
 
@@ -277,6 +277,8 @@ The `SECRET_KEY`-derived fallback is never removed, so a missed value still decr
 ### Rotating `SECRET_KEY`
 
 Needed when an install has been running on the `.env.example` placeholder or another weak key: from #1222 the api refuses to start on one, and an upgrade stops there with an error pointing here. It is also how you rotate a key you suspect has leaked.
+
+Rotating it also means backup retention no longer recognises the archives written under the old key, so it keeps them: [delete them by hand](../features/SYSTEM_ADMIN.md#which-archives-retention-deletes).
 
 `SECRET_KEY` does two jobs. It signs session tokens, which simply stop verifying, so everyone signs in again. And unless `CREDENTIAL_ENCRYPTION_KEY` is set, it is the source of the key every stored credential is encrypted with (LDAP binds, integration tokens, AI provider keys, TSIG secrets, backup-target passwords). Those have to be re-encrypted for the new key before the api uses them, or they all become unreadable:
 

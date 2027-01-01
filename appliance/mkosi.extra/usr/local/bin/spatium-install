@@ -4647,7 +4647,8 @@ _clear_old_member() {
 # resync, which is safe for a freshly-mkfs'd array in theory, and the
 # theory fails the first time somebody reads a block neither member has
 # written: the two copies disagree and raid1 serves whichever it picks.
-# The resync runs in the background, so the install does not wait for it.
+# The resync runs in the background, so the install does not wait for it,
+# and neither does the restart after it (#6336, spatium-live-bootstrap).
 #
 # ``--homehost=any`` + a NAME: the array name is written into the
 # superblock, so the initramfs re-assembles it to /dev/md/<name>

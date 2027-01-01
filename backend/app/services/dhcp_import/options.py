@@ -21,6 +21,7 @@ import re
 from typing import Any
 
 from app.drivers.dhcp.kea import _KEA_OPTION_NAMES, _KEA_OPTION_NAMES_V6
+from app.services.dhcp.option_validation import CODE_TO_NAME
 
 # ── Kea wire name → SpatiumDDI canonical name ────────────────────────
 #
@@ -39,6 +40,23 @@ def kea_option_to_canonical(name: str, *, address_family: str = "ipv4") -> str:
     name, falling back to the name verbatim when unrecognised."""
     table = _KEA_V6_NAME_TO_CANONICAL if address_family == "ipv6" else _KEA_V4_NAME_TO_CANONICAL
     return table.get(name, name)
+
+
+# The DHCPv6 codes of the options a scope holds by name. The DHCPv4 ones are
+# ``option_validation.CODE_TO_NAME``, which numbers only that family.
+_KEA_V6_CODE_TO_CANONICAL: dict[int, str] = {
+    23: "dns-servers",
+    24: "domain-search",
+    31: "ntp-servers",
+    59: "bootfile-name",
+}
+
+
+def kea_code_to_canonical(code: int, *, address_family: str = "ipv4") -> str:
+    """The stored key of an option a file gives by its code: the name
+    SpatiumDDI has for it, as for one given by name (#6671), else ``code:NN``."""
+    table = _KEA_V6_CODE_TO_CANONICAL if address_family == "ipv6" else CODE_TO_NAME
+    return table.get(code, f"code:{code}")
 
 
 # ── ISC dhcpd.conf option name → SpatiumDDI canonical name ───────────
@@ -60,10 +78,19 @@ _ISC_NAME_TO_CANONICAL: dict[str, str] = {
 }
 
 
+# The DHCPv6 options a scope holds, in dhcpd's ``dhcp6.`` option space.
+_ISC_V6_NAME_TO_CANONICAL: dict[str, str] = {
+    "dhcp6.name-servers": "dns-servers",
+    "dhcp6.domain-search": "domain-search",
+    "dhcp6.sntp-servers": "ntp-servers",
+    "dhcp6.bootfile-url": "bootfile-name",
+}
+
+
 def isc_option_to_canonical(name: str) -> str:
     """Map an ISC option name to the SpatiumDDI canonical name, falling
     back to the name verbatim when unrecognised."""
-    return _ISC_NAME_TO_CANONICAL.get(name, name)
+    return _ISC_NAME_TO_CANONICAL.get(name, _ISC_V6_NAME_TO_CANONICAL.get(name, name))
 
 
 # ── MAC normalisation ────────────────────────────────────────────────
@@ -73,7 +100,8 @@ def isc_option_to_canonical(name: str) -> str:
 # Windows ClientId ``aa-bb-..`` sometimes 7-octet with a ``01-`` hw-type
 # prefix). Normalise everything to lower-case colon form.
 
-_MAC_OCTET_RE = re.compile(r"^[0-9a-f]{2}$")
+# One digit or two: dhcpd.conf(5) writes its own example ``0:c0:c3:49:2b:57``.
+_MAC_OCTET_RE = re.compile(r"^[0-9a-f]{1,2}$")
 
 
 def normalise_mac(raw: str | None) -> str | None:
@@ -85,13 +113,13 @@ def normalise_mac(raw: str | None) -> str | None:
     if not raw:
         return None
     parts = re.split(r"[-:]", raw.strip().lower())
-    if len(parts) == 7 and parts[0] == "01":
+    if len(parts) == 7 and parts[0] in ("01", "1"):
         parts = parts[1:]
     if len(parts) != 6:
         return None
     if not all(_MAC_OCTET_RE.fullmatch(p) for p in parts):
         return None
-    return ":".join(parts)
+    return ":".join(p.zfill(2) for p in parts)
 
 
 def coerce_option_value(value: Any) -> Any:

@@ -91,9 +91,10 @@ async def test_another_winrm_port_needs_the_password_again(
     assert r.status_code == 200, r.text
     r = await client.put(url, headers=h, json={"name": f"renamed-{kind}"})
     assert r.status_code == 200, r.text
-    # With the password, the new port is accepted.
+    # With the user name and password, the new port is accepted.
+    login = {"username": "svc", "password": "new"}
     r = await client.put(
-        url, headers=h, json={"windows_credentials": {"winrm_port": 8099, "password": "new"}}
+        url, headers=h, json={"windows_credentials": {"winrm_port": 8099, **login}}
     )
     assert r.status_code == 200, r.text
     await db_session.refresh(server)

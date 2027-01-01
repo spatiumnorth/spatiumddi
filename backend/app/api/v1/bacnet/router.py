@@ -378,7 +378,7 @@ async def _load_ip(db: AsyncSession, ip_address_id: uuid.UUID, user: User) -> IP
     # An address the caller cannot read answers as an unknown id.
     if ip is None or not owner_may_know_address(user, ip):
         raise HTTPException(status_code=422, detail="ip_address_id not found")
-    _enforce_subnet_token_scope(user, ip.subnet_id)
+    _enforce_subnet_token_scope(user, ip.subnet_id, "write")
     return ip
 
 
@@ -396,7 +396,7 @@ async def _load_anchor(db: AsyncSession, device: BACnetDevice, user: User) -> IP
 
     ip = await db.get(IPAddress, device.ip_address_id)
     if ip is not None:
-        _enforce_subnet_token_scope(user, ip.subnet_id)
+        _enforce_subnet_token_scope(user, ip.subnet_id, "write")
     return ip
 
 
@@ -829,7 +829,7 @@ async def get_device_by_address(
     # Resource-scoped API tokens (#374) are bound to a subnet; one
     # scoped elsewhere must not read this address's sidecar just
     # because the router-level ``bacnet_device`` grant passed.
-    _enforce_subnet_token_scope(user, ip.subnet_id)
+    _enforce_subnet_token_scope(user, ip.subnet_id, "read")
 
     device = (
         (

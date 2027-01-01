@@ -6,7 +6,7 @@ default is on; the BIND9 agent now renders ``trust-anchor-telemetry no`` unless
 the group turns this on.
 
 Revision ID: c4f8a1d96b37
-Revises: b7d4e1a93c52
+Revises: d1a6f4c8b2e9
 Create Date: 2026-12-21 00:00:00.000000
 """
 
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c4f8a1d96b37"
-down_revision = "b7d4e1a93c52"
+down_revision = "d1a6f4c8b2e9"
 branch_labels = None
 depends_on = None
 
