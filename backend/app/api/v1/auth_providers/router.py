@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +34,7 @@ from app.core.auth.radius import test_connection as radius_test_connection
 from app.core.auth.saml import probe_metadata as saml_probe_metadata
 from app.core.auth.tacacs import test_connection as tacacs_test_connection
 from app.core.crypto import decrypt_dict, encrypt_dict
+from app.core.permissions import refuse_and_audit
 from app.core.session_rotation import revoke_live_sessions
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
@@ -50,6 +52,8 @@ from app.services.provider_sign_in import (
     sign_in_settings,
 )
 from app.services.superadmin_grant import (
+    SuperadminModel,
+    leaves_no_active_superadmin,
     load_model,
     lock_superadmin_changes,
     password_sign_in_reaches_superadmin,
@@ -103,6 +107,9 @@ class ProviderUpdate(BaseModel):
     # or who is handed a password at sign-in (``_changes_who_gets_passwords``).
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
+    # Save anyway a connection or secret change that, if wrong, would leave no
+    # superadmin able to sign in (#7375).
+    acknowledge_sign_in_risk: bool = False
 
 
 class ProviderResponse(BaseModel):
@@ -142,6 +149,9 @@ class MappingUpdate(BaseModel):
     priority: int | None = None
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
+    # Save anyway a new external group name that, if wrong, would leave no
+    # superadmin able to sign in (#7375).
+    acknowledge_sign_in_risk: bool = False
 
 
 class MappingResponse(BaseModel):
@@ -430,9 +440,71 @@ async def _changes_who_gets_passwords(db: DB, provider: AuthProvider, body: Prov
     )
 
 
+async def _refuse_sign_in_loss(
+    db: DB,
+    user: User,
+    request: Request,
+    change: Callable[[SuperadminModel], None],
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    resource_display: str,
+) -> None:
+    """Refuse (409) a change that would leave no superadmin who can sign in
+    (#7375). Call it before anything is written."""
+    refusal = await leaves_no_active_superadmin(db, change)
+    if refusal is None:
+        return
+    await refuse_and_audit(
+        db,
+        user,
+        request,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        resource_display=resource_display,
+        reason="would leave no superadmin who can sign in",
+        status_code=status.HTTP_409_CONFLICT,
+        detail=refusal,
+    )
+
+
+async def _require_risk_acknowledged(
+    db: DB,
+    change: Callable[[SuperadminModel], None],
+    *,
+    acknowledged: bool,
+    what: str,
+) -> bool:
+    """For an edit that may or may not work: when every superadmin who can sign
+    in depends on it, ask the caller to say so first (#7375). ``change`` models
+    the edit having broken what it touches. Returns True when the caller
+    acknowledged a risk that applies.
+
+    Asked before any step-up, so the repeated request can still use the same
+    authenticator code."""
+    if await leaves_no_active_superadmin(db, change) is None:
+        return False
+    if acknowledged:
+        return True
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "sign_in_risk",
+            "message": (
+                f"Every superadmin who can sign in depends on {what}. It cannot be checked "
+                "from here: if it is wrong, nobody can sign in as superadmin once the current "
+                "sessions end. Make a local account a superadmin first, or repeat the request "
+                "with acknowledge_sign_in_risk set to save it anyway."
+            ),
+        },
+    )
+
+
 @router.put("/{provider_id}", response_model=ProviderResponse)
 async def update_provider(
-    provider_id: uuid.UUID, body: ProviderUpdate, db: DB, user: SuperAdmin
+    provider_id: uuid.UUID, body: ProviderUpdate, request: Request, db: DB, user: SuperAdmin
 ) -> ProviderResponse:
     # Before the row is read: two edits that each leave the order alone can
     # change it together, so each has to see what the other wrote.
@@ -471,6 +543,27 @@ async def update_provider(
             destination=("port",),
             secrets={"secrets": provider.secrets_encrypted},
         )
+
+    def _off(model: SuperadminModel) -> None:
+        model.enabled_providers.discard(provider_id)
+
+    if body.is_enabled is False:
+        await _refuse_sign_in_loss(
+            db,
+            user,
+            request,
+            _off,
+            action="update",
+            resource_type="auth_provider",
+            resource_id=str(provider.id),
+            resource_display=f"turn off {provider.name}",
+        )
+    acknowledged = _connects_elsewhere(provider, body) and await _require_risk_acknowledged(
+        db,
+        _off,
+        acknowledged=body.acknowledge_sign_in_risk,
+        what=f"the connection settings of {provider.name}",
+    )
 
     # A session alone must not point a provider that reaches superadmin at a
     # directory of its own, or put another one where a superadmin's password
@@ -537,6 +630,7 @@ async def update_provider(
             new_value={
                 **{k: v for k, v in changes.items() if k not in {"config", "secrets"}},
                 **({"stepup_method": method} if method else {}),
+                **({"acknowledged_sign_in_risk": True} if acknowledged else {}),
             },
             result="success",
         )
@@ -552,6 +646,7 @@ async def update_provider(
 @router.delete("/{provider_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_provider(
     provider_id: uuid.UUID,
+    request: Request,
     db: DB,
     user: SuperAdmin,
     response: Response,
@@ -574,6 +669,20 @@ async def delete_provider(
                 "would lock you out; have another administrator delete it."
             ),
         )
+
+    def _gone(model: SuperadminModel) -> None:
+        model.enabled_providers.discard(provider_id)
+
+    await _refuse_sign_in_loss(
+        db,
+        user,
+        request,
+        _gone,
+        action="delete",
+        resource_type="auth_provider",
+        resource_id=str(provider.id),
+        resource_display=f"delete {provider.name}",
+    )
     # Its accounts lose their provider (the FK is SET NULL) and, with it,
     # their identifier (#1235). An external id means something only at the
     # provider that issued it, and a stale one would make the next provider
@@ -979,9 +1088,12 @@ async def update_mapping(
     provider_id: uuid.UUID,
     mapping_id: uuid.UUID,
     body: MappingUpdate,
+    request: Request,
     db: DB,
     user: SuperAdmin,
 ) -> MappingResponse:
+    # Before the row is read, as update_provider does.
+    await lock_superadmin_changes(db)
     mapping = await db.get(AuthGroupMapping, mapping_id)
     if mapping is None or mapping.provider_id != provider_id:
         raise HTTPException(status_code=404, detail="Mapping not found")
@@ -991,9 +1103,35 @@ async def update_mapping(
     if target is None:
         raise HTTPException(status_code=404, detail="Internal group not found")
     new_external = body.external_group.strip() if body.external_group is not None else None
+
     # Re-pointing the mapping, or renaming the external group of one that
     # points at a superadmin group, changes which IdP accounts land in it.
     # The priority does not: every matching mapping applies on sign-in.
+    def _moved(model: SuperadminModel) -> None:
+        model.mappings[mapping_id] = (provider_id, target_id)
+
+    await _refuse_sign_in_loss(
+        db,
+        user,
+        request,
+        _moved,
+        action="update",
+        resource_type="auth_group_mapping",
+        resource_id=str(mapping.id),
+        resource_display=f"point {mapping.external_group} at {target.name}",
+    )
+
+    def _unmatched(model: SuperadminModel) -> None:
+        model.mappings.pop(mapping_id, None)
+
+    renamed = new_external is not None and new_external != mapping.external_group
+    acknowledged = renamed and await _require_risk_acknowledged(
+        db,
+        _unmatched,
+        acknowledged=body.acknowledge_sign_in_risk,
+        what=f"the external group name of the mapping {mapping.external_group!r}",
+    )
+
     method: str | None = None
     if (
         body.internal_group_id is not None and body.internal_group_id != mapping.internal_group_id
@@ -1033,6 +1171,7 @@ async def update_mapping(
             new_value={
                 **changes,
                 **({"grants_superadmin": True, "stepup_method": method} if method else {}),
+                **({"acknowledged_sign_in_risk": True} if acknowledged else {}),
             },
             result="success",
         )
@@ -1044,11 +1183,25 @@ async def update_mapping(
 
 @router.delete("/{provider_id}/mappings/{mapping_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_mapping(
-    provider_id: uuid.UUID, mapping_id: uuid.UUID, db: DB, user: SuperAdmin
+    provider_id: uuid.UUID, mapping_id: uuid.UUID, request: Request, db: DB, user: SuperAdmin
 ) -> None:
     mapping = await db.get(AuthGroupMapping, mapping_id)
     if mapping is None or mapping.provider_id != provider_id:
         raise HTTPException(status_code=404, detail="Mapping not found")
+
+    def _change(model: SuperadminModel) -> None:
+        model.mappings.pop(mapping_id, None)
+
+    await _refuse_sign_in_loss(
+        db,
+        user,
+        request,
+        _change,
+        action="delete",
+        resource_type="auth_group_mapping",
+        resource_id=str(mapping.id),
+        resource_display=f"delete mapping {mapping.external_group}",
+    )
     db.add(
         AuditLog(
             user_id=user.id,

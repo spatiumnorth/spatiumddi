@@ -316,9 +316,9 @@ async def evaluate_dns_item(
             Blocker(
                 BLOCKER_NO_TARGET_ZONE,
                 "block",
-                "This item has no SpatiumDDI zone linked. Import the Windows zone (or "
-                "link the existing one) before cutting over — there is nothing here to "
-                "answer queries.",
+                "This item has no SpatiumDDI zone linked. Import or create the zone in the "
+                "plan's target group, then run Discover to link it — there is nothing "
+                "here to answer queries.",
             )
         )
         return blockers
@@ -444,9 +444,9 @@ async def evaluate_dhcp_item(
             Blocker(
                 BLOCKER_NO_TARGET_SCOPE,
                 "block",
-                "This item has no SpatiumDDI scope linked. Import the Windows scope (or "
-                "link the existing one) before cutting over — there is nothing here to "
-                "hand out addresses.",
+                "This item has no SpatiumDDI scope linked. Import or create the scope in "
+                "the plan's target group, then run Discover to link it — there is nothing "
+                "here to hand out addresses.",
             )
         )
         return blockers

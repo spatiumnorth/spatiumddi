@@ -3428,6 +3428,9 @@ export interface BackupManifestPreviewResponse {
    *  (#5433). Absent from an older server; the manifest carries the same
    *  flag. */
   secrets_excluded?: boolean;
+  /** The archive's Web UI / SSH source restrictions that do not include
+   *  your address; a restore does not apply them (#7376). */
+  access_warnings?: string[];
 }
 
 /** The operator step-up: a local account's password, or an authenticator
@@ -5139,6 +5142,8 @@ export interface AuthProviderUpdate {
   // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthGroupMapping {
@@ -5163,6 +5168,8 @@ export interface AuthGroupMappingUpdate extends StepUp {
   external_group?: string;
   internal_group_id?: string;
   priority?: number;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthProviderTestResult {
@@ -5842,6 +5849,11 @@ export interface ZoneMovePreview {
    *  doesn't define (#1316). Non-empty means the commit refuses, for the
    *  same reason as ``acl_names_lost``. */
   key_names_lost: string[];
+  /** #7392 — TSIG key names: another secret or algorithm in the target. */
+  keys_differ?: string[];
+  /** Missing in the target; ``copy_tsig_keys`` takes them along. */
+  keys_copyable?: string[];
+  keys_to_copy?: string[];
   /** #1784 — why the experimental technitium_api target refuses this zone.
    *  Non-null means the commit refuses — not waivable by acknowledgement. */
   technitium_api_refusal?: string | null;
@@ -7419,6 +7431,8 @@ export interface ZoneDnssecInfo {
   dnssec_policy_id: string | null;
   dnssec_ds_records: string[];
   dnssec_synced_at: string | null;
+  /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
+  unsigned_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;
@@ -7542,11 +7556,19 @@ export const dnsApi = {
   // #935 — move a zone to another server group. Preview is a pure read
   // and safe to call repeatedly; commit demands the typed zone name plus
   // an acknowledgement for each consequence the preview flagged.
-  previewZoneMove: (groupId: string, zoneId: string, targetGroupId: string) =>
+  previewZoneMove: (
+    groupId: string,
+    zoneId: string,
+    targetGroupId: string,
+    copyTsigKeys = false,
+  ) =>
     api
       .post<ZoneMovePreview>(
         `/dns/groups/${groupId}/zones/${zoneId}/move/preview`,
-        { target_group_id: targetGroupId },
+        {
+          target_group_id: targetGroupId,
+          ...(copyTsigKeys && { copy_tsig_keys: true }),
+        },
       )
       .then((r) => r.data),
   commitZoneMove: (
@@ -7556,6 +7578,7 @@ export const dnsApi = {
       target_group_id: string;
       confirmation_zone_name: string;
       acknowledgements: string[];
+      copy_tsig_keys?: boolean;
     },
   ) =>
     api
@@ -9417,6 +9440,8 @@ export interface CutoverTTLPreflightPlan {
   // PowerShell the operator runs on the Windows side — SpatiumDDI never
   // writes TTLs there, and an unexplained one-sided drop is worse than none.
   source_side_instructions: string;
+  // Its way back, a separate script so that one paste cannot run both.
+  source_side_restore_instructions: string;
 }
 
 export interface CutoverLeaseEntry {
@@ -9565,6 +9590,8 @@ export interface CutoverDiscoverSide {
 export interface CutoverDiscoverResult {
   dns: CutoverDiscoverSide;
   dhcp: CutoverDiscoverSide;
+  // Items already on the plan that this discovery linked to a zone / scope.
+  linked: string[];
 }
 
 export interface CutoverItemIn {
@@ -9606,6 +9633,12 @@ export interface CutoverSwitchResult {
   acknowledged_warnings?: CutoverBlocker[];
   records_restored?: number;
   ttl_lowered_at?: string | null;
+  // DHCP way back: holders of a SpatiumDDI lease Windows does not know of.
+  clients_to_check?: {
+    ip_address: string;
+    mac_address: string;
+    hostname: string;
+  }[];
   warnings?: string[];
 }
 

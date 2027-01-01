@@ -154,6 +154,21 @@ $all | ConvertTo-Json -Compress -Depth 3
 """
 
 
+def _ps_list_scope_holders(scope_id: str) -> str:
+    """Who has which address in one scope: its leases and its reservations."""
+    return f"""$ErrorActionPreference = 'Stop'
+$sid = {_ps_literal(scope_id)}
+$all = @()
+foreach ($l in @(Get-DhcpServerv4Lease -ScopeId $sid -AllLeases)) {{
+    $all += [PSCustomObject]@{{ IPAddress = $l.IPAddress.ToString(); ClientId = $l.ClientId; AddressState = [string]$l.AddressState }}
+}}
+foreach ($r in @(Get-DhcpServerv4Reservation -ScopeId $sid)) {{
+    $all += [PSCustomObject]@{{ IPAddress = $r.IPAddress.ToString(); ClientId = $r.ClientId; AddressState = 'ActiveReservation' }}
+}}
+$all | ConvertTo-Json -Compress -Depth 3
+"""
+
+
 # Windows AddressState values we treat as "live" leases worth mirroring.
 # ``InactiveReservation`` and ``Declined`` intentionally omitted.
 _ACTIVE_STATES: frozenset[str] = frozenset(
@@ -734,6 +749,20 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
             server,
             creds,
             _ps_list_scope_leases(scope_id),
+            connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
+        )
+        return _parse_leases(raw)
+
+    async def get_scope_holders(self, server: Any, scope_id: str) -> list[dict[str, Any]]:
+        """Active leases and all reservations of one scope, in the
+        ``get_leases`` shape but without names. One call, whatever else the
+        server holds (#7394)."""
+        creds = _load_credentials(server)
+        raw = await asyncio.to_thread(
+            _run_ps,
+            server,
+            creds,
+            _ps_list_scope_holders(scope_id),
             connect_timeout_sec=PROBE_CONNECT_TIMEOUT_SEC,
         )
         return _parse_leases(raw)

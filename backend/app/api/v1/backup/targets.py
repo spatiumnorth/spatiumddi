@@ -31,12 +31,14 @@ from app.core.content_disposition import content_disposition
 from app.core.crypto import decrypt_str, encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.http_etag import etag_matches, format_etag
+from app.core.request_meta import get_trusted_client_ip
 from app.core.responses import ZipResponse
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
+from app.models.settings import PlatformSettings
 from app.services.api_token_scopes import token_outbound, token_write
-from app.services.backup import node_local, ownership
+from app.services.backup import access_restrictions, node_local, ownership
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
 from app.services.backup.restore_audit import record_failed_restore
@@ -1462,6 +1464,7 @@ class ArchiveManifestPreviewResponse(BaseModel):
     restorable: bool
     restore_refusal: str | None = None
     secrets_excluded: bool = False
+    access_warnings: list[str] = []
 
 
 @router.get(
@@ -1472,6 +1475,7 @@ class ArchiveManifestPreviewResponse(BaseModel):
 async def preview_target_archive_manifest(
     target_id: uuid.UUID,
     filename: str,
+    request: Request,
     db: DB,
     current_user: SuperAdmin,
 ) -> dict[str, Any]:
@@ -1512,9 +1516,13 @@ async def preview_target_archive_manifest(
         raise await _archive_miss(db, row, safe_name, exc) from exc
     _enforce_download_size(len(archive_bytes), filename=safe_name)
     try:
-        return manifest_preview_payload(archive_bytes)
+        payload = manifest_preview_payload(archive_bytes)
     except BackupArchiveError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    payload["access_warnings"] = await access_restrictions.preview_warnings(
+        archive_bytes, await db.get(PlatformSettings, 1), get_trusted_client_ip(request)
+    )
+    return payload
 
 
 class RestoreFromArchiveBody(BaseModel):
@@ -1539,6 +1547,7 @@ class RestoreFromArchiveBody(BaseModel):
 async def restore_from_archive(
     target_id: uuid.UUID,
     body: RestoreFromArchiveBody,
+    request: Request,
     db: DB,
     current_user: SuperAdmin,
 ) -> dict[str, Any]:
@@ -1612,6 +1621,7 @@ async def restore_from_archive(
             db_url=str(settings.database_url),
             sections=body.sections or None,
             allow_newer_schema=body.allow_newer_schema,
+            restorer_ip=get_trusted_client_ip(request),
         )
     except Exception as exc:
         await db.rollback()

@@ -62,7 +62,13 @@ import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
 from app.services import forward_status
-from app.services.backup import appliance_identity, cluster_nodes, host_intents, ownership
+from app.services.backup import (
+    access_restrictions,
+    appliance_identity,
+    cluster_nodes,
+    host_intents,
+    ownership,
+)
 from app.services.backup.archive import (
     BackupArchiveError,
     _pg_env_from_url,
@@ -1336,6 +1342,7 @@ async def _apply_backup_restore_inner(
     sections: list[str] | None = None,
     allow_newer_schema: bool = False,
     put_back: bool = False,
+    restorer_ip: str | None = None,
 ) -> RestoreOutcome:
     """Validate, decrypt-check, take a safety dump, then replay the
     archive via psql (Phase 1 plain dumps) or pg_restore (Phase 2+
@@ -1375,6 +1382,10 @@ async def _apply_backup_restore_inner(
     no plaintext-column fold, and no rewrap (the snapshot carries no keys and
     the install's own already open its rows). Only
     :mod:`app.services.backup.pre_upgrade_putback` sets it.
+
+    ``restorer_ip`` is the address of the person restoring. A Web UI or SSH
+    source restriction of the archive's that would shut it out is not applied
+    (#7376, :mod:`.access_restrictions`).
 
     The async ``db`` session is used only to pull the alembic head
     for the safety dump and to dispose of the connection pool
@@ -1516,6 +1527,19 @@ async def _apply_backup_restore_inner(
         logger.error("backup_restore_identity_snapshot_failed", error=str(exc))
         identity_snapshot_error = str(exc)
 
+    # #7376 — the source restrictions in force now, read before the replay
+    # replaces them.
+    live_access = None
+    access_warnings: list[str] = []
+    try:
+        live_access = await access_restrictions.read(db_url)
+    except Exception as exc:  # noqa: BLE001 — never block a restore on the capture
+        logger.error("backup_restore_access_snapshot_failed", error=str(exc))
+        access_warnings.append(
+            f"The Web UI and SSH source restrictions could not be read before the restore ({exc}), "
+            "so the archive's were not checked against your address. Check them now."
+        )
+
     with tempfile.TemporaryDirectory(prefix="spatium-restore-") as tmpdir:
         if selective:
             # Lazy import — keeps the section catalog out of the
@@ -1593,6 +1617,22 @@ async def _apply_backup_restore_inner(
                 "Could not end the sessions restored from the archive "
                 f"({exc}). Sign-ins from before the restore may still be accepted; "
                 "end them from Administration, Sessions."
+            )
+
+    # #7376 — and before the migration too: put back a source restriction
+    # whose restored replacement would shut the person restoring out.
+    if live_access is not None and (
+        restored_tables is None or "platform_settings" in restored_tables
+    ):
+        try:
+            access_warnings = await access_restrictions.keep_restorer_in(
+                db_url, live_access, restorer_ip
+            )
+        except Exception as exc:  # noqa: BLE001 — the data is in; say so loudly
+            logger.error("backup_restore_access_check_failed", error=str(exc))
+            access_warnings.append(
+                "Could not check the restored Web UI and SSH source restrictions against your "
+                f"address ({exc}). Check them now, before your session ends."
             )
 
     # Phase 6: alembic upgrade-on-restore. The destination DB is now
@@ -1819,6 +1859,7 @@ async def _apply_backup_restore_inner(
         post_warnings.insert(0, schema_override_warning)
     if fold_warning:
         post_warnings.append(fold_warning)
+    post_warnings.extend(access_warnings)
     post_warnings.extend(adoption.warnings)
     # #6151 — what the replay found pending in the archive and dropped. The
     # ``or []`` is for tests that stand a replay in with a stub.

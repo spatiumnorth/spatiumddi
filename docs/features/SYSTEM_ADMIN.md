@@ -982,6 +982,8 @@ A restore that fails or is refused after the archive was uploaded or fetched is 
 
 A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
 
+**A restore does not shut you out (#7376).** `platform_settings` carries the Web UI and SSH source restrictions, which every appliance applies at its next heartbeat. When one of the archive's would not include the address you are restoring from, and the install's current one does, it is not applied: the install keeps its own, and the restore's `warnings` name both lists. To apply the archive's list, set it afterwards under Appliance → Firewall (Web UI) or Appliance → Fleet → Services → SSH, which check your address first. The restore dialogs say so beforehand, from the manifest preview's `access_warnings`. A restore onto another machine is treated the same way, so a restriction can be missing there until you set it. The check judges one address, the one the restore request came from; it cannot know where you SSH from. Restore drills write a scratch database and touch neither list.
+
 #### Confirmation phrase + selective restore
 
 Selecting "Selective restore" on the modal reveals a section checklist driven by `GET /backup/sections`. The checklist auto-ticks every non-volatile selectable section the first time the operator flips into selective mode; volatile sections (DHCP leases, DNS query log, DHCP activity log, nmap scan history, metric samples, Celery scratch) stay unticked by default but can be ticked individually. `platform_internal` is forced-on (alembic_version + oui_vendor are install-state, not user data, so they always ride along).
@@ -1925,3 +1927,57 @@ full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
   - `restore_drill_failed` alert fires only on a verdict *about the archive* — never on "the drill couldn't run at all", which would train operators to ignore the rule. A target with drills switched off reports as **unverified**, not healthy
   - Restore Drills tab on the Backup admin page, `GET/POST /backup/drills` (list · get · run-now · readiness), 2 Copilot tools
 - Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `POST /backup/targets/{id}/archives/{filename}/download` · `POST /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**
+
+### Self-service request portal (#696)
+
+Low-privilege users *ask* for an IP address, a subnet, a DNS record or a DHCP
+reservation that they cannot create themselves. Module `governance.requests`,
+**default-off**.
+
+- **A request provisions nothing on its own.** An approver, who must hold the
+  underlying operation's own permission, reviews it against that operation's
+  real preview, and approving it **runs it**, identically to a manual create.
+- **It is not a second state machine.** Portal rows reuse the approval spine
+  (see [PERMISSIONS.md](../PERMISSIONS.md)): the self-approval block, the stale
+  re-preview guard, apply-under-approver, and both user IDs in the audit row.
+- **Roles.** The `Requester` built-in role (`write` + `read` on
+  `provisioning_request`) is meant to be granted broadly, to a whole
+  department. A requester sees their own requests and nothing else.
+- **No estate inventory.** The block, subnet, zone and scope fields in the form
+  are searchable pickers filtered to the requester's own read grants, not raw
+  UUID boxes. A scoped requester sees exactly their row, never a listing of the
+  estate.
+
+### Diagnostics: captured uncaught exceptions
+
+Every uncaught Python exception across the API and the Celery workers lands in
+a queryable `internal_error` table, so a failure that nobody reported is still
+visible.
+
+- **Fingerprint dedup.** The fingerprint is a sha256 of the exception class
+  and the top two frames; a repeat bumps an occurrence counter and the
+  last-seen time instead of adding a row.
+- **Redaction.** Headers and secret-shaped payload fields are redacted, and the
+  `context_json` blob is capped at 16 KB.
+- **Admin viewer** at `/admin/diagnostics/errors`, with Acknowledge, Suppress
+  (the row's button suppresses for 24 hours; the API takes 1 to 720 hours), Delete, and **Submit bug**, which opens a
+  pre-filled GitHub issue template URL.
+- **Retention.** A daily prune sweep deletes rows older than the configured
+  retention window. The Observability logs section of
+  [Factory reset](#10-factory-reset) wipes this table.
+
+### Branding and the login banner, in one place
+
+The acceptable-use **login banner**, the uploaded **custom logo**, the coloured
+**DEV / TEST / PROD environment strip** and the browser and product title are
+all described in §6, §6.1 and §6.2. Four design points are easy to miss:
+
+- The banner's acknowledgement checkbox gates the SSO buttons too, because
+  otherwise the notice is skipped by signing in through the identity provider.
+- The logo is stored in Postgres rather than on a volume, so it survives a
+  multi-node control plane. It is validated as PNG by magic bytes only: an SVG
+  served same-origin would run script for anonymous visitors.
+- The environment strip warns when its two colours do not contrast.
+- All of it is readable before a session exists, through an unauthenticated
+  `GET /settings/public` allow-list. Writes are superadmin-only because the
+  values render to anonymous visitors.

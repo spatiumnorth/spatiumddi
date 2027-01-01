@@ -1517,7 +1517,7 @@ threat-analytics rules.
 | `dns_pool_health_stale` | An enabled DNS pool with at least one enabled member whose health verdict (`last_check_at`) is older than 3 x the pool's check interval (floor 30 s, the health-check task's own cadence) (#2312). Pools **fail open**: a member last seen healthy is still rendered, so a stopped dispatcher leaves a member that died since in the answer set. Subject is `dns_pool`, one event per pool. **Warning**. Auto-resolves when the pool is checked again. Every alert rule is evaluated by the Celery worker, so a stopped worker stops the health checks AND this alert; a stopped worker is reported by the platform health components `celery-workers` / `celery-beat` instead. Seeded **enabled**. |
 | `dns_secondary_transfer_failed` | A secondary server's own agent reports a zone it receives by transfer whose refresh attempts have been missed `threshold_percent` times in a row (default 3), estimated from its SOA refresh / retry timers, or whose copy has expired (#4732). rndc names no failure reason, so none is shown. Subject is `dns_secondary_zone`, one event per server and zone (`<server id>:<zone id>`). **Warning**; **critical** once expired. Not evaluated for a trashed zone, a paused / maintenance / removing server, or a report older than 30 minutes. Seeded **disabled** ([`DNS.md` §24](features/DNS.md#24-secondary-zone-health-issue-4732)). |
 | `dns_secondary_zone_stale` | A secondary zone with no successful refresh within `threshold_percent` x the SOA refresh (default 3), or whose copy expires within `threshold_days` (default 1) (#4732). Same subject, scope and reporting path as `dns_secondary_transfer_failed`. **Warning**; **critical** when expiring or expired. Seeded **disabled**. |
-| `dnssec_multi_signer` | A DNSSEC-signed zone whose server group has more than one agent DNS server (BIND9 / PowerDNS / Technitium — **disabled servers count**, since a disabled agent still receives and serves the bundle) (#1762). Each server signs with keys it generated, so the zone is served with several DNSKEY sets against the one DS published at the parent, and validating resolvers SERVFAIL on whichever server it does not match. Signing and every operator server-add are refused on such a group; this rule covers what cannot be refused — zones signed before the rule, and an agent that auto-registered (`AGENT_GROUP`) into a signed group. Subject is `dns_zone`. **Critical**. Auto-resolves when the zone is unsigned or the group is back to one server. Seeded **enabled**. |
+| `dnssec_multi_signer` | A DNSSEC-signed zone whose server group has more than one agent DNS server (BIND9 / PowerDNS / Technitium — **disabled servers count**, since a disabled agent still receives and serves the bundle) (#1762). Each server signs with keys it generated, so the zone is served with several DNSKEY sets against the one DS published at the parent, and validating resolvers SERVFAIL on whichever server it does not match. Signing and every operator server-add are refused on such a group; this rule covers what cannot be refused — zones signed before the rule, and an agent that auto-registered (`AGENT_GROUP`) into a signed group. Subject is `dns_zone`. **Critical**. Auto-resolves when the zone is unsigned or the group is back to one server. Seeded **enabled**. Before unsigning as the remedy, remove the DS at the parent and wait out its TTL ([order](features/DNS.md#unsigning-a-zone)). |
 | `backup_failed` | The last finished run of an enabled backup target with a schedule failed (#1262). Subject is the **backup target**. Auto-resolves when its next run succeeds. A run in progress neither opens nor resolves it, so a target failing every night holds one event. The message leaves out the run's error text, because driver errors can name hosts, paths or buckets and alert payloads leave the install; the error is on the Backup page and in the audit log. Manual-only and disabled targets are not watched. Severity **warning**. Seeded **enabled**. |
 | `backup_stale` | An enabled backup target with a schedule has had no successful run within N scheduled runs plus one hour (#1262). N is `threshold_percent`, used as a count, default 2. Counted from the last success (`last_run_at` when the last run succeeded, otherwise the newest `backup_target_run_success` audit row), but never from before the schedule was set or changed, so a new schedule gets its first run first. Catches backups that stopped running at all: worker or beat down, or a run left `in_progress` by a dead process, which the sweep then skips for good. A run in progress for less than two hours holds the event; an older one counts as no run. Severity **critical**. Seeded **enabled**. Same decision as the `get_backup_health` copilot tool. |
 
@@ -1620,6 +1620,28 @@ automatically. MCP: `find_bgp_hijacks` / `count_bgp_hijacks` /
 `find_tracked_prefixes` (read, default-on) + `propose_allowlist_bgp_origin`
 (write, default-off). Feature-module: folds into the existing
 `network.asn` module (no new module).
+
+### 9.1b TLS certificate monitoring (#118)
+
+Read-only watching of the certificates other hosts present, so an expiring
+or broken certificate on a name you manage shows up before a user does. It is
+distinct from the [ACME client](features/ACME.md) that issues SpatiumDDI's
+own certificate. Module `security.tls_certs`, **default-off**: a monitor that
+dials out is a deliberate choice, and nothing is probed until an operator
+opts a zone or record in (`auto_tls_probe`) or adds a target by hand.
+
+- **Discovery.** Targets are found from managed DNS A / AAAA records and
+  from IPAM addresses with a `web`, `api` or `lb` role, plus targets added by
+  hand.
+- **Probe.** A full-chain probe (leaf, intermediate certificates, then
+  root) using pyOpenSSL.
+- **Alerts.** The `tls_cert_*` rules fire on a certificate that is expiring,
+  has an invalid chain, has a SAN mismatch, is unreachable, or has changed.
+  They are listed in the in-app alerts framework (§9.1).
+- **Surfaces.** Network → Certificates page, Certs tabs on the Domain and DNS
+  zone detail pages, and a "Certs expiring within 30 days" dashboard KPI.
+- **Permissions.** The `tls_cert` permission resource type
+  ([PERMISSIONS.md](PERMISSIONS.md)); REST under `/api/v1/tls-certs/`.
 
 ### 9.2 Prometheus alerting rules (external)
 

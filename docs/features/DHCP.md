@@ -1780,7 +1780,7 @@ How the kill is seen depends on the deployment:
   reports it on every heartbeat, over the sync loop's own `ok`. The
   record clears when the counter has been still for 10 minutes. The
   counter says a process in the container was OOM-killed, not which one,
-  and Kea is not the only candidate: the agent's own `kea-dhcpX -t`
+  and Kea is not the only candidate: the agent's own `kea-dhcpX -T`
   config preflight loads the whole config, and radvd runs there too. So
   a move is recorded only when Kea did not survive it, read from Kea's
   pid files (`/run/kea/kea-dhcp{4,6}.kea-dhcp{4,6}.pid`): a pid gone, or
@@ -2183,7 +2183,7 @@ whichever bundle came before this one — that rotation destroyed the fallback
 after two poll cycles), and `quarantine.json` records an etag whose apply
 failed so it is not re-rendered on every poll.
 
-The preflight (`kea-dhcp4 -t` / `kea-dhcp6 -t` on the written file, in a
+The preflight (`kea-dhcp4 -T` / `kea-dhcp6 -T` on the written file, in a
 separate process) is what makes the distinction usable: a rejection is a
 verdict about the config, whereas an unreachable control socket says nothing
 about it — Kea may simply be restarting. A rejection reverts; reverting on an
@@ -2196,7 +2196,7 @@ quarantined and retried on the backoff. The agent does not use Kea's
 start the HA listener (#1447).
 
 The revert rewrites the on-disk `kea-dhcp4.conf` / `kea-dhcp6.conf`, not just
-the agent's bookkeeping. The `-t` check rejects *without* disturbing the
+the agent's bookkeeping. The `-T` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
@@ -2220,7 +2220,7 @@ unreachable or a config was rejected — lands on `dhcp_server.daemon_status`
 read by nothing before), is exposed on the server row, drives a chip and a
 detail banner, and feeds the `agent_daemon_degraded` alert rule once a
 daemon that is not serving has stayed that way past a five-minute grace. A
-rejected config is not that: the `-t` check refuses without disturbing the
+rejected config is not that: the `-T` check refuses without disturbing the
 running Kea, so a `degraded` whose reason is `config_apply_reverted: …` or
 Kea's own `dhcp4_config_rejected: …` / `dhcp6_…` is the verdict above,
 reported by `agent_config_rejected`. The server response's
@@ -2530,7 +2530,13 @@ Kea state names pass through verbatim (`normal` / `hot-standby` / `load-balancin
 
 ### Peer IP drift self-healing
 
-Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals — hostnames aren't looked up by Kea itself. The agent resolves hostnames at render time via `_resolve_peer_url`, but the IP can change afterwards (compose `--force-recreate`, k8s pod restart, bridge-IP reshuffle), leaving Kea pointing at a stale peer. A fifth thread (`PeerResolveWatcher`, `agent/dhcp/spatium_dhcp_agent/peer_resolve.py`) re-resolves peer hostnames every 30 s and, if any have drifted, triggers a render + config-reload with the fresh URL. Resolution failures are treated as transient (keep the cached IP, try again next tick), so a brief DNS outage doesn't thrash reloads.
+Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals — hostnames aren't looked up by Kea itself. The agent resolves hostnames at render time (`agent/dhcp/spatium_dhcp_agent/ha_peers.py`), but the IP can change afterwards (compose `--force-recreate`, k8s pod restart, bridge-IP reshuffle), leaving Kea pointing at a stale peer. A fifth thread (`PeerResolveWatcher`, `agent/dhcp/spatium_dhcp_agent/peer_resolve.py`) re-resolves peer hostnames every 30 s and, when an address differs from the one in Kea's file, triggers a render + config-reload with the fresh URL. A name never reaches Kea's file, because Kea then refuses the whole configuration, scopes included (#7209):
+
+- A **partner** whose name does not resolve is treated as away. It keeps the last address its name had (remembered in `ha-peers.json` in the agent's state directory), or gets `192.0.2.1`, an address that never answers, when there is none or when that address is now this server's own. Kea starts, finds the partner silent and after `max-response-delay` serves alone (`partner-down`). The agent's log names the unresolved host (`ha_peer_unresolved`); check it for a typing error if the pair never forms.
+- **This server's own** listener takes the address of its own interface. It does not need DNS for it, and never takes a loopback address.
+- When a name resolves again, or for the first time, the address is written within 30 s, and a configuration Kea had refused is tried again then.
+
+A brief DNS outage changes nothing: the last address stands.
 
 ### Not yet shipped (follow-up)
 
@@ -3046,7 +3052,7 @@ but Kea rejects a malformed config **whole**, so an unbalanced paren
 would stop every other class, scope and reservation in the group
 converging, not just this policy. Same blast radius `named.conf`
 validation exists for in #876 / #899. The agent still runs Kea's own
-`kea-dhcp4 -t` check before applying, and #882's quarantine means a rejected
+`kea-dhcp4 -T` check before applying, and #882's quarantine means a rejected
 bundle is reverted rather than re-applied in a loop.
 
 ### Rendering
