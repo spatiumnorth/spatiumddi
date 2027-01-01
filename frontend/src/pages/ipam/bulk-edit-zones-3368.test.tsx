@@ -78,6 +78,9 @@ describe("Bulk edit DNS Zone (#3368)", () => {
     const bulkEdit = vi.fn(() =>
       Promise.resolve({ updated_count: 2, skipped: [] }),
     );
+    answer("ipamApi", "previewBulkEditAddresses", () =>
+      Promise.resolve({ name_warnings: [] }),
+    );
     answer("ipamApi", "bulkEditAddresses", bulkEdit);
 
     const qc = new QueryClient({
@@ -157,6 +160,9 @@ describe("Bulk edit DNS Zone (#3368)", () => {
     answer("ipamApi", "listAddresses", () => Promise.resolve([]));
     const bulkEdit = vi.fn(() =>
       Promise.resolve({ updated_count: 2, skipped: [] }),
+    );
+    answer("ipamApi", "previewBulkEditAddresses", () =>
+      Promise.resolve({ name_warnings: [] }),
     );
     answer("ipamApi", "bulkEditAddresses", bulkEdit);
     return bulkEdit;
