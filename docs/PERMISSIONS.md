@@ -77,8 +77,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `overlay_network` | SD-WAN overlay topology + sites (#95)                 |
 | `routing_policy`  | Per-overlay declarative routing policies (#95). Creating, editing or deleting a policy needs this type **and** `overlay_network`; listing them needs only `overlay_network` |
 | `application_category` | SaaS application catalog used by `match_kind=application` (#95) |
-| `looking_glass_collector` | BGP Looking Glass receive-only GoBGP collectors — register / CRUD + learned-route reads (#566) |
-| `bgp_lg_peer`     | BGP Looking Glass configured peer sessions within a collector (#566) |
+| `bgp_lg_peer`     | The whole BGP Looking Glass: collectors, their peer sessions and the learned routes (#566) |
 | `proxmox_node` | Proxmox VE integration targets (`/proxmox`) |
 | `vsphere_target` | VMware vSphere (vCenter) integration targets (`/vsphere`) |
 | `unifi_controller` | UniFi Network controllers (`/unifi`) |
