@@ -97,11 +97,12 @@ class VRFNames:
         self._label = SOURCE_LABELS[source]
         self._rows = {r.id: r for r in rows}
         self._row_called = {r.name: r for r in self._rows.values()}
-        # IP space -> the VRF that it is linked to, and the other way round.
+        # IP space -> the VRF that it is linked to, and the other way round: a VRF
+        # and a name in the source -> its IP spaces that an import called so.
         self._row_of_space = {space: self._rows[vrf] for space, vrf in links if vrf in self._rows}
-        self._spaces_of: dict[uuid.UUID, list[str]] = {}
+        self._spaces_of: dict[tuple[uuid.UUID, str], list[str]] = {}
         for space, row in self._row_of_space.items():
-            self._spaces_of.setdefault(row.id, []).append(space)
+            self._spaces_of.setdefault((row.id, _name_in_source(space)), []).append(space)
         # Name in the source -> the VRFs that an import called so here, or their
         # IP spaces, whatever it put behind the name.
         self._rows_named: dict[str, list[VRFRow]] = {}
@@ -176,15 +177,18 @@ class VRFNames:
         says that it is not: a VRF made by hand has no id, and may have no RD.
         """
         by_rd: dict[str, list[VRFRow]] = {}
+        by_rd_and_id: dict[tuple[str | None, str], list[VRFRow]] = {}
         for row in self._rows.values():
             if row.rd:
                 by_rd.setdefault(row.rd, []).append(row)
+                if row.source_id is not None:
+                    by_rd_and_id.setdefault((row.rd, str(row.source_id)), []).append(row)
 
         def with_its_rd(vrf: ImportedVRF) -> list[VRFRow]:
             return by_rd.get(vrf.rd or "", [])
 
         def with_its_rd_and_id(vrf: ImportedVRF) -> list[VRFRow]:
-            return [row for row in with_its_rd(vrf) if _same_id(vrf, row)]
+            return by_rd_and_id.get((vrf.rd, str(vrf.netbox_id)), [])
 
         def with_its_name(vrf: ImportedVRF) -> list[VRFRow]:
             return self._rows_named.get(vrf.name, [])
@@ -235,8 +239,7 @@ class VRFNames:
         may be older than what the source says now.
         """
         if named.row is not None:
-            linked = sorted(self._spaces_of.get(named.row.id, ()))
-            others = [s for s in linked if _name_in_source(s) == named.vrf.name]
+            others = sorted(self._spaces_of.get((named.row.id, named.vrf.name), ()))
             for name in (*self._known_names(named.vrf), *others):
                 space = await find_space_by_name(db, name) if name not in taken else None
                 if space is not None and space.vrf_id == named.row.id:
@@ -253,11 +256,10 @@ class VRFNames:
         mine = [n for n in self._oldest_first if n.vrf.netbox_id in wanted]
         spaces: dict[int | None, str] = {}
         for named in mine:
-            name = f"{section} / {named.vrf.name}"
-            linked = self._spaces_of.get(named.row.id, ()) if named.row else ()
-            named_so = (s for s in linked if s.startswith(name))
-            if its_own := [s for s in named_so if name in (s, _name_in_source(s))]:
-                spaces[named.vrf.netbox_id] = min(its_own)
+            if named.row is not None:
+                its_own = self._spaces_of.get((named.row.id, f"{section} / {named.vrf.name}"))
+                if its_own:
+                    spaces[named.vrf.netbox_id] = min(its_own)
         taken = set(spaces.values())
         for vrf in (n.vrf for n in mine if n.vrf.netbox_id not in spaces):
             names = itertools.chain([wanted[vrf.netbox_id]], self._free_names(vrf))
