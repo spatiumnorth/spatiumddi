@@ -7784,7 +7784,8 @@ async def get_zone_server_state(
     Returns one entry per server in the zone's group, joined with the
     latest ``DNSServerZoneState.current_serial`` that server reported.
     Servers with no state row yet report ``current_serial=None`` — the
-    agent hasn't applied a bundle containing this zone yet. ``in_sync``
+    agent hasn't applied a bundle containing this zone yet, or not since the
+    database was restored (#7319). ``in_sync``
     is True when every server that's reported matches the zone's
     target serial (``DNSZone.last_serial``) and none has an unacknowledged
     op for the zone (#2042): a serial an agent reports from its cached
@@ -7823,8 +7824,8 @@ async def get_zone_server_state(
     any_reported = False
     for srv in servers:
         st = state_by_server.get(srv.id)
-        current = int(st.current_serial) if st else None
-        reported = st.reported_at if st else None
+        current = st.reported_serial if st else None
+        reported = st.reported_at if st and current is not None else None
         pending = queued.get((srv.id, zone.name), 0)
         freshness: Literal["ok", "unreachable", "paused", "disabled"]
         if not srv.is_enabled:
@@ -8064,7 +8065,7 @@ async def get_server_zone_state(
     for z in zones:
         st = state_by_zone.get(z.id)
         target = int(z.last_serial or 0)
-        current = int(st.current_serial) if st else None
+        current = st.reported_serial if st else None
         pending = queued.get((server.id, z.name), 0)
         # #2042 — an unacknowledged op is drift whatever the serial says.
         in_sync = (
@@ -8098,7 +8099,7 @@ async def get_server_zone_state(
                 zone_type=z.zone_type or "primary",
                 target_serial=target,
                 current_serial=current,
-                reported_at=st.reported_at if st else None,
+                reported_at=st.reported_at if st and current is not None else None,
                 in_sync=in_sync,
                 pending_ops=pending,
             )

@@ -55,6 +55,7 @@ from app.services.dns.record_ops import (
 )
 from app.services.dns.rrset import stamp_rrsets_for_ops
 from app.services.dns.serial import bump_zone_serial
+from app.services.dns.server_resync import awaits_restored_zones
 from app.services.dns.signed_zone_ttl import mirror_ttl_cap
 from app.services.dns.tsig import (
     is_view_transfer_key,
@@ -1670,8 +1671,15 @@ class WireRead:
 async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None = None) -> WireRead:
     """The database half of reading ``zone`` from its server: primary, driver,
     TSIG key(s) and the fallback address. Raises ``ValueError`` as
-    :func:`_resolve_primary_and_driver` does."""
+    :func:`_resolve_primary_and_driver` does, and for a server that has yet to
+    write the zone as a restore left it (#7319)."""
     primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone, server)
+    if await awaits_restored_zones(db, primary.id, zone.id):
+        raise ValueError(
+            f"{primary.name} has not reported {zone.name} since the database was restored, so "
+            "it may still serve the records from before. Nothing was imported or pushed. Try "
+            "again when the zone shows a serial for this server."
+        )
     rows = list(
         (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
     )
