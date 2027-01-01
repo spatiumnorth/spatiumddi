@@ -391,6 +391,9 @@ docker compose exec -T api python -m app.core.recover_admin --username admin --g
 docker compose exec -T api python -m app.core.recover_admin --username admin --password-stdin < password.txt
 ```
 
+With `-T`, Ctrl-C ends only your side: the command goes on in the container
+and may still repair the account. Running it again does no harm.
+
 If the api container is not running, use
 `docker compose run --rm api python -m app.core.recover_admin …` instead of
 `exec`.

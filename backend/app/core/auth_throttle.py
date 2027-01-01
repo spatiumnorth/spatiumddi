@@ -372,6 +372,9 @@ async def refund_login_attempt(username: str, claim: LoginClaim) -> None:
         logger.warning("login_fail_ceiling_redis_unavailable", error=str(exc))
 
 
+_CLEAR_TIMEOUT_SECONDS = 5.0
+
+
 async def clear_login_throttle(username: str) -> None:
     """Forget the failed passwords counted against ``username``, for an account
     just recovered on the host (#7373). The install-wide budget stays.
@@ -380,7 +383,10 @@ async def clear_login_throttle(username: str) -> None:
     try:
         r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
         try:
-            await r.delete(user_key)
+            # A Redis that accepts and never answers must not hold the command
+            # (#7537); one limit over the client's own retries and Sentinel.
+            async with asyncio.timeout(_CLEAR_TIMEOUT_SECONDS):
+                await r.delete(user_key)
         finally:
             await r.aclose()
     except Exception as exc:  # noqa: BLE001 — the recovery is already committed
