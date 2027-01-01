@@ -723,6 +723,7 @@ class WindowsDHCPReadOnlyDriver(DHCPDriver):
     """
 
     name = "windows_dhcp"
+    enforces_mac_blocks = True
     # #1347 — Windows reads ``opt-NN`` and drops ``code:NN`` (``_options_by_id``).
     raw_option_spelling = "opt"
 

@@ -1,4 +1,5 @@
 import { ListEmpty } from "@/components/ui/list-read-error";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -844,6 +845,7 @@ export function ServiceEditorModal({
 
   const mut = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       if (!name.trim()) throw new Error("Name is required");
       if (!customerId) throw new Error("Customer is required");
       const body: ServiceCreate | ServiceUpdate = {

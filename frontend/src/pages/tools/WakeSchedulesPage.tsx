@@ -1,4 +1,8 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import {
+  assertBoxesComplete,
+  incompleteBoxMessage,
+} from "@/lib/incompleteBoxes";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
@@ -437,6 +441,22 @@ function skipReasonText(reason: string): string {
     : reason.replace(/_/g, " ");
 }
 
+/** The next slot is one the schedule's holiday gate will skip (#7344). */
+function SkippedNote({
+  schedule,
+  verdict,
+}: {
+  schedule: WolSchedule;
+  verdict: string | null | undefined;
+}) {
+  if (!schedule.enabled || !schedule.next_run_at || !verdict) return null;
+  return (
+    <span className="block text-[11px] text-amber-600 dark:text-amber-400">
+      will be skipped: {skipReasonText(verdict)}
+    </span>
+  );
+}
+
 /** A saved schedule's matches when its owner may not wake them (#6868). */
 function OwnerLacksWake({
   count,
@@ -791,7 +811,8 @@ function ScheduleRow({
   const runGate = runNowGate(perms);
   // Live per-schedule target preview → "N hosts · M no-MAC".
   const previewQ = useQuery({
-    queryKey: ["wol-schedule-preview", schedule.id],
+    // The verdict is about one slot, so a new next run is asked again.
+    queryKey: ["wol-schedule-preview", schedule.id, schedule.next_run_at],
     queryFn: () => wakeSchedulesApi.previewScheduleTargets(schedule.id),
     staleTime: 60_000,
   });
@@ -841,6 +862,7 @@ function ScheduleRow({
       </td>
       <td className="px-3 py-2 text-sm">
         {schedule.enabled ? localDateTime(schedule.next_run_at) : "—"}
+        <SkippedNote schedule={schedule} verdict={p?.gate_verdict} />
       </td>
       <td className="px-3 py-2">
         <div className="flex flex-col gap-0.5">
@@ -1002,7 +1024,8 @@ function ScheduleDetailModal({
   const runGate = runNowGate(perms);
   // Same query key the row uses, so it's already warm — no extra fetch.
   const previewQ = useQuery({
-    queryKey: ["wol-schedule-preview", schedule.id],
+    // The verdict is about one slot, so a new next run is asked again.
+    queryKey: ["wol-schedule-preview", schedule.id, schedule.next_run_at],
     queryFn: () => wakeSchedulesApi.previewScheduleTargets(schedule.id),
     staleTime: 60_000,
   });
@@ -1102,6 +1125,7 @@ function ScheduleDetailModal({
             </DField>
             <DField label="Next run">
               {schedule.enabled ? localDateTime(schedule.next_run_at) : "—"}
+              <SkippedNote schedule={schedule} verdict={p?.gate_verdict} />
             </DField>
             <DField label="Last run">
               <span className="inline-flex flex-col items-end gap-0.5">
@@ -1478,6 +1502,7 @@ function CalendarsTab() {
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["wol-calendars"] });
     qc.invalidateQueries({ queryKey: ["wol-calendar-events"] });
+    qc.invalidateQueries({ queryKey: ["wol-schedule-preview"] });
   };
 
   const syncNow = useMutation({
@@ -1816,6 +1841,7 @@ function CalendarModal({
 
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (existing) {
         // PATCH — password: "" clears; a typed value re-encrypts; omitting the
         // key leaves the stored secret unchanged.
@@ -2258,6 +2284,7 @@ export function WolScheduleModal({
 
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const body = scheduleBody({
         name,
         description,
@@ -2415,7 +2442,12 @@ export function WolScheduleModal({
             { key: "verify", label: "Verify" },
           ]}
           active={tab}
-          onChange={setTab}
+          // A half-typed date would be gone with its tab (#6918).
+          onChange={(next) => {
+            const unfinished = incompleteBoxMessage();
+            if (unfinished) setError(unfinished);
+            else setTab(next);
+          }}
         />
 
         {tab === "target" && (
@@ -2897,6 +2929,11 @@ function HolidayStep({
             type="date"
             className={inputCls}
             value={draft}
+            data-unadded={
+              draft
+                ? `The blackout date ${draft} is not added yet. Press Add beside it, or clear the box.`
+                : undefined
+            }
             onChange={(e) => setDraft(e.target.value)}
           />
           <button

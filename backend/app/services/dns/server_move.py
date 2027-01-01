@@ -54,7 +54,7 @@ from app.core.dns_names import (
     BIND_SERVICE_BINDING_TYPES,
     bind_check_names_error,
 )
-from app.drivers.dns import get_driver, is_agentless
+from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.models.dns import (
     DNSIngestSnapshot,
     DNSRecord,
@@ -460,7 +460,7 @@ POWERDNS_UNSUPPORTED_ZONE_TYPES = frozenset({"forward", "stub"})
 def powerdns_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) -> str | None:
     """Why a ``zone_type`` zone cannot live in a group whose servers run
     *drivers*, or None (#4570). A group with no servers passes (a PowerDNS
-    server joining later is checked by :func:`ensure_group_powerdns_compatible`)."""
+    server joining later is checked by :func:`ensure_group_zone_types_compatible`)."""
     if zone_type not in POWERDNS_UNSUPPORTED_ZONE_TYPES or "powerdns" not in drivers:
         return None
     return (
@@ -474,36 +474,60 @@ def powerdns_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) ->
     )
 
 
-async def group_powerdns_refusal(db: AsyncSession, group: DNSServerGroup) -> str | None:
-    """Why a PowerDNS server cannot join *group* (it holds a forward or stub
-    zone), or None (#4570). Names the group and the zone."""
-    row = (
-        await db.execute(
-            select(DNSZone.name, DNSZone.zone_type)
-            .where(
-                DNSZone.group_id == group.id,
-                DNSZone.deleted_at.is_(None),
-                DNSZone.zone_type.in_(sorted(POWERDNS_UNSUPPORTED_ZONE_TYPES)),
-            )
-            .limit(1)
-        )
-    ).first()
-    if row is None:
+# #7086 — the hosted providers' drivers make one kind of zone, an ordinary one:
+# the type and its forwarders or masters are never sent, so any other type
+# would stand there empty and public.
+def hosted_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) -> str | None:
+    """Why a ``zone_type`` zone cannot live in a group whose servers run
+    *drivers*, one of them a hosted provider, or None (#7086)."""
+    if zone_type == "primary" or not CLOUD_DNS_DRIVERS.intersection(drivers):
         return None
     return (
-        f"Group {group.name!r} holds the {row.zone_type} zone {row.name.rstrip('.')!r}, "
-        f"and {powerdns_zone_type_refusal({'powerdns'}, row.zone_type)}"
+        f"a {zone_type} zone cannot be made at a hosted DNS provider: SpatiumDDI "
+        "creates only primary zones there, so the provider would get an ordinary, "
+        "empty, public zone of that name. Use a primary zone, or put this zone in "
+        "a BIND9 group."
     )
 
 
-async def ensure_group_powerdns_compatible(
+def served_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) -> str | None:
+    """Why no ``zone_type`` zone can be served by a group whose servers run
+    *drivers*: PowerDNS (#4570) or a hosted provider (#7086). Every path that
+    creates, converts, moves or restores a zone asks here. Windows DNS has its
+    own rule, which depends on the server's credentials (#6170)."""
+    return powerdns_zone_type_refusal(drivers, zone_type) or hosted_zone_type_refusal(
+        drivers, zone_type
+    )
+
+
+async def group_zone_type_refusal(
+    db: AsyncSession, group: DNSServerGroup, driver: str = "powerdns"
+) -> str | None:
+    """Why a ``driver`` server cannot join *group* (it holds a zone of a type
+    that driver cannot serve), or None (#4570, #7086). Names the group and the
+    zone."""
+    rows = await db.execute(
+        select(DNSZone.name, DNSZone.zone_type)
+        .where(
+            DNSZone.group_id == group.id,
+            DNSZone.deleted_at.is_(None),
+            DNSZone.zone_type != "primary",
+        )
+        .order_by(DNSZone.name)
+    )
+    for name, zone_type in rows.all():
+        refusal = served_zone_type_refusal({driver}, zone_type)
+        if refusal is not None:
+            return f"Group {group.name!r} holds the {zone_type} zone {name.rstrip('.')!r}, and {refusal}"
+    return None
+
+
+async def ensure_group_zone_types_compatible(
     db: AsyncSession, group: DNSServerGroup, driver: str
 ) -> None:
-    """Refuse (422) putting a PowerDNS server into a group that holds a forward
-    or stub zone (#4570)."""
-    if driver != "powerdns":
-        return
-    message = await group_powerdns_refusal(db, group)
+    """Refuse (422) putting a server into a group that holds a zone of a type
+    its driver cannot serve (#4570, #7086)."""
+    message = await group_zone_type_refusal(db, group, driver)
     if message is not None:
         raise ServerMoveError(message, status_code=422)
 
@@ -714,7 +738,7 @@ async def move_server_to_group(
     await ensure_group_views_compatible(db, target_group, server.driver)
     await ensure_group_classless_compatible(db, target_group, server.driver)
     await ensure_group_dnssec_policy_compatible(db, target_group, server.driver)
-    await ensure_group_powerdns_compatible(db, target_group, server.driver)  # #4570
+    await ensure_group_zone_types_compatible(db, target_group, server.driver)  # #4570
     await ensure_group_record_types_compatible(db, target_group, server.driver)  # #5827
 
     # #1762 — a server joining a group that already has one and holds signed

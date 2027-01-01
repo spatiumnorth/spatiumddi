@@ -1120,6 +1120,17 @@ demoted, and a node can't be **revoked** while it's a live cluster member
 — it must be demoted first (revoking a live etcd member would break
 quorum).
 
+**A VIP nothing else may hold (#7377).** Saving a control-plane, DNS or DHCP
+relay VIP is refused (422) when it is a gateway or an address of a
+control-plane node, an address of another approved appliance on the nodes'
+network, the network or broadcast address of that network, inside the pod or
+service network, or loopback, multicast, link-local, unspecified or reserved.
+Only a VIP the save starts to announce is checked. The addresses come from the
+appliances' own reports, so a router, printer or server this install does not
+know about is not detected, and a node too old to report its network inventory
+is checked by its node address only. Pool entries are not checked: MetalLB does
+not assign from the pool on its own.
+
 A demoted member's row reads `leaving` from the moment of the demote. Until
 its leave runner starts, the node goes on reporting `ready`, and that report
 is ignored (#1806): only the runner's own `leaving`, `left` or `failed` moves

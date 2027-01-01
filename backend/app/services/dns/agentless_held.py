@@ -14,10 +14,13 @@ queue and sent by the retry sweep once the server is on again, or resumed:
   one is the note that its server has the zone, kept as long as another server
   of the group is still owed it (``tasks/prune_logs``);
 * a zone deleted meanwhile, which the server holds, is a ``zone_delete`` op.
+  It goes by name, so it is sent only to the account it was queued for (#7155,
+  ``vouch_waiting_deletes``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Collection, Sequence
@@ -29,7 +32,7 @@ from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers._winrm import ps_error_text
-from app.drivers.dns import get_driver
+from app.drivers.dns import get_driver, is_agentless
 from app.drivers.dns.base import RecordData
 from app.drivers.dns.windows import ZoneLeft
 from app.models.audit import AuditLog
@@ -154,6 +157,65 @@ def _identity(server: DNSServer) -> str | None:
     return None if identity is None else hashlib.sha256(identity.encode()).hexdigest()
 
 
+def _destination(server: DNSServer) -> str | None:
+    """What a request of ``server`` goes to, as a digest that is only compared:
+    the account the driver can name, else ``unnamed_destination``. None when
+    neither can be read."""
+    driver = get_driver(server.driver)
+    key = driver.provider_identity(server)
+    if key is None:
+        other = driver.unnamed_destination(server)
+        if other is None:
+            return None
+        key = f"{server.driver}:{other}"
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+async def vouch_waiting_deletes(db: AsyncSession, before: Any, server: DNSServer) -> None:
+    """``server`` was ``before`` and is about to be saved as it is now.
+
+    This is the one moment both sets of credentials are at hand. A waiting zone
+    delete follows them only where both reach the same copy of the zone (a
+    replaced token of the same account). Every other one stays as it is, and
+    ``send_zone_delete`` does not send it.
+
+    Credentials that see several accounts can reach several zones of the name,
+    and the delete takes one of them. So one zone in common is not enough there:
+    the new ones have to see just the zones that the old ones saw."""
+    old, new = _destination(before), _destination(server)
+    if old is None or new is None or old == new or before.driver != server.driver:
+        return
+    with db.no_autoflush:
+        rows = await db.scalars(
+            select(DNSRecordOp).where(
+                DNSRecordOp.server_id == server.id,
+                DNSRecordOp.op == ZONE_DELETE,
+                DNSRecordOp.state.in_(_UNSENT),
+            )
+        )
+        waiting = [r for r in rows.all() if r.record.get("destination") == old]
+    driver = get_driver(server.driver)
+    for row in waiting:
+        try:
+            async with asyncio.timeout(20):
+                had = await driver.zone_copy_ids(before, row.zone_name)
+                has = await driver.zone_copy_ids(server, row.zone_name) if had else None
+        except Exception as exc:  # noqa: BLE001 — cannot tell: the delete is not sent
+            logger.warning(
+                "dns.zone.held_delete_account_unread",
+                server=str(server.id),
+                zone=row.zone_name,
+                error=ps_error_text(str(exc), 500),
+            )
+            continue
+        if not had or not has:
+            continue
+        # Where an id names a zone; elsewhere the ids are marks of one zone.
+        zone_ids = getattr(driver, "zone_id_is_opaque", False)
+        if had == has if zone_ids else had & has:
+            row.record = {**row.record, "destination": new}
+
+
 async def _waiting_ops(s: AsyncSession, zone: DNSZone) -> list[DNSRecordOp]:
     """What servers of the zone's group are owed under its name: its create, or
     the delete of an earlier zone."""
@@ -175,8 +237,8 @@ async def _waiting_ops(s: AsyncSession, zone: DNSZone) -> list[DNSRecordOp]:
     return list(rows)
 
 
-def _copies(op: DNSRecordOp, zone: DNSZone) -> dict[str, dict[str, Any]]:
-    kept = (op.record or {}).get("copies") or {}
+def _copies(record: dict[str, Any] | None, zone: DNSZone) -> dict[str, dict[str, Any]]:
+    kept = (record or {}).get("copies") or {}
     return dict(kept.get("at") or {}) if kept.get("zone") == str(zone.id) else {}
 
 
@@ -192,7 +254,7 @@ async def remember_copies(s: AsyncSession, zone: DNSZone, servers: Sequence[DNSS
     group = select(DNSServer.id, DNSServer.driver).where(DNSServer.group_id == zone.group_id)
     drivers = dict((await s.execute(group)).tuples().all())
     for op in await _waiting_ops(s, zone):
-        at = _copies(op, zone)
+        at = _copies(op.record, zone)
         for server in servers:
             if server.id != op.server_id and server.driver == drivers.get(op.server_id):
                 at.setdefault(str(server.id), {"identity": _identity(server), "ids": None})
@@ -209,7 +271,7 @@ async def note_copy_ids(bind: Any, zone: DNSZone, have_it: Sequence[DNSServer]) 
         missing = {
             uuid.UUID(sid)
             for op in await _waiting_ops(s, zone)
-            for sid, copy in _copies(op, zone).items()
+            for sid, copy in _copies(op.record, zone).items()
             if not copy.get("ids")
         }
         servers = (
@@ -238,7 +300,7 @@ async def note_copy_ids(bind: Any, zone: DNSZone, have_it: Sequence[DNSServer]) 
         return
     async with AsyncSession(bind) as s:
         for op in await _waiting_ops(s, zone):
-            at = _copies(op, zone)
+            at = _copies(op.record, zone)
             if not at.keys() & found.keys():
                 continue
             at = {sid: {**c, "ids": found.get(sid, c.get("ids"))} for sid, c in at.items()}
@@ -252,7 +314,7 @@ async def remembered_copies(
     """Per waiting server, the copies of ``zone`` written into its ops."""
     out: dict[uuid.UUID, dict[str, dict[str, Any]]] = {}
     for op in await _waiting_ops(s, zone):
-        out.setdefault(op.server_id, {}).update(_copies(op, zone))
+        out.setdefault(op.server_id, {}).update(_copies(op.record, zone))
     return out
 
 
@@ -294,10 +356,45 @@ async def reaches_the_copy_of(
 
 
 async def never_created_on(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
-    """Servers whose create of ``zone`` was held back and never succeeded. A
-    zone of this name there is not SpatiumDDI's, so a delete leaves it."""
+    """Servers whose create of ``zone`` was held back and never succeeded, and
+    hosted ones its create after the commit has not made it on (#7266). A zone
+    of this name there is not SpatiumDDI's, so a delete leaves it."""
     created = set(zone.agentless_created_server_ids or [])
-    return {sid for sid in await creates_owed(db, zone.id) if str(sid) not in created}
+    never = {sid for sid in await creates_owed(db, zone.id) if str(sid) not in created}
+    if zone.agentless_create_due_at is not None:
+        servers = await db.scalars(select(DNSServer).where(DNSServer.group_id == zone.group_id))
+        never |= {
+            server.id
+            for server in servers.all()
+            if is_agentless(server.driver) and await waits_for_create(db, zone, server)
+        }
+    return never
+
+
+async def uses_no_copy_at(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
+    """Servers at which ``zone`` uses no provider copy (#7237): they still owe it
+    its create, and no server is known to have had it."""
+    if zone.agentless_create_due_at is None or zone.agentless_created_server_ids:
+        return set()
+    rows = await db.execute(
+        select(DNSRecordOp.server_id, DNSRecordOp.record, DNSRecordOp.state).where(
+            DNSRecordOp.op == ZONE_CREATE, DNSRecordOp.zone_id == zone.id
+        )
+    )
+    owed: set[uuid.UUID] = set()
+    for server_id, record, state in rows.all():
+        if state == "applied" or record.get("moved_copy") or _copies(record, zone):
+            return set()
+        if state in _UNSENT:
+            owed.add(server_id)
+    return owed
+
+
+async def held_as_ours_by(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
+    """Servers known to have the copy of ``zone`` that SpatiumDDI made or moved."""
+    moved, in_place = await known_copies(db, zone.id)
+    created = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    return created | moved | in_place
 
 
 async def forget_zone_creates(
@@ -353,6 +450,7 @@ async def queue_zone_delete(
                 ZONE_DELETE,
                 zone_id=None,
                 group_id=str(group_id),
+                destination=_destination(server),
                 zone_type=zone.zone_type,
                 managed=[{f: getattr(r, f) for f in _RECORD_FIELDS} for r in managed_records],
             )
@@ -404,6 +502,22 @@ async def known_copies(
     return moved, in_place
 
 
+async def waits_for_create(s: AsyncSession, zone: DNSZone, server: DNSServer) -> bool:
+    """Whether ``zone`` is still to be created on ``server``, a hosted one, as far
+    as SpatiumDDI knows. What is there under its name, if anything, is then not
+    the zone's own copy (#7266)."""
+    from app.drivers.dns._cloud_base import CloudDNSDriverBase  # noqa: PLC0415
+
+    if zone.agentless_create_due_at is None:
+        return False
+    if not isinstance(get_driver(server.driver), CloudDNSDriverBase):
+        return False
+    owed = await creates_owed(s, zone.id)
+    moved, noted = await known_copies(s, zone.id)
+    created_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    return server.id not in ((created_on | noted) - owed) | (owed & moved)
+
+
 async def _copies_near(
     s: AsyncSession, zone: DNSZone, server: DNSServer
 ) -> tuple[Sequence[DNSServer], dict[str, dict[str, Any]], bool]:
@@ -431,7 +545,8 @@ async def settle_zone_creates(
     """Record on the ``zone_create`` ops what the create pass found.
 
     Where the zone is there now, the record changes that used up their attempts
-    because it was not are queued again."""
+    because it was not are queued again, and those still backing off are due at
+    once (#7301). The sender takes them in the order they were queued."""
     now = datetime.now(UTC)
     for server_id, error in outcomes.items():
         if error is None:
@@ -445,6 +560,20 @@ async def settle_zone_creates(
                     DNSRecordOp.last_error.like("zone % could not be created at the provider:%"),
                 )
                 .values(state="pending", attempts=0, next_attempt_at=None, updated_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            # #7301 — a change that was tried and waits does not sit out its
+            # pause. One never tried keeps the grace its own dispatch holds.
+            await s.execute(
+                update(DNSRecordOp)
+                .where(
+                    DNSRecordOp.zone_id == zone_id,
+                    DNSRecordOp.server_id == server_id,
+                    DNSRecordOp.state == "pending",
+                    DNSRecordOp.op.not_in(ZONE_OPS),
+                    DNSRecordOp.attempts > 0,
+                )
+                .values(next_attempt_at=None, updated_at=now)
                 .execution_options(synchronize_session=False)
             )
         values: dict[str, Any] = {"last_error": error, "updated_at": now}
@@ -521,6 +650,15 @@ async def send_zone_delete(
         )
         if server is None or server.group_id != group_id:
             skip = "the server left the zone's group"
+        elif record.get("destination") and _destination(server) not in (
+            None,  # unreadable: the send fails and says why
+            record["destination"],
+        ):
+            skip = (
+                "the server's credentials or address changed, and SpatiumDDI cannot tell "
+                "that they reach the account it had the zone in, so nothing was deleted. "
+                "If the zone is still there and is yours, delete it at the provider"
+            )
         elif new_zone_near:
             skip = "it would delete the new zone of this name that another server has"
         elif replaced_by is None and any(z.agentless_create_due_at for z in others_here):

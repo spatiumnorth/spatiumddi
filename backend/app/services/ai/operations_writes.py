@@ -61,6 +61,7 @@ from app.services.ai.operations import (
 )
 from app.services.appliance.syslog import validate_syslog_filter, validate_syslog_host
 from app.services.dns import dnssec_policy_support, signed_zone_ttl
+from app.services.dns.dnssec_signers import UNSIGN_ORDER
 
 # Re-declared here (tiny) rather than imported from the routers, so this
 # module doesn't drag the whole router import graph in at load time.
@@ -584,12 +585,16 @@ async def _preview_update_webhook(
     sub = await db.get(EventSubscription, args.subscription_id)
     if sub is None:
         return PreviewResult(ok=False, detail=f"Webhook {args.subscription_id} not found")
-    bits = [f for f in ("name", "url", "enabled", "event_types") if getattr(args, f) is not None]
+    changed = ("name", "url", "description", "enabled", "timeout_seconds", "max_attempts")
+    bits = [f for f in changed if getattr(args, f) is not None]
+    # A null filter is a change too: the webhook then gets every event.
+    if "event_types" in args.model_fields_set:
+        bits.append(f"event_types to {args.event_types or 'all events'}")
     return PreviewResult(
         ok=True,
         detail="ready",
         preview_text=f"Update webhook {sub.name!r}"
-        + (f" — change {', '.join(bits)}" if bits else " (no identity changes)"),
+        + (f" — change {', '.join(bits)}" if bits else " (no changes)"),
     )
 
 
@@ -611,9 +616,9 @@ async def _apply_update_webhook(
     # _apply_body does a full replace, so merge existing values for any
     # field the operator didn't override. secret=None keeps the existing.
     # event_types is special: ``None`` is a meaningful value ("subscribe
-    # to all events"), so distinguish "explicitly set (even to None)"
-    # from "omitted" via model_fields_set — otherwise an update could
-    # never clear a filter back to all-events.
+    # to all events"), so "explicitly set (even to None)" and "omitted" are
+    # told apart via model_fields_set — otherwise an update could never
+    # clear a filter. The stored row keeps the two apart (``null_is_a_value``).
     if "event_types" in args.model_fields_set:
         event_types = args.event_types
     else:
@@ -750,6 +755,7 @@ register(
         args_model=UpdateWebhookArgs,
         preview=_preview_update_webhook,
         apply=_apply_update_webhook,
+        null_is_a_value=("event_types",),
         category="webhooks",
         requires_superadmin=True,
     )
@@ -1192,12 +1198,14 @@ async def _preview_unsign_zone_dnssec(
         zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_unsign")
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
+    ds = "; ".join(str(d) for d in zone.dnssec_ds_records or [])
     return PreviewResult(
         ok=True,
         detail="ready",
         preview_text=(
-            f"Disable DNSSEC on zone {zone.name} — clears keys + DS; validating "
-            "resolvers will SERVFAIL until the parent DS is removed"
+            f"Disable DNSSEC on zone {zone.name} — clears keys + DS. {UNSIGN_ORDER} "
+            "SpatiumDDI does not look at the parent. "
+            + (f"DS records of the zone's keys: {ds}" if ds else "No DS records are reported.")
         ),
     )
 
@@ -1211,7 +1219,7 @@ async def _apply_unsign_zone_dnssec(
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_unsign")
     # Flag + DS/key cleanup + conditional enqueue, shared with the REST
     # unsign endpoint and the update-zone flip (#811 review).
-    await dns_router._flip_dnssec_off(db, zone)  # noqa: SLF001
+    old_value = await dns_router._flip_dnssec_off(db, zone)  # noqa: SLF001
     write_audit(
         db,
         user=user,
@@ -1219,6 +1227,7 @@ async def _apply_unsign_zone_dnssec(
         resource_type="dns_zone",
         resource_id=str(zone.id),
         resource_display=zone.name,
+        old_value=old_value,
         new_value={"via": "ai_proposal"},
     )
     await db.commit()

@@ -232,12 +232,15 @@ describe("edit provider secret with a re-entry asked (#6083)", () => {
 describe("Test connection follows what Save would do (#6083)", () => {
   const ldap = TYPES[0];
 
-  it("Replace left blank tests the saved provider", async () => {
+  it("Replace left blank tests with the stored secret", async () => {
     await openEdit(ldap);
     click("Replace stored secrets");
     click("Test service bind");
-    await waitFor(() => expect(api.test).toHaveBeenCalledTimes(1));
-    expect(api.testUnsaved).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
+    expect(api.testUnsaved.mock.calls[0][0]).toMatchObject({
+      provider_id: "ap1",
+      secrets: {},
+    });
   });
 
   it("a typed value is tested unsaved", async () => {
@@ -257,6 +260,59 @@ describe("Test connection follows what Save would do (#6083)", () => {
     click("Test service bind");
     await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
     expect(api.testUnsaved.mock.calls[0][0].secrets).toEqual({});
+    expect(api.testUnsaved.mock.calls[0][0]).toMatchObject({
+      provider_id: "ap1",
+      clear_secrets: true,
+    });
+  });
+});
+
+describe("Test connection is about what the dialog shows (#6414)", () => {
+  const ldap = TYPES[0];
+
+  it.each(TYPES)("$type: sends the form, not the stored row", async (t) => {
+    await openEdit(t);
+    click(/^(Test service bind|Probe (discovery|metadata|RADIUS|TACACS))/);
+    await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
+    expect(api.testUnsaved.mock.calls[0][0]).toMatchObject({
+      type: t.type,
+      config: t.config,
+      secrets: {},
+      provider_id: "ap1",
+    });
+    expect(api.test).not.toHaveBeenCalled();
+  });
+
+  it("names the provider when it has no stored secret", async () => {
+    renderPage([{ ...provider(TYPES[0]), has_secrets: false }]);
+    fireEvent.click(await screen.findByTitle("Edit"));
+    await screen.findByDisplayValue("corp");
+    click("Test service bind");
+    await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
+    expect(api.testUnsaved.mock.calls[0][0]).toMatchObject({
+      provider_id: "ap1",
+      clear_secrets: false,
+    });
+  });
+
+  it("tests a changed setting that is not saved yet", async () => {
+    await openEdit(ldap);
+    type(screen.getByLabelText(/User search base DN/), "ou=new,dc=example");
+    click("Test service bind");
+    await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
+    expect(api.testUnsaved.mock.calls[0][0].config).toMatchObject({
+      user_base_dn: "ou=new,dc=example",
+    });
+  });
+
+  it("drops the answer once a setting changes", async () => {
+    await openEdit(ldap);
+    click("Test service bind");
+    await screen.findByRole("status");
+    changePriority();
+    expect(screen.getByRole("status")).toBeTruthy();
+    type(screen.getByDisplayValue("ldap.example"), "other.example");
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
 

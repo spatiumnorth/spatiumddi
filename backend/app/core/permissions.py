@@ -813,6 +813,15 @@ def caller_can_grant(user: User, perms: object) -> bool:
     return True
 
 
+async def _discard_failed_write(db: AsyncSession) -> None:
+    """Roll back a denial row that could not be written, so the session can
+    still be used: the 403 handler then writes its own row (``denial_audit``)."""
+    try:
+        await db.rollback()
+    except Exception as exc:  # noqa: BLE001 — the refusal goes out either way
+        logger.warning("permission_audit_rollback_failed", error=str(exc))
+
+
 async def _record_denial(
     db: AsyncSession,
     user: User,
@@ -830,7 +839,6 @@ async def _record_denial(
     ``dns_server_group``): the row then lists with them under the Resource
     filter. ``error_detail`` keeps the permission's own name.
     """
-    note_denial_audited()
     row_type = audit_resource_type or resource_type
     try:
         db.add(
@@ -849,8 +857,10 @@ async def _record_denial(
             )
         )
         await db.commit()
+        note_denial_audited()
     except Exception as exc:  # noqa: BLE001 — don't let audit failures block the 403
         logger.warning("permission_audit_write_failed", error=str(exc))
+        await _discard_failed_write(db)
 
 
 async def refuse_and_audit(
@@ -874,7 +884,6 @@ async def refuse_and_audit(
     would be any pending change. Best-effort on the audit write, as
     :func:`_record_denial` is — the refusal never depends on it.
     """
-    note_denial_audited()
     # Without a request at hand the two are left unset, so the flush fills
     # them from the request being served (#6076).
     origin: dict[str, Any] = {}
@@ -899,8 +908,10 @@ async def refuse_and_audit(
             )
         )
         await db.commit()
+        note_denial_audited()
     except Exception as exc:  # noqa: BLE001 — don't let audit failures block the refusal
         logger.warning("permission_audit_write_failed", error=str(exc))
+        await _discard_failed_write(db)
     raise HTTPException(status_code=status_code, detail=detail)
 
 

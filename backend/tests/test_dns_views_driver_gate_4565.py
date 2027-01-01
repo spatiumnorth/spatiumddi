@@ -96,7 +96,9 @@ async def test_view_create_allowed_on_bind9_and_on_an_empty_group(
     client: AsyncClient, db_session: AsyncSession, driver: str | None
 ) -> None:
     _, headers, grp = await _setup(db_session, driver)
-    resp = await client.post(f"/api/v1/dns/groups/{grp.id}/views", json=VIEW, headers=headers)
+    # VIEW is for one network, so a group with a server asks about the rest (#7378).
+    body = {**VIEW, "acknowledge_refused_clients": True}
+    resp = await client.post(f"/api/v1/dns/groups/{grp.id}/views", json=body, headers=headers)
     assert resp.status_code == 201, resp.text
 
 

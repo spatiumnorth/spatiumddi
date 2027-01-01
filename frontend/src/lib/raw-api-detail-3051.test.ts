@@ -65,12 +65,17 @@ const ALLOWED: Record<string, Entry> = {
     reads: 1,
   },
   "/src/lib/upgrade-cancel.ts": structured(),
+  "/src/lib/stepup.ts": structured(
+    1,
+    " (#7375 sign_in_risk 409; null for anything else)",
+  ),
   "/src/components/TakeoverWarnings.tsx": structured(
     1,
     " (409 takeover warnings; only string messages are kept)",
   ),
   "/src/lib/schema-rollback.ts": structured(),
   "/src/lib/control-plane-outage.ts": structured(),
+  "/src/lib/acknowledge-409.ts": structured(1, " (#7379 coded 409; else null)"),
   "/src/lib/requestWords.ts": {
     why: "submitErrorWords reads only a 422 field-error array; anything else returns null and the caller uses formatApiError (#3253)",
     reads: 1,

@@ -310,7 +310,8 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "the DHCP activity log, the Windows DHCP audit log and the Windows "
         "event log. Changes to infrastructure stay superadmin-only: DHCP "
         "servers and server groups, failover relationships, server sync / "
-        "pause / approval, lease deletion and the importers.",
+        "pause / approval, lease deletion and the importers. Read IPAM "
+        "subnets, which scopes are made on.",
         [
             {"action": "admin", "resource_type": "dhcp_server"},
             {"action": "admin", "resource_type": "dhcp_scope"},
@@ -319,6 +320,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "admin", "resource_type": "dhcp_client_class"},
             {"action": "admin", "resource_type": "dhcp_option_template"},
             {"action": "admin", "resource_type": "dhcp_mac_block"},
+            # #6795 — the console names each scope by its subnet's network, and
+            # offers the subnets to serve. Read only.
+            {"action": "read", "resource_type": "subnet"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),
@@ -1503,6 +1507,23 @@ def create_app() -> FastAPI:
         # is not a database fault, and is told so.
         leaf = first_leaf(exc)
         if request.method not in ("GET", "HEAD", "OPTIONS") and isinstance(leaf, TimeoutError):
+            from app.services.dns import zone_delete_hold  # noqa: PLC0415
+
+            # #6259 — nor is a wait for a zone a large address delete holds.
+            if detail := await zone_delete_hold.zone_delete_hold_detail(leaf):
+                from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+                # An agent sends a report again after a 503. Any 4xx it does not
+                # know is a verdict on the report, and it drops the whole batch.
+                from_agent = request.url.path.startswith(
+                    ("/api/v1/dhcp/agents", "/api/v1/dns/agents", "/api/v1/appliance/supervisor")
+                )
+                return JSONResponse(
+                    status_code=503 if from_agent else 423,
+                    content={"detail": detail},
+                    headers={"Retry-After": zone_delete_hold.RETRY_AFTER_S},
+                )
+
             from app.services.dhcp_import.runs import import_hold_detail  # noqa: PLC0415
 
             if detail := await import_hold_detail(leaf):
@@ -1765,7 +1786,14 @@ def create_app() -> FastAPI:
         # ExceptionMiddleware (a middleware's own database read) and is purely
         # a dependency-down error is still the 503, and must not try a
         # diagnostics capture: that needs the database that is away (#3017).
-        if is_only_dependency_down(exc):
+        # A fault in the check itself counts as "no": this is the last handler,
+        # and the error still has to be answered, logged and recorded (#7556).
+        try:
+            dependency_down = is_only_dependency_down(exc)
+        except Exception:
+            logger.exception("dependency_down_check_failed")
+            dependency_down = False
+        if dependency_down:
             return dependency_down_response(request.method, request.url.path, exc, logger)
 
         # The id RequestContextMiddleware generated, not only one the client

@@ -349,6 +349,8 @@ async def test_a_zone_made_while_off_is_not_written_into_one_already_there(
     assert provider.at("www") == ["192.0.2.99"]
     zone = await op.site.db.get(DNSZone, uuid.UUID(op.zone_id), populate_existing=True)
     assert zone is not None and "already exists" in (zone.agentless_create_error or "")
+    if op.site.server.driver != "digitalocean":  # its stand-in gives the API's own error
+        assert "nothing was written to it; Sync with Servers" in zone.agentless_create_error
     assert ("zone_create", "pending") in await _op_states(op.site)
 
 

@@ -245,6 +245,14 @@ class DriverBase(ABC):
         """
         return None
 
+    def send_due_notifies(self) -> None:
+        """Tell the secondaries of what was written since the last call (#7319).
+
+        For a driver that has to ask its daemon for the NOTIFYs and may wait for the
+        answer (PowerDNS). The sync loop calls this between two polls, when the last one
+        is applied and reported. The other daemons send them by themselves."""
+        return None
+
     def apply_config(self, bundle: dict[str, Any]) -> None:
         """Default orchestration: render → validate → swap+reload.
 

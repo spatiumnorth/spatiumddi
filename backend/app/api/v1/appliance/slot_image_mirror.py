@@ -165,7 +165,8 @@ def _verify_auth(operation: str, image_id: uuid.UUID, header: str | None) -> Non
             f"Missing {_AUTH_HEADER} header.",
         )
     expected = mirror_auth_token(operation, image_id)
-    if not hmac.compare_digest(expected, header.strip().lower()):
+    # Bytes: compare_digest raises on a str with non-ASCII characters (#6613).
+    if not hmac.compare_digest(expected.encode(), header.strip().lower().encode()):
         # Don't echo the header back — minimise side-channel.
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,

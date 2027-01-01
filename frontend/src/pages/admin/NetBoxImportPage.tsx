@@ -381,9 +381,11 @@ export function NetBoxImportPage() {
         title="Commit NetBox import?"
         message={
           <span>
-            This writes <strong>{totalCreatable(state.preview)}</strong> new
-            entities into native IPAM rows. Conflicting rows follow your per-row
-            skip / overwrite decisions. This cannot be undone in one click.
+            This writes up to <strong>{totalCreatable(state.preview)}</strong>{" "}
+            new entities into native IPAM rows and overwrites{" "}
+            <strong>{overwriteCount(state.preview, state.decisions)}</strong>{" "}
+            that already exist. The other existing rows are skipped. This cannot
+            be undone in one click.
           </span>
         }
         confirmLabel="Commit import"
@@ -410,7 +412,13 @@ function cleanFilters(f: NetBoxPreviewFilters): NetBoxPreviewFilters | null {
 
 function totalCreatable(preview: NetBoxImportPreview | null): number {
   if (!preview) return 0;
+  // A collision is not a new row. A custom-field one is not in the sum below.
+  // VLANs are matched only at commit, hence "up to" in the dialog.
+  const existing = preview.conflicts.filter(
+    (c) => c.kind !== "custom_field",
+  ).length;
   return (
+    -existing +
     preview.customers.length +
     preview.sites.length +
     preview.vrfs.length +
@@ -420,6 +428,16 @@ function totalCreatable(preview: NetBoxImportPreview | null): number {
     preview.subnets.length +
     preview.addresses.length
   );
+}
+
+/** How many of the rows that exist already are set to Overwrite. */
+function overwriteCount(
+  preview: NetBoxImportPreview | null,
+  decisions: Record<string, NetBoxImportConflictDecision>,
+): number {
+  return (preview?.conflicts ?? []).filter(
+    (c) => decisions[c.key]?.action === "overwrite",
+  ).length;
 }
 
 // ── Connect form ─────────────────────────────────────────────────────
@@ -509,6 +527,7 @@ function ConnectForm({
             </p>
             <input
               id="net-box-import-api-token"
+              autoComplete="new-password"
               type="password"
               value={state.token}
               onChange={(e) =>
@@ -815,6 +834,7 @@ function PreviewPanel({
   }, [preview.conflicts]);
 
   const totalRows = totalCreatable(preview);
+  const overwrites = overwriteCount(preview, decisions);
 
   return (
     <div className="space-y-4">
@@ -825,7 +845,7 @@ function PreviewPanel({
           </div>
           <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
             <span>
-              <strong>{totalRows}</strong> entit
+              <strong>{totalRows}</strong> new entit
               {totalRows === 1 ? "y" : "ies"}
             </span>
             <span>·</span>
@@ -939,6 +959,13 @@ function PreviewPanel({
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-2">
+        {totalRows === 0 && overwrites === 0 && (
+          <span className="text-xs text-muted-foreground">
+            {preview.conflicts.length > 0
+              ? "Nothing new to import. Choose Overwrite on a row above to update it from the source."
+              : "Nothing to import."}
+          </span>
+        )}
         <HeaderButton icon={RotateCcw} onClick={onReset} disabled={committing}>
           Start over
         </HeaderButton>
@@ -947,7 +974,7 @@ function PreviewPanel({
           icon={committing ? Loader2 : Database}
           iconClassName={committing ? "animate-spin" : undefined}
           onClick={onCommit}
-          disabled={committing || totalRows === 0}
+          disabled={committing || (totalRows === 0 && overwrites === 0)}
         >
           {committing ? "Committing…" : "Commit import"}
         </HeaderButton>
