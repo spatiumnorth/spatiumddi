@@ -1615,9 +1615,7 @@ async def _create_zone_at_provider(
                 "did not create it. Remove it there, or run Sync with Servers to take it over."
             )
     except CloudDNSConflictError as exc:
-        if only_ours:
-            return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
-        if not take_live:
+        if only_ours or not take_live:
             logger.warning(
                 "dns.zone.provision_agentless_live",
                 server=str(server.id),

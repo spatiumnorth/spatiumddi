@@ -21,6 +21,7 @@ from app.tasks import dns_pull
 
 from .dns_hosted_stand_ins import ALL_DRIVERS, LIVE, install
 from .test_dns_hosted_existing_zone_7080 import ZONE, _empty, _group, _headers, _held, _live
+from .test_dns_zone_import_needs_read import _headers as _role_headers
 from .test_scheduled_tasks_no_open_txn_4808 import _install as _install_tasks
 
 BIND = b"""$ORIGIN example.com.
@@ -377,6 +378,39 @@ async def test_the_zones_own_sync_takes_it_over(
     db_session.expire_all()
     zone = await db_session.get(DNSZone, zid)
     assert zone is not None and zone.agentless_create_due_at is None
+
+
+@pytest.mark.parametrize("driver", ["cloudflare", "linode"])
+async def test_the_zones_own_sync_takes_over_only_for_who_manages_the_group(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch, driver: str
+) -> None:
+    world = install(monkeypatch, driver)
+    _h, gid, zid = await _refused_reverse_zone(db_session, client, world, driver)
+    records = [{"action": a, "resource_type": "dns_record"} for a in ("read", "write")]
+    editor = await _role_headers(
+        db_session,
+        [{"action": "read", "resource_type": t} for t in ("dns_zone", "dns_group")] + records,
+    )
+    manager = await _role_headers(
+        db_session, [{"action": "write", "resource_type": "dns_group"}] + records
+    )
+    url = f"/api/v1/dns/groups/{gid}/zones/{zid}/sync-with-server"
+
+    r = await client.post(url, headers=editor, json={"apply": True})
+    assert r.status_code == 403, r.text
+    assert "dns_group" in r.json()["detail"]
+    assert world.names(REVERSE) == {THEIRS}
+    db_session.expire_all()
+    zone = await db_session.get(DNSZone, zid)
+    assert zone is not None and zone.agentless_create_error
+    r = await client.post(url, headers=editor, json={"apply": False})
+    assert r.status_code == 200, r.text
+
+    r = await client.post(url, headers=manager, json={"apply": True})
+    assert r.status_code == 200, r.text
+    db_session.expire_all()
+    zone = await db_session.get(DNSZone, zid)
+    assert zone is not None and not zone.agentless_create_error
 
 
 @pytest.mark.parametrize("driver", ["cloudflare", "linode", "hetzner", "digitalocean"])
