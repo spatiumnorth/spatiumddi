@@ -1107,8 +1107,9 @@ could not tell" must not read as "it is fine".
 The rest, in brief. Blocking: no source server; the source zone /
 scope could not be read (so it is unverified — the message is rewritten
 to name the transport error when that is what happened); no target zone
-/ scope linked; the target group has no servers; parity never verified
-or not trustworthy; and `managed_scope_active`, which refuses a DHCP
+/ scope linked; the target group has no servers; the source DHCP server is
+itself a member of the target group (writing the scope there would switch it
+on again, #7574); parity never verified or not trustworthy; and `managed_scope_active`, which refuses a DHCP
 item whose managed scope is already active while Windows is still
 serving — the parallel run must be structurally unreachable to clients.
 With the Windows scope already inactive it is a warning instead (see

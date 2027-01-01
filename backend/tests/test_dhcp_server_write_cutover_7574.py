@@ -266,3 +266,23 @@ async def test_the_handover_writes_a_fortigate_switched_off(
     assert body["created"] == 1, body
     assert world.reservations() == {"02:00:00:00:76:01": "10.20.0.100"}
     assert world.serving() == [SOURCE]
+
+
+async def test_the_old_server_in_the_target_group_is_refused(
+    switch: _Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch writes the scope to every Windows server of the target group:
+    the one just switched off would come on again beside the new one."""
+    world = await _world(switch, monkeypatch, "fortigate")
+    async with switch.sessions() as db:
+        scope = await db.get(DHCPScope, switch.scope_id)
+        source = await db.scalar(select(DHCPServer).where(DHCPServer.name == SOURCE))
+        assert scope is not None and source is not None
+        source.server_group_id = scope.group_id
+        await db.commit()
+
+    res = await switch.post("cutover", force=True)
+    assert res.status_code == 409, res.text
+    assert "source_server_in_target_group" in res.text
+    assert world.serving() == [SOURCE]
+    assert await switch.managed_active() is False
