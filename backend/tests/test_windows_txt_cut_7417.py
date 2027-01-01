@@ -6,7 +6,7 @@ The result looks like what 1.1.1 stored by reading the first string only
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -19,6 +19,7 @@ from app.drivers.dns.base import RecordData
 from app.models.dns import DNSRecord, DNSRecordOp, DNSServer
 from app.services.dns import record_ops
 from app.services.dns.pull_from_server import pull_zone_from_server, sync_zone_with_server
+from app.tasks.prune_logs import _sweep_with_session
 from tests import test_windows_damaged_rows_6168 as damaged_rows
 from tests.test_dhcp_windows_failover_manage import _auth, _token
 from tests.test_windows_damaged_rows_6168 import (
@@ -153,3 +154,109 @@ async def test_an_edit_that_had_to_wait_still_reaches_windows(
     response = await client.put(url, json={"ttl": 600}, headers=headers)
     assert response.json()["provider_warning"] is None, response.text
     assert "'Rack 12'" in win.written()
+
+
+async def _put_back(db: AsyncSession, zone: Any) -> None:
+    """Windows holds both strings again: Sync takes them, and writes nothing."""
+    result = await sync_zone_with_server(db, zone, apply=True)
+    assert result.push.pushed == 0
+    assert await _values(db, zone) == [("sw1", FULL)]
+
+
+@pytest.mark.parametrize("op", ["update", "create"])
+async def test_an_edit_that_arrived_later_is_not_sent_again(
+    db_session: AsyncSession, win: _Windows, op: str
+) -> None:
+    zone = await _failed_edit(db_session)
+    edit = (await db_session.scalars(select(DNSRecordOp))).one()
+    db_session.add(
+        DNSRecordOp(
+            server_id=edit.server_id,
+            zone_id=edit.zone_id,
+            zone_name=ZONE,
+            op=op,
+            record={"name": "SW1", "type": "txt", "value": CUT, "ttl": 600},
+            state="applied",
+            created_at=edit.created_at + timedelta(minutes=5),
+        )
+    )
+    await db_session.flush()
+    win.records = ON_WINDOWS
+    await _put_back(db_session, zone)
+    assert win.writes == []
+
+
+async def test_an_earlier_change_does_not_close_the_edit(
+    db_session: AsyncSession, win: _Windows
+) -> None:
+    zone = await _failed_edit(db_session)
+    edit = (await db_session.scalars(select(DNSRecordOp))).one()
+    for name, minutes in (("sw1", -5), ("sw2", 5)):
+        db_session.add(
+            DNSRecordOp(
+                server_id=edit.server_id,
+                zone_id=edit.zone_id,
+                zone_name=ZONE,
+                op="update",
+                record={"name": name, "type": "TXT", "value": "x"},
+                state="applied",
+                created_at=edit.created_at + timedelta(minutes=minutes),
+            )
+        )
+    await db_session.flush()
+    win.records = ON_WINDOWS
+    assert (await sync_zone_with_server(db_session, zone, apply=True)).push.pushed == 1
+
+
+async def test_a_sync_that_sent_the_edit_closes_it(db_session: AsyncSession, win: _Windows) -> None:
+    zone = await _failed_edit(db_session)
+    win.records = ON_WINDOWS
+    assert (await sync_zone_with_server(db_session, zone, apply=True)).push.pushed == 1
+    await db_session.commit()
+    sent = len(win.writes)
+    await _put_back(db_session, zone)
+    assert len(win.writes) == sent
+
+
+async def test_the_cleanup_of_old_changes_does_not_open_an_edit_again(
+    db_session: AsyncSession, win: _Windows
+) -> None:
+    """The applied change is removed after 7 days, the failed one after 30."""
+    zone = await _failed_edit(db_session)
+    edit = (await db_session.scalars(select(DNSRecordOp))).one()
+    old = datetime.now(UTC) - timedelta(days=8)
+    edit.created_at = edit.updated_at = old
+    db_session.add(
+        DNSRecordOp(
+            server_id=edit.server_id,
+            zone_id=edit.zone_id,
+            zone_name=ZONE,
+            op="update",
+            record={"name": "sw1", "type": "TXT", "value": CUT},
+            state="applied",
+            created_at=old + timedelta(minutes=5),
+            updated_at=old + timedelta(minutes=5),
+        )
+    )
+    await db_session.commit()
+    assert (await _sweep_with_session(db_session))["dns_record_op_removed"] == 1
+    win.records = ON_WINDOWS
+    await _put_back(db_session, zone)
+    assert win.writes == []
+
+
+async def test_another_record_at_the_name_brings_the_edit_along(
+    client: AsyncClient, db_session: AsyncSession, win: _Windows
+) -> None:
+    """So that a later change at the name may count as the edit's arrival."""
+    zone: Any = await _failed_edit(db_session)
+    await db_session.commit()
+    win.records = ON_WINDOWS
+    response = await client.post(
+        f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}/records",
+        json={"name": "sw1", "record_type": "TXT", "value": "second"},
+        headers=_auth(await _token(db_session)),
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["provider_warning"] is None
+    assert "'Rack 12'" in win.written() and "'second'" in win.written()

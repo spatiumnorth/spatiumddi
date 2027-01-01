@@ -32,6 +32,7 @@ task is safe to retry (non-negotiable #9).
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -166,6 +167,8 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     the big query-log delete must not roll back the others. A table that
     failed reports :data:`FAILED` (-1) and is listed in ``failed_tables``.
     """
+    from app.services.dns.record_ops import edit_arrived, forget_replaced  # noqa: PLC0415
+
     retention_hours = await log_retention_hours(db)
     now = datetime.now(UTC)
     cutoff = now - timedelta(hours=retention_hours)
@@ -176,6 +179,10 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     def chunk(model: Any, where: Any) -> Callable[[], Delete]:
         return lambda: _batched(model, where, batch_size=BATCH_SIZE)
 
+    # A failed op outlives the applied one that says its edit has arrived since.
+    await _prune_table(
+        db, "dns_record_op", lambda: forget_replaced(edit_arrived()), batch_size=sys.maxsize
+    )
     counts = {
         "dns_query_log_removed": await _prune_table(
             db, "dns_query_log_entry", chunk(DNSQueryLogEntry, DNSQueryLogEntry.ts < cutoff)

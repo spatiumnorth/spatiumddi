@@ -32,7 +32,7 @@ import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dns_server_channel
@@ -54,7 +54,11 @@ from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
 from app.services.dns.ingest import learned_record_op, server_ops_touching
 from app.services.dns.record_ops import (
     QUEUED_OP_STATES,
+    _op_name_sql,
+    _op_type_sql,
+    edit_arrived,
     enqueue_agent_record_ops,
+    forget_replaced,
     replaced_members,
     resolve_primary_server,
     rrset_from_payload,
@@ -893,7 +897,8 @@ _Edits = dict[tuple[str, str, str], list[dict[str, Any]]]
 
 
 async def _unsent_edits(db: AsyncSession, server: Any, zone: DNSZone) -> _Edits:
-    """The edits of ``zone`` that were given up on for ``server``."""
+    """The edits of ``zone`` that were given up on for ``server``, until a later
+    change at the name reached it."""
     records = (
         await db.execute(
             select(DNSRecordOp.record).where(
@@ -901,6 +906,7 @@ async def _unsent_edits(db: AsyncSession, server: Any, zone: DNSZone) -> _Edits:
                 DNSRecordOp.zone_id == zone.id,
                 DNSRecordOp.state.in_(("failed", "superseded")),
                 DNSRecordOp.record.has_key("replaces"),
+                ~edit_arrived(),
             )
         )
     ).scalars()
@@ -1512,6 +1518,21 @@ async def _additive_push(
         )
         if len(push_errors) < 10:
             push_errors.append(err)
+
+    arrived = {
+        ((row.name or "@").lower(), row.record_type.upper())
+        for row, result in zip(candidate_rows, results, strict=True)
+        if result.ok and row.id in (replaced or {})
+    }
+    if arrived:
+        # The sync wrote them itself, with no op that says so.
+        await db.execute(
+            forget_replaced(
+                DNSRecordOp.server_id == primary.id,
+                DNSRecordOp.zone_id == zone.id,
+                tuple_(_op_name_sql(), _op_type_sql()).in_(sorted(arrived)),
+            )
+        )
 
     return PushResult(
         candidates=candidates,

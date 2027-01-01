@@ -22,8 +22,10 @@ from typing import Any
 
 import structlog
 from sqlalchemy import (
+    ColumnElement,
     Select,
     Text,
+    Update,
     and_,
     any_,
     cast,
@@ -41,7 +43,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import delete as sa_delete
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, aliased, object_session, selectinload
@@ -323,6 +325,43 @@ def queued_after(
     if created != other_created:
         return created > other_created
     return seq is not None and other_seq is not None and seq > other_seq
+
+
+def edit_arrived() -> ColumnElement[bool]:
+    """Whether a later change at the op's name and type has reached its server:
+    what an edit replaced (``record["replaces"]``) says nothing from then on."""
+    later = aliased(DNSRecordOp)
+    return (
+        select(later.id)
+        .where(
+            later.server_id == DNSRecordOp.server_id,
+            later.zone_id == DNSRecordOp.zone_id,
+            later.state == "applied",
+            func.lower(func.coalesce(func.nullif(later.record["name"].astext, ""), "@"))
+            == _op_name_sql(),
+            func.upper(later.record["type"].astext) == _op_type_sql(),
+            # ``queued_after``
+            or_(
+                later.created_at > DNSRecordOp.created_at,
+                and_(later.created_at == DNSRecordOp.created_at, later.seq > DNSRecordOp.seq),
+            ),
+        )
+        .exists()
+    )
+
+
+def forget_replaced(*where: Any) -> Update:
+    """Close the edits that were given up on: they count as sent."""
+    return (
+        update(DNSRecordOp)
+        .where(
+            DNSRecordOp.state.in_(("failed", "superseded")),
+            DNSRecordOp.record.has_key("replaces"),
+            *where,
+        )
+        .values(record=DNSRecordOp.record.op("-", return_type=JSONB)(cast("replaces", Text)))
+        .execution_options(synchronize_session=False)
+    )
 
 
 async def _successors(db: AsyncSession, ops: Collection[DNSRecordOp]) -> dict[uuid.UUID, uuid.UUID]:
