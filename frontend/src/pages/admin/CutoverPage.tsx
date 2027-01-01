@@ -2368,6 +2368,8 @@ function DecommissionTab({
     queryKey: ["cutover", "checklist", planId],
     queryFn: () => cutoverApi.getChecklist(planId),
     enabled: canQuery,
+    // Its auto-checks read the plan, which the other tabs change (#7596).
+    staleTime: 0,
   });
 
   const patchMut = useMutation({
@@ -2737,6 +2739,11 @@ function RunbookModal({
     queryKey: ["cutover", "runbook", planId],
     queryFn: () => cutoverApi.runbook(planId),
     enabled: canQuery,
+    // Read afresh each time the window opens, with nothing kept from before:
+    // a parity run or a switch in between changes the text, and what Copy
+    // takes goes into a change ticket (#7596).
+    staleTime: 0,
+    gcTime: 0,
   });
 
   return (
@@ -2774,6 +2781,9 @@ export function TimelineModal({
     queryKey: ["cutover", "events", planId],
     queryFn: () => cutoverApi.listEvents(planId, { limit: 200 }),
     enabled: canQuery,
+    // As the runbook: never the events of an earlier opening (#7596).
+    staleTime: 0,
+    gcTime: 0,
   });
 
   const events = eventsQ.data ?? [];
