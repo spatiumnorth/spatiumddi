@@ -92,6 +92,7 @@ replace the zone with the database's copy first and the change would be gone.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -343,6 +344,16 @@ async def reconcile_external_records(
         if k in desired and _identity(desired[k], zone) == _identity(rec, zone):
             del desired[k]
 
+    delete_leftovers = bool(held.to_delete) and server.is_enabled
+    if delete_leftovers:
+        # An engine switch locks the server row, then writes its snapshots. The
+        # ops queued below need that row too, so it comes before the snapshot.
+        await db.execute(
+            select(DNSServer.id)
+            .where(DNSServer.id == server.id)
+            .with_for_update(read=True, key_share=True)
+        )
+
     if has_peers:
         result.mode = "multi"
         await _transition_reconcile(
@@ -361,7 +372,7 @@ async def reconcile_external_records(
         await _save_snapshot(db, server, zone, set(desired), held.state)
 
     # A disabled server is sent nothing; it gets the delete on a later report.
-    if held.to_delete and server.is_enabled:
+    if delete_leftovers:
         await _delete_leftovers(db, zone, server, held.to_delete, result)
     return result
 
@@ -369,6 +380,9 @@ async def reconcile_external_records(
 # (name, type, canonical value, priority, weight, port): ``pull_from_server``'s
 # record identity, so a stored value and what the server prints for it match.
 _Identity = tuple[str, str, str, int | None, int | None, int | None]
+
+# A large zone's identities take seconds to work out: other requests run in between.
+_YIELD_EVERY = 500
 
 
 def _identity(rec: Any, zone: DNSZone) -> _Identity:
@@ -425,7 +439,9 @@ async def _sort_out_deleted(
         since = snap.reported_at - OP_ATTRIBUTION_SLACK
 
     in_db: dict[_Identity, str] = {}
-    for row in visible:
+    for i, row in enumerate(visible):
+        if i % _YIELD_EVERY == 0:
+            await asyncio.sleep(0)
         kind = "x" if row.import_source == EXTERNAL_IMPORT_SOURCE else "m"
         in_db[_identity(row, zone)] = kind
 
@@ -441,7 +457,9 @@ async def _sort_out_deleted(
     out.state.update(driver=server.driver, view=view)
     keep: dict[_Identity, str] = {}
     now = datetime.now(UTC)
-    for rec in incoming:
+    for i, rec in enumerate(incoming):
+        if i % _YIELD_EVERY == 0:
+            await asyncio.sleep(0)
         if rec.record_type.upper() in _IGNORED_TYPES or _is_apex_ns(rec.name, rec.record_type):
             continue
         # The renderer's own glue, never a leftover to delete.
