@@ -1,3 +1,4 @@
+import { allNetworkDevices } from "@/lib/allNetworkDevices";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -21,7 +22,6 @@ import {
   customersApi,
   formatApiError,
   ipamApi,
-  networkApi,
   overlaysApi,
   sitesApi,
   type ApplicationRead,
@@ -719,7 +719,7 @@ function SiteEditorModal({
   });
   const devicesQ = useQuery({
     queryKey: ["network-devices", "all"],
-    queryFn: () => networkApi.listDevices(),
+    queryFn: () => allNetworkDevices(),
     staleTime: 60_000,
   });
   const subnetsQ = useQuery({
@@ -844,7 +844,7 @@ function SiteEditorModal({
               onChange={(e) => setDeviceId(e.target.value || null)}
             >
               <option value="">— None —</option>
-              {(devicesQ.data?.items ?? []).map((d) => (
+              {(devicesQ.data ?? []).map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.hostname || d.name}
                 </option>

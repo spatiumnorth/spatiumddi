@@ -1,4 +1,6 @@
 import { poolCovering } from "@/lib/dhcpPools";
+import { putBack } from "@/lib/putBack";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -270,6 +272,7 @@ import { toLocalInputValue } from "@/lib/localTime";
 import { FreeSpaceTreemap } from "@/components/ipam/FreeSpaceTreemap";
 import { DaysToFull } from "@/components/ipam/DaysToFull";
 import { SubnetUtilizationHistory } from "@/components/ipam/SubnetUtilizationHistory";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -3344,6 +3347,7 @@ export function CreateSubnetModal({
 
   const mutation = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       // "Find by size" carves atomically server-side (#372) — one locked
       // call picks the lowest free CIDR + creates it, so two concurrent
       // operators can't pick the same network. Manual mode posts the typed
@@ -4256,6 +4260,7 @@ export function AddAddressModal({
 
   const mutation = useMutation({
     mutationFn: async (force: boolean) => {
+      assertBoxesComplete();
       // "None (no DNS record)" is sent as "" — an absent / null zone means
       // "use the subnet's effective zone" to the API (#2466). "" goes out only
       // when the operator picked None (#3080): an untouched, still-empty pick
@@ -10057,6 +10062,7 @@ function EditSubnetModalForm({
 
   const mutation = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       const manageAuto =
         autoAddresses !== null && autoAddresses !== hasAutoAddresses
           ? !autoAddresses // True = remove, False = add
@@ -11234,6 +11240,7 @@ export function EditAddressModal(props: EditAddressModalProps) {
 }
 
 function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [hostname, setHostname] = useState(address.hostname ?? "");
   const [description, setDescription] = useState(address.description ?? "");
@@ -11328,14 +11335,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // #6880 — an alias added while the address is out of DNS waits for a zone.
   const [waitingAlias, setWaitingAlias] = useState<string | null>(null);
   const addAliasMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (name: string) =>
       ipamApi.addAlias(address.id, {
-        name: newAliasName.trim(),
+        name: name.trim(),
         record_type: newAliasType,
       }),
+    // #6914: emptied at the press, so a name typed meanwhile stays whole.
+    onMutate: () => {
+      setError(null);
+      setNewAliasName("");
+    },
     onSuccess: (alias) => {
       setWaitingAlias(alias?.waiting ? alias.fqdn : null);
-      setNewAliasName("");
       qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
@@ -11343,8 +11354,9 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
       qc.invalidateQueries({ queryKey: ["subnet-aliases", address.subnet_id] });
     },
-    onError: (e: unknown) => {
+    onError: (e: unknown, name) => {
       setError(formatApiError(e, "Failed to add alias"));
+      setNewAliasName(putBack(name));
     },
   });
   const delAliasMut = useMutation({
@@ -11465,6 +11477,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
 
   const mutation = useMutation({
     mutationFn: async (force: boolean) => {
+      assertBoxesComplete();
       // Empty string on role → null (clears the field).
       // Empty string on reservedUntil → null when status=reserved
       // (= no TTL); when status moved off reserved we still send
@@ -12022,7 +12035,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                       )}
                       <button
                         type="button"
-                        onClick={() => delAliasMut.mutate(a.id)}
+                        onClick={(ev) =>
+                          singlePress(
+                            ev,
+                            () => delAliasMut.mutate(a.id),
+                            delAliasMut.isError,
+                          )
+                        }
                         className="flex-shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive"
                         title="Delete alias"
                       >
@@ -12051,20 +12070,24 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                   className={cn(inputCls, "flex-1 min-w-0")}
                   placeholder="alias name (e.g. www, mail)"
                   value={newAliasName}
+                  data-unadded={
+                    newAliasName.trim()
+                      ? `The alias “${newAliasName.trim()}” is not added yet. Press Add beside it, or clear the box.`
+                      : undefined
+                  }
                   onChange={(e) => setNewAliasName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && newAliasName.trim()) {
                       e.preventDefault();
-                      addAliasMut.mutate();
+                      addAliasMut.mutate(newAliasName);
                     }
                   }}
                 />
                 <button
                   type="button"
-                  onClick={() => addAliasMut.mutate()}
+                  onClick={() => addAliasMut.mutate(newAliasName)}
                   disabled={
                     !newAliasName.trim() ||
-                    addAliasMut.isPending ||
                     !(address.forward_zone_id || effectiveDns?.dns_zone_id)
                   }
                   className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-40"
@@ -13223,6 +13246,7 @@ export function BulkEditAddressesModal({
 
   const mutation = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const changes: {
         status?: string;
         description?: string;
@@ -15209,8 +15233,9 @@ export function CreateBlockModal({
     : [];
 
   const mutation = useMutation({
-    mutationFn: () =>
-      ipamApi.createBlock({
+    mutationFn: () => {
+      assertBoxesComplete();
+      return ipamApi.createBlock({
         space_id: spaceId,
         network,
         name: name || undefined,
@@ -15237,7 +15262,8 @@ export function CreateBlockModal({
         customer_id: customerId,
         site_id: siteId,
         ...(templateId ? { template_id: templateId } : {}),
-      }),
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["blocks", spaceId] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
@@ -15623,6 +15649,7 @@ function EditBlockModalForm({
 
   const mutation = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       const now = {
         // ``""`` when cleared, as for a subnet (#3370).
         name,
@@ -18892,6 +18919,7 @@ export function BulkEditSubnetsModal({
 
   const mut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const changes: Record<string, unknown> = {};
       if (name.trim()) changes.name = name.trim();
       if (description.trim()) changes.description = description.trim();

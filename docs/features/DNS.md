@@ -1478,7 +1478,9 @@ BIND refuses a zone as a whole for one line it cannot read.
 - **Bulk add** reads the name out of a hosts-file line
   (`0.0.0.0 ads.example.com`) and drops a `#` or `!` comment behind a name.
   Any other line that is not a name is skipped and counted. The single add and
-  edit answer 422 and say why.
+  edit answer 422 and say why. Like the single add, it blocks each name's
+  subdomains too, unless the checkbox is cleared (`is_wildcard: false` in the
+  API).
 - A row stored by an earlier release that no server could load is still
   listed, but left out of what the servers get, and named with its list in the
   API or worker log (`dns_blocklist_rows_not_rendered`). An exception stored as

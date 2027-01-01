@@ -1,4 +1,6 @@
 import { useMemo, useRef, useState } from "react";
+import { ListInput } from "@/components/ui/list-input";
+import { putBack } from "@/lib/putBack";
 import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -39,6 +41,7 @@ import { StepUpSection } from "@/components/StepUpSection";
 import { isStepUpRequired, signInRiskMessage, stepUpBody } from "@/lib/stepup";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 const TYPE_LABELS: Record<AuthProviderType, string> = {
   ldap: "LDAP / Active Directory",
@@ -684,9 +687,11 @@ function OidcConfigFields({
   const input =
     "mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm";
 
-  const scopesText = Array.isArray(cfg.scopes)
-    ? cfg.scopes.join(" ")
-    : String(cfg.scopes ?? "");
+  const scopes: string[] = Array.isArray(cfg.scopes)
+    ? cfg.scopes
+    : String(cfg.scopes ?? "")
+        .split(/\s+/)
+        .filter(Boolean);
 
   return (
     <div className="space-y-3">
@@ -727,17 +732,12 @@ function OidcConfigFields({
         >
           Scopes (space-separated)
         </label>
-        <input
+        <ListInput
           id="auth-providers-scopes-space-separated"
-          value={scopesText}
-          onChange={(e) =>
-            setCfg({
-              scopes: e.target.value
-                .split(/\s+/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-            })
-          }
+          value={scopes}
+          separator={/\s+/}
+          joinWith=" "
+          onChange={(list) => setCfg({ scopes: list })}
           placeholder="openid profile email groups"
           className={cn(input, "font-mono text-xs")}
         />
@@ -1545,17 +1545,24 @@ function MappingsSection({ providerId }: { providerId: string }) {
   const createMut = useMutation({
     mutationFn: (body: AuthGroupMappingCreate) =>
       authProvidersApi.createMapping(providerId, body),
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setDraftExternal("");
+      setDraftGroupId("");
+    },
     onSuccess: () => {
       qc.invalidateQueries({
         queryKey: ["auth-providers", providerId, "mappings"],
       });
       qc.invalidateQueries({ queryKey: ["auth-providers"] });
-      setDraftExternal("");
-      setDraftGroupId("");
       setError(null);
       clearStepUp();
     },
-    onError: (err, body) => failed(err, { kind: "create", body }),
+    onError: (err, body) => {
+      setDraftExternal(putBack(body.external_group));
+      setDraftGroupId(putBack(body.internal_group_id));
+      failed(err, { kind: "create", body });
+    },
   });
   const updateMut = useMutation({
     mutationFn: ({
@@ -1784,6 +1791,11 @@ function MappingsSection({ providerId }: { providerId: string }) {
             <input
               id="auth-providers-external-group-dn"
               value={draftExternal}
+              data-unadded={
+                draftExternal.trim()
+                  ? `The mapping for “${draftExternal.trim()}” is not added yet. Press Add beside it, or clear the box.`
+                  : undefined
+              }
               onChange={(e) => setDraftExternal(e.target.value)}
               placeholder="CN=DDI Admins,OU=Groups,DC=example,DC=com"
               className="mt-1 w-full rounded-md border bg-background px-2 py-1 font-mono text-xs"
@@ -2038,6 +2050,12 @@ function ProviderModal({
       JSON.parse(form.config_json || "{}");
     } catch {
       setJsonError("Connection config is not valid JSON.");
+      return;
+    }
+    // A mapping typed and not added would be dropped (#6919).
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setJsonError(unfinished);
       return;
     }
     setJsonError("");

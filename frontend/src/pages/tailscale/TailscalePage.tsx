@@ -1,4 +1,5 @@
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { Field } from "@/components/ui/field";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -458,6 +459,7 @@ function TenantModal({
 
   const saveMut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (editing) {
         const update: TailscaleTenantUpdate = {
           name,

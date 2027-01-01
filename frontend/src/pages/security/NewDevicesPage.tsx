@@ -1,4 +1,5 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { putBack } from "@/lib/putBack";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -669,20 +670,26 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
   }
 
   const addMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (sent: { mac: string; oui: string; note: string }) =>
       newDeviceApi.addAllowlist({
-        mac_address: mac.trim() || undefined,
-        oui_prefix: oui.trim() || undefined,
-        note: note.trim() || undefined,
+        mac_address: sent.mac.trim() || undefined,
+        oui_prefix: sent.oui.trim() || undefined,
+        note: sent.note.trim() || undefined,
       }),
-    onSuccess: () => {
-      invalidate();
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setError(null);
       setMac("");
       setOui("");
       setNote("");
-      setError(null);
     },
-    onError: (e) => setError(errMsg(e, "Failed to add allowlist entry")),
+    onSuccess: invalidate,
+    onError: (e, sent) => {
+      setError(errMsg(e, "Failed to add allowlist entry"));
+      setMac(putBack(sent.mac));
+      setOui(putBack(sent.oui));
+      setNote(putBack(sent.note));
+    },
   });
 
   const virtMut = useMutation({
@@ -715,7 +722,7 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            addMut.mutate();
+            addMut.mutate({ mac, oui, note });
           }}
           className="grid grid-cols-1 gap-2 sm:grid-cols-4"
         >
@@ -739,7 +746,7 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
           />
           <button
             type="submit"
-            disabled={addMut.isPending || (!mac.trim() && !oui.trim())}
+            disabled={!mac.trim() && !oui.trim()}
             className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50 sm:col-span-1"
             {...writeGate}
           >

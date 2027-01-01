@@ -5227,7 +5227,20 @@ export const groupsApi = {
   update: (id: string, body: InternalGroupUpdate) =>
     api.put<InternalGroup>(`/groups/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/groups/${id}`),
+  deleteImpact: (id: string) =>
+    api
+      .get<GroupDeleteImpact>(`/groups/${id}/delete-impact`)
+      .then((r) => r.data),
 };
+
+export interface GroupDeleteImpact {
+  sign_in_mappings: {
+    provider_name: string;
+    provider_type: string;
+    external_group: string;
+  }[];
+  active_time_bound_grants: number;
+}
 
 // ── Time-bound grants (#65) ─────────────────────────────────────────────────
 
@@ -9930,13 +9943,13 @@ export const dnsBlocklistApi = {
     api
       .post<DNSBlockListEntry>(`/dns/blocklists/${id}/entries`, data)
       .then((r) => r.data),
-  bulkAddEntries: (id: string, domains: string[]) =>
+  bulkAddEntries: (id: string, domains: string[], is_wildcard: boolean) =>
     api
       .post<{
         added: number;
         skipped: number;
         total: number;
-      }>(`/dns/blocklists/${id}/entries/bulk`, { domains })
+      }>(`/dns/blocklists/${id}/entries/bulk`, { domains, is_wildcard })
       .then((r) => r.data),
   updateEntry: (
     id: string,

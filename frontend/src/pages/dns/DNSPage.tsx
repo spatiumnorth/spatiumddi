@@ -1,4 +1,6 @@
 import { recordTypeServable } from "@/lib/recordTypeGates";
+import { putBack } from "@/lib/putBack";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import {
   armRemovalFocus,
   handOffFocusOnRemove,
@@ -243,6 +245,7 @@ import {
 } from "@/lib/approvalQueue";
 import { countNoun } from "@/lib/count-noun";
 import { useTestResult } from "@/lib/testResult";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -2895,6 +2898,9 @@ function DnssecCard({
   const [error, setError] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [policyId, setPolicyId] = useState<string>("");
+  // Picked here and not applied (#6919). A policy the zone has stored fills
+  // the picker too, and must not hold back a Save.
+  const [policyPicked, setPolicyPicked] = useState(false);
   const [confirmUnsign, setConfirmUnsign] = useState(false);
   // #1861 — the zone is editable by a DNS Editor, but DNSSEC signing and key
   // management stay superadmin-only (the sign / unsign / rollover routes).
@@ -2932,6 +2938,7 @@ function DnssecCard({
       dnsApi.signZoneDnssec(groupId, zoneId, policy),
     onSuccess: () => {
       setError(null);
+      setPolicyPicked(false);
       invalidate();
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Sign failed")),
@@ -3098,9 +3105,17 @@ function DnssecCard({
             <>
               <select
                 value={policyId}
-                onChange={(e) => setPolicyId(e.target.value)}
+                onChange={(e) => {
+                  setPolicyId(e.target.value);
+                  setPolicyPicked(e.target.value !== "");
+                }}
                 className="min-w-0 max-w-full rounded border bg-background px-2 py-1 text-xs"
                 aria-label="DNSSEC signing policy"
+                data-unadded={
+                  policyPicked
+                    ? "The DNSSEC signing policy is picked and the zone is not signed. Press Sign zone, or set the picker back to the default policy."
+                    : undefined
+                }
                 title="DNSSEC signing policy (applied by BIND9 and Technitium; PowerDNS ignores it)"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
               >
@@ -3587,6 +3602,13 @@ function ZoneModalForm({
     // Both checks run, so a zone wrong in two ways names both reasons at
     // once instead of making the operator fix one to discover the other.
     const problems: string[] = [];
+    // A signing policy picked and not applied would be dropped (#6919), also
+    // when nothing else has changed.
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setError(unfinished);
+      return;
+    }
     // #2075 — a Primary NS that is not a host name stops BIND loading the
     // zone; a stored legacy value saved unchanged is let through (flagged).
     if (primaryNsBlocks && primaryNsErr) problems.push(primaryNsErr);
@@ -9795,6 +9817,7 @@ function TrustAnchorEditor({
   locked: boolean;
   canWrite: boolean;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [zone, setZone] = useState(".");
   const [algorithm, setAlgorithm] = useState("8");
@@ -9807,10 +9830,15 @@ function TrustAnchorEditor({
   const addMut = useMutation({
     mutationFn: (d: Omit<DNSTrustAnchor, "id" | "added_at">) =>
       dnsApi.addTrustAnchor(groupId, d),
-    onSuccess: () => {
-      refresh();
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
       setKeyTag("");
       setPublicKey("");
+    },
+    onSuccess: refresh,
+    onError: (_e, sent) => {
+      setKeyTag(putBack(String(sent.key_tag)));
+      setPublicKey(putBack(sent.public_key));
     },
   });
   const delMut = useMutation({
@@ -9869,7 +9897,7 @@ function TrustAnchorEditor({
                 aria-label={`Delete trust anchor ${a.zone_name} ${a.key_tag}`}
                 disabled={delMut.isPending || !canWrite}
                 {...permissionGate(canWrite, NEEDS_SUPERADMIN)}
-                onClick={() => delMut.mutate(a.id)}
+                onClick={(ev) => singlePress(ev, () => delMut.mutate(a.id))}
                 className="text-destructive hover:underline disabled:opacity-50"
               >
                 Delete
@@ -10524,7 +10552,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   }
 
   return (
-    <div className="space-y-5 max-w-xl">
+    // #6914: off while its own Save runs, whose answer fills every box again.
+    <fieldset
+      disabled={saveMut.isPending || checking}
+      className="min-w-0 space-y-5 max-w-xl"
+    >
       <div className="flex items-center justify-between">
         <p className="text-xs text-muted-foreground">
           Zone/view overrides take precedence over server defaults.
@@ -11808,7 +11840,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           </>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -14489,6 +14521,7 @@ export function BlocklistDetail({
   list: DNSBlockList;
   onBack: () => void;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   // Every blocklist write takes a superadmin (blocklist_router.py).
   const { isSuperadmin, can } = useDnsGrants();
@@ -14500,6 +14533,8 @@ export function BlocklistDetail({
   const [newReason, setNewReason] = useState("");
   const [bulkText, setBulkText] = useState("");
   const [showBulk, setShowBulk] = useState(false);
+  // #6753: as the single Add, which covers what is under the name.
+  const [bulkSubdomains, setBulkSubdomains] = useState(true);
   // A refused Add Domains is said inside the dialog (#5211).
   const [bulkErr, setBulkErr] = useState<string | null>(null);
   // What the last Bulk Add Domains did; it stays beside the Bulk add control
@@ -14537,19 +14572,30 @@ export function BlocklistDetail({
   });
   const exceptions = exceptionsData ?? [];
 
+  // #6914: the add boxes are emptied at the press (putBack), and what a
+  // refusal says is kept here, as a later add resets the mutation's error.
+  const [addRefused, setAddRefused] = useState<string | null>(null);
+  const [excRefused, setExcRefused] = useState<string | null>(null);
   const addEntry = useMutation({
-    onMutate: () => setBulkResult(null),
-    // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
-    // per-entry via the Subdomains column after adding.
-    mutationFn: () =>
-      dnsBlocklistApi.addEntry(list.id, {
-        domain: newDomain,
-        reason: newReason || undefined,
-      }),
-    onSuccess: () => {
+    onMutate: () => {
+      setBulkResult(null);
+      setAddRefused(null);
       setNewDomain("");
       setNewReason("");
-      qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] });
+    },
+    // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
+    // per-entry via the Subdomains column after adding.
+    mutationFn: (sent: { domain: string; reason: string }) =>
+      dnsBlocklistApi.addEntry(list.id, {
+        domain: sent.domain,
+        reason: sent.reason || undefined,
+      }),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
+    onError: (e: unknown, sent) => {
+      setAddRefused(`Add: ${formatApiError(e, "Could not add the domain")}`);
+      setNewDomain(putBack(sent.domain));
+      setNewReason(putBack(sent.reason));
     },
   });
   const bulkAdd = useMutation({
@@ -14560,6 +14606,7 @@ export function BlocklistDetail({
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean),
+        bulkSubdomains,
       ),
     // A retry drops the last refusal while it runs.
     onMutate: () => {
@@ -14590,15 +14637,21 @@ export function BlocklistDetail({
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
   });
   const addException = useMutation({
-    mutationFn: () =>
-      dnsBlocklistApi.addException(list.id, {
-        domain: excDomain,
-        reason: excReason,
-      }),
-    onSuccess: () => {
+    mutationFn: (sent: { domain: string; reason: string }) =>
+      dnsBlocklistApi.addException(list.id, sent),
+    onMutate: () => {
+      setExcRefused(null);
       setExcDomain("");
       setExcReason("");
-      qc.invalidateQueries({ queryKey: ["dns-blocklist-exceptions", list.id] });
+    },
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["dns-blocklist-exceptions", list.id] }),
+    onError: (e: unknown, sent) => {
+      setExcRefused(
+        `Add exception: ${formatApiError(e, "Could not add the exception")}`,
+      );
+      setExcDomain(putBack(sent.domain));
+      setExcReason(putBack(sent.reason));
     },
   });
   const deleteException = useMutation({
@@ -14741,7 +14794,7 @@ export function BlocklistDetail({
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
                   if (can("write", "dns_blocklist") && !newTooLong)
-                    addEntry.mutate();
+                    addEntry.mutate({ domain: newDomain, reason: newReason });
                 }
               }}
             />
@@ -14755,13 +14808,16 @@ export function BlocklistDetail({
                   e.preventDefault();
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
-                  if (can("write", "dns_blocklist")) addEntry.mutate();
+                  if (can("write", "dns_blocklist"))
+                    addEntry.mutate({ domain: newDomain, reason: newReason });
                 }
               }}
             />
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-              onClick={() => addEntry.mutate()}
+              onClick={() =>
+                addEntry.mutate({ domain: newDomain, reason: newReason })
+              }
               disabled={!newDomain || newTooLong}
               {...permissionGate(
                 can("write", "dns_blocklist"),
@@ -14787,7 +14843,7 @@ export function BlocklistDetail({
           <FormError>
             {newTooLong
               ? `Add: the name is too long (over the ${BLOCKLIST_DOMAIN_MAX}-character limit)`
-              : refusal(addEntry, "Add", "Could not add the domain")}
+              : addRefused}
           </FormError>
           {bulkResult && (
             <p role="status" className="text-xs text-muted-foreground">
@@ -14906,10 +14962,12 @@ export function BlocklistDetail({
                       )}
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          armRemovalFocus();
-                          deleteEntry.mutate(e.id);
-                        }}
+                        onClick={(ev) =>
+                          singlePress(ev, () => {
+                            armRemovalFocus();
+                            deleteEntry.mutate(e.id);
+                          })
+                        }
                         title={
                           e.source === "manual"
                             ? "Remove entry"
@@ -14980,7 +15038,9 @@ export function BlocklistDetail({
           />
           <button
             className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-            onClick={() => addException.mutate()}
+            onClick={() =>
+              addException.mutate({ domain: excDomain, reason: excReason })
+            }
             disabled={!excDomain}
             {...permissionGate(
               can("write", "dns_blocklist"),
@@ -14990,13 +15050,7 @@ export function BlocklistDetail({
             Add
           </button>
         </div>
-        <FormError className="px-2 pt-2">
-          {refusal(
-            addException,
-            "Add exception",
-            "Could not add the exception",
-          )}
-        </FormError>
+        <FormError className="px-2 pt-2">{excRefused}</FormError>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] text-sm">
             <thead>
@@ -15058,10 +15112,12 @@ export function BlocklistDetail({
                       </button>
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          armRemovalFocus();
-                          deleteException.mutate(ex.id);
-                        }}
+                        onClick={(ev) =>
+                          singlePress(ev, () => {
+                            armRemovalFocus();
+                            deleteException.mutate(ex.id);
+                          })
+                        }
                         title="Remove exception"
                         aria-label="Remove exception"
                         {...permissionGate(
@@ -15116,6 +15172,14 @@ export function BlocklistDetail({
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
             />
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={bulkSubdomains}
+                onChange={(e) => setBulkSubdomains(e.target.checked)}
+              />
+              Also block every subdomain of each domain
+            </label>
             <FormError>{bulkErr}</FormError>
             <Btns
               onClose={() => setShowBulk(false)}

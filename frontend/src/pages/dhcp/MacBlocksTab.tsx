@@ -1,4 +1,8 @@
 import { useMemo, useState } from "react";
+import {
+  assertBoxesComplete,
+  incompleteBoxMessage,
+} from "@/lib/incompleteBoxes";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -405,6 +409,7 @@ function MacBlockModalForm({ groupId, block, onClose }: MacBlockModalProps) {
 
   const mut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const data: DHCPMACBlockWrite = {
         reason,
         description,
@@ -437,7 +442,8 @@ function MacBlockModalForm({ groupId, block, onClose }: MacBlockModalProps) {
       qc.invalidateQueries({ queryKey: ["dhcp-mac-blocks", groupId] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Failed to save MAC block")),
+    onError: (e) =>
+      setError(incompleteBoxMessage() ?? errMsg(e, "Failed to save MAC block")),
   });
 
   return (

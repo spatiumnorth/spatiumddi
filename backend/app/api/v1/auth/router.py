@@ -96,6 +96,7 @@ from app.core.session_rotation import (
     revoke_session_chain,
     rotation_successor,
 )
+from app.core.web_url import is_absolute_web_url
 from app.models.audit import AuditLog
 from app.models.auth import User, UserSession
 from app.models.auth_provider import PASSWORD_PROVIDER_TYPES, AuthProvider
@@ -2680,6 +2681,14 @@ async def saml_metadata(provider_id: uuid.UUID, request: Request, db: DB) -> Res
         raise HTTPException(status_code=404, detail="Provider not found")
 
     base = await _app_base_url(db, request)
+    # A value stored before Settings checked it (#6587): the SAML library
+    # would refuse it in words that do not name the setting.
+    if not is_absolute_web_url(base):
+        raise HTTPException(
+            status_code=400,
+            detail="The External URL in Settings, Branding & URL is not a full "
+            "http:// or https:// address. Correct it, or leave it empty.",
+        )
     try:
         cfg = SAMLConfig.from_provider(provider, base)
         xml = sp_metadata_xml(cfg)

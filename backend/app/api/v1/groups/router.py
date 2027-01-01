@@ -27,6 +27,7 @@ from app.core.line_text import is_storable
 from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
 from app.models.audit import AuditLog
 from app.models.auth import Group, Role, User
+from app.models.auth_provider import AuthGroupMapping, AuthProvider
 from app.models.tenant import Tenant
 from app.services.superadmin_grant import SuperadminModel, leaves_no_active_superadmin
 from app.services.time_bound_grants import load_active_grants_for_groups
@@ -100,6 +101,19 @@ class GroupUpdate(BaseModel):
         if not v:
             raise ValueError("Group name cannot be empty")
         return v
+
+
+class SignInMapping(BaseModel):
+    provider_name: str
+    provider_type: str
+    external_group: str
+
+
+class GroupDeleteImpact(BaseModel):
+    """What goes with a group besides its memberships and roles (#6831)."""
+
+    sign_in_mappings: list[SignInMapping]
+    active_time_bound_grants: int
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -567,6 +581,32 @@ async def update_group(
     await db.commit()
     g = await _load_group(db, g.id)
     return _to_response(g)
+
+
+@router.get(
+    "/{group_id}/delete-impact",
+    response_model=GroupDeleteImpact,
+    dependencies=[Depends(require_permission("admin", "group"))],
+)
+async def get_group_delete_impact(group_id: uuid.UUID, db: DB) -> GroupDeleteImpact:
+    """The rows a delete of this group takes with it (``ON DELETE CASCADE``),
+    for the confirmation. A deleted mapping refuses, at their next sign-in,
+    the people no other mapping matches."""
+    g = await _load_group(db, group_id)
+    rows = (
+        await db.execute(
+            select(AuthProvider.name, AuthProvider.type, AuthGroupMapping.external_group)
+            .join(AuthGroupMapping, AuthGroupMapping.provider_id == AuthProvider.id)
+            .where(AuthGroupMapping.internal_group_id == g.id)
+            .order_by(AuthProvider.name, AuthGroupMapping.external_group)
+        )
+    ).all()
+    return GroupDeleteImpact(
+        sign_in_mappings=[
+            SignInMapping(provider_name=n, provider_type=t, external_group=x) for n, t, x in rows
+        ],
+        active_time_bound_grants=len(await load_active_grants_for_groups(db, [g.id])),
+    )
 
 
 @router.delete(
