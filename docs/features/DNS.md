@@ -3548,11 +3548,12 @@ What is never deleted, and so stays or comes back as a client's record:
 - a value SpatiumDDI never had, including another value a client added at a
   managed name;
 - a value written again after our delete was applied, or after a report without
-  it;
+  it. A delete the agent had already been handed when *Enabled* was switched off
+  and on counts as applied;
 - anything on the first report after the upgrade that added `managed_held`;
 - a client's record that another DNS engine did not take over (PowerDNS refuses
-  some values, and prints others in another form): in a group the other servers
-  keep it, and with one server it is listed again after the switch back;
+  some values): in a group the other servers keep it and this one is sent it
+  again, and with one server it is listed again after the switch back;
 - anything the first report after an engine switch lacks: the new engine may
   still run on an older configuration, so that report only adds;
 - a record a server never reported and never got by a record op, and one made

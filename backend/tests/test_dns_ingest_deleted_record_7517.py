@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
+from unittest.mock import patch
 
 from httpx import AsyncClient
 from sqlalchemy import select, update
@@ -17,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSIngestSnapshot, DNSRecord, DNSRecordOp, DNSServer, DNSZone
+from app.services.dns import ingest
 from app.services.dns.ingest import forget_reporting_engine
 from tests.test_dns_ingest_multi_server_2654 import (
     _apply_all,
@@ -488,3 +490,141 @@ async def test_a_clients_record_deleted_under_the_other_engine_stays_deleted(
     r = await _post(client, ns1, [WWW])
     assert (r["added"], r["corrections"]) == (0, 1)
     assert await _live(db_session, zone) == []
+
+
+TXT = {"name": "note", "record_type": "TXT", "value": '"a short text"', "ttl": 300}
+TXT_BARE = {**TXT, "value": "a short text"}  # the same record, as PowerDNS gives it
+
+
+async def test_a_clients_txt_deleted_under_an_engine_that_spells_it_differently(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The row stays one row through the switch, and its delete holds on the way back."""
+    zone, (ns1,) = await _group(db_session, "bind9")
+    await _post(client, ns1, [TXT])
+    await _switch_engine(db_session, ns1, "powerdns")
+    for _ in range(2):
+        r = await _post(client, ns1, [TXT_BARE])
+        assert (r["added"], r["removed"]) == (0, 0)
+    (row,) = (await db_session.scalars(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).all()
+    await _delete(client, db_session, zone, {"id": str(row.id)})
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [])
+    await _age_ops(db_session, zone)
+    await _switch_engine(db_session, ns1, "bind9")
+    r = await _post(client, ns1, [TXT])
+    assert (r["added"], r["corrections"]) == (0, 1)
+    assert await _live(db_session, zone) == []
+
+
+async def test_two_engines_in_one_group_keep_one_txt(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Each spells it its own way: one row, and nothing is sent to either."""
+    zone, (ns1, ns2) = await _group(db_session, "bind9", "powerdns")
+    await _post(client, ns1, [TXT])
+    await _apply_all(db_session, zone)
+    sent = len(await _ops(db_session, zone))
+    for _ in range(3):
+        await _age_ops(db_session, zone)
+        for server, rec in ((ns2, TXT_BARE), (ns1, TXT)):
+            r = await _post(client, server, [rec])
+            assert (r["added"], r["removed"]) == (0, 0)
+    assert await _live(db_session, zone) == [("note", TXT["value"])]
+    assert len(await _ops(db_session, zone)) == sent
+
+
+async def test_a_mirror_kept_twice_loses_only_the_row(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Rows an earlier build stored under both spellings: no peer loses the record."""
+    zone, (ns1, ns2) = await _group(db_session, "bind9", "bind9")
+    await _post(client, ns1, [TXT, TXT_BARE])
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    await _age_ops(db_session, zone)
+    assert len(await _live(db_session, zone)) == 2
+    assert (await _post(client, ns1, [TXT]))["removed"] == 1
+    assert await _live(db_session, zone) == [("note", TXT["value"])]
+    assert await _deletes(db_session, zone, ns2) == []
+
+
+async def test_a_delete_already_shipped_at_off_and_on_counts_as_landed(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A client wrote the value again after it: that one is the client's."""
+    zone, (ns1,) = await _group(db_session, "powerdns")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await _delete(client, db_session, zone, rec)
+    await db_session.execute(
+        update(DNSRecordOp)
+        .where(DNSRecordOp.zone_id == zone.id, DNSRecordOp.state == "pending")
+        .values(state="in_flight")
+    )
+    await db_session.commit()
+    for on in (False, True):
+        r = await client.put(
+            f"/api/v1/dns/groups/{zone.group_id}/servers/{ns1.id}",
+            json={"is_enabled": on},
+            headers=await _token(db_session),
+        )
+        assert r.status_code == 200, r.text
+    assert (await _post(client, ns1, [WWW]))["corrections"] == 0
+    await _age_ops(db_session, zone)
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (1, 0)
+    assert await _deletes(db_session, zone, ns1) == []
+
+
+async def test_a_switch_that_loses_many_records_does_not_hold_the_api(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Every engine's list is filtered once, not once for each record."""
+    many = [
+        {"name": f"h{i}", "record_type": "A", "value": f"10.0.{i // 250}.{i % 250 + 1}", "ttl": 60}
+        for i in range(3000)
+    ]
+    zone, (ns1,) = await _group(db_session, "bind9")
+    await _post(client, ns1, many)
+    await _switch_engine(db_session, ns1, "powerdns")
+    assert (await _post(client, ns1, []))["removed"] == 0
+
+    class Counted(list):
+        reads = 0
+
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            Counted.reads += 1
+            return super().__iter__()
+
+    real = ingest._sort_out_deleted
+
+    async def counted(*args: Any, **kwargs: Any) -> Any:
+        held = await real(*args, **kwargs)
+        held.state["bind9"] = Counted(held.state["bind9"])
+        return held
+
+    with patch.object(ingest, "_sort_out_deleted", counted):
+        assert (await _post(client, ns1, []))["removed"] == 3000
+    assert Counted.reads == 1
+
+
+async def test_a_switched_server_that_lacks_everything_is_sent_it_and_the_peer_is_not_touched(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#7589: PowerDNS came up on an old configuration, twice without the records."""
+    zone, (ns1, ns2) = await _group(db_session, "bind9", "bind9")
+    for server in (ns1, ns2):
+        await _post(client, server, [WWW, TXT, HTTPS])
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    await _switch_engine(db_session, ns1, "powerdns")
+    assert (await _post(client, ns1, []))["removed"] == 0
+    await _age_ops(db_session, zone)
+    before = {o.id for o in await _ops(db_session, zone)}
+    r = await _post(client, ns1, [])
+    assert (r["removed"], r["peer_ops"], r["corrections"]) == (0, 0, 3)
+    sent = [o for o in await _ops(db_session, zone) if o.id not in before]
+    assert {(o.server_id, o.op) for o in sent} == {(ns1.id, "create")}
+    assert len(await _live(db_session, zone)) == 3
