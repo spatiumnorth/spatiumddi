@@ -107,6 +107,10 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
         "scripts/check_nginx_fixed_versions.py",
         "scripts/testdata/nginx_fixed_versions_page.html",
     ),
+    "test_security_txt.py": (
+        "docs/.well-known/security.txt",
+        "docs/_config.yml",
+    ),
     "test_check_engine_advisories.py": (
         "scripts/check_engine_advisories.py",
         "versions.json",

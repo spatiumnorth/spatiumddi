@@ -148,6 +148,10 @@ scripts/refresh_iana_tlds.py
 # PRIVACY.md would go green — the one edit that must run the guard.
 docs/PRIVACY.md
 
+# `backend/tests/test_security_txt.py`: security.txt is published and current.
+docs/.well-known/security.txt
+docs/_config.yml
+
 # The gate machinery itself: the script, this manifest, and the tests that
 # pin them. Any edit here must run the suite that contains those tests.
 .github/scripts/
