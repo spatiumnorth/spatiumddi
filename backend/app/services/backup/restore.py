@@ -542,14 +542,16 @@ async def _replay_clean(
     r"""Clear the schema and replay a SQL script, in ONE transaction (#1363).
 
     ``source`` yields the script's bytes: a plain dump read from disk, or
-    ``pg_restore``'s script output for a custom-format archive (``producer``
-    is that process, so its failure can be told apart). Everything reaches
+    ``pg_restore``'s script output for a custom-format archive. ``producer``
+    is that process, so its failure can be told apart; a source that runs
+    ``pg_restore`` itself (:mod:`.custom_script`) raises instead, which counts
+    as the same failure. Everything reaches
     ``psql`` through stdin as one script, which opens the transaction
     (``BEGIN``), runs ``prelude``, the source and ``postlude``, and commits.
     The ``COMMIT`` is written into the script rather than left to
     ``psql --single-transaction``, which commits at end of input: a source that
     ends inside a comment or a string would swallow the postlude and still be
-    committed. It is written only once ``producer`` has exited 0. The prelude is
+    committed. It is written only once the source has come whole. The prelude is
     :data:`_CLEAR_PUBLIC_SCHEMA_SQL` for a full restore (read when called, not
     bound at import); a selective restore passes its own, which empties only
     the tables it reloads (#1693), and a ``postlude`` that runs after the
@@ -620,10 +622,23 @@ async def _replay_clean(
     def psql_gone() -> bool:
         return psql.returncode is not None or stdin.is_closing()
 
+    source_error: Exception | None = None
+
+    async def script():
+        """``source``, and what it raised is kept for the ending below: raised
+        through the replay it would have psql killed, with what it printed
+        unread and so nothing known about what it applied."""
+        nonlocal source_error
+        try:
+            async for chunk in source:
+                yield chunk
+        except Exception as exc:  # noqa: BLE001 — reported with what psql did
+            source_error = exc
+
     async def copy() -> bool:
         """Stream the script into psql; False when psql stopped reading.
 
-        Our ending is left out when ``producer`` failed.
+        Our ending is left out when ``source`` or ``producer`` failed.
 
         Checked per chunk rather than left to the write: once psql exits,
         asyncio's pipe transport DISCARDS further writes and ``drain()`` does
@@ -633,14 +648,16 @@ async def _replay_clean(
         try:
             stdin.write(b"BEGIN;\n" + prelude.encode("utf-8"))
             await stdin.drain()
-            async for chunk in source:
+            async for chunk in script():
                 if psql_gone():
                     return False
                 stdin.write(chunk)
                 await stdin.drain()
+            # psql runs what it reads as it reads it, so our COMMIT goes to it
+            # only once the script is known to be whole.
+            if source_error is not None:
+                return True
             if producer is not None:
-                # psql runs what it reads as it reads it, so our COMMIT goes to
-                # it only once the script is known to be whole.
                 await producer.wait()
                 if producer.returncode != 0:
                     return True
@@ -674,31 +691,35 @@ async def _replay_clean(
                 # drains. psql's own error is the one to report.
                 if producer is not None:
                     await _stop(producer)
-            elif producer is not None:
-                if producer.returncode != 0:
-                    # Our COMMIT is never written. psql is stopped by a line
-                    # it refuses rather than killed, so that everything it
-                    # printed arrives and can be read.
+            elif source_error is not None or (producer is not None and producer.returncode != 0):
+                # Our COMMIT is never written. psql is stopped by a line it
+                # refuses rather than killed, so that everything it printed
+                # arrives and can be read.
+                if source_error is not None:
+                    said = str(source_error) or type(source_error).__name__
+                else:
                     err = (
                         (await producer_stderr).decode(errors="replace")[:1500]
                         if producer_stderr is not None
                         else ""
                     )
-                    stdin.write(_STOP_LINE)
-                    stdin.close()
-                    await psql.wait()
-                    output = await watched
-                    if output.ended_transaction:
-                        raise _ended_transaction_error((await psql_stderr).decode(errors="replace"))
-                    failed = f"pg_restore failed (exit {producer.returncode})"
-                    if psql.returncode not in _PSQL_OWN_EXITS:
-                        raise BackupRestoreError(
-                            f"{failed}: {err}; {_STATE_UNKNOWN}",
-                            audit_reason=f"{failed}; {_STATE_UNKNOWN}",
-                        )
+                    said = f"pg_restore failed (exit {producer.returncode}): {err}"
+                said, failed = said.strip(), said.partition(":")[0]
+                stdin.write(_STOP_LINE)
+                stdin.close()
+                await psql.wait()
+                output = await watched
+                if output.ended_transaction:
+                    raise _ended_transaction_error(
+                        (await psql_stderr).decode(errors="replace")
+                    ) from source_error
+                if psql.returncode not in _PSQL_OWN_EXITS:
                     raise BackupRestoreError(
-                        f"{failed}: {err}; nothing was applied", audit_reason=failed
-                    )
+                        f"{said}; {_STATE_UNKNOWN}", audit_reason=f"{failed}; {_STATE_UNKNOWN}"
+                    ) from source_error
+                raise BackupRestoreError(
+                    f"{said}; nothing was applied", audit_reason=failed
+                ) from source_error
             if delivered:
                 # End of input: psql COMMITs, or rolls back on an error in the
                 # final statements.
@@ -801,13 +822,6 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
     script = custom_script(dump_path)
     try:
         report = await _replay_clean(script, db_url, postlude=_settle())
-    except BackupArchiveError as exc:
-        # ``pg_restore`` failed: raised out of the script, so psql was killed
-        # before it was given the COMMIT.
-        raise BackupRestoreError(
-            f"{exc}; nothing was applied",
-            audit_reason=str(exc).partition(":")[0],
-        ) from exc
     finally:
         # Stops a pg_restore the replay left unread: psql gave up early, or
         # never started.

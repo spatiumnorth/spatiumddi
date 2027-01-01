@@ -522,6 +522,59 @@ async def test_a_dump_cut_short_is_not_half_restored(
     assert (await _address(install.url))["scanned"] == "10.65.82.10"
 
 
+def _second_pg_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, writes: str = "", then: str
+) -> None:
+    """A ``pg_restore`` in front of the real one: its first part of the script ends with
+    ``writes``, and for the second it does ``then``."""
+    real = shutil.which("pg_restore")
+    (tmp_path / "pg_restore").write_text(f"""#!/bin/sh
+case "$*" in
+*--section=post-data*) {then} ;;
+*) {real} "$@" && printf '%s\\n' '{writes}' ;;
+esac
+""")
+    (tmp_path / "pg_restore").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+
+_FAILS = "echo 'pg_restore: error: out of memory' >&2; exit 1"
+
+
+@_needs_pg_tools
+@pytest.mark.parametrize(
+    ("first_part_ends_with", "outcome"),
+    [
+        ("", "nothing was applied"),
+        ("COMMIT;", "part of the archive may have been applied"),
+        ("SELECT pg_terminate_backend(pg_backend_pid());", "is not known"),
+    ],
+    ids=["transaction-open", "archive-ended-it", "connection-lost"],
+)
+async def test_a_second_part_that_fails_says_what_is_known(
+    install: _Install,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first_part_ends_with: str,
+    outcome: str,
+) -> None:
+    """The rows are in by then and the constraints are not. "Nothing was applied" is said
+    after ``psql`` was heard to the end, not because ``pg_restore`` failed."""
+    data = await install.archive()
+    _second_pg_restore(tmp_path, monkeypatch, writes=first_part_ends_with, then=_FAILS)
+
+    with pytest.raises(restore.BackupRestoreError) as exc:
+        await _restore(install.url, data, monkeypatch)
+
+    said, kept = str(exc.value), await _counts(install.url) == _FULL
+    assert outcome in said
+    assert ("nothing was applied" in said) == (outcome == "nothing was applied")
+    assert kept == (first_part_ends_with != "COMMIT;")
+    if outcome == "nothing was applied":
+        assert said.startswith("pg_restore failed (exit 1): pg_restore: error: out of memory;")
+        assert exc.value.audit_reason == "pg_restore failed (exit 1)"
+
+
 @_needs_pg_tools
 @pytest.mark.parametrize("exclude_secrets", [False, True], ids=["custom", "plain"])
 async def test_a_restore_drill_passes_on_an_archive_without_the_scans(
