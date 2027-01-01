@@ -2234,6 +2234,9 @@ DNS records and DHCP reservations.
   parent. A silent recursive resize is how a network tree gets a hole
   punched through it.
 - No overlap with siblings or cousins anywhere in the same ``IPSpace``.
+  A block that already stands around the block being resized, or around
+  the block the subnet is in, is not in the way, whether it is its parent
+  or not (#7324).
 - Subnet resize and merge: the new range may not overlap another active DHCP
   scope in a server group the subnet's active scope is in, in any IP space
   (see DHCP.md section 16). Deactivate or delete one of the two scopes first.
