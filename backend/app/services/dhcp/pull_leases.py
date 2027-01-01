@@ -1584,6 +1584,10 @@ async def _merge_pools(
     pool that blinks out of existence between polls briefly opens a hole for an
     operator to allocate an address the DHCP server hands out dynamically.
     """
+    if wscope.get("serves_none"):
+        # #7385 — the server's whole range is excluded: the rows here are all
+        # that is known about it, and none of them is "removed on the server".
+        return
     wire = [p for p in (wscope.get("pools") or []) if p.get("start_ip") and p.get("end_ip")]
     existing = list(
         (await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope.id))).scalars().all()
@@ -1598,6 +1602,10 @@ async def _merge_pools(
         seen.add(key)
         pool_type = wpool.get("pool_type") or "dynamic"
         row = by_range.get(key)
+        if row is None and pool_type == "dynamic" and not wscope.get("pools_ok", True):
+            # #7385 — without the exclusions, a range that hands out nothing
+            # looks like a pool.
+            continue
         if row is None:
             db.add(
                 DHCPPool(

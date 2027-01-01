@@ -952,7 +952,7 @@ load-bearing: the push runs *before* `apply_soft_delete` stamps the batch, or th
 global filter would hide the subnet the push needs to resolve the scope's CIDR.
 
 **Restore pushes the inverse** — `push_scope_restore` re-creates the scope, its
-non-dynamic pools, and its reservations on every Windows member. It is
+exclusions, and its reservations on every Windows member. It is
 best-effort by design (failures are logged, not raised): a `502` from an
 unreachable Windows box would roll the DB restore back and make the row
 *unrestorable*, which is the opposite of what a recovery action should do.
@@ -2623,7 +2623,7 @@ Per poll:
 
 6. The existing time-based `dhcp_lease_cleanup` sweep still handles leases that drift past `expires_at` between polls (e.g. when lease pull is disabled). The two mechanisms overlap harmlessly.
 
-**Scope absence** — not yet deleted. If an operator removes a scope on the Windows server, the `DHCPScope` row stays in SpatiumDDI's DB until deleted via the UI. Scope-absence cleanup is tracked separately.
+**Scope absence** — not yet deleted. If an operator removes a scope on the Windows server, the `DHCPScope` row stays in SpatiumDDI's DB until deleted via the UI. Scope-absence cleanup is tracked separately. The next save of the scope (with or without a change) creates it on the server again, with its exclusions and reservations.
 
 ### 15.4 Manual "Sync Leases" button
 
@@ -2638,6 +2638,14 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 A lease pull against a Windows DHCP server also reads its scopes — a scope found on the server whose CIDR matches an IPAM subnet is created (or updated) with its options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
 
 **The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, the network's scope, reservations and IPAM addresses are not imported or updated, and the sync warns. The leases are still listed, and one that ends is removed as usual. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
+
+### 15.5-1 A scope without a dynamic pool
+
+A Windows scope always has one range and hands out all of it that is not excluded. SpatiumDDI writes the dynamic pool as that range. A scope with **no dynamic pool** gets the whole subnet as its range and one exclusion over all of it (#7385), so that the server gives no address to anyone but a device with a reservation. This covers a scope made without a pool, one whose last dynamic pool was deleted and one whose pool was changed to **excluded**. The excluded pools listed in SpatiumDDI are inside that one exclusion; they are written on their own again once the scope gets a dynamic pool, where they lie inside it. The sync reads such a scope as having no pool and leaves its pool rows alone. While exclusion ranges change, the scope is switched off for the moment in between.
+
+A scope that an earlier release wrote without a pool keeps handing out the whole subnet until it is saved again. If a sync has stored that range as a dynamic pool, delete the pool.
+
+**A server that does not have the scope** (a replaced server, one that joined the group later, or a scope deleted on Windows) gets it from the next save together with its exclusions and reservations, all or nothing, and it is switched on only once they are there (#7386).
 
 ### 15.5a When a write fails
 
