@@ -30,6 +30,8 @@ _UNLIMITED_FROM = datetime(9999, 1, 1, tzinfo=UTC)
 # How long another source's sighting keeps answering for such an address on the
 # address pages: the age at which the Seen dot would otherwise turn "cold".
 ADDRESS_SIGHTING_WINDOW = timedelta(days=7)
+# PostgreSQL takes 32,767 arguments in one statement, and each id is one.
+_IDS_PER_QUERY = 10_000
 # ``last_seen_method`` values that are not another source's sighting.
 _NOT_A_SIGHTING = ("dhcp", "manual")
 
@@ -81,10 +83,13 @@ def seen_only_by_blind_lease() -> ColumnElement[bool]:
 
 async def blind_address_ids(db: AsyncSession, ids: Sequence[Any]) -> set[Any]:
     """Which of these ``IPAddress`` ids :func:`holds_blind_lease` matches."""
-    if not ids:
-        return set()
-    stmt = select(IPAddress.id).where(IPAddress.id.in_(ids), holds_blind_lease())
-    return set((await db.execute(stmt)).scalars().all())
+    found: set[Any] = set()
+    # In parts: a whole subnet can be more ids than one statement may carry.
+    for start in range(0, len(ids), _IDS_PER_QUERY):
+        part = ids[start : start + _IDS_PER_QUERY]
+        stmt = select(IPAddress.id).where(IPAddress.id.in_(part), holds_blind_lease())
+        found.update((await db.execute(stmt)).scalars().all())
+    return found
 
 
 async def mark_unknown_presence(db: AsyncSession, rows: Sequence[IPAddress]) -> None:

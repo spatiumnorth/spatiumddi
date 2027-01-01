@@ -7,12 +7,13 @@ unless another source saw the address it is neither present nor away, and no
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
@@ -24,6 +25,7 @@ from app.services import alerts
 from app.services.ai.tools.ipam import FindIPArgs, find_ip
 from app.services.conformity.checks import check_last_seen_within
 from app.services.ipam.discovery import build_reconciliation_report
+from app.services.ipam.renewal_blind import blind_address_ids
 from app.services.ipam.stale_ips import count_stale_per_subnet
 from tests.test_windows_lease_sighting_6155 import (  # noqa: F401 — fixture
     CLIENT,
@@ -244,3 +246,42 @@ async def test_a_listing_is_not_an_answering_host(
     assert await alerts._matching_ip_free_but_responding_subjects(db_session, rule) == []
     await _stamp_address(db_session, "ping", datetime.now(UTC))
     assert len(await alerts._matching_ip_free_but_responding_subjects(db_session, rule)) == 1
+
+
+async def test_a_subnet_of_more_rows_than_one_statement_takes(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    windows: _Windows,  # noqa: F811
+) -> None:
+    """Every id is one argument, and asyncpg takes 32,767 of them."""
+    _, headers = await _admin(db_session)
+    server = await _server(db_session)
+    windows.answer(None, state="ActiveReservation")
+    await _poll(db_session, server)
+    row = await db_session.scalar(select(IPAddress).where(IPAddress.address == IP))
+    assert row is not None
+    subnet_id, row_id = row.subnet_id, row.id
+    # What counts here is the number of rows, so they need not fit the subnet.
+    first = ipaddress.ip_address("10.200.0.1")
+    await db_session.execute(
+        insert(IPAddress),
+        [
+            {"subnet_id": subnet_id, "address": str(first + n), "status": "allocated"}
+            for n in range(33_000)
+        ],
+    )
+    await db_session.commit()
+
+    ids = list(await db_session.scalars(select(IPAddress.id).order_by(IPAddress.id)))
+    assert await blind_address_ids(db_session, ids) == {row_id}
+    resp = await client.get(f"/api/v1/ipam/subnets/{subnet_id}/reconciliation", headers=headers)
+    assert resp.status_code == 200, resp.text
+    subnet = await db_session.get(Subnet, subnet_id)
+    outcome = await check_last_seen_within(
+        db_session,
+        target=subnet,
+        target_kind="subnet",
+        args={"max_age_days": 30},
+        now=datetime.now(UTC),
+    )
+    assert outcome.status == "fail"
