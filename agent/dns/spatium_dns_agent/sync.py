@@ -1372,7 +1372,10 @@ class SyncLoop:
         if resp.status_code == 304:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
-                self._cache_etag = None  # #7311 — the cache is current
+                # #7311 — only a 304 for the cache's own etag says it is current:
+                # ops alone move the live etag past a render that failed.
+                if self._current_etag == self._cache_etag:
+                    self._cache_etag = None
                 self._confirm_live_bundle()
             self._retry_released_zones()
             return

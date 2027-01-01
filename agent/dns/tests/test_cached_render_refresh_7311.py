@@ -164,6 +164,32 @@ def test_a_failed_refresh_reverts_and_is_tried_again(
     assert load_config(tmp_path)[1] == "newer"
 
 
+def test_a_quiet_poll_between_does_not_end_the_catch_up(
+    start: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    loop, driver, answers = start()
+    driver.fail = {"new"}
+    answers.append(_bundle("new", 5))
+    loop._poll_once()
+    answers.append(
+        {**_bundle("newer", 6), "pending_record_ops": [{"op_id": "o1", "zone_name": "corp.test."}]}
+    )
+    loop._poll_once()
+    driver.applied.clear()
+    # A 304 for the bundle whose record change went out as an op, twice.
+    answers += [None, None]
+    loop._poll_once()
+    loop._poll_once()
+    assert driver.applied == []
+    driver.fail = set()
+    monkeypatch.setattr(loop._quarantine, "retry_at", 0.0)
+    answers.append(_bundle("newer", 6))
+    loop._poll_once()
+    assert driver.applied == ["newer"]
+    assert loop.apply_status.status == STATUS_OK
+    assert not loop._quarantine.retry_due()
+
+
 def test_the_last_known_good_boot_is_refreshed_too(
     start: Callable[..., Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
