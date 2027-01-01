@@ -683,9 +683,10 @@ intentionally refresh, set the entity's per-conflict action to
 made or not, is stamped as imported.
 
 **What overwrite takes over** on a block or a subnet: the description and
-name, customer, site, subnet role, custom fields and tags, and for a NetBox
-subnet its status. A field the source leaves empty keeps the value here, and
-a subnet keeps a VLAN it already has. An address takes status, role, name,
+name, customer, site, subnet role and custom fields, and for a NetBox subnet
+its status. NetBox tags are not imported. A field the source leaves empty
+keeps the value here, and a subnet keeps a VLAN it is linked to; one that has
+only a VLAN tag gets the source's VLAN and its tag. An address takes status, role, name,
 description and custom fields, and a MAC only where it has none.
 A block or subnet that an integration mirrors is left as it is and reported as
 skipped; an address that one mirrors is overwritten, and the integration's sync
