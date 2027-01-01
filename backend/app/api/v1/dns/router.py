@@ -163,6 +163,7 @@ from app.models.dns import (
     dnssec_algorithm_name,
 )
 from app.models.metrics import DNSMetricSample
+from app.services import service_loss
 from app.services.agents.config_apply import held_zone_state
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
@@ -192,6 +193,7 @@ from app.services.dns import (
     signed_zone_ttl,
     technitium_api_apex,
     technitium_api_scope,
+    view_coverage,
 )
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
 from app.services.dns.blocklist_coverage import unapplied_blocklist_warning
@@ -1163,6 +1165,9 @@ class ServerUpdate(BaseModel):
     status: str | None = None
     notes: str | None = None
     is_enabled: bool | None = None
+    # #7379 — accept that the change leaves a server group with zones without a
+    # working server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
     # #934 — move this server to another server group. Same contract as the
     # DHCP side's ``server_group_id``: omitted / null leaves it alone,
     # re-sending the current group is a no-op. The handler routes it through
@@ -1756,6 +1761,9 @@ class AclUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
     entries: list[AclEntryCreate] | None = None
+    # #7378 — accept that clients no view matches are refused; without it a
+    # change that takes clients out of every view is a 409.
+    acknowledge_refused_clients: bool = False
 
 
 class AclResponse(BaseModel):
@@ -1789,6 +1797,9 @@ class ViewCreate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    # #7378 — accept that clients no view matches are refused; without it a
+    # change that takes clients out of every view is a 409.
+    acknowledge_refused_clients: bool = False
 
     @field_validator("forward_policy")
     @classmethod
@@ -1814,6 +1825,9 @@ class ViewUpdate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str | None = None
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    # #7378 — accept that clients no view matches are refused; without it a
+    # change that takes clients out of every view is a 409.
+    acknowledge_refused_clients: bool = False
 
     @field_validator("forward_policy")
     @classmethod
@@ -3631,6 +3645,7 @@ async def update_server(
             "cloud_credentials",
             "group_id",
             "is_primary",
+            "acknowledge_service_loss",
         },
     )
     if body.api_key is not None:
@@ -3673,6 +3688,15 @@ async def update_server(
         },
     )
     reenabled = body.is_enabled is True and not server.is_enabled
+    # #7379 — judged on the row as it still is: the group it leaves or is
+    # disabled in. Asked for after every other refusal, before the commit.
+    disabling = body.is_enabled is False and server.is_enabled
+    moving = body.group_id is not None and body.group_id != server.group_id
+    losses = (
+        await service_loss.dns_losses(db, [server])
+        if (moving or disabling) and not body.acknowledge_service_loss
+        else []
+    )
     before = {k: getattr(server, k, None) for k in changes}
     for k, v in changes.items():
         setattr(server, k, v)
@@ -3863,6 +3887,9 @@ async def update_server(
                 )
             server.is_primary = False
         changes["is_primary"] = server.is_primary
+
+    if losses:
+        raise service_loss.refusal(losses, disabled=not moving)
 
     # #7155 — a waiting zone delete follows replaced credentials only where they
     # reach the same copy. A server that left the group is sent none anyway.
@@ -6347,7 +6374,7 @@ async def update_acl(
     # a self-reference, and reporting it as an undefined name points at the
     # field the operator is editing.
     acl_names, key_names = await _group_symbol_names(group_id, db, exclude_acl_id=acl_id)
-    changes = body.model_dump(exclude_none=True, exclude={"entries"})
+    changes = body.model_dump(exclude_none=True, exclude={"entries", "acknowledge_refused_clients"})
     try:
         if body.name is not None:
             changes["name"] = validate_acl_name(body.name)
@@ -6369,6 +6396,20 @@ async def update_acl(
         # A rename orphans every reference to the OLD name, exactly as a
         # delete would.
         await _assert_acl_is_unreferenced(group_id, acl, db, action="rename")
+    # #7378 — the views that cite this ACL match what its entries say.
+    if body.entries is not None and not body.acknowledge_refused_clients:
+        acls = await view_coverage.acl_map(db, group_id)
+        views = (await view_coverage.view_lists(db, group_id)).values()
+        edited = [
+            (e.negate, value)
+            for e, value in sorted(
+                zip(body.entries, values, strict=True), key=lambda pair: pair[0].order
+            )
+        ]
+        # A renamed ACL is unreferenced (checked above), so the old name serves.
+        await view_coverage.refuse_lost_clients(
+            db, group_id, (views, acls), (views, {**acls, acl.name: edited})
+        )
     for k, v in changes.items():
         setattr(acl, k, v)
 
@@ -7040,7 +7081,7 @@ async def create_view(
 ) -> DNSView:
     await _require_group(group_id, db)
     await _refuse_views_on_group(db, group_id)  # #4565
-    payload = body.model_dump()
+    payload = body.model_dump(exclude={"acknowledge_refused_clients"})
     # Validate BEFORE the duplicate check: the validator strips the name, so
     # checking ``body.name`` would let " guest" past a pre-check that "guest"
     # would have caught, and the answer would come from the DB's unique
@@ -7052,6 +7093,14 @@ async def create_view(
     if existing.scalar_one_or_none():
         raise HTTPException(
             status_code=409, detail="A view with that name already exists in this group"
+        )
+
+    if not body.acknowledge_refused_clients:
+        acls = await view_coverage.acl_map(db, group_id)
+        views = await view_coverage.view_lists(db, group_id)
+        new = (payload["match_clients"], payload["match_destinations"])
+        await view_coverage.refuse_lost_clients(
+            db, group_id, (views.values(), acls), ([*views.values(), new], acls)
         )
 
     view = DNSView(group_id=group_id, **payload)
@@ -7108,8 +7157,21 @@ async def update_view(
             "order",
             "forward_transport",
         },
+        exclude={"acknowledge_refused_clients"},
     )
     changes.update(await _validated_view_fields(group_id, body, db, view))
+    if not body.acknowledge_refused_clients and (
+        {"match_clients", "match_destinations"} & changes.keys()
+    ):
+        acls = await view_coverage.acl_map(db, group_id)
+        views = await view_coverage.view_lists(db, group_id)
+        edited = (
+            changes.get("match_clients", view.match_clients),
+            changes.get("match_destinations", view.match_destinations),
+        )
+        await view_coverage.refuse_lost_clients(
+            db, group_id, (views.values(), acls), ({**views, view.id: edited}.values(), acls)
+        )
     before = {k: getattr(view, k, None) for k in changes}
     for k, v in changes.items():
         setattr(view, k, v)
@@ -7148,6 +7210,13 @@ async def delete_view(
             "Delete the view even though blocking lists are scoped to it. Their "
             "assignment to this view is removed with it; a list scoped to "
             "nothing else stops filtering anywhere."
+        ),
+    ),
+    acknowledge_refused_clients: bool = Query(
+        default=False,
+        description=(
+            "Delete the view although clients it alone matches are then refused "
+            "by the group's other views."
         ),
     ),
 ) -> None:
@@ -7205,6 +7274,11 @@ async def delete_view(
                 "acknowledge_blocklist_detach=true."
             ),
         )
+    if not acknowledge_refused_clients:
+        acls = await view_coverage.acl_map(db, group_id)
+        views = await view_coverage.view_lists(db, group_id)
+        left = [lists for view_id_, lists in views.items() if view_id_ != view.id]
+        await view_coverage.refuse_lost_clients(db, group_id, (views.values(), acls), (left, acls))
 
     guard = await RenderGuard.capture(db, group_id, None)
     db.add(

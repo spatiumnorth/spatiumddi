@@ -131,6 +131,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.firewall import FirewallApplyState
 from app.models.settings import PlatformSettings
+from app.services import service_loss
 from app.services.agents.container_oom import (
     apply_container_oom,
     carry_restart_history,
@@ -6075,6 +6076,9 @@ class ApplianceRolesUpdate(BaseModel):
     # drop-in before live-swap, so a syntactically invalid value
     # rejects supervisor-side rather than at this endpoint.
     firewall_extra: str | None = None
+    # #7379 — accept that the change leaves a DNS or DHCP server group
+    # without a working server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
 
 
 @router.put(
@@ -6217,6 +6221,19 @@ async def update_appliance_roles(
     )
     if refusal is not None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, refusal)
+    # #7379 — judged while the row still says what runs on it; asked for after
+    # every other refusal, before the commit.
+    losses = (
+        []
+        if body.acknowledge_service_loss
+        else await service_loss.appliance_losses(
+            db,
+            row,
+            roles=body.roles if body.roles is not None else list(row.assigned_roles or []),
+            dns_group_id=body.dns_group_id,
+            dhcp_group_id=body.dhcp_group_id,
+        )
+    )
     if body.roles is not None:
         row.assigned_roles = list(body.roles)
 
@@ -6399,6 +6416,9 @@ async def update_appliance_roles(
         # block. The supervisor renders an empty fragment then; the
         # role-driven mgmt + per-role rules still ship.
         row.firewall_extra = body.firewall_extra if body.firewall_extra else None
+
+    if losses:
+        raise service_loss.refusal(losses)
 
     db.add(
         AuditLog(

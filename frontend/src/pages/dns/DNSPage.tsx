@@ -132,6 +132,11 @@ import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
 import { SHOW_ICONS_KEY, useLocalBoolPref } from "@/lib/useLocalPref";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import {
+  acknowledgeAsk,
+  GROUP_LEFT_WITHOUT_SERVER,
+  VIEW_CLIENTS_REFUSED,
+} from "@/lib/acknowledge-409";
 import { HeaderButton } from "@/components/ui/header-button";
 import { HeaderMenu } from "@/components/ui/header-menu";
 import {
@@ -1881,6 +1886,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       setTestResult({ ok: false, message: formatApiError(e, "Test failed") }),
   });
 
+  // #7379 — the refused Save that would leave the group without a server,
+  // kept so that confirming sends it again with the acknowledgement.
+  const [serviceLoss, setServiceLoss] = useState<{
+    message: string;
+    payload: Record<string, unknown>;
+  } | null>(null);
+
   const mut = useMutation({
     mutationFn: (d: Record<string, unknown>) =>
       server
@@ -1902,7 +1914,14 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-groups"] });
       onClose();
     },
-    onError: (e: ApiError) => setError(formatApiError(e)),
+    onError: (e: ApiError, payload) => {
+      const message = acknowledgeAsk(e, GROUP_LEFT_WITHOUT_SERVER);
+      if (message) setServiceLoss({ message, payload });
+      else {
+        setServiceLoss(null);
+        setError(formatApiError(e));
+      }
+    },
   });
 
   function submit(e: React.FormEvent) {
@@ -2819,6 +2838,23 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           }
         />
       </form>
+      <ConfirmModal
+        open={serviceLoss !== null}
+        title="Leave a server group without a server?"
+        message={serviceLoss?.message}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={mut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() =>
+          mut.mutate({
+            ...serviceLoss!.payload,
+            acknowledge_service_loss: true,
+          })
+        }
+        onClose={() => setServiceLoss(null)}
+      />
     </Modal>
   );
 }
@@ -7892,6 +7928,13 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
           description={
             <>
               {`Remove "${confirmDeleteServer.name}" (${confirmDeleteServer.host}:${confirmDeleteServer.port}) from this group? Its query log and RPZ history is kept; the rest is removed in the background.`}
+              {/* #7379 — as the DHCP delete says it. */}
+              {servers.length === 1 && !!zones?.length && (
+                <span className="mt-1 block text-amber-700 dark:text-amber-400">
+                  It is the only server in this group: with none left, no server
+                  managed by SpatiumDDI is given the group&rsquo;s zones.
+                </span>
+              )}
               <ServerDeleteAgentNote />
             </>
           }
@@ -7997,11 +8040,12 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
   const delMut = useMutation({
     // The modal lists the blocking lists scoped to the view, so confirming
     // it is the acknowledgement the API asks for (#2275).
-    mutationFn: (id: string) =>
+    mutationFn: ({ id, refuse }: { id: string; refuse: boolean }) =>
       dnsApi.deleteView(group.id, id, {
         acknowledgeBlocklistDetach: blocklists.some((b) =>
           b.applied_view_ids?.includes(id),
         ),
+        acknowledgeRefusedClients: refuse,
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dns-views", group.id] });
@@ -8010,6 +8054,9 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
     },
     // A refusal stays in the open confirm (announced there).
   });
+  // #7378 — the delete that would leave clients no view answers: the open
+  // confirm says so, and its button then acknowledges it.
+  const delRefuses = acknowledgeAsk(delMut.error, VIEW_CLIENTS_REFUSED);
 
   return (
     <div>
@@ -8224,7 +8271,7 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
         <ConfirmModal
           open
           title={`Delete view "${confirmDelete.name}"?`}
-          confirmLabel="Delete view"
+          confirmLabel={delRefuses ? "Delete anyway" : "Delete view"}
           tone="destructive"
           loading={delMut.isPending}
           error={
@@ -8234,7 +8281,12 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
             setConfirmDelete(null);
             delMut.reset();
           }}
-          onConfirm={() => delMut.mutate(confirmDelete.id)}
+          onConfirm={() =>
+            delMut.mutate({
+              id: confirmDelete.id,
+              refuse: delRefuses !== null,
+            })
+          }
           message={
             <div className="space-y-2 text-sm">
               <p>
@@ -8470,8 +8522,17 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       .map((l) => l.trim())
       .filter(Boolean);
 
+  // #7378 — the refused Save that would leave clients no view answers, kept
+  // so that confirming sends it again with the acknowledgement.
+  const [refused, setRefused] = useState<{
+    message: string;
+    payload: Partial<DNSView>;
+  } | null>(null);
+
   const saveMut = useMutation({
-    mutationFn: (payload: Partial<DNSView>) =>
+    mutationFn: (
+      payload: Partial<DNSView> & { acknowledge_refused_clients?: boolean },
+    ) =>
       view
         ? dnsApi.updateView(groupId, view.id, payload)
         : dnsApi.createView(groupId, payload),
@@ -8481,7 +8542,14 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-blocklists"] });
       onClose();
     },
-    onError: (e: ApiError) => setError(formatApiError(e, "Save failed")),
+    onError: (e: ApiError, payload) => {
+      const message = acknowledgeAsk(e, VIEW_CLIENTS_REFUSED);
+      if (message) setRefused({ message, payload });
+      else {
+        setRefused(null);
+        setError(formatApiError(e, "Save failed"));
+      }
+    },
   });
 
   function submit(e: React.FormEvent) {
@@ -8610,6 +8678,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           Order is a whole number, 0 or higher; lower is evaluated first. Views
           are evaluated low order first, and a client is served by the first
           view it matches — so put the most specific view above the catch-all.
+          Once a group has a view, a client that matches none is refused.
         </p>
 
         <Field label="Description">
@@ -8781,6 +8850,24 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           </button>
         </div>
       </form>
+
+      <ConfirmModal
+        open={refused !== null}
+        title="Refuse the clients that match no view?"
+        message={refused?.message}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={saveMut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() =>
+          saveMut.mutate({
+            ...refused!.payload,
+            acknowledge_refused_clients: true,
+          })
+        }
+        onClose={() => setRefused(null)}
+      />
 
       {showSubnets && (
         <SubnetPickerModal

@@ -116,6 +116,8 @@ lines) rather than to the VIP.
 See [TROUBLESHOOTING.md](../TROUBLESHOOTING.md#dhcp-server-kea-doesnt-respond-to-discover)
 for the "no DHCPOFFER" diagnosis flow.
 
+**Taking the only Kea server out of a group asks first ([#7379](https://github.com/spatiumnorth/spatiumddi/issues/7379)).** A server edit, a Fleet save or a Copilot role assignment that leaves a group with active scopes without a working Kea server is a `409` (`detail.code` `group_left_without_server`) unless the request carries `acknowledge_service_loss`; the dialogs ask.
+
 ---
 
 ## 2. DHCP Scopes and Pools
