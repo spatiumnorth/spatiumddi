@@ -519,7 +519,7 @@ def _transport_level(kind: str, config: dict[str, Any]) -> int:
 # Settings that decide who the credential is trusted to reach, per kind; one
 # edited to a different value counts as a change of destination, as a new
 # host does, even when it is not weaker on its face (a replaced known_hosts).
-_TRUST_KEYS = {"scp": ("known_hosts",), "git": ("known_hosts",)}
+_TRUST_KEYS = {"scp": ("known_hosts",), "git": ("known_hosts", "ca_bundle")}
 
 
 def _weakened_transport_keys(
@@ -584,6 +584,7 @@ def _require_secrets_with_new_destination(
         secrets={name: stored.get(name) for name in secrets},
         transport=[k for k in weakened if k not in trust_keys],
         trust=[k for k in weakened if k in trust_keys],
+        trust_nouns={"ca_bundle": "trusted certificates"},
     )
 
 

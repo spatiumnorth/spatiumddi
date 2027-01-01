@@ -23,6 +23,11 @@ travels in the request body, not a URL that might end up in nginx /
 proxy logs. The reveal action is audited so superadmin-on-superadmin
 abuse is at least visible in the audit log.
 
+Changing a key (#4738) is done in the deployment (env var / Secret), never
+here. The ``/agent-keys/rotation`` routes open and end the overlap during
+which agents still holding the previous key can register, and show which
+agents have moved. See :mod:`app.services.agent_psk`.
+
 Applies to every deployment topology — docker-compose, k8s,
 appliance — because the keys live in the api's env regardless of
 how the api was deployed.
@@ -30,15 +35,20 @@ how the api was deployed.
 
 from __future__ import annotations
 
+import uuid
+from datetime import datetime
+
 import structlog
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 
-from app.api.deps import DB, CurrentUser
-from app.api.stepup import require_operator_stepup
+from app.api.deps import DB, CurrentUser, require_superadmin
+from app.api.stepup import refuse_api_token_auth, require_operator_stepup
 from app.config import settings
 from app.core.permissions import is_effective_superadmin
 from app.models.audit import AuditLog
+from app.services import agent_psk
+from app.services.api_token_scopes import token_write
 
 logger = structlog.get_logger(__name__)
 
@@ -148,3 +158,151 @@ async def reveal_agent_keys(
         dns_agent_configured=bool(settings.dns_agent_key),
         dhcp_agent_configured=bool(settings.dhcp_agent_key),
     )
+
+
+# ── Changing a key: the overlap (#4738) ─────────────────────────────
+
+
+class AgentKeyStatusRow(BaseModel):
+    id: uuid.UUID
+    name: str
+    #: ``current`` / ``previous`` / ``other`` / ``unknown`` (never reported).
+    key_state: agent_psk.KeyState
+    last_seen_at: datetime | None
+
+
+class KindRotationStatus(BaseModel):
+    kind: agent_psk.AgentKind
+    env_var: str
+    configured: bool
+    overlap_open: bool
+    key_changed: bool
+    opened_at: datetime | None
+    opened_by: str | None
+    agents: list[AgentKeyStatusRow]
+
+
+class RotationStatusResponse(BaseModel):
+    kinds: list[KindRotationStatus]
+
+
+class EndOverlapRequest(RevealRequest):
+    #: End it although some agents have not reported the current key.
+    force: bool = False
+
+
+def _status_model(s: agent_psk.KindStatus) -> KindRotationStatus:
+    return KindRotationStatus(
+        kind=s.kind,
+        env_var=agent_psk.ENV_VARS[s.kind],
+        configured=s.configured,
+        overlap_open=s.overlap_open,
+        key_changed=s.key_changed,
+        opened_at=s.opened_at,
+        opened_by=s.opened_by,
+        agents=[
+            AgentKeyStatusRow(
+                id=uuid.UUID(a.id),
+                name=a.name,
+                key_state=a.key_state,
+                last_seen_at=a.last_seen_at,
+            )
+            for a in s.agents
+        ],
+    )
+
+
+@router.get(
+    "/agent-keys/rotation",
+    response_model=RotationStatusResponse,
+    summary="Which agents have the current pre-shared key (superadmin)",
+    dependencies=[Depends(require_superadmin)],
+)
+async def get_rotation_status(db: DB) -> RotationStatusResponse:
+    await agent_psk.note_configured_keys(db)
+    await db.commit()
+    return RotationStatusResponse(
+        kinds=[_status_model(await agent_psk.kind_status(db, k)) for k in agent_psk.KINDS]
+    )
+
+
+def _audit_overlap(
+    db: DB, user: CurrentUser, action: str, kind: str, detail: dict[str, object]
+) -> None:
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            user_display_name=user.display_name,
+            auth_source=user.auth_source,
+            action=action,
+            resource_type="platform",
+            resource_id="agent-keys",
+            resource_display=agent_psk.ENV_VARS[kind],
+            result="success",
+            new_value=detail,
+        )
+    )
+
+
+@router.post(
+    "/agent-keys/rotation/{kind}",
+    response_model=KindRotationStatus,
+    summary="Open a key overlap, before changing the key (superadmin + step-up)",
+    dependencies=[Depends(require_superadmin), Depends(refuse_api_token_auth)],
+)
+@token_write("Opens an agent key overlap; API tokens are refused by the route itself")
+async def open_key_overlap(
+    kind: agent_psk.AgentKind, body: RevealRequest, current_user: CurrentUser, db: DB
+) -> KindRotationStatus:
+    await require_operator_stepup(
+        db,
+        current_user,
+        password=body.password,
+        totp_code=body.totp_code,
+        action="agent_key_overlap_open_denied",
+        resource_type="platform",
+        resource_id="agent-keys",
+        resource_display=agent_psk.ENV_VARS[kind],
+    )
+    try:
+        await agent_psk.open_overlap(db, kind, current_user.display_name)
+    except agent_psk.OverlapRefused as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    _audit_overlap(db, current_user, "agent_key_overlap_opened", kind, {"kind": kind})
+    await db.commit()
+    return _status_model(await agent_psk.kind_status(db, kind))
+
+
+@router.post(
+    "/agent-keys/rotation/{kind}/end",
+    response_model=KindRotationStatus,
+    summary="End a key overlap: the previous key stops registering (superadmin + step-up)",
+    dependencies=[Depends(require_superadmin), Depends(refuse_api_token_auth)],
+)
+@token_write("Ends an agent key overlap; API tokens are refused by the route itself")
+async def end_key_overlap(
+    kind: agent_psk.AgentKind, body: EndOverlapRequest, current_user: CurrentUser, db: DB
+) -> KindRotationStatus:
+    await require_operator_stepup(
+        db,
+        current_user,
+        password=body.password,
+        totp_code=body.totp_code,
+        action="agent_key_overlap_end_denied",
+        resource_type="platform",
+        resource_id="agent-keys",
+        resource_display=agent_psk.ENV_VARS[kind],
+    )
+    try:
+        behind = await agent_psk.end_overlap(db, kind, force=body.force)
+    except agent_psk.OverlapRefused as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    _audit_overlap(
+        db,
+        current_user,
+        "agent_key_overlap_ended",
+        kind,
+        {"kind": kind, "forced": body.force, "agents_left_behind": behind},
+    )
+    await db.commit()
+    return _status_model(await agent_psk.kind_status(db, kind))

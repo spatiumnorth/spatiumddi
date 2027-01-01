@@ -70,6 +70,7 @@ class ZoneData:
     allow_transfer: tuple[str, ...] | None = None
     also_notify: tuple[str, ...] | None = None
     notify_enabled: str | None = None
+    allow_update_forwarding: tuple[str, ...] | None = None
     view_name: str | None = None
     # Forward-zone fields. Only meaningful when ``zone_type == "forward"``;
     # ignored otherwise. ``forwarders`` is the upstream resolver list and
@@ -225,12 +226,15 @@ class ServerOptions:
     # ``allow-transfer transport tls`` (XFR-over-TLS, #3568); needs ``dot_enabled``.
     allow_transfer_tls_only: bool = False
     blackhole: tuple[str, ...] = ()
+    allow_update_forwarding: tuple[str, ...] = ()
     trust_anchors: tuple[TrustAnchorData, ...] = ()
     query_log_enabled: bool = False
     # Per-query RCODE logging (#914). BIND9-only, and only meaningful
     # alongside ``query_log_enabled`` — the responses ride the same
     # channel the query-log shipper already tails.
     response_log_enabled: bool = False
+    # #4730 — keep one query in N at the agent (1 = every query).
+    query_log_sample_rate: int = 1
     query_log_channel: str = "file"
     query_log_file: str = "/var/log/named/queries.log"
     query_log_severity: str = "info"
@@ -257,6 +261,9 @@ class ServerOptions:
     ixfr_from_differences: str | None = None
     max_journal_size: int | None = None
     notify_defer: int | None = None
+    stale_refresh_time: int | None = None
+    max_recursion_queries: int | None = None
+    max_query_count: int | None = None
     # dnsdist front for PowerDNS (issue #146 Phase 2). Default-off no-op.
     dnsdist_enabled: bool = False
     dnsdist_max_qps_per_client: int | None = None

@@ -14,16 +14,26 @@ state and with no query sent anywhere:
    agent renders (``dns_blocklist_match`` documents them): an exact owner beats
    a wildcard, the closest wildcard beats a farther one, an exception
    (``rpz-passthru``) for ``N`` covers ``N`` and ``*.N`` and drops a block of
-   the same owner;
+   the same owner. A list's policy override and the merged zone's options
+   (#3575) are read through the bundle builder's own helpers. Along a CNAME
+   chain the first name a rule covers decides, and an exception ends policy for
+   the rest of the chain;
 4. the answer: the authoritative RRset, a CNAME, NODATA, NXDOMAIN, a referral,
    a forward, or recursion.
 
 Every stage appends a :class:`Step` with a one-line reason, and a miss says
 where it fell through. Read-only: nothing here writes, probes or publishes.
+A client the group's ``blackhole`` list matches gets no response at all.
+A view's rebinding protection (#4728) turns an answer fetched from another
+server into SERVFAIL when it holds a denied address. Upstream answers are not
+computed here, so each place that hands a name upstream says so in a step.
+
 Limits, stated in ``notes`` when they bite: ``localnets`` cannot be evaluated
 (the server's interface networks are not known here), RFC 2308 negative-cache
 and DNSSEC are not modelled, and RPZ is applied as BIND does to a recursive
-(RD) query.
+(RD) query. The data of a secondary or stub zone lives on its primaries, so it
+is reported as unknown. The rules are BIND9's: a group with other drivers is
+said so in the notes.
 """
 
 from __future__ import annotations
@@ -38,6 +48,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.drivers.dns._txt import quote_txt
 from app.models.dns import (
     DEFAULT_ALLOW_QUERY_CACHE,
     DEFAULT_ALLOW_RECURSION,
@@ -45,13 +56,16 @@ from app.models.dns import (
     DNSBlockListEntry,
     DNSBlockListException,
     DNSRecord,
+    DNSServer,
     DNSServerGroup,
     DNSServerOptions,
     DNSTSIGKey,
     DNSView,
     DNSZone,
 )
+from app.services.dns import answer_filter
 from app.services.dns.agent_config import effective_recursion
+from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.pool_geo import (
     build_geo_steering,
     build_view_descriptors,
@@ -63,18 +77,27 @@ from app.services.dns_blocklist import (
     effective_lists_for_group,
     effective_lists_for_view,
     exception_domains,
+    rpz_zone_options,
 )
 
 _MAX_ACL_DEPTH = 8
-_MAX_CNAME_HOPS = 8
-#: TTL of an RPZ local-data rewrite (the zone file's ``$TTL``).
-_RPZ_TTL = 60
+#: BIND's ``max-query-restarts`` default: the CNAMEs one answer follows.
+_MAX_CNAME_HOPS = 11
+#: TTL of the records in an RPZ zone file (its ``$TTL``), and BIND's default
+#: ``max-policy-ttl``, which caps it on the wire unless a list sets another.
+_RPZ_ZONE_TTL = 60
+_RPZ_DEFAULT_MAX_POLICY_TTL = 5
+#: ``rcode`` of a query the server never answers (blackhole, RPZ drop).
+NO_RESPONSE = "NO RESPONSE"
+#: ``rcode`` of an answer the control plane does not hold.
+UNKNOWN = "UNKNOWN"
+_HELD_ELSEWHERE = ("secondary", "slave", "stub")
 SINKHOLE_V4 = "0.0.0.0"
 SINKHOLE_V6 = "::"
 
 
 class Step(BaseModel):
-    stage: str  # view | allow_query | zone | rpz | answer
+    stage: str  # view | allow_query | zone | rpz | answer | rebinding
     outcome: str
     reason: str
 
@@ -104,7 +127,8 @@ class Simulation(BaseModel):
     qname: str
     qtype: str
     view: str | None
-    #: authoritative | rpz | forward | recursion | refused | delegation
+    #: authoritative | rpz | forward | recursion | refused | delegation |
+    #: dropped (no response) | unknown (the data is not held here)
     disposition: str
     rcode: str
     answers: list[str]
@@ -113,6 +137,12 @@ class Simulation(BaseModel):
     steps: list[Step]
     view_trace: list[ViewTrace]
     notes: list[str]
+    #: ``answers`` is only the part computed from stored data; the server's
+    #: answer also holds what it looks up elsewhere.
+    partial: bool = False
+    #: The part looked up elsewhere passes the view's rebinding protection, so
+    #: the server may answer SERVFAIL instead.
+    answer_filtered: bool = False
 
 
 class SimulationError(ValueError):
@@ -137,14 +167,16 @@ def _key_norm(name: str | None) -> str:
 
 def _element(tok: str, ctx: _Ctx, depth: int, unknown: list[str]) -> tuple[bool | None, str]:
     """One address-match element: True matched, False matched negatively
-    (inside a nested ACL), None no match. An element that cannot be evaluated
-    here appends its note to ``unknown``; :func:`_match_list` decides whether
-    the note matters."""
+    (``none``, which BIND reads as ``!any``), None no match. A nested ACL only
+    ever matches or does not: BIND ignores a negative match inside one, so
+    ``!`` cannot turn it into a match. An element that cannot be evaluated here
+    appends its note to ``unknown``; :func:`_match_list` decides whether the
+    note matters."""
     low = tok.lower()
     if low == "any":
         return True, "any"
     if low == "none":
-        return None, "none"
+        return False, "none"
     if low == "localhost":
         if ctx.ip.is_loopback:
             return True, "localhost"
@@ -181,9 +213,9 @@ def _element(tok: str, ctx: _Ctx, depth: int, unknown: list[str]) -> tuple[bool 
         return None, tok
     inner = [("!" if neg else "") + val.strip().lstrip("!").strip() for val, neg in acl]
     res, why = _match_list(inner, ctx, depth + 1)
-    if res is None:
+    if res is not True:
         return None, tok
-    return res, f"ACL '{tok}' entry {why}"
+    return True, f"ACL '{tok}' entry {why}"
 
 
 def _match_list(items: list[str], ctx: _Ctx, depth: int = 0) -> tuple[bool | None, str]:
@@ -269,6 +301,7 @@ class _RpzHit:
     rdatas: list[tuple[str, str]]  # empty for passthru / nxdomain
     nxdomain: bool
     passthru: bool
+    drop: bool = False
 
 
 async def _rpz_lookup(db: AsyncSession, lists: list[Any], qname: str) -> _RpzHit | None:
@@ -278,7 +311,9 @@ async def _rpz_lookup(db: AsyncSession, lists: list[Any], qname: str) -> _RpzHit
     ids = [bl.id for bl in enabled]
     order = {bl.id: i for i, bl in enumerate(enabled)}
     names = {bl.id: bl.name for bl in enabled}
-    modes = {bl.id: (bl.block_mode, bl.sinkhole_ip) for bl in enabled}
+    # The list's RPZ policy override wins over ``block_mode`` (#3575), exactly
+    # as the bundle ships each entry.
+    modes = {bl.id: (bl.effective_block_mode, bl.sinkhole_ip) for bl in enabled}
 
     # Owners the agent writes that could cover qname, most specific first: the
     # name itself, then ``*.<ancestor>`` from the closest ancestor out.
@@ -372,16 +407,20 @@ async def _rpz_lookup(db: AsyncSession, lists: list[Any], qname: str) -> _RpzHit
                     nxdomain=False,
                     passthru=False,
                 )
+            # ``nodata`` (CNAME *.) and ``drop`` (CNAME rpz-drop.) come from a
+            # list's policy override; anything else is NXDOMAIN (CNAME .).
+            mode = block_mode if block_mode in ("nodata", "drop") else "nxdomain"
             return _RpzHit(
                 rule=RpzRule(
                     list_name=names[list_id],
                     rule=owner,
                     action="block",
-                    block_mode="nxdomain",
+                    block_mode=mode,
                 ),
                 rdatas=[],
-                nxdomain=True,
+                nxdomain=mode == "nxdomain",
                 passthru=False,
+                drop=mode == "drop",
             )
     return None
 
@@ -423,6 +462,9 @@ def _rdata(rec: DNSRecord, apex: str) -> str:
         )
     if t in ("CNAME", "NS", "PTR", "DNAME"):
         return _qualify(rec.value, apex)
+    if t == "TXT":
+        # The character-strings the agent writes: quoted, escaped, split at 255.
+        return quote_txt(str(rec.value))
     return str(rec.value)
 
 
@@ -437,8 +479,8 @@ class _ZoneAnswer:
     rcode: str
     answers: list[str]
     reason: str
-    #: A CNAME target outside this zone (absolute, no trailing dot): the caller
-    #: chases it into another zone of the same view when there is one.
+    #: A CNAME target (absolute, no trailing dot). The caller follows it: a
+    #: response-policy rule or a deeper zone of the view may hold it.
     follow: str | None = None
     #: The referral a delegation produced, when ``disposition`` is delegation.
     cut: str | None = None
@@ -460,114 +502,191 @@ def _answer_in_zone(
         by_owner.setdefault(_owner(r, apex), []).append(r)
     generated_ns = not any(r.record_type.upper() == "NS" for r in by_owner.get(apex, []))
 
-    answers: list[str] = []
+    # The apex and every name with data below it exist, records of their own or
+    # not (an empty non-terminal): NODATA, and no wildcard is synthesised past it.
+    exists = {apex, *by_owner}
+    for owner in by_owner:
+        exists.update(a for a in _ancestors(owner) if a.endswith("." + apex))
+
     name = qname
-    for _hop in range(_MAX_CNAME_HOPS):
-        if name == apex and (qtype == "SOA" or (qtype == "NS" and generated_ns)):
-            return _ZoneAnswer(
-                "authoritative",
-                "NOERROR",
-                answers,
-                "the SOA and, when the zone holds no NS record of its own, the apex NS set "
-                "are generated by the agent from the zone's primary NS and admin e-mail; "
-                "they are not computed here",
-            )
-        if (
-            qtype == "A"
-            and name == f"ns1.{apex}"
-            and generated_ns
-            and not primary_ns
-            and name not in by_owner
-        ):
-            return _ZoneAnswer(
-                "authoritative",
-                "NOERROR",
-                answers + [f"{name}. {zone_ttl} IN A 127.0.0.1"],
-                "the zone names no name server, so the agent serves the placeholder "
-                "ns1 glue A 127.0.0.1",
-            )
-        # A delegation below the apex cuts the zone: refer, do not answer.
-        labels = name.split(".")
-        apex_depth = len(apex.split("."))
-        for i in range(0, len(labels) - apex_depth):
-            cut = ".".join(labels[i:])
-            ns = [r for r in by_owner.get(cut, []) if r.record_type.upper() == "NS"]
-            if cut != apex and ns:
-                return _ZoneAnswer(
-                    "delegation",
-                    "NOERROR",
-                    answers + [_present(cut, r, zone_ttl, apex) for r in ns],
-                    f"{cut} is delegated to its own name servers; the zone answers with a referral",
-                    cut=cut,
-                )
-        rrs = by_owner.get(name)
-        synth = ""
-        if rrs is None:
-            has_below = any(o.endswith("." + name) for o in by_owner)
-            if not has_below:
-                # Closest-encloser wildcard.
-                parts = name.split(".")
-                for i in range(1, len(parts) - apex_depth + 1):
-                    enc = ".".join(parts[i:])
-                    wild = by_owner.get(f"*.{enc}")
-                    if wild is not None:
-                        rrs = wild
-                        synth = f" (synthesised from *.{enc})"
-                        break
-                    if enc in by_owner:
-                        break
-        if rrs is None:
-            if answers:
-                return _ZoneAnswer(
-                    "authoritative",
-                    "NXDOMAIN",
-                    answers,
-                    f"CNAME chain ends at {name}, which has no data in the zone: NXDOMAIN",
-                )
-            has_below = any(o.endswith("." + name) for o in by_owner)
-            if has_below:
-                return _ZoneAnswer(
-                    "authoritative",
-                    "NOERROR",
-                    [],
-                    f"{name} exists only as a parent of other names: NODATA",
-                )
-            return _ZoneAnswer(
-                "authoritative",
-                "NXDOMAIN",
-                [],
-                f"{name} has no records in {apex}., so NXDOMAIN",
-            )
-        match = [r for r in rrs if r.record_type.upper() == qtype]
-        if match:
-            return _ZoneAnswer(
-                "authoritative",
-                "NOERROR",
-                answers + [_present(name, r, zone_ttl, apex) for r in match],
-                f"{len(match)} {qtype} record(s) at {name}{synth}",
-            )
-        cn = [r for r in rrs if r.record_type.upper() == "CNAME"]
-        if cn and qtype != "CNAME":
-            c = cn[0]
-            answers.append(_present(name, c, zone_ttl, apex))
-            target = _qualify(c.value, apex).rstrip(".").lower()
-            if target == apex or target.endswith("." + apex):
-                name = target
-                continue
-            return _ZoneAnswer(
-                "authoritative",
-                "NOERROR",
-                answers,
-                f"CNAME to {target}, outside this zone",
-                follow=target,
-            )
+    if name == apex and (qtype == "SOA" or (qtype == "NS" and generated_ns)):
         return _ZoneAnswer(
             "authoritative",
             "NOERROR",
-            answers,
-            f"{name} exists but holds no {qtype} record: NODATA",
+            [],
+            "the SOA and, when the zone holds no NS record of its own, the apex NS set "
+            "are generated by the agent from the zone's primary NS and admin e-mail; "
+            "they are not computed here",
         )
-    return _ZoneAnswer("authoritative", "SERVFAIL", answers, "CNAME chain longer than 8 hops")
+    if name == f"ns1.{apex}" and generated_ns and not primary_ns and name not in by_owner:
+        glue = [f"{name}. {zone_ttl} IN A 127.0.0.1"] if qtype == "A" else []
+        return _ZoneAnswer(
+            "authoritative",
+            "NOERROR",
+            glue,
+            "the zone names no name server, so the agent serves the placeholder "
+            "ns1 glue A 127.0.0.1",
+        )
+    # A delegation below the apex cuts the zone: refer, do not answer. A DNAME
+    # above the name rewrites everything below its owner.
+    labels = name.split(".")
+    apex_depth = len(apex.split("."))
+    for i in range(len(labels) - apex_depth, -1, -1):
+        cut = ".".join(labels[i:])
+        ns = [r for r in by_owner.get(cut, []) if r.record_type.upper() == "NS"]
+        if cut != apex and ns:
+            return _ZoneAnswer(
+                "delegation",
+                "NOERROR",
+                [_present(cut, r, zone_ttl, apex) for r in ns],
+                f"{cut} is delegated to its own name servers; the zone answers with a referral",
+                cut=cut,
+            )
+        dname = [r for r in by_owner.get(cut, []) if r.record_type.upper() == "DNAME"]
+        if i > 0 and dname:
+            below = ".".join(labels[:i])
+            target = f"{below}.{_qualify(dname[0].value, apex).rstrip('.').lower()}"
+            ttl = dname[0].ttl if dname[0].ttl is not None else zone_ttl
+            return _ZoneAnswer(
+                "authoritative",
+                "NOERROR",
+                [
+                    _present(cut, dname[0], zone_ttl, apex),
+                    f"{name}. {ttl} IN CNAME {target}.",
+                ],
+                f"DNAME at {cut} rewrites {name} to {target}",
+                follow=None if qtype == "CNAME" else target,
+            )
+    rrs = by_owner.get(name)
+    synth = ""
+    if name not in exists:
+        # Closest-encloser wildcard.
+        for i in range(1, len(labels) - apex_depth + 1):
+            enc = ".".join(labels[i:])
+            wild = by_owner.get(f"*.{enc}")
+            if wild is not None:
+                rrs = wild
+                synth = f" (synthesised from *.{enc})"
+                break
+            if enc in exists:
+                break
+    if rrs is None:
+        if name in exists:
+            return _ZoneAnswer(
+                "authoritative",
+                "NOERROR",
+                [],
+                f"{name} exists (the apex, or a parent of other names) but holds no records: NODATA",
+            )
+        return _ZoneAnswer(
+            "authoritative",
+            "NXDOMAIN",
+            [],
+            f"{name} has no records in {apex}., so NXDOMAIN",
+        )
+    match = [r for r in rrs if r.record_type.upper() == qtype]
+    if match:
+        return _ZoneAnswer(
+            "authoritative",
+            "NOERROR",
+            [_present(name, r, zone_ttl, apex) for r in match],
+            f"{len(match)} {qtype} record(s) at {name}{synth}",
+        )
+    cn = [r for r in rrs if r.record_type.upper() == "CNAME"]
+    if cn and qtype != "CNAME":
+        target = _qualify(cn[0].value, apex).rstrip(".").lower()
+        return _ZoneAnswer(
+            "authoritative",
+            "NOERROR",
+            [_present(name, cn[0], zone_ttl, apex)],
+            f"CNAME to {target}{synth}",
+            follow=target,
+        )
+    return _ZoneAnswer(
+        "authoritative",
+        "NOERROR",
+        [],
+        f"{name} exists but holds no {qtype} record: NODATA",
+    )
+
+
+def _rebinding_step(view: dict[str, Any] | None, name: str, qtype: str) -> Step | None:
+    """What the view's rebinding protection (#4728) does to the answer the
+    server fetches for ``name``, or None when it cannot touch it.
+
+    BIND reads the address records of an upstream answer and exempts each by
+    the name that owns it, not by the name the client asked for: a CNAME from
+    an allowed name to one outside the list is still refused, and the other way
+    round is let through (measured on 9.20).
+    """
+    entry = answer_filter.bundle_entry(view) if view is not None else None
+    if view is None or entry is None or qtype not in ("A", "AAAA", "ANY"):
+        return None
+    versions = {"A": (4,), "AAAA": (6,)}.get(qtype, (4, 6))
+    ranges = [
+        r for r in entry["addresses"] if ipaddress.ip_network(r, strict=False).version in versions
+    ]
+    if not ranges:
+        return None
+    refused = (
+        f"an answer from another server that holds an address in {', '.join(ranges)} "
+        "is refused: SERVFAIL"
+    )
+    allowed = next(
+        (d for d in entry["except_from"] if name == d.lower() or name.endswith("." + d.lower())),
+        None,
+    )
+    if allowed is not None:
+        return Step(
+            stage="rebinding",
+            outcome="exempt",
+            reason=f"view {view['name']} allows private addresses for names under {allowed}. "
+            f"If {name} is an alias for a name outside the view's allowed domains, {refused}",
+        )
+    alias = (
+        f". If {name} is an alias, the allowed domains are matched against the alias's target"
+        if entry["except_from"]
+        else ""
+    )
+    return Step(
+        stage="rebinding",
+        outcome="filtered",
+        reason=f"view {view['name']} has rebinding protection and {name} is not under an "
+        f"allowed domain: {refused}{alias}",
+    )
+
+
+def _not_served(zone: DNSZone) -> str | None:
+    """Why the BIND9 agent renders no ``zone`` statement for ``zone``, or None
+    when it does: a forward zone with no forwarder it can use, a secondary or
+    stub zone with no primary."""
+    if zone.zone_type == "forward":
+        if not split_zone_forwarders([str(f) for f in (zone.forwarders or [])])[0]:
+            return "it has no usable forwarder"
+    elif zone.zone_type in _HELD_ELSEWHERE and not [m for m in (zone.masters or []) if m]:
+        return "it names no primary server"
+    return None
+
+
+async def _driver_note(db: AsyncSession, group_id: uuid.UUID) -> str | None:
+    """Say so when the group has servers these rules do not describe."""
+    drivers = set(
+        (await db.execute(select(DNSServer.driver).where(DNSServer.group_id == group_id))).scalars()
+    )
+    others = sorted(drivers - {"bind9"})
+    if not others:
+        return None
+    if "bind9" in drivers:
+        return (
+            f"This group also has {', '.join(others)} server(s). The simulation follows BIND9; "
+            "those servers may answer differently."
+        )
+    return (
+        f"This group's servers run {', '.join(others)}, not BIND9. The simulation follows "
+        "BIND9's rules and reads only the records held here: views, access lists and "
+        "blocking lists may not apply there, and what the provider or server really answers "
+        "is not known."
+    )
 
 
 # ── driver ───────────────────────────────────────────────────────────────────
@@ -590,6 +709,9 @@ async def simulate_query(
         ip = ipaddress.ip_address(client_ip.strip())
     except ValueError as exc:
         raise SimulationError(f"client_ip {client_ip!r} is not an IP address") from exc
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
     dest: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     if destination_ip:
         try:
@@ -631,6 +753,8 @@ async def simulate_query(
         for a in acl_rows
     }
     ctx = _Ctx(ip=ip, key=tsig_key, acls=acls)
+    if mapped is not None:
+        ctx.note(f"{client_ip.strip()} is an IPv4-mapped address; BIND sees it as {mapped}.")
     if tsig_key:
         known = {
             _key_norm(n)
@@ -655,6 +779,8 @@ async def simulate_query(
 
     steps: list[Step] = []
     trace: list[ViewTrace] = []
+    if driver_note := await _driver_note(db, group.id):
+        ctx.note(driver_note)
 
     def done(
         *,
@@ -664,6 +790,7 @@ async def simulate_query(
         answers: list[str] | None = None,
         zone: str | None = None,
         rpz: RpzRule | None = None,
+        partial: bool = False,
     ) -> Simulation:
         return Simulation(
             group_id=group.id,
@@ -681,7 +808,29 @@ async def simulate_query(
             steps=steps,
             view_trace=trace,
             notes=ctx.notes,
+            partial=partial,
+            answer_filtered=any(s.stage == "rebinding" for s in steps),
         )
+
+    def upstream(name: str) -> None:
+        """Record that the answer for ``name`` comes from another server."""
+        if step := _rebinding_step(chosen, name, qtype):
+            steps.append(step)
+
+    # 0. blackhole: BIND drops a matching client before any other ACL is read.
+    blackhole = [str(x) for x in (opts.blackhole or [])] if opts is not None else []
+    if blackhole:
+        res, why = _match_list(blackhole, ctx)
+        if res is True:
+            steps.append(
+                Step(
+                    stage="blackhole",
+                    outcome="dropped",
+                    reason=f"blackhole {_fmt_list(blackhole)} matched {why}: the server sends "
+                    "no response at all",
+                )
+            )
+            return done(view=None, disposition="dropped", rcode=NO_RESPONSE)
 
     # 1. view
     chosen: dict[str, Any] | None = None
@@ -782,6 +931,9 @@ async def simulate_query(
         for cand in cands:
             for z in by_name.get(cand, []):
                 if allow_zone is not None and not allow_zone(z.id):
+                    continue
+                if why_not := _not_served(z):
+                    ctx.note(f"Zone {z.name} is not served: {why_not}.")
                     continue
                 recs_all = list(
                     (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == z.id)))
@@ -928,8 +1080,35 @@ async def simulate_query(
     rpz_on = rec_ok and cache_ok
 
     # 4. response policy
+    if chosen is None:
+        lists = await effective_lists_for_group(db, group.id)
+    elif chosen.get("id") is None:
+        # A geo view has no lists of its own, and the bundle ships the group's
+        # policy zone only when some operator view has no zone of its own. Every
+        # view's zone folds the group's lists in, so with operator views a geo
+        # view gets no policy at all.
+        lists = [] if view_rows else await effective_lists_for_group(db, group.id)
+        if view_rows and any(
+            bl.enabled for bl in await effective_lists_for_group(db, group.id) or []
+        ):
+            ctx.note(
+                f"The geo view `{view_name}` gets no blocking list: with operator views in "
+                "the group, the group's lists are not rendered for geo views."
+            )
+    else:
+        lists = await effective_lists_for_view(db, chosen["id"])
+    # The zone options of the merged policy zone, as the bundle ships them.
+    rpz_options = rpz_zone_options(lists)
+    rpz_ttl = min(
+        _RPZ_ZONE_TTL, int(rpz_options.get("max_policy_ttl", _RPZ_DEFAULT_MAX_POLICY_TTL))
+    )
+    # ``recursive-only no`` also rewrites queries the server would not recurse
+    # for. A name it may not even look up (no zone, no cache) is still REFUSED.
+    rpz_applies = rpz_on or (
+        rpz_options.get("recursive_only") is False and (zone is not None or cache_ok)
+    )
     hit: _RpzHit | None = None
-    if not rpz_on:
+    if not rpz_applies:
         steps.append(
             Step(
                 stage="rpz",
@@ -938,10 +1117,6 @@ async def simulate_query(
             )
         )
     else:
-        if chosen is None or chosen.get("id") is None:
-            lists = await effective_lists_for_group(db, group.id)
-        else:
-            lists = await effective_lists_for_view(db, chosen["id"])
         hit = await _rpz_lookup(db, lists or [], q)
         if hit is None:
             steps.append(
@@ -952,72 +1127,137 @@ async def simulate_query(
                 )
             )
         elif hit.passthru:
-            steps.append(
-                Step(
-                    stage="rpz",
-                    outcome="passthru",
-                    reason=f"exception {hit.rule.exception} (list {hit.rule.list_name or '?'}) lets the name through"
-                    + (
-                        f"; it overrides {', '.join(hit.rule.overridden)}"
-                        if hit.rule.overridden
-                        else ""
-                    ),
-                )
-            )
+            steps.append(_passthru_step(hit))
         else:
-            r = hit.rule
-            what = "NXDOMAIN" if hit.nxdomain else ", ".join(f"{t} {v}" for t, v in hit.rdatas)
-            steps.append(
-                Step(
-                    stage="rpz",
-                    outcome=r.action,
-                    reason=f"list {r.list_name}, rule {r.rule}: answers {what}",
-                )
+            steps.append(_rule_step(hit, rpz_options))
+
+    async def follow_chain(
+        target: str, answers: list[str], policy: bool, seen: set[str], rule: RpzRule | None
+    ) -> Simulation:
+        """Follow a CNAME chain as named does, ``answers`` ending in the CNAME to
+        ``target``. ``policy``: response policy still applies to later names.
+        ``rule``: the policy rule that already acted, if one did."""
+
+        def end(rcode: str, why: str, partial: bool = False) -> Simulation:
+            steps.append(Step(stage="answer", outcome=rcode, reason=why))
+            return done(
+                view=view_name,
+                disposition="rpz" if rule and rule.action != "passthru" else "authoritative",
+                rcode=rcode,
+                answers=answers,
+                zone=zone.name if zone else None,
+                rpz=rule,
+                partial=partial,
             )
-            if hit.nxdomain:
-                return done(
-                    view=view_name,
-                    disposition="rpz",
-                    rcode="NXDOMAIN",
-                    zone=zone.name if zone else None,
-                    rpz=r,
+
+        for _ in range(_MAX_CNAME_HOPS):
+            nz, recs, _other = await find_zone(target)
+            # As for the first name: one the client may not even look up (no
+            # zone, no cache) is not rewritten.
+            if policy and (nz is not None or cache_ok):
+                later = await _rpz_lookup(db, lists or [], target)
+                if later is not None and later.passthru:
+                    steps.append(_passthru_step(later))
+                    rule, policy = later.rule, False
+                elif later is not None:
+                    steps.append(_rule_step(later, rpz_options))
+                    return await rewrite(target, later, answers, seen)
+            if target in seen:
+                return end("SERVFAIL", f"CNAME loop at {target}")
+            seen.add(target)
+            # A client that may not recurse (and that no policy rewrite sent
+            # here): named stays inside the zone it started in. A freshly started
+            # named answers with the CNAME alone (aa, EDE 20); it only sometimes
+            # adds the target, once it has done response-policy work (#4726).
+            rewritten = rule is not None and rule.action != "passthru"
+            if not rpz_on and not rewritten and (nz is None or zone is None or nz.id != zone.id):
+                ctx.note(
+                    f"The CNAME target {target} is not chased because this client may not "
+                    "recurse. named may also include the target once it has done "
+                    "response-policy work, so the answer can vary."
                 )
-            ans: list[str] = []
-            follow: str | None = None
-            for rtype, val in hit.rdatas:
-                if rtype == "CNAME":
-                    ans.append(f"{q}. {_RPZ_TTL} IN CNAME {val}")
-                    follow = val.rstrip(".").lower()
-                elif rtype == qtype:
-                    ans.append(f"{q}. {_RPZ_TTL} IN {rtype} {val}")
-            if follow is not None:
-                # BIND resolves the rewrite's CNAME target in the same view: a
-                # name a local zone holds is answered from it.
-                chased = await _chase(follow, qtype, find_zone, admits)
-                ans += chased.answers
-                note = chased.reason
-                rcode = chased.rcode
+                return end("NOERROR", f"{rec_why}, so the server returns the CNAME alone", True)
+            if nz is None:
+                why = f"{target} is outside every zone this view serves"
+            elif not admits(nz):
+                return end(
+                    "NOERROR",
+                    f"{nz.name} (holding {target}) does not admit the client by allow-query, "
+                    "so the chain is not followed",
+                )
+            elif nz.zone_type == "forward" or nz.zone_type in _HELD_ELSEWHERE:
+                why = f"{target} falls in {nz.zone_type} zone {nz.name}"
             else:
-                note, rcode = "", "NOERROR"
-            steps.append(
-                Step(
-                    stage="answer",
-                    outcome="rewritten",
-                    reason=(
-                        "the rewrite replaces the real answer" + (f"; {note}" if note else "")
-                        if ans
-                        else f"the rewrite holds no {qtype} data: NODATA"
-                    ),
-                )
+                za = _answer_in_zone(nz.name, nz.ttl, recs, target, qtype, nz.primary_ns)
+                if za.disposition == "delegation" and rpz_on:
+                    why = f"{za.cut} is delegated to its own name servers"
+                elif za.disposition == "delegation":
+                    # The referral goes in the authority section, not the answer.
+                    return end("NOERROR", f"then {za.reason}")
+                else:
+                    answers = answers + za.answers
+                    if za.follow is None:
+                        return end(za.rcode, f"then {za.reason}")
+                    target = za.follow
+                    continue
+            ctx.note(
+                f"The answer for the CNAME target {target} is not computed ({why}); "
+                "the server looks it up and the answer also holds that data."
             )
+            # A secondary's data was transferred to the server: not filtered.
+            if rec_ok and (nz is None or nz.zone_type not in ("secondary", "slave")):
+                upstream(target)
+            return end("NOERROR", why, True)
+        return end("SERVFAIL", f"CNAME chain longer than {_MAX_CNAME_HOPS} hops")
+
+    async def rewrite(name: str, h: _RpzHit, prefix: list[str], seen: set[str]) -> Simulation:
+        """The answer once policy rewrites ``name``, after the CNAMEs in
+        ``prefix``. A policy rewrite is final: its CNAME target is not checked
+        against the policy again."""
+        r = h.rule
+        if h.nxdomain or h.drop:
             return done(
                 view=view_name,
                 disposition="rpz",
-                rcode=rcode,
-                answers=ans,
+                rcode=NO_RESPONSE if h.drop else "NXDOMAIN",
+                answers=[] if h.drop else prefix,
                 zone=zone.name if zone else None,
                 rpz=r,
             )
+        ans = list(prefix)
+        target: str | None = None
+        for rtype, val in h.rdatas:
+            if rtype == "CNAME":
+                ans.append(f"{name}. {rpz_ttl} IN CNAME {val}")
+                target = val.rstrip(".").lower()
+            elif rtype == qtype:
+                ans.append(f"{name}. {rpz_ttl} IN {rtype} {val}")
+        steps.append(
+            Step(
+                stage="answer",
+                outcome="rewritten",
+                reason=(
+                    "the rewrite replaces the real answer"
+                    if len(ans) > len(prefix)
+                    else f"the rewrite holds no {qtype} data: NODATA"
+                ),
+            )
+        )
+        if target is not None and qtype != "CNAME":
+            # BIND resolves the rewrite's CNAME target in the same view: a name a
+            # local zone holds is answered from it.
+            return await follow_chain(target, ans, False, seen | {name}, r)
+        return done(
+            view=view_name,
+            disposition="rpz",
+            rcode="NOERROR",
+            answers=ans,
+            zone=zone.name if zone else None,
+            rpz=r,
+        )
+
+    if hit is not None and not hit.passthru:
+        return await rewrite(q, hit, [], set())
 
     # 5. answer
     rpz_rule = hit.rule if hit is not None else None
@@ -1056,9 +1296,59 @@ async def simulate_query(
             )
         )
         ctx.note("The answer depends on the live internet / upstream; nothing is computed for it.")
+        upstream(q)
         return done(view=view_name, disposition="recursion", rcode="NOERROR", rpz=rpz_rule)
 
+    if zone.zone_type in _HELD_ELSEWHERE:
+        primaries = ", ".join(str(m) for m in zone.masters)
+        steps.append(
+            Step(
+                stage="answer",
+                outcome="unknown",
+                reason=f"{zone.name} is a {zone.zone_type} zone: its data comes from "
+                f"{primaries} and is not held here",
+            )
+        )
+        ctx.note("Use a live query to see what the server holds for this zone.")
+        if zone.zone_type == "stub" and rec_ok:
+            upstream(q)
+        return done(
+            view=view_name, disposition="unknown", rcode=UNKNOWN, zone=zone.name, rpz=rpz_rule
+        )
+
     if zone.zone_type == "forward":
+        # Forwarding is recursion: a client that may not recurse is refused.
+        if not rec_ok:
+            if cache_ok:
+                steps.append(
+                    Step(
+                        stage="answer",
+                        outcome="referral",
+                        reason=f"{zone.name} is a forward zone and {rec_why}: the server may "
+                        "read its cache but does not forward, so it answers with a referral",
+                    )
+                )
+                return done(
+                    view=view_name,
+                    disposition="delegation",
+                    rcode="NOERROR",
+                    zone=zone.name,
+                    rpz=rpz_rule,
+                )
+            steps.append(
+                Step(
+                    stage="answer",
+                    outcome="refused",
+                    reason=f"{zone.name} is a forward zone and {rec_why}: REFUSED",
+                )
+            )
+            return done(
+                view=view_name,
+                disposition="refused",
+                rcode="REFUSED",
+                zone=zone.name,
+                rpz=rpz_rule,
+            )
         fwd = [str(f) for f in (zone.forwarders or [])]
         steps.append(
             Step(
@@ -1067,91 +1357,72 @@ async def simulate_query(
                 reason=f"{zone.name} is a forward zone: queries go to {', '.join(fwd) or 'its forwarders'}",
             )
         )
+        upstream(q)
         return done(
             view=view_name, disposition="forward", rcode="NOERROR", zone=zone.name, rpz=rpz_rule
         )
 
     za = _answer_in_zone(zone.name, zone.ttl, zone_records, q, qtype, zone.primary_ns)
-    answers = za.answers
-    reason = za.reason
-    disposition, rcode = za.disposition, za.rcode
     if za.disposition == "delegation" and rpz_on:
         # With recursion available named follows the referral itself instead of
         # handing it back: the answer is whatever the child servers say.
-        disposition, rcode, answers = "recursion", "NOERROR", []
-        reason = (
-            f"{za.cut} is delegated to its own name servers; recursion is available, so the "
-            "server follows the delegation itself and the answer depends on those servers"
+        steps.append(
+            Step(
+                stage="answer",
+                outcome="NOERROR",
+                reason=f"{za.cut} is delegated to its own name servers; recursion is available, "
+                "so the server follows the delegation itself and the answer depends on those "
+                "servers",
+            )
         )
         ctx.note("The answer depends on the delegated child servers; nothing is computed for it.")
-    elif za.follow is not None and not rpz_on:
-        # A client that may not recurse (view recursion off, or outside
-        # allow-recursion): a freshly started named answers with the CNAME alone
-        # (aa, EDE 20) and does not look into the view's other zones. It only
-        # sometimes adds the target, once it has done response-policy work, so
-        # the simulator models the fresh-server answer and says so (#4726).
-        reason = f"{reason}; {rec_why}, so the server returns the CNAME alone"
-        ctx.note(
-            f"The CNAME target {za.follow} is not chased because this client may not recurse. "
-            "named may also include the target once it has done response-policy work, so the "
-            "answer can vary."
+        upstream(q)
+        return done(
+            view=view_name,
+            disposition="recursion",
+            rcode="NOERROR",
+            zone=zone.name,
+            rpz=rpz_rule,
         )
-    elif za.follow is not None:
-        # A client that may recurse: named follows the CNAME into any zone this
-        # view serves; a target in no zone of the view is resolved by recursion.
-        chased = await _chase(za.follow, qtype, find_zone, admits)
-        answers = answers + chased.answers
-        rcode = chased.rcode
-        reason = f"{reason}; {chased.reason}" if chased.reason else reason
-        if chased.unresolved:
-            ctx.note(
-                f"The CNAME target {za.follow} is outside every zone this view serves; the "
-                "server resolves it by recursion and the answer also holds that data."
-            )
-    steps.append(Step(stage="answer", outcome=rcode, reason=reason))
+    if za.follow is not None:
+        steps.append(Step(stage="answer", outcome="CNAME", reason=za.reason))
+        policy = rpz_applies and hit is None
+        return await follow_chain(za.follow, za.answers, policy, {q}, rpz_rule)
+    steps.append(Step(stage="answer", outcome=za.rcode, reason=za.reason))
     return done(
         view=view_name,
-        disposition=disposition,
-        rcode=rcode,
-        answers=answers,
+        disposition=za.disposition,
+        rcode=za.rcode,
+        answers=za.answers,
         zone=zone.name,
         rpz=rpz_rule,
     )
 
 
-@dataclass
-class _Chased:
-    answers: list[str]
-    rcode: str
-    reason: str
-    unresolved: bool = False
+def _passthru_step(hit: _RpzHit) -> Step:
+    over = f"; it overrides {', '.join(hit.rule.overridden)}" if hit.rule.overridden else ""
+    return Step(
+        stage="rpz",
+        outcome="passthru",
+        reason=f"exception {hit.rule.exception} (list {hit.rule.list_name or '?'}) lets the name "
+        f"through{over}",
+    )
 
 
-async def _chase(name: str, qtype: str, find_zone: Any, admits: Any) -> _Chased:
-    """Follow a CNAME that left its zone into another zone of the same view
-    (BIND chases it authoritatively), up to the hop limit."""
-    answers: list[str] = []
-    for _ in range(_MAX_CNAME_HOPS):
-        zone, recs, _other = await find_zone(name)
-        if zone is None:
-            return _Chased(
-                answers,
-                "NOERROR",
-                f"{name} is outside every zone this view serves",
-                unresolved=True,
-            )
-        if not admits(zone):
-            return _Chased(
-                answers,
-                "NOERROR",
-                f"{zone.name} (holding {name}) does not admit the client by allow-query, "
-                "so the chain is not followed",
-            )
-        if zone.zone_type == "forward":
-            return _Chased(answers, "NOERROR", f"{name} falls in forward zone {zone.name}", True)
-        za = _answer_in_zone(zone.name, zone.ttl, recs, name, qtype, zone.primary_ns)
-        answers += za.answers
-        if za.follow is None:
-            return _Chased(answers, za.rcode, f"then {za.reason}")
-        name = za.follow
-    return _Chased(answers, "SERVFAIL", "CNAME chain longer than 8 hops")
+def _rule_step(hit: _RpzHit, rpz_options: dict[str, Any]) -> Step:
+    r = hit.rule
+    if hit.drop:
+        what = "nothing (the query is dropped)"
+    elif hit.nxdomain:
+        what = "NXDOMAIN"
+    elif hit.rdatas:
+        what = ", ".join(f"{t} {v}" for t, v in hit.rdatas)
+    else:
+        what = "NODATA"
+    if (ede := rpz_options.get("ede")) and ede != "none" and not hit.drop:
+        what += f", with Extended DNS Error '{ede}'"
+    return Step(
+        stage="rpz",
+        outcome=r.action,
+        reason=f"list {r.list_name}, rule {r.rule}: answers {what}",
+    )

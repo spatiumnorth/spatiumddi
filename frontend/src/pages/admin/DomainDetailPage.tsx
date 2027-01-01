@@ -21,6 +21,16 @@ import {
   type DomainWhoisState,
 } from "@/lib/api";
 import { RdapPanel } from "@/components/network/rdap-panel";
+import {
+  NOT_PUBLISHED,
+  ageText,
+  dataSourceLabel,
+  formatRegistryDate,
+  lookupErrorText,
+  manualRefreshText,
+  notPublished,
+  whoisNaText,
+} from "@/lib/domainWhois";
 import { CertsCompactTable } from "@/pages/network/CertificatesPage";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
@@ -42,6 +52,12 @@ function fmt(iso: string | null | undefined): string {
 }
 
 // ── Expiry badge ─────────────────────────────────────────────────────────────
+
+/** A registration fact, or why there is none. */
+function fact(domain: Domain, field: string, value: string | null): string {
+  if (value) return value;
+  return notPublished(domain, field) ? NOT_PUBLISHED : "—";
+}
 
 function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
   const days = daysUntil(expiresAt);
@@ -202,7 +218,7 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
         </div>
         <div>
           <p className="mb-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            Actual (from RDAP)
+            Actual (from {dataSourceLabel(domain) ?? "the registry"})
           </p>
           {actual.length === 0 ? (
             <p className="text-xs text-muted-foreground/70">
@@ -242,7 +258,11 @@ function WhoisTab({ domain }: { domain: Domain }) {
       <RdapPanel
         payload={domain.whois_data as Record<string, unknown> | null}
         kind="domain"
-        emptyMessage="No WHOIS data available — try Refresh WHOIS"
+        emptyMessage={
+          whoisNaText(domain) ??
+          lookupErrorText(domain) ??
+          "No WHOIS data available — try Refresh WHOIS"
+        }
       />
     </div>
   );
@@ -532,6 +552,10 @@ export function DomainDetailPage() {
     );
   }
 
+  const stateText = whoisNaText(domain) ?? lookupErrorText(domain);
+  const source = dataSourceLabel(domain);
+  const manualText = manualRefreshText(domain);
+
   return (
     <div className="h-full overflow-auto p-6">
       <div className="mx-auto max-w-[1200px] space-y-5">
@@ -581,27 +605,39 @@ export function DomainDetailPage() {
         {/* Info card */}
         <div className="rounded-lg border bg-card p-5">
           <h2 className="mb-4 text-sm font-semibold">Registration Details</h2>
+          {manualText && (
+            <p className="mb-4 rounded-md border bg-muted/50 px-3 py-2 text-xs">
+              {manualText}
+            </p>
+          )}
           <dl className="grid gap-x-8 gap-y-3 sm:grid-cols-2">
-            <InfoRow label="Registrar" value={domain.registrar ?? "—"} />
+            <InfoRow
+              label="Registrar"
+              value={fact(domain, "registrar", domain.registrar)}
+            />
             <InfoRow
               label="Registrant Org"
-              value={domain.registrant_org ?? "—"}
+              value={fact(domain, "registrant_org", domain.registrant_org)}
             />
             <InfoRow
               label="Registered"
-              value={
+              value={fact(
+                domain,
+                "registered_at",
                 domain.registered_at
-                  ? new Date(domain.registered_at).toLocaleString()
-                  : "—"
-              }
+                  ? formatRegistryDate(domain.registered_at, domain.data_source)
+                  : null,
+              )}
             />
             <InfoRow
               label="Expires"
-              value={
+              value={fact(
+                domain,
+                "expires_at",
                 domain.expires_at
-                  ? new Date(domain.expires_at).toLocaleString()
-                  : "—"
-              }
+                  ? formatRegistryDate(domain.expires_at, domain.data_source)
+                  : null,
+              )}
             />
             <InfoRow
               label="DNSSEC"
@@ -612,7 +648,15 @@ export function DomainDetailPage() {
                     Signed
                   </span>
                 ) : (
-                  <span className="text-muted-foreground">Unsigned</span>
+                  <span className="text-muted-foreground">
+                    {/* Before any registry has answered, "Unsigned" would
+                        be a claim nobody has checked (#6190). */}
+                    {notPublished(domain, "dnssec_signed")
+                      ? NOT_PUBLISHED
+                      : domain.data_source
+                        ? "Unsigned"
+                        : "—"}
+                  </span>
                 )
               }
             />
@@ -621,24 +665,28 @@ export function DomainDetailPage() {
               value={
                 <span className="inline-flex flex-wrap items-center gap-2">
                   <WhoisStateBadge state={domain.whois_state} />
-                  {/* #986 — "n/a" is not a failed lookup, it is a name with
-                      no registry to look up. Say so, or it reads as an
-                      error the operator is expected to fix — and say WHICH
-                      reason: "not under a delegated TLD" is true of .lan and
-                      flatly false of example.com (under .com) and of a
-                      reverse zone (under .arpa). Both of those are skipped
-                      because nothing registers them, not because their TLD
-                      is undelegated. */}
-                  {domain.whois_state === "n/a" && (
+                  {/* #986 / #6190 — say why there is nothing, or "n/a" and
+                      "unreachable" read as something the operator broke. */}
+                  {stateText && (
                     <span className="text-[11px] text-muted-foreground">
-                      {domain.name_scope === "reserved"
-                        ? "Reserved special-use name — those are not registered with anyone, so RDAP is skipped."
-                        : domain.name_scope === "reverse"
-                          ? "Reverse-lookup name — delegated with an address block rather than registered as a domain, so RDAP is skipped."
-                          : "Not under a delegated top-level domain — there is no registry to query, so RDAP is skipped."}
+                      {stateText}
                     </span>
                   )}
                 </span>
+              }
+            />
+            <InfoRow
+              label="Data Source"
+              value={
+                source
+                  ? domain.data_fetched_at
+                    ? `${source}, fetched ${fmt(domain.data_fetched_at)}${
+                        domain.manual_refresh_only
+                          ? ` (${ageText(domain.data_fetched_at)})`
+                          : ""
+                      }`
+                    : source
+                  : "—"
               }
             />
             <InfoRow
@@ -652,9 +700,13 @@ export function DomainDetailPage() {
             <InfoRow
               label="Next Check"
               value={
-                domain.next_check_at
-                  ? new Date(domain.next_check_at).toLocaleString()
-                  : "—"
+                domain.manual_refresh_only
+                  ? "Only when you press Refresh WHOIS"
+                  : domain.next_check_at &&
+                      // The sweep revisits a .co row but never looks it up.
+                      domain.whois_na_reason !== "whois_terms_forbid"
+                    ? new Date(domain.next_check_at).toLocaleString()
+                    : "—"
               }
             />
           </dl>

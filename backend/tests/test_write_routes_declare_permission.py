@@ -88,6 +88,8 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "POST /api/v1/dhcp/agents/ra-observations": _AGENT_JWT,
     "POST /api/v1/looking-glass/agents/heartbeat": _AGENT_JWT,
     "POST /api/v1/looking-glass/agents/routes": _AGENT_JWT,
+    "POST /api/v1/looking-glass/agents/bmp/status": _AGENT_JWT,
+    "POST /api/v1/looking-glass/agents/bmp/routes": _AGENT_JWT,
     "POST /api/v1/appliance/supervisor/register": "unauthenticated; the pairing code is the credential",
     "POST /api/v1/appliance/supervisor/poll": _SUP_SESSION,
     "POST /api/v1/appliance/supervisor/heartbeat": "supervisor endpoint; session token or mTLS cert checked in _supervisor_heartbeat",

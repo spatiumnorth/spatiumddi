@@ -5,6 +5,7 @@ import { Link, Navigate } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
+import { FleetAgentVersionSummary } from "@/components/AgentVersionSummary";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -93,6 +94,7 @@ import { UpgradeDirectionNotice } from "./UpgradeDirectionNotice";
 import { UpgradeImagesTable } from "./UpgradeImagesTable";
 // #404 — these three moved out of the top-level tab bar into this sidebar.
 import { WebUiCertificateCard } from "./WebUiCertificateCard";
+import { TrustedProxyCard } from "@/components/TrustedProxyCard";
 import { ClusterUpgradeTab } from "./ClusterUpgradeTab";
 import { ReleasesTab } from "./ReleasesTab";
 import { FormError } from "@/components/ui/form-error";
@@ -568,7 +570,7 @@ function PromotionProgressModal({
   );
 }
 
-function ClusterMembershipModal({
+export function ClusterMembershipModal({
   rows,
   onClose,
 }: {
@@ -786,6 +788,14 @@ function ClusterMembershipModal({
                   " — even; select one more (or fewer) to make it odd"}
               </p>
             )}
+            {/* #5582 — the one interruption a demote brings. */}
+            {demoteSel.size > 0 && (
+              <p className="text-xs text-muted-foreground">
+                Sign-in and the API can stop for up to about 20 seconds: if the
+                database’s primary runs on a node you demote, it moves to one
+                that stays.
+              </p>
+            )}
             {demote.error && (
               <p role="alert" className="text-xs text-rose-500">
                 {formatApiError(demote.error)}
@@ -899,6 +909,7 @@ export function FleetTab({
     | "cluster-upgrade"
     | "upgrade-images"
     | "web-ui-certificate"
+    | "reverse-proxy"
     | "apt"
     | "lldp"
     | "ntp"
@@ -1170,6 +1181,7 @@ export function FleetTab({
       | "cluster-upgrade"
       | "upgrade-images"
       | "web-ui-certificate"
+      | "reverse-proxy"
       | "apt"
       | "lldp"
       | "ntp"
@@ -1224,6 +1236,11 @@ export function FleetTab({
                 label: "Web UI Certificate",
                 summary:
                   "The served certificate; the store is on Certificates.",
+              },
+              {
+                key: "reverse-proxy" as const,
+                label: "Reverse proxy",
+                summary: "Trust a proxy in front of the web UI.",
               },
             ]
           : []),
@@ -1385,6 +1402,18 @@ export function FleetTab({
               <Navigate to="/admin/certificates" replace />
             ))}
 
+          {view === "reverse-proxy" && (
+            <div>
+              <h2 className="mb-1 text-base font-semibold">Reverse proxy</h2>
+              <p className="mb-4 text-xs text-muted-foreground">
+                Name the reverse proxy in front of the web UI, so the audit log,
+                forwarded events and per-address limits see the real client.
+                Applied to every control-plane node.
+              </p>
+              <TrustedProxyCard />
+            </div>
+          )}
+
           {view === "lldp" && (
             <div>
               <h2 className="mb-1 text-base font-semibold">LLDP (lldpd)</h2>
@@ -1499,6 +1528,7 @@ export function FleetTab({
 
           {view === "appliances" && (
             <>
+              <FleetAgentVersionSummary className="mb-4 rounded-md border bg-card px-3 py-2" />
               <div className="mb-4 flex items-start justify-between gap-4">
                 <div className="min-w-0 flex-1">
                   <h2 className="text-base font-semibold">Appliances</h2>
@@ -6920,10 +6950,13 @@ function PortConflictBanner({
 
 /**
  * The supervisor refused to apply a firewall drop-in that would have closed
- * etcd's raft peer port on this node while k3s still labels it an etcd member.
+ * etcd (2380), the API server (6443) or the kubelet (10250) to a live peer on
+ * this node while k3s still labels it an etcd member (6443 / 10250 since #5481).
  *
- * This is a row-vs-reality divergence: the control plane believes the node is
+ * Usually a row-vs-reality divergence: the control plane believes the node is
  * not a cluster member and keeps re-rendering a peer-less body from that belief.
+ * Since #5481 it can also be an operator rule change (a disabled built-in
+ * control-plane rule, a narrow firewall_extra line).
  * The supervisor blocks it (a stale peer rule only over-permits to real cluster
  * members; applying the body would drop a voting member out of raft), but the
  * divergence itself only an operator can fix — hence a persistent banner rather
@@ -6942,14 +6975,18 @@ function FirewallRefusalBanner({ row }: { row: ApplianceRow }) {
         <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-700 dark:text-amber-300" />
         <div>
           <p className="font-medium text-amber-700 dark:text-amber-300">
-            Firewall blocked — it would have partitioned this node from etcd
+            Firewall blocked — it would have cut this node off from its cluster
           </p>
           <p className="mt-1 text-muted-foreground">
-            The supervisor rejected {source} because it did not open etcd&apos;s
-            peer port, while k3s still reports this node as an etcd member. The
-            node is running its last-good ruleset. This means this
+            The supervisor rejected {source} because it did not open etcd
+            (2380), the API server (6443) and the kubelet (10250) to every live
+            control-plane peer, while k3s still reports this node as an etcd
+            member. The node is running its last-good ruleset. Either a fleet or
+            appliance firewall change (a disabled built-in control-plane rule, a
+            narrow firewall_extra line) closed one of those ports, or this
             appliance&apos;s stored cluster role disagrees with the live cluster
-            — re-check its role assignment, or clear a stuck cluster transition.
+            — re-check the firewall rules and its role assignment, or clear a
+            stuck cluster transition.
           </p>
           {state.reason ? (
             <p className="mt-2 font-mono text-[11px] text-muted-foreground">

@@ -369,7 +369,9 @@ follow-up tracked on [#272](https://github.com/spatiumnorth/spatiumddi/issues/27
 
 **Demote / teardown:** demoting members in the Fleet UI reverses the
 scale (the etcd seed can't be demoted; demoting to an even count is
-refused). A control-plane node can't be **revoked** while it's a live
+refused). If the database's primary runs on a node you demote, it moves to
+one that stays, and sign-in and the API stop for up to about 20 seconds
+meanwhile. A control-plane node can't be **revoked** while it's a live
 cluster member — demote it first.
 
 **When to use Topology 4 / 6 instead:** you already run a managed Postgres

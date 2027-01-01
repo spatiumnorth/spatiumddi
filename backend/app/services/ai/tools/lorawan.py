@@ -16,24 +16,26 @@ from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
 from app.models.ipam import IPAddress
 from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.services.ai.tools.base import register_tool
-from app.services.lorawan.registry import netid_prefix_range
+from app.services.lorawan.registry import eui_search_needle, netid_prefix_range
 
 _MODULE = "network.lorawan"
 
 
 class FindLoRaWANGatewaysArgs(BaseModel):
-    gateway_eui: str | None = Field(default=None, description="Exact EUI-64 (16 hex chars).")
+    gateway_eui: str | None = Field(
+        default=None, description="Exact EUI-64; ``:`` or ``-`` separators allowed."
+    )
     subnet_id: UUID | None = Field(default=None, description="Restrict to one subnet.")
     channel_plan: str | None = Field(default=None, description="e.g. EU868, US915.")
     q: str | None = Field(
-        default=None, description="Case-insensitive substring on name, vendor or model."
+        default=None, description="Case-insensitive substring on name, vendor, model or EUI."
     )
     limit: int = Field(default=100, ge=1, le=500)
 
@@ -59,20 +61,24 @@ async def find_lorawan_gateways(
         IPAddress, IPAddress.id == LoRaWANGateway.ip_address_id
     )
     if args.gateway_eui is not None:
-        stmt = stmt.where(LoRaWANGateway.gateway_eui == args.gateway_eui.lower())
+        # A malformed EUI matches nothing, so compare what was typed.
+        eui = eui_search_needle(args.gateway_eui) or args.gateway_eui
+        stmt = stmt.where(LoRaWANGateway.gateway_eui == eui)
     if args.subnet_id is not None:
         stmt = stmt.where(LoRaWANGateway.subnet_id == args.subnet_id)
     if args.channel_plan is not None:
         stmt = stmt.where(LoRaWANGateway.channel_plan == args.channel_plan)
     if args.q:
         needle = f"%{args.q}%"
-        stmt = stmt.where(
-            or_(
-                LoRaWANGateway.name.ilike(needle),
-                LoRaWANGateway.vendor.ilike(needle),
-                LoRaWANGateway.model_name.ilike(needle),
-            )
-        )
+        clauses: list[ColumnElement[bool]] = [
+            LoRaWANGateway.name.ilike(needle),
+            LoRaWANGateway.vendor.ilike(needle),
+            LoRaWANGateway.model_name.ilike(needle),
+            LoRaWANGateway.gateway_eui.ilike(needle),
+        ]
+        if fragment := eui_search_needle(args.q):
+            clauses.append(LoRaWANGateway.gateway_eui.contains(fragment))
+        stmt = stmt.where(or_(*clauses))
     stmt = stmt.order_by(LoRaWANGateway.name.asc()).limit(args.limit)
 
     return [

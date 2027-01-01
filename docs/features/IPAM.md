@@ -916,6 +916,20 @@ Import behavior:
 - **Export**: Export zone as RFC 1035 zone file or JSON
 - Bulk import of multiple zones via ZIP of zone files
 
+### Decommission host (#4493)
+
+Deleting an address already removes its own DNS records and DHCP reservation, but a host usually has more: a second or IPv6 address, CNAME / SRV / MX records that point at its name, a reservation or MAC block keyed on its MAC. **Decommission host…** (the address row's context menu) lists all of it and removes what stays ticked.
+
+- **Preview** — `GET /api/v1/ipam/host-footprint?address_id=` (or `ip=`, `mac=`, `hostname=`). Read-only. The anchor's addresses are expanded one hop to every other live address sharing a MAC or FQDN; the footprint is those addresses, the DNS records they own, A / AAAA / PTR / CNAME / SRV / MX records that name them, DHCP reservations linked to them or keyed on their MAC / IP, and MAC blocks on the MAC. Only rows the caller can read are shown. Only the selected host's own rows start ticked: an address found through a shared MAC or name, the records and reservations that belong to it, and CNAME / SRV / MX records pointing at the host start unticked with a warning (they may belong to another host or another service). Placeholder and virtual MACs (all-zero, broadcast, VRRP, HSRP, GLBP) never expand the footprint and cannot be an anchor. The Copilot proposal carries only the ticked-by-default rows. Like `DELETE /addresses/{id}`, the commit route is gated on a type-level `delete` grant on subnets, so a grant scoped to one subnet or address set does not reach it. Rows removed together with an address (its own records and reservation) are shown under it and are not separate actions. Rows owned by an integration, a DNS pool or ACME, and dynamic-lease mirrors, are listed but locked.
+- **Commit** — `POST /api/v1/ipam/host-footprint/decommission` with the anchor and the rows to remove, each with the `version` the preview returned. Every row goes through its existing delete route handler (address delete, DNS record delete, reservation delete, MAC block delete), so DDNS / agent ops, the reservation push on every DHCP driver, `collect_wake`, and per-route audit rows all behave as for a single delete.
+- **What comes back.** An address becomes an orphan. Its own A / AAAA and PTR records are deleted, not trashed, and **Restore** on the address re-creates them; its aliases wait in the Trash and come back with that Restore. A DNS record removed on its own (a CNAME pointing at the host, a hand-made record) goes to the Trash. Reservations and MAC blocks are removed outright, as their own delete routes do; an address Restore does not bring them back.
+- **A changed footprint.** The dialog reads the preview again when the browser tab regains focus or the network reconnects. Ticks are never changed by that: rows that are new, changed or gone are named, new rows are not ticked, and **Decommission** stays disabled until the operator confirms they have checked the list.
+- **Refuse first, then per row.** Before anything runs, the request is refused whole if a ticked row changed or left the footprint since the preview (409), if the caller lacks delete on any ticked row (403), or if a ticked row is locked (422). After that each row is applied on its own: the existing handlers commit individually, so there is no single transaction. A row that fails is rolled back alone and reported; the response lists every row's outcome.
+- **Audit.** Every audit row of the request carries the request's `request_id`, returned as `correlation_id`; a `decommission_host` summary row lists the outcomes.
+- **Approvals.** The single-row delete routes used here are not approval-gated (#62). Deleting several addresses at once is (`bulk_delete:ip_address`, #717): a decommission naming two or more addresses that such a policy covers is refused whole (409) for a caller the policy binds. It files no change request itself; delete those addresses with bulk delete, then decommission the rest of the host. It never deletes a subnet.
+- **Not in the first version.** It does not run unattended on a `decom_date`, and network device rows are not part of the footprint.
+- **Copilot** — `find_host_footprint` (read, default-on) and `propose_decommission_host` (write, default-**disabled**: broad blast radius). The proposal pins each row's version; Apply refuses if any moved meanwhile.
+
 ### Populate IPAM from existing DNS records (#2251)
 
 For an estate that already lives in DNS (zones pulled in from a Windows DNS
@@ -2135,6 +2149,37 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   gains a "MAC History" button that opens a modal listing the
   rows.
 
+- **Address timeline (#4733)** — `GET /ipam/addresses/{id}/timeline`
+  merges, newest first, the address's own audit rows (`ipam`), the
+  audit rows of the DNS records published for it, including trashed
+  ones (`dns`), its DHCP leases active and historic (`dhcp`), and its
+  discovery sightings: `ip_mac_history` first / last seen plus the
+  address's `last_seen_at` (`discovery`). It reads existing tables and
+  stores nothing. Each source is returned only to a caller who may read
+  it elsewhere (`dhcp` needs `read:dhcp_server`, `dns` needs
+  `read:dns_record` or a read on the record's zone, the before / after
+  values of an `ipam` change need `read:audit_log`); the response's
+  `sources_available` says which. Filters: `source` (repeatable),
+  `since`, `until`; paged with the keyset `cursor` / `next_cursor`
+  (`limit` 1-200). `/timeline/export?format=csv|json` downloads up to
+  1000 events. The Edit IP Address dialog has a "Timeline" button, and
+  the Copilot tool `find_ip_timeline` is the same read. Not included:
+  audit rows of other resources that merely mention the address.
+  - **Derived DNS events.** Publishing from IPAM writes no `dns_record`
+    audit row (the audit row is the address's), so for each linked record
+    the timeline adds, from the record itself, `record_published` at its
+    creation and, where no audit row reports it, `record_changed` at its
+    last write or `record_trashed`. A record keeps only its current name
+    and value: a publication changed since reads "published (now ...)",
+    earlier changes are not listed, and a record that was purged, or
+    removed and published again as a new one, is gone with its events.
+  - **Lease ends.** A lease reported released, expired or declined shows
+    a `lease_ended` event at the earlier of its end time and the last
+    report, until lease history holds it. A new grant to the same client
+    on the same server reuses the row, so that earlier end is not kept.
+    An expiry the agent reports leaves no history, and both its events go
+    when the expiry sweep removes the row.
+
 ### ✅ 15.15 Subnet operations — find-free / split / merge
 
 Three endpoints. Find free is a read that mutates nothing; split and
@@ -2582,10 +2627,58 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
+- **Registries IANA lists no RDAP server for** (#6190) — the registry's own RDAP server (`.io`, `.de`) or port-43 WHOIS: see below
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
 - **Explicit `dns_zone.domain_id` linkage** with sub-zone suffix-match fallback — `test.example.com` shows up under `example.com`'s linked-zones tab; `example.com.au` correctly does NOT
+
+#### Registries IANA lists no RDAP server for (#6190)
+
+IANA's bootstrap lists no RDAP server for about 230 delegated TLDs. Two of those registries run one anyway, and SpatiumDDI asks it over HTTPS:
+
+| TLD | Server |
+|---|---|
+| `.io` | `rdap.identitydigital.services` |
+| `.de` | `rdap.denic.de` |
+
+If IANA lists either TLD later, IANA's server is used instead. When the registry's server cannot be reached, is too slow, refuses the query or sends an answer that is not a whole record, the same refresh asks over WHOIS. A definite "no such domain" from it is final. `HTTP_PROXY` is not used for these two servers, and redirects are not followed. `.us` also has an RDAP server, but its terms forbid copying or otherwise using the answers, so `.us` is asked over WHOIS only.
+
+For every other such TLD the refresh asks `whois.iana.org` (about the TLD alone) for the registry's WHOIS server, and then that server, over TCP 43. WHOIS, including the `.io` / `.de` fallback, needs outbound TCP 43 from the api and worker containers. All of it follows the `network.domains` switch, like the RDAP refresh.
+
+WHOIS answers are free text, so SpatiumDDI reads them per registry. What is read, over either protocol:
+
+| TLD | Registrar | Registrant org | Registered | Expires | DNSSEC |
+|---|---|---|---|---|---|
+| `.edu` | not published | yes | yes | yes | not published |
+| `.io`, `.me` | yes | yes, unless redacted | yes | yes | yes |
+| `.us` | yes | yes | yes | yes | yes |
+| `.de` | not published | not published | not published | not published | yes |
+
+Name servers and the last change date are read for all of them.
+
+`.co` is not read: its registry does not allow storing WHOIS data. A `.co` domain reads `n/a` (`whois_na_reason` = `whois_terms_forbid`) and nothing is sent.
+
+##### `.edu`: only when you ask
+
+The `.edu` registry does not allow automated lookups, so a `.edu` domain is looked up only when a person presses *Refresh WHOIS* on it (or calls `POST /api/v1/domains/{id}/refresh-whois`). The hourly sweep, adding the domain and the Copilot's `lookup_whois_domain` tool (also over MCP) send nothing. *Bulk refresh WHOIS* skips `.edu` domains and says how many (`refresh-whois?bulk=true` does the same for a script): a batch is not a question about one name.
+
+Such a row has `manual_refresh_only` true and no `next_check_at`. The page shows when the data was last read and how long ago. Nothing reports the missing daily check as a fault; the state still moves to `expiring` or `expired` as the stored date draws near, and a `domain_expiring` or drift alert says on which day the facts were read. After a renewal, press *Refresh WHOIS* to clear the alert. Renaming a domain to a `.edu` name drops what was recorded for the old name, since no sweep would replace it. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. `.edu` publishes days without a time, and the page shows the day as the registry prints it, in any browser time zone. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
+
+The page and the API say where the facts came from (`data_source`: `rdap` or `whois`, with `lookup_server` naming the server for the registries in this section) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
+
+| `lookup_error` | Meaning |
+|---|---|
+| `connect_timeout`, `connect_refused`, `connect_failed` | TCP 43 could not be opened, usually an outbound firewall |
+| `timeout`, `empty`, `too_large` | the server was too slow (10 s), closed without answering, or sent more than 64 KiB |
+| `unreadable` | the answer was not a whole record in the expected layout |
+| `not_found` | the registry has no registration for the name (over WHOIS, or a "no such domain" from its own RDAP server) |
+| `rate_limited` | refused for rate reasons; that server is left alone for 1 h, doubling up to 24 h |
+| `blocked_address` | the server name did not resolve to a public address |
+| `invalid_name` | the stored name is not a valid domain name and was not sent |
+| `deferred` | other lookups were waiting for that server; the next sweep runs it |
+
+Registries forbid bulk querying. A row of a TLD in this section is asked at most daily by the sweep (`.edu` never, see above) whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
 
 ### Customer / Site / Provider
 

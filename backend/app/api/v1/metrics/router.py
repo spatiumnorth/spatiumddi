@@ -27,6 +27,8 @@ from sqlalchemy import func, select
 from app.api.deps import DB, CurrentUser
 from app.core.permissions import require_resource_permission
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.services.ai.tools.scope import token_zone_ids
+from app.services.dns.zone_statistics import zone_statistics_series
 from app.services.feature_modules import require_module
 
 router = APIRouter()
@@ -87,6 +89,32 @@ class DNSTimeseries(BaseModel):
     window: str
     bucket_seconds: int
     points: list[DNSTimePoint]
+
+
+class DNSZonePoint(BaseModel):
+    t: datetime
+    covered_seconds: int
+    queries: int
+
+
+class DNSZoneStats(BaseModel):
+    zone_id: uuid.UUID
+    name: str
+    #: The view the zone is pinned to; null when it is served in every view.
+    view: str | None
+    queries: int
+    noerror: int
+    nxdomain: int
+    servfail: int
+    points: list[DNSZonePoint]
+
+
+class DNSZoneStatsSeries(BaseModel):
+    window: str
+    bucket_seconds: int
+    #: Zones with samples in the window; ``zones`` holds the busiest of them.
+    zone_total: int
+    zones: list[DNSZoneStats]
 
 
 class DHCPTimePoint(BaseModel):
@@ -205,6 +233,36 @@ async def dns_timeseries(
         for row in rows
     ]
     return DNSTimeseries(window=window, bucket_seconds=bucket_s, points=points)
+
+
+@router.get(
+    "/dns/zones",
+    response_model=DNSZoneStatsSeries,
+    dependencies=[
+        Depends(require_module("core.dns")),
+        Depends(require_resource_permission("dns_group")),
+    ],
+)
+async def dns_zone_statistics(
+    db: DB,
+    current_user: CurrentUser,
+    server_id: uuid.UUID | None = Query(None),
+    window: str = Query("24h"),
+    limit: int = Query(20, ge=1, le=100),
+) -> DNSZoneStatsSeries:
+    """Per-zone query counts of the zones with statistics on (#5974)."""
+    _validate_window(window)
+    bucket_s = _bucket_seconds_for(window)
+    data = await zone_statistics_series(
+        db,
+        since=_window_start(window),
+        bucket_seconds=bucket_s,
+        server_id=server_id,
+        # A zone-bound API token sees only its zone(s), as on the DNS routes.
+        zone_ids=token_zone_ids(current_user),
+        limit=limit,
+    )
+    return DNSZoneStatsSeries(window=window, bucket_seconds=bucket_s, **data)
 
 
 @router.get(

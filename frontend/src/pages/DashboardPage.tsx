@@ -120,6 +120,7 @@ import { includeInUtilization } from "@/lib/utilization";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { AgentVersionSummary } from "@/components/AgentVersionSummary";
 import { usePermissions } from "@/hooks/usePermissions";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { isRefused, pollUnlessRefused } from "@/lib/refusal";
@@ -2402,7 +2403,16 @@ export function DashboardPage() {
             title="Platform health"
             resetKeys={[platformHealth]}
           >
-            <PlatformHealthCard health={platformHealth!} />
+            <PlatformHealthCard
+              health={platformHealth!}
+              footer={
+                <AgentVersionSummary
+                  dnsServers={dnsOn ? allDnsServers : []}
+                  dhcpServers={dhcpServers}
+                  className="border-t px-4 py-2"
+                />
+              }
+            />
           </WidgetErrorBoundary>
         )}
 
@@ -3691,7 +3701,13 @@ function prettyComponentName(name: string): string {
   return map[name] ?? name;
 }
 
-function PlatformHealthCard({ health }: { health: PlatformHealthResponse }) {
+function PlatformHealthCard({
+  health,
+  footer,
+}: {
+  health: PlatformHealthResponse;
+  footer?: React.ReactNode;
+}) {
   const headlineTone = health.status === "ok" ? "bg-emerald-500" : "bg-red-500";
   return (
     <div className="rounded-lg border bg-card">
@@ -3734,6 +3750,7 @@ function PlatformHealthCard({ health }: { health: PlatformHealthResponse }) {
           </div>
         ))}
       </div>
+      {footer}
     </div>
   );
 }

@@ -54,6 +54,7 @@ from app.services.agents.memory_status import (
     memory_history,
 )
 from app.services.agents.spool_status import SpoolStatus
+from app.services.agents.version_skew import VersionSkew, dhcp_server_skew
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
 from app.services.dhcp import discover_rates
@@ -237,6 +238,10 @@ class ServerResponse(BaseModel):
     agent_last_seen: datetime | None
     last_seen_ip: str | None
     agent_version: str | None
+    # #5941 — derived, never stored: ``agent_version`` against the control
+    # plane's release. ``unknown`` for a dev / nightly / unreported version,
+    # ``not_applicable`` for a driver that has no agent.
+    version_skew: VersionSkew
     config_etag: str | None
     config_pushed_at: datetime | None
     has_credentials: bool
@@ -364,6 +369,7 @@ class ServerResponse(BaseModel):
             agent_last_seen=s.agent_last_seen,
             last_seen_ip=s.last_seen_ip,
             agent_version=s.agent_version,
+            version_skew=dhcp_server_skew(s.driver, s.agent_version),
             config_etag=s.config_etag,
             config_pushed_at=s.config_pushed_at,
             has_credentials=bool(s.credentials_encrypted),
@@ -622,9 +628,22 @@ async def _assert_driver_mix_allowed(
 
 
 @router.get("", response_model=list[ServerResponse])
-async def list_servers(db: DB, _: CurrentUser) -> list[ServerResponse]:
+async def list_servers(
+    db: DB,
+    _: CurrentUser,
+    version_skew: list[VersionSkew] | None = Query(
+        None,
+        description=(
+            "Keep only servers with one of these verdicts (repeatable). "
+            "``behind`` + ``ahead`` is every agent on another release."
+        ),
+    ),
+) -> list[ServerResponse]:
     res = await db.execute(select(DHCPServer).order_by(DHCPServer.name))
-    return [ServerResponse.from_model(s) for s in res.scalars().all()]
+    rows = [ServerResponse.from_model(s) for s in res.scalars().all()]
+    if version_skew:
+        rows = [r for r in rows if r.version_skew in version_skew]
+    return rows
 
 
 @router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)

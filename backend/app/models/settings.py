@@ -1065,6 +1065,15 @@ class PlatformSettings(Base):
         JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
     )
 
+    # #6129 — the reverse proxy the appliance's frontend nginx trusts
+    # (FRONTEND_TRUSTED_PROXY_CIDRS): canonical CIDRs, empty = trust none. The
+    # supervisor writes it into the spatium-control HelmChartConfig as
+    # ``frontend.trustedProxyCidrs``. Appliance only; Compose and Kubernetes
+    # installs set it in .env / chart values and ignore this column.
+    trusted_proxy_cidrs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+
     # ── Aggregation candidate snooze (issue #114) ───────────────────
     # Operator-driven hide-list for the IPAM aggregation badge popover.
     # Keys are stable per-candidate hashes derived from the parent

@@ -939,6 +939,9 @@ MULTI_ROW_DELETE_SUFFIXES: tuple[str, ...] = (
     # ``POST /ipam/subnets/{id}/orphans/purge`` permanently deletes the given
     # orphaned addresses, as ``DELETE /ipam/addresses/{id}?permanent=true``.
     "/orphans/purge",
+    # ``POST /ipam/host-footprint/decommission`` removes a host's addresses,
+    # records and reservations in one call (#4493).
+    "/host-footprint/decommission",
 )
 
 

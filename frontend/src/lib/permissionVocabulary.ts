@@ -55,6 +55,7 @@ export const GRANT_RESOURCE_TYPES = [
   "routing_policy",
   "application_category",
   "conformity",
+  "handbook",
   "change_request",
   "appliance",
   "certificate_store",

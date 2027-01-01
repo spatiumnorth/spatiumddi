@@ -84,6 +84,7 @@ SECTIONS: tuple[Section, ...] = (
             "group_role",
             "user_session",
             "api_token",
+            "agent_psk_overlap",
             "auth_provider",
             "auth_group_mapping",
         ),
@@ -431,7 +432,7 @@ SECTIONS: tuple[Section, ...] = (
             "retention via prune sweep). Excluded from default "
             "backup; tick to include for a diagnostic snapshot."
         ),
-        tables=("dns_query_log_entry", "dhcp_log_entry"),
+        tables=("dns_query_log_entry", "dns_query_log_counter", "dhcp_log_entry"),
         volatile=True,
     ),
     Section(
@@ -447,7 +448,7 @@ SECTIONS: tuple[Section, ...] = (
             "restore would start paging about hosts an operator already "
             "reviewed and cleared."
         ),
-        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit"),
+        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit", "dns_zone_transfer_event"),
     ),
     Section(
         key="metrics",
@@ -458,7 +459,12 @@ SECTIONS: tuple[Section, ...] = (
             "backup; restoring this only matters when you need "
             "historical chart data after a disaster recovery."
         ),
-        tables=("dns_metric_sample", "dhcp_metric_sample", "dhcp_discover_rate"),
+        tables=(
+            "dns_metric_sample",
+            "dns_zone_metric_sample",
+            "dhcp_metric_sample",
+            "dhcp_discover_rate",
+        ),
         volatile=True,
     ),
     Section(

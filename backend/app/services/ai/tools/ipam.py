@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -39,7 +40,8 @@ from app.models.network import NetworkDevice
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.vrf import VRF
-from app.services.ai.operations_writes import PopulateIpamFromDnsArgs
+from app.services.ai import operations
+from app.services.ai.operations_writes import DecommissionHostArgs, PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
 from app.services.icons import refresh_overrides, resolve_ip_icon
@@ -819,6 +821,112 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
     return {"matches": out}
 
 
+# ── find_ip_timeline ──────────────────────────────────────────────────
+
+
+class FindIPTimelineArgs(BaseModel):
+    address: str | None = Field(
+        default=None,
+        description="IPv4 or IPv6 address. Pass ``address_id`` instead when the address exists in several IP spaces.",
+    )
+    address_id: str | None = Field(
+        default=None, description="UUID of the IP address row (from ``find_ip``)."
+    )
+    sources: list[str] | None = Field(
+        default=None,
+        description="Restrict to any of: ipam, dns, dhcp, discovery. Default: every source you may read.",
+    )
+    since: str | None = Field(default=None, description="ISO-8601 timestamp: oldest event.")
+    until: str | None = Field(default=None, description="ISO-8601 timestamp: newest event.")
+    limit: int = Field(default=50, description="Events to return, 1-200.")
+    cursor: str | None = Field(default=None, description="``next_cursor`` of the previous call.")
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+@register_tool(
+    name="find_ip_timeline",
+    honours_token_binding=True,
+    permission=("read", "ip_address"),
+    description=(
+        "What happened to one IP address, newest first: IPAM edits and status "
+        "changes, DNS records published for it and their changes, DHCP leases "
+        "granted / released / expired with the MAC and host name, and discovery "
+        "sightings (MAC first seen / changed, last seen). Use it for 'who "
+        "had this IP at <time>' and 'what changed on this address'. Each "
+        "source is returned only if the caller may read it; "
+        "``sources_available`` says which."
+    ),
+    args_model=FindIPTimelineArgs,
+    category="ipam",
+)
+async def find_ip_timeline(
+    db: AsyncSession, user: User, args: FindIPTimelineArgs
+) -> dict[str, Any]:
+    from app.services.ipam import timeline  # noqa: PLC0415
+
+    if args.address_id:
+        try:
+            wanted_id = uuid.UUID(args.address_id)
+        except ValueError:
+            return {"error": f"invalid address_id: {args.address_id!r}"}
+        stmt = select(IPAddress).where(IPAddress.id == wanted_id, live_subnet_clause())
+    elif args.address:
+        try:
+            ipaddress.ip_address(args.address.split("/", 1)[0])
+        except ValueError:
+            return {"error": f"invalid IP address: {args.address!r}"}
+        stmt = select(IPAddress).where(
+            func.host(IPAddress.address) == func.host(cast(literal(args.address), INET)),
+            live_subnet_clause(),
+        )
+    else:
+        return {"error": "pass address or address_id"}
+    rows = [
+        ip
+        for ip in (await db.execute(stmt)).scalars().all()
+        if token_allows_subnet(user, ip.subnet_id)
+    ]
+    if not rows:
+        return {"error": "no such IP address"}
+    if len(rows) > 1:
+        return {
+            "error": "the address exists in several IP spaces; pass address_id",
+            "matches": [{"id": str(ip.id), "subnet_id": str(ip.subnet_id)} for ip in rows],
+        }
+    ip = rows[0]
+    unknown = sorted(set(args.sources or []) - set(timeline.SOURCES))
+    if unknown:
+        return {"error": f"unknown sources {unknown}; expected any of {list(timeline.SOURCES)}"}
+    try:
+        since, until = _parse_ts(args.since), _parse_ts(args.until)
+        access = await timeline.allowed_sources(db, user, ip)
+        events, nxt = await timeline.build_timeline(
+            db,
+            ip,
+            access,
+            sources=set(args.sources) if args.sources else None,
+            since=since,
+            until=until,
+            cursor=args.cursor,
+            limit=max(1, min(args.limit, timeline.MAX_LIMIT)),
+        )
+    except ValueError as exc:
+        return {"error": f"bad timestamp or cursor: {exc}"}
+    return {
+        "address": str(ip.address),
+        "address_id": str(ip.id),
+        "sources_available": sorted(access.sources),
+        "events": [e.as_dict() for e in events],
+        "next_cursor": nxt,
+    }
+
+
 # ── find_ip_addresses (cross-subnet search) ───────────────────────────
 
 
@@ -1556,3 +1664,140 @@ async def preview_populate_ipam_from_dns(
         "outside_subnet_groups": plan.outside[:50],
         "sample": [e.as_dict() for e in plan.entries[:50]],
     }
+
+
+# ── find_host_footprint / propose_decommission_host (#4493) ────────────
+
+
+class FindHostFootprintArgs(BaseModel):
+    address_id: str | None = Field(default=None, description="ip_address UUID (from find_ip).")
+    ip: str | None = Field(default=None, description="An IP address of the host.")
+    mac: str | None = Field(default=None, description="A MAC address of the host.")
+    hostname: str | None = Field(default=None, description="Host name or FQDN.")
+
+
+def _footprint_anchor(args: FindHostFootprintArgs) -> dict[str, Any]:
+    try:
+        aid = uuid.UUID(args.address_id) if args.address_id else None
+    except ValueError as exc:
+        raise ValueError(f"address_id is not a valid UUID: {args.address_id!r}") from exc
+    return {"address_id": aid, "ip": args.ip, "mac": args.mac, "hostname": args.hostname}
+
+
+@register_tool(
+    name="find_host_footprint",
+    permission=("read", "subnet"),
+    description=(
+        "Everything IPAM, DNS and DHCP hold for one host, without changing anything: its "
+        "addresses (a second or IPv6 address, found by shared MAC / name), the DNS records "
+        "that point at it (A / AAAA / PTR / CNAME / SRV / MX), its DHCP reservations and MAC "
+        "blocks. Give one of address_id, ip, mac or hostname. Each row says why it is listed, "
+        "whether it is removed together with an address, and whether it can be removed "
+        "(locked rows belong to an integration), and whether it can be brought back: an "
+        "address is only marked orphan and its Restore re-publishes its own DNS records, "
+        "other DNS records go to the Trash, reservations and MAC blocks are removed "
+        "outright. Only rows you may read are shown. Use this before "
+        "propose_decommission_host."
+    ),
+    args_model=FindHostFootprintArgs,
+    category="ipam",
+)
+async def find_host_footprint(
+    db: AsyncSession, user: User, args: FindHostFootprintArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+
+    try:
+        fp = await build_footprint(db, user, **_footprint_anchor(args))
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except HTTPException as exc:  # a subnet- or zone-bound token
+        return {"error": str(exc.detail)}
+    return {
+        "count": len(fp.items),
+        "truncated": fp.truncated,
+        "note": fp.note,
+        "items": [
+            {
+                "kind": i.kind,
+                "id": i.id,
+                "label": i.label,
+                "detail": i.detail,
+                "relation": i.relation,
+                "version": i.version,
+                "removed_with_address": i.implicit_with,
+                "removable": i.selectable and i.implicit_with is None,
+                "refusal": i.refusal,
+                "recoverable": i.recoverable,
+                "default_selected": i.default_selected,
+                "warning": i.warning,
+            }
+            for i in fp.items
+        ],
+    }
+
+
+@register_tool(
+    name="propose_decommission_host",
+    permission=("delete", "subnet"),
+    description=(
+        "Prepare a proposal to decommission a host: remove the rows find_host_footprint "
+        "lists as removable and ticked by default, through the normal delete paths. The "
+        "operator must click Apply; nothing is removed before that. Returns "
+        "kind='proposal'; surface the preview and wait for the decision."
+    ),
+    args_model=FindHostFootprintArgs,
+    writes=False,  # the propose tool is read-only; apply is the write
+    category="ipam",
+    default_enabled=False,  # broad blast radius (CLAUDE.md #13)
+)
+async def propose_decommission_host(
+    db: AsyncSession, user: User, args: FindHostFootprintArgs
+) -> dict[str, Any]:
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+    from app.services.ai.tools.proposals import _persist_proposal, _proposal_result  # noqa: PLC0415
+
+    op = operations.get_operation("decommission_host")
+    if op is None:
+        return {"error": "Operation 'decommission_host' is not registered"}
+    try:
+        anchor = _footprint_anchor(args)
+        fp = await build_footprint(db, user, **anchor)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # Rows that go with an address ride along with it; locked / refused rows
+    # are left out rather than failing the whole proposal.
+    # Rows found only through a shared MAC / name, or pointing at the host from
+    # elsewhere (``default_selected`` False), are not proposed: the operator
+    # ticks those in the dialog, they may belong to another host.
+    chosen = [i for i in fp.items if i.selectable or i.implicit_with]
+    chosen = [i for i in chosen if i.implicit_with or i.default_selected]
+    removable_addrs = {i.id for i in chosen if i.kind == "ip_address"}
+    chosen = [i for i in chosen if not i.implicit_with or i.implicit_with in removable_addrs]
+    if not chosen:
+        return {
+            "kind": "proposal_rejected",
+            "operation": "decommission_host",
+            "detail": "Nothing removable was found for this host.",
+        }
+    op_args = DecommissionHostArgs(
+        **anchor,
+        items=[{"kind": i.kind, "id": uuid.UUID(i.id), "version": i.version} for i in chosen],
+    )
+    preview = await op.preview(db, user, op_args)
+    if not preview.ok:
+        return {
+            "kind": "proposal_rejected",
+            "operation": "decommission_host",
+            "detail": preview.detail,
+        }
+    proposal = await _persist_proposal(
+        db,
+        user=user,
+        operation="decommission_host",
+        args=op_args.model_dump(mode="json"),
+        preview_text=preview.preview_text,
+    )
+    return _proposal_result(proposal, preview_text=preview.preview_text)

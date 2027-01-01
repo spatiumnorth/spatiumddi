@@ -160,6 +160,8 @@ const SAML_DEFAULTS = {
   idp_slo_url: "",
   idp_x509_cert: "",
   sp_entity_id: "",
+  sp_x509_cert: "",
+  nameid_format: "emailAddress",
   attr_username: "NameID",
   attr_email: "email",
   attr_display_name: "displayName",
@@ -695,10 +697,12 @@ function SamlConfigFields({
   form,
   setForm,
   providerId,
+  storedConfig,
 }: {
   form: ProviderForm;
   setForm: React.Dispatch<React.SetStateAction<ProviderForm>>;
   providerId: string | null;
+  storedConfig: Record<string, unknown> | null;
 }) {
   const cfg = useMemo(() => {
     try {
@@ -719,6 +723,16 @@ function SamlConfigFields({
   const label = "block text-xs font-medium text-muted-foreground";
   const input =
     "mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm";
+
+  // Anything but "persistent" is read as emailAddress by the API.
+  const nameIdFormat =
+    cfg.nameid_format === "persistent" ? "persistent" : "emailAddress";
+  const nameIdFormatChanged =
+    storedConfig !== null &&
+    nameIdFormat !==
+      (storedConfig.nameid_format === "persistent"
+        ? "persistent"
+        : "emailAddress");
 
   return (
     <div className="space-y-3">
@@ -798,6 +812,10 @@ function SamlConfigFields({
           placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
           className={cn(input, "font-mono text-xs")}
         />
+        <p className="mt-1 text-xs text-muted-foreground">
+          During an IdP key rollover, paste the old and the new PEM blocks one
+          after the other.
+        </p>
       </div>
 
       <div>
@@ -811,6 +829,61 @@ function SamlConfigFields({
           placeholder="leave blank to derive from app base URL"
           className={input}
         />
+      </div>
+
+      <div>
+        <label htmlFor="auth-providers-sp-certificate-pem" className={label}>
+          SP certificate (PEM, optional)
+        </label>
+        <textarea
+          id="auth-providers-sp-certificate-pem"
+          aria-describedby="auth-providers-sp-certificate-hint"
+          value={cfg.sp_x509_cert}
+          onChange={(e) => setCfg({ sp_x509_cert: e.target.value })}
+          rows={4}
+          placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+          className={cn(input, "font-mono text-xs")}
+        />
+        <p
+          id="auth-providers-sp-certificate-hint"
+          className="mt-1 text-xs text-muted-foreground"
+        >
+          With its private key under Secrets, the SP metadata offers this
+          certificate for encrypted assertions.
+        </p>
+      </div>
+
+      <div>
+        <label htmlFor="auth-providers-nameid-format" className={label}>
+          NameID format
+        </label>
+        <select
+          id="auth-providers-nameid-format"
+          aria-describedby="auth-providers-nameid-format-hint"
+          value={nameIdFormat}
+          onChange={(e) => setCfg({ nameid_format: e.target.value })}
+          className={input}
+        >
+          <option value="emailAddress">Email address</option>
+          <option value="persistent">Persistent</option>
+        </select>
+        <p
+          id="auth-providers-nameid-format-hint"
+          className="mt-1 text-xs text-muted-foreground"
+        >
+          The identifier asked of the IdP; it is how an account is recognised at
+          the next sign-in. A persistent ID is opaque, so set a Username
+          attribute below.
+        </p>
+        {nameIdFormatChanged && (
+          <p role="alert" className="mt-1 text-xs text-destructive">
+            Accounts that have already signed in through this provider will no
+            longer be recognised: their next sign-in is refused
+            (username_collision) until you link each one again under Users.
+            Where the username is the NameID, a second account is created
+            instead. The IdP also needs the new SP metadata.
+          </p>
+        )}
       </div>
 
       {providerId && (
@@ -2008,6 +2081,7 @@ function ProviderModal({
                 form={form}
                 setForm={setForm}
                 providerId={initialProvider?.id ?? null}
+                storedConfig={initialProvider?.config ?? null}
               />
             ) : form.type === "radius" ? (
               <RadiusConfigFields form={form} setForm={setForm} />
@@ -2102,8 +2176,8 @@ function ProviderModal({
                   htmlFor="auth-providers-sp-private-key-pem-optional-on"
                   className="block text-xs text-muted-foreground"
                 >
-                  SP private key (PEM, optional — only needed if you sign
-                  AuthnRequests)
+                  SP private key (PEM, optional — the key of the SP certificate,
+                  to decrypt encrypted assertions)
                 </label>
                 <textarea
                   id="auth-providers-sp-private-key-pem-optional-on"

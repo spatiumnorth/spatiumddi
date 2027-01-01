@@ -538,6 +538,10 @@ CASES: dict[str, Callable[[Seed], Req]] = {
     "/api/v1/logs/dhcp-activity": lambda s: _json("/api/v1/logs/dhcp-activity"),
     "/api/v1/logs/dns-queries": lambda s: _json("/api/v1/logs/dns-queries"),
     "/api/v1/logs/dns-queries/analytics": lambda s: _json("/api/v1/logs/dns-queries/analytics"),
+    "/api/v1/lorawan/gateways/import/preview": lambda s: _json(
+        "/api/v1/lorawan/gateways/import/preview",
+        {"csv_text": "EUI\n00800000a0000001\n", "column_map": {"gateway_eui": "EUI"}},
+    ),
     "/api/v1/multicast/groups/bulk-allocate/preview": lambda s: _json(
         "/api/v1/multicast/groups/bulk-allocate/preview",
         {

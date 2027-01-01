@@ -50,7 +50,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN, ASNRpkiRoa
 from app.models.audit import AuditLog
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    PEER_SOURCE_BMP,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+    installed_view_clause,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.circuit import Circuit
 from app.models.dhcp import (
@@ -83,11 +89,19 @@ from app.models.wol_schedule import (
     WolSchedule,
 )
 from app.services import audit_forward, feature_modules
+from app.services.agents.version_skew import (
+    DIFFERS,
+    control_plane_version,
+    dhcp_server_skew,
+    dns_server_skew,
+    stamp_version_skew,
+)
 from app.services.bgp.hijack_monitor import (
     RPKI_INVALID,
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.domain_refresh import manual_refresh_only
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
@@ -247,6 +261,11 @@ RULE_TYPE_AGENT_CONFIG_REJECTED = "agent_config_rejected"
 # (query / activity logs, metrics, sniffer telemetry) is a stats gap and a
 # warning.
 RULE_TYPE_AGENT_SPOOL_TRIMMED = "agent_spool_trimmed"
+# #5941 — a DNS / DHCP agent that has stayed on another release than the
+# control plane. Seeded DISABLED by migration: an older agent is often fine
+# for a while, so it is information until an operator arms it.
+RULE_TYPE_AGENT_VERSION_SKEW = "agent_version_skew"
+_AGENT_VERSION_SKEW_DAYS = 1
 
 # Issue #3551 — a BIND9 group's estimated named memory has reached 80 % of the
 # memory limit its agents report. Under split-horizon each view that applies a
@@ -638,6 +657,16 @@ RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
 # event per zone, from the stored scheduled-check result.
 RULE_TYPE_DNS_DELEGATION_UNHEALTHY = "dns_delegation_unhealthy"
 
+# Issue #4495 — the serving side of a zone transfer, from the primary's own
+# ``xfer-out`` / ``security`` log. ``dns_transfer_refused`` fires per zone and
+# client once ``threshold_percent`` (default 3) requests were refused within an
+# hour; ``dns_transfer_unexpected_client`` per zone and client for a transfer
+# completed in the last day to an address that is not one of the group's
+# servers or a listed secondary. Both ship disabled; collection does not wait
+# for them.
+RULE_TYPE_DNS_TRANSFER_REFUSED = "dns_transfer_refused"
+RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT = "dns_transfer_unexpected_client"
+
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
 # (queue cap reached, or delivery kept failing). Subject = audit_forward_target.
@@ -730,6 +759,11 @@ RULE_TYPE_TLS_CERT_CHANGED = "tls_cert_changed"
 # Cert-rotation deviation (#118 Phase 3) — the issuing CA changed (a
 # normally-ACME cert coming back from a different issuer); transition-once.
 RULE_TYPE_TLS_CERT_ISSUER_CHANGED = "tls_cert_issuer_changed"
+# Scheduled Certificate Transparency watch (#4735) — a certificate newly
+# logged for a watched domain by an issuer that is not on the operator's
+# allow-list. Opened by ``app.services.ct_watch.engine`` (one event per
+# certificate), never by ``evaluate_all``.
+RULE_TYPE_CT_UNEXPECTED_CERT = "ct_unexpected_certificate"
 # DNSBL / RBL reputation (#528) — recurring-condition latch: fires while a
 # public-facing IP is listed on ≥1 enabled blocklist, auto-resolves when the
 # sweep finds it delisted (the shared open/resolve loop handles both).
@@ -855,6 +889,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_SECRET_EXPIRING,
         RULE_TYPE_AGENT_CONFIG_REJECTED,
         RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_AGENT_VERSION_SKEW,
         RULE_TYPE_DNS_MEMORY_PRESSURE,
         RULE_TYPE_AGENT_DAEMON_DEGRADED,
         RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
@@ -867,6 +902,8 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
         RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        RULE_TYPE_DNS_TRANSFER_REFUSED,
+        RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
         RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
@@ -896,6 +933,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_TLS_CERT_UNREACHABLE,
         RULE_TYPE_TLS_CERT_CHANGED,
         RULE_TYPE_TLS_CERT_ISSUER_CHANGED,
+        RULE_TYPE_CT_UNEXPECTED_CERT,
         RULE_TYPE_IP_BLOCKLISTED,
         RULE_TYPE_RESTORE_DRILL_FAILED,
         RULE_TYPE_BACKUP_FAILED,
@@ -919,6 +957,8 @@ _EXTERNALLY_DRIVEN_RULE_TYPES: frozenset[str] = frozenset(
         RULE_TYPE_SCHEMA_BEHIND_HEAD,
         # ``app.tasks.acme.renew_due_certificates`` (#1529).
         RULE_TYPE_ACME_MANUAL_RENEWAL,
+        # ``app.services.ct_watch.engine`` via ``app.tasks.ct_watch`` (#4735).
+        RULE_TYPE_CT_UNEXPECTED_CERT,
         # The rolling-upgrade orchestrator (``services/upgrades/alerts.py``).
         _CLUSTER_UPGRADE_FAILED,
     }
@@ -2789,6 +2829,10 @@ async def _matching_bgp_lg_session_down_subjects(
             if peer.down_since is not None:
                 peer.down_since = None
             continue
+        if peer.source == PEER_SOURCE_BMP and peer.session_state == "unknown":
+            # The router's BMP session is down: that says nothing about the
+            # neighbour, and one router would raise an event per neighbour.
+            continue
         if peer.down_since is None:
             peer.down_since = now  # first observation — start the grace clock
             continue
@@ -2825,7 +2869,11 @@ async def _matching_bgp_lg_rpki_invalid_route_subjects(
         await db.execute(
             select(BGPLGRoute, BGPLGPeer)
             .join(BGPLGPeer, BGPLGPeer.id == BGPLGRoute.peer_id)
-            .where(BGPLGRoute.rpki_status == RPKI_INVALID, BGPLGRoute.withdrawn_at.is_(None))
+            .where(
+                BGPLGRoute.rpki_status == RPKI_INVALID,
+                BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
+            )
             .limit(_BGP_LG_MAX_EVENTS)
         )
     ).all()
@@ -2861,6 +2909,7 @@ async def _matching_bgp_lg_unexpected_origin_subjects(
             .where(
                 BGPTrackedPrefix.enabled.is_(True),
                 BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
                 BGPLGRoute.origin_asn.is_not(None),
             )
             .limit(_BGP_LG_MAX_EVENTS)
@@ -2902,6 +2951,7 @@ async def _matching_bgp_lg_more_specific_subjects(
             .where(
                 BGPTrackedPrefix.enabled.is_(True),
                 BGPLGRoute.withdrawn_at.is_(None),
+                installed_view_clause(),
                 BGPLGRoute.origin_asn.is_not(None),
             )
             .limit(_BGP_LG_MAX_EVENTS)
@@ -2945,6 +2995,7 @@ async def _matching_bgp_lg_route_flap_subjects(
             .join(BGPLGPeer, BGPLGPeer.id == BGPLGRoute.peer_id)
             .where(
                 BGPLGRoute.flap_count >= threshold,
+                installed_view_clause(),
                 BGPLGRoute.last_flap_at.is_not(None),
                 BGPLGRoute.last_flap_at >= since,
             )
@@ -2982,7 +3033,11 @@ async def _matching_bgp_lg_missing_advertisement_subjects(
     """
     covering_exists = (
         select(BGPLGRoute.id)
-        .where(BGPLGRoute.withdrawn_at.is_(None), BGPLGRoute.prefix.op(">>=")(Subnet.network))
+        .where(
+            BGPLGRoute.withdrawn_at.is_(None),
+            installed_view_clause(),
+            BGPLGRoute.prefix.op(">>=")(Subnet.network),
+        )
         .correlate(Subnet)
         .exists()
     )
@@ -3225,6 +3280,16 @@ def _escalate_severity_for_expiring(
     return _SEVERITY_ORDER[final]
 
 
+def _domain_data_age(d: Domain) -> str:
+    """For a domain no schedule re-reads (#6190), say how old the facts are."""
+    if d.data_fetched_at is None or not manual_refresh_only(d.name, d.data_source):
+        return ""
+    return (
+        f". Read from the registry on {d.data_fetched_at.date().isoformat()}; this "
+        "domain is updated only by Refresh WHOIS"
+    )
+
+
 async def _matching_domain_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3277,7 +3342,7 @@ async def _matching_domain_expiring_subjects(
         message = (
             f"Domain {d.name} {descriptor} (expires_at "
             f"{exp.isoformat()}, threshold {_thr(threshold_days)} d)"
-        )
+        ) + _domain_data_age(d)
         matches.append((str(d.id), d.name, message, sev))
     return matches
 
@@ -3536,6 +3601,7 @@ async def _matching_domain_drift_subjects(
         expected = sorted(d.expected_nameservers or [])
         actual = sorted(d.actual_nameservers or [])
         message = f"Domain {d.name} NS drift — " f"expected={expected!r}, actual={actual!r}"
+        message += _domain_data_age(d)
         matches.append((str(d.id), d.name, message))
     return matches
 
@@ -3612,6 +3678,11 @@ async def _evaluate_domain_transition_rule(
     for d in rows:
         subject_id = str(d.id)
         current_value = getattr(d, field_name)
+        # #6190 — ``dnssec_signed`` defaults to False, so before any registry
+        # has answered it is not an observation: a baseline of it would turn
+        # the first answer for a signed name into a "change".
+        if field_name == "dnssec_signed" and d.data_source is None:
+            continue
         # Bool / nullable string both serialise into JSON cleanly.
         if open_by_subject.get(subject_id) is not None:
             # Already an open transition for this domain — wait it
@@ -4533,6 +4604,50 @@ async def _matching_agent_spool_trimmed_subjects(
     return matches
 
 
+async def _matching_agent_version_skew_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime,
+) -> list[tuple[str, str, str, str]]:
+    """``agent_version_skew`` — every DNS / DHCP server whose agent has run
+    another release than the control plane for ``threshold_days`` (#5941).
+
+    The clock is ``version_skew_since``, which every pass stamps
+    (``version_skew.stamp_version_skew``). A dev, nightly or unreported
+    version is never a match, nor is an agentless driver, a server in
+    maintenance mode or one being removed.
+    """
+    from app.models.dhcp import DHCPServer  # noqa: PLC0415
+    from app.models.dns import DNSServer  # noqa: PLC0415
+
+    days = rule.threshold_days or _AGENT_VERSION_SKEW_DAYS
+    cutoff = now - timedelta(days=days)
+    running = control_plane_version()
+    matches: list[tuple[str, str, str, str]] = []
+    for model, kind, skew_of in (
+        (DNSServer, "DNS", dns_server_skew),
+        (DHCPServer, "DHCP", dhcp_server_skew),
+    ):
+        stmt = select(model).where(
+            model.version_skew_since <= cutoff,
+            model.maintenance_mode.is_(False),
+        )
+        for row in (await db.execute(stmt)).scalars().all():
+            skew = skew_of(row.driver, row.agent_version)
+            if skew not in DIFFERS or getattr(row, "removing_at", None) is not None:
+                continue
+            since = row.version_skew_since
+            message = (
+                f"{kind} server '{row.name}' runs agent {row.agent_version}, {skew} of the "
+                f"control plane ({running}), and has for more than {days} day(s) "
+                f"(since {since.isoformat(timespec='seconds')})."
+            )
+            matches.append(
+                (f"{model.__tablename__}:{row.id}", f"{row.name} ({kind})", message, rule.severity)
+            )
+    return matches
+
+
 async def _matching_log_forward_dropping_subjects(
     db: AsyncSession,
     rule: AlertRule,  # noqa: ARG001
@@ -5163,6 +5278,55 @@ async def _matching_dns_secondary_zone_stale_subjects(
             )
         )
     return matches
+
+
+async def _matching_dns_transfer_refused_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_transfer_refused`` — one event per zone and client address with at
+    least ``threshold_percent`` (default 3) zone-transfer requests refused in
+    the last hour (#4495). Auto-resolves once the hour passes quiet."""
+    from app.services.dns import zone_transfers as zt  # noqa: PLC0415
+
+    threshold = max(rule.threshold_percent or zt.DEFAULT_REFUSED_THRESHOLD, 1)
+    return [
+        (
+            f"{r.zone_key}:{r.client_ip}",
+            f"{r.client_ip} for {r.zone_name}",
+            f"{r.count} zone-transfer request(s) for '{r.zone_name}' from {r.client_ip} were "
+            f"refused in the last hour by {', '.join(r.server_names)}. The client is not "
+            f"allowed to transfer the zone; if it is a secondary of yours, add it to the "
+            f"zone's allow-transfer list, otherwise something is probing for the zone.",
+            "warning",
+        )
+        for r in await zt.load_refused_transfers(db, threshold=threshold, now=now)
+    ]
+
+
+async def _matching_dns_transfer_unexpected_client_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_transfer_unexpected_client`` — one event per zone and client
+    address that completed a transfer in the last day without being one of the
+    group's servers or a listed secondary (#4495)."""
+    from app.services.dns import zone_transfers as zt  # noqa: PLC0415
+
+    return [
+        (
+            f"{u.zone_key}:{u.client_ip}",
+            f"{u.client_ip} for {u.zone_name}",
+            f"{u.client_ip} transferred zone '{u.zone_name}' {u.count} time(s) from "
+            f"{', '.join(u.server_names)} and is neither one of the group's servers nor "
+            f"in the zone's allow-transfer or also-notify list. Anyone who can reach the "
+            f"server may be allowed to read the whole zone.",
+            "warning",
+        )
+        for u in await zt.load_unexpected_transfers(db, now=now)
+    ]
 
 
 async def _matching_dns_delegation_unhealthy_subjects(
@@ -7573,6 +7737,58 @@ async def seed_dns_pool_health_stale_alert_rule() -> None:
         await session.commit()
 
 
+_DNS_TRANSFER_RULES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        RULE_TYPE_DNS_TRANSFER_REFUSED,
+        "DNS zone transfer refused",
+        "warning",
+        "Fires for each zone and client address whose zone-transfer requests "
+        "were refused several times within an hour, from the primary's own "
+        "log: a secondary missing from the allow-transfer list, or something "
+        "probing for a zone. Resolves when the hour passes quiet.",
+    ),
+    (
+        RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
+        "DNS zone transferred to an unexpected client",
+        "warning",
+        "Fires for each zone and client address that completed a transfer in "
+        "the last day without being one of the group's servers or a listed "
+        "secondary (allow-transfer / also-notify) or signing with a key "
+        "SpatiumDDI generated for the group.",
+    ),
+)
+
+
+async def seed_dns_transfer_alert_rules() -> None:
+    """Seed the #4495 rules, DISABLED by default.
+
+    Collection of the transfer events does not depend on them; the operator
+    opts in once they know which peers are theirs. Keyed on ``name``; one the
+    operator renamed or enabled is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        for rule_type, name, severity, description in _DNS_TRANSFER_RULES:
+            existing = await session.scalar(select(AlertRule).where(AlertRule.name == name))
+            if existing is not None:
+                continue
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=description,
+                    rule_type=rule_type,
+                    severity=severity,
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
+        await session.commit()
+
+
 _DNS_SECONDARY_RULES: tuple[tuple[str, str, str, str], ...] = (
     (
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
@@ -8853,6 +9069,42 @@ async def seed_tls_cert_alert_rules() -> None:
         await session.commit()
 
 
+async def seed_ct_watch_alert_rule() -> None:
+    """Seed the ``ct_unexpected_certificate`` rule (#4735), DISABLED.
+
+    Off until the operator both turns the CT watch module on and enables the
+    rule; keyed on ``rule_type`` so a rename or enable is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.scalar(
+            select(AlertRule).where(AlertRule.rule_type == RULE_TYPE_CT_UNEXPECTED_CERT)
+        )
+        if existing is not None:
+            return
+        session.add(
+            AlertRule(
+                name="Unexpected certificate in Certificate Transparency logs",
+                description=(
+                    "Fires once for each certificate newly logged to Certificate "
+                    "Transparency for a watched domain whose issuer is not on the CT "
+                    "watch allow-list (an issued-but-never-deployed certificate the "
+                    "endpoint probe cannot see). The first lookup of a domain records "
+                    "history silently. Events stay open until acknowledged."
+                ),
+                rule_type=RULE_TYPE_CT_UNEXPECTED_CERT,
+                severity="warning",
+                enabled=False,
+                notify_syslog=True,
+                notify_webhook=True,
+                notify_smtp=False,
+            )
+        )
+        await session.commit()
+
+
 async def _matching_ip_blocklisted_subjects(
     db: AsyncSession, rule: AlertRule
 ) -> list[tuple[str, str, str]]:
@@ -9244,6 +9496,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
     RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
     RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
+    RULE_TYPE_DNS_TRANSFER_REFUSED: "core.dns",
+    RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT: "core.dns",
     RULE_TYPE_DNS_DELEGATION_UNHEALTHY: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
@@ -9263,6 +9517,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
     RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
     RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    # #4735 — opened by the CT watch engine, whose beat task the module gates.
+    RULE_TYPE_CT_UNEXPECTED_CERT: "security.ct_watch",
     # #717 — raised only by the change-request lifecycle the approvals module owns.
     RULE_TYPE_CHANGE_REQUEST_PENDING: "governance.approvals",
     RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
@@ -9323,6 +9579,7 @@ _MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
         RULE_TYPE_FIREWALL_APPLY_STALLED,
         RULE_TYPE_AGENT_CONFIG_REJECTED,
         RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_AGENT_VERSION_SKEW,  # spans DNS and DHCP
         RULE_TYPE_DNS_MEMORY_PRESSURE,
         RULE_TYPE_AGENT_DAEMON_DEGRADED,
         RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
@@ -9397,6 +9654,18 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
       which is safe: by then the events are stored, so a pass starting during
       delivery sees them as already open.
     """
+    # #5941 — the clock of ``agent_version_skew``. Its own savepoint, as each
+    # rule has: a failure here must not stop the rules. Committed on its own,
+    # because the stamped rows are the ones agents' heartbeats update, and after
+    # an upgrade that is the whole fleet at once. Before the lock below, which a
+    # commit would release: two passes may stamp at once, but not evaluate.
+    try:
+        async with db.begin_nested():
+            await stamp_version_skew(db, datetime.now(UTC))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("alert_version_skew_stamp_failed", error=str(exc))
+    await db.commit()
+
     got_lock = (
         await db.execute(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _EVALUATE_LOCK_KEY})
     ).scalar()
@@ -9669,6 +9938,15 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
                 subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_TRANSFER_REFUSED:
+                refused = await _matching_dns_transfer_refused_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in refused]
+                # "<zone id or name:zone>:<client ip>": one subject per pair.
+                subject_type = "dns_zone_transfer"
+            elif rule.rule_type == RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT:
+                unexpected = await _matching_dns_transfer_unexpected_client_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in unexpected]
+                subject_type = "dns_zone_transfer"
             elif rule.rule_type == RULE_TYPE_DNS_DELEGATION_UNHEALTHY:
                 deleg = await _matching_dns_delegation_unhealthy_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in deleg]
@@ -9694,6 +9972,11 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 trimmed_hits = await _matching_agent_spool_trimmed_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in trimmed_hits]
                 # Same prefixed "<table>:<id>" subject as agent_config_rejected.
+                subject_type = "agent"
+            elif rule.rule_type == RULE_TYPE_AGENT_VERSION_SKEW:
+                skewed = await _matching_agent_version_skew_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in skewed]
+                # Same prefixed subject as the other agent rules.
                 subject_type = "agent"
             elif rule.rule_type == RULE_TYPE_DNS_MEMORY_PRESSURE:
                 pressure = await _matching_dns_memory_pressure_subjects(db, rule)

@@ -125,6 +125,27 @@ function pickOverallWinner(paths: BGPLGRouteDetailPath[]): WinnerResult {
   };
 }
 
+/** A pre-policy path may be one the router rejected, so it is shown but never
+ *  compared for the winner. */
+function pickInstalledWinner(paths: BGPLGRouteDetailPath[]): WinnerResult {
+  const installed = paths.filter((p) => p.rib_view !== "pre_policy");
+  if (installed.length === paths.length) return pickOverallWinner(paths);
+  if (installed.length === 0) {
+    return {
+      winner: null,
+      reason:
+        "Only reported before the router's inbound policy, which may have rejected it.",
+    };
+  }
+  if (installed.length === 1) {
+    return {
+      winner: installed[0],
+      reason: "Only one path is left once pre-policy paths are set aside.",
+    };
+  }
+  return pickOverallWinner(installed);
+}
+
 function SectionCard({
   title,
   children,
@@ -170,16 +191,22 @@ const DIVERGENT_CLS = "font-semibold text-amber-700 dark:text-amber-400";
 
 export function RouteDetailModal({
   prefix,
+  prePolicy = false,
   onClose,
 }: {
   prefix: string;
+  /** Include BMP pre-policy paths, for a listing that shows them. */
+  prePolicy?: boolean;
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
 
   const detailQ = useQuery({
-    queryKey: ["bgp-lg-route-detail", prefix],
-    queryFn: () => lookingGlassApi.getRouteDetail(prefix),
+    queryKey: ["bgp-lg-route-detail", prefix, prePolicy],
+    queryFn: () =>
+      lookingGlassApi.getRouteDetail(prefix, {
+        pre_policy: prePolicy || undefined,
+      }),
   });
 
   const communitiesQ = useQuery({
@@ -225,7 +252,7 @@ export function RouteDetailModal({
   const ipam = d.ipam;
   const rpki = worstRpki(summary.rpki);
 
-  const { winner, reason: winnerReason } = pickOverallWinner(paths);
+  const { winner, reason: winnerReason } = pickInstalledWinner(paths);
   const referencePath = winner ?? paths.find((p) => p.is_best) ?? paths[0];
 
   const originLabels = summary.distinct_origin_asns.map((asn) => {
@@ -331,6 +358,9 @@ export function RouteDetailModal({
                       <div className="font-medium">{p.peer_name}</div>
                       <div className="text-[10px] text-muted-foreground">
                         via {p.collector_name}
+                        {p.rib_view === "loc_rib" && " · BMP Loc-RIB"}
+                        {p.rib_view === "post_policy" && " · BMP post-policy"}
+                        {p.rib_view === "pre_policy" && " · BMP pre-policy"}
                       </div>
                       <SeenCaption path={p} />
                     </td>

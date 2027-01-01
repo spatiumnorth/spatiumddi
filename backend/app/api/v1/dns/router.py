@@ -154,6 +154,7 @@ from app.services.agents.memory_status import (
     memory_history,
 )
 from app.services.agents.spool_status import SpoolStatus
+from app.services.agents.version_skew import VersionSkew, dns_server_skew
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteZoneArgs
 from app.services.api_token_scopes import read_only_post, token_outbound, token_write
@@ -164,6 +165,7 @@ from app.services.appliance.group_names import (
 from app.services.appliance.tls import certificate_store_location
 from app.services.approvals.gate import gate_or_execute
 from app.services.dns import (
+    answer_filter,
     dnssec_policy_support,
     dnssec_signers,
     option_support,
@@ -181,6 +183,7 @@ from app.services.dns.cname_conflict import (
     types_conflict,
     views_overlap,
 )
+from app.services.dns.dangling_records import build_dangling_record_report
 from app.services.dns.delegation import (
     compute_delegation,
     find_parent_zone,
@@ -195,6 +198,7 @@ from app.services.dns.dnssec_trust import (
     is_root_zone,
     stored_validation,
 )
+from app.services.dns.dnstap import DnstapSettings
 from app.services.dns.drift import zone_state_in_sync
 from app.services.dns.memory_estimate import GroupMemoryEstimate, group_memory_estimate
 from app.services.dns.name_scope import classify_zone_name, zone_kind_for_name
@@ -315,6 +319,7 @@ from app.services.dns.tsig import (
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
 from app.services.dns.zone_apex import apex_name_length_error, served_apex_for_zones
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
 from app.services.dns.zone_guards import soa_field_error, zone_name_taken
 from app.services.dns.zone_move import (
@@ -470,6 +475,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "GET /groups/{group_id}/zones/{zone_id}/export": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/drift": ("dns_zone", "dns_record", "dns_group"),
     "GET /groups/{group_id}/zones/{zone_id}/secondary-health": ("dns_zone", "dns_group"),
+    "GET /groups/{group_id}/zones/{zone_id}/transfers": ("dns_zone", "dns_group"),
     "GET /groups/{group_id}/zones/{zone_id}/delegation-health": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/delegation-health/check": _Z,
     "GET /delegation-health": _Z,
@@ -477,6 +483,8 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/delegate-from-parent": ("dns_zone", "dns_record"),
     # records
     "GET /groups/{group_id}/records": _R,
+    # a record row carries its zone's name and id, so the report needs both
+    "GET /dangling-records": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/records": _R,
     "POST /groups/{group_id}/zones/{zone_id}/records": _R,
     "PUT /groups/{group_id}/zones/{zone_id}/records/{record_id}": _R,
@@ -1158,6 +1166,10 @@ class ServerResponse(BaseModel):
     last_seen_ip: str | None
     # #2078 — the agent's own version; NULL = never reported (UNKNOWN).
     agent_version: str | None = None
+    # #5941 — derived, never stored: ``agent_version`` against the control
+    # plane's release. ``unknown`` for a dev / nightly / unreported version,
+    # ``not_applicable`` for a driver that has no agent.
+    version_skew: VersionSkew
     last_config_etag: str | None
     pending_approval: bool
     # #4173 — a delete was requested and the worker is still removing the
@@ -1270,6 +1282,7 @@ class ServerResponse(BaseModel):
             last_seen_at=s.last_seen_at,
             last_seen_ip=s.last_seen_ip,
             agent_version=s.agent_version,
+            version_skew=dns_server_skew(s.driver, s.agent_version),
             last_config_etag=s.last_config_etag,
             pending_approval=s.pending_approval,
             removing=s.removing_at is not None,
@@ -1400,16 +1413,22 @@ class ServerOptionsUpdate(BaseModel):
     allow_query_cache: list[str] | None = None
     allow_transfer: list[str] | None = None
     blackhole: list[str] | None = None
+    # #3570: BIND address-match list; empty = unset (BIND's own ``none``)
+    allow_update_forwarding: list[str] | None = None
     query_log_enabled: bool | None = None
     # Issue #914 — BIND9 only, and only alongside query logging (see the
     # 422 in ``update_options``).
     response_log_enabled: bool | None = None
+    # #4730 — 1 keeps every query; N ships one in N and keeps exact counters.
+    query_log_sample_rate: int | None = Field(default=None, ge=1, le=100_000)
     query_log_channel: str | None = None
     query_log_file: str | None = None
     query_log_severity: str | None = None
     query_log_print_category: bool | None = None
     query_log_print_severity: bool | None = None
     query_log_print_time: bool | None = None
+    # dnstap (#5974), BIND9 only; see ``services.dns.dnstap``.
+    dnstap: DnstapSettings | None = None
     # RRL + amplification defenses (issue #146). Ranges per the issue.
     rrl_enabled: bool | None = None
     rrl_responses_per_second: int | None = Field(default=None, ge=1, le=1000)
@@ -1432,6 +1451,9 @@ class ServerOptionsUpdate(BaseModel):
     ixfr_from_differences: str | None = None
     max_journal_size: int | None = Field(default=None, ge=4096, le=1099511627776)
     notify_defer: int | None = Field(default=None, ge=1, le=86400)
+    stale_refresh_time: int | None = Field(default=None, ge=0, le=86400)
+    max_recursion_queries: int | None = Field(default=None, ge=1, le=1000)
+    max_query_count: int | None = Field(default=None, ge=1, le=10000)
     # dnsdist front for PowerDNS (#146 Phase 2)
     dnsdist_enabled: bool | None = None
     dnsdist_max_qps_per_client: int | None = Field(default=None, ge=1, le=1000000)
@@ -1566,8 +1588,11 @@ class ServerOptionsResponse(BaseModel):
     allow_query_cache: list[str]
     allow_transfer: list[str]
     blackhole: list[str]
+    allow_update_forwarding: list[str]
+    dnstap: DnstapSettings | None = None
     query_log_enabled: bool
     response_log_enabled: bool
+    query_log_sample_rate: int = 1
     query_log_channel: str
     query_log_file: str
     query_log_severity: str
@@ -1592,6 +1617,9 @@ class ServerOptionsResponse(BaseModel):
     ixfr_from_differences: str | None
     max_journal_size: int | None
     notify_defer: int | None
+    stale_refresh_time: int | None
+    max_recursion_queries: int | None
+    max_query_count: int | None
     dnsdist_enabled: bool
     dnsdist_max_qps_per_client: int | None
     dnsdist_action: str
@@ -1701,6 +1729,11 @@ class ViewCreate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    # Rebinding protection (#4728), BIND9 only: refuse recursive answers that
+    # map a name to a private address. ``ranges`` None = the built-in preset.
+    deny_answer_private: bool = False
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
 
     @field_validator("forward_policy")
     @classmethod
@@ -1726,6 +1759,9 @@ class ViewUpdate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str | None = None
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    deny_answer_private: bool | None = None
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
 
     @field_validator("forward_policy")
     @classmethod
@@ -1753,6 +1789,9 @@ class ViewResponse(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = None
+    deny_answer_private: bool = False
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
     # #3551 — set on ``GET /groups/{id}/views`` when the group's estimated
     # named memory is at 80 % or more of its agents' limit: each view that
     # applies a blocklist loads its own copy of it.
@@ -2002,6 +2041,8 @@ class ZoneCreate(BaseModel):
     primary_ns: str = ""
     admin_email: str = ""
     dnssec_enabled: bool = False
+    # #5974 — BIND9 per-zone counters, graphed in the server's Stats tab.
+    statistics_enabled: bool = False
     # TLS cert monitoring (#118) — opt every A/AAAA record in this zone
     # into auto-discovered cert probing.
     auto_tls_probe: bool = False
@@ -2012,6 +2053,9 @@ class ZoneCreate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # #3570: BIND address-match list; a secondary zone's own update-forwarding
+    # grant (null inherits the group's).
+    allow_update_forwarding: list[str] | None = None
     # Forward-zone fields. Required when ``zone_type == "forward"``;
     # ignored otherwise.
     forwarders: list[str] = []
@@ -2114,6 +2158,7 @@ class ZoneUpdate(BaseModel):
     primary_ns: str | None = None
     admin_email: str | None = None
     dnssec_enabled: bool | None = None
+    statistics_enabled: bool | None = None  # per-zone counters (#5974)
     auto_tls_probe: bool | None = None  # TLS cert monitoring (#118)
     # DNSSEC signing policy (issue #49). null ⇒ BIND built-in "default".
     dnssec_policy_id: uuid.UUID | None = None
@@ -2124,6 +2169,9 @@ class ZoneUpdate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # #3570: BIND address-match list; a secondary zone's own update-forwarding
+    # grant (null inherits the group's).
+    allow_update_forwarding: list[str] | None = None
     # Dynamic-update (RFC 2136) ACL toggle (issue #641). The ACL rows
     # themselves are managed through the dedicated
     # ``/zones/{id}/update-acl`` endpoint; this flag gates whether they
@@ -2244,6 +2292,7 @@ class ZoneResponse(BaseModel):
     # (each signs with its own keys; disabled ones too — they still serve the
     # bundle). Derived in ``_zones_out``; never stored.
     dnssec_multi_signer: bool = False
+    statistics_enabled: bool = False
     auto_tls_probe: bool = False
     dnssec_policy_id: uuid.UUID | None = None
     dynamic_update_enabled: bool = False
@@ -2254,6 +2303,7 @@ class ZoneResponse(BaseModel):
     allow_transfer: list[str] | None
     also_notify: list[str] | None
     notify_enabled: str | None
+    allow_update_forwarding: list[str] | None
     forwarders: list[str]
     forward_only: bool
     # #2121 — the forward zone's own upstream transport; not the group's.
@@ -3143,12 +3193,26 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
 
 
 @router.get("/groups/{group_id}/servers", response_model=list[ServerResponse])
-async def list_servers(group_id: uuid.UUID, db: DB, _: CurrentUser) -> list[ServerResponse]:
+async def list_servers(
+    group_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    version_skew: list[VersionSkew] | None = Query(
+        None,
+        description=(
+            "Keep only servers with one of these verdicts (repeatable). "
+            "``behind`` + ``ahead`` is every agent on another release."
+        ),
+    ),
+) -> list[ServerResponse]:
     await _require_group(group_id, db)
     result = await db.execute(
         select(DNSServer).where(DNSServer.group_id == group_id).order_by(DNSServer.name)
     )
-    return [ServerResponse.from_model(s) for s in result.scalars().all()]
+    rows = [ServerResponse.from_model(s) for s in result.scalars().all()]
+    if version_skew:
+        rows = [r for r in rows if r.version_skew in version_skew]
+    return rows
 
 
 async def _validate_driver_credentials(driver: str, creds: dict[str, Any]) -> None:
@@ -5082,6 +5146,27 @@ def _default_options(group_id: uuid.UUID) -> DNSServerOptions:
     return opts
 
 
+async def _dnstap_capability(db: DB, group_id: uuid.UUID) -> tuple[list[str], bool]:
+    """The group's BIND9 servers whose image cannot run dnstap (#5974), and
+    whether that is every BIND9 server it has."""
+    rows = (
+        await db.execute(
+            select(DNSServer.name, DNSServer.agent_lacks_dnstap)
+            .where(DNSServer.group_id == group_id, DNSServer.driver == "bind9")
+            .order_by(DNSServer.name)
+        )
+    ).all()
+    lacking = [name for name, lacks in rows if lacks]
+    return lacking, bool(rows) and len(lacking) == len(rows)
+
+
+def _dnstap_missing_note(lacking: list[str]) -> str:
+    return (
+        f"dnstap does not run on {', '.join(lacking)}: the image's named is built "
+        "without it (the UBI / OpenShift image)"
+    )
+
+
 async def _options_response(
     db: DB, group_id: uuid.UUID, opts: DNSServerOptions
 ) -> ServerOptionsResponse:
@@ -5095,6 +5180,15 @@ async def _options_response(
         for field, entry in option_support.group_support(members, opts).items()
     }
     out.options_unmanaged_note = option_support.unmanaged_note(members)
+    lacking, none_can = await _dnstap_capability(db, group_id)
+    stored_on = bool(opts.dnstap and opts.dnstap.get("enabled"))
+    if lacking and "dnstap" not in out.option_support:
+        out.option_support["dnstap"] = OptionSupportEntry(
+            state=option_support.NOT_APPLIED if none_can else option_support.PARTIAL,
+            drivers=[option_support.label("bind9")],
+            note=_dnstap_missing_note(lacking),
+            locked=none_can and not stored_on,
+        )
     if out.options_unmanaged_note is None:
         out.unapplied_warnings = [
             f"{option_support.label(driver)} does not apply {warning}"
@@ -5102,6 +5196,8 @@ async def _options_response(
             if driver != "technitium"
             for warning in option_support.stored_warnings(driver, opts)
         ]
+    if lacking and stored_on:
+        out.unapplied_warnings.append(_dnstap_missing_note(lacking) + ".")
     drivers = await _group_driver_names(db, group_id)
     if opts.dnssec_validation == "yes" and not opts.trust_anchors and "bind9" in drivers:
         out.dnssec_warnings.append(
@@ -5219,7 +5315,13 @@ async def _validated_option_changes(
 #: ``forwarders`` is checked separately, and only on a BIND9 group (#1357): a
 #: Technitium forward zone may carry a hostname or DoH URL there, which the
 #: BIND ``ip[@port]`` grammar refuses.
-_ZONE_NAMED_CONF_FIELDS = ("allow_query", "allow_transfer", "also_notify", "notify_enabled")
+_ZONE_NAMED_CONF_FIELDS = (
+    "allow_query",
+    "allow_transfer",
+    "also_notify",
+    "notify_enabled",
+    "allow_update_forwarding",
+)
 
 
 async def _validated_zone_named_conf_fields(
@@ -5294,7 +5396,24 @@ async def _validated_zone_named_conf_fields(
             422,
             f"This group has a Technitium server, which cannot apply this zone's {problem}.",
         )
+    # #3570: only the BIND9 agent renders a zone's ``allow-update-forwarding``;
+    # a PowerDNS or Technitium member would store the grant and ignore it.
+    if "allow_update_forwarding" in cleaned and (
+        other := sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+    ):
+        raise HTTPException(
+            422,
+            "allow_update_forwarding is applied by BIND9 only; this group has a "
+            f"{', '.join(other)} server. Move that server to its own group.",
+        )
     zone_type = changes.get("zone_type") or (zone.zone_type if zone is not None else None)
+    # BIND's named-checkconf refuses the clause in any zone but a secondary.
+    if "allow_update_forwarding" in cleaned and zone_type not in ("secondary", "slave"):
+        raise HTTPException(
+            422,
+            "allow_update_forwarding applies to secondary zones only: it lets a "
+            "secondary forward dynamic updates to its primary.",
+        )
     if zone_type != "forward":
         return cleaned
     stored = list(zone.forwarders or []) if zone is not None else None
@@ -5447,6 +5566,7 @@ ENCRYPTED_LISTENER_OPTION_FIELDS = (
 #: Option fields where an explicit null means "clear back to the default", which
 #: ``update_options`` re-injects past ``exclude_none``.
 NULLABLE_OPTION_FIELDS = (
+    "dnstap",
     "rrl_qps_scale",
     "tcp_clients",
     "clients_per_query",
@@ -5457,6 +5577,9 @@ NULLABLE_OPTION_FIELDS = (
     "ixfr_from_differences",
     "max_journal_size",
     "notify_defer",
+    "stale_refresh_time",
+    "max_recursion_queries",
+    "max_query_count",
     "dnsdist_max_qps_per_client",
     "dnsdist_dynblock_qps",
     "tls_certificate_id",
@@ -5509,6 +5632,11 @@ async def _stage_options_update(
     for field in NULLABLE_OPTION_FIELDS:
         if field in body.model_fields_set and getattr(body, field) is None:
             changes[field] = None
+    # #5974 — "off" on a group that never set dnstap stores nothing, so the
+    # Options page's round trip of an off block is not a change on a driver
+    # that has no dnstap.
+    if changes.get("dnstap") and not changes["dnstap"]["enabled"] and opts.dnstap is None:
+        changes["dnstap"] = None
     if await technitium_api_scope.group_is_technitium_api(db, group_id):
         technitium_api_scope.refuse_unapplied_option_changes(changes, stored_opts)
     changes.update(await _validated_option_changes(group_id, changes, opts, db))
@@ -5536,6 +5664,12 @@ async def _stage_options_update(
             ]
         if refused:
             raise HTTPException(422, option_support.refusal_message(driver, refused))
+    # #5974 — switching dnstap on where no BIND9 server could run it is
+    # refused; with only some of them unable, the options response says which.
+    if (changes.get("dnstap") or {}).get("enabled") and not (opts.dnstap or {}).get("enabled"):
+        lacking, none_can = await _dnstap_capability(db, group_id)
+        if none_can:
+            raise HTTPException(422, _dnstap_missing_note(lacking) + ".")
     resolver_before = alias_resolver(opts.forwarders, opts.forward_transport)
     forwarders_before = list(opts.forwarders or [])
     transport_before = opts.forward_transport
@@ -5934,7 +6068,7 @@ async def _assert_acl_is_unreferenced(
         )
         .scalars()
         .all()
-        for f in ("allow_query", "allow_transfer", "also_notify")
+        for f in ZONE_CITING_FIELDS
         if any(is_name_reference(str(el)) == acl.name for el in getattr(z, f) or [])
     )
     if not citing_acls and not citing_views and not citing_options and not citing_zones:
@@ -6373,7 +6507,7 @@ async def _assert_tsig_key_is_unreferenced(
             .execution_options(include_deleted=True)
         )
     ).scalars():
-        for f in ("allow_query", "allow_transfer", "also_notify"):
+        for f in ZONE_CITING_FIELDS:
             if cites(getattr(z, f)):
                 in_trash = z.deleted_at is not None
                 trashed_zone = trashed_zone or in_trash
@@ -6663,13 +6797,61 @@ async def _validated_view_fields(
             # Same grammar as the group's forwarders (#1244), in the canonical
             # ``ip[@port]`` spelling the agent splits on.
             changes["forwarders"] = validate_zone_forwarders(body.forwarders)
+        # #4728 — both lists reach named.conf, so a closed grammar each.
+        if getattr(body, "deny_answer_ranges", None):
+            changes["deny_answer_ranges"] = answer_filter.validate_answer_ranges(
+                body.deny_answer_ranges or []
+            )
+        if getattr(body, "deny_answer_except_from", None):
+            changes["deny_answer_except_from"] = answer_filter.validate_except_from(
+                body.deny_answer_except_from or []
+            )
     except ViewValidationError as exc:
         raise HTTPException(
             status_code=422,
             detail={"field": exc.field, "value": exc.value, "message": str(exc)},
         ) from exc
     await _check_view_forwarders(group_id, body, changes, view, db)
+    await _check_view_answer_filter(group_id, body, changes, view, db)
     return changes
+
+
+async def _check_view_answer_filter(
+    group_id: uuid.UUID,
+    body: ViewCreate | ViewUpdate,
+    changes: dict[str, Any],
+    view: DNSView | None,
+    db: DB,
+) -> None:
+    """422 rebinding protection a group cannot render faithfully (#4728).
+
+    Only BIND9 has ``deny-answer-addresses``: PowerDNS authoritative does not
+    recurse, Technitium has no equivalent, and the agentless drivers write
+    zones only. Turning it on in a group holding any other driver would store
+    a setting that does nothing, so it is refused. Empty lists are stored as
+    NULL (the preset / no exceptions). Only a change to one of the three
+    fields is held to the gate, so a view stored before it stays editable.
+    """
+    fields = ("deny_answer_private", "deny_answer_ranges", "deny_answer_except_from")
+    touched = {f for f in fields if f in body.model_fields_set}
+    for f in ("deny_answer_ranges", "deny_answer_except_from"):
+        if f in touched and not changes.get(f):
+            changes[f] = None
+    if not touched:
+        return
+    on = body.deny_answer_private if "deny_answer_private" in touched else None
+    if on is None:
+        on = bool(getattr(view, "deny_answer_private", False)) if view is not None else False
+    if not on:
+        return
+    others = sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+    if others:
+        raise HTTPException(
+            422,
+            "Rebinding protection is only supported by BIND9, but this group also runs "
+            f"{', '.join(others)}, which has no equivalent. Move those servers to their "
+            "own group, or leave it off.",
+        )
 
 
 async def _check_view_forwarders(
@@ -6806,6 +6988,8 @@ async def update_view(
             "forwarders",
             "forward_policy",
             "forward_tls_hostname",
+            "deny_answer_ranges",
+            "deny_answer_except_from",
         },
         non_nullable={
             "name",
@@ -6815,6 +6999,7 @@ async def update_view(
             "recursion",
             "order",
             "forward_transport",
+            "deny_answer_private",
         },
     )
     changes.update(await _validated_view_fields(group_id, body, db, view))
@@ -7062,6 +7247,29 @@ async def _refuse_powerdns_unsupported_zone_type(
         raise HTTPException(status_code=422, detail=refusal)
 
 
+async def _refuse_zone_statistics(db: DB, group_id: uuid.UUID, zone_type: str) -> None:
+    """422 per-zone statistics where nothing would keep them (#5974).
+
+    Only BIND9 has ``zone-statistics``, and only for a zone it holds: a
+    forward or stub zone has no counters. Refused when switching it on; a
+    zone already stored with it stays editable.
+    """
+    if zone_type in {"forward", "stub"}:
+        raise HTTPException(
+            status_code=422, detail=f"a {zone_type} zone keeps no per-zone statistics"
+        )
+    others = sorted(d for d in await _group_driver_names(db, group_id) if d != "bind9")
+    if others:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Per-zone statistics are kept by BIND9 only; this group has a "
+                + ", ".join(others)
+                + " server, which would keep none."
+            ),
+        )
+
+
 async def _check_zone_forward_transport(
     group_id: uuid.UUID,
     changes: dict[str, Any],
@@ -7153,6 +7361,8 @@ async def create_zone(
     _refuse_superadmin_zone_fields(current_user, zone_fields, None)
     await _enforce_technitium_api_zone_scope(db, group_id, zone_fields, None)
     await _refuse_powerdns_unsupported_zone_type(db, group_id, body.zone_type)
+    if body.statistics_enabled:
+        await _refuse_zone_statistics(db, group_id, body.zone_type)
     await _assert_forward_zone_serviceable(
         group_id, body.zone_type, list(body.forwarders or []), db
     )
@@ -7720,6 +7930,98 @@ async def get_zone_secondary_health(
     return _secondary_health_response(await load_health(db, zone_id=zone.id))
 
 
+class ZoneTransferEntry(BaseModel):
+    id: int
+    ts: datetime
+    server_id: uuid.UUID | None
+    server_name: str | None
+    zone_name: str
+    view: str | None
+    client_ip: str | None
+    client_port: int | None
+    transfer_type: str | None
+    result: str
+    tsig_key: str | None
+    serial: int | None
+    bytes_sent: int | None
+
+
+class ZoneTransferListResponse(BaseModel):
+    items: list[ZoneTransferEntry]
+    total: int
+    limit: int
+    offset: int
+
+
+def zone_transfer_entry(row: Any) -> ZoneTransferEntry:
+    return ZoneTransferEntry(
+        id=row.id,
+        ts=row.ts,
+        server_id=row.server_id,
+        server_name=row.server_name,
+        zone_name=row.zone_name,
+        view=row.view,
+        client_ip=str(row.client_ip) if row.client_ip is not None else None,
+        client_port=row.client_port,
+        transfer_type=row.transfer_type,
+        result=row.result,
+        tsig_key=row.tsig_key,
+        serial=row.serial,
+        bytes_sent=row.bytes_sent,
+    )
+
+
+@router.get(
+    "/groups/{group_id}/zones/{zone_id}/transfers",
+    response_model=ZoneTransferListResponse,
+)
+async def list_zone_transfers(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    db: DB,
+    current_user: CurrentUser,
+    result: Literal["started", "completed", "refused", "failed"] | None = Query(
+        None, description="only transfers with this outcome"
+    ),
+    client_ip: str | None = Query(None, description="only this client address"),
+    hours: int = Query(168, ge=1, le=24 * 30, description="trailing window"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> ZoneTransferListResponse:
+    """Zone-transfer requests this zone's servers served or refused, newest
+    first (#4495). From each BIND9 server's own ``xfer-out`` / ``security``
+    log; a zone nobody has asked to transfer has an empty list, and a server
+    whose agent predates the feature has contributed nothing. Kept 30 days."""
+    from app.models.dns_zone_transfer import DNSZoneTransferEvent as Ev  # noqa: PLC0415
+
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    conds = [Ev.zone_id == zone.id, Ev.ts >= datetime.now(UTC) - timedelta(hours=hours)]
+    if result is not None:
+        conds.append(Ev.result == result)
+    if client_ip:
+        try:
+            conds.append(Ev.client_ip == str(ipaddress.ip_address(client_ip.strip())))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="client_ip is not an IP address") from None
+    total = int((await db.execute(select(func.count()).select_from(Ev).where(*conds))).scalar_one())
+    rows = (
+        (
+            await db.execute(
+                select(Ev)
+                .where(*conds)
+                .order_by(Ev.ts.desc(), Ev.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return ZoneTransferListResponse(
+        items=[zone_transfer_entry(r) for r in rows], total=total, limit=limit, offset=offset
+    )
+
+
 @router.get(
     "/servers/{server_id}/secondary-health",
     response_model=SecondaryHealthResponse,
@@ -8230,6 +8532,7 @@ async def update_zone(
             "allow_query",
             "allow_transfer",
             "also_notify",
+            "allow_update_forwarding",
             "forward_tls_hostname",
         },
         non_nullable={
@@ -8244,6 +8547,7 @@ async def update_zone(
             "primary_ns",
             "admin_email",
             "dnssec_enabled",
+            "statistics_enabled",
             "auto_tls_probe",
             "dynamic_update_enabled",
             "forward_only",
@@ -8258,6 +8562,8 @@ async def update_zone(
     # row — so an operator can't flip a zone to secondary without masters,
     # nor empty the masters on an existing secondary.
     _refuse_superadmin_zone_fields(current_user, changes, zone)
+    if changes.get("statistics_enabled") and not zone.statistics_enabled:
+        await _refuse_zone_statistics(db, zone.group_id, changes.get("zone_type", zone.zone_type))
     # #2075 — a Primary NS that is not a host name makes BIND refuse the zone.
     # Only a changed value is held to it (the #1784 / #1310 rule): the Edit
     # dialog and a GET-then-PUT client re-send the stored value on every save,
@@ -11547,6 +11853,82 @@ class GroupRecordResponse(BaseModel):
     pool_member_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
+
+
+class DanglingRecord(BaseModel):
+    record_id: str
+    group_id: str
+    zone_id: str
+    zone_name: str
+    view_id: str | None
+    view_name: str | None
+    name: str
+    fqdn: str
+    record_type: str
+    value: str
+    # no_subnet | unallocated | decommissioned | dead
+    reason: str
+    ip_address_id: str | None
+    subnet_id: str | None
+    subnet: str | None
+    ip_status: str | None
+    decom_date: str | None
+    last_seen_at: str | None
+    days_stale: int | None
+
+
+class DanglingRecordReport(BaseModel):
+    generated_at: str
+    stale_days: int
+    include_never_seen: bool
+    counts: dict[str, int]
+    total: int
+    page: int
+    page_size: int
+    items: list[DanglingRecord]
+
+
+@router.get("/dangling-records", response_model=DanglingRecordReport)
+async def get_dangling_records(
+    db: DB,
+    current_user: CurrentUser,
+    group_id: uuid.UUID | None = Query(None),
+    zone_id: uuid.UUID | None = Query(None),
+    reason: Literal["no_subnet", "unallocated", "decommissioned", "dead"] | None = Query(None),
+    stale_days: int = Query(90, ge=1, le=3650),
+    include_never_seen: bool = Query(False),
+    page: int = Query(1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(100, ge=1, le=MAX_PAGE_SIZE),
+) -> DanglingRecordReport:
+    """A / AAAA records pointing at an IP IPAM says nobody holds (#4723).
+
+    Reasons: ``no_subnet`` (in no subnet), ``unallocated`` (no row or
+    ``available``), ``decommissioned`` (``deprecated`` or ``decom_date``
+    reached) and ``dead`` (``allocated`` but not seen for ``stale_days``;
+    never-seen rows only with ``include_never_seen``). Read-only: this is the
+    cleanup preview. Delete a zone's flagged records with that zone's
+    ``POST .../records/bulk-delete``, which soft-deletes to Trash, retracts the
+    records from the servers and audits. Records mirrored from an integration
+    or managed by a DNS pool are not listed.
+    """
+    return DanglingRecordReport.model_validate(
+        await build_dangling_record_report(
+            db,
+            stale_days=stale_days,
+            include_never_seen=include_never_seen,
+            group_id=group_id,
+            zone_id=zone_id,
+            reason=reason,
+            # A zone-bound token's report covers its own zones only.
+            zone_ids=_zone_token_id_filter(current_user),
+            # The IPAM evidence is IPAM data: without read on addresses and
+            # subnets the caller gets the reason only.
+            include_ipam_detail=type_level_allows(current_user, "read", "ip_address")
+            and type_level_allows(current_user, "read", "subnet"),
+            page=page,
+            page_size=page_size,
+        )
+    )
 
 
 @router.get(

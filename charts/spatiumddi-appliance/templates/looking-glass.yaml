@@ -16,7 +16,9 @@
 
        No Service: the collector is receive-only and peers OUT to the
        operator's routers (or accepts inbound sessions the router
-       initiates) — nothing in-cluster needs to route TO it. No extra
+       initiates) — nothing in-cluster needs to route TO it. The BMP
+       listener (#4625, TCP/1790, open only while a BMP router is
+       configured) is reached on the node address the same way. No extra
        Linux capabilities: TCP/179 is a normal socket, unlike Kea's
        raw-broadcast read path. */}}
 {{- if .Values.lookingGlass.enabled }}

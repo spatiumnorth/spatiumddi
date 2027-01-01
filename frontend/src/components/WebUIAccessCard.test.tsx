@@ -185,6 +185,39 @@ describe("the acknowledgement routing", () => {
     expect(screen.queryByText(/last remote way in/i)).toBeNull();
   });
 
+  it("offers the proxy tick for the trusted-proxy 422 (#6129)", async () => {
+    await saveWith(
+      "This list does not include the trusted reverse proxy 192.0.2.5/32. " +
+        "Add the proxy to the list, or pass acknowledge_proxy_excluded=true.",
+    );
+    await screen.findByText(/trusted reverse proxy is not in this list/i);
+    const save = screen.getByRole<HTMLButtonElement>("button", {
+      name: /^save$/i,
+    });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox"));
+    setWebUIAccess.mockResolvedValueOnce(access);
+    fireEvent.click(save);
+    await waitFor(() =>
+      expect(setWebUIAccess).toHaveBeenLastCalledWith(
+        expect.objectContaining({ acknowledge_proxy_excluded: true }),
+      ),
+    );
+  });
+
+  it("keeps an earlier tick on screen while the proxy one is asked (#6129)", async () => {
+    await saveWith(LOCKOUT_DETAIL);
+    await screen.findByText(/cut off this session/i);
+    fireEvent.click(screen.getByRole("checkbox"));
+    setWebUIAccess.mockRejectedValueOnce(
+      axios422("pass acknowledge_proxy_excluded=true."),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await screen.findByText(/trusted reverse proxy is not in this list/i);
+    const boxes = screen.getAllByRole<HTMLInputElement>("checkbox");
+    expect(boxes.map((b) => b.checked)).toEqual([true, false]);
+  });
+
   it("offers the escalation tick for the escalation 422", async () => {
     await saveWith(CONSOLE_ONLY_DETAIL);
     await screen.findByText(/closes the last remote way in/i);

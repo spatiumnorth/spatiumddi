@@ -62,6 +62,38 @@ _MATRIX: list[dict] = [
             "dhcp_ha_peer_cidrs": ["1.2.3.4 }, drop; tcp dport 22 accept; #"],
         }
     },
+    # #4625 — the BMP listener, scoped to the configured routers …
+    {
+        "role_assignment": {
+            "roles": ["looking-glass"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.168.0.1/32", "2001:db8::1/128"],
+        }
+    },
+    {
+        "role_assignment": {
+            "roles": ["dhcp", "looking-glass"],
+            "dhcp_ha_port": 8000,
+            "dhcp_ha_peer_cidrs": ["192.168.0.12/32"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.168.0.1/32"],
+        }
+    },
+    # … never without the role, and never from a junk source.
+    {
+        "role_assignment": {
+            "roles": ["dhcp"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.168.0.1/32"],
+        }
+    },
+    {
+        "role_assignment": {
+            "roles": ["looking-glass"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["0.0.0.0 }, drop; tcp dport 22 accept; #"],
+        }
+    },
     # single-node CP: pod/service CIDR, no peers
     {
         "role_assignment": {"roles": []},

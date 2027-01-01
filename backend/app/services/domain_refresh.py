@@ -4,11 +4,17 @@ Both the synchronous ``POST /domains/{id}/refresh-whois`` endpoint and
 the beat-fired ``app.tasks.domain_whois_refresh.refresh_due_domains``
 task converge here so the apply-side semantics stay identical:
 
-* call :func:`app.services.rdap.lookup_domain` (RDAP only — no
-  legacy WHOIS fallback yet)
+* call :func:`app.services.rdap.lookup_domain`; for a TLD IANA lists no RDAP
+  server for, the registry's own unlisted one where there is one
+  (:mod:`app.services.registry_rdap`), else port-43 WHOIS
+  (:mod:`app.services.whois`, #6190)
 * normalise + write the result back to the row
 * recompute ``nameserver_drift`` + ``whois_state``
 * stamp ``whois_last_checked_at`` + ``next_check_at``
+
+A registry marked ``manual_only`` (``.edu``) is asked only when the caller
+says a person asked (``requested_by_person``). Every other call sends nothing
+and only ages what is already stored (an expiry date still draws nearer).
 
 Returning a structured :class:`DomainRefreshResult` dataclass lets the
 caller decide what to do next (audit-log it, write a task summary,
@@ -29,6 +35,7 @@ from typing import Any
 import structlog
 
 from app.models.domain import Domain
+from app.services import registry_rdap, whois
 from app.services.dns.name_scope import classify_zone_name
 from app.services.rdap import (
     compute_nameserver_drift,
@@ -39,10 +46,64 @@ from app.services.rdap import (
 
 logger = structlog.get_logger(__name__)
 
+# #6190 — registries forbid bulk querying, so a registry IANA's RDAP list does
+# not name (asked over port 43 or at its own RDAP server) is not asked again
+# sooner than this, whatever the configured interval.
+_UNLISTED_MIN_INTERVAL_HOURS = 24
+
+UNSUPPORTED_FORMAT = "unsupported_format"
+
+
+def whois_na_reason(
+    name: str, whois_state: str, name_scope: str, lookup_error: str | None = None
+) -> str | None:
+    """Why a row sits at ``n/a``, for API clients. None for any other state.
+
+    ``reserved`` / ``reverse`` / ``undelegated`` are the name's scope. A
+    ``public`` name reaches ``n/a`` when IANA lists no RDAP server for its TLD and the
+    registry's terms forbid storing its data (``whois_terms_forbid``), IANA
+    names no WHOIS server (``no_rdap_service``), or the registry answers in a
+    format SpatiumDDI does not read (``whois_unsupported_format``).
+    """
+    if whois_state != "n/a":
+        return None
+    if name_scope != "public":
+        return name_scope
+    if whois.tld_of(name) in whois.STORAGE_FORBIDDEN:
+        return "whois_terms_forbid"
+    if lookup_error == UNSUPPORTED_FORMAT:
+        return "whois_unsupported_format"
+    return "no_rdap_service"
+
+
+def manual_refresh_only(name: str, data_source: str | None) -> bool:
+    """True when only a person's Refresh updates this row.
+
+    False once an RDAP answer is stored: the registry then has an RDAP service,
+    which the schedule may use.
+    """
+    return data_source != "rdap" and whois.is_manual_only(name)
+
+
+def unpublished_fields(data_source: str | None, whois_data: Any) -> list[str]:
+    """Fields the registry's answers never carry.
+
+    Known for WHOIS answers and for those of :mod:`app.services.registry_rdap`,
+    which are reduced to parsed facts and marked with their ``source``.
+    """
+    if not isinstance(whois_data, dict) or data_source is None:
+        return []
+    if data_source != "whois" and whois_data.get("source") != data_source:
+        return []
+    fields = whois_data.get("unpublished")
+    return [f for f in fields if isinstance(f, str)] if isinstance(fields, list) else []
+
 
 @dataclass(frozen=True)
 class DomainRefreshResult:
     """Outcome of a single :func:`refresh_one_domain` call.
+
+    ``rdap_reachable`` means "a lookup answered", over either protocol.
 
     Most callers just need the booleans. The "before" values are
     surfaced so the audit-log path can write meaningful diffs without
@@ -66,6 +127,13 @@ class DomainRefreshResult:
     dnssec_signed_before: bool
     dnssec_signed_after: bool
     dnssec_signed_changed: bool
+    # #6190 — a registry IANA's RDAP list does not name. ``lookup_error`` is why
+    # it produced nothing; ``registry_lookup`` is True when its limits apply.
+    via_whois: bool = False
+    registry_lookup: bool = False
+    lookup_error: str | None = None
+    # Nothing was asked: only a person may ask this registry.
+    manual_only: bool = False
 
     @property
     def any_meaningful_change(self) -> bool:
@@ -82,14 +150,147 @@ class DomainRefreshResult:
         )
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """What one lookup produced: an answer, a failure, or nothing to ask."""
+
+    parsed: dict[str, Any] | None = None
+    source: str = "rdap"
+    error: str | None = None
+    server: str | None = None
+    skipped: str | None = None
+    # A registry IANA's RDAP list does not name was asked (or would be).
+    unlisted: bool = False
+
+
+# Answers of a registry's own RDAP server that WHOIS is not asked to better:
+# there is no such domain, other lookups are queued for that server, or the
+# registry refused for rate reasons, which holds for its WHOIS server too.
+_NO_WHOIS_AFTER = frozenset({"not_found", "deferred", "rate_limited"})
+
+
+async def lookup_unlisted(name: str) -> Outcome:
+    """A public name whose TLD IANA lists no RDAP server for.
+
+    The registry's own RDAP server where :mod:`app.services.registry_rdap`
+    names one, with port-43 WHOIS as the fallback; WHOIS otherwise.
+    """
+    tld = whois.tld_of(name)
+    if tld in whois.STORAGE_FORBIDDEN:
+        return Outcome(
+            source="whois",
+            unlisted=True,
+            skipped=(
+                f"Registration data is not available for .{tld}: the registry's "
+                "terms do not allow SpatiumDDI to store it, so no lookup is made."
+            ),
+        )
+    server: str | None = None
+    claimed = False
+    try:
+        if tld in registry_rdap.SERVERS:
+            domain = whois.query_name(name)
+            host = registry_rdap.SERVERS[tld].host
+            # One claim covers the RDAP query and a WHOIS query after it.
+            if not await whois.claim_name(domain):
+                return Outcome(error="too_soon", server=host, unlisted=True)
+            claimed = True
+            try:
+                parsed = await registry_rdap.lookup_domain(domain)
+                return Outcome(parsed=parsed, server=host, unlisted=True)
+            except whois.WhoisError as exc:
+                if exc.code in _NO_WHOIS_AFTER:
+                    return Outcome(error=exc.code, server=host, unlisted=True)
+                logger.info("domain_rdap_fallback_to_whois", domain=domain, error=exc.code)
+        server = await whois.server_for(tld)
+        if server is None:
+            return Outcome(
+                source="whois",
+                unlisted=True,
+                skipped=(
+                    f"The registry for .{tld} offers neither an RDAP nor a WHOIS "
+                    "service, so expiry and registrar are not available."
+                ),
+            )
+        if tld not in whois.REGISTRIES:
+            # No query: there would be nothing to do with the answer.
+            return Outcome(
+                source="whois",
+                server=server,
+                unlisted=True,
+                error=UNSUPPORTED_FORMAT,
+                skipped=(
+                    f"The registry for .{tld} answers WHOIS in a format SpatiumDDI "
+                    "does not read."
+                ),
+            )
+        parsed = await whois.lookup_domain(name, server, claimed=claimed)
+    except whois.WhoisError as exc:
+        return Outcome(source="whois", server=exc.server or server, error=exc.code, unlisted=True)
+    return Outcome(parsed=parsed, source="whois", server=server, unlisted=True)
+
+
+_AGEING_STATES = frozenset({"ok", "drift", "expiring", "expired"})
+
+
+def _leave_to_a_person(
+    domain: Domain, *, interval_hours: int, when: datetime
+) -> DomainRefreshResult:
+    """An automatic run reached a ``manual_only`` row: nothing is sent.
+
+    What was last read stays, and so does the outcome of the last attempt.
+    ``whois_last_checked_at`` is not stamped, since nothing was checked.
+    """
+    state_before = domain.whois_state
+    domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
+    if domain.data_source is not None and state_before in _AGEING_STATES:
+        # The stored expiry date draws nearer whether or not it is read again.
+        domain.whois_state = derive_whois_state(
+            rdap_returned_data=True,
+            expires_at=domain.expires_at,
+            expected_nameservers=domain.expected_nameservers or [],
+            actual_nameservers=domain.actual_nameservers or [],
+            now=when,
+        )
+    elif (
+        domain.data_source is None and domain.lookup_error is None and state_before == "unreachable"
+    ):
+        # Left by a release with no WHOIS lookup. Nothing is unreachable.
+        domain.whois_state = "unknown"
+    drift = bool(domain.nameserver_drift)
+    signed = bool(domain.dnssec_signed)
+    return DomainRefreshResult(
+        rdap_reachable=False,
+        skipped_reason=(
+            f"The .{whois.tld_of(domain.name)} registry does not allow automated "
+            "lookups; this domain is updated only by Refresh WHOIS."
+        ),
+        manual_only=True,
+        via_whois=True,
+        state_before=state_before,
+        state_after=domain.whois_state,
+        state_changed=(state_before != domain.whois_state),
+        registrar_before=domain.registrar,
+        registrar_after=domain.registrar,
+        registrar_changed=False,
+        nameserver_drift_before=drift,
+        nameserver_drift_after=drift,
+        nameserver_drift_changed=False,
+        dnssec_signed_before=signed,
+        dnssec_signed_after=signed,
+        dnssec_signed_changed=False,
+    )
+
+
 async def refresh_one_domain(
     domain: Domain,
     *,
     interval_hours: int,
     tlds: frozenset[str] | None = None,
     now: datetime | None = None,
+    requested_by_person: bool = False,
 ) -> DomainRefreshResult:
-    """Hit RDAP, write the result back to ``domain``, return a diff.
+    """Hit RDAP (or WHOIS), write the result back to ``domain``, return a diff.
 
     Does NOT commit — the caller owns the session.
 
@@ -97,6 +298,10 @@ async def refresh_one_domain(
     endpoint passes the same value the task does so a manual refresh
     pushes the next scheduled poll out by the configured cadence
     (avoids duplicate work).
+
+    ``requested_by_person`` is True only for a Refresh someone asked for. A
+    ``manual_only`` registry is never asked without it, so a new caller is
+    automatic until it says otherwise.
     """
     when = now or datetime.now(UTC)
 
@@ -135,6 +340,10 @@ async def refresh_one_domain(
     # The privacy win survives — a `.lan` name still reaches no registry,
     # since the bootstrap is a cached GET of one static public file that
     # a real lookup fetches anyway and that carries no domain name.
+    #
+    # #6190 — a PUBLIC name whose TLD the bootstrap does not list is asked at
+    # the registry's own RDAP server or over port-43 WHOIS instead. Never an
+    # undelegated one.
     scope = classify_zone_name(domain.name, tlds=tlds)
     skip_scope: str | None = None
     if scope.scope in ("reserved", "reverse"):
@@ -146,6 +355,8 @@ async def refresh_one_domain(
         domain.whois_last_checked_at = when
         domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
         domain.whois_state = "n/a"
+        domain.lookup_error = None
+        domain.lookup_server = None
         # One reason per scope. "not under a delegated top-level domain" is
         # true of `.lan` and FALSE of the other two: `example.com` is under
         # `.com` and `10.in-addr.arpa` under `.arpa`, both delegated. They
@@ -192,24 +403,81 @@ async def refresh_one_domain(
             dnssec_signed_changed=False,
         )
 
-    parsed = await lookup_domain(domain.name)
-    domain.whois_last_checked_at = when
-    domain.next_check_at = when + timedelta(hours=max(1, interval_hours))
+    outcome = Outcome(parsed=await lookup_domain(domain.name))
+    if outcome.parsed is None and scope.scope == "public":
+        service = await rdap_service_state(domain.name)
+        if not requested_by_person and service != "present" and whois.is_manual_only(domain.name):
+            return _leave_to_a_person(domain, interval_hours=interval_hours, when=when)
+        if service == "absent":
+            outcome = await lookup_unlisted(domain.name)
 
-    if parsed is None:
-        # RDAP unreachable — preserve prior facts (registrar / NS / DS)
-        # so a transient TLD outage doesn't fire a spurious "registrar
-        # changed" alert. Just stamp the state and the check time.
+    if outcome.error == "too_soon":
+        # Asked moments ago: the row already says what that asking found.
+        return DomainRefreshResult(
+            rdap_reachable=False,
+            skipped_reason=None,
+            via_whois=outcome.source == "whois",
+            registry_lookup=True,
+            lookup_error=outcome.error,
+            state_before=state_before,
+            state_after=state_before,
+            state_changed=False,
+            registrar_before=registrar_before,
+            registrar_after=registrar_before,
+            registrar_changed=False,
+            nameserver_drift_before=drift_before,
+            nameserver_drift_after=drift_before,
+            nameserver_drift_changed=False,
+            dnssec_signed_before=dnssec_before,
+            dnssec_signed_after=dnssec_before,
+            dnssec_signed_changed=False,
+        )
+
+    parsed = outcome.parsed
+    via_whois = outcome.source == "whois"
+    hours = max(1, interval_hours)
+    if outcome.unlisted:
+        hours = max(hours, _UNLISTED_MIN_INTERVAL_HOURS)
+    domain.whois_last_checked_at = when
+    domain.next_check_at = when + timedelta(hours=hours)
+    domain.lookup_error = outcome.error
+    domain.lookup_server = outcome.server
+
+    if outcome.skipped is not None:
+        domain.whois_state = "n/a"
+        logger.info("domain_whois_skipped", domain=domain.name, reason=outcome.error)
+    elif outcome.error == "deferred":
+        # The per-server queue was full. Nothing was asked, so the row keeps
+        # its state and is due again at the next sweep.
+        domain.next_check_at = when
+    elif parsed is None:
+        # Unreachable — preserve prior facts (registrar / NS / DS) so a
+        # transient outage doesn't fire a spurious "registrar changed" alert.
+        # Just stamp the state and the check time.
         domain.whois_state = "unreachable"
+        if outcome.error == "rate_limited" and outcome.server:
+            wait = await whois.backoff_seconds(outcome.server)
+            domain.next_check_at = max(domain.next_check_at, when + timedelta(seconds=wait))
     else:
-        domain.registrar = parsed.get("registrar")
-        domain.registrant_org = parsed.get("registrant_org")
-        domain.registered_at = parsed.get("registered_at")
-        domain.expires_at = parsed.get("expires_at")
-        domain.last_renewed_at = parsed.get("last_renewed_at")
+        # A registry that never publishes a field must not erase what another
+        # source recorded for it.
+        unpublished = set(parsed.get("unpublished") or ())
+        for field in (
+            "registrar",
+            "registrant_org",
+            "registered_at",
+            "expires_at",
+            "last_renewed_at",
+        ):
+            if field not in unpublished:
+                setattr(domain, field, parsed.get(field))
         domain.actual_nameservers = list(parsed.get("nameservers") or [])
-        domain.dnssec_signed = bool(parsed.get("dnssec_signed"))
+        # None: the answer says nothing about DNSSEC.
+        if parsed.get("dnssec_signed") is not None:
+            domain.dnssec_signed = bool(parsed.get("dnssec_signed"))
         domain.whois_data = parsed.get("raw")
+        domain.data_source = outcome.source
+        domain.data_fetched_at = when
         domain.nameserver_drift = compute_nameserver_drift(
             domain.expected_nameservers, domain.actual_nameservers
         )
@@ -228,7 +496,10 @@ async def refresh_one_domain(
 
     return DomainRefreshResult(
         rdap_reachable=parsed is not None,
-        skipped_reason=None,
+        skipped_reason=outcome.skipped,
+        via_whois=via_whois,
+        registry_lookup=outcome.unlisted,
+        lookup_error=outcome.error,
         state_before=state_before,
         state_after=state_after,
         state_changed=(state_before != state_after),
@@ -266,10 +537,18 @@ def build_refresh_audit_payload(domain: Domain, result: DomainRefreshResult) -> 
         "dnssec_signed_before": result.dnssec_signed_before,
         "rdap_reachable": result.rdap_reachable,
         "skipped_reason": result.skipped_reason,
+        "source": "whois" if result.via_whois else "rdap",
+        "lookup_error": result.lookup_error,
     }
 
 
 __all__ = [
+    "UNSUPPORTED_FORMAT",
+    "Outcome",
+    "lookup_unlisted",
+    "whois_na_reason",
+    "manual_refresh_only",
+    "unpublished_fields",
     "DomainRefreshResult",
     "refresh_one_domain",
     "build_refresh_audit_payload",

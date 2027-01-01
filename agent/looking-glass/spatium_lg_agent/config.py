@@ -92,6 +92,9 @@ class AgentConfig:
         TLS_CA_PATH               — optional custom CA bundle
         TLS_PINNED_CERTS_PATH     — trust exactly these certificates (#1281)
         SPATIUM_INSECURE_SKIP_TLS_VERIFY=1  — dev only
+        BMP_PORT                  — BMP listener port (default 1790); open only while a
+                                    BMP router is configured (#4625)
+        BMP_LISTEN_ADDRESS        — BMP listener address (default: all, IPv4 and IPv6)
     """
 
     control_plane_url: str
@@ -117,6 +120,8 @@ class AgentConfig:
     # #1281 — pinned trust (the supervisor's pin, on an appliance). Wins over
     # tls_ca_path and the skip; see ``pinned_context``.
     tls_pinned_certs_path: str | None = None
+    bmp_port: int = 1790
+    bmp_listen_address: str | None = None
 
     def httpx_verify(self) -> bool | str | ssl.SSLContext:
         """Resolve the ``verify=`` argument for every control-plane client.
@@ -220,4 +225,6 @@ class AgentConfig:
             heartbeat_interval=float(os.environ.get("HEARTBEAT_INTERVAL", "30")),
             longpoll_timeout=float(os.environ.get("LONGPOLL_TIMEOUT", "30")),
             rib_poll_interval=float(os.environ.get("RIB_POLL_INTERVAL", "30")),
+            bmp_port=int(os.environ.get("BMP_PORT") or "1790"),
+            bmp_listen_address=os.environ.get("BMP_LISTEN_ADDRESS") or None,
         )

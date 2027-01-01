@@ -514,6 +514,7 @@ ADDRESS_MATCH_LIST_OPTIONS = (
     "allow_notify",
     "blackhole",
     "rrl_exempt_clients",
+    "allow_update_forwarding",
 )
 
 #: Single-token options rendered bare (``forward only;``,

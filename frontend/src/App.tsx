@@ -18,6 +18,7 @@ import { SetupWizardPage } from "@/pages/appliance/SetupWizardPage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { IPAMPage } from "@/pages/ipam/IPAMPage";
 import { NATPage } from "@/pages/ipam/NATPage";
+import { DanglingRecordsPage } from "@/pages/dns/DanglingRecordsPage";
 import { StaleIPReportPage } from "@/pages/ipam/StaleIPReportPage";
 import { DNSSECPoliciesPage } from "@/pages/dns/DNSSECPoliciesPage";
 import { DNSPage } from "@/pages/dns/DNSPage";
@@ -54,6 +55,7 @@ import { E911Page } from "@/pages/network/E911Page";
 import { OTDevicesPage } from "@/pages/network/OTDevicesPage";
 import { CertificatesStorePage } from "@/pages/admin/CertificatesStorePage";
 import { CertificatesPage } from "@/pages/network/CertificatesPage";
+import { CTWatchPage } from "@/pages/network/CTWatchPage";
 import { CircuitsPage } from "@/pages/network/CircuitsPage";
 import { LookingGlassPage } from "@/pages/network/looking-glass/LookingGlassPage";
 import { MulticastGroupsPage } from "@/pages/network/MulticastGroupsPage";
@@ -67,12 +69,14 @@ import { NmapToolsPage } from "@/pages/nmap/NmapToolsPage";
 import { PacketCapturePage } from "@/pages/pcap/PacketCapturePage";
 import { NetworkToolsPage } from "@/pages/tools/NetworkToolsPage";
 import { CidrCalculatorPage } from "@/pages/tools/CidrCalculatorPage";
+import { DnsSimulatorPage } from "@/pages/tools/DnsSimulatorPage";
 import { WakeSchedulesPage } from "@/pages/tools/WakeSchedulesPage";
 import { NewDevicesPage } from "@/pages/security/NewDevicesPage";
 import { BlockSyncPage } from "@/pages/security/BlockSyncPage";
 import { SubnetPlannerListPage } from "@/pages/ipam/SubnetPlannerListPage";
 import { SubnetPlannerEditorPage } from "@/pages/ipam/SubnetPlannerEditorPage";
 import { LogsPage } from "@/pages/LogsPage";
+import { HandbookPage } from "@/pages/HandbookPage";
 import { ReportsPage } from "@/pages/ReportsPage";
 import { UsersPage } from "@/pages/admin/UsersPage";
 import { AuditPage } from "@/pages/admin/AuditPage";
@@ -200,6 +204,7 @@ export default function App() {
         <Route path="ipam/plans" element={<SubnetPlannerListPage />} />
         <Route path="ipam/plans/:id" element={<SubnetPlannerEditorPage />} />
         <Route path="dns" element={<DNSPage />} />
+        <Route path="dns/dangling" element={<DanglingRecordsPage />} />
         <Route path="dns/pools" element={<DNSPoolsPage />} />
         <Route
           path="dns/delegation-health"
@@ -229,6 +234,7 @@ export default function App() {
         <Route path="network/e911" element={<E911Page />} />
         <Route path="network/ot" element={<OTDevicesPage />} />
         <Route path="network/certificates" element={<CertificatesPage />} />
+        <Route path="network/ct-watch" element={<CTWatchPage />} />
         <Route path="network/circuits" element={<CircuitsPage />} />
         <Route path="network/customers" element={<CustomersPage />} />
         <Route path="network/looking-glass" element={<LookingGlassPage />} />
@@ -255,6 +261,7 @@ export default function App() {
         <Route path="tools/pcap" element={<PacketCapturePage />} />
         <Route path="tools/network" element={<NetworkToolsPage />} />
         <Route path="tools/cidr" element={<CidrCalculatorPage />} />
+        <Route path="tools/dns-simulator" element={<DnsSimulatorPage />} />
         <Route path="tools/wake-schedules" element={<WakeSchedulesPage />} />
         <Route path="security/new-devices" element={<NewDevicesPage />} />
         <Route path="security/block-sync" element={<BlockSyncPage />} />
@@ -263,6 +270,7 @@ export default function App() {
         <Route path="dhcp/groups/:groupId/pxe" element={<PXEProfilesPage />} />
         <Route path="logs" element={<LogsPage />} />
         <Route path="reports" element={<ReportsPage />} />
+        <Route path="reports/handbook" element={<HandbookPage />} />
         <Route path="kubernetes" element={<KubernetesPage />} />
         <Route path="docker" element={<DockerPage />} />
         <Route path="proxmox" element={<ProxmoxPage />} />

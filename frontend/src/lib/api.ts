@@ -856,6 +856,55 @@ export interface StaleIPEntry {
   subnet_name: string | null;
 }
 
+/** Dangling DNS records — A / AAAA pointing at an IP IPAM says nobody holds (#4723). */
+export type DanglingReason =
+  | "no_subnet"
+  | "unallocated"
+  | "decommissioned"
+  | "dead";
+
+export interface DanglingRecord {
+  record_id: string;
+  group_id: string;
+  zone_id: string;
+  zone_name: string;
+  view_id: string | null;
+  view_name: string | null;
+  name: string;
+  fqdn: string;
+  record_type: string;
+  value: string;
+  reason: DanglingReason;
+  ip_address_id: string | null;
+  subnet_id: string | null;
+  subnet: string | null;
+  ip_status: string | null;
+  decom_date: string | null;
+  last_seen_at: string | null;
+  days_stale: number | null;
+}
+
+export interface DanglingRecordReport {
+  generated_at: string;
+  stale_days: number;
+  include_never_seen: boolean;
+  counts: Record<DanglingReason, number>;
+  total: number;
+  page: number;
+  page_size: number;
+  items: DanglingRecord[];
+}
+
+export interface DanglingRecordParams {
+  group_id?: string;
+  zone_id?: string;
+  reason?: DanglingReason;
+  stale_days?: number;
+  include_never_seen?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
 /** Stale-IP report — allocated IPs nothing has seen in N days (issue #45). */
 export interface StaleIPReport {
   generated_at: string;
@@ -1124,6 +1173,35 @@ export interface MacHistoryEntry {
   first_seen: string;
   last_seen: string;
   vendor?: string | null;
+}
+
+/** One entry of an address's merged history (#4733). */
+export type TimelineSource = "ipam" | "dns" | "dhcp" | "discovery";
+
+export interface TimelineEvent {
+  id: string;
+  timestamp: string;
+  source: TimelineSource;
+  kind: string;
+  title: string;
+  actor: string | null;
+  detail: Record<string, unknown>;
+  link: { type: string; id: string } | null;
+}
+
+export interface TimelinePage {
+  items: TimelineEvent[];
+  next_cursor: string | null;
+  /** Sources the caller may read; the rest are not offered. */
+  sources_available: TimelineSource[];
+}
+
+export interface TimelineQuery {
+  source?: TimelineSource[];
+  since?: string;
+  until?: string;
+  cursor?: string;
+  limit?: number;
 }
 
 export interface SubnetAlias {
@@ -1601,6 +1679,60 @@ export interface TemplateReapplyAllResponse {
   skipped: { target_id: string; network: string; reason: string }[];
 }
 
+/** One row of a host's footprint (#4493): what IPAM, DNS and DHCP hold for it. */
+export interface HostFootprintItem {
+  kind: "ip_address" | "dns_record" | "dhcp_static" | "dhcp_mac_block";
+  id: string;
+  label: string;
+  detail: string;
+  /** Why the row is listed ("same MAC", "CNAME pointing at the host", ...). */
+  relation: string;
+  /** Echo back on commit; the commit refuses a row that moved since. */
+  version: string;
+  /** The address row whose delete removes this one too, else null. */
+  implicit_with: string | null;
+  selectable: boolean;
+  refusal: string | null;
+  refusal_kind: "locked" | "permission" | null;
+  /** False for reservations and MAC blocks, which their delete routes remove
+   *  outright. True otherwise: an address (and the records it published) comes
+   *  back with its Restore, any other DNS record from the Trash. */
+  recoverable: boolean;
+  context: Record<string, string>;
+  /** Ticked at first. False for rows the shared-MAC / name expansion or a pointing record pulled in. */
+  default_selected: boolean;
+  /** Why the row is not ticked by default; shown beside it. */
+  warning: string | null;
+}
+
+export interface HostFootprint {
+  items: HostFootprintItem[];
+  truncated: boolean;
+  note: string | null;
+}
+
+export interface HostFootprintAnchor {
+  address_id?: string;
+  ip?: string;
+  mac?: string;
+  hostname?: string;
+}
+
+export interface DecommissionHostResult {
+  kind: string;
+  id: string;
+  label: string;
+  status: "deleted" | "removed_with_address" | "remains" | "failed";
+  detail: string;
+}
+
+export interface DecommissionHostResponse {
+  correlation_id: string | null;
+  deleted: number;
+  failed: number;
+  results: DecommissionHostResult[];
+}
+
 export const ipamApi = {
   listSpaces: () => api.get<IPSpace[]>("/ipam/spaces").then((r) => r.data),
   getSpace: (id: string) =>
@@ -2076,6 +2208,22 @@ export const ipamApi = {
     api.delete(`/ipam/addresses/${id}`, {
       params: permanent ? { permanent: true } : undefined,
     }),
+  /** Decommission host (#4493) — read-only preview of everything tied to the host. */
+  hostFootprint: (anchor: HostFootprintAnchor) =>
+    api
+      .get<HostFootprint>("/ipam/host-footprint", { params: anchor })
+      .then((r) => r.data),
+  /** Remove the ticked footprint rows through the normal delete paths. */
+  decommissionHost: (
+    anchor: HostFootprintAnchor,
+    items: { kind: string; id: string; version: string }[],
+  ) =>
+    api
+      .post<DecommissionHostResponse>("/ipam/host-footprint/decommission", {
+        ...anchor,
+        items,
+      })
+      .then((r) => r.data),
   /** Operator-triggered "Re-profile now" — bypasses the subnet's
    *  refresh-window dedupe but still respects the per-subnet
    *  concurrency cap (returns 429 when full). */
@@ -2150,6 +2298,39 @@ export const ipamApi = {
     api
       .get<MacHistoryEntry[]>(`/ipam/addresses/${addressId}/mac-history`)
       .then((r) => r.data),
+  /** One merged, newest-first history of the address (#4733). */
+  getTimeline: (addressId: string, query: TimelineQuery = {}) =>
+    api
+      .get<TimelinePage>(`/ipam/addresses/${addressId}/timeline`, {
+        params: query,
+        paramsSerializer: { indexes: null },
+      })
+      .then((r) => r.data),
+  /** Download the (filtered) timeline as CSV or JSON. */
+  exportTimeline: async (
+    addressId: string,
+    format: "csv" | "json",
+    query: Pick<TimelineQuery, "source" | "since" | "until"> = {},
+  ) => {
+    const res = await api
+      .get(`/ipam/addresses/${addressId}/timeline/export`, {
+        params: { ...query, format },
+        paramsSerializer: { indexes: null },
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disp = (res.headers["content-disposition"] as string) || "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    const filename = match ? match[1] : `ip-timeline-${addressId}.${format}`;
+    const url = URL.createObjectURL(new Blob([res.data as BlobPart]));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
   addAlias: (
     addressId: string,
     data: { name: string; record_type: "CNAME" | "A" },
@@ -6248,6 +6429,16 @@ export interface DaemonStateFields {
   daemon_reported_by?: "agent" | "supervisor" | null;
 }
 
+/** #5941 — an agent's release against the control plane's, as the server
+ * derives it. `unknown`: a dev / nightly build or nothing reported.
+ * `not_applicable`: a driver with no agent. */
+export type VersionSkew =
+  | "same"
+  | "behind"
+  | "ahead"
+  | "unknown"
+  | "not_applicable";
+
 export interface DNSServer {
   id: string;
   group_id: string;
@@ -6284,6 +6475,7 @@ export interface DNSServer {
   last_seen_ip: string | null;
   /** #2078 — the agent's own version; `null` = never reported (unknown). */
   agent_version: string | null;
+  version_skew?: VersionSkew;
   config_apply_status: ConfigApplyStatus | null;
   config_apply_error: string | null;
   config_failed_etag: string | null;
@@ -6321,7 +6513,21 @@ export interface DNSServer {
   modified_at: string;
 }
 
+export interface DnstapSettings {
+  enabled: boolean;
+  message_types: string[];
+  target: "file" | "tcp" | "syslog";
+  host: string;
+  port: number | null;
+  format: "json" | "dnstap";
+  sample_rate: number;
+  zones: string[];
+  file_max_mb: number;
+  file_keep: number;
+}
+
 export interface DNSServerOptions {
+  dnstap: DnstapSettings | null;
   id: string | null; // null until the group's options are first saved (#3302)
   group_id: string;
   forwarders: string[];
@@ -6336,9 +6542,13 @@ export interface DNSServerOptions {
   allow_query_cache: string[];
   allow_transfer: string[];
   blackhole: string[];
+  /** BIND9 ``allow-update-forwarding`` address-match list (#3570); empty = off. */
+  allow_update_forwarding: string[];
   query_log_enabled: boolean;
   /** Per-query RCODE logging (#914). BIND9 only; requires query_log_enabled. */
   response_log_enabled: boolean;
+  /** Keep one query in N at the agent (#4730); 1 keeps every query. */
+  query_log_sample_rate?: number;
   query_log_channel: string;
   query_log_file: string;
   query_log_severity: string;
@@ -6366,6 +6576,10 @@ export interface DNSServerOptions {
   ixfr_from_differences: string | null;
   max_journal_size: number | null;
   notify_defer: number | null;
+  // #3570
+  stale_refresh_time: number | null;
+  max_recursion_queries: number | null;
+  max_query_count: number | null;
   // dnsdist front for PowerDNS (issue #146 Phase 2)
   dnsdist_enabled: boolean;
   dnsdist_max_qps_per_client: number | null;
@@ -6494,6 +6708,12 @@ export interface DNSView {
   forward_policy: "first" | "only" | null;
   forward_transport: "do53" | "tls";
   forward_tls_hostname: string | null;
+  /** #4728 — rebinding protection (BIND9 only): refuse recursive answers that
+   *  map a name to a private address. `deny_answer_ranges` null = the built-in
+   *  preset; `deny_answer_except_from` lists domains where it is intended. */
+  deny_answer_private: boolean;
+  deny_answer_ranges: string[] | null;
+  deny_answer_except_from: string[] | null;
   /** #3551 — set on the list when the group's estimated named memory is at
    *  80 % or more of its agents' limit. */
   memory_warning?: string | null;
@@ -6553,6 +6773,7 @@ export interface DNSZone {
   linked_subnet_id: string | null;
   domain_id?: string | null;
   dnssec_enabled: boolean;
+  statistics_enabled: boolean;
   // #1762 — signed on a group with more than one DNS server, each signing
   // with its own keys (validating resolvers SERVFAIL on the mismatch).
   dnssec_multi_signer?: boolean;
@@ -6638,6 +6859,33 @@ export interface DNSSecondaryHealthEntry {
 export interface DNSSecondaryHealthResponse {
   items: DNSSecondaryHealthEntry[];
   summary: Record<string, number>;
+}
+
+// ── Zone transfers (#4495) ───────────────────────────────────────────────────
+
+export type ZoneTransferResult = "started" | "completed" | "refused" | "failed";
+
+export interface ZoneTransferEntry {
+  id: number;
+  ts: string;
+  server_id: string | null;
+  server_name: string | null;
+  zone_name: string;
+  view: string | null;
+  client_ip: string | null;
+  client_port: number | null;
+  transfer_type: string | null;
+  result: ZoneTransferResult;
+  tsig_key: string | null;
+  serial: number | null;
+  bytes_sent: number | null;
+}
+
+export interface ZoneTransferList {
+  items: ZoneTransferEntry[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 // ── Zone server-state (per-server serial reporting) ──────────────────────────
@@ -7179,6 +7427,10 @@ export interface DNSSimulation {
   steps: DNSSimulationStep[];
   view_trace: { view: string; matched: boolean; reason: string }[];
   notes: string[];
+  /** ``answers`` holds only the part computed from stored data. */
+  partial: boolean;
+  /** The part looked up elsewhere passes the view's rebinding protection. */
+  answer_filtered: boolean;
 }
 
 /** One DNSSEC key's public state (issue #49). No private material. */
@@ -7235,6 +7487,12 @@ export interface DNSSECPolicy {
 }
 
 export const dnsApi = {
+  // Cleanup preview (#4723): read-only. Delete a zone's flagged records with
+  // bulkDeleteRecords (soft delete, restorable from Trash).
+  getDanglingRecords: (params?: DanglingRecordParams) =>
+    api
+      .get<DanglingRecordReport>("/dns/dangling-records", { params })
+      .then((r) => r.data),
   // Server groups
   listGroups: () =>
     api.get<DNSServerGroup[]>("/dns/groups").then((r) => r.data),
@@ -7411,6 +7669,23 @@ export const dnsApi = {
   getServerZoneState: (serverId: string) =>
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
+      .then((r) => r.data),
+  getZoneTransfers: (
+    groupId: string,
+    zoneId: string,
+    params: {
+      result?: ZoneTransferResult;
+      client_ip?: string;
+      hours?: number;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ) =>
+    api
+      .get<ZoneTransferList>(
+        `/dns/groups/${groupId}/zones/${zoneId}/transfers`,
+        { params },
+      )
       .then((r) => r.data),
   getZoneDelegationHealth: (groupId: string, zoneId: string) =>
     api
@@ -9949,6 +10224,7 @@ export interface DHCPServer {
   duplicate_agent_last_at: string | null;
   duplicate_agent_ip: string | null;
   agent_version: string | null;
+  version_skew?: VersionSkew;
   config_etag: string | null;
   config_pushed_at: string | null;
   // This server's OWN HA listener URL — empty for standalone servers.
@@ -11743,7 +12019,7 @@ export const authApi = {
       .then((r) => r.data),
   /** #1354 — start the forced IdP re-login an OIDC / SAML account needs
    *  before `mfaEnrollBegin`. Navigate the browser to `authorize_url`; it
-   *  returns to /account?mfa_reauth=ok|failed. */
+   *  returns to /account?mfa_reauth=ok|failed|no_password. */
   mfaEnrollReauth: () =>
     api
       .post<{ authorize_url: string }>("/auth/mfa/enroll/reauth")
@@ -11891,6 +12167,10 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /** Sampling (#4730): the agent logs one query in `sample_rate`, and this
+   * row stands for `sample_weight` of them (1 for an always-kept error row). */
+  sample_rate?: number;
+  sample_weight?: number;
   /**
    * How the server produced the answer (#4251): authoritative / cache /
    * forwarded / recursion. `null` means the server's log does not say
@@ -12002,6 +12282,10 @@ export interface DNSQueryAnalyticsResponse extends AgentLogScopeEcho {
    * as "no failures".
    */
   rcode_distribution?: DNSQueryAnalyticsRow[];
+  /** The log is a 1-in-`sample_rate` sample (#4730); totals and the qtype /
+   * rcode / names / clients panels are the agent's exact counters. */
+  sampled?: boolean;
+  sample_rate?: number;
 }
 
 /** One scored per-client DNS behaviour window (issue #699). */
@@ -13186,9 +13470,8 @@ export const reportSchedulesApi = {
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
 export type DomainWhoisState =
-  // "n/a" (#986) — the name is not under a delegated TLD, so there is no
-  // registry to query and the refresh skips it rather than reporting the
-  // registry as unreachable.
+  // "n/a" (#986, #6190) — there is nothing to ask, or nothing SpatiumDDI
+  // can read, so it is not reported as an unreachable registry.
   "n/a" | "ok" | "drift" | "expiring" | "expired" | "unreachable" | "unknown";
 
 export interface Domain {
@@ -13213,6 +13496,25 @@ export interface Domain {
   registrar_provider_id: string | null;
   /** #986 — TLD scope of the name; non-public means RDAP is skipped. */
   name_scope?: ZoneNameScope;
+  /** Why the state is "n/a"; null otherwise. */
+  whois_na_reason?:
+    | "reserved"
+    | "reverse"
+    | "undelegated"
+    | "no_rdap_service"
+    | "whois_unsupported_format"
+    | "whois_terms_forbid"
+    | null;
+  /** #6190 — where the registration facts came from, and when. */
+  data_source?: "rdap" | "whois" | null;
+  data_fetched_at?: string | null;
+  /** Why the last WHOIS attempt produced nothing. */
+  lookup_error?: string | null;
+  lookup_server?: string | null;
+  /** Fields this registry's answers never carry. */
+  unpublished_fields?: string[];
+  /** The registry forbids automated lookups: only Refresh updates the row. */
+  manual_refresh_only?: boolean;
   created_at: string;
   modified_at: string;
 }
@@ -13262,8 +13564,15 @@ export const domainsApi = {
   update: (id: string, body: DomainUpdate) =>
     api.put<Domain>(`/domains/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/domains/${id}`),
-  refreshWhois: (id: string) =>
-    api.post<Domain>(`/domains/${id}/refresh-whois`).then((r) => r.data),
+  /** ``bulk``: one of a batch, so a manual-only registry is not asked. */
+  refreshWhois: (id: string, opts: { bulk?: boolean } = {}) =>
+    api
+      .post<Domain>(
+        `/domains/${id}/refresh-whois`,
+        undefined,
+        opts.bulk ? { params: { bulk: true } } : undefined,
+      )
+      .then((r) => r.data),
   bulkDelete: (ids: string[]) =>
     api
       .post<{ deleted: number }>("/domains/bulk-delete", { ids })
@@ -13735,6 +14044,24 @@ export interface DNSMetricsPoint {
   rate_slipped: number;
 }
 
+export interface DNSZoneStats {
+  zone_id: string;
+  name: string;
+  view: string | null;
+  queries: number;
+  noerror: number;
+  nxdomain: number;
+  servfail: number;
+  points: { t: string; queries: number; covered_seconds: number }[];
+}
+
+export interface DNSZoneStatsSeries {
+  window: MetricsWindow;
+  bucket_seconds: number;
+  zone_total: number;
+  zones: DNSZoneStats[];
+}
+
 export interface DNSMetricsSeries {
   window: MetricsWindow;
   bucket_seconds: number;
@@ -13777,6 +14104,10 @@ export interface DHCPMetricsSeries {
 }
 
 export const metricsApi = {
+  dnsZoneStats: (params: { window?: MetricsWindow; server_id?: string } = {}) =>
+    api
+      .get<DNSZoneStatsSeries>("/metrics/dns/zones", { params })
+      .then((r) => r.data),
   dnsTimeseries: (
     params: { window?: MetricsWindow; server_id?: string } = {},
   ) =>
@@ -13906,6 +14237,11 @@ export const applianceApi = {
    */
   getRemoteAccess: () =>
     api.get<RemoteAccess>("/appliance/remote-access").then((r) => r.data),
+  /** #6129 — the reverse proxy the appliance's frontend trusts (superadmin). */
+  getTrustedProxy: () =>
+    api.get<TrustedProxy>("/appliance/trusted-proxy").then((r) => r.data),
+  setTrustedProxy: (body: { cidrs: string[]; acknowledge_broad?: boolean }) =>
+    api.put<TrustedProxy>("/appliance/trusted-proxy", body).then((r) => r.data),
   /**
    * #989 item 3 — removable (USB) backup disks on one appliance.
    *
@@ -14078,6 +14414,17 @@ export interface FirewallEnforcement {
 }
 
 // #285 Phase 6 — Web UI source restriction.
+export interface TrustedProxy {
+  supported: boolean;
+  unsupported_reason: string | null;
+  cidrs: string[];
+  max_entries: number;
+  caller_ip: string | null;
+  node_subnets: { node: string; network: string }[];
+  broad_warnings: string[];
+  blocked_by_web_ui: string[];
+}
+
 export interface FirewallWebUIAccess {
   allowed_cidrs: string[];
   open: boolean;
@@ -14163,6 +14510,7 @@ export const firewallApi = {
     override_lockout?: boolean;
     /** Accept losing EVERY remote door, leaving only the console (#1013). */
     acknowledge_console_only?: boolean;
+    acknowledge_proxy_excluded?: boolean;
   }) =>
     api
       .put<FirewallWebUIAccess>(`${_FW}/web-ui-access`, body)
@@ -16408,6 +16756,54 @@ export const agentBootstrapKeysApi = {
   reveal: (password?: string, totpCode?: string) =>
     api
       .post<AgentBootstrapKeysReveal>("/admin/agent-keys/reveal", {
+        password,
+        totp_code: totpCode,
+      })
+      .then((r) => r.data),
+};
+
+// #4738 — changing an agent pre-shared key: the overlap during which the
+// previous key can still register. The key itself is changed in the
+// deployment's environment, never through the API.
+export type AgentKeyKind = "dns" | "dhcp" | "lg";
+
+export interface AgentKeyRotationKind {
+  kind: AgentKeyKind;
+  env_var: string;
+  configured: boolean;
+  overlap_open: boolean;
+  key_changed: boolean;
+  opened_at: string | null;
+  opened_by: string | null;
+  agents: {
+    id: string;
+    name: string;
+    key_state: "current" | "previous" | "other" | "unknown";
+    last_seen_at: string | null;
+  }[];
+}
+
+export const agentKeyRotationApi = {
+  status: () =>
+    api
+      .get<{ kinds: AgentKeyRotationKind[] }>("/admin/agent-keys/rotation")
+      .then((r) => r.data.kinds),
+  open: (kind: AgentKeyKind, password?: string, totpCode?: string) =>
+    api
+      .post<AgentKeyRotationKind>(`/admin/agent-keys/rotation/${kind}`, {
+        password,
+        totp_code: totpCode,
+      })
+      .then((r) => r.data),
+  end: (
+    kind: AgentKeyKind,
+    force: boolean,
+    password?: string,
+    totpCode?: string,
+  ) =>
+    api
+      .post<AgentKeyRotationKind>(`/admin/agent-keys/rotation/${kind}/end`, {
+        force,
         password,
         totp_code: totpCode,
       })
@@ -20158,7 +20554,45 @@ export type BGPLGSessionState =
   | "active"
   | "opensent"
   | "openconfirm"
-  | "established";
+  | "established"
+  // A BMP neighbour whose router is not connected (#4625).
+  | "unknown";
+
+/** Which table a route came from: ``bgp`` = learned by a peering session,
+ *  the others are reported by a router over BMP (#4625). */
+export type BGPLGRibView = "bgp" | "pre_policy" | "post_policy" | "loc_rib";
+export type BGPLGBMPView = Exclude<BGPLGRibView, "bgp">;
+
+export interface BGPLGBMPRouter {
+  id: string;
+  name: string;
+  collector_id: string;
+  source_address: string;
+  enabled: boolean;
+  views: BGPLGBMPView[];
+  max_routes: number;
+  description: string;
+  state: "never" | "connected" | "disconnected";
+  sys_name: string | null;
+  sys_descr: string | null;
+  connected_at: string | null;
+  disconnected_at: string | null;
+  last_error: string | null;
+  route_count: number;
+  stats: Record<string, number> | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface BGPLGBMPRouterCreate {
+  name: string;
+  collector_id: string;
+  source_address: string;
+  enabled?: boolean;
+  views?: BGPLGBMPView[];
+  max_routes?: number;
+  description?: string;
+}
 
 export type BGPLGRpkiStatus = "valid" | "invalid" | "unknown";
 
@@ -20249,6 +20683,12 @@ export interface BGPLGPeer {
   last_flap_at: string | null;
   rpki_invalid_count: number;
   down_since: string | null;
+  /** ``bmp`` rows are neighbours a monitored router reported: read-only. */
+  source: "bgp" | "bmp";
+  bmp_router_id: string | null;
+  bmp_peer_type: number | null;
+  peer_distinguisher: string;
+  last_down_reason: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -20273,6 +20713,13 @@ export interface BGPLGSession {
   last_flap_at: string | null;
   rpki_invalid_count: number;
   down_since: string | null;
+  source: "bgp" | "bmp";
+  bmp_router_id: string | null;
+  bmp_router_name: string | null;
+  bmp_router_state: string | null;
+  bmp_peer_type: number | null;
+  peer_distinguisher: string;
+  last_down_reason: string | null;
 }
 
 export interface BGPLGRoute {
@@ -20290,6 +20737,9 @@ export interface BGPLGRoute {
   /** Route Distinguisher (RFC 4364) — non-empty only for vpnv4/vpnv6
    *  paths; part of the row's identity server-side (issue #566 Phase 6). */
   route_distinguisher: string;
+  rib_view: BGPLGRibView;
+  /** BGP ADD-PATH identifier; 0 when the session does not use it. */
+  path_id: number;
   rpki_status: BGPLGRpkiStatus;
   is_best: boolean;
   matched_block_id: string | null;
@@ -20331,6 +20781,8 @@ export interface BGPLGRouteQuery {
   best_path_only?: boolean;
   /** Withdrawn routes are hidden by default. */
   withdrawn?: boolean;
+  /** Omitted: every table except BMP pre-policy. */
+  rib_view?: BGPLGRibView | "all";
   /** AS-path regex ('_' boundary convention), matched against the
    *  space-joined AS path — e.g. '_65001_' (anywhere) or '65001_$'-style
    *  (near the end, i.e. toward the origin AS). See the Query tab's
@@ -20472,6 +20924,8 @@ export interface BGPLGRouteDetailPath {
   large_communities: string[];
   ext_communities: string[];
   route_distinguisher: string;
+  rib_view: BGPLGRibView;
+  path_id: number;
   rpki_status: BGPLGRpkiStatus;
   is_best: boolean;
   first_seen_at: string;
@@ -20547,6 +21001,20 @@ export const lookingGlassApi = {
       .then((r) => r.data),
   deletePeer: (id: string) => api.delete(`/looking-glass/peers/${id}`),
 
+  // BMP routers — who may report its tables to a collector (#4625).
+  listBmpRouters: () =>
+    api.get<BGPLGBMPRouter[]>("/looking-glass/bmp-routers").then((r) => r.data),
+  createBmpRouter: (data: BGPLGBMPRouterCreate) =>
+    api
+      .post<BGPLGBMPRouter>("/looking-glass/bmp-routers", data)
+      .then((r) => r.data),
+  updateBmpRouter: (id: string, data: Partial<BGPLGBMPRouterCreate>) =>
+    api
+      .patch<BGPLGBMPRouter>(`/looking-glass/bmp-routers/${id}`, data)
+      .then((r) => r.data),
+  deleteBmpRouter: (id: string) =>
+    api.delete(`/looking-glass/bmp-routers/${id}`),
+
   // Sessions — read-only per-peer runtime-state rollup (collector + peer
   // joined). Not paginated — peer counts are bounded (a handful per
   // collector), unlike the RIB.
@@ -20598,7 +21066,10 @@ export const lookingGlassApi = {
   /** Rich rollup backing the Routes-tab detail modal — every path for the
    *  exact prefix across every peer, enriched with peer/collector names +
    *  a server-computed multi-origin/anycast summary + IPAM context. */
-  getRouteDetail: (prefix: string, params?: { withdrawn?: boolean }) =>
+  getRouteDetail: (
+    prefix: string,
+    params?: { withdrawn?: boolean; pre_policy?: boolean },
+  ) =>
     api
       .get<BGPLGRouteDetail>("/looking-glass/routes/detail", {
         params: { prefix, ...params },
@@ -21181,6 +21652,126 @@ export const tlsCertsApi = {
       .then((r) => r.data),
   probeNow: (id: string) =>
     api.post<TLSCertTarget>(`/tls-certs/${id}/probe`).then((r) => r.data),
+};
+
+// ── Certificate Transparency watch (issue #4735) ──────────────────
+//
+// Scheduled, OFF-PREM lookup of the operator's chosen domains in CT logs
+// (crt.sh). Gated on the `security.ct_watch` module; permissions ride on the
+// `tls_cert` resource type.
+
+export interface CTWatchDomain {
+  id: string;
+  domain: string;
+  enabled: boolean;
+  interval_hours: number;
+  dns_zone_id: string | null;
+  next_check_at: string | null;
+  last_checked_at: string | null;
+  last_success_at: string | null;
+  baselined_at: string | null;
+  last_error: string | null;
+  consecutive_failures: number;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface CTWatchDomainList {
+  items: CTWatchDomain[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CTWatchAllowedIssuer {
+  id: string;
+  pattern: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface CTWatchCertificate {
+  id: string;
+  watch_domain_id: string;
+  domain: string;
+  ct_entry_id: number | null;
+  serial_number: string;
+  issuer_name: string;
+  common_name: string | null;
+  sans: string[];
+  not_before: string | null;
+  not_after: string | null;
+  logged_at: string | null;
+  first_seen_at: string;
+  baseline: boolean;
+  alerted_at: string | null;
+  issuer_allowed: boolean;
+}
+
+export interface CTWatchCertificateList {
+  items: CTWatchCertificate[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CTWatchSummary {
+  domains: number;
+  allowed_issuers: number;
+  certificates: number;
+  unexpected_certificates: number;
+  alert_rule_enabled: boolean | null;
+}
+
+export const ctWatchApi = {
+  summary: () =>
+    api.get<CTWatchSummary>("/ct-watch/summary").then((r) => r.data),
+  listDomains: (params?: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+  }) =>
+    api
+      .get<CTWatchDomainList>("/ct-watch/domains", { params })
+      .then((r) => r.data),
+  createDomain: (data: { domain: string; interval_hours?: number }) =>
+    api.post<CTWatchDomain>("/ct-watch/domains", data).then((r) => r.data),
+  createFromZones: (data: { zone_ids: string[]; interval_hours?: number }) =>
+    api
+      .post<CTWatchDomainList>("/ct-watch/domains/from-zones", data)
+      .then((r) => r.data),
+  updateDomain: (
+    id: string,
+    data: { enabled?: boolean; interval_hours?: number },
+  ) =>
+    api.put<CTWatchDomain>(`/ct-watch/domains/${id}`, data).then((r) => r.data),
+  checkNow: (id: string) =>
+    api
+      .post<CTWatchDomain>(`/ct-watch/domains/${id}/check-now`)
+      .then((r) => r.data),
+  removeDomain: (id: string) => api.delete(`/ct-watch/domains/${id}`),
+  listAllowedIssuers: () =>
+    api
+      .get<{
+        items: CTWatchAllowedIssuer[];
+        total: number;
+      }>("/ct-watch/allowed-issuers")
+      .then((r) => r.data),
+  createAllowedIssuer: (data: { pattern: string; note?: string | null }) =>
+    api
+      .post<CTWatchAllowedIssuer>("/ct-watch/allowed-issuers", data)
+      .then((r) => r.data),
+  removeAllowedIssuer: (id: string) =>
+    api.delete(`/ct-watch/allowed-issuers/${id}`),
+  listCertificates: (params?: {
+    limit?: number;
+    offset?: number;
+    watch_domain_id?: string;
+    alerted?: boolean;
+  }) =>
+    api
+      .get<CTWatchCertificateList>("/ct-watch/certificates", { params })
+      .then((r) => r.data),
 };
 
 // ── DNSBL / RBL reputation monitoring (issue #528) ────────────────
@@ -23267,6 +23858,10 @@ export type LoRaWANChannelPlan =
   | "CN470"
   | "AU915"
   | "AS923"
+  | "AS923-1"
+  | "AS923-2"
+  | "AS923-3"
+  | "AS923-4"
   | "KR920"
   | "IN865"
   | "RU864"
@@ -23417,6 +24012,54 @@ export interface LoRaWANNetIDListResponse {
   offset: number;
 }
 
+export interface LoRaWANImportColumnMap {
+  gateway_eui: string;
+  address?: string;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: string;
+  port?: string;
+  notes?: string;
+}
+
+export interface LoRaWANImportRequest {
+  csv_text: string;
+  column_map: LoRaWANImportColumnMap;
+  delimiter?: "," | ";" | "\t" | "|";
+  overwrite_existing?: boolean;
+  space_id?: string;
+}
+
+export interface LoRaWANImportRow {
+  line: number;
+  gateway_eui: string;
+  action: "create" | "update" | "skip" | "error";
+  reason: string;
+  address: string;
+  ip_address_id: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface LoRaWANImportPreview {
+  rows: LoRaWANImportRow[];
+  create_count: number;
+  update_count: number;
+  skip_count: number;
+  error_count: number;
+  max_rows: number;
+}
+
+export interface LoRaWANImportCommit {
+  rows: LoRaWANImportRow[];
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: number;
+  gateway_ids: string[];
+}
+
 export const lorawanApi = {
   listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
     api
@@ -23457,6 +24100,14 @@ export const lorawanApi = {
       .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
       .then((r) => r.data),
   removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  importPreview: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportPreview>("/lorawan/gateways/import/preview", data)
+      .then((r) => r.data),
+  importCommit: (data: LoRaWANImportRequest) =>
+    api
+      .post<LoRaWANImportCommit>("/lorawan/gateways/import/commit", data)
+      .then((r) => r.data),
   // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
   byAddress: (ipAddressId: string) =>
     api
@@ -24522,4 +25173,88 @@ export const iconsApi = {
   }) => api.put<IconDefault>("/icons/defaults", data).then((r) => r.data),
   resetDefault: (kind: IconDefaultKind, match_value: string) =>
     api.delete("/icons/defaults", { params: { kind, match_value } }),
+};
+
+// ── Network handbook (#6031) ─────────────────────────────────────────
+
+export type HandbookFormat = "pdf" | "md" | "zip";
+
+export interface HandbookOptions {
+  scope: "all" | "site" | "customer";
+  site_id?: string;
+  customer_id?: string;
+  include_child_sites?: boolean;
+  chapters?: string[];
+  detail: "auto" | "summary" | "full";
+  page_size?: "letter" | "a4";
+  include_customer_notes?: boolean;
+  include_costs?: boolean;
+}
+
+export interface HandbookChapter {
+  key: string;
+  title: string;
+  state: "included" | "empty" | "no_permission" | "module_off" | "not_selected";
+  reason: string;
+  count_label: string;
+  omitted: string[];
+  pages: number;
+}
+
+/** ``null``: the caller may not read them, or the feature is off. */
+export interface HandbookTotals {
+  sites: number | null;
+  subnets: number | null;
+  addresses: number | null;
+  zones: number | null;
+  scopes: number | null;
+  servers: number | null;
+  devices: number | null;
+}
+
+export interface HandbookOutline {
+  title: string;
+  scope_label: string;
+  chapters: HandbookChapter[];
+  totals: HandbookTotals;
+  estimated_pages: number;
+  redacted: number;
+}
+
+/** FastAPI reads a list as a repeated key, which axios does not do itself. */
+function handbookQuery(options: HandbookOptions): URLSearchParams {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) value.forEach((v) => query.append(key, v));
+    else query.set(key, String(value));
+  }
+  return query;
+}
+
+export const handbookApi = {
+  outline: (options: HandbookOptions) =>
+    api
+      .get<HandbookOutline>(`/handbook/outline?${handbookQuery(options)}`)
+      .then((r) => r.data),
+  download: async (
+    format: HandbookFormat,
+    options: HandbookOptions,
+  ): Promise<void> => {
+    const res = await api
+      .get<Blob>(`/handbook/export.${format}?${handbookQuery(options)}`, {
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disposition = String(res.headers["content-disposition"] ?? "");
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const url = URL.createObjectURL(res.data);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = match?.[1] ?? `spatiumddi-handbook.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  },
 };

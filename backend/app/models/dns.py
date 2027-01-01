@@ -394,6 +394,9 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     agent_jwt_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Source IP of the most recent agent heartbeat — visible in the UI
     # so operators can identify which host an agent is actually on
@@ -413,6 +416,12 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Distinct from ``daemon_version`` above. NULL = never reported (an older
     # agent, or an agentless driver): UNKNOWN, never a made-up value.
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # #5941 — since when an alert pass has found ``agent_version`` to be
+    # another release than the control plane's; NULL while it is not (or is
+    # not known). The clock of the ``agent_version_skew`` rule.
+    version_skew_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # #1171 — this server's agent writes each zone's own SOA timers into its
     # SOA: it sent ``soa-timers`` in ``X-Spatium-Agent-Features`` on its last
     # register or heartbeat. False for an agent of an older release, which
@@ -434,6 +443,11 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # base64 runs of domains: it sent ``packed-blocklists`` in
     # ``X-Spatium-Agent-Features`` on its last register or heartbeat. False for
     # an agent of an older release, which is sent one JSON object per entry.
+    # #5974 — the agent says its ``named`` is built without dnstap (the UBI
+    # image), so the group's dnstap setting does nothing on this server.
+    agent_lacks_dnstap: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     agent_renders_packed_blocklists: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
@@ -1020,6 +1034,11 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     also_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     allow_notify: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
+    # #5974 — dnstap for the group's BIND9 servers, or NULL (never set). The
+    # shape is ``services.dns.dnstap.DnstapSettings``; only ``enabled`` rows
+    # reach the bundle.
+    dnstap: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
     # Query / Transfer ACLs
     allow_query: Mapped[list] = mapped_column(JSONB, nullable=False, default=lambda: ["any"])
     allow_query_cache: Mapped[list] = mapped_column(
@@ -1027,6 +1046,11 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     allow_transfer: Mapped[list] = mapped_column(JSONB, nullable=False, default=lambda: ["none"])
     blackhole: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # #3570: BIND ``allow-update-forwarding``, an address-match list naming who a
+    # secondary may forward RFC 2136 updates for to the primary. Empty (the
+    # default) renders nothing, so BIND keeps its own ``{ none; }``. It is a
+    # security grant, hence off until an operator lists someone.
+    allow_update_forwarding: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
     # Query logging
     query_log_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -1049,6 +1073,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # and volume is the reason the query log is capped at a 24 h window
     # in the first place.
     response_log_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Query-log sampling (#4730): the agent ships one query in N. 1 = every
+    # query (the default, and what every group did before). Exact counters
+    # are kept for the queries not shipped.
+    query_log_sample_rate: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=sa_text("1")
+    )
 
     # ── Response Rate Limiting (RRL) + amplification defenses (issue #146) ──
     # All default to a no-op so an existing install renders byte-identical
@@ -1086,6 +1116,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     ixfr_from_differences: Mapped[str | None] = mapped_column(String(20), nullable=True)
     max_journal_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     notify_defer: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # #3570: ``stale-refresh-time`` (rendered only while serve-stale is on),
+    # ``max-recursion-queries`` (BIND default) and ``max-query-count``
+    # (9.20.5+, default 200). Null renders nothing.
+    stale_refresh_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_recursion_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_query_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # ── dnsdist front for PowerDNS (#146 Phase 2) ──────────────────────────
     # PowerDNS Authoritative has no RRL equivalent, so the project's answer is
@@ -1313,6 +1349,16 @@ class DNSView(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     forward_tls_hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
+    # Rebinding protection (#4728): refuse recursive answers that map a name
+    # to a private address (BIND9 ``deny-answer-addresses``). Off by default.
+    # ``ranges`` NULL = the built-in private/special-use preset; ``except_from``
+    # lists the domains where a private answer is intended.
+    deny_answer_private: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    deny_answer_ranges: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    deny_answer_except_from: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+
     group: Mapped["DNSServerGroup"] = relationship("DNSServerGroup", back_populates="views")
     zones: Mapped[list["DNSZone"]] = relationship("DNSZone", back_populates="view")
     blocklists: Mapped[list["DNSBlockList"]] = relationship(
@@ -1431,6 +1477,11 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     admin_email: Mapped[str] = mapped_column(String(255), nullable=False, default="")
 
     is_auto_generated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # #5974 — keep BIND9 per-zone counters (``zone-statistics full``) and
+    # graph them in the server's Stats tab.
+    statistics_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     linked_subnet_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("subnet.id", ondelete="SET NULL"), nullable=True
     )
@@ -1527,6 +1578,9 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     allow_transfer: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     also_notify: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     notify_enabled: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # #3570: a secondary zone's own ``allow-update-forwarding``. Null inherits
+    # the group's list; only a secondary zone renders it.
+    allow_update_forwarding: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
     # Operator-configurable dynamic-update (RFC 2136) ACL (issue #641).
     # When True the zone accepts DDNS updates from the clients enumerated in

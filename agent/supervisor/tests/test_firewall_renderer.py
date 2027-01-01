@@ -49,7 +49,6 @@ def test_role_ports() -> None:
     assert 547 in p.expected_udp_ports
 
 
-
 def test_kea_ha_listener_opens_to_the_pair_only() -> None:
     """#1167 — the HA hook's listener, scoped to the other Kea members."""
     p = render_drop_in(
@@ -67,6 +66,23 @@ def test_kea_ha_listener_opens_to_the_pair_only() -> None:
     # A stale value on a node without the dhcp role opens nothing.
     q = render_drop_in({"roles": [], "dhcp_ha_port": 8000, "dhcp_ha_peer_cidrs": ["10.0.0.1/32"]})
     assert "8000" not in q.body
+
+
+def test_bmp_listener_opens_to_the_configured_routers_only() -> None:
+    """#4625 — the collector's BMP listener, on a node with no Kea HA."""
+    p = render_drop_in(
+        {
+            "roles": ["looking-glass"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.0.2.10/32", "2001:db8::10/128"],
+        }
+    )
+    assert 'ip saddr { 192.0.2.10/32 } tcp dport 1790 accept comment "role:lg-bmp-v4"' in p.body
+    assert 'ip6 saddr { 2001:db8::10/128 } tcp dport 1790 accept comment "role:lg-bmp-v6"' in p.body
+    assert all("saddr" in line for line in p.body.splitlines() if "dport 1790" in line)
+    assert 1790 in p.expected_tcp_ports
+    q = render_drop_in({"roles": [], "bmp_port": 1790, "bmp_source_cidrs": ["192.0.2.10/32"]})
+    assert "1790" not in q.body
 
 
 # ── Control-plane peer scoping (the #285 hardening) ──────────────────

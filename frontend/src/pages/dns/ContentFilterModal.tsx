@@ -15,6 +15,10 @@ function groupLabel(g: string): string {
   return g.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 }
 
+function sameServices(a: Set<string>, b: Set<string>): boolean {
+  return a.size === b.size && [...a].every((id) => b.has(id));
+}
+
 /**
  * Per-service blocking (#3298). Pick services for one manual blocklist; the
  * list's `service` entries follow the cached catalogue, and the list is scoped
@@ -27,6 +31,13 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
   const [listId, setListId] = useState("");
   const [newName, setNewName] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  // The saved services of the chosen list as the operator last saw them.
+  // The picks are filled from them once; a later read that differs is
+  // announced and never replaces a pick (#6080).
+  const [seen, setSeen] = useState<{
+    listId: string;
+    saved: Set<string>;
+  } | null>(null);
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -47,14 +58,27 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
     queryKey: ["dns", "content-filter", "selection", listId],
     queryFn: () => dnsContentFilterApi.getSelection(listId),
     enabled: !!listId,
+    // Always read again when a list is chosen: the picks are filled from the
+    // first read made since, never from an older cached one.
+    staleTime: 0,
   });
   useEffect(() => {
-    if (selQ.data) setPicked(new Set(selQ.data));
-  }, [selQ.data]);
-  useEffect(() => {
-    if (!listId) setPicked(new Set());
-  }, [listId]);
+    if (!listId || seen?.listId === listId) return;
+    if (!selQ.isSuccess || !selQ.isFetchedAfterMount) return;
+    const saved = new Set(selQ.data);
+    setSeen({ listId, saved });
+    setPicked(saved);
+  }, [listId, seen, selQ.data, selQ.isSuccess, selQ.isFetchedAfterMount]);
 
+  const chooseList = (id: string) => {
+    setListId(id);
+    setSeen(null);
+    setPicked(new Set());
+  };
+
+  // Until the chosen list's services are read there is nothing to edit, and a
+  // Save would replace them with whatever is ticked.
+  const ready = !listId || seen?.listId === listId;
   const feed = catalogQ.data?.feed;
   const feedMut = useMutation({
     mutationFn: (enabled: boolean) => dnsContentFilterApi.setFeed(enabled),
@@ -106,7 +130,32 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
       return next;
     });
 
-  const canSave = (listId || newName.trim().length > 0) && !saveMut.isPending;
+  // While Save runs, and after it, the list changes because of this dialog.
+  const latest = useMemo(() => new Set(selQ.data ?? []), [selQ.data]);
+  const changed =
+    !!listId &&
+    ready &&
+    !!seen &&
+    !!selQ.data &&
+    !saveMut.isPending &&
+    !saveMut.isSuccess &&
+    !sameServices(latest, seen.saved) &&
+    !sameServices(latest, picked);
+  const names = (ids: string[]) =>
+    ids
+      .map((id) => catalogQ.data?.services.find((s) => s.id === id)?.name ?? id)
+      .sort()
+      .join(", ");
+  const added = changed ? [...latest].filter((id) => !seen.saved.has(id)) : [];
+  const removed = changed
+    ? [...seen.saved].filter((id) => !latest.has(id))
+    : [];
+
+  const canSave =
+    (listId || newName.trim().length > 0) &&
+    ready &&
+    !changed &&
+    !saveMut.isPending;
 
   return (
     <Modal title="Block services" onClose={onClose} wide>
@@ -161,7 +210,7 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
             id="cf-blocklist"
             className="rounded-md border bg-background px-2 py-1 text-xs"
             value={listId}
-            onChange={(e) => setListId(e.target.value)}
+            onChange={(e) => chooseList(e.target.value)}
           >
             <option value="">New list…</option>
             {manualLists.map((b) => (
@@ -190,7 +239,45 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
           group (the list&apos;s Edit dialog).
         </p>
 
-        {catalogQ.isLoading && (
+        {listId && !ready && selQ.isError && (
+          <FormError>
+            {formatApiError(selQ.error, "Could not read this list's services")}
+          </FormError>
+        )}
+        {changed && (
+          <div
+            role="alert"
+            className="rounded-md border border-amber-500/50 bg-amber-500/10 p-2 text-xs"
+          >
+            <p>
+              The services saved for this list changed since you opened it.
+              {added.length > 0 && ` Added: ${names(added)}.`}
+              {removed.length > 0 && ` Removed: ${names(removed)}.`} Your picks
+              are unchanged.
+            </p>
+            <div className="mt-1 flex flex-wrap gap-3">
+              <button
+                type="button"
+                className="underline"
+                onClick={() => {
+                  setSeen({ listId, saved: latest });
+                  setPicked(latest);
+                }}
+              >
+                Use the saved services
+              </button>
+              <button
+                type="button"
+                className="underline"
+                onClick={() => setSeen({ listId, saved: latest })}
+              >
+                Keep my picks
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(catalogQ.isLoading || (!ready && selQ.isFetching)) && (
           <Loader2 className="h-4 w-4 animate-spin" aria-label="Loading" />
         )}
         {catalogQ.data && catalogQ.data.services.length === 0 && (
@@ -218,6 +305,7 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
                     <input
                       type="checkbox"
                       checked={picked.has(s.id)}
+                      disabled={!ready}
                       onChange={() => toggle(s.id)}
                     />
                     {s.name}

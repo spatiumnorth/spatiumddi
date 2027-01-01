@@ -280,6 +280,11 @@ async def group_key_names(db: AsyncSession, group_id: uuid.UUID) -> frozenset[st
     return frozenset(names)
 
 
+def view_transfer_key_name(view_name: str) -> str:
+    """The name of :func:`view_transfer_key` for ``view_name``."""
+    return VIEW_TRANSFER_KEY_PREFIX + hashlib.sha256(view_name.encode()).hexdigest()[:16]
+
+
 def view_transfer_key(group_key: TsigKey, view_name: str) -> TsigKey:
     """The key that selects ``view_name`` for the control plane's own transfers (#920).
 
@@ -314,7 +319,7 @@ def view_transfer_key(group_key: TsigKey, view_name: str) -> TsigKey:
         material, b"spatium-view-transfer\x00" + view_name.encode(), hashlib.sha256
     ).digest()
     return TsigKey(
-        name=VIEW_TRANSFER_KEY_PREFIX + hashlib.sha256(view_name.encode()).hexdigest()[:16],
+        name=view_transfer_key_name(view_name),
         algorithm="hmac-sha256",
         secret=base64.b64encode(digest).decode(),
     )
@@ -547,6 +552,7 @@ __all__ = [
     "transfer_needs_tsig",
     "transfer_view_name",
     "view_transfer_key",
+    "view_transfer_key_name",
 ]
 
 

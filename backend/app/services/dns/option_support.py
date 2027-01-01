@@ -133,6 +133,7 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "query_log_severity": _PDNS_LOG,
     "query_log_print_category": _PDNS_LOG,
     "query_log_print_severity": _PDNS_LOG,
+    "dnstap": "PowerDNS has no dnstap output",
     "rrl_enabled": _PDNS_RRL,
     "rrl_responses_per_second": _PDNS_RRL,
     "rrl_window": _PDNS_RRL,
@@ -151,6 +152,11 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "ixfr_from_differences": "the PowerDNS agent does not apply ixfr-from-differences",
     "max_journal_size": "PowerDNS keeps no BIND-style journal to cap",
     "notify_defer": "PowerDNS has no NOTIFY deferral setting",
+    "stale_refresh_time": "PowerDNS authoritative has no resolver cache to serve stale from",
+    "max_recursion_queries": "PowerDNS authoritative does not recurse",
+    "max_query_count": "PowerDNS authoritative does not recurse",
+    "allow_update_forwarding": "the PowerDNS agent does not render update forwarding "
+    "(forward-dnsupdate)",
     "doq_enabled": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
     "doq_port": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
 }
@@ -239,7 +245,9 @@ _BIND9_APPLIED = frozenset(
         "query_log_severity",
         "query_log_print_category",
         "query_log_print_severity",
+        "dnstap",
         "response_log_enabled",
+        "query_log_sample_rate",
         "rrl_enabled",
         "rrl_responses_per_second",
         "rrl_window",
@@ -258,10 +266,21 @@ _BIND9_APPLIED = frozenset(
         "ixfr_from_differences",
         "max_journal_size",
         "notify_defer",
+        "stale_refresh_time",
+        "max_recursion_queries",
+        "max_query_count",
+        "allow_update_forwarding",
     }
 )
 _POWERDNS_APPLIED = frozenset(
-    {*_LISTENER_FIELDS, *_DNSDIST_FIELDS, "notify_enabled", "also_notify", "query_log_enabled"}
+    {
+        *_LISTENER_FIELDS,
+        *_DNSDIST_FIELDS,
+        "notify_enabled",
+        "also_notify",
+        "query_log_enabled",
+        "query_log_sample_rate",
+    }
 )
 _TECHNITIUM_APPLIED = frozenset(
     {

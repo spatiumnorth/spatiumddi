@@ -31,6 +31,7 @@ import {
 import { useSessionState } from "@/lib/useSessionState";
 import { useRowHighlight } from "@/lib/useRowHighlight";
 import {
+  useQueries,
   useQuery,
   useMutation,
   useQueryClient,
@@ -97,12 +98,18 @@ import { ZoneTemplateModal } from "./ZoneTemplateModal";
 import { ZoneSpreadsheetImportModal } from "./ZoneSpreadsheetImportModal";
 import { ApplyTemplateModal } from "./ApplyTemplateModal";
 import { ServerDetailModal } from "./ServerDetailModal";
+import { AgentVersionCell } from "@/components/AgentVersionCell";
+import { AgentVersionSkewList } from "@/components/AgentVersionSkewList";
+import { VersionDiffersToggle } from "@/components/VersionDiffersToggle";
+import { useVersionDiffersFilter } from "@/hooks/useVersionDiffersFilter";
+import { versionDiffers } from "@/lib/agentVersionSkew";
 import { PauseServerModal } from "@/components/ui/pause-server-modal";
 import { PoolsView } from "./PoolsView";
 import { cascadeList } from "@/lib/delete-cascade";
 import { ConfirmDestroyModal } from "./ConfirmDestroyModal";
 import { DeleteZoneDialog, BulkDeleteZonesDialog } from "./ZoneDeleteDialogs";
 import { DriftView } from "./DriftView";
+import { TransfersView } from "./TransfersView";
 import { DelegationView } from "./DelegationView";
 import {
   CertsCompactTable,
@@ -179,6 +186,8 @@ import {
   syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
+import { DnstapCard } from "./DnstapOptions";
+import { dnstapBody, dnstapForm, type DnstapForm } from "./dnstapForm";
 import {
   allowListCaption,
   blockedDomainsCaption,
@@ -3204,6 +3213,10 @@ function ZoneModalForm({
   const [primaryNs, setPrimaryNs] = useState(zone?.primary_ns ?? "");
   const [adminEmail, setAdminEmail] = useState(zone?.admin_email ?? "");
   const [dnssec, setDnssec] = useState(zone?.dnssec_enabled ?? false);
+  // #5974 — BIND9 per-zone counters. Offered only where a server keeps them.
+  const [statistics, setStatistics] = useState(
+    zone?.statistics_enabled ?? false,
+  );
   // #1861 — DNSSEC at create is superadmin-only; the zone itself is not.
   const { isSuperadmin: zoneIsSuperadmin } = usePermissions();
   const [color, setColor] = useState<string | null>(zone?.color ?? null);
@@ -3305,6 +3318,9 @@ function ZoneModalForm({
     enabled: canReadDomains,
   });
   const [error, setError] = useState("");
+  const statisticsOffered =
+    (zoneType === "primary" || zoneType === "secondary") &&
+    groupDrivers.every((d) => d === "bind9");
   // #2075 — a Primary NS that is not a host name is refused, as the API does.
   // On edit only a changed value is held to it (the API's rule too): a zone
   // stored before the check re-sends its value on every save, and an edit to
@@ -3359,6 +3375,10 @@ function ZoneModalForm({
     // stale flag (unsigning a zone signed since), and for a non-superadmin
     // any change to it is refused (#1861).
     if (!zone) payload.dnssec_enabled = dnssec;
+    // Sent only when changed, so saving an unrelated field on a zone whose
+    // group no longer keeps counters is not refused.
+    if (statistics !== (zone?.statistics_enabled ?? false))
+      payload.statistics_enabled = statistics;
     // A new zone whose TTL the operator left alone sends none, and the server
     // takes it from Settings as stored now (#4309); the agentless Technitium
     // driver's fixed stock TTL is sent.
@@ -3772,6 +3792,27 @@ function ZoneModalForm({
             zoneName={zone.name}
             initiallyEnabled={zone.dnssec_enabled}
           />
+        )}
+        {(statisticsOffered || statistics) && (
+          <Field label="Statistics">
+            <label className="flex cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4"
+                checked={statistics}
+                onChange={(e) => setStatistics(e.target.checked)}
+              />
+              <span className="text-sm">
+                Per-zone query statistics
+                <span className="block text-xs text-muted-foreground">
+                  Graphs this zone&apos;s queries in each server&apos;s Stats
+                  tab (BIND9 zone-statistics, a few KB of counters per zone).
+                  Forward and stub zones keep none, and blocklist zones only
+                  count rewrites.
+                </span>
+              </span>
+            </label>
+          </Field>
         )}
         <Field label="Color">
           <SwatchPicker value={color} onChange={setColor} />
@@ -4885,7 +4926,8 @@ type ZoneSubtab =
   | "certs"
   | "drift"
   | "delegation"
-  | "scheduled";
+  | "scheduled"
+  | "transfers";
 
 // Matches BULK_DELETE_RECORDS_MAX server-side. A selection larger than this
 // is split, and each call is its own trash batch — the confirm copy says so.
@@ -5289,7 +5331,9 @@ export function ZoneDetailView({
             ? "delegation"
             : subtabParam === "scheduled"
               ? "scheduled"
-              : "records";
+              : subtabParam === "transfers"
+                ? "transfers"
+                : "records";
   const [zoneView, _setZoneView] = useState<ZoneSubtab>(initialSubtab);
   const zoneTabsId = useId();
   const setZoneView = (v: ZoneSubtab) => {
@@ -5905,6 +5949,21 @@ export function ZoneDetailView({
             Scheduled
             {scheduledPending > 0 && ` (${scheduledPending})`}
           </button>
+          {/* Fetched only once opened, like Drift. */}
+          <button
+            type="button"
+            {...tabProps(zoneTabsId, "transfers", zoneView === "transfers")}
+            onClick={() => setZoneView("transfers")}
+            title="Who transferred this zone, and who asked and was refused"
+            className={
+              "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
+              (zoneView === "transfers"
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground")
+            }
+          >
+            Transfers
+          </button>
         </div>
       )}
 
@@ -5921,6 +5980,11 @@ export function ZoneDetailView({
 
       {!isForward && !zone.tailscale_tenant_id && zoneView === "delegation" && (
         <DelegationView group={group} zone={zone} />
+      )}
+
+      {/* Transfers sub-view (#4495) */}
+      {!isForward && !zone.tailscale_tenant_id && zoneView === "transfers" && (
+        <TransfersView group={group} zone={zone} />
       )}
 
       {/* Certificates sub-view */}
@@ -7268,6 +7332,10 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
     queryFn: () => dnsApi.listZones(group.id),
   });
 
+  // #5941 — "version differs", from the URL so a summary can link to it.
+  const [onlyDiffers, setOnlyDiffers] = useVersionDiffersFilter();
+  const shownServers = onlyDiffers ? servers.filter(versionDiffers) : servers;
+
   const healthCounts = servers.reduce(
     (acc, s) => {
       acc[s.status] = (acc[s.status] ?? 0) + 1;
@@ -7357,6 +7425,12 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
             the <code className="font-mono">DNS_AGENT_KEY</code> env var.
           </p>
         </div>
+        <div className="ml-auto mr-3">
+          <VersionDiffersToggle
+            checked={onlyDiffers}
+            onChange={setOnlyDiffers}
+          />
+        </div>
         <button
           className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
           onClick={() => setShowAdd(true)}
@@ -7378,10 +7452,15 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
         </p>
       )}
       <div className="space-y-2">
-        {servers.map((s) => (
+        {onlyDiffers && servers.length > 0 && shownServers.length === 0 && (
+          <p className="text-sm italic text-muted-foreground">
+            No agent in this group runs another release than the control plane.
+          </p>
+        )}
+        {shownServers.map((s) => (
           <div
             key={s.id}
-            className="flex items-center justify-between rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card px-3 py-2.5 group cursor-pointer hover:bg-accent/40"
             onClick={() => setDetailServer(s)}
             title="Click to view details"
           >
@@ -7454,7 +7533,8 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
+              <AgentVersionCell server={s} className="mr-3" />
               <AgentMemoryCell server={s} className="mr-2" />
               {isCloudDriver(s.driver) && (
                 <button
@@ -7758,7 +7838,9 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
           <p className="mt-1">
             A view serves different answers to different clients, matched on the
             query's source address. Use one to run split-horizon DNS, or to
-            apply a blocking list to just one VLAN.
+            apply a blocking list to just one VLAN. Rebinding protection is a
+            per-view setting, so a group with no views has none: create a view
+            to turn it on.
           </p>
           <p className="mt-1">
             Note that once any view exists, <em>every</em> zone in this group is
@@ -8135,6 +8217,17 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
   const [forwardersOpenAtStart] = useState(
     () => (view?.forwarders ?? []).length > 0,
   );
+  // Rebinding protection (#4728): off by default; empty ranges = the preset.
+  const [denyPrivate, setDenyPrivate] = useState(
+    view?.deny_answer_private ?? false,
+  );
+  const [denyRanges, setDenyRanges] = useState(
+    (view?.deny_answer_ranges ?? []).join("\n"),
+  );
+  const [denyExcept, setDenyExcept] = useState(
+    (view?.deny_answer_except_from ?? []).join("\n"),
+  );
+  const [denyOpenAtStart] = useState(() => view?.deny_answer_private ?? false);
   const { data: presetCatalog } = useQuery({
     queryKey: ["dns", "forwarder-presets"],
     queryFn: () => dnsApi.forwarderPresets(),
@@ -8211,6 +8304,11 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
         forwardTlsHostname.trim()
           ? forwardTlsHostname.trim()
           : null,
+      deny_answer_private: denyPrivate,
+      deny_answer_ranges: lines(denyRanges).length ? lines(denyRanges) : null,
+      deny_answer_except_from: lines(denyExcept).length
+        ? lines(denyExcept)
+        : null,
     };
     if (!view) {
       saveMut.mutate(body);
@@ -8229,6 +8327,13 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       forward_transport: v.forward_transport ?? "do53",
       forward_tls_hostname: v.forwarders?.length
         ? v.forward_tls_hostname
+        : null,
+      deny_answer_private: v.deny_answer_private ?? false,
+      deny_answer_ranges: v.deny_answer_ranges?.length
+        ? v.deny_answer_ranges
+        : null,
+      deny_answer_except_from: v.deny_answer_except_from?.length
+        ? v.deny_answer_except_from
         : null,
     });
     const diff = changedFields(viewWas(view), body);
@@ -8356,6 +8461,63 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
               Matches the address the query arrived <em>on</em>, not the client
               it came from. Only useful on a multi-homed server.
             </p>
+          </div>
+        </details>
+
+        <details
+          className="rounded border bg-muted/20 px-2 py-1.5"
+          open={denyOpenAtStart}
+        >
+          <summary className="cursor-pointer text-xs text-muted-foreground">
+            Rebinding protection (BIND9 only)
+          </summary>
+          <div className="mt-2 space-y-2">
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={denyPrivate}
+                onChange={(e) => setDenyPrivate(e.target.checked)}
+              />
+              Refuse answers that map a name to a private address
+            </label>
+            <p className="text-[11px] text-muted-foreground">
+              Applies to answers this view fetches from other servers, never to
+              the zones it serves itself. That includes forward zones and the
+              view&apos;s forwarders: an internal server you forward to that
+              answers with a private address is refused too, so list its domain
+              below. A refused answer is returned as SERVFAIL. Off by default.
+            </p>
+            {denyPrivate && (
+              <>
+                <Field label="Address ranges (one per line)">
+                  <textarea
+                    aria-label="Address ranges"
+                    value={denyRanges}
+                    onChange={(e) => setDenyRanges(e.target.value)}
+                    className="h-16 w-full resize-none rounded border bg-background px-2 py-1 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+                    placeholder="Leave empty for the default list"
+                  />
+                </Field>
+                <p className="text-[11px] text-muted-foreground">
+                  Empty uses the default: RFC 1918, RFC 6598 (CGNAT), loopback,
+                  link-local and IPv6 ULA. The NAT64 prefix is not filtered, so
+                  DNS64 answers still work.
+                </p>
+                <Field label="Allowed domains (one per line)">
+                  <textarea
+                    aria-label="Allowed domains"
+                    value={denyExcept}
+                    onChange={(e) => setDenyExcept(e.target.value)}
+                    className="h-16 w-full resize-none rounded border bg-background px-2 py-1 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+                    placeholder="partner.example.com"
+                  />
+                </Field>
+                <p className="text-[11px] text-muted-foreground">
+                  Names under these domains may resolve to a private address,
+                  e.g. a partner reached over a VPN.
+                </p>
+              </>
+            )}
           </div>
         </details>
 
@@ -9646,8 +9808,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     "localhost, localnets",
   );
   const [blackhole, setBlackhole] = useState("");
+  const [updateForwarding, setUpdateForwarding] = useState("");
   const [queryLogEnabled, setQueryLogEnabled] = useState(false);
   const [responseLogEnabled, setResponseLogEnabled] = useState(false);
+  const [queryLogSampleRate, setQueryLogSampleRate] = useState("1");
   const [queryLogChannel, setQueryLogChannel] = useState("file");
   const [queryLogFile, setQueryLogFile] = useState(
     "/var/log/named/queries.log",
@@ -9673,6 +9837,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [ixfrFromDifferences, setIxfrFromDifferences] = useState("");
   const [maxJournalSize, setMaxJournalSize] = useState("");
   const [notifyDefer, setNotifyDefer] = useState("");
+  const [staleRefreshTime, setStaleRefreshTime] = useState("");
+  const [maxRecursionQueries, setMaxRecursionQueries] = useState("");
+  const [maxQueryCount, setMaxQueryCount] = useState("");
   // dnsdist front for PowerDNS (#146 Phase 2).
   const [dnsdistEnabled, setDnsdistEnabled] = useState(false);
   const [dnsdistMaxQps, setDnsdistMaxQps] = useState("");
@@ -9693,6 +9860,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [forwardTransport, setForwardTransport] = useState("do53");
   const [forwardTlsHostname, setForwardTlsHostname] = useState("");
   const [forwardTlsVerify, setForwardTlsVerify] = useState(true);
+  const [dnstap, setDnstap] = useState<DnstapForm>(() => dnstapForm(null));
   const [dirty, setDirty] = useState(false);
   const [saved, setSaved] = useState(false);
   // The options the form was last filled from. A Save sends only what differs
@@ -9722,11 +9890,14 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setAllowNotify((o.allow_notify ?? []).join(", "));
     setAllowQueryCache((o.allow_query_cache ?? []).join(", "));
     setBlackhole((o.blackhole ?? []).join(", "));
+    setUpdateForwarding((o.allow_update_forwarding ?? []).join(", "));
     setQueryLogEnabled(o.query_log_enabled);
     setResponseLogEnabled(o.response_log_enabled);
+    setQueryLogSampleRate(String(o.query_log_sample_rate ?? 1));
     setQueryLogChannel(o.query_log_channel);
     setQueryLogFile(o.query_log_file);
     setQueryLogSeverity(o.query_log_severity);
+    setDnstap(dnstapForm(o.dnstap));
     setRrlEnabled(o.rrl_enabled);
     setRrlRps(o.rrl_responses_per_second);
     setRrlWindow(o.rrl_window);
@@ -9745,6 +9916,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setIxfrFromDifferences(o.ixfr_from_differences ?? "");
     setMaxJournalSize(o.max_journal_size?.toString() ?? "");
     setNotifyDefer(o.notify_defer?.toString() ?? "");
+    setStaleRefreshTime(o.stale_refresh_time?.toString() ?? "");
+    setMaxRecursionQueries(o.max_recursion_queries?.toString() ?? "");
+    setMaxQueryCount(o.max_query_count?.toString() ?? "");
     setDnsdistEnabled(o.dnsdist_enabled);
     setDnsdistMaxQps(o.dnsdist_max_qps_per_client?.toString() ?? "");
     setDnsdistAction(o.dnsdist_action);
@@ -9934,13 +10108,19 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       allow_notify: list(allowNotify),
       allow_query_cache: list(allowQueryCache),
       blackhole: list(blackhole),
+      allow_update_forwarding: list(updateForwarding),
       query_log_enabled: queryLogEnabled,
       // Only meaningful with query logging on; the API 422s the other
       // combination, so never send it (#914).
       response_log_enabled: queryLogEnabled && responseLogEnabled,
+      query_log_sample_rate: Math.max(
+        1,
+        Math.floor(Number(queryLogSampleRate)) || 1,
+      ),
       query_log_channel: queryLogChannel,
       query_log_file: queryLogFile,
       query_log_severity: queryLogSeverity,
+      dnstap: dnstapBody(dnstap, filledFrom?.dnstap),
       rrl_enabled: rrlEnabled,
       rrl_responses_per_second: rrlRps,
       rrl_window: rrlWindow,
@@ -9959,6 +10139,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       ixfr_from_differences: ixfrFromDifferences || null,
       max_journal_size: numOrNull(maxJournalSize),
       notify_defer: numOrNull(notifyDefer),
+      stale_refresh_time: numOrNull(staleRefreshTime),
+      max_recursion_queries: numOrNull(maxRecursionQueries),
+      max_query_count: numOrNull(maxQueryCount),
       dnsdist_enabled: dnsdistEnabled,
       dnsdist_max_qps_per_client: numOrNull(dnsdistMaxQps),
       dnsdist_action: dnsdistAction,
@@ -9995,11 +10178,14 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       allow_notify: o.allow_notify ?? [],
       allow_query_cache: o.allow_query_cache ?? [],
       blackhole: o.blackhole ?? [],
+      allow_update_forwarding: o.allow_update_forwarding ?? [],
       query_log_enabled: o.query_log_enabled,
       response_log_enabled: o.query_log_enabled && o.response_log_enabled,
+      query_log_sample_rate: o.query_log_sample_rate ?? 1,
       query_log_channel: o.query_log_channel,
       query_log_file: o.query_log_file,
       query_log_severity: o.query_log_severity,
+      dnstap: dnstapBody(dnstapForm(o.dnstap), o.dnstap),
       rrl_enabled: o.rrl_enabled,
       rrl_responses_per_second: o.rrl_responses_per_second,
       rrl_window: o.rrl_window,
@@ -10018,6 +10204,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       ixfr_from_differences: o.ixfr_from_differences ?? null,
       max_journal_size: o.max_journal_size ?? null,
       notify_defer: o.notify_defer ?? null,
+      stale_refresh_time: o.stale_refresh_time ?? null,
+      max_recursion_queries: o.max_recursion_queries ?? null,
+      max_query_count: o.max_query_count ?? null,
       dnsdist_enabled: o.dnsdist_enabled,
       dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
       dnsdist_action: o.dnsdist_action,
@@ -10061,6 +10250,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         allow_notify: "Allow notify",
         allow_query_cache: "Allow query cache",
         blackhole: "Blackhole",
+        allow_update_forwarding: "Allow update forwarding",
         rrl_exempt_clients: "RRL exempt clients",
       },
       OPTIONS_RELOAD_HINT,
@@ -10572,6 +10762,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             "serve_stale_enabled",
             "stale_answer_ttl",
             "max_stale_ttl",
+            "stale_refresh_time",
+            "max_recursion_queries",
+            "max_query_count",
           )}
           <label className="flex items-center gap-2 cursor-pointer text-sm">
             <input
@@ -10696,8 +10889,55 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                   placeholder="default"
                 />
               </Field>
+              <Field label="stale-refresh-time (seconds)">
+                <input
+                  type="number"
+                  min={0}
+                  className={inputCls}
+                  value={staleRefreshTime}
+                  disabled={lock("stale_refresh_time")}
+                  title={lockTitle("stale_refresh_time")}
+                  onChange={(e) => {
+                    setStaleRefreshTime(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="default"
+                />
+              </Field>
             </div>
           )}
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="max-recursion-queries">
+              <input
+                type="number"
+                min={1}
+                className={inputCls}
+                value={maxRecursionQueries}
+                disabled={lock("max_recursion_queries")}
+                title={lockTitle("max_recursion_queries")}
+                onChange={(e) => {
+                  setMaxRecursionQueries(e.target.value);
+                  setDirty(true);
+                }}
+                placeholder="BIND default"
+              />
+            </Field>
+            <Field label="max-query-count">
+              <input
+                type="number"
+                min={1}
+                className={inputCls}
+                value={maxQueryCount}
+                disabled={lock("max_query_count")}
+                title={lockTitle("max_query_count")}
+                onChange={(e) => {
+                  setMaxQueryCount(e.target.value);
+                  setDirty(true);
+                }}
+                placeholder="BIND default"
+              />
+            </Field>
+          </div>
         </div>
       </div>
 
@@ -11338,7 +11578,40 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             server never queries. BIND9 only. Blank = none.
           </p>
         </Field>
+        <Field label="allow-update-forwarding (comma-separated CIDRs / ACL names)">
+          <input
+            className={inputCls}
+            value={updateForwarding}
+            disabled={lock("allow_update_forwarding")}
+            title={lockTitle("allow_update_forwarding")}
+            onChange={(e) => {
+              setUpdateForwarding(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="none"
+          />
+          <p className="text-xs text-muted-foreground">
+            Clients whose dynamic updates a secondary forwards to its primary
+            (BIND9 only). A grant: blank = none, the default. The primary sees
+            the forwarded update as coming from this secondary, so listing{" "}
+            <code>any</code> or a wide range lets those clients through any
+            address-based allow-update on the primary; prefer a narrow range or{" "}
+            <code>key &lt;name&gt;</code>. A secondary zone can set its own list
+            through the API.
+          </p>
+        </Field>
       </div>
+
+      <DnstapCard
+        form={dnstap}
+        onChange={(next) => {
+          setDnstap(next);
+          setDirty(true);
+        }}
+        disabled={lock("dnstap")}
+        lockTitle={lockTitle("dnstap")}
+        note={note("dnstap")}
+      />
 
       <div className={card}>
         <div className="flex items-center justify-between">
@@ -11396,6 +11669,29 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                 </span>
               </span>
             </label>
+            {/* Sampling (#4730): the agent ships one query in N and keeps
+                exact counters for all of them. */}
+            <Field label="Sample 1 in N queries">
+              <input
+                type="number"
+                min={1}
+                step={1}
+                disabled={lock("query_log_sample_rate")}
+                className={selCls}
+                value={queryLogSampleRate}
+                aria-label="Query log sample rate"
+                onChange={(e) => {
+                  setQueryLogSampleRate(e.target.value);
+                  setDirty(true);
+                }}
+              />
+              <span className="mt-0.5 block text-xs text-muted-foreground">
+                1 logs every query. At N above 1 the agent ships one query in N
+                (plus every SERVFAIL and REFUSED when response logging is on)
+                and keeps exact counters for the rest: totals, query types and
+                response codes stay exact, top names and clients approximate.
+              </span>
+            </Field>
             <Field label="Severity">
               <select
                 disabled={lock("query_log_severity")}
@@ -15862,6 +16158,44 @@ export function ZoneTreeRows({
   );
 }
 
+/** #5941 — every group's servers, for the fleet-wide "version differs" list. */
+function DnsVersionSkewList({
+  groups,
+  groupsLoading,
+  groupsError,
+  onOpenGroup,
+  onClear,
+}: {
+  groups: DNSServerGroup[];
+  groupsLoading: boolean;
+  groupsError: unknown;
+  onOpenGroup: (groupId: string) => void;
+  onClear: () => void;
+}) {
+  const queries = useQueries({
+    queries: groups.map((g) => ({
+      queryKey: ["dns-servers", g.id],
+      queryFn: () => dnsApi.listServers(g.id),
+    })),
+  });
+  return (
+    <AgentVersionSkewList
+      kind="DNS"
+      servers={queries.flatMap((q, i) =>
+        (q.data ?? []).map((s) => ({
+          ...s,
+          groupId: groups[i].id,
+          groupName: groups[i].name,
+        })),
+      )}
+      loading={groupsLoading || queries.some((q) => q.isLoading)}
+      error={groupsError ?? queries.find((q) => q.error)?.error}
+      onOpenGroup={onOpenGroup}
+      onClear={onClear}
+    />
+  );
+}
+
 // ── Main DNS Page ─────────────────────────────────────────────────────────────
 
 type Selection =
@@ -15897,6 +16231,9 @@ export function DNSPage() {
   // Zone the deep-link targeted — used below to clear the highlight as
   // soon as the operator switches to a different zone (one-shot).
   const highlightTargetZoneRef = useRef<string | null>(null);
+
+  // #5941 — with no group picked, "version differs" lists every group's.
+  const [onlyDiffers, setOnlyDiffers] = useVersionDiffersFilter();
 
   // Update selection state + URL search params together. Preserves `tab`
   // when staying within the same group; clears it when switching groups.
@@ -16219,7 +16556,21 @@ export function DNSPage() {
 
       {/* ── Main panel ── */}
       <div className="flex-1 overflow-hidden">
-        {!selection && (
+        {!selection && onlyDiffers && (
+          <DnsVersionSkewList
+            groups={groups}
+            groupsLoading={isLoading}
+            groupsError={groupsError}
+            onOpenGroup={(id) => {
+              const group = groups.find((g: DNSServerGroup) => g.id === id);
+              if (!group) return;
+              setExpandedGroups((prev) => new Set([...prev, id]));
+              setSelection({ type: "group", group });
+            }}
+            onClear={() => setOnlyDiffers(false)}
+          />
+        )}
+        {!selection && !onlyDiffers && (
           <div className="flex h-full items-center justify-center">
             <div className="text-center">
               <Globe className="h-12 w-12 text-muted-foreground/20 mx-auto mb-3" />

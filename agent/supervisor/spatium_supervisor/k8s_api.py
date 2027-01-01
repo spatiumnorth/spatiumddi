@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -2830,6 +2831,55 @@ def control_plane_resources(
     return out
 
 
+#: #5582 — how far past the current size ``_postgres_across_shrink`` looks for
+#: the control plane the live Postgres limit was sized for.
+_SHRINK_LOOKBACK_NODES = 32
+
+
+def _postgres_across_shrink(
+    sized: dict[str, Any], mem_total_mib: int | None, cp_size: int, current_doc: dict
+) -> dict[str, Any]:
+    """PURE (#5582): ``sized``, the ``postgresql`` block of
+    ``control_plane_resources``, with the memory limit and ``max_connections``
+    that are live in ``current_doc`` kept when they are exactly what this
+    release sizes for a LARGER control plane on the same RAM.
+
+    The limit holds the connections ``cp_size`` nodes can open (#2156), so it
+    fell with the node count, and CloudNativePG restarts an instance to change
+    its limit. After a demote to one node there is one instance left to
+    restart: the database went away for the length of the restart, the api with
+    it, and nothing had been gained, because a limit is a ceiling and not a
+    reservation. The larger limit also holds every connection the smaller
+    control plane can open, and a later promote back finds it in place.
+
+    The two are kept as the pair one size gives, so whatever else is live (a
+    RAM change, #1585; a release that sizes differently; a hand edit of a key
+    the supervisor owns) is replaced by ``sized`` as before. ``shared_buffers``
+    and the memory request do not depend on the node count."""
+
+    def live(*keys: str) -> Any:
+        node: Any = current_doc
+        for key in keys:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node
+
+    if not mem_total_mib or mem_total_mib <= 0:
+        return sized
+    limit = live("postgresql", "resources", "limits", "memory")
+    connections = live("postgresql", "cnpg", "parameters", "max_connections")
+    for size in range(cp_size + 1, cp_size + 1 + _SHRINK_LOOKBACK_NODES):
+        larger = control_plane_sizing(mem_total_mib, size)
+        if (limit, connections) == (f"{larger['postgres']}Mi", str(larger["max_connections"])):
+            return _deep_merge(
+                sized,
+                {
+                    "resources": {"limits": {"memory": limit}},
+                    "cnpg": {"parameters": {"max_connections": connections}},
+                },
+            )
+    return sized
+
+
 def node_memory_mib() -> int | None:
     """MemTotal from /proc/meminfo in MiB; ``None`` when unreadable."""
     try:
@@ -3086,6 +3136,128 @@ def _synchronous_override(cfg: Any, instances: int, current_doc: dict) -> dict[s
     return {"synchronous": {"enabled": False}} if was_on else {}
 
 
+#: #6129 — written beside ``frontend.trustedProxyCidrs`` whenever this
+#: supervisor wrote it, so an empty setting clears only its own value and never
+#: one an operator put into the HelmChartConfig by hand. The chart ignores it.
+_TRUSTED_PROXY_MARKER = "trustedProxyCidrsManaged"
+
+
+def _trusted_proxy_override(cidrs: list[str] | None, current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): the ``frontend`` keys for the trusted reverse proxy.
+
+    ``None`` — the control plane did not say (one that predates the field):
+    nothing is owned, so the value in the release stays. A non-empty list is
+    written as the comma-separated string the chart puts into
+    ``FRONTEND_TRUSTED_PROXY_CIDRS``. An empty list writes ``""`` only over a
+    value this supervisor wrote (a merge cannot remove a key); otherwise
+    nothing, so an install that never used the setting keeps the values
+    firstboot rendered and records no extra helm revision (#1005).
+
+    Every entry is parsed again here: one that nginx refused would stop the
+    frontend from starting. A list with no usable entry at all changes
+    nothing."""
+    if cidrs is None:
+        return {}
+    good: list[str] = []
+    for raw in cidrs:
+        entry = str(raw).strip()
+        try:
+            # strict: host bits are not masked off, which would widen the
+            # entry. A zone id parses here and nginx refuses it.
+            if "%" in entry:
+                raise ValueError(entry)
+            good.append(str(ipaddress.ip_network(entry)))
+        except ValueError:
+            log.warning("supervisor.trusted_proxy.entry_skipped", entry=str(raw)[:64])
+    if good:
+        return {"trustedProxyCidrs": ",".join(good), _TRUSTED_PROXY_MARKER: True}
+    if cidrs:
+        return {}
+    frontend = current_doc.get("frontend")
+    if isinstance(frontend, dict) and frontend.get(_TRUSTED_PROXY_MARKER):
+        return {"trustedProxyCidrs": "", _TRUSTED_PROXY_MARKER: False}
+    return {}
+
+
+_FRONTEND_DEPLOYMENT = "spatium-control-spatiumddi-frontend"
+_TRUSTED_PROXY_ENV = "FRONTEND_TRUSTED_PROXY_CIDRS"
+
+
+def _trusted_proxy_reapply(current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): a changed value, so that helm runs after the variable was
+    removed even when the list itself did not change; otherwise the frontend
+    would trust nothing until the next upgrade. The chart ignores it."""
+    frontend = current_doc.get("frontend")
+    last = frontend.get("trustedProxyCidrsReapplied") if isinstance(frontend, dict) else 0
+    return {"trustedProxyCidrsReapplied": (last if isinstance(last, int) else 0) + 1}
+
+
+def release_trusted_proxy_env(value: str) -> tuple[bool, str | None]:
+    """#6129 — take back a hand-set ``FRONTEND_TRUSTED_PROXY_CIDRS``.
+
+    Someone who ran ``kubectl set env`` on the frontend (the only way before
+    this setting) owns that field, and helm applies server-side without
+    forcing: every upgrade of the release then fails with a conflict, the
+    setting never arrives, and nothing else in the release moves either.
+    Remove the variable, so the next helm run can set it, only when a manager
+    other than helm owns it and it differs from ``value``. Returns
+    ``(removed, error)``."""
+    path = f"/apis/apps/v1/namespaces/spatium/deployments/{_FRONTEND_DEPLOYMENT}"
+    try:
+        status, body = _request("GET", path)
+        if status != 200:
+            return False, f"GET status {status}"
+        deployment = json.loads(body)
+        containers = deployment["spec"]["template"]["spec"]["containers"]
+        env = next(c.get("env") or [] for c in containers if c.get("name") == "frontend")
+        live = next((e.get("value") for e in env if e.get("name") == _TRUSTED_PROXY_ENV), None)
+        if live is None or live == value:
+            return False, None
+        for entry in deployment["metadata"].get("managedFields") or []:
+            if entry.get("manager") == "helm":
+                continue
+            node: Any = entry.get("fieldsV1") or {}
+            for key in (
+                "f:spec",
+                "f:template",
+                "f:spec",
+                "f:containers",
+                'k:{"name":"frontend"}',
+                "f:env",
+            ):
+                node = node.get(key) or {}
+            if f'k:{{"name":"{_TRUSTED_PROXY_ENV}"}}' in node:
+                break
+        else:
+            return False, None
+        patch = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "frontend",
+                                "env": [{"name": _TRUSTED_PROXY_ENV, "$patch": "delete"}],
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        status, body = _request(
+            "PATCH",
+            path,
+            body=json.dumps(patch).encode("utf-8"),
+            content_type="application/strategic-merge-patch+json",
+        )
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:
+        return False, str(exc)
+    if status != 200:
+        return False, f"PATCH status {status}: {body[:200]!r}"
+    log.info("supervisor.trusted_proxy.hand_set_env_removed", was=str(live)[:200])
+    return True, None
+
+
 def apply_control_plane_overrides(
     cp_size: int,
     control_plane_vip: str,
@@ -3096,6 +3268,7 @@ def apply_control_plane_overrides(
     cnpg_instances: int | None = None,
     postgres_synchronous: dict[str, Any] | None = None,
     cp_target: int | None = None,
+    trusted_proxy_cidrs: list[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Durably set the spatium-control overrides: api / frontend / worker
     replicas + CNPG instances + redis sentinel replicas = ``cp_size``,
@@ -3115,13 +3288,15 @@ def apply_control_plane_overrides(
     it; the #1005 guard in ``_merge_owned_overrides`` keeps every later
     heartbeat quiet.
 
-    #2156 — the Postgres limit follows ``cp_size``, so a promote or demote
-    that moves it is also one CloudNativePG rolling restart (replicas first,
+    #2156 — the Postgres limit grows with ``cp_size``, so a promote that
+    raises it is also one CloudNativePG rolling restart (replicas first,
     then, with two or more instances, a switchover to an updated replica, so
     the primary moves to another node: the chart sets
     ``primaryUpdateMethod: switchover``, #2831; a single instance is still
     restarted in place), and a promote past four nodes is one api rollout
-    for the smaller pool.
+    for the smaller pool. #5582 — a demote keeps the limit it finds (see
+    ``_postgres_across_shrink``): lowering it bought nothing and restarted
+    the one instance a demote to one node leaves.
 
     #1313 — CNPG instances are ``cnpg_instances`` when given: the count
     ``patch_cnpg_instances`` left on the Cluster this tick
@@ -3140,6 +3315,10 @@ def apply_control_plane_overrides(
     ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
     clamped to the CNPG instance count; ``None`` (an older control plane that
     does not send it) renders the chart defaults, i.e. asynchronous.
+
+    #6129 — ``trusted_proxy_cidrs`` is the reverse proxy the frontend nginx
+    trusts (see ``_trusted_proxy_override``). A change to it changes the
+    frontend's env, so the Deployment rolls; an unchanged one writes nothing.
 
     #285 Phase 6 — ``web_ui_allowed_cidrs`` (empty = open) also lands on the
     frontend as ``loadBalancerSourceRanges``, so the MetalLB VIP path is
@@ -3186,6 +3365,14 @@ def apply_control_plane_overrides(
         "tolerations": _CONTROL_PLANE_FAST_EVICT,
     }
     sized = control_plane_resources(mem_total_mib, cpu_count, cp_size)
+    # #6129 — on every beat with a list set, not only when it is written: a
+    # release already failing on a hand-set variable has its values in place.
+    env_removed = False
+    wanted = _trusted_proxy_override(trusted_proxy_cidrs, {}).get("trustedProxyCidrs")
+    if wanted:
+        env_removed, env_err = release_trusted_proxy_env(wanted)
+        if env_err:
+            log.warning("supervisor.trusted_proxy.env_check_failed", error=env_err)
 
     def owned(current_doc: dict) -> dict[str, Any]:
         # The slot-image mirror latch (#787) reads the live document, so
@@ -3204,7 +3391,9 @@ def apply_control_plane_overrides(
             | {
                 "controlPlaneVIP": vip,
                 "loadBalancerSourceRanges": cidrs,
-            },
+            }
+            | _trusted_proxy_override(trusted_proxy_cidrs, current_doc)
+            | (_trusted_proxy_reapply(current_doc) if env_removed else {}),
             "worker": dict(scaled) | sized.get("worker", {}),
             "slotImageMirror": {
                 "enabled": _slot_image_mirror_enabled(cp_size, current_doc)
@@ -3237,7 +3426,10 @@ def apply_control_plane_overrides(
                         current_doc,
                     )
                 },
-                sized.get("postgresql", {}),
+                # #5582 — a render for fewer nodes does not lower the limit.
+                _postgres_across_shrink(
+                    sized.get("postgresql", {}), mem_total_mib, cp_size, current_doc
+                ),
             ),
             # ``kind`` is stated, not assumed: ``sentinel.replicas`` is only
             # read by the chart under ``kind: sentinel``, and firstboot is the
@@ -3792,6 +3984,33 @@ def _merge_patch(target: Any, patch: Any) -> Any:
     return merged
 
 
+def _coredns_rollout_settled(dep: dict) -> bool:
+    """PURE (#5582): whether every CoreDNS pod runs the Deployment's current
+    template, and one of them answers when more than one is wanted.
+
+    The other half of #750's question. A rollout that cannot finish on one node
+    always has a pod of an OLDER template (the one that holds the node), so
+    ``updatedReplicas`` is below ``replicas``. With one replica wanted and
+    none of an older template there is nothing to heal, ready or not: the pod
+    is starting, after a reboot say. A status that is missing, unreadable or
+    older than the spec settles nothing."""
+    status = dep.get("status")
+    if not isinstance(status, dict):
+        return False
+    try:
+        generation = int((dep.get("metadata") or {}).get("generation") or 0)
+        observed = int(status.get("observedGeneration") or 0)
+        pods = int(status.get("replicas") or 0)
+        updated = int(status.get("updatedReplicas") or 0)
+        ready = int(status.get("readyReplicas") or 0)
+        wanted = int((dep.get("spec") or {}).get("replicas") or 0)
+    except (TypeError, ValueError):
+        return False
+    if generation < 1 or observed < generation or updated != pods:
+        return False
+    return wanted <= 1 or ready >= 1
+
+
 def ensure_coredns_ha() -> tuple[bool, str | None]:
     """Match the k3s-bundled CoreDNS to the cluster's NODE COUNT — returns
     (changed, error); ``(False, None)`` means converged or deferred.
@@ -3862,6 +4081,19 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     many hostname domains exist, and they survive NotReady, so a node
     *outage* cannot scale cluster DNS down at the moment #590 needs it up.
 
+    #5582 — a demote to one node keeps the template it finds. Putting the
+    stock one back is a rollout, and it replaced the only CoreDNS pod the last
+    node has: for the seconds until its successor was up nothing on the node
+    resolved a name, in the same minute in which the api and Postgres were
+    being sized down. The required spread costs a lone pod nothing (there is
+    no second pod for it to repel), and at one replica a later rollout cannot
+    deadlock on it, because ``maxUnavailable: 1`` then lets the old pod go
+    first. So once every pod runs the HA template and one answers
+    (``_coredns_rollout_settled``), only ``replicas`` changes, and promoting
+    again only scales. #750's stuck rollout has a pod of an older template by
+    definition and still goes back to stock, as does any template this build
+    does not send.
+
     Consequences worth knowing:
 
     * A fresh single-node install is now a total no-op. Stock already *is*
@@ -3925,7 +4157,15 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     # "not what we send", and all get repaired. Tolerations we do not manage
     # ride along in ``keep``, so this never fights another controller.
     keep = [t for t in tolerations if t.get("key") not in _FAST_EVICT_KEYS]
-    if want_ha:
+    # #5582 — the last node of a demote: its pod already runs the HA template,
+    # so leave that alone and change the replica count only.
+    keep_spread = (
+        not want_ha
+        and keep == tolerations
+        and affinity.get("podAntiAffinity") == _COREDNS_SPREAD["podAntiAffinity"]
+        and _coredns_rollout_settled(dep)
+    )
+    if want_ha or keep_spread:
         affinity_patch: Any = _COREDNS_SPREAD
     elif set(affinity) <= {"podAntiAffinity"}:
         # ``null`` DELETES the key under a JSON merge-patch, restoring the
@@ -3957,6 +4197,21 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     )
 
     if current_replicas == desired and not rewrites_template:
+        return False, None
+
+    ready = int((dep.get("status") or {}).get("readyReplicas") or 0) if keep_spread else 0
+    if ready > registered:
+        # #5582 — more DNS pods read ready than there are nodes, so some of
+        # them belong to a node that is gone: they keep their last status until
+        # Kubernetes collects them, about a minute after the Node. Kubernetes
+        # picks which ready pod a scale-down deletes, and it could pick the one
+        # on this node and keep one of theirs. Wait for the next heartbeat.
+        log.info(
+            "supervisor.k8s_api.coredns_scale_deferred",
+            registered_nodes=registered,
+            ready_pods=ready,
+            desired_replicas=desired,
+        )
         return False, None
 
     if rewrites_template and schedulable < desired:
@@ -4002,7 +4257,7 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
             "supervisor.k8s_api.coredns_reconciled",
             registered_nodes=registered,
             replicas=desired,
-            shape="ha" if want_ha else "stock",
+            shape="ha" if want_ha else "kept" if keep_spread else "stock",
         )
         return True, None
     return False, f"kubeapi status {status}: {resp[:200]!r}"

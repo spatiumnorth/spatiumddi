@@ -804,6 +804,7 @@ async def test_sweep_counts_a_skip_separately_from_an_unreachable_registry(
     every tick — the exact mislabelling #986 exists to remove."""
     from app.models.domain import Domain
     from app.services.domain_refresh import refresh_one_domain
+    from app.services.whois import WhoisError
 
     async def _lookup_fails(name: str) -> None:
         return None
@@ -813,6 +814,12 @@ async def test_sweep_counts_a_skip_separately_from_an_unreachable_registry(
 
     monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _lookup_fails)
     monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _absent)
+
+    # #6190 — a public name without RDAP goes on to port-43 WHOIS.
+    async def _no_whois(tld: str) -> str:
+        raise WhoisError("connect_timeout", "whois.iana.org")
+
+    monkeypatch.setattr("app.services.whois.server_for", _no_whois)
 
     skipped = Domain(name="corp.lan")
     broken = Domain(name="example.io")

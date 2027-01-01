@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Antenna, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Antenna, Pencil, Plus, RefreshCw, Trash2, Upload } from "lucide-react";
 
 import {
   formatApiError,
@@ -24,6 +24,7 @@ import { IPAddressPicker } from "@/components/IPAddressPicker";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { LoRaWANImportModal } from "@/pages/network/LoRaWANImportModal";
 
 // LoRaWAN registry (issue #4747, part of #543). Documentation only: no
 // page here talks to a gateway or a network server, and SpatiumDDI never
@@ -40,6 +41,10 @@ const CHANNEL_PLANS: LoRaWANChannelPlan[] = [
   "CN470",
   "AU915",
   "AS923",
+  "AS923-1",
+  "AS923-2",
+  "AS923-3",
+  "AS923-4",
   "KR920",
   "IN865",
   "RU864",
@@ -85,6 +90,7 @@ export function LoRaWANPage() {
   const [search, setSearch] = useState("");
   const [modal, setModal] = useState<TargetKey | null>(null);
   const [del, setDel] = useState<DelTarget | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const netidsQ = useQuery({
     queryKey: ["lorawan-netids"],
@@ -178,7 +184,7 @@ export function LoRaWANPage() {
               talks to a network server.
             </p>
           </div>
-          <div className="flex flex-shrink-0 items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <HeaderButton
               icon={RefreshCw}
               iconClassName={
@@ -187,6 +193,14 @@ export function LoRaWANPage() {
               onClick={invalidate}
             >
               Refresh
+            </HeaderButton>
+            <HeaderButton
+              icon={Upload}
+              disabled={!canWrite}
+              title={writeGate.title}
+              onClick={() => setImportOpen(true)}
+            >
+              Import
             </HeaderButton>
             <HeaderButton
               icon={Plus}
@@ -374,6 +388,12 @@ export function LoRaWANPage() {
         </section>
       </div>
 
+      {importOpen && (
+        <LoRaWANImportModal
+          onClose={() => setImportOpen(false)}
+          onImported={invalidate}
+        />
+      )}
       {modal?.kind === "netid" && (
         <NetIDModal row={modal.row} onClose={() => setModal(null)} />
       )}

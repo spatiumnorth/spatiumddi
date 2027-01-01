@@ -69,10 +69,12 @@ export const routes = [
   { name: "dns", path: "/dns", waitFor: "h1, h2" },
   { name: "dhcp", path: "/dhcp", waitFor: "h1, h2" },
   { name: "vlans", path: "/vlans", waitFor: "h1, h2" },
+  { name: "dns-simulator", path: "/tools/dns-simulator", waitFor: "h1" },
 
   // ── Operator surfaces (post-2026.04.26) ────────────────────────────
   { name: "logs", path: "/logs", waitFor: "h1, h2" },
   { name: "trash", path: "/admin/trash", waitFor: "h1, h2" },
+  { name: "handbook", path: "/reports/handbook", waitFor: "h1, h2" },
   { name: "platform-insights", path: "/admin/platform-insights", waitFor: "h1, h2" },
   // The sidebar's "Integrations" entry has no page of its own; the roll-up lives on
   // the dashboard's Integrations tab.
@@ -225,6 +227,12 @@ export const routes = [
     crop: { text: "Every location lookup", up: 1 },
   },
   {
+    name: "ct-watch",
+    path: "/network/ct-watch",
+    waitFor: "h1, h2",
+    modules: ["security.ct_watch"],
+  },
+  {
     name: "tenants",
     path: "/admin/tenants",
     waitFor: "h1, h2",
@@ -277,5 +285,30 @@ export const routes = [
     highlight: { text: "Answered by", up: 1 },
     cropTo: { text: "Answered by", up: 2 },
     cropPad: 6,
+  },
+  {
+    // The report over the demo seed: corp.example.com's A records, against IPAM.
+    name: "dns-dangling-records",
+    path: "/dns/dangling",
+    waitFor: "h1, h2",
+    steps: [{ waitFor: { css: "table tbody tr" } }],
+  },
+  {
+    // Query-log sampling (#4730). The field shows only with query logging on,
+    // so the step ticks Enable (nothing is saved) and crops the card.
+    name: "dns-group-options-query-sampling",
+    path: "/dns",
+    waitFor: "h1, h2",
+    steps: [
+      ...dnsGroupTab("Options"),
+      { scroll: { role: "heading", name: "Query Logging" } },
+      {
+        click: {
+          css: "div:has(> div > h4:has-text('Query Logging')) > div:first-child input[type=checkbox]",
+        },
+      },
+      { waitFor: { label: "Query log sample rate" } },
+    ],
+    crop: { role: "heading", name: "Query Logging", up: 2 },
   },
 ];

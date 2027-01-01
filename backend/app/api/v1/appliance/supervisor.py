@@ -209,6 +209,7 @@ from app.services.appliance.storage_health import (
 )
 from app.services.appliance.syslog import syslog_bundle
 from app.services.appliance.tls_pins import signed_pin_set
+from app.services.appliance.trusted_proxy import usable_entries
 from app.services.appliance.var_disk import (
     reading_is_fresh,
     staging_shortfall,
@@ -218,6 +219,7 @@ from app.services.appliance.var_disk import (
 from app.services.appliance.web_ui_scope import effective_web_ui_cidrs
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
+from app.services.looking_glass.bmp_firewall import bmp_firewall_inputs
 from app.services.upgrades import shared_tags as upgrade_shared_tags
 from app.services.upgrades.safety import assert_no_upgrade_in_flight
 from app.services.upgrades.schema_rollback import check_release_can_run
@@ -2167,6 +2169,10 @@ class SupervisorRoleAssignment(BaseModel):
     # None / empty = not in a rendered HA group, and nothing is opened.
     dhcp_ha_port: int | None = None
     dhcp_ha_peer_cidrs: list[str] = Field(default_factory=list)
+    # #4625 — the Looking Glass BMP listener: its port and the host CIDRs of
+    # the configured BMP routers. None / empty = nothing is opened.
+    bmp_port: int | None = None
+    bmp_source_cidrs: list[str] = Field(default_factory=list)
 
 
 class SupervisorHeartbeatResponse(BaseModel):
@@ -2282,6 +2288,11 @@ class SupervisorHeartbeatResponse(BaseModel):
     # supervisor's in-pod render_drop_in scopes 80/443 to these CIDRs (the
     # base /etc/nftables.conf no longer opens 80/443 LAN-wide).
     web_ui_allowed_cidrs: list[str] = Field(default_factory=list)
+    # #6129 — the reverse proxy the frontend nginx trusts. The seed writes it
+    # into the spatium-control HelmChartConfig as frontend.trustedProxyCidrs;
+    # empty clears only what it wrote there itself. A supervisor that does not
+    # know the field leaves the release as it is.
+    desired_trusted_proxy_cidrs: list[str] = Field(default_factory=list)
     # #1009 — the EFFECTIVE SSH source scope: the operator's allowlist when
     # ``ssh_lockdown`` is on, and EMPTY otherwise. Non-empty is what makes
     # the supervisor's in-pod render stamp ``# spatium-ssh: retire`` and
@@ -2585,6 +2596,19 @@ async def _has_pending_desired_change(
         ).first()
         return newer is not None
     return False
+
+
+def _has_host_command(row: Appliance) -> bool:
+    """PURE (#5749): the row carries an upgrade, reboot or slot command. A
+    heartbeat is only held while it carries none, so one that appears during
+    the hold is new."""
+    return (
+        row.desired_appliance_version is not None
+        or row.reboot_requested
+        or row.clear_upgrade_requested
+        or row.desired_next_boot_slot is not None
+        or row.desired_default_slot is not None
+    )
 
 
 async def _apply_role_container_oom(db: DB, appliance: Appliance) -> None:
@@ -3838,6 +3862,36 @@ async def _supervisor_heartbeat(
                         WakeResult.SHUTDOWN,  # #3015 — api stopping: answer now
                     ):
                         break
+                    # #5749 — no wake is not "no change". A demote moves the
+                    # Redis master before it commits and publishes, so this
+                    # subscription, still on the old master, hears nothing and
+                    # is then closed. Read the row again and answer if it has
+                    # something for the node. ``long_poll`` stays True, as for
+                    # a wake: the supervisor re-arms at once.
+                    # A read that fails here must not fail the heartbeat: a
+                    # demote also moves the Postgres primary, and the hold
+                    # outlives that. Go on holding and look again next pass.
+                    try:
+                        changed = await db.get(Appliance, held_appliance_id, populate_existing=True)
+                        missed_wake = (
+                            changed is None
+                            or _heartbeat_refusal(changed) is not None
+                            or _has_host_command(changed)
+                            or await _has_pending_desired_change(
+                                db, changed, body.cluster_join_state, heartbeat_answered_at
+                            )
+                        )
+                        await db.rollback()
+                    except Exception as exc:  # noqa: BLE001 — a DB blip, not a refusal
+                        logger.warning(
+                            "supervisor_heartbeat_hold_read_failed",
+                            appliance_id=str(held_appliance_id),
+                            error=str(exc),
+                        )
+                        await db.rollback()
+                        continue
+                    if missed_wake:
+                        break
             # Pick up anything that committed during the hold (role /
             # firewall / desired-state edits land on other requests) before
             # building the desired-state response below, and answer what a
@@ -4222,6 +4276,7 @@ async def _supervisor_heartbeat(
         desired_metallb_bgp_advertisements=metallb_bgp_advertisements,
         metallb_hold_frrk8s_external=_frrk8s_external_hold(row),
         desired_postgres_synchronous=(dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}),
+        desired_trusted_proxy_cidrs=usable_entries(cfg_row.trusted_proxy_cidrs if cfg_row else []),
         evict_node_names=evict_names,
         replace_node_names=replace_names,
         demote_evict_node_names=demote_names,
@@ -4377,6 +4432,7 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
             dhcp_network_mode = dhcp_group.network_mode
     # #1167 — the Kea HA listener, when this node's DHCP group is an HA pair.
     dhcp_ha_port, dhcp_ha_peer_cidrs = await dhcp_ha_firewall_inputs(db, row)
+    bmp_port, bmp_source_cidrs = await bmp_firewall_inputs(db, row)
 
     # #170 Wave D follow-up — only ship the bootstrap PSK to
     # supervisors whose appliance has the matching role assigned.
@@ -4426,6 +4482,8 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
         dns_encrypted_udp_ports=dns_encrypted_udp_ports,
         dhcp_ha_port=dhcp_ha_port,
         dhcp_ha_peer_cidrs=dhcp_ha_peer_cidrs,
+        bmp_port=bmp_port,
+        bmp_source_cidrs=bmp_source_cidrs,
     )
 
 

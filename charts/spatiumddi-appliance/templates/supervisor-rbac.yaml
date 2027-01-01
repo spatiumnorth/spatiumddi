@@ -275,7 +275,8 @@ rules:
     # all Service/pod-FQDN resolution — api readiness's Postgres + Redis
     # lookups included — for 5 minutes). A single-node box is held at the
     # stock shape instead, because the HA pod template cannot schedule there
-    # and deadlocks the rollout. resourceNames-pinned to coredns; the node
+    # and deadlocks the rollout; a node that a demote left alone keeps the HA
+    # pod it already runs (#5582). resourceNames-pinned to coredns; the node
     # count reads through the ``nodes`` LIST verb granted earlier in this rule
     # list.
   - apiGroups: ["apps"]

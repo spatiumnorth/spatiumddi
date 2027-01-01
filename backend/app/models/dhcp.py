@@ -309,6 +309,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # #5941 — since when an alert pass has found ``agent_version`` to be
+    # another release than the control plane's; NULL while it is not (or is
+    # not known). The clock of the ``agent_version_skew`` rule.
+    version_skew_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # What the agent says it can render, from its last heartbeat (e.g.
     # ``["ha_peer_tls"]``). NULL / missing entry = the agent predates the
     # feature; an older agent sends nothing and the heartbeat records ``[]``.
@@ -383,6 +389,9 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     discover_watch_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
     agent_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     # ── #3143 which agent PROCESS owns this server identity ──
     #

@@ -208,6 +208,23 @@ def is_installed_target(installed: str | None, target: str | None) -> bool:
     return night is not None and night == _nightly_day_target(target)
 
 
+def version_skew(version: str | None, reference: str | None) -> str:
+    """How the release ``version`` stands to the release ``reference`` (#5941):
+    ``"same"``, ``"behind"``, ``"ahead"`` or ``"unknown"``.
+
+    ``"unknown"`` when either side is not a release: a dev or nightly build,
+    a placeholder, or a version never reported. Such a build is never called
+    behind.
+    """
+    mine = parse_release(version)
+    theirs = parse_release(reference)
+    if mine is None or theirs is None:
+        return "unknown"
+    if mine == theirs:
+        return "same"
+    return "behind" if mine < theirs else "ahead"
+
+
 def update_offered(latest: str | None, running: str | None) -> bool:
     """True when ``latest`` is a release strictly newer than ``running``.
 

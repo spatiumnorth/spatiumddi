@@ -1,7 +1,7 @@
 """Operator Copilot tools — BGP Looking Glass (issue #566).
 
 Read-only surface over the ``bgp_lg_route`` / ``bgp_lg_peer`` /
-``looking_glass_collector`` tables the collector daemon maintains via its
+``looking_glass_collector`` / ``bgp_lg_bmp_router`` tables the collector daemon maintains via its
 register/heartbeat/routes-push agent chain, plus one ``propose_*`` write to
 create a new peer session. All tagged ``module="network.looking_glass"`` so
 they disappear when the feature module is off.
@@ -25,7 +25,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+    installed_view_clause,
+)
 from app.services.ai.tools.base import register_tool
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
 
@@ -46,6 +52,7 @@ def _route_dict(row: BGPLGRoute) -> dict[str, Any]:
         "large_communities": list(row.large_communities or []),
         "ext_communities": list(row.ext_communities or []),
         "route_distinguisher": row.route_distinguisher,
+        "rib_view": row.rib_view,
         "rpki_status": row.rpki_status,
         "is_best": row.is_best,
         "matched_block_id": str(row.matched_block_id) if row.matched_block_id else None,
@@ -80,6 +87,8 @@ def _session_dict(peer: BGPLGPeer, collector_name: str | None) -> dict[str, Any]
         "last_flap_at": peer.last_flap_at.isoformat() if peer.last_flap_at else None,
         "rpki_invalid_count": peer.rpki_invalid_count,
         "enabled": peer.enabled,
+        "source": peer.source,
+        "last_down_reason": peer.last_down_reason,
     }
 
 
@@ -111,6 +120,14 @@ class FindBgpRoutesArgs(BaseModel):
         default=None, description="'valid' | 'invalid' | 'unknown' (from ROA coverage at ingest)."
     )
     best_path_only: bool = Field(default=False, description="Only the best path per prefix.")
+    rib_view: str | None = Field(
+        default=None,
+        description=(
+            "'bgp' (collector peering), or a BMP view: 'pre_policy', 'post_policy', "
+            "'loc_rib'. Omitted: everything except pre_policy, which includes routes "
+            "the router's inbound policy rejected."
+        ),
+    )
     include_withdrawn: bool = Field(
         default=False, description="Include routes that have been withdrawn from the RIB."
     )
@@ -169,6 +186,10 @@ async def find_bgp_routes(db: AsyncSession, user: User, args: FindBgpRoutesArgs)
         stmt = stmt.where(BGPLGRoute.is_best.is_(True))
     if not args.include_withdrawn:
         stmt = stmt.where(BGPLGRoute.withdrawn_at.is_(None))
+    if args.rib_view:
+        stmt = stmt.where(BGPLGRoute.rib_view == args.rib_view)
+    else:
+        stmt = stmt.where(installed_view_clause())
     stmt = stmt.order_by(BGPLGRoute.prefix).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
     return {"routes": [_route_dict(r) for r in rows], "count": len(rows)}
@@ -202,6 +223,7 @@ async def count_bgp_routes(
         select(BGPLGRoute.peer_id, BGPLGPeer.name, BGPLGRoute.rpki_status, func.count())
         .select_from(BGPLGRoute)
         .join(BGPLGPeer, BGPLGRoute.peer_id == BGPLGPeer.id)
+        .where(installed_view_clause())
         .group_by(BGPLGRoute.peer_id, BGPLGPeer.name, BGPLGRoute.rpki_status)
     )
     if args.peer_id is not None:
@@ -253,7 +275,7 @@ async def get_bgp_route(db: AsyncSession, user: User, args: GetBgpRouteArgs) -> 
     stmt = (
         select(BGPLGRoute, BGPLGPeer.name)
         .join(BGPLGPeer, BGPLGRoute.peer_id == BGPLGPeer.id)
-        .where(BGPLGRoute.prefix == normalized)
+        .where(BGPLGRoute.prefix == normalized, installed_view_clause())
     )
     if not args.include_withdrawn:
         stmt = stmt.where(BGPLGRoute.withdrawn_at.is_(None))
@@ -360,6 +382,56 @@ async def find_bgp_lg_sessions(
     }
 
 
+# ── find_bgp_bmp_routers ─────────────────────────────────────────────
+
+
+class FindBmpRoutersArgs(BaseModel):
+    collector_id: UUID | None = Field(default=None, description="Restrict to one collector.")
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@register_tool(
+    name="find_bgp_bmp_routers",
+    permission=("read", "bgp_lg_peer"),
+    description=(
+        "List the routers that send BMP (BGP Monitoring Protocol) to a BGP Looking "
+        "Glass collector, with their connection state, system name, enabled views "
+        "(pre_policy / post_policy / loc_rib), path count and last error. Use for "
+        "'is BMP from the core router connected?'."
+    ),
+    args_model=FindBmpRoutersArgs,
+    category="network",
+    module=_MODULE,
+    default_enabled=True,
+)
+async def find_bgp_bmp_routers(
+    db: AsyncSession, user: User, args: FindBmpRoutersArgs
+) -> dict[str, Any]:
+    stmt = select(BGPLGBMPRouter).order_by(BGPLGBMPRouter.name).limit(args.limit)
+    if args.collector_id is not None:
+        stmt = stmt.where(BGPLGBMPRouter.collector_id == args.collector_id)
+    rows = (await db.execute(stmt)).scalars().all()
+    return {
+        "routers": [
+            {
+                "id": str(r.id),
+                "name": r.name,
+                "collector_id": str(r.collector_id),
+                "source_address": str(r.source_address),
+                "enabled": r.enabled,
+                "views": list(r.views or []),
+                "state": r.state,
+                "sys_name": r.sys_name,
+                "route_count": r.route_count,
+                "max_routes": r.max_routes,
+                "last_error": r.last_error,
+            }
+            for r in rows
+        ],
+        "count": len(rows),
+    }
+
+
 # ── find_vrf_learned_routes ──────────────────────────────────────────
 
 
@@ -389,7 +461,9 @@ class FindVrfLearnedRoutesArgs(BaseModel):
 async def find_vrf_learned_routes(
     db: AsyncSession, user: User, args: FindVrfLearnedRoutesArgs
 ) -> dict[str, Any]:
-    stmt = select(BGPLGRoute).where(BGPLGRoute.matched_vrf_id == args.vrf_id)
+    stmt = select(BGPLGRoute).where(
+        BGPLGRoute.matched_vrf_id == args.vrf_id, installed_view_clause()
+    )
     if not args.include_withdrawn:
         stmt = stmt.where(BGPLGRoute.withdrawn_at.is_(None))
     stmt = stmt.order_by(BGPLGRoute.prefix).limit(args.limit)

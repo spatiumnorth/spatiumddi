@@ -2,8 +2,10 @@
 
 This page is for putting SpatiumDDI behind **your own** reverse proxy: an
 nginx, Caddy, Traefik, HAProxy or Nginx Proxy Manager host that terminates
-TLS, or a Kubernetes Ingress. It applies to Docker Compose and to the Helm
-chart. (The OS appliance serves its own HTTPS and needs none of this.)
+TLS, or a Kubernetes Ingress. It applies to Docker Compose, the Helm chart
+and the OS appliance. The appliance serves its own HTTPS and needs none of
+this unless you put a proxy in front of it; if you do, see
+[The OS appliance](#the-os-appliance).
 
 Done right it is three settings and four headers. Done wrong it fails in
 confusing ways (see the [troubleshooting table](#troubleshooting)): a redirect
@@ -38,7 +40,7 @@ browser ──https──> your proxy ──http──> SpatiumDDI frontend (ngi
 | Setting | Value | Why |
 |---|---|---|
 | **Settings → Application → Branding & URL → External URL** | the public URL, `https://ddi.example.com` | **Mandatory for OIDC and SAML** (callback / ACS URLs are built from it), recommended always. Empty means the URL is rebuilt from each request; the api logs `sso_external_url_not_set` when it falls back |
-| `FRONTEND_TRUSTED_PROXY_CIDRS` (Helm: `frontend.trustedProxyCidrs`) | the proxy's address, and nothing else | Lets the real client IP and scheme through, so the login throttle, audit log, `last_login_ip`, the Web UI allow-list and ACME source checks see the user, not the proxy, and the api sees `https` |
+| `FRONTEND_TRUSTED_PROXY_CIDRS` (Helm: `frontend.trustedProxyCidrs`; appliance: [a setting in the UI](#the-os-appliance)) | the proxy's address, and nothing else | Lets the real client IP and scheme through, so the login throttle, audit log, `last_login_ip`, the Web UI allow-list and ACME source checks see the user, not the proxy, and the api sees `https` |
 | `TRUSTED_HOSTS` | leave **unset**, or list the exact `Host` the proxy forwards | A proxy that rewrites `Host` to its upstream name gets `400` on every call; the api logs `trusted_hosts_refused_host` |
 
 ### `FRONTEND_TRUSTED_PROXY_CIDRS`
@@ -296,6 +298,71 @@ ingress:
   TLS-terminating proxy that talks http loops.
 - Plain Kubernetes manifests (`k8s/base/`): uncomment the
   `FRONTEND_TRUSTED_PROXY_CIDRS` env in `frontend.yaml`.
+
+## The OS appliance
+
+On an appliance the list is a setting, not an environment variable:
+**Appliance → Fleet → Reverse proxy** (superadmin), or
+`PUT /api/v1/appliance/trusted-proxy`. It is empty by default.
+
+1. Make the proxy reach the appliance over **https** (port 443, the control
+   plane VIP or a node address) and send the headers of section 3. The
+   appliance's certificate is the one on the Web UI Certificate card. Turn
+   streaming buffering off (section 4).
+2. Open the page **through the proxy**. It shows the address this request is
+   recorded as coming from: before the proxy is trusted, that is the proxy's
+   address as the appliance sees it.
+3. Choose **Edit…**, enter that address (every proxy, if there is a chain),
+   one per line, and save. The web UI restarts one node at a time; on a single
+   node it does not answer for a few seconds.
+4. Reload through the proxy. The page now shows your own address, and new
+   audit rows and forwarded events carry it.
+
+```bash
+curl -X PUT https://ddi.example.com/api/v1/appliance/trusted-proxy \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"cidrs": ["192.0.2.5", "2001:db8::5"]}'
+```
+
+- Entries are IPv4 or IPv6 addresses or CIDR ranges, at most 32. A range with
+  host bits set (`192.0.2.5/24`) is refused rather than widened. There is no
+  `*`.
+- **Trust the proxy and nothing else.** A listed host chooses the client
+  address the appliance believes, by sending its own `X-Forwarded-For`. It can
+  put any address into the audit log, the session list, a user's last sign-in
+  and forwarded events; avoid the per-address sign-in limit (the per-username
+  limit and account lockout still apply), or use up another address's share of
+  it; and pass an ACME account's source-address restriction. The Web UI and SSH
+  source restrictions of the firewall are not affected: they judge the address
+  that connects.
+- These are saved only with `acknowledge_broad` (the UI asks you to tick a
+  box): a range wider than `/24` (IPv4) or `/64` (IPv6), a range that contains
+  an appliance node's network, a node's own address, and anything in the
+  cluster's pod or service network (`10.42.0.0/16` and `10.43.0.0/16` unless
+  you chose others). If step 2 shows such an address, the appliance is not
+  seeing your proxy's address: do not trust it.
+- **The Web UI source restriction judges the proxy's address**, not the
+  client's: nftables and the VIP see who connects. A restriction you set must
+  include the proxy, and saving one that does not asks you to confirm.
+- A proxy that reaches the appliance through an address translation (NAT) is
+  seen with the translated address: trust what step 2 shows. A translation
+  shared with ordinary clients (a router that masquerades a whole LAN) cannot
+  be told apart from them, so do not trust it.
+- The value is in the database, so backups carry it and a restore brings it
+  back, on other hardware too. After restoring into another network, open the
+  page and check the list is still right. Restoring a backup taken before the
+  setting existed, or a factory reset of the settings, empties the list.
+- Rolling the appliance back to a release without this setting does not remove
+  it: the value stays in the `spatium-control` HelmChartConfig
+  (`frontend.trustedProxyCidrs`), and the older release has no page for it.
+  Empty the list before rolling back.
+- If you once set `FRONTEND_TRUSTED_PROXY_CIDRS` on the frontend Deployment by
+  hand (`kubectl set env`), it stays in effect while the setting is empty.
+  Saving a list replaces it: the supervisor removes the hand-set variable,
+  which would otherwise make every later upgrade of the release fail with a
+  field conflict. The same happens to a value set by hand while a list is
+  saved. To drop it without saving a list:
+  `kubectl -n spatium set env deployment/spatium-control-spatiumddi-frontend FRONTEND_TRUSTED_PROXY_CIDRS-`
 
 ## Troubleshooting
 

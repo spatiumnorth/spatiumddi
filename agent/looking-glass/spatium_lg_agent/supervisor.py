@@ -1,4 +1,4 @@
-"""Supervisor — starts gobgpd, then runs sync + RIB-poll + heartbeat threads.
+"""Supervisor — starts gobgpd, then runs sync + RIB-poll + heartbeat + BMP threads.
 
 Mirrors the DNS agent's ``supervisor.py``: the Python agent process owns
 the daemon subprocess directly (``gobgp.start_daemon`` — there is exactly
@@ -20,6 +20,7 @@ import time
 import structlog
 
 from . import gobgp
+from .bmp.station import BMPStation
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .heartbeat import HeartbeatClient
@@ -60,12 +61,16 @@ def run(cfg: AgentConfig) -> int:
 
     heartbeat = HeartbeatClient(cfg, token_ref)
     rib = RibPoller(cfg, token_ref, heartbeat)
-    syncer = SyncLoop(cfg, token_ref, heartbeat, rib, proc)
+    # #4625 — listens only while the bundle names a BMP router. Built before
+    # the sync loop, whose cached-bundle preload hands it the allow list.
+    bmp = BMPStation(cfg, token_ref)
+    syncer = SyncLoop(cfg, token_ref, heartbeat, rib, proc, bmp=bmp)
 
     threads = [
         threading.Thread(target=syncer.run, name="sync", daemon=True),
         threading.Thread(target=rib.run, name="rib-poll", daemon=True),
         threading.Thread(target=heartbeat.run, name="heartbeat", daemon=True),
+        threading.Thread(target=bmp.run, name="bmp", daemon=True),
     ]
     for t in threads:
         t.start()
@@ -78,6 +83,7 @@ def run(cfg: AgentConfig) -> int:
         heartbeat.stop()
         syncer.stop()
         rib.stop()
+        bmp.stop()
         if gobgp.daemon_running(proc):
             proc.terminate()
 

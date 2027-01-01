@@ -6,6 +6,7 @@ import { Check } from "lucide-react";
 import {
   asnsApi,
   lookingGlassApi,
+  type BGPLGRibView,
   type BGPLGRoute,
   type BGPLGRouteQuery,
   type BGPLGRpkiStatus,
@@ -125,6 +126,7 @@ type AppliedFilters = {
   peerId: string;
   bestPathOnly: boolean;
   withdrawn: boolean;
+  ribView: BGPLGRibView | "all" | "";
 };
 
 const EMPTY_FILTERS: AppliedFilters = {
@@ -135,6 +137,14 @@ const EMPTY_FILTERS: AppliedFilters = {
   peerId: "",
   bestPathOnly: false,
   withdrawn: false,
+  ribView: "",
+};
+
+const VIEW_LABELS: Record<BGPLGRibView, string> = {
+  bgp: "BGP session",
+  pre_policy: "BMP pre-policy",
+  post_policy: "BMP post-policy",
+  loc_rib: "BMP Loc-RIB",
 };
 
 export function RoutesTab({
@@ -152,6 +162,8 @@ export function RoutesTab({
   const [peerIdDraft, setPeerIdDraft] = useState(initialPeerId ?? "");
   const [bestPathOnlyDraft, setBestPathOnlyDraft] = useState(false);
   const [withdrawnDraft, setWithdrawnDraft] = useState(false);
+  const [ribViewDraft, setRibViewDraft] =
+    useState<AppliedFilters["ribView"]>("");
 
   const [applied, setApplied] = useState<AppliedFilters>({
     ...EMPTY_FILTERS,
@@ -183,6 +195,7 @@ export function RoutesTab({
       peerId: peerIdDraft,
       bestPathOnly: bestPathOnlyDraft,
       withdrawn: withdrawnDraft,
+      ribView: ribViewDraft,
     });
   }
 
@@ -218,6 +231,7 @@ export function RoutesTab({
     peer_id: applied.peerId || undefined,
     best_path_only: applied.bestPathOnly || undefined,
     withdrawn: applied.withdrawn || undefined,
+    rib_view: applied.ribView || undefined,
     limit: SEARCH_PAGE_SIZE,
     offset,
   };
@@ -232,6 +246,7 @@ export function RoutesTab({
       applied.peerId,
       applied.bestPathOnly,
       applied.withdrawn,
+      applied.ribView,
       offset,
     ],
     queryFn: () => lookingGlassApi.searchRoutes(params),
@@ -308,6 +323,23 @@ export function RoutesTab({
             ))}
           </select>
         </Field>
+        <Field label="Table">
+          <select
+            className={inputCls}
+            value={ribViewDraft}
+            onChange={(e) =>
+              setRibViewDraft(e.target.value as AppliedFilters["ribView"])
+            }
+          >
+            <option value="">All but pre-policy</option>
+            {Object.entries(VIEW_LABELS).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+            <option value="all">All tables</option>
+          </select>
+        </Field>
         <label className="flex items-center gap-1.5 pb-1.5 text-sm">
           <input
             type="checkbox"
@@ -355,8 +387,8 @@ export function RoutesTab({
       <div className="overflow-x-auto rounded-md border">
         {items.length === 0 && !isFetching ? (
           <p className="px-3 py-6 text-center text-sm text-muted-foreground">
-            No routes match. Once a peer session reaches Established, its
-            learned routes appear here.
+            No routes match. Routes appear here once a peer session reaches
+            Established, or a router reports them over BMP.
           </p>
         ) : (
           <table className="w-full text-xs">
@@ -418,6 +450,12 @@ export function RoutesTab({
                   >
                     <td className="px-3 py-2 align-top font-mono">
                       {r.prefix}
+                      {r.rib_view !== "bgp" && (
+                        <div className="font-sans text-[10px] text-muted-foreground">
+                          {VIEW_LABELS[r.rib_view]}
+                          {r.path_id ? ` · path ${r.path_id}` : ""}
+                        </div>
+                      )}
                     </td>
                     <td
                       className="px-3 py-2 align-top font-mono"
@@ -519,6 +557,9 @@ export function RoutesTab({
       {viewingPrefix && (
         <RouteDetailModal
           prefix={viewingPrefix}
+          prePolicy={
+            applied.ribView === "pre_policy" || applied.ribView === "all"
+          }
           onClose={() => setViewingPrefix(null)}
         />
       )}

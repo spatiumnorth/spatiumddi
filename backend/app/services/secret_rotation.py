@@ -16,9 +16,10 @@ handed over, and only then stops.
   with both (``event_delivery``). A scheduled rotation flags
   ``secret_reveal_pending`` until an operator reads the new secret once.
 
-Agent pre-shared keys are NOT rotated here: an agent can only learn a new PSK
-through the key it already holds, and there is no authenticated channel for
-that today. See docs/features/AUTH.md.
+Agent pre-shared keys are NOT rotated on a schedule: they are environment
+variables of the control plane and of every agent, which nothing here can
+change. :mod:`app.services.agent_psk` gives the operator an overlap for
+changing one by hand. See docs/features/AUTH.md.
 
 No secret value ever reaches an audit row, a log line or the MCP surface;
 audit rows carry prefixes, ids and dates only.
