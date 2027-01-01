@@ -714,7 +714,8 @@ async def _replay_clean(
         await kill_all()
         # psql was killed, so a sign of an ended transaction counts but its
         # absence proves nothing.
-        if not watched.exception() and watched.result().ended_transaction:
+        seen = None if watched.cancelled() or watched.exception() else watched.result()
+        if seen is not None and seen.ended_transaction:
             raise _ended_transaction_error("the replay exceeded its time limit") from exc
         outcome = (
             "the outcome is unknown — psql may have committed before it was stopped"
