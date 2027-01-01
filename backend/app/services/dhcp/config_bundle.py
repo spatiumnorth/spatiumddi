@@ -464,7 +464,12 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
             )
         )
 
-    client_classes = tuple(_client_class_def(c) for c in cc_rows)
+    # #6544 — every class after the ones its test names; #6543 — without the
+    # ones Kea cannot load at all.
+    ordered, bad_classes = order_client_classes(cc_rows)
+    for name, why in bad_classes:
+        _log_left_out("client_class", f"'{name}' (group {group.id if group else '-'})", why)
+    client_classes = tuple(_client_class_def(o.row, o.families) for o in ordered)
 
     mac_blocks = tuple(
         MACBlockDef(
@@ -476,7 +481,12 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     )
 
     phone_classes = await _assemble_phone_classes(db, scope_rows)
-    device_policy_classes = await _assemble_device_policy_classes(db, group.id if group else None)
+    device_policy_classes = _loadable_policy_classes(
+        await _assemble_device_policy_classes(db, group.id if group else None),
+        {c.name for c in client_classes if c.in_family("ipv4")}
+        | {p.name for p in pxe_classes}
+        | {p.name for p in phone_classes},
+    )
 
     # #2285 — defence in depth for a pool bound to a class nothing renders.
     # Deliberately NOT repaired: dropping the restriction would open a
@@ -996,10 +1006,35 @@ def _with_v4_domain_name(
     return {**options, "domain-name": domain}
 
 
-def _client_class_def(c: DHCPClientClass) -> ClientClassDef:
-    """A client class with the options each daemon gets (#1229, #1295)."""
+def _loadable_policy_classes(
+    classes: tuple[DevicePolicyClassDef, ...], defined: set[str]
+) -> tuple[DevicePolicyClassDef, ...]:
+    """Device-policy classes Kea can load, in the order given (#6544). Only a
+    hand-written override can be wrong; ``defined`` is what comes before them."""
+    known = set(defined)
+    kept: list[DevicePolicyClassDef] = []
+    for c in classes:
+        why = test_structure_problem(c.match_expression)
+        if why is None and any(
+            not is_member_builtin(r) and r not in known for r in member_refs(c.match_expression)
+        ):
+            why = "its test names a class that is not defined before it"
+        if why:
+            _log_left_out("device_policy_class", c.name, why)
+            continue
+        known.add(c.name)
+        kept.append(c)
+    return tuple(kept)
+
+
+def _client_class_def(c: DHCPClientClass, families: frozenset[str] | None = None) -> ClientClassDef:
+    """A client class with the options each daemon gets (#1229, #1295).
+    ``families`` is narrower than the row's when a class its test names is not
+    defined in one of the daemons (#6544)."""
     options = canonical_domain_options(c.options)
     family = c.address_family or "ipv4"
+    if families is not None:
+        family = "dual" if len(families) > 1 else next(iter(families))
     if family == "dual":
         v4, v6 = options_for_family(options, "ipv4"), options_for_family(options, "ipv6")
     elif family == "ipv6":

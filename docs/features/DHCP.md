@@ -1126,6 +1126,8 @@ Classes are referenced by pool `class_restriction` field. The DHCP driver transl
 
 The reference is by name, and Kea accepts a name it does not define (the pool then matches nobody), so the API guards it (#2285): renaming or deleting a class, or deleting a device policy, is refused with a 409 while a pool in the group (or another class's `member()` test) still names it; a pool naming a class that does not exist is a 422. A dangling restriction that still reaches a bundle is rendered as stored (fail closed, never opened to every client) and logged as `dhcp_pool_restricted_to_undefined_class` when the set of dangling references changes.
 
+**Class tests Kea can load (#6543, #6544).** Kea reads classes in order and refuses the whole configuration for a `member()` naming a class it has not read yet. Classes are therefore sent after the classes they name, otherwise in the order they were made. A save is refused for a class with no name, a test with unbalanced parentheses or a double quote, and a `member()` naming its own class, a class that does not exist (built-in names such as `KNOWN`, `ALL`, `VENDOR_CLASS_*` and `HA_*` are fine) or one that leads back to it. A stored class that breaks one of these is left out, with the same warning as above. Names and option values outside Latin-1 are written to Kea as UTF-8; an agent older than the control plane still escapes them, which Kea refuses.
+
 ### Address family (#1229, #1295)
 
 Kea runs one daemon per family, and a class goes only into the daemons its

@@ -47,13 +47,19 @@ from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, snapshot
-from app.models.dhcp import DHCPServerGroup
+from app.models.dhcp import DHCPClientClass, DHCPServerGroup
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.dhcp_fingerprint import DHCPFingerprint
+from app.services.dhcp.class_refs import is_generated
 from app.services.dhcp.device_policy import (
     MAX_SIGNATURE_TERMS,
     compile_device_policy,
     slugify_class_name,
+)
+from app.services.dhcp.kea_limits import (
+    member_problem,
+    member_refs,
+    test_structure_problem,
 )
 from app.services.dhcp.option_validation import normalize_options
 
@@ -404,6 +410,7 @@ async def create_device_policy(
     # A device policy compiles to a Kea client class: the Kea raw-code rule (#1296).
     await validate_dhcp_options(db, body.options, group_id=None, address_family="ipv4")
     override = _validate_override(body.match_override)
+    await _check_override_members(db, group_id, override)
 
     payload = body.model_dump()
     payload["match_override"] = override
@@ -477,7 +484,15 @@ async def update_device_policy(
             previous=row.options or {},
         )
     if "match_override" in changes:
-        changes["match_override"] = _validate_override(changes["match_override"])
+        # Only a changed override is checked: a Save that sends a stored one
+        # back unchanged is about something else.
+        if (changes["match_override"] or "").strip() == (row.match_override or ""):
+            del changes["match_override"]
+        else:
+            changes["match_override"] = _validate_override(changes["match_override"])
+            await _check_override_members(
+                db, row.group_id, changes["match_override"], own_class_name=row.class_name
+            )
     if "device_classes" in changes:
         seen: set[str] = set()
         cleaned: list[str] = []

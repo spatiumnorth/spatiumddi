@@ -20,9 +20,15 @@ from app.models.dhcp import DHCPClientClass, DHCPPool, DHCPScope, DHCPServerGrou
 from app.services.dhcp.class_refs import (
     classes_testing_membership,
     describe_pools,
+    policies_testing_membership,
     pools_restricted_to,
     reserved_name_reason,
     trash_hint,
+)
+from app.services.dhcp.kea_limits import (
+    member_problem,
+    member_refs,
+    test_structure_problem,
 )
 from app.services.dhcp.option_validation import normalize_options, validate_class_test
 
@@ -92,6 +98,69 @@ def _check_test(expression: str, family: str) -> None:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _check_test_structure(expression: str) -> None:
+    if problem := test_structure_problem(expression):
+        raise HTTPException(status_code=422, detail=problem)
+
+
+async def _check_members(
+    db: DB,
+    group_id: uuid.UUID,
+    name: str,
+    expression: str,
+    family: str,
+    *,
+    exclude_id: uuid.UUID | None = None,
+) -> None:
+    """#6544 — every class the test names must be one Kea can define before it."""
+    if not member_refs(expression):
+        return
+    rows = (
+        await db.execute(
+            select(
+                DHCPClientClass.id,
+                DHCPClientClass.name,
+                DHCPClientClass.match_expression,
+                DHCPClientClass.address_family,
+            ).where(DHCPClientClass.group_id == group_id)
+        )
+    ).all()
+    others = {r.name: (r.match_expression, r.address_family) for r in rows if r.id != exclude_id}
+    if problem := member_problem(name, expression, family, others):
+        raise HTTPException(status_code=422, detail=problem)
+
+
+async def _refuse_orphaned_tests(db: DB, cc: DHCPClientClass, family: str) -> None:
+    """Refuse a family change that would leave another class's ``member()``
+    naming a class its daemon no longer defines (#6544)."""
+    dropped = class_families(cc.address_family) - class_families(family)
+    if not dropped:
+        return
+    rows = (
+        await db.execute(
+            select(
+                DHCPClientClass.name,
+                DHCPClientClass.match_expression,
+                DHCPClientClass.address_family,
+            ).where(DHCPClientClass.group_id == cc.group_id, DHCPClientClass.id != cc.id)
+        )
+    ).all()
+    users = sorted(
+        r.name
+        for r in rows
+        if cc.name in member_refs(r.match_expression) and class_families(r.address_family) & dropped
+    )
+    if users:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Client class '{cc.name}' is named by the test of client class(es) "
+                f"{', '.join(users[:5])}; after this change their daemon would not define "
+                "it and Kea would refuse the whole configuration. Change those tests first."
+            ),
+        )
+
+
 def class_families(family: str) -> set[str]:
     return {"ipv4", "ipv6"} if family == "dual" else {family}
 
@@ -159,13 +228,16 @@ async def refuse_if_name_referenced(
     """
     pools = await pools_restricted_to(db, group_id, name, include_trashed=True)
     members = await classes_testing_membership(db, group_id, name, exclude_class_id)
-    if not pools and not members:
+    policies = await policies_testing_membership(db, group_id, name)
+    if not pools and not members and not policies:
         return
     parts = []
     if pools:
         parts.append(f"{len(pools)} pool(s) ({describe_pools(pools)})")
     if members:
         parts.append(f"the test of client class(es) {', '.join(members[:5])}")
+    if policies:
+        parts.append(f"the match expression of device policy(ies) {', '.join(policies[:5])}")
     raise HTTPException(
         status_code=409,
         detail=(
@@ -202,6 +274,8 @@ async def create_class(
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="A client class with that name exists")
     _check_test(body.match_expression, body.address_family)
+    _check_test_structure(body.match_expression)
+    await _check_members(db, group_id, body.name, body.match_expression, body.address_family)
     body.options = normalize_options(body.options)
     # A client class is rendered by Kea / FortiGate only: the Kea raw-code rule (#1296).
     await validate_dhcp_options(db, body.options, group_id=None, address_family=body.address_family)
@@ -252,6 +326,17 @@ async def update_class(
         await _refuse_orphaned_pools(db, cc, family)
     if family_changed or "match_expression" in changes:
         _check_test(changes.get("match_expression", cc.match_expression), family)
+    # Only what changes is held to Kea's rules: an unrelated edit of a class an
+    # older release stored must still save (the bundle leaves that class out).
+    expression = changes.get("match_expression", cc.match_expression)
+    if expression != cc.match_expression:
+        _check_test_structure(expression)
+    if family_changed:
+        await _refuse_orphaned_tests(db, cc, family)
+    if family_changed or expression != cc.match_expression:
+        await _check_members(
+            db, cc.group_id, new_name or cc.name, expression, family, exclude_id=cc.id
+        )
     if "options" in changes or family_changed:
         # Validate only changed options (#597, #1228) vs the stored value —
         # unless the family changed, which makes every option new to it.

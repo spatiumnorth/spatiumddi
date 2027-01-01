@@ -159,6 +159,20 @@ async def classes_testing_membership(
     return out
 
 
+async def policies_testing_membership(
+    db: AsyncSession, group_id: uuid.UUID, name: str
+) -> list[str]:
+    """Device policies whose match expression override calls ``member('<name>')``."""
+    rows = (
+        await db.execute(
+            select(DHCPDevicePolicy.name, DHCPDevicePolicy.match_override)
+            .where(DHCPDevicePolicy.group_id == group_id)
+            .order_by(DHCPDevicePolicy.name)
+        )
+    ).all()
+    return [pname for pname, expr in rows if expr and calls_member(expr, name)]
+
+
 def describe_pools(pools: list[tuple[str, str, str]]) -> str:
     shown = ", ".join(f"{s}-{e}" + (f" ({n})" if n else "") for n, s, e in pools[:5])
     more = f" and {len(pools) - 5} more" if len(pools) > 5 else ""
