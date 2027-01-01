@@ -575,7 +575,8 @@ foreach ($o in $ops) {{
         elseif ($o.op -eq 'adopt') {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc -Force }}
         else {{ Add-DhcpServerv4Filter -List Deny -MacAddress $o.mac -Description $o.desc; $added++ }}
     }} catch {{
-        $why = "$($_.Exception.Message)"
+        # The id carries the Win32 code (``WIN32 5``: access denied), #6658.
+        $why = "$($_.Exception.Message) ($($_.FullyQualifiedErrorId))"
         $done = $false
         try {{
             $now = @(Get-DhcpServerv4Filter -List Deny | Where-Object {{ $_.MacAddress -eq $o.mac }})
