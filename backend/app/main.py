@@ -1765,7 +1765,14 @@ def create_app() -> FastAPI:
         # ExceptionMiddleware (a middleware's own database read) and is purely
         # a dependency-down error is still the 503, and must not try a
         # diagnostics capture: that needs the database that is away (#3017).
-        if is_only_dependency_down(exc):
+        # A fault in the check itself counts as "no": this is the last handler,
+        # and the error still has to be answered, logged and recorded (#7556).
+        try:
+            dependency_down = is_only_dependency_down(exc)
+        except Exception:
+            logger.exception("dependency_down_check_failed")
+            dependency_down = False
+        if dependency_down:
             return dependency_down_response(request.method, request.url.path, exc, logger)
 
         # The id RequestContextMiddleware generated, not only one the client

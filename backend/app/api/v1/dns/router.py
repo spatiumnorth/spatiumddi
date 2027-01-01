@@ -112,6 +112,7 @@ from app.core.update_nulls import apply_clear_list, changed_keys, resolve_update
 from app.drivers._winrm import ps_error_text, validate_transport, winrm_settings_diff
 from app.drivers.dns import _DRIVERS as _DNS_DRIVERS
 from app.drivers.dns import (
+    CLOUD_DNS_DRIVERS,
     CREDENTIALED_DNS_DRIVERS,
     TOPOLOGY_PULL_DRIVERS,
     blocklist_capable,
@@ -296,14 +297,14 @@ from app.services.dns.server_move import (
     ensure_group_catalog_compatible,
     ensure_group_classless_compatible,
     ensure_group_dnssec_policy_compatible,
-    ensure_group_powerdns_compatible,
     ensure_group_record_types_compatible,
     ensure_group_single_driver,
     ensure_group_views_compatible,
+    ensure_group_zone_types_compatible,
     lock_server_row,
     move_server_to_group,
-    powerdns_zone_type_refusal,
     record_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
     views_unsupported_message,
 )
@@ -923,7 +924,16 @@ class ServerGroupResponse(BaseModel):
                 ).items()
             },
             dnssec_signing_supported=set(drivers or []) <= dnssec_signers.SIGNING_DRIVERS,
-            unsupported_zone_types=_windows_unsupported_zone_types() if windows_writes else [],
+            # #7086 — a hosted provider is given primary zones only.
+            unsupported_zone_types=(
+                _windows_unsupported_zone_types()
+                if windows_writes
+                else (
+                    ["secondary", "stub", "forward"]
+                    if CLOUD_DNS_DRIVERS.intersection(drivers or [])
+                    else []
+                )
+            ),
             created_at=g.created_at,
             modified_at=g.modified_at,
         )
@@ -3398,7 +3408,7 @@ async def create_server(
         )
         await ensure_group_catalog_compatible(db, group, body.driver)
         await ensure_group_classless_compatible(db, group, body.driver)
-        await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
+        await ensure_group_zone_types_compatible(db, group, body.driver)  # #4570
         await ensure_group_dnssec_policy_compatible(db, group, body.driver)
         await ensure_group_views_compatible(db, group, body.driver)
         await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
@@ -3565,7 +3575,7 @@ async def update_server(
             )
             await ensure_group_catalog_compatible(db, group, body.driver)
             await ensure_group_classless_compatible(db, group, body.driver)
-            await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
+            await ensure_group_zone_types_compatible(db, group, body.driver)  # #4570
             await ensure_group_dnssec_policy_compatible(db, group, body.driver)
             await ensure_group_views_compatible(db, group, body.driver)
             await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
@@ -4426,6 +4436,27 @@ def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> s
     return f"{name} ({kind} zone on the server)"
 
 
+def _windows_primary_in_place_of(
+    server: DNSServer, zone: DNSZone, meta: dict[str, Any]
+) -> str | None:
+    """Why the Windows server's zone of this name is not the one SpatiumDDI
+    holds, or None (#7390): a primary zone where ours is a forward, stub or
+    secondary one, as a version before #6170 made it. A conditional forwarder
+    or a secondary zone on the server is not reported."""
+    if server.driver != "windows_dns" or meta.get("zone_type") != "Primary":
+        return None
+    if zone.zone_type not in ("forward", "stub", "secondary"):
+        return None
+    does = "forwards nothing" if zone.zone_type == "forward" else "transfers nothing"
+    return (
+        f"the server has a primary zone of this name, which answers for these names "
+        f"itself and {does}, while SpatiumDDI holds a {zone.zone_type} zone. An earlier "
+        "version made such zones, empty. Look at it in DNS Manager on the server: if it "
+        "holds only its SOA and NS records, delete it there and make the "
+        f"{zone.zone_type} zone by hand."
+    )
+
+
 async def _sync_single_server(
     db: DB,
     server: DNSServer,
@@ -4588,6 +4619,10 @@ async def _sync_single_server(
         for zone in db_zones_res.scalars().all():
             bare = zone.name.rstrip(".")
             if bare in server_zone_set:
+                # #7390 — say it; nothing is changed on the server.
+                wrong = _windows_primary_in_place_of(server, zone, zone_meta_by_name.get(bare, {}))
+                if wrong is not None:
+                    zones_push_to_server_errors.append(f"{bare}: {wrong}")
                 seen.append((zone, None, False))
                 continue
             try:
@@ -4662,6 +4697,10 @@ async def _sync_single_server(
                 zones_skipped_system.append(
                     _skipped_zone_label(server, zone.name.rstrip("."), meta)
                 )
+                continue
+            # #7390 — its records are not those of the zone SpatiumDDI holds,
+            # so none is read into it (step 3 has said so).
+            if _windows_primary_in_place_of(server, zone, meta) is not None:
                 continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()
@@ -7296,21 +7335,23 @@ async def _assert_forward_zone_serviceable(
         )
 
 
-async def _refuse_powerdns_unsupported_zone_type(
+async def _refuse_unserved_zone_type(
     db: DB, group_id: uuid.UUID, zone_type: str, current: DNSZone | None = None
 ) -> None:
-    """422 a forward / stub zone on a group with a PowerDNS server (#4570).
+    """422 a zone type the group's servers cannot serve: forward / stub on
+    PowerDNS (#4570), anything but primary at a hosted provider (#7086).
 
     PowerDNS Authoritative has no forward-zone type, so the agent logs and
     drops the zone (clients get REFUSED), and it creates a ``stub`` as a
-    full ``Slave``. Refused on the transition only: a zone already stored
-    with that type (``current``) stays editable and re-saveable.
+    full ``Slave``. A hosted provider is given an ordinary zone whatever the
+    type says. Refused on the transition only: a zone already stored with
+    that type (``current``) stays editable and re-saveable.
     """
-    if zone_type not in {"forward", "stub"}:
-        return
     if current is not None and current.zone_type == zone_type:
         return
-    refusal = powerdns_zone_type_refusal(await _group_driver_names(db, group_id), zone_type)
+    if zone_type == "primary":
+        return
+    refusal = served_zone_type_refusal(await _group_driver_names(db, group_id), zone_type)
     if refusal is not None:
         raise HTTPException(status_code=422, detail=refusal)
 
@@ -7434,7 +7475,7 @@ async def create_zone(
         zone_fields["ttl"] = await default_zone_ttl(db, group_id)
     _refuse_superadmin_zone_fields(current_user, zone_fields, None)
     await _enforce_technitium_api_zone_scope(db, group_id, zone_fields, None)
-    await _refuse_powerdns_unsupported_zone_type(db, group_id, body.zone_type)
+    await _refuse_unserved_zone_type(db, group_id, body.zone_type)
     await _refuse_windows_unsupported_zone_type(db, group_id, body.zone_type)
     await _assert_forward_zone_serviceable(
         group_id, body.zone_type, list(body.forwarders or []), db
@@ -8469,7 +8510,7 @@ async def update_zone(
         if kept != zone.master_options:
             changes["master_options"] = kept
     await _enforce_technitium_api_zone_scope(db, zone.group_id, changes, zone)
-    await _refuse_powerdns_unsupported_zone_type(
+    await _refuse_unserved_zone_type(
         db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
     )
     await _refuse_windows_unsupported_zone_type(

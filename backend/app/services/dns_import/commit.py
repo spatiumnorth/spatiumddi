@@ -49,7 +49,7 @@ from app.services.dns.record_ops import (
 )
 from app.services.dns.server_move import (
     classless_zone_refusal,
-    powerdns_zone_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
 )
 from app.services.dns.view_collisions import RenderGuard
@@ -479,7 +479,7 @@ async def _create_zone_at(
             raise ValueError(refusal)
     # #4570 — a forward / stub zone is accepted by a PowerDNS group and never
     # served; fails this zone only, not the whole import.
-    refusal = powerdns_zone_type_refusal(group_drivers, parsed.zone_type)
+    refusal = served_zone_type_refusal(group_drivers, parsed.zone_type)
     if refusal is not None:
         raise ValueError(refusal)
     # #7266 — a zone that is live at a hosted provider of the group is not

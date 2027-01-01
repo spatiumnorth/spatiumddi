@@ -42,7 +42,7 @@ from app.services.dns.record_ops import (
     resolve_primary_server,
 )
 from app.services.dns.serial import bump_zone_serial
-from app.services.dns.server_move import powerdns_zone_type_refusal
+from app.services.dns.server_move import served_zone_type_refusal
 from app.services.dns.zone_apex import apex_name_length_error
 from app.services.dns.zone_synthesis import synthesised_zone_error
 from app.services.dns_io.diff import RecordChange, ZoneDiff, apply_cname_rule, diff_records
@@ -154,7 +154,7 @@ async def _type_refusal(
         .all()
         if d
     }
-    refusal = powerdns_zone_type_refusal(drivers, new_type)
+    refusal = served_zone_type_refusal(drivers, new_type)
     if refusal is not None:
         return refusal
     if new_type == "primary":

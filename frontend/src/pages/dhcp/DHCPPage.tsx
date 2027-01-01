@@ -2096,7 +2096,10 @@ export function ServerPoolsOrStaticsTab({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({
-        queryKey: ["subnet-dns-sync", row.scope.subnet_id],
+        queryKey: ["dns-sync-summary", row.scope.subnet_id],
+      });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", row.scope.subnet_id],
       });
       setDelStatic(null);
     },

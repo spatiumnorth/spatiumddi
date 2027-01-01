@@ -2617,15 +2617,18 @@ advisory locks held through commit:
   server group or in several, and a scope cannot be moved or combined. So two
   subnets that both have DHCP cannot be merged without losing something: the
   extra scope's pools and settings. To keep its reserved addresses, with their
-  host names and DNS names: (1) in that subnet, set the `static_dhcp` addresses
+  host names and DNS names: (1) write down the scope's pools, settings and
+  reservations, then in that subnet set the `static_dhcp` addresses
   to `allocated` with Bulk edit; (2) delete the scope, then delete it
   permanently in Administration → Trash; (3) merge; (4) set the addresses to
   `static_dhcp` again with Bulk edit, and add the pools again. A reservation's
   own description, options, client ID and tags are lost, and the devices have
   no reservation between steps 1 and 4. A scope deleted with its reservations
   still in it takes their addresses and DNS names with it. With a Windows DHCP
-  server in the group, that server keeps the remaining scope's old range: change
-  it on the server.
+  server in the group, that server keeps the remaining scope's old range: after
+  step 3, make the scope anew on the server at the merged size, as step 4 is
+  refused until it is there. Windows takes one dynamic range per scope, so a
+  second dynamic pool cannot be added again.
 
 UI surfaces all three on the subnet-detail header, *and* via the
 bulk-action toolbar on the block- and space-level subnet tables:

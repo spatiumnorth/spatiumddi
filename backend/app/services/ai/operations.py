@@ -58,7 +58,7 @@ from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns import signed_zone_ttl
 from app.services.dns.name_targets import absolute_target_error, dotless_target
 from app.services.dns.new_object_defaults import default_zone_ttl
-from app.services.dns.server_move import powerdns_zone_type_refusal
+from app.services.dns.server_move import served_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
 from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
@@ -3995,7 +3995,7 @@ async def _preview_create_dns_zone(
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
     # #4570 — the REST create's PowerDNS zone-type refusal.
-    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    conflict = served_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
     # #6159 — and its Windows zone-type refusal.
@@ -4099,7 +4099,7 @@ async def _apply_create_dns_zone(
     if conflict is not None:
         raise ValueError(conflict)
     # #4570 — re-checked at apply, like the gates above.
-    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    conflict = served_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
@@ -5728,15 +5728,15 @@ async def _assign_role_catalog_problem(
         # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
         # refusals as the REST route (and as adding a PowerDNS server to the group).
         from app.services.dns.server_move import (  # noqa: PLC0415
-            group_powerdns_refusal,
             group_views_refusal,
+            group_zone_type_refusal,
         )
 
         if (
             "dns-powerdns" not in (row.assigned_roles or [])
             or group_id != row.assigned_dns_group_id
         ):
-            return await group_powerdns_refusal(db, group) or await group_views_refusal(
+            return await group_zone_type_refusal(db, group) or await group_views_refusal(
                 db, group, "powerdns"
             )
         return None

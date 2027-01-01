@@ -82,8 +82,8 @@ from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.server_move import (
     bind_names_refusal,
     classless_zone_refusal,
-    powerdns_zone_type_refusal,
     record_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
     zone_record_types,
 )
@@ -1123,7 +1123,7 @@ async def assemble_move_plan(
         plan.classless_refusal = f"Group {target_group.name!r}: {plan.classless_refusal}"
 
     # ── A forward / stub zone a PowerDNS target cannot serve (#4570) ──
-    plan.powerdns_refusal = powerdns_zone_type_refusal(plan.target_drivers, zone.zone_type)
+    plan.powerdns_refusal = served_zone_type_refusal(plan.target_drivers, zone.zone_type)
     if plan.powerdns_refusal:
         plan.powerdns_refusal = f"Group {target_group.name!r}: {plan.powerdns_refusal}"
 

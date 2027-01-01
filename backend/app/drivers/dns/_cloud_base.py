@@ -673,6 +673,20 @@ class CloudDNSDriverBase(DNSDriver):
         """
         if op not in {"create", "delete"}:
             raise ValueError(f"{self.name}.apply_zone_change: unsupported op {op!r}")
+        # #7086 — the API refuses this with a 422; refused here too for the
+        # paths that do not come through it (Sync with Servers, a zone owed
+        # from an older release). Only the create: a zone stored that way can
+        # still be deleted. Technitium's API driver has its own refusal (#1784).
+        zone_type = getattr(zone, "zone_type", None)
+        if (
+            self.name != "technitium_api"
+            and op == "create"
+            and zone_type not in (None, "", "primary")
+        ):
+            raise ValueError(
+                f"a {zone_type} zone cannot be made at a hosted DNS provider: SpatiumDDI "
+                "creates only primary zones there. Use a BIND9 group for it."
+            )
         creds = self._load_credentials(server)
         extra: dict[str, Any] = (
             {"adopt_existing": True} if adopt_existing and self.honours_adopt_existing else {}

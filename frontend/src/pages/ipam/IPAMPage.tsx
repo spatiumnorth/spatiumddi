@@ -5057,6 +5057,13 @@ const ADDRESS_COLUMNS = [
   "pool",
   "dns",
 ] as const;
+/** #7563 — a status change leaves a DHCP reservation in place for a user who
+ *  may not delete reservations. While the rights are unread, the dialogs keep
+ *  warning of the delete. */
+function keepsReservations(perms: ReturnType<typeof usePermissions>): boolean {
+  return !perms.unanswered && !perms.can("delete", "dhcp_static");
+}
+
 // ``dns`` reads the DNS sync state, so it goes with ``core.dns`` (#2135).
 function addressColumns(dhcpOn: boolean, dnsOn: boolean) {
   return ADDRESS_COLUMNS.filter(
@@ -6276,6 +6283,28 @@ export function SubnetDetail({
     queryFn: () => ipamApi.listAddresses(subnet.id),
   });
 
+  // #6881 — the banner and the DNS column are the server's judgement of these
+  // addresses and of this subnet's DNS settings: read both again once either
+  // has changed, whichever save changed it.
+  const dnsSettings = JSON.stringify([
+    subnet.dns_zone_id,
+    subnet.dns_group_ids,
+    subnet.dns_inherit_settings,
+    subnet.dns_additional_zone_ids,
+  ]);
+  const dnsReadFor = useRef(new Map<string, [unknown, string]>());
+  useEffect(() => {
+    if (!addresses) return;
+    const was = dnsReadFor.current.get(subnet.id);
+    dnsReadFor.current.set(subnet.id, [addresses, dnsSettings]);
+    if (was && (was[0] !== addresses || was[1] !== dnsSettings)) {
+      qc.invalidateQueries({ queryKey: ["dns-sync-summary", subnet.id] });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", subnet.id],
+      });
+    }
+  }, [qc, subnet.id, addresses, dnsSettings]);
+
   // Per-IP DNS sync state derived from the same drift report the sync modal
   // uses. Refreshed alongside addresses; stale-while-revalidate is fine since
   // the column is informational.
@@ -7167,6 +7196,12 @@ export function SubnetDetail({
                     ` · ${dnsDriftSummary.missing} missing`}
                   {!!dnsDriftSummary.blocked &&
                     ` · ${dnsDriftSummary.blocked} held by a CNAME`}
+                  {!!dnsDriftSummary.reverse_zones_to_create?.length &&
+                    ` · Sync DNS also creates ${
+                      dnsDriftSummary.reverse_zones_to_create.length === 1
+                        ? `reverse zone ${dnsDriftSummary.reverse_zones_to_create[0]}`
+                        : `${dnsDriftSummary.reverse_zones_to_create.length} reverse zones`
+                    }`}
                 </span>
               </div>
               <button
@@ -8742,14 +8777,24 @@ export function SubnetDetail({
       )}
       <ConfirmModal
         open={statusAsk !== null}
-        title="Delete the DHCP reservation?"
+        title={
+          keepsReservations(perms)
+            ? "Change the status?"
+            : "Delete the DHCP reservation?"
+        }
         message={
           statusAsk
-            ? `${addressWithHost(statusAsk.addr)} has a DHCP reservation. Changing its status to ${statusAsk.status} deletes it, with its description, options and client ID. It does not go to the Trash.`
+            ? keepsReservations(perms)
+              ? `${addressWithHost(statusAsk.addr)} has a DHCP reservation. You may not delete DHCP reservations, so changing its status to ${statusAsk.status} saves the status only: the reservation stays and is still served.`
+              : `${addressWithHost(statusAsk.addr)} has a DHCP reservation. Changing its status to ${statusAsk.status} deletes it, with its description, options and client ID. It does not go to the Trash.`
             : ""
         }
-        confirmLabel="Change status and delete"
-        tone="destructive"
+        confirmLabel={
+          keepsReservations(perms)
+            ? "Change status"
+            : "Change status and delete"
+        }
+        tone={keepsReservations(perms) ? "default" : "destructive"}
         autoFocusCancel
         loading={inlineEditMut.isPending}
         error={inlineEditMut.error ? formatApiError(inlineEditMut.error) : null}
@@ -8965,6 +9010,10 @@ export function DnsSyncModal({
       // Drop the drift-banner count so the subnet header refreshes after
       // the user applies the sync.
       qc.invalidateQueries({ queryKey: ["dns-sync-summary"] });
+      // #6881 — a block's or space's Apply changes the DNS column of subnet
+      // pages whose report is cached; this dialog reads its own below.
+      if (scope.kind !== "subnet")
+        qc.invalidateQueries({ queryKey: ["dns-sync-preview", "subnet"] });
       // Invalidate alone only marks stale — the modal's useQuery doesn't
       // pick that up while the component stays mounted. Force a refetch
       // so the missing/mismatched/stale lists reflect the new DB state.
@@ -9132,6 +9181,37 @@ export function DnsSyncModal({
               )}
 
               <WarningNotes notes={data.zone_warnings} />
+
+              {/* #6882 — what Apply will make, by the API's own judgement. */}
+              {!result &&
+                !!data.reverse_zones_to_create?.length &&
+                data.missing.length +
+                  data.mismatched.length +
+                  data.stale.length >
+                  0 && (
+                  <p
+                    role="status"
+                    className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+                  >
+                    Apply first creates{" "}
+                    {data.reverse_zones_to_create.length === 1
+                      ? "the reverse zone"
+                      : `${data.reverse_zones_to_create.length} reverse zones`}{" "}
+                    <span
+                      className="font-mono break-all"
+                      title={data.reverse_zones_to_create.join("\n")}
+                    >
+                      {summarizeZoneNames(data.reverse_zones_to_create)}
+                    </span>
+                    , whatever is ticked below, and each address you apply gets
+                    its PTR record there. Other PTR records of{" "}
+                    {data.reverse_zones_to_create.length === 1
+                      ? "that zone"
+                      : "those zones"}
+                    , such as a gateway&apos;s, are listed afterwards: open Sync
+                    DNS again to write them.
+                  </p>
+                )}
 
               {result && (
                 <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
@@ -11210,6 +11290,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
   const tenantUser = useTenantUser();
+  const perms = usePermissions();
   const { data: dhcpScopes = [], error: dhcpScopesError } = useQuery({
     queryKey: ["dhcp-scopes-subnet", address.subnet_id],
     queryFn: () => dhcpApi.listScopesBySubnet(address.subnet_id),
@@ -11814,15 +11895,19 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           <p className="text-[11px] text-muted-foreground">
             A DHCP reservation is linked to this address. Saving keeps it in
             step — the reservation takes this row's MAC and hostname — and it is
-            removed if the status moves away from static_dhcp.
+            removed if the status moves away from static_dhcp
+            {keepsReservations(perms)
+              ? " by a user who may delete reservations."
+              : "."}
           </p>
         )}
         {address.status === "static_dhcp" &&
           status !== "static_dhcp" &&
           address.static_assignment_id && (
             <p className="text-[11px] text-amber-700 dark:text-amber-400">
-              Saving removes the linked DHCP reservation — the server deletes it
-              in step with this row's status change.
+              {keepsReservations(perms)
+                ? "You may not delete DHCP reservations: saving changes the status only, and the linked reservation stays and is still served."
+                : "Saving removes the linked DHCP reservation — the server deletes it in step with this row's status change."}
             </p>
           )}
         <div className="grid grid-cols-2 gap-2">
@@ -13006,6 +13091,7 @@ export function BulkEditAddressesModal({
 }) {
   const qc = useQueryClient();
   const dhcpOn = useModuleOn("core.dhcp");
+  const perms = usePermissions();
   const [editStatus, setEditStatus] = useState(false);
   const [status, setStatus] = useState<string>("allocated");
   const [editDescription, setEditDescription] = useState(false);
@@ -13331,9 +13417,10 @@ export function BulkEditAddressesModal({
             >
               {reservationCount} of the{" "}
               {countNoun(ipIds.length, "address", "addresses")}{" "}
-              {reservationCount === 1 ? "has" : "have"} a DHCP reservation,
-              which this deletes, with its description, options and client ID.
-              It does not go to the Trash.
+              {reservationCount === 1 ? "has" : "have"} a DHCP reservation,{" "}
+              {keepsReservations(perms)
+                ? "which stays and is still served: you may not delete DHCP reservations. Only the status changes."
+                : "which this deletes, with its description, options and client ID. It does not go to the Trash."}
             </p>
           )}
         </div>
