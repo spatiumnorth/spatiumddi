@@ -584,6 +584,7 @@ async def _apply_synthetic_dns(
         own_fk="tailscale_tenant_id",
         target_id=tenant.id,
         bound_group_id=tenant.dns_group_id,
+        domain=summary.tailnet_domain,
         host_names=[d.name or "" for d in devices],
     )
 
@@ -764,6 +765,8 @@ async def reconcile_tenant(db: AsyncSession, tenant: TailscaleTenant) -> Reconci
     # DNS group. Skipped silently when the operator hasn't bound a
     # group; an existing operator-managed zone with the same name
     # is left alone (warning surfaced via summary.warnings).
+    # The group as it is now: it may have been changed during the fetch (#7395).
+    await db.refresh(tenant, ["dns_group_id"])
     await _apply_synthetic_dns(db, tenant, devices, summary)
 
     tenant.last_synced_at = datetime.now(UTC)

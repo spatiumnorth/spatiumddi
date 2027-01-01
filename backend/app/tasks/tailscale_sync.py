@@ -58,8 +58,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for tenant_id in tenant_ids:
-                tenant = await db.get(TailscaleTenant, tenant_id)
-                if tenant is None:
+                # Read again (#7395): the ones before it may have taken a while,
+                # and a changed DNS group decides which zone is released.
+                tenant = await db.get(TailscaleTenant, tenant_id, populate_existing=True)
+                if tenant is None or not tenant.enabled:
                     continue
                 if tenant.last_synced_at is not None:
                     elapsed = now - tenant.last_synced_at

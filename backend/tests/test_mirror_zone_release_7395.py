@@ -7,18 +7,30 @@ delete it and no sync touched it any more. Driven through the harness of
 
 from __future__ import annotations
 
+import importlib
 import uuid
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
-from tests.test_mirror_dns_record_ops_7141 import KEEP, SOURCES, _admin, _setup, _Source, _sync
+from app.services import feature_modules as fm_svc
+from tests.test_mirror_dns_record_ops_7141 import (
+    KEEP,
+    SOURCES,
+    _admin,
+    _Client,
+    _setup,
+    _Source,
+    _sync,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -166,16 +178,54 @@ async def test_deleting_the_target_after_an_unbind_keeps_the_zone(
 
 
 @_OWNING
-async def test_a_new_domain_releases_the_zone_of_the_old_one(
+async def test_a_group_chosen_during_the_fetch_keeps_its_zone(
     db_session: AsyncSession, source: _Source
 ) -> None:
+    """The sync holds the row it read before the fetch. It must not release the
+    zone another sync made meanwhile in the group chosen since."""
     target, zone = await _synced(db_session, source)
-    moved = replace(source, domain="new.moved.example")
+    other = await _group(db_session)
+    model = type(target)
+    target_id = target.id
+
+    class _Slow(_Client):
+        async def _choose(self) -> None:
+            await db_session.execute(
+                update(model)
+                .where(model.id == target_id)
+                .values(dns_group_id=other.id)
+                .execution_options(synchronize_session=False)
+            )
+
+        async def list_peers(self) -> Any:
+            await self._choose()
+            return await super().list_peers()
+
+        async def list_devices(self) -> Any:
+            await self._choose()
+            return await super().list_devices()
+
+    with patch(source.client_path, side_effect=lambda **_: _Slow(KEEP, source.domain)):
+        assert (await source.reconcile(db_session, target)).ok
+
+    await _assert_released(db_session, source, zone.id)
+    new = next(z for z in await _zones(db_session) if z.id != zone.id)
+    assert (new.group_id, getattr(new, source.fk)) == (other.id, target_id)
+
+
+@_OWNING
+@pytest.mark.parametrize("inside", [False, True], ids=["beside", "inside-the-old-one"])
+async def test_a_new_domain_releases_the_zone_of_the_old_one(
+    db_session: AsyncSession, source: _Source, inside: bool
+) -> None:
+    target, zone = await _synced(db_session, source)
+    domain = f"eu.{source.domain}" if inside else "new.moved.example"
+    moved = replace(source, domain=domain)
 
     await _sync(db_session, moved, target, KEEP)
     await _assert_released(db_session, source, zone.id)
     new = next(z for z in await _zones(db_session) if z.id != zone.id)
-    assert (new.name, getattr(new, source.fk)) == ("new.moved.example.", target.id)
+    assert (new.name, getattr(new, source.fk)) == (f"{domain}.", target.id)
 
 
 @_OWNING
@@ -188,3 +238,34 @@ async def test_no_machine_left_takes_the_names_out(
     assert await _records(db_session, zone) == {}
     [same] = await _zones(db_session)
     assert getattr(same, source.fk) == target.id
+
+
+@_OWNING
+async def test_the_sweep_reads_each_target_when_its_turn_comes(
+    db_session: AsyncSession, source: _Source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One sweep syncs them in turn, each may take a while, and a group chosen
+    since the sweep began decides which zone is released."""
+    targets = [await _setup(db_session, source) for _ in range(2)]
+    model = type(targets[0])
+    other = await _group(db_session)
+    await fm_svc.set_module_enabled(db_session, f"integrations.{source.name}", True, user_id=None)
+    await db_session.execute(update(model).values(last_synced_at=None, enabled=True))
+    await db_session.commit()
+    fm_svc.invalidate_cache()
+    groups: list[Any] = []
+
+    async def _reconcile(db: AsyncSession, target: Any) -> Any:
+        groups.append(target.dns_group_id)
+        # A save in another session, while this target's turn lasts.
+        await db_session.execute(update(model).values(dns_group_id=other.id))
+        await db_session.commit()
+        return SimpleNamespace(ok=True, error=None)
+
+    monkeypatch.setattr(f"{source.reconcile.__module__}.{source.reconcile.__name__}", _reconcile)
+    task = importlib.import_module(f"app.tasks.{source.name}_sync")
+    await task._run_sweep()
+
+    assert len(groups) == 2
+    assert groups[0] != other.id
+    assert groups[1] == other.id

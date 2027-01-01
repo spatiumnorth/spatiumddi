@@ -521,6 +521,7 @@ async def _apply_synthetic_dns(
         own_fk="netbird_instance_id",
         target_id=instance.id,
         bound_group_id=instance.dns_group_id,
+        domain=summary.dns_domain,
         host_names=[p.dns_label or "" for p in peers],
     )
 
@@ -686,6 +687,8 @@ async def reconcile_instance(db: AsyncSession, instance: NetbirdInstance) -> Rec
     # Phase 2 — synthesise the mesh DNS surface in the bound group.
     # Skipped when no group is bound; an operator-managed same-name zone
     # is left alone (warning surfaced via summary.warnings).
+    # The group as it is now: it may have been changed during the fetch (#7395).
+    await db.refresh(instance, ["dns_group_id"])
     await _apply_synthetic_dns(db, instance, peers, summary)
 
     instance.last_synced_at = datetime.now(UTC)

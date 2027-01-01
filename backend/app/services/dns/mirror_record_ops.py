@@ -94,6 +94,7 @@ async def release_unbound_mirror_zones(
     own_fk: str,
     target_id: uuid.UUID,
     bound_group_id: uuid.UUID | None,
+    domain: str = "",
     host_names: Collection[str] | None = None,
     user: Any = None,
 ) -> int:
@@ -102,8 +103,9 @@ async def release_unbound_mirror_zones(
 
     A zone is released when it is outside the DNS group the target is bound to
     (unbound, or bound to another one). With ``host_names`` (the source's
-    machine names, after its domain changed) one in the bound group is released
-    too when no machine is under it any more. The zone and its records keep
+    machine names) one in the bound group is released too when it is not the
+    zone of ``domain``, the one the sync writes to, and no machine is under it
+    but for those under ``domain``, which may lie inside it. The zone and its records keep
     their content and lose their owner, so a person can edit and delete them; a
     later sync leaves the zone alone, as it does any zone of a person's.
     """
@@ -120,11 +122,16 @@ async def release_unbound_mirror_zones(
     )
     hosts = None if host_names is None else {h.strip().rstrip(".").lower() for h in host_names}
 
+    fed = "." + domain.strip().rstrip(".").lower()
+
     def abandoned(zone: DNSZone) -> bool:
         if zone.group_id != bound_group_id:
             return True
         suffix = "." + zone.name.rstrip(".").lower()
-        return hosts is not None and not any(h.endswith(suffix) for h in hosts)
+        if hosts is None or suffix == fed:
+            return False
+        inside = fed.endswith(suffix)
+        return not any(h.endswith(suffix) and not (inside and h.endswith(fed)) for h in hosts)
 
     released = [z for z in zones if abandoned(z)]
     if not released:
