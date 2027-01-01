@@ -1,0 +1,11 @@
+# How to report a security problem in SpatiumDDI (RFC 9116).
+#
+# Expires must stay in the future: renew it once a year, with the policy.
+# backend/tests/test_security_txt.py fails 30 days before it runs out.
+
+Contact: https://github.com/spatiumnorth/spatiumddi/security/advisories/new
+Contact: https://spatiumnorth.com/contact
+Expires: 2027-12-15T00:00:00.000Z
+Policy: https://github.com/spatiumnorth/spatiumddi/blob/main/SECURITY.md
+Preferred-Languages: en, fr
+Canonical: https://www.spatiumddi.com/.well-known/security.txt

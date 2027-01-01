@@ -41,10 +41,13 @@ Advisories rated **high** or **critical** are also assigned a CVE identifier, th
 
 ## Known Security Considerations
 
-- The default admin password is `admin` with `force_password_change=True`. Change it immediately on first login.
-- The API is unauthenticated internally on the Docker bridge network — do not expose PostgreSQL or Redis ports externally.
-- TLS termination should be handled by a reverse proxy (nginx, Caddy) or load balancer in front of the frontend container.
+- A fresh install has the account `admin` with the password `admin`, unless the installer was given another one, and asks for a new password at the first sign-in. Sign in before others can reach it.
+- PostgreSQL and Redis belong on an internal network only. Docker Compose does not publish their ports; keep it that way.
+- Put TLS in front of the console and the API. The appliance and the Helm chart can do it themselves; with Docker Compose use a reverse proxy ([guide](docs/deployment/REVERSE_PROXY.md)).
+- The database dump in a backup archive is not encrypted. Keep archives where you would keep the database.
 
-## Dependency Scanning
+## Dependencies
 
-We use GitHub Dependabot for automated dependency updates. Critical security patches are applied as soon as feasible.
+- Dependabot watches the Python, npm, container and GitHub Actions dependencies. Everything it cannot see is pinned in [`versions.json`](versions.json) and compared with upstream every week.
+- Every container image is scanned before a release. One with a HIGH or CRITICAL finding is not released when the fixed package can be installed. A finding whose fix has not reached the distribution's mirrors yet is reported and does not block. The images are built and scanned again every week.
+- Images and the Helm chart are signed, with an SBOM and build provenance: [Verifying a release](docs/deployment/RELEASE_VERIFICATION.md).

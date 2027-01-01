@@ -62,6 +62,11 @@ links:
 # assets by relative prefix rather than baseurl anyway, so a local `jekyll
 # build`, which gets no injected value, still produces working links.)
 
+# Jekyll leaves out names that start with a dot. security.txt (RFC 9116) has to
+# be served at /.well-known/security.txt.
+include:
+  - .well-known
+
 exclude:
   - Gemfile
   - Gemfile.lock
