@@ -74,7 +74,12 @@ from app.services.dhcp.deny_filter import (
     other_entries_warning,
     try_lock_deny_sync,
 )
-from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
+from app.services.dhcp.option_spelling import (
+    group_drivers,
+    scopes_losing_raw_options,
+    spelling_for_drivers,
+)
+from app.services.dhcp.option_validation import RAW_CODES_NONE, RAW_CODES_WINDOWS
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.server_removal import groups_left, mark_removing, start_removals
 from app.services.dhcp.stats import (
@@ -590,6 +595,20 @@ async def _assert_group_options_servable(
     affected = await scopes_losing_raw_options(db, group_id, drivers | {driver})
     if not affected:
         return
+    # #7398 — a re-key before the server is in is refused (the group still
+    # reads the other spelling), so the advice is remove, add, set again.
+    spelling = spelling_for_drivers(drivers | {driver})
+    if spelling == RAW_CODES_NONE:
+        advice = (
+            "No raw spelling reaches every server of such a group: note the values and "
+            "remove those options, or use a named option."
+        )
+    else:
+        again = "opt-NN" if spelling == RAW_CODES_WINDOWS else "code:NN"
+        advice = (
+            "Note the values and remove those options, add the server, then set them "
+            f"again as {again} (a named option can also be used, where there is one)."
+        )
     listed = "; ".join(f"{label}: {', '.join(keys)}" for label, keys in affected[:5])
     more = f" (and {len(affected) - 5} more)" if len(affected) > 5 else ""
     raise HTTPException(
@@ -597,8 +616,7 @@ async def _assert_group_options_servable(
         detail=(
             f"A {driver} server in this group would not serve raw options already set "
             f"on {len(affected)} scope(s): {listed}{more}. Windows reads opt-NN and drops "
-            "code:NN, Kea and FortiGate the reverse. Re-key or remove those options "
-            "first, or use a named option."
+            f"code:NN, Kea and FortiGate the reverse. {advice}"
         ),
     )
 

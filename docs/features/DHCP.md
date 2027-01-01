@@ -204,7 +204,8 @@ The spelling is checked on the other ways in as well (#1347):
   one into it, is refused (422) when the group's servers would then drop
   a raw option already stored on one of its scopes: a Windows server
   joining a group whose scopes hold `code:43`, say. The refusal names the
-  scopes and keys, so they can be re-keyed or removed first.
+  scopes and keys. Note their values and remove them, add the server,
+  then set them again in the spelling the group now takes.
 - **The importer.** Options arrive in the source server's spelling (the
   Windows importer keeps an unmapped option as `opt-NN`). They are re-keyed
   to the target group's spelling on commit, and any no server in the group
