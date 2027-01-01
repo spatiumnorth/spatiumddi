@@ -563,8 +563,7 @@ async def block_mac(body: BlockBody, db: DB, user: WriteUser, request: Request) 
     )
     await db.commit()
     if outcome.changed:
-        # Windows and FortiGate members learn of it from this sync, not from
-        # the agent wake.
+        # Windows members learn of it from this sync, not from the agent wake.
         _kick_windows_sync()
 
     upstream_created = False
