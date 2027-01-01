@@ -10,4 +10,6 @@
   upgrade is put back. A backup that holds keys still replaces them, so a
   key you removed since then comes back. The result of the restore names
   the keys that were kept, the ones that came with the backup and the ones
-  that no longer sign in.
+  that no longer sign in. A backup made before release 2026.06.11-1 has no
+  place for keys: after such a one they still end, and the result says so
+  and names them.

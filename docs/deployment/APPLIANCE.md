@@ -4685,11 +4685,13 @@ appliance, and a key of this install that the archive does not hold no
 longer does. The restore result names the keys that were kept, the ones
 that came with the archive, and the ones that no longer sign in. Read it
 when a key was lost or stolen: a backup made before you removed the key
-brings it back. On releases before this fix, restoring an archive without
-keys ends key sign-in on every appliance. Password sign-in still works
-there, and the host keeps the old file beside the new one, as
-`authorized_keys.pre-unmanage.bak`; add the keys again under **Fleet →
-SSH**.
+brings it back. An archive made before release 2026.06.11-1 has no place
+for keys, so after such a one none signs in: the result names the keys of
+this install, so that you can add them again. On releases before this fix,
+restoring an archive without keys ends key sign-in on every appliance.
+Password sign-in still works there, and the host keeps the old file beside
+the new one, as `authorized_keys.pre-unmanage.bak`; add the keys again
+under **Fleet → SSH**.
 
 **Where SECRET_KEY lives (#1448).** From the release after 2026.10.02-1,
 firstboot keeps `SECRET_KEY` in `spatium-control-app-keys` in the
