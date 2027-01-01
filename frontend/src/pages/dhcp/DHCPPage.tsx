@@ -3,6 +3,7 @@ import {
   handOffFocusOnRemove,
 } from "@/components/ui/focus-return";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import { addressSortKey } from "@/lib/cidr";
 import { countNoun } from "@/lib/count-noun";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
@@ -2026,14 +2027,7 @@ export function ServerPoolsOrStaticsTab({
   type PoolRow = { scope: DHCPScope; item: DHCPPool };
   type StaticRow = { scope: DHCPScope; item: DHCPStaticAssignment };
 
-  const ipToInt = (s: string | null | undefined) => {
-    if (!s) return -1;
-    const parts = s.split(".").map(Number);
-    if (parts.length !== 4 || parts.some(Number.isNaN)) return s;
-    return (
-      ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
-    );
-  };
+  const ipKey = (s: string | null | undefined) => (s ? addressSortKey(s) : -1);
 
   // Both sort hooks run on every render (hooks can't be conditional), but
   // `rows` is homogeneous per `kind` — when kind=="pools", rows are all
@@ -2049,8 +2043,8 @@ export function ServerPoolsOrStaticsTab({
     (row, key) => {
       if (key === "scope") return row.scope?.name ?? "";
       if (key === "name") return row.item?.name ?? "";
-      if (key === "start") return ipToInt(row.item?.start_ip);
-      if (key === "end") return ipToInt(row.item?.end_ip);
+      if (key === "start") return ipKey(row.item?.start_ip);
+      if (key === "end") return ipKey(row.item?.end_ip);
       if (key === "type") return row.item?.pool_type ?? "";
       return "";
     },
@@ -2066,7 +2060,7 @@ export function ServerPoolsOrStaticsTab({
     (row, key) => {
       if (key === "scope") return row.scope?.name ?? "";
       if (key === "mac") return row.item?.mac_address ?? row.item?.duid ?? "";
-      if (key === "ip") return ipToInt(row.item?.ip_address);
+      if (key === "ip") return ipKey(row.item?.ip_address);
       if (key === "hostname") return row.item?.hostname ?? "";
       return "";
     },
