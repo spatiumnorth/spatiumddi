@@ -1059,7 +1059,7 @@ Zones are displayed and managed in a **tree hierarchy** that mirrors the DNS nam
 
 ### Zone Model
 
-> **Renaming (#3265).** A zone that holds records cannot be renamed: the API answers 409, because each record's name, the name IPAM keeps on its addresses and the PTR values it published are stored under the zone's name and would stay on the old one. Records in the Trash count too, since a restore brings a record back under the name it was deleted with. Create a zone under the new name and move the records, or delete them first and purge them from the Trash. An empty zone renames freely.
+> **Renaming (#3265).** A zone that holds records cannot be renamed: the API answers 409, because each record's name, the name IPAM keeps on its addresses and the PTR values it published are stored under the zone's name and would stay on the old one. Records in the Trash count too, since a restore brings a record back under the name it was deleted with. Create a zone under the new name and move the records (Export CSV, then Import CSV in the new zone with the `id` column cleared), or delete them first and purge them from the Trash. An empty zone renames freely. A change of type that is refused (a zone with records to secondary, stub or forward, or a stub zone to primary) is done by deleting the zone and creating it again under the new type; the old zone stays in the Trash until it is purged.
 
 ```
 DNSZone
