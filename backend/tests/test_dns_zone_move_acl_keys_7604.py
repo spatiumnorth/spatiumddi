@@ -98,8 +98,23 @@ ADDRESS: list[Entry] = [("192.0.2.10", False)]
         ({"partners": KEYED}, {"partners": [("inner", False)], "inner": ADDRESS}),
         # The target names the key, to keep it out.
         ({"partners": KEYED}, {"partners": [(f"key {KEY}", True), *ADDRESS]}),
+        # Refused by name ahead of ``any``, named or let in by ``any`` here.
+        ({"partners": KEYED}, {"partners": [(f"key {KEY}", True), ("any", False)]}),
+        ({"partners": [("any", False)]}, {"partners": [(f"key {KEY}", True), ("any", False)]}),
+        (
+            {"partners": KEYED},
+            {"partners": [("inner", False)], "inner": [(f"key {KEY}", True), ("any", False)]},
+        ),
     ],
-    ids=["plain", "nested-source", "nested-target", "negated-target"],
+    ids=[
+        "plain",
+        "nested-source",
+        "nested-target",
+        "negated-target",
+        "denied-before-any",
+        "any-here",
+        "nested-denied-before-any",
+    ],
 )
 async def test_a_key_the_target_acl_does_not_let_in_is_named(
     client: AsyncClient,
@@ -131,13 +146,32 @@ async def test_a_key_the_target_acl_does_not_let_in_is_named(
         ({"partners": KEYED}, {"partners": KEYED}, None),
         ({"partners": KEYED}, {"partners": [("inner", False)], "inner": KEYED}, None),
         ({"partners": KEYED}, {"partners": [("any", False)]}, None),
+        # First match wins: granted before the deny, or ``any`` before it.
+        ({"partners": KEYED}, {"partners": [*KEYED, (f"key {KEY}", True), ("any", False)]}, None),
+        ({"partners": KEYED}, {"partners": [("any", False), (f"key {KEY}", True)]}, None),
+        # Refused on both sides: nothing changes.
+        (
+            {"partners": [(f"key {KEY}", True), ("any", False)]},
+            {"partners": [(f"key {KEY}", True), ("any", False)]},
+            None,
+        ),
         # Negated entries grant nothing here, so nothing is lost.
         ({"partners": [(f"key {KEY}", True), *ADDRESS]}, {"partners": ADDRESS}, None),
         ({"partners": KEYED}, {"partners": ADDRESS}, ["!partners", "192.0.2.1"]),
         # The same list names the key itself.
         ({"partners": KEYED}, {"partners": ADDRESS}, ["partners", f"key {KEY}"]),
     ],
-    ids=["same", "nested", "any", "negated-entry", "negated-acl", "also-direct"],
+    ids=[
+        "same",
+        "nested",
+        "any",
+        "granted-before-deny",
+        "any-before-deny",
+        "refused-both-sides",
+        "negated-entry",
+        "negated-acl",
+        "also-direct",
+    ],
 )
 async def test_nothing_is_said_when_no_key_is_lost(
     client: AsyncClient,

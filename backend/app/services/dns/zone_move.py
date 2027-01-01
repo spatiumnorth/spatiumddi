@@ -734,32 +734,42 @@ def _granted_keys(
     elements: list[tuple[str, bool]],
     acls: dict[str, list[tuple[str, bool]]],
     seen: frozenset[str] = frozenset(),
-) -> set[str]:
+) -> tuple[set[str], set[str]]:
     """Normalised names of the TSIG keys an address-match list lets in, with
-    ``*`` for ``any``.
+    ``*`` for ``any``, and beside ``*`` the keys it refuses all the same: those
+    denied ahead of every ``any`` of the list.
 
     First match wins, so a negated element takes its keys out of what follows.
     A negation inside a nested ACL only means "no match" there, as in BIND.
     """
     granted: set[str] = set()
     denied: set[str] = set()
+    refused: set[str] | None = None  # None until an ``any`` is reached
     for raw, negate in elements:
         value = (raw or "").strip()
         negated = negate or value.startswith("!")
         value = value.lstrip("!").strip()
+        inner: set[str] = set()
         if key := key_reference(value):
             keys = {normalize_tsig_name(key)}
         elif value.lower() == "any":
             keys = {"*"}
         elif (name := is_name_reference(value)) and name not in seen:
-            keys = _granted_keys(acls.get(name, []), acls, seen | {name})
+            keys, inner = _granted_keys(acls.get(name, []), acls, seen | {name})
         else:
             continue
         if negated:
             denied |= keys
-        else:
-            granted |= keys - denied
-    return granted
+            continue
+        if "*" in keys:
+            excluded = (denied | inner) - granted - {"*"}
+            refused = excluded if refused is None else refused & excluded
+        granted |= keys - denied
+    return granted, (refused or set()) - granted
+
+
+def _lets_in(key: str, granted: set[str], refused: set[str]) -> bool:
+    return key in granted or ("*" in granted and key not in refused)
 
 
 async def _acl_list_keys_lost(
@@ -780,9 +790,14 @@ async def _acl_list_keys_lost(
         names = {n for v, _ in elements if (n := is_name_reference(v))}
         if not names <= theirs.keys():
             continue
-        after = _granted_keys(elements, theirs)
-        if "*" not in after:
-            lost |= _granted_keys(elements, mine) - after - {"*"}
+        here = _granted_keys(elements, mine)
+        there = _granted_keys(elements, theirs)
+        # Named here, or let in by ``any`` here and refused by name there.
+        lost |= {
+            key
+            for key in (here[0] | there[1]) - {"*"}
+            if _lets_in(key, *here) and not _lets_in(key, *there)
+        }
     return lost
 
 
@@ -816,15 +831,15 @@ async def _compare_keys(
     """
     used = await _zone_key_names(db, zone)
     by_acl = await _acl_key_names(db, zone) - used
-    if not used and not by_acl:
+    # An ACL that says ``any`` names no key here and still lets one in.
+    acl_lost = await _acl_list_keys_lost(db, zone, target_group.id)
+    if not used and not by_acl and not acl_lost:
         return
     source = await group_key_material(db, zone.group_id)
     target = await group_key_material(db, target_group.id)
     # Only a key that is rendered today: defined here, with a secret that opens.
     plan.acl_list_keys_lost = sorted(
-        name
-        for name in await _acl_list_keys_lost(db, zone, target_group.id)
-        if name in source and source[name][1] is not None
+        name for name in acl_lost if name in source and source[name][1] is not None
     )
     rows = await _source_key_rows(db, zone.group_id)
     for name in sorted(used | by_acl):
