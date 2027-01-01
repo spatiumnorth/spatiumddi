@@ -632,6 +632,7 @@ async def _delete_expired(db: Any, model: type, cutoff: datetime) -> tuple[int, 
         .scalars()
         .all()
     )
+    pk = model.id  # type: ignore[attr-defined]
     removed = 0
     refused: list[str] = []
     for row_id in ids:
@@ -640,11 +641,7 @@ async def _delete_expired(db: Any, model: type, cutoff: datetime) -> tuple[int, 
                 res = await db.execute(
                     delete(model)
                     # Still expired (#7488): restored since the list was read, it stays.
-                    .where(
-                        model.id == row_id, *where
-                    ).execution_options(  # type: ignore[attr-defined]
-                        include_deleted=True
-                    )
+                    .where(pk == row_id, *where).execution_options(include_deleted=True)
                 )
             removed += int(res.rowcount or 0)
         except IntegrityError:

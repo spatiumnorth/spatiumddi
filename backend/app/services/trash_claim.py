@@ -145,15 +145,13 @@ async def _purge_may_delete(db: AsyncSession, batch_id: uuid.UUID) -> bool:
 async def _batch_size(db: AsyncSession, batch_id: uuid.UUID) -> int:
     total = 0
     for model in TYPE_TO_MODEL.values():
-        total += int(
-            await db.scalar(
-                select(func.count())
-                .select_from(model)
-                .where(model.deletion_batch_id == batch_id)  # type: ignore[attr-defined]
-                .execution_options(include_deleted=True)
-            )
-            or 0
+        counted = await db.execute(
+            select(func.count())
+            .select_from(model)
+            .where(model.deletion_batch_id == batch_id)  # type: ignore[attr-defined]
+            .execution_options(include_deleted=True)
         )
+        total += counted.scalar_one()
     return total
 
 
