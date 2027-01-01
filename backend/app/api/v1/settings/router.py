@@ -4679,7 +4679,8 @@ async def test_audit_target(
         )
         await forward_status.record_now(db, row, ok=False, error=reason)
         raise HTTPException(status_code=502, detail=f"delivery failed: {reason}") from exc
-    if outcome != audit_forward_svc.DELIVERED:
+    # A reason beside DELIVERED: some mail recipients were refused (#7579).
+    if outcome != audit_forward_svc.DELIVERED or reasons:
         # #1577: a filtered target, a misconfigured one, or a rejected
         # webhook used to report "ok" here because delivery was merely
         # attempted.

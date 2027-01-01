@@ -992,7 +992,7 @@ async def _send_smtp(
     body: str,
     reply_to: str | None = None,
     ca_cert_pem: str | None = None,
-) -> None:
+) -> dict[str, tuple[int, bytes]]:
     """Send a single text email via stdlib ``smtplib`` in a thread.
 
     Async-friendly via ``asyncio.to_thread`` — alert volumes are low
@@ -1005,13 +1005,17 @@ async def _send_smtp(
     Both TLS modes check the server's certificate and host name against the
     system CA store, or ``ca_cert_pem`` when set (``mail_tls_context``).
     A failed check raises :class:`MailCertificateError`.
+
+    Returns the recipients the server refused while it took the others, as
+    ``{address: (code, text)}`` (#7579). ``smtplib`` raises only when all are
+    refused.
     """
     if not to_addresses:
-        return
+        return {}
 
     import smtplib
 
-    def _sync_send() -> None:
+    def _sync_send() -> dict[str, tuple[int, bytes]]:
         msg = build_mail(from_address, to_addresses, subject, body, reply_to)
 
         context: ssl.SSLContext | None = None
@@ -1028,8 +1032,7 @@ async def _send_smtp(
             with smtplib.SMTP_SSL(host, port, timeout=10, context=context) as smtp:
                 if username and password:
                     smtp.login(username, password)
-                smtp.send_message(msg)
-            return
+                return smtp.send_message(msg) or {}
 
         with smtplib.SMTP(host, port, timeout=10) as smtp:
             smtp.ehlo()
@@ -1038,12 +1041,21 @@ async def _send_smtp(
                 smtp.ehlo()
             if username and password:
                 smtp.login(username, password)
-            smtp.send_message(msg)
+            return smtp.send_message(msg) or {}
 
     try:
-        await asyncio.to_thread(_sync_send)
+        return await asyncio.to_thread(_sync_send)
     except ssl.SSLCertVerificationError as exc:
         raise MailCertificateError(_certificate_problem(exc, host, bool(ca_cert_pem))) from exc
+
+
+def _refused_reason(refused: dict[str, tuple[int, bytes]]) -> str:
+    """A part delivery in words: who got nothing, and why the server says so."""
+    who = "; ".join(
+        f"{address} ({code} {text.decode(errors='replace')})"
+        for address, (code, text) in refused.items()
+    )
+    return f"The mail server refused {who}. The other recipients got the mail."
 
 
 def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
@@ -1183,7 +1195,9 @@ async def _deliver_to_target(
     FAILED. Never raises — a transport failure is a FAILED outcome,
     logged here exactly as it was when the exception was swallowed. When
     ``reasons`` is given, the failure's redacted reason is appended to it
-    (the "Test target" probe shows it, #3931). The outcome of a target that
+    (the "Test target" probe shows it, #3931). A mail that some recipients
+    were refused is DELIVERED, so it is not sent again to the others, and it
+    carries a reason all the same (#7579). The outcome of a target that
     has a row is stored on it through ``forward_status`` (#6036), with that
     same reason.
 
@@ -1205,6 +1219,7 @@ async def _deliver_to_target(
         forward_status.report(target, ok=False, error=reason)
         return FAILED
 
+    refused: dict[str, tuple[int, bytes]] = {}
     try:
         if kind == "syslog":
             message = render_for_target(
@@ -1238,7 +1253,7 @@ async def _deliver_to_target(
                 )
                 return _failed("SMTP host, sender address and recipients must all be set")
             subject, email_body = _smtp_subject_body(payload)
-            await _send_smtp(
+            refused = await _send_smtp(
                 target["smtp_host"],
                 int(target.get("smtp_port", 587)),
                 target.get("smtp_security", "starttls"),
@@ -1274,6 +1289,15 @@ async def _deliver_to_target(
             error=redact(str(exc), target.get("url") or "", target.get("auth_header") or ""),
         )
         return _failed(reason)
+    if refused:
+        # #7579: the target reads as failing and names who got nothing.
+        logger.warning(
+            "audit_forward_smtp_recipients_refused",
+            target=target.get("name"),
+            refused=sorted(refused),
+        )
+        _failed(redact(_scrub_urls(_refused_reason(refused)), target.get("smtp_password") or ""))
+        return DELIVERED
     forward_status.report(target, ok=True)
     return DELIVERED
 
