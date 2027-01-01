@@ -19,7 +19,7 @@ SpatiumDDI manages DNS servers as first-class resources. It acts as the **author
 
 ## 0. Driver choice — BIND9, PowerDNS, Technitium, or Windows DNS
 
-SpatiumDDI ships five authoritative DNS drivers (Technitium in two shapes — see below), plus the eight cloud providers in §0a. Pick **per server group** — every server inside a group runs the same driver, but mixed installs (one group on BIND, another on PowerDNS, a third on Technitium, a fourth on Windows) are first-class. The driver registry is in [`drivers/dns/__init__.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/__init__.py); the per-driver internals are in [`docs/drivers/DNS_DRIVERS.md`](../drivers/DNS_DRIVERS.md).
+SpatiumDDI ships five DNS drivers (Technitium in two shapes — see below). All five serve authoritative zones; a BIND9 or Technitium group can also be a caching resolver whose recursion SpatiumDDI manages ([§3.2](#32-recursion)). Eight cloud providers are in §0a. Pick **per server group** — every server inside a group runs the same driver, but mixed installs (one group on BIND, another on PowerDNS, a third on Technitium, a fourth on Windows) are first-class. The driver registry is in [`drivers/dns/__init__.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/__init__.py); the per-driver internals are in [`docs/drivers/DNS_DRIVERS.md`](../drivers/DNS_DRIVERS.md).
 
 | Capability | BIND9 | PowerDNS | Technitium | Windows DNS |
 |---|:---:|:---:|:---:|:---:|
@@ -61,13 +61,24 @@ Driver-gated features are enforced server-side by the API's `_DRIVER_GATED_RECOR
 | `dnssec_unsign` | `bind9`, `powerdns`, `technitium` |
 | `dnssec_rollover` (manual key rollover) | `bind9`, `technitium` |
 
-Manual rollover is BIND9 and Technitium only. PowerDNS does not roll keys at all: pdns-auth has no scheduled rollover and the agent starts none, so a PowerDNS zone keeps the keys it was signed with until it is unsigned and signed again (which changes the DS the parent holds). Technitium's ZSK rolls automatically (`zskRolloverDays`, from the policy's ZSK lifetime) but its KSK `rolloverDays` defaults to 0 (never), so a KSK rolls only through the manual rollover (`rolloverDnsKey`, #1767).
+Manual rollover is BIND9 and Technitium only. PowerDNS does not roll keys at all: pdns-auth has no scheduled rollover and the agent starts none, so a PowerDNS zone keeps the keys it was signed with until it is unsigned and signed again (which changes the DS the parent holds; see [Unsigning a zone](#unsigning-a-zone) for the order). Technitium's ZSK rolls automatically (`zskRolloverDays`, from the policy's ZSK lifetime) but its KSK `rolloverDays` defaults to 0 (never), so a KSK rolls only through the manual rollover (`rolloverDnsKey`, #1767).
 
 The Operator Copilot's `propose_create_dns_zone` tool accepts an explicit `driver_hint` argument (`bind9` / `powerdns` / `technitium` / `windows_dns`) so the LLM can route a zone to a matching group without operators having to specify the group UUID by hand. See `app.services.ai.operations.CreateDNSZoneArgs`.
 
 Its `dnssec_enabled=true` path reads the same `dnssec_sign` row of the table above rather than restating it, with the same subset rule — *every* server in the group must run a signing driver, and an empty group passes — so the tool accepts exactly the groups the REST API accepts (issue #798; a test asserts the two agree for every driver, because they had drifted once).
 
 Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](https://github.com/spatiumnorth/spatiumddi/issues/811)): both `POST /api/v1/dns/groups/{id}/zones` and the Copilot tool enqueue the same `dnssec_sign` op the zone's **Sign** action does. BIND9 ignores the op and converges from the rendered config alone (inline-signing). PowerDNS signs in response to it and also structurally (#4566): on every apply the agent signs a primary zone the bundle flags signed when PowerDNS holds no active key for it (a re-created zone, a lost LMDB volume, a replaced node), and reports the new DS; the zone's DNSSEC card then shows a "DS records changed" warning to re-publish the DS at the parent. Technitium signs structurally too (#1767): the agent compares each signed-flagged zone with the daemon on every apply and signs it if unsigned (a new server, a re-created zone or a lost volume), maps the zone's policy onto Technitium's sign parameters, and reports key state back on every apply and periodic refresh. The agentless `technitium_api` driver is refused (422); a zone already signed there keeps serving, shows a "DNSSEC not managed" warning, and can still be unsigned. Flipping `dnssec_enabled` through the generic zone-update endpoint behaves identically. The one caveat is a group with no servers yet: the create succeeds (nobody to disagree) but there is no agent to queue against, so signing starts from a manual **Sign** once servers join. Turning the flag **off** is allowed on any group — a zone flagged on a group that could never have signed has nothing to unsign, and clearing the stale flag must stay possible.
+
+#### Unsigning a zone
+
+While the parent zone holds a DS record for a signed zone, validating resolvers expect signatures. Unsign the zone under that DS and they answer SERVFAIL for every name in it, while resolvers that do not validate keep answering. The order is:
+
+1. Note the DS records on the zone's DNSSEC card.
+2. Remove the DS record at the parent (the registrar, or the parent zone).
+3. Wait for the DS record's TTL to run out of the caches.
+4. Unsign.
+
+SpatiumDDI does not query the parent, so it cannot tell whether a DS is there and nothing is refused on it: the console's **Unsign** asks for a tick first, and `POST …/dnssec/unsign` (and `dnssec_enabled: false` on a zone update) act at once. The DS set the zone had is kept on the audit row and in `GET …/dnssec/info` (`unsigned_ds_records`), and the card shows it on the unsigned zone ([#7391](https://github.com/spatiumnorth/spatiumddi/issues/7391)).
 
 **One signing server per group ([#1762](https://github.com/spatiumnorth/spatiumddi/issues/1762)).** Every agent engine signs per server with keys that server generated (BIND9 inline-signing, PowerDNS LMDB cryptokeys, Technitium), and there is no shared key custody, so a signed zone on a group with two agent servers is served with two different DNSKEY sets against one published DS (SERVFAIL on whichever server the DS does not match). **Disabled servers count:** `is_enabled` only pauses record-op delivery — a disabled agent still receives the bundle, so a disabled BIND9 server still renders `inline-signing` with its own keys, and a disabled PowerDNS / Technitium server still signs a flagged zone it holds no key for, with its own keys. Agentless drivers are outside the rule (cloud providers hold one key set per zone; the others cannot sign). Therefore `dnssec_sign`, `dnssec_enabled` on zone create/update, and both Copilot paths (`create_dns_zone`, `sign_zone_dnssec`) 422 when the group has more than one agent server; adding or moving a server into a group that holds signed zones — server create, move, a Fleet group change, the Copilot `assign_appliance_role` — is a 422, as is moving a signed zone into a multi-server group. These checks lock the group row, so two concurrent requests cannot both pass. An agent that auto-registers into a signed group (`AGENT_GROUP`) is **not** refused — that would leave it re-bootstrapping forever, and there is no safe "don't sign" mode (unsigned under a DS is equally bogus) — but it is logged, audited (`dns.agent.register.dnssec_multi_signer`) and surfaced. Zones already signed on a multi-server group are not touched; they are flagged `dnssec_multi_signer: true` on the zone and on `GET …/dnssec/info` (with `signing_servers`), shown as a red **DNSSEC: multiple signers** badge on the zone header and a warning on the DNSSEC card, and raise the default-on, critical `dnssec_multi_signer` alert. Re-signing them is refused until the group is back to one server. The agent's DS/key report is matched within the reporting server's group (a same-named zone in another group is never touched), and on a multi-server group only one server's report is stored — the primary's, or the oldest signer's when no signer is primary — so the DS no longer flaps. After the group drops to one server, PowerDNS and BIND9 re-report after their next apply; re-publish the DS if it changed. Technitium servers count towards the rule like BIND9 and PowerDNS: each holds its own keys. Shared keys are future work.
 
@@ -236,7 +247,7 @@ Views are therefore remapped **by name** wherever the target has a match
 the two mean the same thing), and where it does not, the move refuses until
 the operator acknowledges the widening explicitly.
 
-Three acknowledgements exist, each its own checkbox rather than one blanket
+Four acknowledgements exist, each its own checkbox rather than one blanket
 "I understand", so the DNSSEC warning cannot be accepted by someone who only
 read the view one:
 
@@ -245,6 +256,17 @@ read the view one:
 | `view_widening` | a view reference cannot be resolved in the target, which renders views | the zone or record goes from answering in one view to answering in all of them |
 | `dnssec_rollover` | the zone is signed | the private keys live on the **current** group's servers and do not move; the target signs from scratch, so the DS at the registrar is wrong until republished and validation fails in the interval |
 | `lost_update_grants` | a dynamic-update grant names a TSIG key absent from the target | the row cannot be kept (`num_nonnulls(tsig_key_id, ip_cidr) = 1` forbids clearing the key) so it is deleted, and the clients using it lose the ability to update the zone |
+| `tsig_key_differs` | a key the zone uses exists in the target under the same name with another secret or algorithm (#7392) | the target's servers accept only their own key, so whatever holds the current one is refused (BADSIG) |
+
+**TSIG keys can travel with the zone** (#7392). A key of the same name is the
+same key only with the same secret and algorithm. The preview lists, by name
+and never with key material, `keys_differ` (needs `tsig_key_differs`) and
+`keys_copyable` (the zone uses them, the target lacks them). With
+`copy_tsig_keys: true` on preview and commit the move creates those in the
+target group with the same secret and algorithm, which needs read on the source
+`dns_group` and write on the target, and writes an audit row per key. It never
+overwrites a key of the target group, and the group's generated `spatium-` key
+cannot be copied.
 
 The commit also requires the zone name typed back, the way the IPAM block move
 requires a typed CIDR.
@@ -259,8 +281,9 @@ into a group that holds them. Rename or delete them first.
 What the move does besides reassigning the row:
 
 * **Views and TSIG keys remap by name**, per the above. Dynamic-update grants
-  matched to a same-named key in the target keep working with no operator
-  action.
+  matched to a same-named key in the target stay on that key; clients keep
+  working with no action only if its secret and algorithm are the same as here
+  (see `tsig_key_differs` above).
 * **Pools follow the zone.** They are attached by `zone_id` and their health
   checks run from the control plane rather than the group's agents, so nothing
   about them is bound to the old group.
@@ -291,7 +314,8 @@ the operator could not inspect and fix afterwards:
   just this zone;
 * a **TSIG key** cited as `key <name>` in those same lists that the target
   group does not define (422, #1316). Keys are per-group too, so it is the same
-  undefined symbol and the same whole-group failure;
+  undefined symbol and the same whole-group failure (`copy_tsig_keys` takes
+  the key along);
 * a **forwarders-less forward zone onto a Technitium group** (422), the same
   #743 guard every create and update runs.
 
@@ -2255,6 +2279,16 @@ element:
 - Export zone as standard zone file
 - Export / import records as CSV or XLSX for bulk editing (see below)
 - Record diff view before pushing changes to server
+
+**Records outside the zone are not imported, and are named (#7404).** A record
+whose name is not below the zone (a full name elsewhere, or any name under
+another `$ORIGIN`) is left out. The preview and the result list one line with
+the full count and the first 20 names; a BIND9 configuration import does the
+same in its warnings. So a file exported from `old.example.com` imports nothing
+into `new.example.com`, and with **Replace** would still delete what is there:
+move records between zones with the CSV / XLSX export, which holds relative names,
+and empty its `id` column first, or every row is refused as a record of the other
+zone.
 
 **TTLs on import are compared as effective TTLs (#1727).** A record with no
 TTL of its own inherits the zone default, and the export writes it without a
@@ -4357,3 +4391,37 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. Query-log detections — DNS threat analytics (#699)
+
+Four independent detections run over the query log SpatiumDDI already
+collects (§21 and [OBSERVABILITY.md](../OBSERVABILITY.md), the agent log viewer).
+There is no extra capture and no response inspection: the BIND9 query log
+records the question, never the answer. The module is
+`security.dns_threat`; its REST surface lives under `/api/v1/dns-threat/`.
+
+| Detection | What it looks for |
+|---|---|
+| **Tunneling** (iodine / dnscat2 / dnsteal) | Long, high-entropy labels, many unique subdomains under one parent domain, and an elevated TXT / NULL / CNAME ratio. |
+| **DGA** | A *crop* of implausible registrable names. Structurally the inverse of tunneling (many different parents, not many children under one), so it scores separately. |
+| **C2 beaconing** | Inter-arrival regularity. A callback on a timer barely varies, which almost nothing human-driven does. It catches a beacon using one short, ordinary name that scores zero on content. |
+| **RPZ hit attribution** | A single blocked lookup is not a problem, but a host generating thousands of them is an infected machine announcing itself. Per-hit rows are in §21.4. |
+
+Surfaces:
+
+- A **Threat** tab on the Logs page, and a card on the Security dashboard,
+  both deep-linked to the client IP.
+- An alert rule that fires from the detections (see
+  [OBSERVABILITY.md §9.1](../OBSERVABILITY.md#91-in-app-alerts-framework-native)).
+
+Two things to know before turning it on:
+
+- **It is default-off, because it reads the names clients look up.** The
+  module is enabled per install under Features & Integrations (`/admin/features`), in line with
+  the [privacy statement](../PRIVACY.md).
+- **It needs query logging on at least one DNS group.** With no query log
+  there is nothing to score.
+
+Reading the detections needs the `read` action on `server` (see
+[PERMISSIONS.md](../PERMISSIONS.md)); the delegated DNS Editor role does
+not hold it.

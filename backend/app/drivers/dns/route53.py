@@ -55,9 +55,9 @@ from app.drivers.dns._cloud_base import (
     managed_value_index,
     normalize_fqdn,
     parse_txt_rdata,
-    provider_value_candidates,
+    record_key,
+    record_keys,
     split_structured_rdata,
-    value_is_managed,
 )
 from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData
@@ -332,13 +332,17 @@ class Route53DNSDriver(CloudDNSDriverBase):
             # ``rrset_action``) the single-value replace is kept — correct for
             # the common single-value rrset (CNAME, a host with one A/TXT),
             # and unchanged from before.
-            values = (
-                [{"Value": self._compose(m)} for m in change.rrset.as_records(rr)]
+            # MX / SRV: compose the provider rdata from the split
+            # structured columns + bare target (#1526).
+            desired = (
+                change.rrset.as_records(rr)
                 if change.rrset is not None and change.rrset.members
-                # MX / SRV: compose the provider rdata from the split
-                # structured columns + bare target (#1526).
-                else [{"Value": self._compose(rr)}]
+                else [rr]
             )
+            values = [
+                {"Value": v}
+                for v in self._distinct_rdata(rtype, [self._compose(m) for m in desired], apex)
+            ]
             ttl = int(
                 change.rrset.ttl
                 if change.rrset is not None and change.rrset.ttl is not None
@@ -356,24 +360,24 @@ class Route53DNSDriver(CloudDNSDriverBase):
         existing = next((s for s in sets if not _is_protected(s)), None)
         # The op's value in provider form — MX / SRV compose the structured
         # columns into the rdata string Route 53 stores (#1526), TXT is quoted
-        # (#7076). Live values are compared through ``_live_value``.
+        # (#7076). Live values are compared through ``_live_key`` (#7328).
         composed = self._compose(rr)
-        wanted = self._live_value(rtype, composed)
+        wanted = record_key(rr, apex)
         members = change.rrset.as_records(rr) if change.rrset else []
-        legacy = self._legacy_keys(rr, members)
+        legacy = self._legacy_live_keys(rr, members, apex)
 
         if change.op == "create":
             if protected:
                 # A value the set already holds (a Sync push, a restore) is in
                 # place; any other one would replace the set.
-                if self._holds(protected, rr):
+                if self._holds(protected, rr, apex):
                     return
                 raise CloudDNSError(
                     self._refusal(protected, absolute, rtype, "so this record was not published")
                 )
             existing_values = self._existing_values(existing)
-            kept = [v for v in existing_values if self._live_value(rtype, v) not in legacy]
-            present = wanted in {self._live_value(rtype, v) for v in kept}
+            kept = [v for v in existing_values if self._live_key(rtype, v, apex) not in legacy]
+            present = wanted in {self._live_key(rtype, v, apex) for v in kept}
             if present and kept == existing_values:
                 # Value already present — the desired set is unchanged, so
                 # this is an idempotent no-op.
@@ -397,7 +401,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
             return
 
         # op == "delete": remove this value from the live rrset.
-        if self._holds(protected, rr):
+        if self._holds(protected, rr, apex):
             raise CloudDNSError(
                 self._refusal(protected, absolute, rtype, "so it was not deleted there")
             )
@@ -412,8 +416,8 @@ class Route53DNSDriver(CloudDNSDriverBase):
             )
             return
         existing_values = self._existing_values(existing)
-        doomed = legacy | {wanted}
-        remaining = [v for v in existing_values if self._live_value(rtype, v) not in doomed]
+        doomed = self._doomed(rr, members, apex)
+        remaining = [v for v in existing_values if not doomed(v)]
         if remaining == existing_values:
             # Value isn't in the rrset — idempotent no-op.
             logger.info(
@@ -483,16 +487,16 @@ class Route53DNSDriver(CloudDNSDriverBase):
             if not start:
                 return found
 
-    def _holds(self, rrsets: list[dict[str, Any]], record: RecordData) -> bool:
+    def _holds(self, rrsets: list[dict[str, Any]], record: RecordData, apex: str) -> bool:
         """Whether one of ``rrsets`` already answers with ``record``'s value."""
-        candidates = provider_value_candidates(record)
+        candidates = record_keys(record, apex)
         for rrset in rrsets:
             alias = rrset.get("AliasTarget")
             if alias:
                 if _fqdn(alias.get("DNSName", "")) == normalize_fqdn(record.value):
                     return True
             elif any(
-                value_is_managed(self._live_value(record.record_type.upper(), v), candidates)
+                self._live_key(record.record_type, v, apex) in candidates
                 for v in self._existing_values(rrset)
             ):
                 return True
@@ -534,7 +538,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
             held = protected.get(key, [])
             out.append(
                 self._refusal(held, *key, "so it was not deleted")
-                if self._holds(held, record)
+                if self._holds(held, record, apex)
                 else None
             )
         return out
@@ -795,7 +799,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                         continue
                     if rtype == "NS" and _fqdn(rrset.get("Name", "")) == apex_fqdn:
                         continue
-                    change = self._scoped_empty_change(rrset, index)
+                    change = self._scoped_empty_change(rrset, index, apex_fqdn)
                     if change is not None:
                         changes.append(change)
                 if resp.get("IsTruncated") is not True:
@@ -825,7 +829,10 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 ) from exc
 
     def _scoped_empty_change(
-        self, rrset: dict[str, Any], index: dict[tuple[str, str], set[str]]
+        self,
+        rrset: dict[str, Any],
+        index: dict[tuple[str, str], set[tuple[Any, ...]]],
+        apex: str,
     ) -> dict[str, Any] | None:
         """Build the change removing one live rrset's managed values.
 
@@ -841,12 +848,14 @@ class Route53DNSDriver(CloudDNSDriverBase):
         alias = rrset.get("AliasTarget")
         if alias:
             # ALIAS rrsets are single-valued: delete whole or leave whole.
-            if value_is_managed(_decode_name(str(alias.get("DNSName", ""))), candidates):
+            target = _decode_name(str(alias.get("DNSName", "")))
+            # An alias target is a name, whatever the set's type says.
+            if self._live_key(rtype, target, apex) in candidates:
                 return {"Action": "DELETE", "ResourceRecordSet": rrset}
             return None
 
         values = self._existing_values(rrset)
-        managed = [v for v in values if value_is_managed(self._live_value(rtype, v), candidates)]
+        managed = [v for v in values if self._live_key(rtype, v, apex) in candidates]
         if not managed:
             return None
         if len(managed) == len(values):

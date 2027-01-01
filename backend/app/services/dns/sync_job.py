@@ -129,6 +129,7 @@ def new_job(
         "total_pushed": 0,
         "total_queued": 0,
         "total_push_errors": 0,
+        "total_repaired": 0,
         "error": None,
         "result": None,
     }

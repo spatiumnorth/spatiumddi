@@ -50,12 +50,12 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
-import socket
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import structlog
 
+from .ha_peers import PeerCache, resolve_peer_urls
 from .ha_tls import credential_from_failover, tls_paths
 from .lease_files import lease_file_v6 as derive_lease_file_v6
 
@@ -611,20 +611,46 @@ def _pxe_classes(p: dict[str, Any], *, additional: bool = False) -> list[dict[st
     return [selector, boot]
 
 
-def _phone_class(c: dict[str, Any]) -> dict[str, Any]:
-    """Render a VoIP phone-profile client class.
+# #6420: the suffix of the class that carries the options of a phone profile
+# without a match. Mirrors ``PHONE_OPTIONS_CLASS_SUFFIX`` in
+# ``backend/app/drivers/dhcp/kea.py``.
+PHONE_OPTIONS_CLASS_SUFFIX = "-options"
+
+
+def phone_options_class_name(name: str) -> str:
+    """The name of the class that carries phone class ``name``'s options (#6420)."""
+    return f"{name}{PHONE_OPTIONS_CLASS_SUFFIX}"
+
+
+def _phone_classes(c: dict[str, Any], *, scoped: bool = False) -> list[dict[str, Any]]:
+    """Render a VoIP phone profile as its Kea client class(es).
 
     Mirrors ``_render_phone_class`` in the backend driver. Vendor options Kea
     does not know by name ride as ``code:NN`` keys, which
     ``_options_from_mapping`` emits in ``{"code": NN}`` form.
+
+    ``scoped`` (#6420): the bundle lists each scope's phone profiles without a
+    match. Such a profile is a selector (``member('ALL')``, no option, so a
+    pool can be restricted to it) and an ``only-in-additional-list`` options
+    class that those subnets list (``_scope_to_subnet``). A bundle from an
+    older control plane lists none, and the class renders as it did: with no
+    test, which Kea assigns to no client.
     """
     out: dict[str, Any] = {"name": c["name"]}
     if c.get("match_expression"):
         out["test"] = c["match_expression"]
     opts = _options_from_mapping(c.get("options"))
-    if opts:
-        out["option-data"] = opts
-    return out
+    body: dict[str, Any] = {"option-data": opts} if opts else {}
+    if c.get("match_expression") or not scoped:
+        return [{**out, **body}]
+    return [
+        {**out, "test": "member('ALL')"},
+        {
+            "name": phone_options_class_name(c["name"]),
+            "only-in-additional-list": True,
+            **body,
+        },
+    ]
 
 
 def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
@@ -642,10 +668,9 @@ def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
 
     Returns ``None`` — rather than a class with no ``test`` — when the
     expression is missing. The control plane already drops these, so
-    reaching here means a hand-crafted or truncated bundle; a testless Kea
-    class matches every packet, which would hand this policy's option set
-    and lease time to the whole network. Failing closed is the only safe
-    reading of a malformed device policy.
+    reaching here means a hand-crafted or truncated bundle. Failing closed
+    is the only safe reading of a malformed device policy: an always-true
+    stand-in would hand its option set and lease time to the whole network.
     """
     expr = c.get("match_expression") or c.get("test")
     if not expr:
@@ -1277,47 +1302,15 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     # other, so one scope's profile no longer boots every scope's clients.
     # #3404: the subnet lists each rule's boot class; the rule's own name is
     # its selector, an ordinary class that pools can be restricted to.
-    pxe = scope.get("pxe_class_names")
-    if pxe:
-        out["evaluate-additional-classes"] = [pxe_boot_class_name(n) for n in pxe]
+    # #6420: then the options of its phone profiles without a match.
+    additional = [
+        pxe_boot_class_name(n) for n in scope.get("pxe_class_names") or []
+    ] + [
+        phone_options_class_name(n) for n in scope.get("phone_class_names") or []
+    ]
+    if additional:
+        out["evaluate-additional-classes"] = additional
     return out
-
-
-def _resolve_peer_url(url: str) -> str:
-    """Kea's HA hook parses peer URLs with Boost asio directly, so
-    ``url`` must resolve to a literal IP address — hostnames aren't
-    looked up by Kea itself. We resolve agent-side via the container's
-    resolver (Docker DNS on compose, k8s DNS on Kubernetes) so operator-
-    friendly hostnames like ``http://dhcp-kea-2:8000/`` keep working.
-
-    Already-IP hosts are passed through unchanged. Resolution failures
-    return the original URL so Kea surfaces a readable error instead of
-    us silently swallowing a misconfig.
-    """
-    if not url:
-        return url
-    try:
-        p = urlparse(url)
-        host = p.hostname
-        if not host:
-            return url
-        # Already a valid IPv4/IPv6 literal — nothing to do.
-        try:
-            ipaddress.ip_address(host)
-            return url
-        except ValueError:
-            pass
-        ip = socket.gethostbyname(host)
-        port_part = f":{p.port}" if p.port else ""
-        netloc = f"{ip}{port_part}"
-        resolved = urlunparse(
-            (p.scheme, netloc, p.path or "/", p.params, p.query, p.fragment)
-        )
-        _log.info("ha_peer_url_resolved", hostname=host, ip=ip, url=resolved)
-        return resolved
-    except (OSError, ValueError) as exc:
-        _log.warning("ha_peer_url_resolve_failed", url=url, error=str(exc))
-        return url
 
 
 # Where ``sync`` writes the HA peer credential (``<state_dir>/ha-tls``) when
@@ -1346,7 +1339,11 @@ def _https(url: str) -> str:
     return urlunparse(("https", netloc, p.path or "/", p.params, p.query, p.fragment))
 
 
-def _ha_hook(failover: dict[str, Any], ha_tls_dir: str = DEFAULT_HA_TLS_DIR) -> dict[str, Any]:
+def _ha_hook(
+    failover: dict[str, Any],
+    ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
+    peer_cache: PeerCache | None = None,
+) -> dict[str, Any]:
     """Render the ``libdhcp_ha.so`` hook entry from a failover payload.
 
     Shape mirrors Kea's HA hook reference (ARM §14.3): the hook takes
@@ -1366,9 +1363,13 @@ def _ha_hook(failover: dict[str, Any], ha_tls_dir: str = DEFAULT_HA_TLS_DIR) -> 
     listener (``CmdResponseCreator::http_auth_config_`` is left unset).
     """
     use_tls = credential_from_failover(failover) is not None
+    # #7209 — Kea takes addresses only; see ``ha_peers``.
+    resolved = resolve_peer_urls(failover, peer_cache or PeerCache())
+    for host, address in resolved.unresolved.items():
+        _log.warning("ha_peer_unresolved", hostname=host, using=address)
     peers = []
     for p in failover["peers"]:
-        url = _resolve_peer_url(p["url"])
+        url = resolved.urls[str(p["name"])]
         peers.append(
             {
                 "name": p["name"],
@@ -1920,6 +1921,7 @@ def render(
     v6_unicast: list[tuple[str, str]] | None = None,
     ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
     extra_hooks: list[dict[str, str]] | None = None,
+    peer_cache: PeerCache | None = None,
 ) -> dict[str, Any]:
     """Render a ConfigBundle into a Kea config document.
 
@@ -2041,7 +2043,7 @@ def render(
     dhcp4["hooks-libraries"].extend(extra_hooks or [])
     failover = bundle.get("failover")
     if isinstance(failover, dict) and failover.get("peers"):
-        dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir))
+        dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir, peer_cache))
 
     opts = _options_from_mapping(bundle.get("global_options"))
     if opts:
@@ -2105,7 +2107,13 @@ def render(
         for p in (bundle.get("pxe_classes") or [])
         for cls in _pxe_classes(p, additional=pxe_scoped)
     ]
-    rendered_classes += [_phone_class(c) for c in (bundle.get("phone_classes") or [])]
+    # #6420: a phone profile without a match is scoped the same way.
+    phone_scoped = any("phone_class_names" in s for s in v4_scopes)
+    rendered_classes += [
+        cls
+        for p in (bundle.get("phone_classes") or [])
+        for cls in _phone_classes(p, scoped=phone_scoped)
+    ]
     # #700 — device policies last, matching the backend driver's order, so an
     # operator's own class of the same shape is evaluated first. Kea stops at
     # the first match, so this is precedence rather than presentation.

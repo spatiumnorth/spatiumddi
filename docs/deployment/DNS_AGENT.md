@@ -585,6 +585,18 @@ that the bundle drops counts as "all", so that zone is held too.
 To really empty the server, set `PDNS_ALLOW_EMPTY_RETIRE=1` in the PowerDNS
 agent's environment (`1`, `true`, `yes` or `on`). Default: unset.
 
+### A start from an older cache (issue #7311)
+
+A start renders the cached bundle, which can be older than what the server
+answered last: an appliance keeps one state directory per DNS engine, so an
+engine switched back in Fleet starts from the bundle it had when it last ran,
+and a rolled-back or restored state directory does the same. The record ops of
+the meantime are gone (the other engine's agent acknowledged them for the same
+server), and in a group without views records do not move `structural_etag`.
+So the first bundle whose `etag` differs from the cached one is rendered in
+full. A 304 or the same `etag` ends this, and so does one render, so a plain
+restart with nothing changed renders only the cache.
+
 ### Last-known-good revert (issue #882)
 
 Offline operation covers a *missing* control plane. It does not cover a
@@ -616,7 +628,7 @@ the recovery. BIND renders and validates into `rendered.new`, so a
 state a revert would produce, and re-rendering the previous bundle there would
 bounce a healthy server for nothing. Only a swap/reload failure, where the
 live config directory has already been replaced, re-renders the previous
-bundle. Kea is the mirror image — `kea-dhcp4 -t` rejects without disturbing the
+bundle. Kea is the mirror image — `kea-dhcp4 -T` rejects without disturbing the
 running server, but the refused document has already been written to
 `kea_config_path`, and that file is what Kea reads on its next start, so a
 rejection there always rewrites the files even though the daemon is fine.

@@ -57,6 +57,7 @@ from app.services.dns_import.soa_mailbox import (
     importable_admin_email,
     is_admin_email_warning,
 )
+from app.services.dns_io.parser import OUTSIDE_ZONE_PHRASE
 
 from . import cname_check
 from .apex_ns import (
@@ -987,6 +988,9 @@ async def commit_import(
         warnings.extend(
             f"Zone {parsed.name!r}: record not imported, {why}" for why in result.skipped_records
         )
+        # #7404 — the result names what the file's own parse left out, too.
+        if result.action_taken not in ("skipped", "failed"):
+            warnings.extend(w for w in parsed.parse_warnings if OUTSIDE_ZONE_PHRASE in w)
 
     return CommitResult(
         target_group_id=target_group_id,

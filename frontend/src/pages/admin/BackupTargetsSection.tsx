@@ -40,6 +40,7 @@ import { ListReadError } from "@/components/ui/list-read-error";
 import { urlKindOf } from "./backupGitUrl";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { AccessRestrictionNotice } from "./AccessRestrictionNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
@@ -1111,6 +1112,9 @@ function RestoreFromArchiveModal({
             <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
           </div>
         )}
+        <div className="mb-3 empty:hidden">
+          <AccessRestrictionNotice preview={previewQ.data} />
+        </div>
         {previewFailed && (
           <div
             role="alert"

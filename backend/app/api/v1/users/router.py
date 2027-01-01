@@ -51,7 +51,6 @@ from app.services.superadmin_grant import (
     holds_superadmin,
     leaves_no_active_superadmin,
     loaded_user_holds_superadmin,
-    lock_superadmin_changes,
 )
 
 logger = structlog.get_logger(__name__)
@@ -301,7 +300,7 @@ def _audit(actor: User, action: str, resource_id: str, summary: str) -> AuditLog
 
 
 async def _refuse_last_superadmin(
-    db: DB, actor: User, request: Request, target: User, action: str
+    db: DB, actor: User, request: Request, target: User, action: str, detail: str
 ) -> None:
     await refuse_and_audit(
         db,
@@ -313,10 +312,7 @@ async def _refuse_last_superadmin(
         resource_display=f"{action} user {target.username}",
         reason="would leave no active superadmin",
         status_code=status.HTTP_409_CONFLICT,
-        detail=(
-            "This change would leave no active superadmin. Make another account a "
-            "superadmin first."
-        ),
+        detail=detail,
     )
 
 
@@ -547,8 +543,8 @@ async def update_user(
             if body.is_superadmin is False:
                 model.flagged.discard(target_id)
 
-        if await leaves_no_active_superadmin(db, _change):
-            await _refuse_last_superadmin(db, current_user, request, user, "update")
+        if refusal := await leaves_no_active_superadmin(db, _change):
+            await _refuse_last_superadmin(db, current_user, request, user, "update", refusal)
 
     method = None
     if body.is_superadmin and not user.is_superadmin:
@@ -856,6 +852,7 @@ async def unlock_account(
 async def link_provider(
     user_id: uuid.UUID,
     body: LinkProviderRequest,
+    request: Request,
     current_user: SuperAdmin,
     db: DB,
 ) -> User:
@@ -899,7 +896,15 @@ async def link_provider(
     # chosen provider claims the account, superadmin and all. Regardless of
     # ``is_active`` (#1412).
     method: str | None = None
-    await lock_superadmin_changes(db)
+    # Moving an account to a provider that is off, or that no longer maps a
+    # superadmin group, can take away the last superadmin sign-in (#7375).
+    target_id, provider_id = user.id, provider.id
+
+    def _change(model: SuperadminModel) -> None:
+        model.linked[target_id] = provider_id
+
+    if refusal := await leaves_no_active_superadmin(db, _change):
+        await _refuse_last_superadmin(db, current_user, request, user, "update", refusal)
     if await holds_superadmin(db, user.id):
         method = await require_operator_stepup(
             db,
@@ -983,8 +988,8 @@ async def delete_user(
         for members in model.group_members.values():
             members.discard(target_id)
 
-    if await leaves_no_active_superadmin(db, _change):
-        await _refuse_last_superadmin(db, current_user, request, user, "delete")
+    if refusal := await leaves_no_active_superadmin(db, _change):
+        await _refuse_last_superadmin(db, current_user, request, user, "delete", refusal)
 
     # The user's row goes first: a sign-in counts its wrong answers on that row
     # and audits afterwards, so taking the audit lock first here could deadlock.
