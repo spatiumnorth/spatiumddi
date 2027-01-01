@@ -48,7 +48,7 @@ from app.services.ai.operations import (
     RejectChangeRequestArgs,
 )
 from app.services.ai.tools.base import register_tool
-from app.services.approvals.service import approval_refusal
+from app.services.approvals.service import approval_refusal, not_made_reason
 
 MODULE = "governance.approvals"
 
@@ -78,6 +78,10 @@ def _cr_to_dict(cr: ChangeRequest, user: User) -> dict[str, Any]:
         "resource_id": cr.resource_id,
         "resource_display": cr.resource_display,
         "state": cr.state,
+        # An ``executed`` row need not have changed anything (#7424).
+        "not_made": not_made_reason(cr.result),
+        "nothing_left_to_change": bool((cr.result or {}).get("idempotent"))
+        and not_made_reason(cr.result) is None,
         "risk_reason": cr.risk_reason,
         "requested_by": cr.requested_by_display,
         "decided_by": cr.decided_by_display,
@@ -117,6 +121,8 @@ class FindChangeRequestsArgs(BaseModel):
         "(deletes, etc.) a policy queued for a second operator's approval. "
         "Each row carries the operation, frozen target, state, who "
         "requested it, who decided it, the rendered preview, and the TTL. "
+        "An executed row with not_made set was approved but its change was "
+        "not made. "
         "Use to answer 'what's waiting for approval?' or 'show pending "
         "subnet deletes'. Read-only."
     ),

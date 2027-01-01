@@ -13513,6 +13513,10 @@ export interface ChangeRequest {
   can_approve: boolean;
   /** The server's refusal text when a pending row is not approvable. */
   approve_blocked_reason: string | null;
+  /** Why an "executed" request's change was not carried out (#7424). */
+  not_made?: string | null;
+  /** Why approving would change nothing; only the single GET fills it. */
+  approve_noop_reason?: string | null;
 }
 
 export interface ChangeRequestListParams {
