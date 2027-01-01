@@ -571,6 +571,22 @@ scope, and nothing is written for it. A change to a reservation that is being
 replaced waits for the import: it then answers 404, or, if the import takes
 longer than the change may wait, says that an import holds the rows (#6828).
 
+### A Windows DHCP server or a FortiGate in the target group (#7576)
+
+These have no agent, so the commit writes each enabled scope it made or
+overwrote to them, with its pools, exclusions and reservations, after the scope
+is stored. An overwritten scope that is disabled is written too when the server
+already has it, and the reservations the Overwrite removed are removed there.
+A Windows import into the Windows server's own group does not write to Windows:
+the scopes were read there.
+
+A scope that cannot be written is left **switched off** and named in the result,
+with the reason; if the server still serves what it had before, it stays on here
+and the result says so. The writes run one scope at a time. A commit that is
+waited for starts no write after 40 seconds, and after three failures in a row
+the rest are not tried; those scopes are reported the same way. A commit with
+`background: true` has no time limit.
+
 ### Whether imported scopes are enabled (#6197)
 
 A Windows DHCP server is read live and is still serving its scopes, so a

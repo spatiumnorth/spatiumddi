@@ -30,6 +30,7 @@ from app.models.dhcp import (
 )
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import normalize_options
+from app.services.dhcp.windows_writethrough import push_scope_upsert
 
 router = APIRouter(
     tags=["dhcp"],
@@ -305,6 +306,10 @@ async def apply_template_to_scope(
         previous=current,
     )
     scope.options = new_options
+    await db.flush()
+    # #7576 — a server without an agent learns it from this write, as with Edit
+    # Scope, and before the commit so a refusal rolls it back.
+    await push_scope_upsert(db, scope)
     # Applying a template mutates the scope's rendered options, so wake
     # the scope's group long-poll. ``group_id`` is a direct column on
     # DHCPScope (no lazy relationship access).
