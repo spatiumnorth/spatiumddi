@@ -111,25 +111,52 @@ def _validate_override(expr: str | None) -> str | None:
                 f"{MAX_OVERRIDE_LENGTH}."
             ),
         )
-    if expr.count("(") != expr.count(")"):
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Unbalanced parentheses in the match expression. Kea rejects a "
-                "malformed configuration in full, so this would stop every scope "
-                "and class in this group from converging, not just this policy."
-            ),
-        )
-    if expr.count("'") % 2:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Unbalanced quote in the match expression. Kea rejects a "
-                "malformed configuration in full, so this would stop every scope "
-                "and class in this group from converging, not just this policy."
-            ),
-        )
+    if problem := test_structure_problem(expr):
+        raise HTTPException(status_code=422, detail=problem)
     return expr
+
+
+async def _check_override_members(
+    db: DB,
+    group_id: uuid.UUID,
+    expr: str | None,
+    *,
+    own_class_name: str = "",
+) -> None:
+    """#6544 — an override's ``member()`` must name a class Kea defines before
+    the policy's: an operator class, a generated PXE / phone class, or another
+    policy's."""
+    refs = member_refs(expr)
+    if not refs:
+        return
+    classes = (
+        await db.execute(
+            select(
+                DHCPClientClass.name,
+                DHCPClientClass.match_expression,
+                DHCPClientClass.address_family,
+            ).where(DHCPClientClass.group_id == group_id)
+        )
+    ).all()
+    policies = (
+        (
+            await db.execute(
+                select(DHCPDevicePolicy.class_name).where(DHCPDevicePolicy.group_id == group_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    also_known = {r for r in refs if is_generated(r)} | set(policies)
+    also_known.discard(own_class_name)
+    if problem := member_problem(
+        own_class_name,
+        expr,
+        "ipv4",
+        {c.name: (c.match_expression, c.address_family) for c in classes},
+        also_known=also_known,
+    ):
+        raise HTTPException(status_code=422, detail=problem)
 
 
 # ── Schemas ─────────────────────────────────────────────────────────────────

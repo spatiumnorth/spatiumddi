@@ -1310,6 +1310,8 @@ override).
 > explicit disable into an inherit (and `"0"` is falsy in JS too, which is why the
 > scope modal compares the input string against `""`).
 
+Kea takes a `cache-threshold` below 1 only, so `1` is refused at save. A stored `1` is not sent: a scope then inherits its group, and a group has caching off.
+
 ---
 
 ## 4c. Packets lost before Kea reads them (#980)

@@ -520,6 +520,14 @@ function ScopeModalForm({
           "Lease cache threshold must be between 0 and 1.",
         );
       }
+      // #6543 — Kea refuses 1. A stored 1 sent back unchanged is left to the
+      // server, which renders it as "inherit".
+      if (
+        parsedCacheThreshold === 1 &&
+        parsedCacheThreshold !== scope?.lease_cache_threshold
+      ) {
+        throw new ScopeFormError("Lease cache threshold must be below 1.");
+      }
 
       if (parsedMinLease !== null && parsedMinLease > parsedLeaseTime) {
         throw new ScopeFormError(
@@ -968,7 +976,7 @@ function ScopeModalForm({
         <div className="grid grid-cols-2 gap-3">
           <Field
             label="Lease cache threshold"
-            hint="Overrides the server group's setting for this scope. Leave blank to inherit. 0 disables caching here (every renewal writes through); a value up to 1 lets Kea reuse a lease without a database write, which also means no DDNS update and no IPAM last-seen refresh for that client."
+            hint="Overrides the server group's setting for this scope. Leave blank to inherit. 0 disables caching here (every renewal writes through); a value below 1 lets Kea reuse a lease without a database write, which also means no DDNS update and no IPAM last-seen refresh for that client."
           >
             <input
               type="number"

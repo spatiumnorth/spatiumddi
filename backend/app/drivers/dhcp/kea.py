@@ -852,7 +852,8 @@ class KeaDriver(DHCPDriver):
         for family in ("Dhcp4", "Dhcp6"):
             if family in out and not out[family].get("client-classes", True):
                 del out[family]["client-classes"]
-        return json.dumps(out, indent=2, sort_keys=True)
+        # #6543 — as the agent writes it: Kea reads no ``\uXXXX`` above 00ff.
+        return json.dumps(out, indent=2, sort_keys=True, ensure_ascii=False)
 
     async def apply_config(self, server: Any, bundle: ConfigBundle) -> None:
         logger.info(

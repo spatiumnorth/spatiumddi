@@ -76,6 +76,10 @@ class ClientClassResponse(BaseModel):
 
 
 def _check_name(name: str) -> None:
+    if not name.strip():
+        raise HTTPException(
+            status_code=422, detail="Client class name is required: Kea refuses an unnamed class"
+        )
     reason = reserved_name_reason(name)
     if reason is not None:
         raise HTTPException(status_code=422, detail=f"Client class name is reserved: {reason}")

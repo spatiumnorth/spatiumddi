@@ -763,6 +763,18 @@ async def create_scope(
             ),
         )
     _validate_lease_times(body.lease_time, body.min_lease_time, body.max_lease_time)
+    if problem := cache_threshold_problem(body.lease_cache_threshold):
+        raise HTTPException(status_code=422, detail=problem)
+    pool_body = body.initial_pool
+    if pool_body is not None:
+        # The pool API's own rules, before anything is written.
+        from app.api.v1.dhcp.pools import _check_range_in_subnet  # noqa: PLC0415
+
+        if not user_has_permission(user, "write", "dhcp_pool"):
+            raise HTTPException(status_code=403, detail="Permission denied: write on dhcp_pool")
+        await _check_range_in_subnet(
+            db, DHCPScope(subnet_id=subnet_id), pool_body.start_ip, pool_body.end_ip
+        )
     _create_options = normalize_dhcp_options(
         body.options, raw_codes=await group_raw_codes(db, group_id)
     )
@@ -951,6 +963,11 @@ async def update_scope(
             changes.get("min_lease_time", scope.min_lease_time),
             changes.get("max_lease_time", scope.max_lease_time),
         )
+    # #6543 — only a change: the edit dialog sends a stored 1 back on every Save.
+    if changes.get("lease_cache_threshold") != scope.lease_cache_threshold and (
+        problem := cache_threshold_problem(changes.get("lease_cache_threshold"))
+    ):
+        raise HTTPException(status_code=422, detail=problem)
     # Same alias resolution, same guarantee: the write model refuses a body
     # where the two names disagree, so preferring one can no longer shadow a
     # deliberate edit to the other (#774).

@@ -517,7 +517,11 @@ class SyncLoop:
         """
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(doc, indent=2, sort_keys=True))
+        # #6543 — the characters as they are: Kea's JSON reader takes no
+        # ``\uXXXX`` above 00ff and refuses the whole configuration for one.
+        tmp.write_text(
+            json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8"
+        )
         tmp.replace(path)
 
     def _reload_socket(
@@ -655,7 +659,7 @@ class SyncLoop:
         if self._applied_doc4 is not None:
             return list(self._applied_doc4[0].get("subnet4") or [])
         try:
-            doc = json.loads(self.cfg.kea_config_path.read_text())
+            doc = json.loads(self.cfg.kea_config_path.read_text(encoding="utf-8"))
             return list((doc.get("Dhcp4") or {}).get("subnet4") or [])
         except (OSError, ValueError):
             return []
@@ -1328,7 +1332,7 @@ class SyncLoop:
         back (#1247). ``None`` for a file that does not exist yet."""
         files: dict[Path, str | None] = {}
         for path in (self.cfg.kea_config_path, self.cfg.kea_config_path_v6):
-            files[path] = path.read_text() if path.exists() else None
+            files[path] = path.read_text(encoding="utf-8") if path.exists() else None
         return {"files": files, "v6_unicast": self._v6_unicast_applied}
 
     def _put_back_unaccepted(self, snapshot: dict[str, Any]) -> None:
@@ -1352,7 +1356,7 @@ class SyncLoop:
             if text is None or result in (RELOAD_OK, RELOAD_UNREACHABLE):
                 continue
             tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(text)
+            tmp.write_text(text, encoding="utf-8")
             tmp.replace(path)
 
     def _restore_kea_documents(self, snapshot: dict[str, Any]) -> None:

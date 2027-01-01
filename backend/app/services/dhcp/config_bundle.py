@@ -450,7 +450,9 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 # #637 — per-scope lease-cache override. NULL in the DB means
                 # "inherit the group", so pass None through verbatim; 0.0 is a
                 # real value (caching explicitly off) and must not be coalesced.
-                lease_cache_threshold=getattr(sc, "lease_cache_threshold", None),
+                lease_cache_threshold=_loadable_threshold(
+                    sc.lease_cache_threshold, "scope", str(sc.id)
+                ),
                 lease_cache_max_age=getattr(sc, "lease_cache_max_age", None),
                 # #2731: PXE classes are Dhcp4-only, so a v6 scope lists none.
                 pxe_class_names=(
@@ -534,6 +536,10 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     # feature's tests exist to protect.
     _group_threshold = getattr(group, "lease_cache_threshold", None) if group else None
     lease_cache_threshold = 0.0 if _group_threshold is None else float(_group_threshold)
+    if group is not None:
+        # Off, our default, rather than Kea's 0.25.
+        _loadable = _loadable_threshold(lease_cache_threshold, "server_group", str(group.id))
+        lease_cache_threshold = 0.0 if _loadable is None else _loadable
     lease_cache_max_age = getattr(group, "lease_cache_max_age", None) if group else None
 
     # #980 — Kea packet-worker pool size. ``is None`` rather than ``or``: 0 is
@@ -1002,7 +1008,8 @@ def _client_class_def(c: DHCPClientClass) -> ClientClassDef:
         v4, v6 = options, {}
     return ClientClassDef(
         name=c.name,
-        match_expression=c.match_expression or "",
+        # Kea refuses a test of spaces; without one the key is left out.
+        match_expression=c.match_expression if (c.match_expression or "").strip() else "",
         description=c.description or "",
         options=options,
         address_family=family,
