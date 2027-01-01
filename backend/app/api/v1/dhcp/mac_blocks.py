@@ -222,7 +222,7 @@ class ServerDenyEntries(BaseModel):
     response_model=list[ServerDenyEntries],
 )
 async def list_server_deny_entries(
-    group_id: uuid.UUID, db: DB, _: CurrentUser
+    group_id: uuid.UUID, db: DB, user: CurrentUser
 ) -> list[ServerDenyEntries]:
     """Deny entries on each Windows server that are not SpatiumDDI's.
 
@@ -231,7 +231,7 @@ async def list_server_deny_entries(
     grp = await db.get(DHCPServerGroup, group_id)
     if grp is None:
         raise HTTPException(status_code=404, detail="DHCP server group not found")
-    rows = await server_deny_entries(db, group_id)
+    rows = await server_deny_entries(db, group_id, user)
     return [ServerDenyEntries.model_validate(row) for row in rows]
 
 
