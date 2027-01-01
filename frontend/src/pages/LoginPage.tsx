@@ -242,20 +242,20 @@ export function LoginPage() {
           {restoreApplied && (
             <div
               role="status"
-              className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+              className="rounded-md border bg-muted/40 px-3 py-2 text-xs"
             >
               {passwordsCleared ? (
                 <>
-                  Restore applied. The archive was made with Exclude secrets, so
-                  every local password was cleared: reset one by hand before you
-                  sign in (docs/TROUBLESHOOTING.md, Resetting the admin
-                  password).
+                  A restore signed you out. Its archive was made with Exclude
+                  secrets, so every local password was cleared: reset one by
+                  hand before you sign in (docs/TROUBLESHOOTING.md, Resetting
+                  the admin password).
                 </>
               ) : (
                 <>
-                  Restore applied. A restore signs everyone out; sign in again,
-                  then open Backup &amp; Restore to see the outcome and the
-                  pre-restore safety dump path.
+                  A restore signed you out: sign in again, then open Backup
+                  &amp; Restore to see how it ended and the pre-restore safety
+                  dump path.
                 </>
               )}
             </div>

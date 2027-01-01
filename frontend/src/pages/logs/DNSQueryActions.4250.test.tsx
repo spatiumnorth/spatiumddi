@@ -561,7 +561,15 @@ describe("Allow domain", () => {
         );
       });
     await press();
-    return press;
+    // The next press is for what the list shows once it is read again.
+    return async () => {
+      await waitFor(() =>
+        expect(
+          screen.queryByText("First", { selector: "li strong" }),
+        ).toBeNull(),
+      );
+      await press();
+    };
   };
   const undo = () =>
     act(async () => {
