@@ -4617,7 +4617,7 @@ async def test_audit_target(
         "result": "success",
         "user_id": str(current_user.id),
         "user_display_name": current_user.display_name,
-        "auth_source": "local",
+        "auth_source": current_user.auth_source,
         "source_ip": get_trusted_client_ip(request),
         "changed_fields": [],
         "old_value": None,
