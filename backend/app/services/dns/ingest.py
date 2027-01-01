@@ -853,7 +853,7 @@ async def _transition_reconcile(
         peer_ops.append(learned_record_op("delete", row))
         await _drop_mirror(db, row, result)
         del external_by_key[k]
-    _forget_unreported(held)
+    # Nothing for ``_forget_unreported``: what was never here keeps its row.
 
     # A managed record now owns a mirror's (name, type): the operator's
     # declared state wins, exactly as in the single-server path. Drop the row
