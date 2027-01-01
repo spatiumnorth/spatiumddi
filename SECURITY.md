@@ -57,6 +57,8 @@ Advisories rated **high** or **critical** are also assigned a CVE identifier, th
 - Put TLS in front of the console and the API. The appliance and the Helm chart can do it themselves; with Docker Compose use a reverse proxy ([guide](docs/deployment/REVERSE_PROXY.md)).
 - The database dump in a backup archive is not encrypted. Keep archives where you would keep the database.
 
+The [security overview](docs/SECURITY_OVERVIEW.md) describes the whole on one page, and the [threat model](docs/THREAT_MODEL.md) lists the risks that remain.
+
 ## Dependencies
 
 - Dependabot watches the Python, npm, container and GitHub Actions dependencies. Everything it cannot see is pinned in [`versions.json`](versions.json) and compared with upstream every week.

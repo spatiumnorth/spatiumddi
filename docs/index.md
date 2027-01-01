@@ -336,6 +336,14 @@ description: SpatiumDDI documentation — setup, architecture, feature specs, de
       <span class="idx-card-title">Privacy</span>
       <span class="idx-card-desc">No telemetry, no analytics, no phone-home — every outbound connection, what it sends, how to turn it off</span>
     </a>
+    <a class="idx-card" href="SECURITY_OVERVIEW.html">
+      <span class="idx-card-title">Security Overview</span>
+      <span class="idx-card-desc">Trust boundaries, sign-in, audit log, signed releases and how to report a problem, on one page</span>
+    </a>
+    <a class="idx-card" href="THREAT_MODEL.html">
+      <span class="idx-card-title">Threat Model</span>
+      <span class="idx-card-desc">What is protected, against whom, how, and the risks that remain</span>
+    </a>
     <a class="idx-card" href="THIRD_PARTY.html">
       <span class="idx-card-title">Third-Party Components</span>
       <span class="idx-card-desc">Every bundled engine, library and OS package, with its licence and the artifact it ships in</span>
