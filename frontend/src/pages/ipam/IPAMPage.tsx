@@ -5016,6 +5016,13 @@ const ADDRESS_COLUMNS = [
   "dns",
 ] as const;
 // ``dns`` reads the DNS sync state, so it goes with ``core.dns`` (#2135).
+/** #7563 — a status change leaves a DHCP reservation in place for a user who
+ *  may not delete reservations. While the rights are unread, the dialogs keep
+ *  warning of the delete. */
+function keepsReservations(perms: ReturnType<typeof usePermissions>): boolean {
+  return !perms.unanswered && !perms.can("delete", "dhcp_static");
+}
+
 function addressColumns(dhcpOn: boolean, dnsOn: boolean) {
   return ADDRESS_COLUMNS.filter(
     (c) => (dhcpOn || c !== "pool") && (dnsOn || c !== "dns"),
@@ -8704,14 +8711,24 @@ export function SubnetDetail({
       )}
       <ConfirmModal
         open={statusAsk !== null}
-        title="Delete the DHCP reservation?"
+        title={
+          keepsReservations(perms)
+            ? "Change the status?"
+            : "Delete the DHCP reservation?"
+        }
         message={
           statusAsk
-            ? `${addressWithHost(statusAsk.addr)} has a DHCP reservation. Changing its status to ${statusAsk.status} deletes it, with its description, options and client ID. It does not go to the Trash.`
+            ? keepsReservations(perms)
+              ? `${addressWithHost(statusAsk.addr)} has a DHCP reservation. You may not delete DHCP reservations, so changing its status to ${statusAsk.status} saves the status only: the reservation stays and is still served.`
+              : `${addressWithHost(statusAsk.addr)} has a DHCP reservation. Changing its status to ${statusAsk.status} deletes it, with its description, options and client ID. It does not go to the Trash.`
             : ""
         }
-        confirmLabel="Change status and delete"
-        tone="destructive"
+        confirmLabel={
+          keepsReservations(perms)
+            ? "Change status"
+            : "Change status and delete"
+        }
+        tone={keepsReservations(perms) ? "default" : "destructive"}
         autoFocusCancel
         loading={inlineEditMut.isPending}
         error={inlineEditMut.error ? formatApiError(inlineEditMut.error) : null}
@@ -11190,6 +11207,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const { enabled: dhcpFeature, ready: dhcpFeatureReady } = useFeatureModules();
   const dhcpOn = dhcpFeatureReady && dhcpFeature("core.dhcp");
   const tenantUser = useTenantUser();
+  const perms = usePermissions();
   const { data: dhcpScopes = [], error: dhcpScopesError } = useQuery({
     queryKey: ["dhcp-scopes-subnet", address.subnet_id],
     queryFn: () => dhcpApi.listScopesBySubnet(address.subnet_id),
@@ -11790,15 +11808,19 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           <p className="text-[11px] text-muted-foreground">
             A DHCP reservation is linked to this address. Saving keeps it in
             step — the reservation takes this row's MAC and hostname — and it is
-            removed if the status moves away from static_dhcp.
+            removed if the status moves away from static_dhcp
+            {keepsReservations(perms)
+              ? " by a user who may delete reservations."
+              : "."}
           </p>
         )}
         {address.status === "static_dhcp" &&
           status !== "static_dhcp" &&
           address.static_assignment_id && (
             <p className="text-[11px] text-amber-700 dark:text-amber-400">
-              Saving removes the linked DHCP reservation — the server deletes it
-              in step with this row's status change.
+              {keepsReservations(perms)
+                ? "You may not delete DHCP reservations: saving changes the status only, and the linked reservation stays and is still served."
+                : "Saving removes the linked DHCP reservation — the server deletes it in step with this row's status change."}
             </p>
           )}
         <div className="grid grid-cols-2 gap-2">
@@ -12982,6 +13004,7 @@ export function BulkEditAddressesModal({
 }) {
   const qc = useQueryClient();
   const dhcpOn = useModuleOn("core.dhcp");
+  const perms = usePermissions();
   const [editStatus, setEditStatus] = useState(false);
   const [status, setStatus] = useState<string>("allocated");
   const [editDescription, setEditDescription] = useState(false);
@@ -13307,9 +13330,10 @@ export function BulkEditAddressesModal({
             >
               {reservationCount} of the{" "}
               {countNoun(ipIds.length, "address", "addresses")}{" "}
-              {reservationCount === 1 ? "has" : "have"} a DHCP reservation,
-              which this deletes, with its description, options and client ID.
-              It does not go to the Trash.
+              {reservationCount === 1 ? "has" : "have"} a DHCP reservation,{" "}
+              {keepsReservations(perms)
+                ? "which stays and is still served: you may not delete DHCP reservations. Only the status changes."
+                : "which this deletes, with its description, options and client ID. It does not go to the Trash."}
             </p>
           )}
         </div>

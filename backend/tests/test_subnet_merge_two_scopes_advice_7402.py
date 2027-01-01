@@ -10,7 +10,12 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
+from app.models.dhcp import (
+    DHCPScope,
+    DHCPServer,
+    DHCPServerGroup,
+    DHCPStaticAssignment,
+)
 from app.models.ipam import IPAddress, Subnet
 from app.services.ipam.subnet_merge import SubnetMergePreview, preview_subnet_merge
 from tests.test_ipam_static_dhcp_1628 import _admin
@@ -99,3 +104,37 @@ async def test_the_refusal_names_the_way_that_keeps_the_addresses(
     ]
     statics = (await db_session.execute(select(DHCPStaticAssignment))).scalars()
     assert sorted(str(st.ip_address) for st in statics) == list(HOSTS)
+
+
+async def test_windows_and_two_groups_are_said_where_they_matter(
+    db_session: AsyncSession,
+) -> None:
+    """#7563 — what to do on Windows comes before step 4, a subnet listed twice
+    says which group each scope is in, and nothing is said to be re-bound."""
+    a, b = await _make_pair(db_session)
+    first, second = DHCPServerGroup(name="one-7563"), DHCPServerGroup(name="two-7563")
+    db_session.add_all([first, second])
+    await db_session.flush()
+    db_session.add(
+        DHCPServer(
+            server_group_id=first.id, name="win-7563", driver="windows_dhcp", host="win.example"
+        )
+    )
+    db_session.add_all(
+        [
+            DHCPScope(group_id=g.id, subnet_id=s.id, name=g.name)
+            for g, s in ((first, a), (second, a), (first, b))
+        ]
+    )
+    await db_session.commit()
+
+    preview = await preview_subnet_merge(db_session, a, [b.id])
+    (detail,) = [c.detail for c in preview.conflicts if c.type == "multiple_dhcp_scopes"]
+
+    assert "in server group 'one-7563'" in detail, detail
+    assert "in server group 'two-7563'" in detail, detail
+    assert "10.0.0.128/25 (0 reservation(s))" in detail, detail
+    assert detail.index("write down") < detail.index("(2) delete"), detail
+    assert detail.index("Windows DHCP server") < detail.index("(4)"), detail
+    assert "one dynamic range per scope" in detail, detail
+    assert not [w for w in preview.warnings if "re-bound" in w], preview.warnings
