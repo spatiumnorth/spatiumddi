@@ -1,6 +1,6 @@
 import { countNoun } from "@/lib/count-noun";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
@@ -46,7 +46,7 @@ import {
 } from "./_shared";
 import { DeviceFormModal } from "./DeviceFormModal";
 import { FormError } from "@/components/ui/form-error";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, RecordReadError } from "@/components/ui/list-read-error";
 import { nextRunLabel } from "@/lib/tls-cert-state";
 
 type Tab = "overview" | "interfaces" | "arp" | "fdb" | "neighbours";
@@ -68,6 +68,7 @@ export function DeviceDetailView() {
     data: device,
     isFetching,
     isError,
+    error,
   } = useQuery({
     queryKey: ["network-device", id],
     queryFn: () => networkApi.getDevice(id),
@@ -121,7 +122,13 @@ export function DeviceDetailView() {
   if (isError) {
     return (
       <div className="p-6">
-        <p className="text-sm text-destructive">Device not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this device"
+            notFound="Device not found."
+          />
+        </p>
         <Link
           to="/network/devices"
           className="mt-2 inline-flex items-center gap-1 text-sm text-primary hover:underline"
@@ -550,6 +557,7 @@ function InterfacesTab({ deviceId }: { deviceId: string }) {
       <Pager
         page={page}
         total={data?.total ?? 0}
+        answered={data !== undefined && !isFetching}
         pageSize={pageSize}
         onChange={setPage}
       />
@@ -712,6 +720,7 @@ function ArpTab({ deviceId }: { deviceId: string }) {
       <Pager
         page={page}
         total={data?.total ?? 0}
+        answered={data !== undefined && !isFetching}
         pageSize={pageSize}
         onChange={setPage}
       />
@@ -871,6 +880,7 @@ function FdbTab({ deviceId }: { deviceId: string }) {
       <Pager
         page={page}
         total={data?.total ?? 0}
+        answered={data !== undefined && !isFetching}
         pageSize={pageSize}
         onChange={setPage}
       />
@@ -1101,6 +1111,7 @@ function NeighboursTab({
       <Pager
         page={page}
         total={data?.total ?? 0}
+        answered={data !== undefined && !isFetching}
         pageSize={pageSize}
         onChange={setPage}
       />
@@ -1115,13 +1126,20 @@ function Pager({
   total,
   pageSize,
   onChange,
+  answered,
 }: {
   page: number;
   total: number;
   pageSize: number;
   onChange: (p: number) => void;
+  answered: boolean;
 }) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  // A poll can leave fewer pages than the one shown (#6551, as in
+  // components/ui/pager.tsx).
+  useEffect(() => {
+    if (answered && page > totalPages) onChange(totalPages);
+  }, [answered, page, totalPages, onChange]);
   if (totalPages <= 1) return null;
   return (
     <div className="flex items-center justify-end gap-2 text-xs">

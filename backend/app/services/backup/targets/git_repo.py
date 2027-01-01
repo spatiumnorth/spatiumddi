@@ -91,7 +91,9 @@ _SUBDIR_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _AUTH_REFUSED_RE = re.compile(
     r"could not read (?:Username|Password)|Authentication failed|returned error: 40[13]"
 )
-_NAME_TS_RE = re.compile(r"(\d{8})-(\d{6})")
+# The last such pair in the name: the host's name stands before it, and may end
+# in eight digits (a container id) or in a date.
+_NAME_TS_RE = re.compile(r".*(?<!\d)(\d{8})-(\d{6})(?!\d)")
 _AUTHOR = {
     "GIT_AUTHOR_NAME": "SpatiumDDI backup",
     "GIT_AUTHOR_EMAIL": "backup@spatiumddi.invalid",

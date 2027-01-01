@@ -15,7 +15,7 @@ const PRESETS: { id: NmapPreset; label: string; hint: string }[] = [
   {
     id: "quick",
     label: "Quick",
-    hint: "Top 100 ports — fastest sanity check (-T4 -F).",
+    hint: "Top 1000 ports — the default sanity check (-T4 --top-ports 1000).",
   },
   {
     id: "service_version",
@@ -40,7 +40,7 @@ const PRESETS: { id: NmapPreset; label: string; hint: string }[] = [
   {
     id: "default_scripts",
     label: "Default Scripts",
-    hint: "Run NSE 'default' category (-sC) — auth, broadcast, discovery scripts.",
+    hint: "Run nmap's 'default' script category (-sC): service information and authentication checks.",
   },
   {
     id: "udp_top1000",
@@ -55,7 +55,7 @@ const PRESETS: { id: NmapPreset; label: string; hint: string }[] = [
   {
     id: "custom",
     label: "Custom",
-    hint: "Use only the flags you supply in 'Extra args'.",
+    hint: "Use only what you put in 'Port spec' and 'Extra args'.",
   },
 ];
 

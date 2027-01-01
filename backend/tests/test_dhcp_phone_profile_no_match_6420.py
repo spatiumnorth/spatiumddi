@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers.dhcp.kea import KeaDriver
 from app.models.dhcp import DHCPPhoneProfile, DHCPPhoneProfileScope
 from app.services.dhcp import agent_bundle
-from app.services.dhcp.class_refs import phone_class_name
+from app.services.dhcp.class_refs import (
+    is_builtin_or_generated,
+    phone_class_name,
+    reserved_name_reason,
+)
 from app.services.dhcp.config_bundle import build_config_bundle
 from tests.test_dhcp_class_refs_scope_3388 import _second_scope
 from tests.test_dhcp_phone_profiles import _make_group_server_scope
@@ -73,3 +77,13 @@ async def test_attaching_to_another_scope_moves_the_etag(db_session: AsyncSessio
     await db_session.commit()
 
     assert (await build_config_bundle(db_session, srv)).etag != before
+
+
+def test_both_names_of_a_profile_without_a_match_are_reserved() -> None:
+    """An operator or imported class of either name made Kea refuse the whole
+    configuration. Only the first may restrict a pool."""
+    assert reserved_name_reason("voip-45f53e2d") is not None
+    assert reserved_name_reason("voip-45f53e2d-options") is not None
+    assert reserved_name_reason("voip-lobby-options") is None
+    assert is_builtin_or_generated("voip-45f53e2d")
+    assert not is_builtin_or_generated("voip-45f53e2d-options")

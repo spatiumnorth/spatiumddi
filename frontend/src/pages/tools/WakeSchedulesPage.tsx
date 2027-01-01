@@ -413,6 +413,48 @@ function TabButton({
   );
 }
 
+// Waking a host takes write on subnets on top of the right to use the
+// scheduler (#3461, #6868): type-wide, as the address's own Wake button asks.
+const RUN_NOW_NEEDS_SUBNET_WRITE =
+  "Run now wakes with your rights: requires write on subnets";
+
+function runNowGate(perms: ReturnType<typeof usePermissions>) {
+  const mayEdit =
+    perms.can("write", "wol_schedule") ||
+    perms.can("write", "use_network_tools");
+  return permissionGate(
+    mayEdit && perms.can("write", "subnet"),
+    mayEdit
+      ? RUN_NOW_NEEDS_SUBNET_WRITE
+      : "Requires write permission on wol_schedule (or use_network_tools)",
+  );
+}
+
+/** A run-level or per-host skip reason as words. */
+function skipReasonText(reason: string): string {
+  return reason === "no_permission"
+    ? "no write on subnets"
+    : reason.replace(/_/g, " ");
+}
+
+/** A saved schedule's matches when its owner may not wake them (#6868). */
+function OwnerLacksWake({
+  count,
+  timed,
+}: {
+  count: number;
+  /** It has a cron, so it runs with the owner's rights. A manual-only one
+   *  wakes with those of whoever presses Run now. */
+  timed: boolean;
+}) {
+  return (
+    <span className="text-amber-600 dark:text-amber-400">
+      {count} {pluralize(count, "host")} ·{" "}
+      {timed && "none will wake on schedule: "}the owner lacks write on subnets
+    </span>
+  );
+}
+
 /** What a press on a tab answered, drawn in the bar above its list. */
 type Banner = { text: string; refused: boolean };
 
@@ -466,10 +508,17 @@ function SchedulesTab() {
     mutationFn: (id: string) => wakeSchedulesApi.runNow(id),
     onMutate: () => setBanner(null),
     onSuccess: (run) => {
-      setBanner({
-        text: `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
-        refused: false,
-      });
+      setBanner(
+        run.skip_reason === "no_permission"
+          ? {
+              text: "Nothing was sent: waking a host takes write on subnets, which you do not have.",
+              refused: true,
+            }
+          : {
+              text: `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
+              refused: false,
+            },
+      );
       qc.invalidateQueries({ queryKey: ["wol-schedules"] });
       qc.invalidateQueries({ queryKey: ["wol-runs"] });
       qc.invalidateQueries({ queryKey: ["wol-schedule-preview"] });
@@ -739,6 +788,7 @@ function ScheduleRow({
       perms.can("delete", "use_network_tools"),
     "Requires delete permission on wol_schedule (or use_network_tools)",
   );
+  const runGate = runNowGate(perms);
   // Live per-schedule target preview → "N hosts · M no-MAC".
   const previewQ = useQuery({
     queryKey: ["wol-schedule-preview", schedule.id],
@@ -767,6 +817,13 @@ function ScheduleRow({
       <td className="px-3 py-2">
         {previewQ.isLoading ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+        ) : p?.missing_permission && schedule.created_by_user_id ? (
+          <span className="text-sm">
+            <OwnerLacksWake
+              count={p.no_permission_count ?? 0}
+              timed={!!schedule.schedule_cron}
+            />
+          </span>
         ) : p ? (
           <span className="text-sm">
             <span className="font-medium">{p.wake_count}</span>{" "}
@@ -793,7 +850,7 @@ function ScheduleRow({
           </span>
           {schedule.last_run_skip_reason && (
             <span className="text-[11px] text-muted-foreground">
-              skip: {schedule.last_run_skip_reason.replace(/_/g, " ")}
+              skip: {skipReasonText(schedule.last_run_skip_reason)}
             </span>
           )}
         </div>
@@ -823,7 +880,7 @@ function ScheduleRow({
       </td>
       <td className="px-3 py-2">
         <div className="flex shrink-0 items-center justify-end gap-1">
-          <IconBtn label="Run now" onClick={onRunNow} {...writeGate}>
+          <IconBtn label="Run now" onClick={onRunNow} {...runGate}>
             <Play className="h-4 w-4" />
           </IconBtn>
           <IconBtn label="Edit" onClick={onEdit} {...writeGate}>
@@ -942,6 +999,7 @@ function ScheduleDetailModal({
       perms.can("delete", "use_network_tools"),
     "Requires delete permission on wol_schedule (or use_network_tools)",
   );
+  const runGate = runNowGate(perms);
   // Same query key the row uses, so it's already warm — no extra fetch.
   const previewQ = useQuery({
     queryKey: ["wol-schedule-preview", schedule.id],
@@ -992,7 +1050,7 @@ function ScheduleDetailModal({
             type="button"
             className={actionBtn}
             onClick={onRunNow}
-            {...writeGate}
+            {...runGate}
           >
             <Play className="h-3.5 w-3.5" /> Run now
           </button>
@@ -1053,7 +1111,7 @@ function ScheduleDetailModal({
                 </span>
                 {schedule.last_run_skip_reason && (
                   <span className="text-[11px] text-muted-foreground">
-                    skip: {schedule.last_run_skip_reason.replace(/_/g, " ")}
+                    skip: {skipReasonText(schedule.last_run_skip_reason)}
                   </span>
                 )}
               </span>
@@ -1075,6 +1133,11 @@ function ScheduleDetailModal({
             <DField label="Live match">
               {previewQ.isLoading ? (
                 <Loader2 className="inline h-3.5 w-3.5 animate-spin" />
+              ) : p?.missing_permission && schedule.created_by_user_id ? (
+                <OwnerLacksWake
+                  count={p.no_permission_count ?? 0}
+                  timed={!!schedule.schedule_cron}
+                />
               ) : p ? (
                 <>
                   <span className="font-medium">{p.wake_count}</span>{" "}
@@ -1264,7 +1327,7 @@ function RunRow({
           <StatusChip status={run.status} />
           {run.skip_reason && (
             <span className="ml-1 text-[11px] text-muted-foreground">
-              ({run.skip_reason.replace(/_/g, " ")})
+              ({skipReasonText(run.skip_reason)})
             </span>
           )}
         </td>
@@ -1331,7 +1394,9 @@ function RunRow({
                             </span>
                           ) : (
                             <span className="text-rose-600 dark:text-rose-400">
-                              {t.skip_reason ?? t.error ?? "not sent"}
+                              {t.skip_reason === "no_permission"
+                                ? skipReasonText(t.skip_reason)
+                                : (t.skip_reason ?? t.error ?? "not sent")}
                             </span>
                           )}
                         </td>
@@ -2182,6 +2247,15 @@ export function WolScheduleModal({
     staleTime: 15_000,
   });
 
+  // For an edit: whether the schedule's owner, whose rights its scheduled
+  // runs use, may wake at all (#6868). The live preview above is the editor's.
+  const savedPreviewQ = useQuery({
+    queryKey: ["wol-schedule-preview", existing?.id],
+    queryFn: () => wakeSchedulesApi.previewScheduleTargets(existing!.id),
+    enabled: !!existing,
+    staleTime: 60_000,
+  });
+
   const save = useMutation({
     mutationFn: () => {
       const body = scheduleBody({
@@ -2355,6 +2429,8 @@ export function WolScheduleModal({
             preview={previewQ.data}
             previewing={previewQ.isFetching}
             hasSelection={hasSelection}
+            editing={!!existing}
+            savedPreview={savedPreviewQ.data}
           />
         )}
 
@@ -2483,6 +2559,8 @@ function TargetStep({
   preview,
   previewing,
   hasSelection,
+  editing,
+  savedPreview,
 }: {
   mode: WolSelectorMode;
   setMode: (m: WolSelectorMode) => void;
@@ -2493,6 +2571,8 @@ function TargetStep({
   preview: WolTargetPreview | undefined;
   previewing: boolean;
   hasSelection: boolean;
+  editing: boolean;
+  savedPreview: WolTargetPreview | undefined;
 }) {
   const subnetsQ = useQuery({
     queryKey: ["ipam-subnets-all"],
@@ -2597,6 +2677,22 @@ function TargetStep({
         ) : previewing ? (
           <span className="inline-flex items-center gap-2 text-muted-foreground">
             <Loader2 className="h-3.5 w-3.5 animate-spin" /> Resolving fleet…
+          </span>
+        ) : preview?.missing_permission ? (
+          <span className="text-amber-600 dark:text-amber-400">
+            {(preview.no_permission_count ?? 0) > 0
+              ? `${countNoun(preview.no_permission_count ?? 0, "host")} ${
+                  preview.no_permission_count === 1 ? "matches" : "match"
+                }, but you need write on subnets to wake ${
+                  preview.no_permission_count === 1 ? "it" : "them"
+                }.`
+              : "0 hosts will wake: you need write on subnets to wake any."}{" "}
+            {!editing
+              ? "You can still create the schedule; its scheduled runs wake nothing until you have that permission."
+              : savedPreview &&
+                (savedPreview.missing_permission
+                  ? "Its scheduled runs use the owner's rights; the owner lacks it, so they wake nothing."
+                  : "Its scheduled runs use the owner's rights, and are not affected.")}
           </span>
         ) : preview ? (
           <span>

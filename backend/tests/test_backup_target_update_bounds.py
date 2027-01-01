@@ -23,6 +23,9 @@ from app.services.backup.targets.secrets_config import (
     merge_config_for_update,
 )
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 
 async def _headers(db: AsyncSession) -> dict[str, str]:
     user = User(

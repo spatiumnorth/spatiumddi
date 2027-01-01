@@ -1,0 +1,3 @@
+### Fixed
+
+- **On a worker with two processes, Discover now no longer waits behind the scheduled discovery sweeps, and a sweep that was stopped before its end now says so** ([#6268](https://github.com/spatiumnorth/spatiumddi/issues/6268)) — a worker of two processes (appliance nodes with up to 12 GB of RAM) now runs one scheduled sweep or large nmap subnet scan at a time and keeps the other process free. The Reconciliation panel says when the latest sweep was stopped, or ended without finishing, and why; the time shown is that of the last complete sweep; and it says that **Allocated but not seen** cannot then be relied on. A sweep withheld by **Do not probe** no longer counts as the last sweep, and a sweep stops when its subnet is resized.

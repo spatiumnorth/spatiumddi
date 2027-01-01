@@ -152,6 +152,19 @@ describe("a changed WinRM port asks for the stored password", () => {
     expect(password().required).toBe(false);
   });
 
+  it("the old address put back empties the typed sign-in (#6711)", async () => {
+    ui(STORED);
+    await ready();
+    const host = () => control<HTMLInputElement>("Host");
+    const username = () => control<HTMLInputElement>("Username");
+    fireEvent.change(host(), { target: { value: "other.corp.example" } });
+    fireEvent.change(username(), { target: { value: "CORP\\svc" } });
+    fireEvent.change(password(), { target: { value: "typed" } });
+    fireEvent.change(host(), { target: { value: STORED.host } });
+    expect(username().value).toBe("");
+    expect(password().value).toBe("");
+  });
+
   it("clearing the box is the default port, which is the stored one", async () => {
     ui(STORED);
     await ready();
@@ -214,29 +227,41 @@ describe("Test Connection tests what the dialog shows (#6300)", () => {
     });
   });
 
-  it("another port waits for the password, then uses the stored user name", async () => {
+  const username = () => control<HTMLInputElement>("Username");
+
+  it("another port waits for the user name and the password", async () => {
     ui(STORED);
     await ready();
     fireEvent.change(port(), { target: { value: "8099" } });
     expect(password().required).toBe(true);
+    expect(username().required).toBe(true);
     expect(button().disabled).toBe(true);
     expect(screen.queryByText("will use stored credentials")).toBeNull();
     fireEvent.change(password(), { target: { value: "typed" } });
+    expect(button().disabled).toBe(true);
+    expect(screen.queryByText("will use the stored user name")).toBeNull();
+    fireEvent.change(username(), { target: { value: "CORP\\svc" } });
     expect(button().disabled).toBe(false);
-    expect(screen.getByText("will use the stored user name")).toBeTruthy();
     expect(await press()).toEqual({
       host: STORED.host,
       server_id: "s1",
-      credentials: { ...shown, winrm_port: 8099, password: "typed" },
+      credentials: {
+        ...shown,
+        winrm_port: 8099,
+        username: "CORP\\svc",
+        password: "typed",
+      },
     });
   });
 
-  it("a less strict certificate check waits for the password too", async () => {
+  it("a less strict certificate check waits for both too", async () => {
     ui(STORED);
     await ready();
     fireEvent.click(verifyTls());
     expect(button().disabled).toBe(true);
     fireEvent.change(password(), { target: { value: "typed" } });
+    expect(button().disabled).toBe(true);
+    fireEvent.change(username(), { target: { value: "svc" } });
     expect((await press()).credentials.verify_tls).toBe(false);
   });
 });

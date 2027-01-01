@@ -38,7 +38,7 @@ from urllib.parse import urlsplit
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.appliance.tls import require_web_ui_activation
@@ -55,6 +55,7 @@ from app.models.acme_client import (
     ACME_CHALLENGE_DNS01,
     ACME_CHALLENGE_HTTP01,
     ACME_CHALLENGE_TLSALPN01,
+    ACME_ORDER_INVALID,
     ACME_ORDER_PENDING,
     ACME_ORDER_PROCESSING,
     ACMEClientAccount,
@@ -65,6 +66,7 @@ from app.models.audit import AuditLog
 from app.models.settings import PlatformSettings
 from app.services.acme_client.directory import same_directory
 from app.services.api_token_scopes import read_only_post
+from app.services.audit_chain import lock_audit_chain
 from app.services.nettools.schemas import resolve_checked_target
 
 logger = structlog.get_logger(__name__)
@@ -497,6 +499,51 @@ async def preview_domains(body: ACMEPreviewRequest, db: DB) -> list[ACMEDomainRe
 
 # ── Order endpoints ─────────────────────────────────────────────────
 
+# #7150 — the answer when the job of an order cannot be sent, and the order's
+# ``last_error``.
+_JOB_NOT_SENT = (
+    "The certificate was not requested: the job queue (Redis) did not answer. "
+    "Request it again in a minute."
+)
+
+
+async def _end_unsent_order(db: DB, user: CurrentUser, order: ACMEOrder) -> bool:
+    """End an order whose job could not be sent (#7150). False if it has a job.
+
+    Left ``pending`` it would never run, and it would hold up the renewal of
+    every certificate with its names. A send can fail after the job went out:
+    an order that a worker has taken up by now is left to it, and a job that
+    comes later finds the order ended and leaves it (``run_order``).
+    """
+    # The audit chain before the order's row, as ``cancel_order`` takes them:
+    # the other way round, a cancel of this order could deadlock with it.
+    await lock_audit_chain(db)
+    ended = await db.execute(
+        update(ACMEOrder)
+        .where(ACMEOrder.id == order.id, ACMEOrder.status == ACME_ORDER_PENDING)
+        .values(status=ACME_ORDER_INVALID, last_error=_JOB_NOT_SENT)
+        .returning(ACMEOrder.id)
+    )
+    if ended.scalar_one_or_none() is None:
+        await db.rollback()  # lets the audit chain go
+        await db.refresh(order)
+        return False
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            user_display_name=user.display_name,
+            auth_source=user.auth_source,
+            action="acme_issue",
+            resource_type="acme_order",
+            resource_id=str(order.id),
+            resource_display=", ".join(order.domains),
+            result="error",
+            error_detail=_JOB_NOT_SENT,
+        )
+    )
+    await db.commit()
+    return True
+
 
 @router.post(
     "/issue",
@@ -516,7 +563,8 @@ async def issue_certificate(
     Requires an ACME account to exist first (``PUT /account``). The
     Celery task ``app.tasks.acme.run_acme_order`` then drives the full
     DNS-01 flow off the request thread; poll ``GET /orders/{id}`` for
-    progress (``processing`` → ``valid`` / ``invalid``).
+    progress (``processing`` → ``valid`` / ``invalid``). When the task cannot
+    be sent, the order ends and the answer is a 503 (#7150).
     """
     if body.activate:
         await require_web_ui_activation(db, user, request, ", ".join(body.domains))
@@ -603,7 +651,12 @@ async def issue_certificate(
     # include list and task_routes so this dispatch can't silently fail).
     from app.tasks.acme import run_acme_order  # noqa: PLC0415
 
-    await dispatch(run_acme_order, str(order.id))
+    try:
+        await dispatch(run_acme_order, str(order.id))
+    except Exception as exc:  # noqa: BLE001 — whatever the broker raises
+        logger.warning("acme_client_order_enqueue_failed", order_id=str(order.id), error=str(exc))
+        if await _end_unsent_order(db, user, order):
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _JOB_NOT_SENT) from exc
     logger.info(
         "acme_client_order_enqueued",
         order_id=str(order.id),
@@ -661,8 +714,6 @@ async def cancel_order(
             status.HTTP_409_CONFLICT,
             f"order is '{row.status}' — only pending/processing orders can be cancelled",
         )
-
-    from app.models.acme_client import ACME_ORDER_INVALID  # noqa: PLC0415
 
     row.status = ACME_ORDER_INVALID
     row.last_error = "cancelled by operator"

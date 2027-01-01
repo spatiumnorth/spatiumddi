@@ -67,11 +67,11 @@ from ipaddress import ip_address, ip_network
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute
-from app.services.bgp.hijack_monitor import derive_rpki_status_batch
+from app.services.bgp.hijack_monitor import RPKI_INVALID, derive_rpki_status_batch
 from app.services.looking_glass.ipam_link import (
     get_resolution_cache,
     resolve_route_links,
@@ -270,6 +270,19 @@ async def ingest_routes(
 
     if apply:
         await db.flush()
+        # The collector does not judge RPKI, so the session's count comes from
+        # the rows judged here (#7020).
+        peer.rpki_invalid_count = (
+            await db.execute(
+                select(func.count())
+                .select_from(BGPLGRoute)
+                .where(
+                    BGPLGRoute.peer_id == peer.id,
+                    BGPLGRoute.withdrawn_at.is_(None),
+                    BGPLGRoute.rpki_status == RPKI_INVALID,
+                )
+            )
+        ).scalar_one()
 
     return result
 

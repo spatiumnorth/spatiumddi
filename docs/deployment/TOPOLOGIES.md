@@ -195,7 +195,10 @@ DNS / DHCP agents per Topology 2 / 3 above, pointing at the LB URL.
 
 - `k8s/ha/postgres-cluster.yaml` — CloudNativePG manifest (K8s analogue of
   Patroni). Three-node primary + 2 replicas with auto-failover.
-- `k8s/ha/redis-sentinel.yaml` — Redis Sentinel manifest.
+- `k8s/ha/redis-sentinel.yaml` — Redis Sentinel manifest, with the start
+  script of the Helm chart. Off Kubernetes, take over what that does as well:
+  a copy asks the Sentinels for the master before it starts. Otherwise there
+  can be two after a failover (#6981).
 - `k8s/ha/postgres-docker-compose.yaml` — a Patroni overlay for Docker
   Compose that **does not work and is unsupported in 1.0**: Patroni never
   starts, and on an existing install it comes up on empty volumes (see its

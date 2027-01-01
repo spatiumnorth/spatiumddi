@@ -15,4 +15,5 @@
   anybody before and now serves every client of its scope. Such a profile
   does not reach other scopes, and a profile with a match keeps priority
   over it. Profiles with a match are unchanged. Phone profiles reach Kea
-  servers only.
+  servers only. `voip-…-options`, the name of the second class such a profile
+  renders, is refused for a client class.

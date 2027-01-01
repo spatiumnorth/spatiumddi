@@ -2,9 +2,9 @@
 
 Endpoints to list, get, apply, and discard pending write-operation
 proposals. The chat surface fires ``POST /apply`` when the operator
-clicks the Apply button on a proposal card (the propose tool ran
+clicks the Approve button on a proposal card (the propose tool ran
 earlier and persisted the proposal); ``POST /discard`` is the
-explicit reject button.
+Reject button.
 
 Permissions:
     * **List / get / apply / discard** are all scoped to the calling

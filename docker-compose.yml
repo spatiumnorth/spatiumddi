@@ -52,6 +52,9 @@ services:
   api:
     image: ghcr.io/spatiumnorth/spatiumddi-api:${SPATIUMDDI_VERSION:-latest}
     restart: unless-stopped
+    # #7072 — a health check that runs out of time leaves its program behind;
+    # the init as process 1 collects it, and forwards the stop signal.
+    init: true
     # #2944 — above the image's uvicorn --timeout-graceful-shutdown (20 s) so
     # lifespan shutdown runs before the kill; Docker's default is 10 s.
     stop_grace_period: 30s
@@ -83,7 +86,8 @@ services:
       # #4659 — initial state of Appliance registration on a FRESH install
       # (see .env.example). Ignored once the settings row exists.
       INITIAL_SUPERVISOR_REGISTRATION: ${INITIAL_SUPERVISOR_REGISTRATION:-false}
-    # Docker integration — uncomment both entries below to poll the
+    # Docker integration — uncomment the docker.sock line at the end of the
+    # ``volumes:`` list below and the ``group_add:`` block under it to poll the
     # host's Docker daemon over its local Unix socket. Required when
     # adding a Docker host with connection_type=unix, and by service
     # control (#890) — see SERVICE_CONTROL_ENABLED below. The ``:ro``
@@ -97,10 +101,6 @@ services:
     # then set ``DOCKER_GID=<that number>`` in your .env. Common
     # values: 999 (Debian/Ubuntu), 998 or 989 (RHEL/Fedora), varies.
     # Without this the api user (uid 1000) gets EACCES on the socket.
-    # volumes:
-    #   - /var/run/docker.sock:/var/run/docker.sock:ro
-    # group_add:
-    #   - "${DOCKER_GID:-999}"
     volumes:
       # Backup local-volume target (issue #117, #1160) — the default
       # path of a ``local_volume`` Backup Target. The api writes a
@@ -122,6 +122,9 @@ services:
       # captures here; the api streams them back on download. Shared so
       # the server-vantage capture works end-to-end on compose.
       - spatium_pcaps:/var/lib/spatiumddi/pcaps
+    #   - /var/run/docker.sock:/var/run/docker.sock:ro
+    # group_add:
+    #   - "${DOCKER_GID:-999}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -148,6 +151,7 @@ services:
   worker:
     image: ghcr.io/spatiumnorth/spatiumddi-api:${SPATIUMDDI_VERSION:-latest}
     restart: unless-stopped
+    init: true  # collects timed-out health checks (#7072), as on api
     networks:
       - spatiumddi
     command: celery -A app.celery_app worker --loglevel=info --concurrency=4 --without-mingle --without-heartbeat --without-gossip -Q ipam,dns,dhcp,default,bundles
@@ -211,6 +215,7 @@ services:
   beat:
     image: ghcr.io/spatiumnorth/spatiumddi-api:${SPATIUMDDI_VERSION:-latest}
     restart: unless-stopped
+    init: true  # collects timed-out health checks (#7072), as on api
     networks:
       - spatiumddi
     command: celery -A app.celery_app beat --loglevel=info
@@ -307,8 +312,10 @@ services:
       # Encrypted transports (#50) are NOT published here. Compose has no
       # conditional publishing, so binding 853/443 unconditionally would
       # break `up -d` on any host already using those ports — for a feature
-      # that is off by default. Add the overlay instead:
-      #   docker compose -f docker-compose.yml -f docker-compose.dns-encrypted.yml up -d
+      # that is off by default. Add the overlay instead, in .env, then run
+      # `docker compose up -d` without -f (leave the override file out of the
+      # line if you have none):
+      #   COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.dns-encrypted.yml
       - "1053:53/udp"
       - "1053:53/tcp"
     depends_on:
@@ -455,6 +462,9 @@ services:
       DHCP_DISCOVER_WATCH_ENABLED: "${DHCP_DISCOVER_WATCH_ENABLED:-}"
       DHCP_FINGERPRINT_ENABLED: "${DHCP_FINGERPRINT_ENABLED:-}"
       DHCP_RA_SNIFFER_ENABLED: "${DHCP_RA_SNIFFER_ENABLED:-}"
+      # Router Advertisements (#524): 1 runs radvd, empty or 0 leaves it off.
+      # radvd also needs NET_ADMIN under cap_add and IPv6 forwarding.
+      RADVD_MANAGED: "${RADVD_MANAGED:-}"
 
       # ── TLS ───────────────────────────────────────────────────────
       # Path to a CA bundle (in-container) for private CA verification.
@@ -477,10 +487,15 @@ services:
       # Host 6767/udp → container 67/udp. DHCPv4 is awkward to expose
       # without host networking — use `network_mode: host` for real lab use.
       - "6767:67/udp"
-      # HA hook peer-to-peer HTTP. Other Kea peers speak to this port
-      # directly for heartbeats + lease updates. Must stay 8000 (the peer
-      # URL advertised to the partner). Host-side mapped off 8000 so the
-      # control plane API keeps :8000.
+      # HA hook peer-to-peer HTTP, for heartbeats + lease updates. Kea opens
+      # this listener on the address in its own HA Peer URL, and the URL's one
+      # port serves both Kea and its partner, so a pair needs the same port on
+      # both sides. Peers on this compose network use
+      # http://<service name>:8000/ and do not need this mapping. It maps
+      # 8001 because the control plane API keeps :8000, so a partner on
+      # another host cannot be reached through it: run Kea with host
+      # networking on both hosts (here SPATIUM_API_URL then has to be
+      # http://127.0.0.1:8000, or your API_PORT).
       - "8001:8000/tcp"
     depends_on:
       api:
@@ -500,11 +515,11 @@ services:
       # - NET_ADMIN
 
   # ── DHCP agent (secondary, HA peer) ───────────────────────────────────
-  # Only starts with `--profile dhcp-ha`. Pair it with dhcp-kea in a
-  # failover channel (Admin → Failover Channels) using the on-network
-  # peer URLs:
-  #   primary_peer_url:   http://dhcp-kea:8000/
-  #   secondary_peer_url: http://dhcp-kea-2:8000/
+  # Only starts with `--profile dhcp-ha`. To pair it with dhcp-kea, set the
+  # HA mode in their DHCP server group and the HA Peer URL on each server,
+  # using the on-network names:
+  #   dhcp-kea:   http://dhcp-kea:8000/
+  #   dhcp-kea-2: http://dhcp-kea-2:8000/
   dhcp-kea-2:
     profiles: ["dhcp-ha"]
     image: ghcr.io/spatiumnorth/dhcp-kea:${SPATIUMDDI_VERSION:-latest}
@@ -528,6 +543,9 @@ services:
       DHCP_DISCOVER_WATCH_ENABLED: "${DHCP_DISCOVER_WATCH_ENABLED:-}"
       DHCP_FINGERPRINT_ENABLED: "${DHCP_FINGERPRINT_ENABLED:-}"
       DHCP_RA_SNIFFER_ENABLED: "${DHCP_RA_SNIFFER_ENABLED:-}"
+      # Router Advertisements (#524): 1 runs radvd, empty or 0 leaves it off.
+      # radvd also needs NET_ADMIN under cap_add and IPv6 forwarding.
+      RADVD_MANAGED: "${RADVD_MANAGED:-}"
 
       # Tuning (see dhcp-kea above for the full list).
       # LOG_LEVEL: INFO

@@ -153,6 +153,21 @@ class DNSBLSettingsUpdate(BaseModel):
     dnsbl_check_interval_hours: int | None = Field(default=None, ge=6, le=168)
     dnsbl_query_resolvers: list[str] | None = None
 
+    @field_validator("dnsbl_query_resolvers")
+    @classmethod
+    def _v_resolvers(cls, v: list[str] | None) -> list[str] | None:
+        """IP addresses only (#6518). Loopback and private ones are fine: a
+        local recursing resolver is what most DNSBL operators ask for."""
+        if v is None:
+            return None
+        cleaned = [entry.strip() for entry in v if entry.strip()]
+        for entry in cleaned:
+            try:
+                ipaddress.ip_address(entry)
+            except ValueError:
+                raise ValueError(f"resolver {entry!r} is not an IP address") from None
+        return cleaned
+
 
 class DNSBLCheckRequest(BaseModel):
     ip: str

@@ -487,7 +487,12 @@ async def test_commit_overwrite_replaces_existing(
     body = commit_resp.json()
     assert body["total_zones_overwrote"] == 1
     assert body["zones"][0]["action_taken"] == "overwrote"
-    assert body["zones"][0]["records_deleted"] == 4
+    # #6662: the zone is brought up to date in place, and the same file again
+    # changes nothing.
+    assert body["zones"][0]["zone_id"] == plan["conflicts"][0]["existing_zone_id"]
+    assert body["zones"][0]["records_deleted"] == 0
+    assert body["zones"][0]["records_created"] == 0
+    assert body["zones"][0]["overwrite"]["unchanged"] == 4
 
 
 @pytest.mark.asyncio

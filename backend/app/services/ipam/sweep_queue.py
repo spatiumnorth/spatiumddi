@@ -6,6 +6,12 @@ worker slot with sleeping sweeps, so the dispatcher keeps at most
 ``MAX_OUTSTANDING`` at a time, oldest due first. Sweeps an operator asks for are
 not counted.
 
+On a small worker the bound is lower (#6268): scheduled sweeps and nmap's
+subnet scans in several parts (#6130) together leave one pool process free, so
+that **Discover now** starts at once. The size is that of the worker process
+that decides (``set_pool_size``); with several workers of that size the bound is
+still for all of them together. A pool of one process has none to leave free.
+
 A place is a short lease. A queued sweep has ``QUEUED_TTL_S`` to start; a
 running one renews its lease every ``HEARTBEAT_S``, so a killed worker's places
 are free again within ``RUNNING_TTL_S``. A scheduled sweep that starts without
@@ -32,6 +38,12 @@ logger = structlog.get_logger(__name__)
 
 # Two, so a worker's other slots stay free for everything else on its queues.
 MAX_OUTSTANDING = 2
+# The two kinds of long task that hold places.
+SWEEPS = "outstanding"
+SCANS = "nmap-subnet-scan"
+# A subnet scan the sweeps keep out says so for this long; it asks again well
+# within it, and one cancelled meanwhile is forgotten after it.
+SCAN_WAITING_TTL_S = 30
 # A queued sweep that has not started by then (its message was lost) frees its
 # place.
 QUEUED_TTL_S = 300
@@ -45,23 +57,54 @@ FAILED_COOLDOWN_S = 600
 
 PREFIX = "spatium:ipam-sweep:"
 
+# This worker's pool size, None until the worker has said (never, outside one).
+_pool_size: int | None = None
+
+
+def set_pool_size(size: int | None) -> None:
+    """Set in the worker's main process before the pool forks."""
+    global _pool_size
+    _pool_size = size
+
+
+def long_task_places() -> int:
+    """How many sweeps and subnet scans together may be out."""
+    if not _pool_size:
+        return MAX_OUTSTANDING + 1  # nothing known: each kind's own bound
+    return max(1, _pool_size - 1)
+
+
 # Count and take in one step: the beat tick and a finished sweep dispatch at
-# the same moment.
+# the same moment. KEYS: own places, the other kind's, the waiting-scan mark.
+# A waiting scan counts as one more against the sweeps, which therefore do not
+# take the next place from under it.
 _TAKE = """
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[1])
 if redis.call('ZSCORE', KEYS[1], ARGV[3]) then return 0 end
 if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then return 0 end
+local out = redis.call('ZCARD', KEYS[1]) + redis.call('ZCARD', KEYS[2])
+local scan = ARGV[7] == '1'
+if not scan then out = out + redis.call('EXISTS', KEYS[3]) end
+if out >= tonumber(ARGV[6]) then
+  if scan then redis.call('SET', KEYS[3], '1', 'EX', ARGV[8]) end
+  return 0
+end
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
 redis.call('EXPIRE', KEYS[1], ARGV[5])
+if scan then redis.call('DEL', KEYS[3]) end
 return 1
 """
 
 
 class SweepQueue:
-    def __init__(self, name: str = "outstanding", places: int = MAX_OUTSTANDING) -> None:
+    def __init__(self, name: str = SWEEPS, places: int = MAX_OUTSTANDING) -> None:
         """``name`` and ``places`` give another kind of long task its own
         places (nmap's subnet scans, #6130)."""
         self._outstanding = f"{PREFIX}{name}"
+        self._scan = name == SCANS
+        self._other = f"{PREFIX}{SWEEPS if self._scan else SCANS}"
+        self._waiting_scan = f"{PREFIX}scan-waiting"
         self._places = places
         self._client: Any = None
 
@@ -79,11 +122,17 @@ class SweepQueue:
         """How many more scheduled sweeps may be queued."""
         try:
             client = self._redis()
-            client.zremrangebyscore(self._outstanding, "-inf", time.time())
-            return max(0, self._places - int(client.zcard(self._outstanding)))
+            now = time.time()
+            client.zremrangebyscore(self._outstanding, "-inf", now)
+            client.zremrangebyscore(self._other, "-inf", now)
+            own = int(client.zcard(self._outstanding))
+            out = own + int(client.zcard(self._other))
+            if not self._scan:
+                out += int(client.exists(self._waiting_scan))
+            return max(0, min(self._places - own, long_task_places() - out))
         except Exception as exc:  # noqa: BLE001 — any Redis failure
             logger.warning("ipam.discovery.queue_unavailable", error=str(exc))
-            return self._places
+            return min(self._places, long_task_places())
 
     def waiting(self, subnet_id: str) -> bool:
         """Already queued or running, or failed a moment ago."""
@@ -103,13 +152,18 @@ class SweepQueue:
             return bool(
                 self._redis().eval(
                     _TAKE,
-                    1,
+                    3,
                     self._outstanding,
+                    self._other,
+                    self._waiting_scan,
                     now,
                     now + ttl,
                     subnet_id,
                     self._places,
                     max(QUEUED_TTL_S, RUNNING_TTL_S),
+                    long_task_places(),
+                    int(self._scan),
+                    SCAN_WAITING_TTL_S,
                 )
             )
         except Exception as exc:  # noqa: BLE001 — any Redis failure
@@ -173,4 +227,12 @@ class SweepQueue:
         self._client = None
 
 
-__all__ = ["MAX_OUTSTANDING", "QUEUED_TTL_S", "RUNNING_TTL_S", "SweepQueue"]
+__all__ = [
+    "MAX_OUTSTANDING",
+    "QUEUED_TTL_S",
+    "RUNNING_TTL_S",
+    "SCANS",
+    "SweepQueue",
+    "long_task_places",
+    "set_pool_size",
+]

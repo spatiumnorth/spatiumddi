@@ -1,0 +1,39 @@
+{{- if and .Values.redis.enabled (eq (.Values.redis.kind | default "standalone") "sentinel") .Values.redis.auth.enabled (.Values.redis.auth.supervisorRBAC).enabled }}
+{{- $name := printf "%s-redis-supervisor" (include "spatiumddi.fullname" .) -}}
+{{- /* #6907 — before the appliance's supervisor gives a waiting copy another node, it
+       asks the Sentinels which copy is the master (redis_order.py). With a password on
+       Redis they want it too.
+
+       This role is here and not with the supervisor's others (chart
+       spatiumddi-appliance), because only this release knows which Secret has the
+       password: the generated one, or ``redis.auth.existingSecret``. It is ``get`` on
+       that one Secret, and there is no role while Redis has no password. */}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "spatiumddi.componentLabels" (merge (dict "component" "redis") .) | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ include "spatiumddi.redisSecretName" . | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "spatiumddi.componentLabels" (merge (dict "component" "redis") .) | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: spatium-supervisor
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+{{- end }}

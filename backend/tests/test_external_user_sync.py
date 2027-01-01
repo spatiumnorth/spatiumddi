@@ -225,6 +225,17 @@ async def test_a_legacy_account_is_refused_when_several_providers_could_own_it(
 # ── The admin link ───────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _stepup_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linking a superadmin account asks for the step-up, whose attempt budget
+    lives in Redis."""
+
+    async def _blocked(_user_id: object) -> bool:
+        return False
+
+    monkeypatch.setattr("app.api.stepup.stepup_password_blocked", _blocked, raising=False)
+
+
 async def _superadmin_headers(db: AsyncSession) -> dict[str, str]:
     admin = User(
         username=f"admin-{uuid.uuid4().hex[:8]}",
@@ -251,7 +262,7 @@ async def test_an_admin_link_lets_the_next_login_claim_the_account(
     resp = await client.post(
         f"/api/v1/users/{legacy.id}/link-provider",
         headers=headers,
-        json={"auth_provider_id": str(domain_a.id)},
+        json={"auth_provider_id": str(domain_a.id), "stepup_password": "pw-1235"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["auth_provider_id"] == str(domain_a.id)
@@ -285,7 +296,7 @@ async def test_the_link_only_authorises_its_own_provider(
     resp = await client.post(
         f"/api/v1/users/{legacy.id}/link-provider",
         headers=headers,
-        json={"auth_provider_id": str(domain_a.id)},
+        json={"auth_provider_id": str(domain_a.id), "stepup_password": "pw-1235"},
     )
     assert resp.status_code == 200, resp.text
     with pytest.raises(ExternalSyncRejected) as exc:
@@ -340,7 +351,7 @@ async def test_the_link_revokes_the_accounts_sessions(
     resp = await client.post(
         f"/api/v1/users/{legacy.id}/link-provider",
         headers=headers,
-        json={"auth_provider_id": str(domain_a.id)},
+        json={"auth_provider_id": str(domain_a.id), "stepup_password": "pw-1235"},
     )
     assert resp.status_code == 200, resp.text
     await db_session.refresh(session_row)

@@ -20,6 +20,21 @@ outside the node with a pod or Service source address, unless that address is
 another node's. The role drop-in ties those accepts to ``cni0`` but for IPv6
 on a multi-node cluster cannot: a peer's pods arrive from their own addresses.
 
+It also ends connections to an apiserver that has left the cluster (#6860). A
+client goes through the apiserver's Service, and kube-proxy gives each new
+connection to an apiserver that is behind it. One that is open stays where it
+is. A node that Replace took out can go on running, and its apiserver with it,
+without a datastore: a client on such a connection hears of no change any more
+and does not notice, since the connection itself is fine. So when a connection
+that this node or a pod of it has open through the Service leads to such an
+apiserver (``departures`` says which), the next packet the client sends is
+answered with a TCP reset. The client connects again and gets a member. Nothing
+new is refused, and nothing that was opened to a node's own address, as k3s does
+to join. A member that is slow or restarts keeps its connections: its node stays.
+The reset is sent ahead of kube-proxy's DNAT, in ``prerouting`` for the pods and in
+``output`` for the node itself: with br_netfilter, one from ``forward`` goes back
+into the pod past NAT, in the name of the node and not of the Service.
+
 The rule for the pod and Service networks runs in a ``prerouting`` hook at priority ``mangle``: after connection
 tracking, so that a reply is known as one, and ahead of kube-proxy's DNAT, so
 it judges the destination the sender wrote. A Service address whose backend is
@@ -59,11 +74,15 @@ import json
 import logging
 import os
 import select
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 CONFIG = Path(os.environ.get("SPATIUM_K3S_CONFIG", "/etc/rancher/k3s/config.yaml"))
 DROPIN_DIR = Path(os.environ.get("SPATIUM_K3S_DROPIN_DIR", "/etc/rancher/k3s/config.yaml.d"))
@@ -75,6 +94,9 @@ K3S = os.environ.get("SPATIUM_K3S_BIN", "/usr/local/bin/k3s")
 STATE_FILE = Path(
     os.environ.get("SPATIUM_CLUSTER_SCOPE_STATE", "/var/lib/spatium-cluster-scope/state.json")
 )
+# The cluster's nodes as the last look saw them, for a watcher that is started anew. Not
+# kept over a reboot, which ends the connections this is about too.
+NODES_FILE = Path(os.environ.get("SPATIUM_CLUSTER_SCOPE_NODES", "/run/spatium-cluster-scope.json"))
 
 TABLE = "spatium_cluster_scope"
 # k3s's own defaults, used only when neither its config nor the running
@@ -87,14 +109,25 @@ LOCAL_IFACES = ("lo", "cni0", "flannel*")
 # A route that names one of these protocols was not installed by flannel.
 FOREIGN_PROTOCOLS = {"static", "dhcp", "ra", "redirect", "kernel"}
 # The apiserver and the kubelet, which the role drop-in opens to pod sources.
-CLUSTER_PORTS = "{ 6443, 10250 }"
+API_PORT = 6443
+CLUSTER_PORTS = f"{{ {API_PORT}, 10250 }}"
+API_SERVICE_PORT = 443
 
 RESYNC_SECONDS = 10
-# How often the ServiceCIDRs are asked for again without a route change, and
-# the least time between two asks when routes keep changing (every new pod adds
-# one, and each ask starts a k3s kubectl).
+# How often the cluster is asked again (ServiceCIDRs, nodes) without a route
+# change, and the least time between two asks when routes keep changing (every
+# new pod adds one, and each ask starts a k3s kubectl).
 SERVICE_REFRESH_SECONDS = 60
 SERVICE_ASK_SECONDS = 10
+
+
+class Connection(NamedTuple):
+    """One through the apiserver's Service, as the client's packets name it."""
+
+    client: str
+    port: int
+    service: str
+    apiserver: str
 
 
 def _networks(values: list[str]) -> list[str]:
@@ -170,9 +203,9 @@ def flannel_cidrs() -> list[str]:
     return _networks(values)
 
 
-def cluster_service_cidrs() -> list[str] | None:
-    """The running cluster's ServiceCIDRs, or None when it cannot be asked
-    (no server on this node, apiserver not up)."""
+def _kubectl_get(*what: str) -> list[str] | None:
+    """The words a ``kubectl get`` of this node's own apiserver prints, or None
+    when it cannot be asked (no server on this node, apiserver not up)."""
     if not KUBECONFIG.exists():
         return None
     try:
@@ -184,9 +217,7 @@ def cluster_service_cidrs() -> list[str] | None:
                 str(KUBECONFIG),
                 "--request-timeout=5s",
                 "get",
-                "servicecidrs.networking.k8s.io",
-                "-o",
-                "jsonpath={.items[*].spec.cidrs[*]}",
+                *what,
             ],
             capture_output=True,
             text=True,
@@ -197,7 +228,164 @@ def cluster_service_cidrs() -> list[str] | None:
         return None
     if result.returncode != 0:
         return None
-    return _networks(result.stdout.split()) or None
+    return result.stdout.split()
+
+
+def cluster_service_cidrs() -> list[str] | None:
+    """The running cluster's ServiceCIDRs, or None when it cannot be asked."""
+    found = _kubectl_get(
+        "servicecidrs.networking.k8s.io", "-o", "jsonpath={.items[*].spec.cidrs[*]}"
+    )
+    return _networks(found or []) or None
+
+
+def cluster_nodes() -> tuple[set[str], set[str]] | None:
+    """``(addresses of the nodes, apiservers behind the apiserver's Service)``, or None when
+    the cluster cannot be asked, as on a node that Replace took out: its own apiserver has
+    no answer."""
+    words = _kubectl_get(
+        "nodes,endpointslices.discovery.k8s.io",
+        "--namespace=default",
+        "-o",
+        'jsonpath={.items[*].status.addresses[?(@.type!="Hostname")].address} / '
+        '{.items[?(@.metadata.name=="kubernetes")].endpoints[*].addresses[*]}',
+    )
+    if not words:
+        return None
+    cut = words.index("/")
+    nodes, listed = set(words[:cut]), set(words[cut + 1 :])
+    return (nodes, listed) if nodes and listed else None
+
+
+def _attribute(kind: int, value: bytes) -> bytes:
+    return struct.pack("=HH", 4 + len(value), kind) + value + bytes(-len(value) % 4)
+
+
+def _attributes(data: bytes) -> dict[int, bytes]:
+    found = {}
+    while len(data) >= 4:
+        size, kind = struct.unpack_from("=HH", data)
+        found[kind & 0x3FFF] = data[4:size]  # Two bits of the kind are flags.
+        data = data[max(4, (size + 3) & ~3) :]
+    return found
+
+
+def _tracked(family: int) -> Iterator[bytes]:
+    """The TCP connections that the kernel tracks which were opened to API_SERVICE_PORT
+    and are answered from API_PORT, one ctnetlink message each.
+
+    The kernel picks them. A busy DNS server has 100,000 others, and with those
+    /proc/net/nf_conntrack takes a quarter of a minute to read. The numbers are the
+    CTA_* of linux/netfilter/nfnetlink_conntrack.h.
+    """
+    nested = 0x8000
+
+    def end(port_kind: int, port: int) -> bytes:  # CTA_TUPLE_PROTO: TCP, and one port.
+        ports = _attribute(1, b"\x06") + _attribute(port_kind, port.to_bytes(2, "big"))
+        return _attribute(2 | nested, ports)
+
+    request = (
+        struct.pack("=BBH", family, 0, 0)
+        + _attribute(1 | nested, end(3, API_SERVICE_PORT))  # CTA_TUPLE_ORIG
+        + _attribute(2 | nested, end(2, API_PORT))  # CTA_TUPLE_REPLY
+        # CTA_FILTER: of the first the protocol and the port asked for, of the second the
+        # protocol and the port that answers.
+        + _attribute(
+            25 | nested,
+            _attribute(1, struct.pack("=I", 0x28)) + _attribute(2, struct.pack("=I", 0x18)),
+        )
+    )
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12) as kernel:  # NETLINK_NETFILTER
+        kernel.settimeout(10)
+        # IPCTNL_MSG_CT_GET, as a request (1) for a dump (0x300).
+        head = struct.pack("=IHHII", 16 + len(request), 0x101, 0x301, 1, 0)
+        kernel.sendto(head + request, (0, 0))
+        while True:
+            data = kernel.recv(1 << 18)
+            while data:
+                size, kind = struct.unpack_from("=IH", data)
+                if kind in (2, 3):  # NLMSG_ERROR, NLMSG_DONE: with an errno, or 0.
+                    if code := struct.unpack_from("=i", data, 16)[0]:
+                        raise OSError(-code, os.strerror(-code))
+                    return
+                yield data[20:size]
+                data = data[(size + 3) & ~3 :]
+
+
+def api_connections() -> list[Connection]:
+    """What this node and its pods have open through the apiserver's Service."""
+
+    def ends(data: bytes) -> tuple[str, int, str]:
+        """Source address, source port and destination address of a CTA_TUPLE_*."""
+        parts = _attributes(data)
+        address, port = _attributes(parts[1]), _attributes(parts[2])
+        source, destination = address.get(1) or address[3], address.get(2) or address[4]
+        return (
+            str(ipaddress.ip_address(source)),
+            int.from_bytes(port[2], "big"),
+            str(ipaddress.ip_address(destination)),
+        )
+
+    found = []
+    try:
+        for family in (socket.AF_INET, socket.AF_INET6):
+            for message in _tracked(family):
+                tracked = _attributes(message)
+                state = _attributes(_attributes(tracked[4])[1])[1]
+                if state == b"\x03":  # Established. Any other one ends by itself.
+                    client, port, service = ends(tracked[1])
+                    apiserver, _, _ = ends(tracked[2])
+                    found.append(Connection(client, port, service, apiserver))
+    except (OSError, KeyError, ValueError, struct.error) as exc:
+        raise ValueError(f"connections unreadable: {exc!r}") from exc
+    return sorted(found)
+
+
+def departures(known: dict[str, str], connected: set[str]) -> dict[str, str]:
+    """What became of the cluster's nodes since the last look, by address.
+
+    ``node``: a node has it. ``leaving``: none has it any more, and the apiserver's Service
+    still lists it, which it does until the apiserver's lease in etcd runs out. ``left``:
+    nor does that. Only then its apiserver has left.
+
+    It takes both. A member that is slow to renew its lease, or whose k3s restarts, is off
+    the list for seconds or minutes, and its connections are good: its node stays. And an
+    apiserver that joins is listed, on and off, for a minute or two before it has a node. So
+    only what was a node's address can leave. A box may come back with the address it had:
+    what has left is forgotten once the Service lists it again, or a later look finds nobody
+    ``connected`` to it.
+    """
+    answer = cluster_nodes()
+    if answer is None:
+        return known
+    nodes, listed = answer
+    now = dict.fromkeys(sorted(nodes), "node")
+    for address, was in known.items():
+        if address in nodes:
+            continue
+        if was != "left":
+            now[address] = "leaving" if address in listed else "left"
+        elif address in connected and address not in listed:
+            now[address] = "left"
+    return now
+
+
+def left_behind(known: dict[str, str]) -> tuple[list[Connection], dict[str, str]]:
+    """Those of ``api_connections`` whose apiserver has left, and what is ``known`` of the
+    nodes now, for the next look.
+
+    The connections are read first: one that is opened after that is not judged.
+    """
+    connections = api_connections()
+    connected = {c.apiserver for c in connections}
+    own = {a.get("local") for link in _ip_json("addr", "show") for a in link.get("addr_info", [])}
+    _, others, _ = peers(cluster_cidrs(ask_cluster=False)[0])
+    if own.issuperset(connected.union(others, known)):
+        return [], known  # A single node: there is nobody to ask about.
+    known = departures(known, connected)
+    # Its own is not judged: a box that is promoted again asks it before it has a node again.
+    left = {address for address, state in known.items() if state == "left"} - own
+    return [c for c in connections if c.apiserver in left], known
 
 
 def _ip_json(*args: str) -> list[dict]:
@@ -259,14 +447,26 @@ def load_state() -> dict[str, list[str]]:
 def save_state(state: dict[str, list[str]]) -> None:
     """Remember what the running cluster said, for the next boot, when the
     ruleset is loaded before flannel and the apiserver are up."""
+    _write(STATE_FILE, state)
+
+
+def load_nodes() -> dict[str, str]:
     try:
-        STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=STATE_FILE.parent)
+        known = json.loads(NODES_FILE.read_text(encoding="utf-8"))
+        return {str(address): str(state) for address, state in known.items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _write(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(state, handle)
-        os.replace(tmp, STATE_FILE)
+            json.dump(data, handle)
+        os.replace(tmp, path)
     except OSError as exc:
-        logging.warning("could not write %s: %s", STATE_FILE, exc)
+        logging.warning("could not write %s: %s", path, exc)
 
 
 def cluster_cidrs(ask_cluster: bool) -> tuple[list[str], list[str]]:
@@ -306,9 +506,33 @@ def _v(values: list[str], version: int) -> list[str]:
     return [v for v in values if ipaddress.ip_network(v, strict=False).version == version]
 
 
-def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list[str]) -> str:
+def _resets(connections: list[Connection]) -> list[str]:
+    """A rule for each address family that answers the clients of ``connections``."""
+    rules = []
+    for version, family in ((4, "ip"), (6, "ip6")):
+        ends = [
+            f"{c.client} . {c.port} . {c.service}"
+            for c in connections
+            if ipaddress.ip_address(c.client).version == version
+        ]
+        if ends:
+            rules.append(
+                f"    {family} saddr . tcp sport . {family} daddr {{ {', '.join(ends)} }} "
+                f"tcp dport {API_SERVICE_PORT} counter reject with tcp reset\n"
+            )
+    return rules
+
+
+def render(
+    cidrs: list[str],
+    subnets: list[str],
+    gateways: list[str],
+    macs: list[str],
+    ending: list[Connection] | None = None,
+) -> str:
     """One ``nft -f`` script that replaces the table in a single transaction."""
     trusted = subnets + gateways
+    resets = _resets(ending or [])
     out = [
         "# Generated by spatium-cluster-scope.\n",
         f"add table inet {TABLE}\n",
@@ -321,6 +545,7 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
         _set("peer_macs", "ether_addr", macs, False),
         "  chain prerouting {\n",
         "    type filter hook prerouting priority mangle; policy accept;\n",
+        *resets,
     ]
     out += [f'    iifname "{name}" accept\n' for name in LOCAL_IFACES]
     out += [
@@ -360,12 +585,18 @@ def render(cidrs: list[str], subnets: list[str], gateways: list[str], macs: list
         "    ether saddr @peer_macs ip6 daddr @cluster6 accept\n",
         "    counter\n",
         "  }\n",
-        "}\n",
     ]
-    return "".join(out)
+    if resets:
+        out += [
+            "  chain output {\n",
+            "    type filter hook output priority mangle; policy accept;\n",
+            *resets,
+            "  }\n",
+        ]
+    return "".join([*out, "}\n"])
 
 
-def ruleset(ask_cluster: bool = True) -> str:
+def ruleset(ask_cluster: bool = True, ending: list[Connection] | None = None) -> str:
     pods, services = cluster_cidrs(ask_cluster)
     try:
         found = peers(pods)
@@ -377,7 +608,7 @@ def ruleset(ask_cluster: bool = True) -> str:
             raise
         logging.warning("no peers yet, routes unreadable: %s", exc)
         found = ([], [], [])
-    return render(pods + services, *found)
+    return render(pods + services, *found, ending)
 
 
 def _loaded() -> bool:
@@ -427,26 +658,48 @@ def watch() -> int:
     assert monitor.stdout is not None
     fd = monitor.stdout.fileno()
     last = ""
+    ending: list[Connection] = []
+    known = load_nodes()
     asked_at = float("-inf")
-    changed = True
+    soon = True  # Ask again as early as that is done, not only after a minute.
     while True:
-        wait = SERVICE_ASK_SECONDS if changed else SERVICE_REFRESH_SECONDS
+        wait = SERVICE_ASK_SECONDS if soon else SERVICE_REFRESH_SECONDS
         ask = time.monotonic() - asked_at >= wait
         if ask:
             asked_at = time.monotonic()
+            soon = False
+        pause = RESYNC_SECONDS
         try:
             if disabled():
                 remove()
                 last = ""
+                ending = []
             else:
-                text = ruleset(ask)
+                text = ruleset(ask, ending)
                 if (text != last or not _loaded()) and apply(text):
                     last = text
                     logging.info("applied")
+                if ask:
+                    # Last, since it can take a while: a node that joins waits for its
+                    # route above. What is new here is loaded at once by the next round.
+                    before, was = ending, known
+                    ending, known = left_behind(known)
+                    # The lease of one that leaves runs out within seconds. Without an
+                    # answer (the same ``known`` again) a minute is soon enough.
+                    soon = known is not was and "leaving" in known.values()
+                    if known != was:
+                        _write(NODES_FILE, known)
+                    for c in sorted(set(ending) - set(before)):
+                        logging.info(
+                            "the apiserver %s has left: ending the connection of %s port %s",
+                            *(c.apiserver, c.client, c.port),
+                        )
+                        pause = 0
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             logging.warning("keeping what is loaded: %s", exc)
-        changed = bool(select.select([fd], [], [], RESYNC_SECONDS)[0])
+        changed = bool(select.select([fd], [], [], pause)[0])
         if changed:
+            soon = True
             # One change is often several route messages: take them together.
             time.sleep(0.3)
             while select.select([fd], [], [], 0)[0]:

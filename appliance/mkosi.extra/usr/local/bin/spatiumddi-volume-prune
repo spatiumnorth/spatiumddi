@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""spatiumddi-volume-prune: bound the old copies a node keeps on /var (#6564).
+
+The control plane's volumes are k3s local-path volumes: one folder per claim
+under /var/lib/rancher/k3s/storage, named
+``pvc-<uid of the claim>_<namespace>_<claim>``. The volume provisioner deletes
+a folder with a small pod on its node. When a node leaves the cluster (a
+demote, or Replace), its Node goes before its claims do, so the provisioner
+finds no node to run that pod on and forgets the volume. A node that joins
+again gets new claims and new folders. The old ones stayed for good: a whole
+copy of the database for each time it left.
+
+``spatiumddi-volume-prune.timer`` runs this every ten minutes on every
+appliance. So it does not matter by which way a node came back, and a node
+that carries old folders already loses them after its upgrade. Of each kind of
+volume (the database, Redis, the slot-image mirror) the newest old folder
+stays, as something to fall back on. The older ones are deleted, but only when
+all of this holds:
+
+* 14 days are over since the look that found a newer one, so that whoever
+  misses data has the time to look into it;
+* no volume and no claim of the cluster names the folder;
+* the cluster answered the whole question, and it lists volumes at all;
+* the database is healthy: it has every copy it is to have, each in a pod that
+  is Ready, and one of them is on this node. The same goes for Redis, and for
+  the mirror (one pod, on any node) when it is their folders;
+* no join, leave or restore of this node is under way;
+* no process on the node has the folder mounted.
+
+Whatever cannot be read counts as "no", and the next run looks again. A node
+with one folder of each kind ends at once and asks nobody.
+
+RECORD holds how long each folder has been one that goes. The one that stays has
+no such time, however long it has been there: its days begin when a newer one
+is found. The wall clock does not tell the time: a wrong one at boot or a time
+server can move it by years. Only the time between two looks of one boot
+counts, when both found that the folder goes. Whatever is wrong with the
+record, the days start anew.
+
+It holds the order in which the folders came too, and the newest is the one
+that came last. Only folders that were there before the first look have no such
+order: they go by their last write.
+
+``--dry-run`` says what a run would delete and when, or why it would not, and
+changes nothing. The SPATIUM_* variables below exist for appliance/tests.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STORAGE = Path(os.environ.get("SPATIUM_K3S_STORAGE_DIR", "/var/lib/rancher/k3s/storage"))
+RELEASE_STATE = Path(os.environ.get("SPATIUM_RELEASE_STATE", "/var/lib/spatiumddi/release-state"))
+RECORD = Path(
+    os.environ.get("SPATIUM_VOLUME_PRUNE_RECORD", "/var/lib/spatiumddi/volume-prune.json")
+)
+LOG = Path(os.environ.get("SPATIUM_VOLUME_PRUNE_LOG", "/var/log/spatiumddi/volume-prune.log"))
+PROC = Path(os.environ.get("SPATIUM_PROC", "/proc"))
+KUBECTL = shlex.split(os.environ.get("SPATIUM_KUBECTL", "/usr/local/bin/k3s kubectl"))
+KUBECONFIG = os.environ.get("SPATIUM_KUBECONFIG", "/etc/rancher/k3s/k3s.yaml")
+
+DAY = 86400
+#: How long a folder has to be one that goes before it is deleted, in seconds the
+#: node was running. A node that is off does not count.
+GRACE = 14 * DAY
+#: The time between two looks counts when they are at most this far apart. The
+#: timer looks every ten minutes, so a longer gap means that nobody looked.
+LONGEST_GAP = 3600
+
+NAMESPACE = "spatium"
+#: What the control chart's names begin with. It is the same on every appliance.
+CHART = "spatium-control-spatiumddi"
+#: The triggers of spatium-cluster-join and spatium-cluster-restore. Each is
+#: there from before its runner starts until the runner is done.
+BUSY = ("cluster-join-pending", "cluster-leave-pending", "cluster-restore-pending")
+FOLDER = re.compile(
+    r"(pvc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    rf"_{NAMESPACE}_(.+)"
+)
+DATABASE, REDIS, MIRROR = "database", "Redis", "slot-image mirror"
+#: Only folders of these claims are ever looked at. Another database in the
+#: namespace is not ours, whatever its name ends in.
+KINDS = {
+    DATABASE: re.compile(rf"{CHART}-postgresql-\d+"),
+    REDIS: re.compile(rf"data-{CHART}-redis-\d+"),
+    MIRROR: re.compile(rf"{CHART}-slot-image-mirror-data"),
+}
+
+
+def tell(level: int, message: str) -> None:
+    # In the journal, the level decides what the unit's LogLevelMax keeps.
+    print(f"<{level}>{message}" if "JOURNAL_STREAM" in os.environ else message, flush=True)
+
+
+def say(message: str) -> None:
+    """What was done: to the journal and to the log file."""
+    tell(5, message)
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%Y-%m-%dT%H:%M:%S%z')}] {message}\n")
+    except OSError:
+        pass
+
+
+def note(message: str) -> None:
+    """Why nothing is done, for whoever runs this by hand. The unit drops it:
+    it would be the same line every ten minutes."""
+    tell(6, message)
+
+
+def kind_of(claim: str) -> str | None:
+    return next((kind for kind, name in KINDS.items() if name.fullmatch(claim)), None)
+
+
+def folders() -> dict[str, dict[str, Path]]:
+    """``{kind: {volume name: folder}}`` of what is on this node's disk."""
+    found: dict[str, dict[str, Path]] = {}
+    try:
+        entries = list(os.scandir(STORAGE))
+    except OSError:
+        return {}
+    for entry in entries:
+        match = FOLDER.fullmatch(entry.name)
+        kind = kind_of(match[2]) if match else None
+        if match and kind and entry.is_dir(follow_symlinks=False):
+            found.setdefault(kind, {})[match[1]] = Path(entry.path)
+    return found
+
+
+def running() -> tuple[str, int]:
+    """This boot's id and the seconds since it began, both from the kernel."""
+    try:
+        boot = (PROC / "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        return boot, int(float((PROC / "uptime").read_text(encoding="utf-8").split()[0]))
+    except (OSError, ValueError, IndexError):
+        return "", 0
+
+
+def changed(folder: Path) -> int:
+    """When the folder itself was last changed: made, renamed, or an entry
+    added or removed. By this another folder that has its name later is known."""
+    try:
+        return folder.lstat().st_ctime_ns
+    except OSError:
+        return 0
+
+
+def read_record(where: dict[str, Path]) -> tuple[str, int, dict[str, int | None]]:
+    """Boot and time of the last look, and ``{volume name: seconds it has been
+    one that goes}`` in the order the folders came. None for one in use, for the
+    old one that stays, and when the folder is gone or is not the one it was.
+    Nothing at all when the file is not there or is not what ``write_record``
+    wrote. ``where`` is ``{volume name: folder}`` of what is on the disk."""
+    try:
+        doc = json.loads(RECORD.read_text(encoding="utf-8"))
+        boot, at = doc["boot"], doc["uptime"]
+        old_for = {f["folder"].partition("_")[0]: f["old_for_s"] for f in doc["folders"]}
+        was = {f["folder"].partition("_")[0]: f["changed"] for f in doc["folders"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "", 0, {}
+    counts = [s for s in old_for.values() if s is not None]
+    if type(at) is not int or not all(type(s) is int and 0 <= s <= GRACE for s in counts):
+        return "", 0, {}
+    same = {volume for volume in was if volume in where and was[volume] == changed(where[volume])}
+    return boot, at, {volume: s if volume in same else None for volume, s in old_for.items()}
+
+
+def write_record(boot: str, at: int, old_for: dict[Path, int | None]) -> None:
+    folders = [
+        {"folder": folder.name, "changed": changed(folder), "old_for_s": s}
+        for folder, s in old_for.items()
+    ]
+    new = RECORD.with_name(f"{RECORD.name}.new")
+    try:
+        RECORD.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps({"boot": boot, "uptime": at, "folders": folders}, indent=1)
+        new.write_text(f"{text}\n", encoding="utf-8")
+        new.replace(RECORD)
+    except OSError as exc:
+        tell(4, f"could not write {RECORD}, so the days of the old folders do not count: {exc}")
+
+
+def ask_cluster() -> list[dict] | None:
+    """The cluster's volumes, and the claims, pods and database clusters of the
+    control plane's namespace, in one answer. None when it is not a whole one:
+    kubectl exits non-zero as soon as one of the four cannot be listed."""
+    what = "persistentvolumes,persistentvolumeclaims,pods,clusters.postgresql.cnpg.io"
+    try:
+        res = subprocess.run(
+            [*KUBECTL, "get", what, "-n", NAMESPACE, "-o", "json", "--request-timeout=30s"],
+            env={**os.environ, "KUBECONFIG": KUBECONFIG},
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        items = json.loads(res.stdout)["items"] if res.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return None
+    return items if isinstance(items, list) else None
+
+
+def of(items: list[dict], kind: str) -> list[dict]:
+    return [i for i in items if i.get("kind") == kind]
+
+
+def named_volumes(items: list[dict]) -> set[str]:
+    """Every volume name the cluster knows. A claim's volume is named after
+    its uid, and the claim is there before the provisioner makes the folder;
+    the volume appears only after."""
+    names = {v["metadata"]["name"] for v in of(items, "PersistentVolume")}
+    for volume in of(items, "PersistentVolume"):
+        spec = volume.get("spec") or {}
+        path = (spec.get("hostPath") or spec.get("local") or {}).get("path") or ""
+        match = FOLDER.fullmatch(Path(path).name)
+        names |= {match[1]} if match else set()
+    for claim in of(items, "PersistentVolumeClaim"):
+        names |= {f"pvc-{claim['metadata']['uid']}", (claim.get("spec") or {}).get("volumeName")}
+    return {n for n in names if n}
+
+
+def pod_ready(pod: dict) -> bool:
+    return not pod["metadata"].get("deletionTimestamp") and any(
+        c.get("type") == "Ready" and c.get("status") == "True"
+        for c in (pod.get("status") or {}).get("conditions") or []
+    )
+
+
+def not_healthy(kind: str, items: list[dict], disk: dict[str, dict[str, Path]]) -> str:
+    """Why the cluster's volumes of ``kind`` are not all in good use; "" when
+    they are."""
+    in_use = {
+        (volume.get("persistentVolumeClaim") or {}).get("claimName")
+        for pod in of(items, "Pod")
+        if pod_ready(pod)
+        for volume in (pod.get("spec") or {}).get("volumes") or []
+    }
+    claims = [
+        c for c in of(items, "PersistentVolumeClaim") if kind_of(c["metadata"]["name"]) == kind
+    ]
+    if not claims:
+        return f"the cluster has no volume for the {kind}"
+    for claim in claims:
+        name = claim["metadata"]["name"]
+        if claim["metadata"].get("deletionTimestamp") or name not in in_use:
+            return f"no pod that is Ready uses {name}"
+        if (claim.get("status") or {}).get("phase") != "Bound":
+            return f"{name} is not bound"
+    if kind == DATABASE:
+        ours = f"{CHART}-postgresql"
+        clusters = [c for c in of(items, "Cluster") if c["metadata"]["name"] == ours]
+        if not clusters:
+            return "the cluster names no database"
+        for cluster in clusters:
+            wanted = (cluster.get("spec") or {}).get("instances") or 0
+            ready = (cluster.get("status") or {}).get("readyInstances") or 0
+            if not wanted or ready != wanted:
+                return f"{ready} of {wanted} copies of the database are ready"
+    # The mirror is one pod for the whole cluster, on any of its nodes.
+    if kind != MIRROR and not any(
+        (c.get("spec") or {}).get("volumeName") in disk.get(kind, {}) for c in claims
+    ):
+        return f"no copy of the {kind} on this node is in use"
+    return ""
+
+
+def of_use(kind: str, folder: Path) -> bool:
+    """Whether there is something in it to fall back on, however new it is. A
+    copy of the database that was cut off is none: the base backup writes
+    ``pg_control`` last, and ``backup_label`` goes when the copy starts. Of
+    the others an empty folder is none: a mirror nothing was uploaded to."""
+    pgdata = folder / "pgdata"
+    if kind == DATABASE:
+        control = pgdata / "global" / "pg_control"
+        return control.is_file() and not (pgdata / "backup_label").exists()
+    return size(folder) > 0
+
+
+def that_stays(kind: str, found: dict[str, Path], old: list[str]) -> str | None:
+    """The newest of the ``old`` ones, which are in the order they came, with
+    something in it to fall back on. When none has that, the newest."""
+    return next((v for v in reversed(old) if of_use(kind, found[v])), old[-1] if old else None)
+
+
+def last_write(folder: Path) -> float:
+    written = 0.0
+    for path in (folder, folder / "pgdata" / "global" / "pg_control", *folder.glob("*")):
+        try:
+            written = max(written, path.lstat().st_mtime)
+        except OSError:
+            continue
+    return written
+
+
+def under_way() -> str:
+    """The join, leave or restore this node is in the middle of, or ""."""
+    return next((name for name in BUSY if os.path.lexists(RELEASE_STATE / name)), "")
+
+
+def mounted(folder: Path) -> bool:
+    """Whether any process has the folder mounted: a container that still runs,
+    whatever the cluster says of it. True when that cannot be told."""
+    try:
+        tables = [PROC / pid / "mountinfo" for pid in os.listdir(PROC) if pid.isdigit()]
+    except OSError:
+        return True
+    seen = False
+    for table in tables:
+        try:
+            text = table.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue  # the process has ended
+        seen = True
+        if folder.name in text:
+            return True
+    return not seen
+
+
+def size(folder: Path) -> int:
+    """What its files take on the disk, in bytes."""
+    total = 0
+    for root, _dirs, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except OSError:
+                continue
+    return total
+
+
+def in_mb(folder: Path) -> str:
+    return f"{folder.name} ({round(size(folder) / 1024 / 1024)} MB)"
+
+
+def count(
+    disk: dict[str, dict[str, Path]], named: set[str] | None, dry_run: bool
+) -> tuple[dict[str, int | None], dict[str, int | None]]:
+    """How long each folder has been one that goes, as in ``read_record``: what
+    the record said, and what it says with this look. ``named`` is what the
+    cluster names, None when it was not asked or did not say: then no time
+    counts, and only the new folders are added."""
+    where = {volume: folder for found in disk.values() for volume, folder in found.items()}
+    last_boot, last, before = read_record(where)
+    boot, now = running()
+    if boot == last_boot and now < last:  # a time that is still to come
+        last_boot, last, before = "", 0, {}
+    seen = {volume: s for volume, s in before.items() if volume in where}
+    # A folder that is not in the record came after all that are.
+    new = where.keys() - seen.keys()
+    seen |= dict.fromkeys(sorted(new, key=lambda volume: last_write(where[volume])))
+    counting = False
+    if named is not None:
+        gap = now - last if boot and boot == last_boot else 0
+        gap = gap if gap <= LONGEST_GAP else 0
+        old = [volume for volume in seen if volume not in named]
+        stay = {that_stays(kind, d, [v for v in old if v in d]) for kind, d in disk.items()}
+        goes = {
+            volume: 0 if s is None else min(s + gap, GRACE)
+            for volume, s in seen.items()
+            if volume in old and volume not in stay
+        }
+        # What is in use came last, whatever the record said of it.
+        used = dict.fromkeys(volume for volume in seen if volume in named)
+        seen = {volume: goes.get(volume) for volume in old} | used
+        last_boot, last = boot, now
+        counting = any(s < GRACE for s in goes.values())
+    if not dry_run and (counting or list(seen.items()) != list(before.items())):
+        write_record(last_boot, last, {where[volume]: s for volume, s in seen.items()})
+    return before, seen
+
+
+def days_left(old_for: int | None) -> int | None:
+    """Whole days until ``GRACE`` is over, 0 when it is. None for one that does
+    not go."""
+    return None if old_for is None else -((old_for - GRACE) // DAY)
+
+
+def prune(kind: str, due: list[Path], newest: Path, dry_run: bool) -> None:
+    """Delete the folders that are ``due``."""
+    for folder in due:
+        busy = under_way()
+        if busy:
+            note(f"{kind}: stopped, {busy} is there")
+            return
+        if mounted(folder):
+            note(f"{kind}: {folder.name} is mounted by a process, left alone")
+            continue
+        what = in_mb(folder)
+        if dry_run:
+            note(f"{kind}: would delete {what}, {newest.name} stays")
+            continue
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            say(f"{kind}: could not delete {folder.name}: {exc}")
+            continue
+        say(
+            f"{kind}: deleted {what}, which no volume of the cluster"
+            f" names. The newest old one stays: {newest.name}"
+        )
+
+
+def main(argv: list[str]) -> int:
+    dry_run = argv == ["--dry-run"]
+    if argv and not dry_run:
+        print("usage: spatiumddi-volume-prune [--dry-run]", file=sys.stderr)
+        return 2
+    disk = folders()
+    items = named = None
+    if all(len(found) < 2 for found in disk.values()):
+        note("no kind of volume has more than one folder here: nothing to do")
+    elif busy := under_way():
+        note(f"{busy} is there: a join, leave or restore is under way")
+    else:
+        items = ask_cluster()
+        if items is None or not of(items, "PersistentVolume"):
+            note("the cluster did not say which volumes it has: nothing is deleted")
+        else:
+            named = named_volumes(items)
+    before, seen = count(disk, named, dry_run)
+    if items is None or named is None:
+        return 0
+    for kind, found in sorted(disk.items()):
+        old = [volume for volume in seen if volume in found and volume not in named]
+        if len(old) < 2:
+            note(f"{kind}: {len(old)} old folder(s), nothing to delete")
+            continue
+        newest = next(v for v in old if seen[v] is None)
+        due = []
+        for volume in (v for v in old if v != newest):
+            days = days_left(seen[volume])
+            if days == 0:
+                due.append(found[volume])
+            elif days and (dry_run or days != days_left(before.get(volume))):  # once a day
+                (note if dry_run else say)(
+                    f"{kind}: {in_mb(found[volume])}, which no volume of the cluster names,"
+                    f" goes in {days} day{'s' * (days > 1)}."
+                    f" The newest old one stays: {found[newest].name}"
+                )
+        why = due and (not_healthy(DATABASE, items, disk) or not_healthy(kind, items, disk))
+        if why:
+            note(f"{kind}: {len(due)} old folder(s) stay for now, {why}")
+            continue
+        prune(kind, due, found[newest], dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

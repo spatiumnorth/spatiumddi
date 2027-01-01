@@ -174,6 +174,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_entry",
             "dns_blocklist",
+            "dns_blocklist_revision",
             "dns_view",
             "dns_acl_entry",
             "dns_acl",

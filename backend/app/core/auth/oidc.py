@@ -106,9 +106,11 @@ class OIDCConfig:
 
 
 # Module-level caches — keyed by provider id so invalidation can target a
-# single provider after an admin saves new config.
-_DISCOVERY_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
-_JWKS_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
+# single provider after an admin saves new config. Each entry also names the
+# URL it was read from: the invalidation reaches only the process that took the
+# save, and the others must not answer from the old address (#7133).
+_DISCOVERY_CACHE: dict[str, tuple[dict[str, Any], float, str]] = {}
+_JWKS_CACHE: dict[str, tuple[dict[str, Any], float, str]] = {}
 
 
 def invalidate_caches(provider_id: str) -> None:
@@ -118,7 +120,7 @@ def invalidate_caches(provider_id: str) -> None:
 
 async def _fetch_discovery(cfg: OIDCConfig, provider_id: str) -> dict[str, Any]:
     cached = _DISCOVERY_CACHE.get(provider_id) if provider_id else None
-    if cached and cached[1] > time.time():
+    if cached and cached[1] > time.time() and cached[2] == cfg.discovery_url:
         return cached[0]
     try:
         async with httpx.AsyncClient(timeout=10) as client:
@@ -130,13 +132,13 @@ async def _fetch_discovery(cfg: OIDCConfig, provider_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise OIDCServiceError(f"discovery response was not JSON: {exc}") from exc
     if provider_id:
-        _DISCOVERY_CACHE[provider_id] = (doc, time.time() + 3600)
+        _DISCOVERY_CACHE[provider_id] = (doc, time.time() + 3600, cfg.discovery_url)
     return doc
 
 
 async def _fetch_jwks(jwks_uri: str, provider_id: str) -> KeySetSerialization:
     cached = _JWKS_CACHE.get(provider_id) if provider_id else None
-    if cached and cached[1] > time.time():
+    if cached and cached[1] > time.time() and cached[2] == jwks_uri:
         return cast(KeySetSerialization, cached[0])
     try:
         async with httpx.AsyncClient(timeout=10) as client:
@@ -146,7 +148,7 @@ async def _fetch_jwks(jwks_uri: str, provider_id: str) -> KeySetSerialization:
     except httpx.HTTPError as exc:
         raise OIDCServiceError(f"JWKS fetch failed: {exc}") from exc
     if provider_id:
-        _JWKS_CACHE[provider_id] = (jwks, time.time() + 3600)
+        _JWKS_CACHE[provider_id] = (cast("dict[str, Any]", jwks), time.time() + 3600, jwks_uri)
     return jwks
 
 
@@ -301,7 +303,10 @@ async def probe_discovery(
         return {"ok": False, "message": str(exc), "details": {}}
 
     try:
-        doc = await _fetch_discovery(cfg, str(provider.id))
+        # No provider id: ask the address now, and keep nothing (#7133). An
+        # unsaved provider has none to file it under, and a saved one must not
+        # read "OK" from a server that has since gone.
+        doc = await _fetch_discovery(cfg, "")
     except OIDCServiceError as exc:
         return {"ok": False, "message": str(exc), "details": {}}
 

@@ -76,7 +76,7 @@ class ProposeSetIconArgs(BaseModel):
     permission=("write", ("subnet", "dns_record")),
     description=(
         "Prepare a proposal to set or clear the built-in icon on one IP address "
-        "or DNS record. The operator must click Apply; the change is cosmetic "
+        "or DNS record. The operator must click Approve; the change is cosmetic "
         "(no DNS change). Get a valid name from find_icons first. Returns a "
         "kind='proposal' card; never call twice for the same change."
     ),

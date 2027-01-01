@@ -21,7 +21,8 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { apiErrorStatus } from "@/lib/refusal";
-import { zebraBodyCls } from "@/lib/utils";
+import { breakLongWords } from "@/lib/longWords";
+import { cn, zebraBodyCls } from "@/lib/utils";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -332,8 +333,20 @@ export function TenantsPage() {
                 )}
                 {(data ?? []).map((t) => (
                   <tr key={t.id} className="border-b last:border-0">
-                    <td className="px-4 py-3 font-medium">{t.name}</td>
-                    <td className="px-4 py-3 text-muted-foreground">
+                    <td
+                      className={cn(
+                        "px-4 py-3 font-medium",
+                        breakLongWords(t.name),
+                      )}
+                    >
+                      {t.name}
+                    </td>
+                    <td
+                      className={cn(
+                        "px-4 py-3 text-muted-foreground",
+                        breakLongWords(t.description),
+                      )}
+                    >
                       {t.description || <span className="opacity-40">—</span>}
                     </td>
                     <td className="px-4 py-3 text-xs">

@@ -144,17 +144,47 @@ def test_an_existing_control_config_keeps_the_policy_it_has(monkeypatch) -> None
     assert kube.policy("spatium-control") == "abort"
 
 
-def test_the_other_configs_are_created_without_a_policy(monkeypatch) -> None:
-    """firstboot renders a failurePolicy for the control chart alone, so the
-    MetalLB and appliance HelmCharts run under the CRD's default, and a Config
-    the supervisor creates for them leaves their policy where their chart has
-    it rather than overriding it."""
+def test_the_other_configs_are_created_under_retry_as_well(monkeypatch) -> None:
+    """#6605: the DNS and DHCP servers' release and MetalLB's. A Config created
+    without a policy takes the CRD's default and overrides their HelmChart's
+    ``retry``, so one refused helm run would uninstall them."""
     kube = _Kube()
     monkeypatch.setattr(k8s_api, "_request", kube)
 
     k8s_api.apply_metallb_overrides(metallb_enabled=True, pool_addresses=["192.0.2.10/32"])
     k8s_api.apply_dataplane_vip_overrides(dns_vip="192.0.2.53", dhcp_relay_vip="")
 
-    created = {n: p["spec"] for m, n, p in kube.writes if m == "POST"}
-    assert set(created) == {"spatium-metallb", "spatiumddi-appliance"}
-    assert all("failurePolicy" not in spec for spec in created.values())
+    assert [(m, n) for m, n, _ in kube.writes] == [
+        ("POST", "spatium-metallb"),
+        ("POST", "spatiumddi-appliance"),
+    ]
+    assert kube.policy("spatium-metallb") == kube.policy("spatiumddi-appliance") == "retry"
+
+    # A later write leaves the policy alone (#2024), whatever it is by then.
+    kube.specs["spatiumddi-appliance"]["failurePolicy"] = "abort"
+    k8s_api.apply_dataplane_vip_overrides(dns_vip="192.0.2.54", dhcp_relay_vip="")
+    assert set(kube.writes[-1][2]["spec"]) == {"valuesContent"}
+    assert kube.policy("spatiumddi-appliance") == "abort"
+
+
+def test_the_role_chart_is_applied_with_the_policy_and_may_take_its_fields_back(
+    monkeypatch,
+) -> None:
+    """#6605: the HelmChart of the DNS and DHCP servers. ``retry`` holds where
+    there is no Config, and ``forceConflicts`` always does, because a Config
+    without it leaves the HelmChart's word."""
+    sent: list[tuple[str, str, dict]] = []
+
+    def request(method, path, body=None, content_type=None):
+        sent.append((method, path, json.loads(body)))
+        return (200, "{}")
+
+    monkeypatch.setattr(k8s_api, "_request", request)
+    assert k8s_api.apply_helmchart(
+        "spatiumddi-appliance", chart_content_b64="Y2hhcnQ=", values={"dns": {}}
+    ) == (True, None)
+
+    [(method, path, body)] = sent
+    assert method == "PATCH" and "/helmcharts/spatiumddi-appliance?" in path
+    assert body["spec"]["failurePolicy"] == "retry"
+    assert body["spec"]["forceConflicts"] is True

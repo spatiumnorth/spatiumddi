@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import pytest
 
-from spatium_supervisor.firewall_renderer import render_drop_in
+from spatium_supervisor.firewall_renderer import _validated_cidrs, render_drop_in
 
 _PEERS_V4 = ["192.168.0.133", "192.168.0.125/32"]
 
@@ -418,3 +418,9 @@ def test_kubelet_rule_is_family_split() -> None:
     v6 = next(ln for ln in p.body.splitlines() if "kubelet-v6" in ln)
     assert "2001:cafe:42::/56" not in v4
     assert "10.42.0.0/16" not in v6
+
+
+def test_a_source_with_a_zone_index_is_left_out() -> None:
+    """``ipaddress`` takes any text after the ``%``; nft has no zone index."""
+    bad = "fe80::1%a\nplain"
+    assert _validated_cidrs([bad, "192.0.2.0/24"]) == ["192.0.2.0/24"]

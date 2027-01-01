@@ -276,6 +276,9 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_group_assoc",
             "dns_blocklist_view_assoc",
+            # #7245 — moves on every entry / exception write; travels with
+            # the entries it vouches for.
+            "dns_blocklist_revision",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",
@@ -458,7 +461,7 @@ SECTIONS: tuple[Section, ...] = (
             "Replay-dedupe receipts for spooled agent pushes (issue #1077): "
             "which agent batches have already been ingested, so a batch "
             "replayed after a lost response inserts nothing. Volatile — "
-            "35-day retention, and only the batch in flight at the moment a "
+            "kept a few days (log batches) or 35 days, and only the batch in flight at the moment a "
             "response was lost ever consults it. Excluded from default "
             "backup: restoring receipts WITHOUT the log / metric / lease rows "
             "they vouch for would make a replay of those batches read as "

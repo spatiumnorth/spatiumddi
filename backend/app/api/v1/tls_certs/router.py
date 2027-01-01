@@ -17,6 +17,8 @@ answer.
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -37,6 +39,7 @@ from app.models.tls_cert import (
 )
 from app.services.api_token_scopes import token_outbound
 from app.services.nettools.schemas import assert_target_allowed
+from app.services.tls_cert.endpoint import forget_endpoint
 from app.services.tls_cert.probe import parse_chain_pem, probe_one
 
 router = APIRouter(
@@ -51,6 +54,30 @@ TargetSource = Literal["manual", "discovered"]
 
 def _norm_host(value: str) -> str:
     return assert_target_allowed(value.strip()).rstrip(".").lower()
+
+
+# Labels of an encoded server name. Wider than the host rule by the underscore.
+_SNI_RE = re.compile(r"[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})*")
+
+
+def _norm_server_name(value: str | None) -> str | None:
+    """Blank is no override; anything else must be a name (or an address) that
+    a TLS handshake can send (#6996)."""
+    if value is None or not value.strip():
+        return None
+    name = value.strip().rstrip(".").lower()
+    try:
+        ipaddress.ip_address(name)
+        return name
+    except ValueError:
+        pass
+    try:
+        encoded = name.encode("idna").decode("ascii")
+    except UnicodeError:
+        encoded = ""
+    if len(encoded) > 253 or not _SNI_RE.fullmatch(encoded):
+        raise ValueError(f"server name must be a valid host name (got {value!r})")
+    return name
 
 
 # ── Schemas ─────────────────────────────────────────────────────────
@@ -72,9 +99,7 @@ class TLSCertTargetCreate(BaseModel):
     @field_validator("server_name")
     @classmethod
     def _v_sni(cls, v: str | None) -> str | None:
-        if v is None or not v.strip():
-            return None
-        return v.strip().rstrip(".").lower()
+        return _norm_server_name(v)
 
 
 class TLSCertTargetUpdate(BaseModel):
@@ -85,6 +110,14 @@ class TLSCertTargetUpdate(BaseModel):
     interval_hours: int | None = Field(default=None, ge=1, le=168)
     enabled: bool | None = None
 
+    @field_validator("host", "port", "enabled", mode="before")
+    @classmethod
+    def _v_not_null(cls, v: Any) -> Any:
+        # Leaving a field out keeps it; none of these can be emptied.
+        if v is None:
+            raise ValueError("must not be null; leave the field out to keep it")
+        return v
+
     @field_validator("host")
     @classmethod
     def _v_host(cls, v: str | None) -> str | None:
@@ -93,9 +126,7 @@ class TLSCertTargetUpdate(BaseModel):
     @field_validator("server_name")
     @classmethod
     def _v_sni(cls, v: str | None) -> str | None:
-        if v is None or not v.strip():
-            return None
-        return v.strip().rstrip(".").lower()
+        return _norm_server_name(v)
 
 
 class TLSCertTargetRead(BaseModel):
@@ -211,6 +242,21 @@ async def _interval(db: DB) -> int:
     return max(1, min(168, hours or 6))
 
 
+def _blank_to_none(name: str | None) -> str | None:
+    return name if name and name.strip() else None
+
+
+async def _probe_soon(target_id: uuid.UUID) -> None:
+    """Queue a check of one target. Best-effort — a broker hiccup must not fail
+    the write; the sweep picks the target up within a minute anyway."""
+    try:
+        from app.tasks.tls_certs import probe_one_target_by_id  # noqa: PLC0415
+
+        await dispatch(probe_one_target_by_id, str(target_id))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ── Endpoints ───────────────────────────────────────────────────────
 
 
@@ -270,7 +316,9 @@ async def create_target(body: TLSCertTargetCreate, db: DB, user: CurrentUser) ->
         host=body.host,
         port=body.port,
         server_name=body.server_name,
-        display_name=body.display_name or body.host,
+        # Blank stays blank: every reader falls back to the host, whatever
+        # the host is later (#6761).
+        display_name=_blank_to_none(body.display_name),
         interval_hours=body.interval_hours,
         enabled=body.enabled,
         source=SOURCE_MANUAL,
@@ -291,14 +339,8 @@ async def create_target(body: TLSCertTargetCreate, db: DB, user: CurrentUser) ->
     await db.refresh(row)
 
     # Fire the first probe right away so the row populates within seconds
-    # instead of waiting for the next sweep. Best-effort — a broker hiccup
-    # must not fail the create.
-    try:
-        from app.tasks.tls_certs import probe_one_target_by_id  # noqa: PLC0415
-
-        await dispatch(probe_one_target_by_id, str(row.id))
-    except Exception:  # noqa: BLE001
-        pass
+    # instead of waiting for the next sweep.
+    await _probe_soon(row.id)
 
     return TLSCertTargetRead.model_validate(row)
 
@@ -315,10 +357,22 @@ async def get_target(target_id: uuid.UUID, db: DB, _: CurrentUser) -> TLSCertTar
 async def update_target(
     target_id: uuid.UUID, body: TLSCertTargetUpdate, db: DB, user: CurrentUser
 ) -> TLSCertTargetRead:
-    row = await db.get(TLSCertTarget, target_id)
+    # Locked, so a check that is writing its result finishes first and what it
+    # wrote is seen (and dropped, if the endpoint changes) here (#7023).
+    row = await db.get(TLSCertTarget, target_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="target not found")
     data = body.model_dump(exclude_unset=True)
+    if "display_name" in data:
+        data["display_name"] = _blank_to_none(data["display_name"])
+    # A name that is only a copy of the old host (stored by earlier releases
+    # for a target made without one) follows the host (#6761).
+    if (
+        data.get("host", row.host) != row.host
+        and row.display_name == row.host
+        and data.get("display_name", row.display_name) == row.display_name
+    ):
+        data["display_name"] = None
     # Re-check uniqueness if any connect-tuple field changed.
     if {"host", "port", "server_name"} & data.keys():
         new_host = data.get("host", row.host)
@@ -330,6 +384,9 @@ async def update_target(
         if getattr(row, field) != value:
             setattr(row, field, value)
             changed.append(field)
+    endpoint_changed = bool({"host", "port", "server_name"} & set(changed))
+    if endpoint_changed:
+        await forget_endpoint(db, row)
     if changed:
         write_audit(
             db,
@@ -342,6 +399,8 @@ async def update_target(
         )
         await db.commit()
         await db.refresh(row)
+    if endpoint_changed and row.enabled:
+        await _probe_soon(row.id)
     return TLSCertTargetRead.model_validate(row)
 
 
@@ -517,6 +576,12 @@ async def probe_now(target_id: uuid.UUID, db: DB, user: CurrentUser) -> TLSCertT
     if row is None:
         raise HTTPException(status_code=404, detail="target not found")
     result = await probe_one(db, row, default_interval_hours=await _interval(db))
+    if result.discarded:
+        # Moved while it was checked: the fresh row says so. Deleted: there is
+        # no row to return.
+        still_there = await db.scalar(select(TLSCertTarget.id).where(TLSCertTarget.id == target_id))
+        if still_there is None:
+            raise HTTPException(status_code=404, detail="target not found")
     write_audit(
         db,
         user=user,

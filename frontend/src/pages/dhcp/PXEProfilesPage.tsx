@@ -639,7 +639,7 @@ function ArchMatchRow({
             value={row.vendor_class_match ?? ""}
             onChange={(e) => onChange({ vendor_class_match: e.target.value })}
             className={inputCls}
-            placeholder="PXEClient / iPXE / HTTPClient / (blank for any)"
+            placeholder="PXEClient / HTTPClient / (blank for any)"
           />
         </Field>
         <button

@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Iterable
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,6 +40,8 @@ _GENERATED_RE = re.compile(r"^(pxe-[0-9a-f]{8}-[0-9a-f]{8}|voip-[0-9a-f]{8})$")
 # a pool's restriction (``is_builtin_or_generated``): Kea evaluates it only
 # after it has picked the pool, so a pool restricted to it would serve no one.
 _GENERATED_BOOT_RE = re.compile(r"^pxe-[0-9a-f]{8}-[0-9a-f]{8}-boot$")
+# The second class of a phone profile without a match (#6420).
+_GENERATED_PHONE_OPTIONS_RE = re.compile(r"^voip-[0-9a-f]{8}-options$")
 
 
 # Prefix of the class a device policy compiles to (``slugify_class_name``).
@@ -62,9 +65,20 @@ def reserved_name_reason(name: str) -> str | None:
         return f"names starting with {name[: name.index('_') + 1].upper()} are reserved by Kea"
     if name.startswith(_DEVICE_POLICY_PREFIX):
         return f"names starting with '{_DEVICE_POLICY_PREFIX}' are generated from device policies"
-    if _GENERATED_RE.match(name) or _GENERATED_BOOT_RE.match(name):
+    if any(r.match(name) for r in (_GENERATED_RE, _GENERATED_BOOT_RE, _GENERATED_PHONE_OPTIONS_RE)):
         return f"'{name}' is a name generated for a PXE / phone profile"
     return None
+
+
+def is_device_policy_tagged(option_data: dict[str, Any]) -> bool:
+    """True for a Kea ``option-data`` entry tagged for device policies only
+    (#6540), which no other client of the subnet is given."""
+    tags = option_data.get("client-classes")
+    return (
+        isinstance(tags, list)
+        and bool(tags)
+        and all(str(t).startswith(_DEVICE_POLICY_PREFIX) for t in tags)
+    )
 
 
 def is_generated(name: str) -> bool:

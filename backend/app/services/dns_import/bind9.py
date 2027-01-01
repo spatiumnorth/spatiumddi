@@ -11,7 +11,8 @@ Pipeline:
    inside ``view "..." { ... };`` blocks.
 3. For each zone declaration we resolve the ``file "..."`` directive
    to a real path inside the archive (honouring the optional
-   ``options { directory "..." }`` directive), read it, and pass the
+   ``options { directory "..." }`` directive; else the best-fitting
+   file of that name, which the zone's warnings name), read it, and pass the
    text to the existing :func:`app.services.dns_io.parser.parse_zone_file`
    for the per-record canonical shape.
 4. Result rolls up into an :class:`ImportPreview` the commit endpoint
@@ -27,12 +28,13 @@ from __future__ import annotations
 
 import io
 import ipaddress
+import posixpath
 import re
 import tarfile
 import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from app.services.dns_io.parser import (
@@ -46,6 +48,7 @@ from .canonical import (
     ImportedZone,
     ImportPreview,
     settle_replica_zones,
+    signed_at_source_note,
 )
 
 
@@ -387,6 +390,103 @@ def _zone_masters(
     return masters
 
 
+# ── Signing at the source (#6670) ────────────────────────────────────
+
+# The statements by which named signs a zone itself, leaving the zone file
+# unsigned. Each ends in ";": a ``dnssec-policy "x" { … };`` definition does not.
+_SIGNING_RES = {
+    "dnssec-policy": re.compile(r'(?<![\w-])dnssec-policy\s+"?([\w.-]+)"?\s*;'),
+    "inline-signing": re.compile(r"(?<![\w-])inline-signing\s+(\w+)\s*;"),
+    "auto-dnssec": re.compile(r"(?<![\w-])auto-dnssec\s+(\w+)\s*;"),
+}
+
+
+def _top_level(body: str) -> str:
+    """``body`` without the contents of its nested blocks."""
+    out: list[str] = []
+    depth = 0
+    quoted = False
+    for ch in body:
+        if ch == '"':
+            quoted = not quoted
+        elif not quoted and ch == "{":
+            if depth == 0:
+                out.append("{")
+            depth += 1
+            continue
+        elif not quoted and ch == "}":
+            depth -= 1
+            if depth == 0:
+                out.append("}")
+            continue
+        if depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _signing_statements(body: str) -> dict[str, str]:
+    """The signing statements made directly in ``body``."""
+    flat = _top_level(body)
+    out: dict[str, str] = {}
+    for name, pattern in _SIGNING_RES.items():
+        found = pattern.findall(flat)
+        if found:
+            out[name] = found[-1]
+    return out
+
+
+def _options_body(text: str) -> str:
+    m = re.search(r"(?<![\w-])options\s*\{", text)
+    if not m:
+        return ""
+    return _balanced_inner(text, m.end() - 1) or ""
+
+
+def _view_bodies(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r"(?<![\w-])view(?=\s+\")", text):
+        nm = _NAME_BLOCK_RE.match(text, m.end())
+        if nm:
+            out[nm.group(1)] = _balanced_inner(text, nm.end() - 1) or ""
+    return out
+
+
+def _signing_note(
+    zone: ImportedZone,
+    decl: _NamedConfZone,
+    options: dict[str, str],
+    view: dict[str, str] | None,
+) -> str | None:
+    """What to say about a zone named signs itself, or None. The zone's own
+    statement wins over its view's, and the view's over ``options``."""
+    if zone.zone_type not in {"primary", "secondary"}:
+        return None
+    stated: dict[str, tuple[str, str]] = {}
+    for where, found in (
+        ("options", options),
+        (f"view {decl.view!r}", view or {}),
+        ("the zone", _signing_statements(_strip_comments(decl.body))),
+    ):
+        stated.update({k: (v, where) for k, v in found.items()})
+    policy, policy_at = stated.get("dnssec-policy", ("", ""))
+    auto, auto_at = stated.get("auto-dnssec", ("", ""))
+    inline, inline_at = stated.get("inline-signing", ("", ""))
+    how = None
+    if policy == "insecure":
+        return (
+            f"Zone {zone.name!r}: the source is removing its DNSSEC signing "
+            f"(dnssec-policy insecure in {policy_at}). Check that the parent zone no "
+            "longer has a DS record for it before you change its name servers"
+        )
+    if policy and policy != "none":
+        how = f"dnssec-policy {policy} in {policy_at}"
+    elif auto in {"maintain", "allow"}:
+        how = f"auto-dnssec {auto} in {auto_at}"
+    elif inline == "yes" and policy != "none":
+        how = f"inline-signing yes in {inline_at}"
+    return None if how is None else signed_at_source_note(zone.name, how)
+
+
 # ── Archive unpack ───────────────────────────────────────────────────
 
 
@@ -478,51 +578,145 @@ def _find_named_conf(root: Path) -> Path | None:
     return candidates[0] if candidates else None
 
 
-def _resolve_zone_file(
+def _inside(root: Path, cand: Path) -> Path | None:
+    """``cand`` when it is a file of the unpacked archive, else None: a
+    ``file`` path is matched inside the upload only."""
+    resolved = cand.resolve()
+    if resolved.is_relative_to(root.resolve()) and resolved.is_file():
+        return resolved
+    return None
+
+
+def _declared_parts(options_dir: str | None, file_value: str) -> tuple[str, ...]:
+    """The path components BIND would open for ``file_value``, as far as
+    named.conf says: under ``directory`` when the path is relative."""
+    path = file_value
+    if options_dir and not file_value.startswith("/"):
+        path = f"{options_dir.rstrip('/')}/{file_value}"
+    return tuple(PurePosixPath(posixpath.normpath(path)).parts)
+
+
+def _suffix_score(found: tuple[str, ...], declared: tuple[str, ...]) -> int:
+    """How many trailing path components ``found`` shares with ``declared``."""
+    score = 0
+    for a, b in zip(reversed(found), reversed(declared), strict=False):
+        if a != b:
+            break
+        score += 1
+    return score
+
+
+def _exact_zone_file(
     root: Path, conf_dir: Path, options_dir: str | None, file_value: str
 ) -> Path | None:
-    """Resolve a ``file "..."`` directive to an actual path on disk.
+    """The file at the path named.conf gives: absolute (or under
+    ``directory``) from the archive root, or relative to named.conf."""
+    relative = file_value.lstrip("/")
+    if file_value.startswith("/"):
+        return _inside(root, root / relative)
+    if options_dir:
+        found = _inside(root, root / options_dir.lstrip("/") / relative)
+        if found is not None:
+            return found
+    return _inside(root, conf_dir / relative)
 
-    Strategy:
 
-    1. If the path is absolute and exists relative to the archive
-       root (operator preserved a /var/named layout), use that.
-    2. If ``options { directory "..." }`` is set, resolve relative
-       to it (and check both the literal and lstripped forms).
-    3. Resolve relative to the directory holding ``named.conf``.
-    4. Last-resort: case-insensitive basename search anywhere in
-       the archive.
+@dataclass
+class _ZoneFiles:
+    """What the fallback for a missing ``file`` path needs, read once per
+    archive: walking it again for every zone took minutes on a few hundred."""
 
-    Returns None if nothing matches. The caller surfaces the zone
-    in ``warnings`` so the operator knows which file went missing.
+    # Every file of the archive, by name: its path components below the
+    # unpack root, and the path.
+    by_name: dict[str, list[tuple[tuple[str, ...], Path]]]
+    # Every trailing part of every declared path.
+    claimed: set[tuple[str, ...]]
+    # The files found at a declared path, with the path(s) that name them.
+    exact: dict[Path, set[tuple[str, ...]]]
+
+    @classmethod
+    def read(
+        cls, root: Path, conf_dir: Path, options_dir: str | None, declared: Iterable[str]
+    ) -> _ZoneFiles:
+        base = root.resolve()
+        by_name: dict[str, list[tuple[tuple[str, ...], Path]]] = {}
+        for p in base.rglob("*"):
+            if p.is_file():
+                by_name.setdefault(p.name, []).append((p.relative_to(base).parts, p))
+        for found in by_name.values():
+            found.sort()
+        claimed: set[tuple[str, ...]] = set()
+        exact: dict[Path, set[tuple[str, ...]]] = {}
+        for value in declared:
+            parts = _declared_parts(options_dir, value)
+            claimed.update(parts[i:] for i in range(len(parts)))
+            path = _exact_zone_file(root, conf_dir, options_dir, value)
+            if path is not None:
+                exact.setdefault(path, set()).add(parts)
+        return cls(by_name, claimed, exact)
+
+    def claim(self, parts: tuple[str, ...]) -> int:
+        """How well ``parts`` fits the declared path it fits best."""
+        return next(
+            (len(parts) - i for i in range(len(parts)) if parts[i:] in self.claimed),
+            0,
+        )
+
+
+def _listed(found: list[tuple[str, ...]]) -> str:
+    shown = ", ".join(repr("/".join(parts)) for parts in found[:5])
+    return shown + (f" and {len(found) - 5} more" if len(found) > 5 else "")
+
+
+def _resolve_zone_file(
+    root: Path,
+    conf_dir: Path,
+    options_dir: str | None,
+    file_value: str,
+    files: _ZoneFiles,
+) -> tuple[Path | None, str | None]:
+    """Resolve a ``file "..."`` directive to a file of the archive (#6669).
+
+    The exact path first. Failing that, a file of the same name elsewhere in
+    the archive, but only the one whose path fits the declared one best, and
+    never one that fits another zone's declared path better. Returns
+    ``(path, note)``; the note says which file was taken instead, or why
+    none was.
     """
 
-    target_basename = file_value.split("/")[-1]
+    exact = _exact_zone_file(root, conf_dir, options_dir, file_value)
+    if exact is not None:
+        return exact, None
 
-    # Strategy 1: absolute → relative to archive root
-    if file_value.startswith("/"):
-        cand = root / file_value.lstrip("/")
-        if cand.is_file():
-            return cand
+    wanted = _declared_parts(options_dir, file_value)
+    matches = files.by_name.get(wanted[-1] if wanted else "", [])
+    if not matches:
+        return None, None
 
-    # Strategy 2: options.directory
-    if options_dir:
-        opts_root = root / options_dir.lstrip("/")
-        cand = opts_root / file_value.lstrip("/")
-        if cand.is_file():
-            return cand
-        cand = opts_root / target_basename
-        if cand.is_file():
-            return cand
-
-    # Strategy 3: relative to named.conf
-    cand = conf_dir / file_value
-    if cand.is_file():
-        return cand
-
-    # Strategy 4: basename search
-    matches = [p for p in root.rglob(target_basename) if p.is_file()]
-    return matches[0] if matches else None
+    scored = [
+        (score, parts, path)
+        for parts, path in matches
+        if not files.exact.get(path, set()) - {wanted}
+        and (score := _suffix_score(parts, wanted)) >= files.claim(parts)
+    ]
+    if not scored:
+        return None, (
+            f"{file_value!r} is not in the archive; "
+            f"{_listed([parts for parts, _ in matches])} has the same name but "
+            "belongs to another zone"
+        )
+    best = max(score for score, _, _ in scored)
+    top = [(parts, path) for score, parts, path in scored if score == best]
+    if len(top) > 1:
+        return None, (
+            f"{file_value!r} is not in the archive, and {_listed([parts for parts, _ in top])} fit it equally well; "
+            "none was taken. Pack the archive so that the paths match named.conf"
+        )
+    parts, path = top[0]
+    return path, (
+        f"{file_value!r} is not at that path in the archive; the records were read from "
+        f"{'/'.join(parts)!r}"
+    )
 
 
 # ── Public entry point ───────────────────────────────────────────────
@@ -548,7 +742,8 @@ def _parse_one_zone(
     root: Path,
     conf_dir: Path,
     options_dir: str | None,
-    master_lists: dict[str, tuple[str, int | None]] | None = None,
+    master_lists: dict[str, tuple[str, int | None]] | None,
+    files: _ZoneFiles,
 ) -> ImportedZone:
     """Turn one named.conf zone declaration into the canonical
     :class:`ImportedZone` shape. Per-zone parse errors land in
@@ -588,12 +783,16 @@ def _parse_one_zone(
 
     file_value = _zone_directive(body, "file")
     if zone_type in {"primary", "secondary"} and file_value:
-        zone_path = _resolve_zone_file(root, conf_dir, options_dir, file_value)
+        zone_path, note = _resolve_zone_file(root, conf_dir, options_dir, file_value, files)
         if zone_path is None:
             warnings.append(
                 f"Zone file not found in archive: {file_value!r} — zone metadata imported, records skipped"
             )
+            if note:
+                warnings.append(f"Zone {fqdn!r}: {note}")
         else:
+            if note:
+                warnings.append(f"Zone {fqdn!r}: {note}")
             try:
                 text = zone_path.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
@@ -695,6 +894,8 @@ def parse_bind9_archive(payload: bytes) -> ImportPreview:
 
         conf_text = _strip_comments(named_conf.read_text(encoding="utf-8", errors="replace"))
         options_dir = _parse_options_directory(conf_text)
+        options_signing = _signing_statements(_options_body(conf_text))
+        view_signing = {n: _signing_statements(b) for n, b in _view_bodies(conf_text).items()}
         unreadable: list[str] = []
         decls = list(_walk_zones(conf_text, unreadable=unreadable))
 
@@ -724,6 +925,12 @@ def parse_bind9_archive(payload: bytes) -> ImportPreview:
             )
 
         master_lists = _collect_master_lists(conf_text)
+        files = _ZoneFiles.read(
+            root,
+            named_conf.parent,
+            options_dir,
+            {f for d in decls if (f := _zone_directive(_strip_comments(d.body), "file"))},
+        )
         zones: list[ImportedZone] = []
         seen_views: set[str] = set()
         for decl in decls:
@@ -743,7 +950,11 @@ def parse_bind9_archive(payload: bytes) -> ImportPreview:
                     "not zone data SpatiumDDI serves."
                 )
                 continue
-            zones.append(_parse_one_zone(decl, root, named_conf.parent, options_dir, master_lists))
+            zone = _parse_one_zone(decl, root, named_conf.parent, options_dir, master_lists, files)
+            signing = _signing_note(zone, decl, options_signing, view_signing.get(decl.view or ""))
+            if signing:
+                zone.parse_warnings.append(signing)
+            zones.append(zone)
             if decl.view is not None:
                 seen_views.add(decl.view)
 

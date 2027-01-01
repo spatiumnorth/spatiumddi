@@ -20,8 +20,10 @@ import {
   type InternalErrorListItem,
   formatApiError,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { GithubMark } from "@/components/ui/github-mark";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import { SupportBundleSection } from "./SupportBundleSection";
 
 /**
@@ -96,11 +98,12 @@ export function DiagnosticsErrorsPage() {
       qc.invalidateQueries({ queryKey: ["diagnostics-errors"] });
     },
   });
+  const confirmDelete = useConfirmAction<InternalErrorListItem>();
   const deleteMut = useMutation({
     mutationFn: (id: string) => diagnosticsApi.delete(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["diagnostics-errors"] });
-    },
+    // Returned, so the row has gone by the time the dialog closes and focus
+    // goes to a neighbouring row.
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["diagnostics-errors"] }),
   });
 
   const errors = listQ.data ?? [];
@@ -279,16 +282,10 @@ export function DiagnosticsErrorsPage() {
                       ackMut.mutate(row.id);
                     }}
                     onSuppress={() => suppressMut.mutate(row.id)}
-                    onDelete={() => {
-                      armRemovalFocus();
-                      deleteMut.mutate(row.id);
-                    }}
+                    onDelete={() => confirmDelete.ask(row)}
                     pendingAck={ackMut.isPending && ackMut.variables === row.id}
                     pendingSuppress={
                       suppressMut.isPending && suppressMut.variables === row.id
-                    }
-                    pendingDelete={
-                      deleteMut.isPending && deleteMut.variables === row.id
                     }
                   />
                 ))}
@@ -297,6 +294,32 @@ export function DiagnosticsErrorsPage() {
           )}
         </div>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete error row"
+        message={
+          <>
+            Delete this error row (
+            <code className="break-all font-mono">
+              {confirmDelete.target?.exception_class}
+            </code>
+            )? Suppress is the gentler option for noisy crashes.
+          </>
+        }
+        confirmLabel={"Delete error row"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((row) => deleteMut.mutateAsync(row.id))
+        }
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }
@@ -325,7 +348,6 @@ function ErrorRow({
   onDelete,
   pendingAck,
   pendingSuppress,
-  pendingDelete,
 }: {
   row: InternalErrorListItem;
   expanded: boolean;
@@ -335,7 +357,6 @@ function ErrorRow({
   onDelete: () => void;
   pendingAck: boolean;
   pendingSuppress: boolean;
-  pendingDelete: boolean;
 }) {
   const isAcked = row.acknowledged_by !== null;
   const isSuppressed =
@@ -436,24 +457,11 @@ function ErrorRow({
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (
-                  confirm(
-                    "Delete this error row? Suppress is the gentler option for noisy crashes.",
-                  )
-                ) {
-                  onDelete();
-                }
-              }}
-              disabled={pendingDelete}
+              onClick={onDelete}
               title="Delete"
-              className="rounded p-1 hover:bg-destructive/10 disabled:opacity-50"
+              className="rounded p-1 hover:bg-destructive/10"
             >
-              {pendingDelete ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5 text-destructive" />
-              )}
+              <Trash2 className="h-3.5 w-3.5 text-destructive" />
             </button>
           </div>
         </td>
@@ -488,6 +496,7 @@ function ErrorDetailRow({ id }: { id: string }) {
 
 function ErrorDetailContent({ detail }: { detail: InternalErrorDetail }) {
   const [bodyTooBigForUrl, setBodyTooBigForUrl] = useState(false);
+  const [askingGithub, setAskingGithub] = useState(false);
 
   function buildIssueUrl(): { url: string; oversize: boolean } {
     const title = `[bug] ${detail.exception_class}: ${detail.message.slice(0, 60)}`;
@@ -527,11 +536,10 @@ ${JSON.stringify(detail.context_json, null, 2)}
     return { url, oversize: url.length > GITHUB_BODY_URL_CAP };
   }
 
-  async function onSubmitBug() {
-    const ok = confirm(
-      "This will open GitHub with your traceback prefilled. The traceback has been sanitised but please review before posting if your install handles sensitive data.",
-    );
-    if (!ok) return;
+  // Runs from the dialog button's click: nothing may be awaited before
+  // `window.open`, or a popup blocker stops the new tab.
+  async function openIssue() {
+    setAskingGithub(false);
     const { url, oversize } = buildIssueUrl();
     if (oversize) {
       // Body too long for a query param. Copy to clipboard + open
@@ -539,9 +547,10 @@ ${JSON.stringify(detail.context_json, null, 2)}
       const title = `[bug] ${detail.exception_class}: ${detail.message.slice(0, 60)}`;
       const params = new URLSearchParams({ title, labels: "bug" });
       const fallback = `${GITHUB_NEW_ISSUE_URL}?${params.toString()}`;
-      await copyToClipboard(extractBodyOnly(url));
-      setBodyTooBigForUrl(true);
+      // Started before the tab opens, while this page still has the focus.
+      const copied = copyOrAlert(extractBodyOnly(url));
       window.open(fallback, "_blank", "noopener,noreferrer");
+      setBodyTooBigForUrl(await copied);
       return;
     }
     window.open(url, "_blank", "noopener,noreferrer");
@@ -558,7 +567,7 @@ ${JSON.stringify(detail.context_json, null, 2)}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onClick={onSubmitBug}
+          onClick={() => setAskingGithub(true)}
           className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
         >
           <GithubMark className="h-3.5 w-3.5" />
@@ -593,6 +602,15 @@ ${JSON.stringify(detail.context_json, null, 2)}
           {JSON.stringify(detail.context_json, null, 2)}
         </pre>
       </div>
+      <ConfirmModal
+        open={askingGithub}
+        title="Submit bug on GitHub"
+        message="This will open GitHub with your traceback prefilled. The traceback has been sanitised but please review before posting if your install handles sensitive data."
+        confirmLabel="Open GitHub"
+        autoFocusCancel
+        onConfirm={() => void openIssue()}
+        onClose={() => setAskingGithub(false)}
+      />
     </div>
   );
 }
