@@ -991,7 +991,7 @@ async def sync_calendar_now(
     operator feedback) reusing the shared reconciler. A transient fetch failure
     surfaces as a generic 502 (the specific error is persisted on the row's
     ``last_sync_error`` and the audit log, never echoed to the caller); a parse
-    failure returns a ``status='error'`` result (the row's error state is
+    failure or a refused address returns a ``status='error'`` result (the row's error state is
     persisted either way)."""
     row = await db.get(WolCalendar, calendar_id)
     if row is None:
