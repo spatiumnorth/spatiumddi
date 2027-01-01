@@ -15,6 +15,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.schema import CreateTable
 
 from app.models.dns import (
     DNSIngestSnapshot,
@@ -77,12 +78,9 @@ async def _registered(site: Site, *drivers: str) -> tuple[uuid.UUID, uuid.UUID, 
 
 _NOW = {"pc1": "203.0.113.77", "pc3": "203.0.113.3", "pc4": "203.0.113.4"}
 
-_REPORTS_TABLE = (
-    "CREATE TABLE dns_ingest_snapshot (server_id uuid REFERENCES dns_server (id) ON DELETE"
-    " CASCADE, zone_id uuid REFERENCES dns_zone (id) ON DELETE CASCADE, record_keys jsonb"
-    " NOT NULL DEFAULT '[]', reported_at timestamptz NOT NULL DEFAULT now(),"
-    " PRIMARY KEY (server_id, zone_id))"
-)
+# As an upgrade leaves it, with every column that the model has. The tests after this one
+# work with the same table.
+_REPORTS_TABLE = CreateTable(DNSIngestSnapshot.__table__)
 
 
 @pytest.mark.parametrize("sections", [(), ("dns",), ("nmap_history",)], ids=["all", "dns", "other"])
@@ -421,7 +419,7 @@ async def test_a_backup_is_tried_on_a_new_installation_before_the_real_one(
 
     async def upgrade() -> None:
         if old_release:
-            await site.execute(text(_REPORTS_TABLE))
+            await site.execute(_REPORTS_TABLE)
 
     async def backup() -> bytes:
         if old_release:
@@ -887,11 +885,11 @@ async def test_an_archive_from_before_the_servers_reports_were_kept(site: Site) 
     _group, zone, (agent,) = await _registered(site, "powerdns")
     await site.execute(text("DROP TABLE dns_ingest_snapshot"))
     dump = await site.backup()
-    await site.execute(text(_REPORTS_TABLE))
+    await site.execute(_REPORTS_TABLE)
     await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
 
     async def upgrade() -> None:
-        await site.execute(text(_REPORTS_TABLE))
+        await site.execute(_REPORTS_TABLE)
 
     outcome = await site.restore(dump, upgrade=upgrade)
 
