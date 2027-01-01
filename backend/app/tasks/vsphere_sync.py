@@ -60,8 +60,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for target_id in target_ids:
-                target = await db.get(VSphereTarget, target_id)
-                if target is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                target = await db.get(VSphereTarget, target_id, populate_existing=True)
+                if target is None or not target.enabled:
                     continue
                 if target.last_synced_at is not None:
                     elapsed = now - target.last_synced_at
