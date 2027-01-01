@@ -7,6 +7,7 @@ import socket
 import uuid
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import structlog
@@ -131,7 +132,7 @@ async def _set_again_mark(list_id: str, wanted: bool) -> bool | None:
                 logger.debug("blocklist_feed_mark_close_failed", error=str(exc))
 
 
-async def _take_turn(db: AsyncSession, list_id: str) -> bool:
+async def _take_turn(db: AsyncSession, list_id: str, is_retry: bool) -> bool:
     """Take the per-list lock, or see to it that the running refresh is
     followed by another one (#7486).
 
@@ -141,9 +142,18 @@ async def _take_turn(db: AsyncSession, list_id: str) -> bool:
     mark and ends. The mark comes before the second look at the lock, and the
     running refresh looks for it after giving the lock back, so one of the two
     always sees the other. Any number of requests leave one mark.
+
+    A celery retry leaves none. It follows a refresh that failed and gave the
+    lock back, so whoever holds the lock began after that and reads all the
+    retry would read. With a mark, a feed that fails slowly was downloaded
+    without end: each failure queued the marked refresh and a retry, and the
+    later of the two left the next mark.
     """
     if await _try_lock_list(db, list_id):
         return True
+    if is_retry:
+        logger.info("blocklist_feed_retry_not_needed", list_id=list_id)
+        return False
     await db.commit()
     marked = await _set_again_mark(list_id, True)
     if await _try_lock_list(db, list_id):
@@ -252,7 +262,9 @@ async def _refuse_feed_refresh(
     return {"status": "error", "added": 0, "removed": 0}
 
 
-async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
+async def _refresh_blocklist_feed_async(
+    list_id: str, is_retry: bool = False
+) -> dict[str, int | str]:
     """Core async logic for refresh_blocklist_feed, reusable from tests."""
     engine = create_async_engine(
         settings.database_url,
@@ -268,7 +280,7 @@ async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
             # One refresh per list at a time (#4059): a second one, queued by
             # a subscribe followed by Refresh, would hold a second copy of the
             # feed beside the first and could OOM the worker.
-            if not await _take_turn(db, list_id):
+            if not await _take_turn(db, list_id, is_retry):
                 return {"status": "already_refreshing", "added": 0, "removed": 0}
             try:
                 return await _refresh_until_current(db, list_id)
@@ -744,7 +756,7 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
     # ``autoretry_for`` is unaffected — a retry publishes a new message.
     acks_late=False,
 )
-def refresh_blocklist_feed(self: object, list_id: str) -> dict[str, int | str]:  # type: ignore[type-arg]
+def refresh_blocklist_feed(self: Any, list_id: str) -> dict[str, int | str]:
     """Fetch feed_url, parse as hosts/domain/adblock list, sync entries with source=feed.
 
     Idempotent — safe to retry. Only manages entries with source="feed"; manual
@@ -758,7 +770,7 @@ def refresh_blocklist_feed(self: object, list_id: str) -> dict[str, int | str]: 
     parse-shape failures don't get fixed by retrying).
     """
     logger.info("refresh_blocklist_feed_started", list_id=list_id)
-    return asyncio.run(_refresh_blocklist_feed_async(list_id))
+    return asyncio.run(_refresh_blocklist_feed_async(list_id, is_retry=self.request.retries > 0))
 
 
 # ── Agent stale-sweep ──────────────────────────────────────────────────────────

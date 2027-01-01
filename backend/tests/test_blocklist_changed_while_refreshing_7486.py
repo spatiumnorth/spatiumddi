@@ -16,6 +16,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -268,6 +269,81 @@ async def test_a_refresh_that_fails_is_followed_by_the_one_asked_for(
     feed.release.set()
     await asyncio.wait_for(first, timeout=60)
     assert feed.queued == [{"args": [list_id], "countdown": 0}]
+
+
+async def test_a_retry_that_finds_the_list_busy_asks_for_nothing(
+    db_session: AsyncSession, feed: Feed
+) -> None:
+    """The refresh it meets began after the failure it belongs to."""
+    list_id = await _list(db_session)
+    first = _refresh(list_id)
+    await asyncio.wait_for(feed.started.wait(), timeout=30)
+    out = await asyncio.wait_for(
+        dns_tasks._refresh_blocklist_feed_async(list_id, is_retry=True), timeout=20
+    )
+    assert out["status"] == "already_refreshing"
+    assert feed.marks.keys == set()
+    feed.release.set()
+    await asyncio.wait_for(first, timeout=60)
+    assert feed.queued == []
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_the_task_says_whether_it_is_a_retry(monkeypatch: pytest.MonkeyPatch, retries: int) -> None:
+    told = []
+
+    async def _core(_list_id: str, is_retry: bool = False) -> dict[str, int | str]:
+        told.append(is_retry)
+        return {"status": "success"}
+
+    monkeypatch.setattr(dns_tasks, "_refresh_blocklist_feed_async", _core)
+    task = dns_tasks.refresh_blocklist_feed
+    task.push_request(retries=retries)
+    try:
+        task.run("x")
+    finally:
+        task.pop_request()
+    assert told == [retries > 0]
+
+
+async def test_a_feed_that_fails_slowly_is_not_asked_without_end(
+    db_session: AsyncSession, feed: Feed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One press during a refresh of a feed that fails after a while. celery's
+    side is played here: each failure comes back as a retry, at most three."""
+    list_id = await _list(db_session)
+    asked = []
+
+    async def _fails_slowly(_url: str, **_kw: Any) -> str:
+        asked.append(1)
+        await asyncio.sleep(0.5)
+        raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(dns_tasks, "safe_get_text", _fails_slowly)
+    running: set[asyncio.Task[None]] = set()
+
+    async def _task(retries: int = 0) -> None:
+        try:
+            await dns_tasks._refresh_blocklist_feed_async(list_id, is_retry=retries > 0)
+        except httpx.HTTPError:
+            if retries < 3 and len(asked) < 30:
+                await asyncio.sleep(0.25)  # the queued refresh is at work by then
+                _start(retries + 1)
+
+    def _start(retries: int = 0) -> None:
+        job = asyncio.create_task(_task(retries))
+        running.add(job)
+        job.add_done_callback(running.discard)
+
+    monkeypatch.setattr(dns_tasks.refresh_blocklist_feed, "apply_async", lambda **_kw: _start())
+    _start()
+    while not asked:
+        await asyncio.sleep(0.02)
+    _start()  # the press
+    while running:
+        await asyncio.sleep(0.1)
+    # The first, and the one asked for with its three retries.
+    assert len(asked) == 5
 
 
 async def test_a_press_as_the_refresh_ends_runs_itself(
