@@ -3554,7 +3554,11 @@ function ServerRow({
         <StatusIcon className="h-3 w-3 text-muted-foreground/50" />
       </div>
       <span className="w-20 flex-shrink-0 text-right text-muted-foreground">
-        {!isEnabled ? "disabled" : lastSeen ? humanTime(lastSeen) : "never"}
+        {!isEnabled
+          ? "disabled"
+          : lastSeen
+            ? `checked ${humanTime(lastSeen)}`
+            : "never"}
       </span>
     </div>
   );
