@@ -368,7 +368,9 @@ async def reconcile_external_records(
             held.state,
         )
     else:
-        await _full_reconcile(db, zone, desired, external_by_key, result, mirror_view_id)
+        await _full_reconcile(
+            db, zone, desired, external_by_key, result, mirror_view_id, held.state
+        )
         await _save_snapshot(db, server, zone, set(desired), held.state)
 
     # A disabled server is sent nothing; it gets the delete on a later report.
@@ -453,7 +455,10 @@ async def _sort_out_deleted(
     if baseline is not None:
         effects = await _op_effects(db, zone, server, since)
 
-    out = _Held(state={k: v for k, v in old.items() if k not in ("driver", "view")})
+    # The deletes an Enabled on retired without sending them.
+    unsent = [datetime.fromisoformat(t) for t in old.get("retired") or []]
+
+    out = _Held(state={k: v for k, v in old.items() if k not in ("driver", "view", "retired")})
     out.state.update(driver=server.driver, view=view)
     keep: dict[_Identity, str] = {}
     now = datetime.now(UTC)
@@ -483,7 +488,9 @@ async def _sort_out_deleted(
                 keep[ident] = kind
             continue
         if op is not None and not op.present and op.state == "applied":
-            if op.applied_at is not None and op.applied_at < now - OP_ATTRIBUTION_SLACK:
+            if op.applied_at is not None and unsent and unsent[0] <= op.applied_at <= unsent[1]:
+                op = None  # never reached the server: send a delete now
+            elif op.applied_at is not None and op.applied_at < now - OP_ATTRIBUTION_SLACK:
                 continue  # our delete landed and it is back: written again
         keep[ident] = kind
         out.leftovers.append(rec)
@@ -582,6 +589,23 @@ async def _delete_leftovers(
     )
 
 
+async def note_ops_retired(
+    db: AsyncSession, server_id: Any, started: datetime, ended: datetime
+) -> None:
+    """The server's queued ops were stamped applied between these times without
+    being sent: its next report must not take such a delete for one that landed
+    and was written over since (#7517)."""
+    await db.execute(
+        text(
+            "UPDATE dns_ingest_snapshot SET managed_held = managed_held || "
+            "jsonb_build_object('retired', jsonb_build_array("
+            "CAST(:started AS text), CAST(:ended AS text))) "
+            "WHERE server_id = :sid AND managed_held IS NOT NULL"
+        ),
+        {"sid": server_id, "started": started.isoformat(), "ended": ended.isoformat()},
+    )
+
+
 async def forget_reporting_engine(db: AsyncSession, server_id: Any) -> None:
     """The server's DNS engine changed: ops applied from here on say nothing
     about what the previous engine's store holds (#7517)."""
@@ -601,12 +625,13 @@ async def _full_reconcile(
     external_by_key: dict[tuple[str, str, str], DNSRecord],
     result: IngestResult,
     view_id: Any = None,
+    managed_held: dict[str, Any] | None = None,
 ) -> None:
     """The report is the whole truth: one agent server in the group (#641)."""
     for k, rec in desired.items():
         if k in external_by_key:
             continue  # already mirrored
-        _add_mirror(db, zone, rec, result, view_id)
+        _add_mirror(db, zone, rec, result, view_id, managed_held)
 
     # Remove mirrors that vanished upstream (present in DB, absent from the
     # agent's current external set). Hard-delete — a stale mirror would
@@ -687,7 +712,7 @@ async def _transition_reconcile(
             carried.discard(k)  # look again next report
             result.deferred += 1
             continue
-        added_rows.append(_add_mirror(db, zone, desired[k], result, view_id))
+        added_rows.append(_add_mirror(db, zone, desired[k], result, view_id, managed_held))
 
     # Vanished from this server since its last report.
     for k in previous - current:
@@ -759,6 +784,7 @@ def _add_mirror(
     rec: IncomingRecord,
     result: IngestResult,
     view_id: Any = None,
+    managed_held: dict[str, Any] | None = None,
 ) -> DNSRecord:
     rtype = rec.record_type.upper()
     zone_name_no_dot = zone.name.rstrip(".")
@@ -780,6 +806,10 @@ def _add_mirror(
         import_source=EXTERNAL_IMPORT_SOURCE,
     )
     db.add(row)
+    if managed_held is not None:
+        # Held from this report on: deleted here before the next one, it is a
+        # leftover then and not a new write (#7517).
+        managed_held[managed_held["driver"]].append([*_identity(rec, zone), "x"])
     result.added += 1
     result.added_records.append(_describe(fqdn, rec.name, rtype, rec.value, rec.ttl))
     return row
@@ -947,6 +977,7 @@ __all__ = [
     "OP_ATTRIBUTION_SLACK",
     "ServerOps",
     "forget_reporting_engine",
+    "note_ops_retired",
     "learned_record_op",
     "server_ops_touching",
     "IncomingRecord",

@@ -229,6 +229,51 @@ async def test_learned_record_deleted_by_a_person(
     assert (r["added"], r["corrections"]) == (0, 1)
 
 
+async def test_learned_record_deleted_after_its_first_report(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """One report brought the client's record in; no second one before the delete."""
+    for driver, names in (("bind9", 1), ("powerdns", 1), ("bind9", 2)):
+        zone, servers = await _group(db_session, *[driver] * names)
+        ns1 = servers[0]
+        assert (await _post(client, ns1, [WWW]))["added"] == 1
+        await _set_enabled(db_session, ns1, False)
+        row = (
+            await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
+        ).scalar_one()
+        await _delete(client, db_session, zone, {"id": row.id})
+        await _set_enabled(db_session, ns1, True)
+        r = await _post(client, ns1, [WWW])
+        assert (r["added"], r["corrections"]) == (0, 1), (driver, names)
+        assert await _live(db_session, zone) == []
+
+
+async def test_a_delete_that_waited_over_off_and_on_is_sent_again(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Enabled on stamps the waiting delete applied without sending it."""
+    zone, (ns1,) = await _group(db_session, "powerdns")
+    rec = await _create(client, db_session, zone)
+    await _apply_all(db_session, zone)
+    await _post(client, ns1, [WWW])
+    await _delete(client, db_session, zone, rec)  # its daemon is down: still queued
+    for on in (False, True):
+        r = await client.put(
+            f"/api/v1/dns/groups/{zone.group_id}/servers/{ns1.id}",
+            json={"is_enabled": on},
+            headers=await _token(db_session),
+        )
+        assert r.status_code == 200, r.text
+
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 1)
+    await _apply_all(db_session, zone)
+    await _age_ops(db_session, zone)
+    # That one did reach the server, so the value is a client's again.
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (1, 0)
+
+
 async def test_a_clients_other_value_at_a_managed_name_is_never_deleted(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

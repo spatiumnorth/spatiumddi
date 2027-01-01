@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers.dns import is_agentless
 from app.models.dns import DNSIngestSnapshot, DNSServer, DNSZone
 from app.services.dns.agent_config import retire_queued_ops
+from app.services.dns.ingest import note_ops_retired
 from app.services.lock_order import lock_zone_rows
 
 # Drivers whose agent runs the ingest read-back (``agent/dns`` supervisor:
@@ -128,7 +129,10 @@ async def resync_after_reenable(db: AsyncSession, server: DNSServer) -> int:
                 .execution_options(synchronize_session=False)
             )
         return 0
+    started = datetime.now(UTC)
     retired = await retire_queued_ops(db, server)
+    if retired:
+        await note_ops_retired(db, server.id, started, datetime.now(UTC))
     has_dynamic = (
         server.driver in INGEST_DRIVERS
         and (await db.execute(_dynamic_zones_query(server.group_id).limit(1))).first() is not None
