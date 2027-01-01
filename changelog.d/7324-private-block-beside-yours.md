@@ -10,4 +10,6 @@
   too. Now a private block comes only when no block has the network, and your
   blocks inside its range move under it, those in the Trash too, as with New
   Block. The next sync puts a space right that is in this state already.
-  Deleting a private block takes the blocks in it to the Trash as well.
+  Deleting a private block takes the blocks in it to the Trash as well. A person
+  who may read only some blocks still sees each of them in the console, at the top
+  of the tree when the block around it is not one of them.
