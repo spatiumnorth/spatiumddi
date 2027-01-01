@@ -38,6 +38,7 @@ from app.services.dhcp.static_ipam import remove_ipam_for_static
 from app.services.e911.delete_guard import subnet_e911_bound_clause
 from app.services.ipam.orphan_aliases import is_withdrawn_alias, withdrawn_alias_owners
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.trash_claim import batch_key, lock_purge_run, try_claim_batch
 
 logger = structlog.get_logger(__name__)
 
@@ -387,6 +388,25 @@ async def _purge_dns_zones(db: Any, cutoff: datetime) -> tuple[int, int]:
             # an error. Rolled back to the savepoint, only this zone is undone;
             # the address locks above were taken outside it and stay held.
             async with db.begin_nested():
+                # #7488 — the list above was read once. Claim this zone's batch
+                # and look again: it may have been restored or purged since, or
+                # be at it now (left for the next sweep; waiting here, with rows
+                # locked, could deadlock).
+                if not await try_claim_batch(db, batch_key(zone)):
+                    logger.info("trash_purge.zone_busy", zone=zone_name, zone_id=str(zone_id))
+                    skipped += 1
+                    continue
+                current = await db.execute(
+                    select(DNSZone)
+                    .where(
+                        DNSZone.id == zone_id,
+                        DNSZone.deleted_at.is_not(None),
+                        DNSZone.deleted_at < cutoff,
+                    )
+                    .execution_options(include_deleted=True, populate_existing=True)
+                )
+                if current.scalar_one_or_none() is None:
+                    continue
                 # #3190 — a shared auto reverse zone holding the PTRs of a trashed
                 # subnet that has NOT expired is handed to that subnet's batch, not
                 # purged out from under it.
@@ -619,8 +639,12 @@ async def _delete_expired(db: Any, model: type, cutoff: datetime) -> tuple[int, 
             async with db.begin_nested():
                 res = await db.execute(
                     delete(model)
-                    .where(model.id == row_id)  # type: ignore[attr-defined]
-                    .execution_options(include_deleted=True)
+                    # Still expired (#7488): restored since the list was read, it stays.
+                    .where(
+                        model.id == row_id, *where
+                    ).execution_options(  # type: ignore[attr-defined]
+                        include_deleted=True
+                    )
                 )
             removed += int(res.rowcount or 0)
         except IntegrityError:
@@ -650,6 +674,9 @@ async def _sweep() -> dict[str, Any]:
             logger.info("trash_purge.disabled", purge_days=purge_days)
             return {"removed": 0, "purge_days": purge_days, "skipped": True}
 
+        # #7488 — before anything is read as expired: a Restore of such a row
+        # finishes first, or waits for this run.
+        await lock_purge_run(db)
         cutoff = datetime.now(UTC) - timedelta(days=purge_days)
         per_type: dict[str, int] = {}
         total_removed = 0

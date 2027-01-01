@@ -40,6 +40,16 @@ is operator-configurable via
 `PlatformSettings.soft_delete_purge_days` (Settings → Data Retention,
 see [§2.7](#27-audit-log-and-data-retention)).
 
+Restore, Delete-permanently and the nightly purge exclude each other
+([#7488](https://github.com/spatiumnorth/spatiumddi/issues/7488)). A Restore
+that is accepted stays. One that meets a permanent delete waits up to 20
+seconds: 404 once the row is gone, or 423 (try again) while the delete or the
+purge is still running, for instance behind a slow DNS provider. A row the
+purge has not reached yet can still be restored if it is a DNS zone; other
+expired rows wait for the run to end. A Restore of a deletion batch that
+meets the permanent delete of one of its rows is refused (409); restoring again
+brings back the rest.
+
 ### Platform Insights (`/admin/platform-insights`) — landed in `2026.04.26-1`
 
 Read-only diagnostic surface so operators can see what their

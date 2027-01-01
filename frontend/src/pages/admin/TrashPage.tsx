@@ -153,6 +153,9 @@ function ConfirmRestoreModal({
     } else {
       setError("Restore failed");
     }
+    // A refusal can mean the row is gone (404) or part of its batch is (409):
+    // show the Trash as it is now (#7488).
+    invalidate();
   };
 
   const mut = useMutation({
@@ -167,6 +170,13 @@ function ConfirmRestoreModal({
         (res.warnings ?? []).length === 0 &&
         notesRef.current.length === 0
       ) {
+        // A 200 that brought nothing back is not a restore (#7488).
+        if (res.restored === 0) {
+          setError(
+            "Nothing was restored: the row is no longer in the Trash. It may have been restored or permanently deleted meanwhile.",
+          );
+          return;
+        }
         onClose();
         return;
       }
