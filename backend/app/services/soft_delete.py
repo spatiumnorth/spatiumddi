@@ -1491,6 +1491,21 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                         "pool's class restriction, or re-enable the class's profile, first."
                     )
 
+        # #6542 — a delegation pool, or an address pool under one, made while
+        # this pool sat in the trash: Kea refuses the whole configuration.
+        from app.api.v1.dhcp.pools import _check_pool_overlap, pd_overlap  # noqa: PLC0415
+
+        if obj.pool_type == "pd":
+            clash = await pd_overlap(db, obj.scope_id, obj.pd_prefix, exclude_id=obj.id)
+        elif obj.pool_type == "dynamic" and ":" in str(obj.start_ip):
+            clash = await _check_pool_overlap(
+                db, obj.scope_id, str(obj.start_ip), str(obj.end_ip), exclude_id=obj.id
+            )
+        else:
+            clash = None
+        if clash:
+            return clash
+
     elif isinstance(obj, DHCPStaticAssignment):
         # A reservation's MAC is unique across the whole group, not just the
         # scope (see ``_conflict_check`` on the create path). While the scope

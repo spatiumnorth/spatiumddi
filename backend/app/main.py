@@ -310,7 +310,8 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "the DHCP activity log, the Windows DHCP audit log and the Windows "
         "event log. Changes to infrastructure stay superadmin-only: DHCP "
         "servers and server groups, failover relationships, server sync / "
-        "pause / approval, lease deletion and the importers.",
+        "pause / approval, lease deletion and the importers. Read IPAM "
+        "subnets, which scopes are made on.",
         [
             {"action": "admin", "resource_type": "dhcp_server"},
             {"action": "admin", "resource_type": "dhcp_scope"},
@@ -319,6 +320,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "admin", "resource_type": "dhcp_client_class"},
             {"action": "admin", "resource_type": "dhcp_option_template"},
             {"action": "admin", "resource_type": "dhcp_mac_block"},
+            # #6795 — the console names each scope by its subnet's network, and
+            # offers the subnets to serve. Read only.
+            {"action": "read", "resource_type": "subnet"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),

@@ -434,6 +434,10 @@ DHCPPool
 
 **Range validation (#2500).** `start_ip` / `end_ip` must be valid IPs of the subnet's address family, `start_ip <= end_ip`, and both must lie inside the scope's subnet, for every range type (`dynamic`, `reserved`, `excluded`); otherwise the API answers 422 naming the subnet. Kea rejects a pool outside its subnet's prefix and the whole group stops converging. On update the merged range (stored row under the patch) is checked, but only when `start_ip` / `end_ip` is edited, so pools stored by the importers or the Windows topology pull (which write rows directly, not through this endpoint) stay editable for other fields.
 
+**Prefix delegation pools (#6542).** Kea refuses the whole configuration for two delegation pools that share any part of a prefix, for a delegation pool over a dynamic address range, and for an excluded prefix that is not inside the first delegated prefix and longer than it. The API refuses each at save (409 for an overlap, 422 for the excluded prefix). The excluded prefix is the part of the first delegated prefix kept for the link to the customer (RFC 6603); it does not keep a range back from the pool. A stored pool that breaks one of these is left out of what Kea gets, with a `dhcp_bundle_value_left_out` warning, and the rest of the scope works.
+
+**The first pool of a new scope (#6758).** `POST …/dhcp-scopes` takes an optional `initial_pool` (`name`, `start_ip`, `end_ip`). The scope and the pool are stored in one transaction: a refused range stores neither. It needs `write` on `dhcp_pool` as well, and the answer lists the IPAM addresses already inside the range as `initial_pool_existing_ips`.
+
 ### Pool occupancy over REST (issue #913)
 
 ```
@@ -1141,6 +1145,8 @@ Classes are referenced by pool `class_restriction` field. The DHCP driver transl
 
 The reference is by name, and Kea accepts a name it does not define (the pool then matches nobody), so the API guards it (#2285): renaming or deleting a class, or deleting a device policy, is refused with a 409 while a pool in the group (or another class's `member()` test) still names it; a pool naming a class that does not exist is a 422. A dangling restriction that still reaches a bundle is rendered as stored (fail closed, never opened to every client) and logged as `dhcp_pool_restricted_to_undefined_class` when the set of dangling references changes.
 
+**Class tests Kea can load (#6543, #6544).** Kea reads classes in order and refuses the whole configuration for a `member()` naming a class it has not read yet. Classes are therefore sent after the classes they name, otherwise in the order they were made. A save is refused for a class with no name, a test with unbalanced parentheses or a double quote, and a `member()` naming its own class, a class that does not exist (built-in names such as `KNOWN`, `ALL`, `VENDOR_CLASS_*` and `HA_*` are fine) or one that leads back to it. A stored class that breaks one of these is left out, with the same warning as above. Names and option values outside Latin-1 are written to Kea as UTF-8; an agent older than the control plane still escapes them, which Kea refuses.
+
 ### Address family (#1229, #1295)
 
 Kea runs one daemon per family, and a class goes only into the daemons its
@@ -1330,6 +1336,8 @@ override).
 > `is not None` rather than truthiness — a truthy check silently converts an
 > explicit disable into an inherit (and `"0"` is falsy in JS too, which is why the
 > scope modal compares the input string against `""`).
+
+Kea takes a `cache-threshold` below 1 only, so `1` is refused at save. A stored `1` is not sent: a scope then inherits its group, and a group has caching off.
 
 ---
 
@@ -3242,6 +3250,8 @@ server in the group.
 **Per-scope binding.** `DHCPScope.pxe_profile_id` is a SET-NULL FK
 to `pxe_profile`. The scope create / edit modal surfaces a "PXE
 profile" picker; null = no PXE on this scope.
+
+**What Kea accepts (#6543, #6554, #6547).** `next_server` must be an IPv4 address; a stored host name is not sent, and the console says so. A boot file name is at most 127 bytes; a stored one of more than 128 bytes is not sent. Kea also sends a scope's own Bootfile Name (option 67) to clients that ask for it, which UEFI firmware does, so that name wins over the profile's there. The scope dialog warns when both are set.
 
 **Kea render.** When a scope has a PXE profile attached, each rule
 (arch-match) selects its clients by vendor class (option 60) and

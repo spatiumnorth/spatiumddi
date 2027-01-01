@@ -44,7 +44,8 @@ def send_command(
     payload: dict[str, Any] = {"command": command}
     if arguments is not None:
         payload["arguments"] = arguments
-    data = json.dumps(payload).encode("utf-8")
+    # ``ensure_ascii=False``: Kea reads no ``\uXXXX`` above 00ff (#6543).
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)

@@ -81,7 +81,9 @@ RENDERED_BY_API = "api"
 # 6: #6867 sends each scope's ``kea_subnet_id``. A body without it, served
 # after a resize, would have the agent make a new id from the new CIDR.
 # 7: #6420 adds each scope's phone profiles without a match.
-RENDERER_REVISION = 7
+# 8: #6542 / #6543 / #6544 / #6554 leave out values Kea refuses the whole
+# configuration for, and send client classes in the order their tests need.
+RENDERER_REVISION = 8
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:

@@ -723,7 +723,9 @@ def _render_pxe_classes(p: PXEClassDef) -> list[dict[str, Any]]:
     selector: dict[str, Any] = {"name": p.name, "test": p.match_expression or "member('ALL')"}
     boot: dict[str, Any] = {
         "name": pxe_boot_class_name(p.name),
-        "next-server": p.next_server,
+        # Empty when the stored value is no IPv4 address (#6554): the agent
+        # sends none, so the Config tab shows none.
+        **({"next-server": p.next_server} if p.next_server else {}),
         "boot-file-name": p.boot_file_name,
         "only-in-additional-list": True,
     }
@@ -881,7 +883,8 @@ class KeaDriver(DHCPDriver):
         for family in ("Dhcp4", "Dhcp6"):
             if family in out and not out[family].get("client-classes", True):
                 del out[family]["client-classes"]
-        return json.dumps(out, indent=2, sort_keys=True)
+        # #6543 — as the agent writes it: Kea reads no ``\uXXXX`` above 00ff.
+        return json.dumps(out, indent=2, sort_keys=True, ensure_ascii=False)
 
     async def apply_config(self, server: Any, bundle: ConfigBundle) -> None:
         logger.info(
