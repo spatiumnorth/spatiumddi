@@ -1728,6 +1728,10 @@ A poll stores each table (interfaces, ARP, FDB, LLDP neighbours) on its own. Whe
 
 ### VRF-Aware ARP Polling
 
+Built today: one SNMPv3 **Context name** per device, sent with Test Connection
+and every poll (#7580); over SNMPv2c the community is sent as typed. The loop
+over VRFs described below is not built.
+
 When a router has multiple VRFs, the standard ARP table (`ipNetToMediaTable`, OID `1.3.6.1.2.1.4.22`) only returns the global routing table. To get ARP entries from named VRFs, the poller must query per-VRF using SNMP **community string indexing** (SNMPv2c) or **context names** (SNMPv3):
 
 | SNMP Version | VRF Method |
