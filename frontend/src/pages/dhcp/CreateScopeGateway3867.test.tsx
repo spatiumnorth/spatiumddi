@@ -101,9 +101,9 @@ describe("New DHCP Scope pool suggestion (#3867)", () => {
 
   it("shows the API's notice about addresses in the pool instead of closing", async () => {
     getSubnet.mockResolvedValue(subnet("10.0.20.1"));
-    createScope.mockResolvedValue({ id: "s1" });
-    createPool.mockResolvedValue({
-      existing_ips_in_range: [
+    createScope.mockResolvedValue({
+      id: "s1",
+      initial_pool_existing_ips: [
         { address: "10.0.20.50", status: "reserved", hostname: "printer" },
       ],
     });

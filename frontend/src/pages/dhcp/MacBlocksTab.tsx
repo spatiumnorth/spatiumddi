@@ -1,4 +1,8 @@
 import { useMemo, useState } from "react";
+import {
+  assertBoxesComplete,
+  incompleteBoxMessage,
+} from "@/lib/incompleteBoxes";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -26,6 +30,7 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 import { UngroupedServerNote } from "./UngroupedServerNote";
 import { ServerDenyEntries } from "./ServerDenyEntries";
+import { MacBlockNotEnforced } from "./MacBlockNotEnforced";
 
 const REASON_LABELS: Record<DHCPMACBlockReason, string> = {
   rogue: "Rogue device",
@@ -77,7 +82,13 @@ function ExpiresCell({ block }: { block: DHCPMACBlock }) {
   );
 }
 
-function StatusPill({ block }: { block: DHCPMACBlock }) {
+function StatusPill({
+  block,
+  enforced,
+}: {
+  block: DHCPMACBlock;
+  enforced: boolean;
+}) {
   const expired =
     block.expires_at !== null && new Date(block.expires_at) <= new Date();
   if (!block.enabled) {
@@ -91,6 +102,13 @@ function StatusPill({ block }: { block: DHCPMACBlock }) {
     return (
       <span className="inline-flex rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
         expired
+      </span>
+    );
+  }
+  if (!enforced) {
+    return (
+      <span className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+        not enforced
       </span>
     );
   }
@@ -130,6 +148,16 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
     enabled: !!groupId,
   });
 
+  // #7468 — a group can hold servers that never get the blocks.
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dhcp-servers", groupId],
+    queryFn: () => dhcpApi.listServers(groupId),
+    enabled: !!groupId,
+  });
+  const notEnforcing = servers.filter((s) => s.enforces_mac_blocks === false);
+  const enforcedSomewhere =
+    notEnforcing.length === 0 || notEnforcing.length < servers.length;
+
   const [showCreate, setShowCreate] = useState(false);
   const [edit, setEdit] = useState<DHCPMACBlock | null>(null);
   const [del, setDel] = useState<DHCPMACBlock | null>(null);
@@ -165,6 +193,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
 
   return (
     <div className="space-y-3">
+      <MacBlockNotEnforced names={notEnforcing.map((s) => s.name)} />
       <div className="flex items-center gap-2">
         <input
           placeholder="Filter by MAC, vendor, IP, hostname…"
@@ -244,7 +273,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
                 {filtered.map((b) => (
                   <tr key={b.id} className="border-b last:border-0">
                     <td className="whitespace-nowrap px-3 py-2">
-                      <StatusPill block={b} />
+                      <StatusPill block={b} enforced={enforcedSomewhere} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono">
                       {b.mac_address}
@@ -405,6 +434,7 @@ function MacBlockModalForm({ groupId, block, onClose }: MacBlockModalProps) {
 
   const mut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const data: DHCPMACBlockWrite = {
         reason,
         description,
@@ -437,7 +467,8 @@ function MacBlockModalForm({ groupId, block, onClose }: MacBlockModalProps) {
       qc.invalidateQueries({ queryKey: ["dhcp-mac-blocks", groupId] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Failed to save MAC block")),
+    onError: (e) =>
+      setError(incompleteBoxMessage() ?? errMsg(e, "Failed to save MAC block")),
   });
 
   return (

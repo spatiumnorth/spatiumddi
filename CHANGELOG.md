@@ -23,6 +23,241 @@ the formatter handles the rest.
 
 ---
 
+## 1.1.2 — 2027-01-01
+
+SpatiumDDI 1.1.2, a small release between two larger ones. It fixes
+the faults with Windows DNS and DHCP servers that 1.1.1 warned about,
+and what those faults touched in Kea and DNS, plus how a backup is
+restored and checked. It is 1.1.1 with those fixes and nothing else.
+It adds one small database migration.
+
+### Highlights
+
+- **Windows DNS no longer loses records.** A zone's own name servers
+  stay when you add one (#6156), a refused write puts the old records
+  back (#6163), and a zone that holds records SpatiumDDI cannot read
+  is not moved away from them (#6171).
+- **Long TXT records and accented letters arrive whole from Windows.**
+  SPF and DKIM values were stored cut off and `Zürich café` garbled,
+  and a later edit wrote that copy to Windows. Values stored damaged
+  are repaired by a sync, and never written over the right ones
+  (#6166, #6168).
+- **Windows DHCP scopes and reservations are saved as you entered
+  them.** A save no longer sets the lease time to 0 or resets DNS
+  settings, and one that fails is undone on every server of the group
+  (#6178, #6182).
+- **Addresses in use on Windows are no longer shown as free.** Leases
+  of clients that identify themselves with a DUID, as many Linux hosts
+  do, are now read (#6194).
+- **Moving from Windows DHCP to Kea is safe again.** Imported scopes
+  arrive disabled, excluded addresses are not leased, and a
+  reservation with both a MAC address and a client ID no longer stops
+  every later change (#6197, #6198, #6199).
+- **A restore drill replays the backup under a temporary database
+  account of its own**, and a restore that fails is recorded in the
+  audit log (#6614).
+
+### Upgrading
+
+- **Windows servers: sync before you edit anything.** After the
+  upgrade, run **Sync with Servers** on the Windows DNS groups and a
+  sync on the Windows DHCP servers. This repairs what an earlier
+  version stored damaged. Until then an edit that could harm the right
+  value is refused, and asks for the sync. The refusal is shown on the
+  record's change, not in the form.
+- **Upgrade every DHCP and DNS agent too**, and both servers of a Kea
+  pair. Until then the one not yet upgraded goes on offering the
+  addresses the fixes concern (#6198, #6410).
+- **Windows DHCP, MAC blocks: check the Deny list first.** Blocking a
+  MAC now turns on the server's Deny list, which also enforces the
+  entries already on it. An old entry for a block you had deleted
+  stays. Find these with `Get-DhcpServerv4Filter -List Deny` and
+  remove them (#6180).
+- **Scripts that import from Windows DHCP into a Kea group** and
+  expect live scopes must now send `enable_scopes: true` (#6197).
+- **An external PostgreSQL:** restore drills need `ALTER ROLE <user>
+  CREATEDB CREATEROLE;`, or a superuser. The appliance, Docker Compose
+  and the Helm chart's own database need nothing (#6614).
+- **DNS access lists:** an address with a zone index (`fe80::1%eth0`)
+  can no longer be entered in one. In a list stored earlier only the
+  `%eth0` part is dropped, and the list matches the same clients as
+  before. An access list or a view that holds such an entry can only
+  be saved again after you take the `%eth0` out of it (#6611).
+- Take a Full backup first, and copy it off the server, as for every
+  release.
+
+### Known issues
+
+- **After a restore the DNS servers can go on answering with the
+  records from before it**, while the console shows them as synced.
+  After a restore, restart the DNS agents (this helped for BIND9 and
+  Technitium), or change any setting of the zone, and do not press
+  **Sync with server**: it would take the old records back into the
+  restored database. A secondary outside SpatiumDDI that copies from a
+  PowerDNS server also needs a transfer by hand. Windows DNS and
+  hosted DNS providers have no agent to restart: compare their records
+  with the restored ones and correct them by editing (#7319).
+- **A record name that 1.1.1 wrote garbled to Windows** (such as
+  `b?cher` for `bücher`) is not removed there when you delete it in
+  SpatiumDDI. Delete it in DNS Manager, then sync.
+- A CNAME that points to an address whose name the first Windows DHCP
+  sync corrects keeps the old name: check it after that sync (#6196).
+- **Windows DHCP: give a new scope a pool at once, and do not delete
+  its only pool.** Without one, Windows is told to hand out the whole
+  subnet, the router's address included (#7385). As in 1.1.1.
+- **Windows DHCP: when a server lost a scope, do not save the scope to
+  bring it back.** It would return without its exclusions and
+  reservations. Delete the scope in SpatiumDDI and restore it from the
+  Trash instead, then check it on the Windows server: a restore that
+  Windows refuses is not reported. In the same way, a server that gets
+  a scope for the first time by a save, as after an import from
+  another Windows server, gets it without them (#7386, #6960). As in
+  1.1.1.
+- **Windows cutover: before the last step of a runbook, check what
+  else the Windows server still serves.** The runbook always ends by
+  stopping both the DNS and the DHCP service, also when the plan moves
+  only one of them. Stop only the one you moved, and only when nothing
+  in use is left on it (#7393). As in 1.1.1.
+- **Windows cutover: never choose the group that the Windows DHCP
+  server itself is in as the target of a plan.** The plan would then
+  have you switch off the scope that is in use (#7431). As in 1.1.1.
+- **Windows cutover: the PowerShell script that lowers a zone's TTLs
+  on the Windows server does not work.** Windows refuses each of its
+  changes, so nothing is lowered. Lower the TTLs in DNS Manager
+  instead, and note the old values first (#7400). As in 1.1.1.
+- **Windows cutover: after a Roll back of a DHCP scope, check the
+  devices that got their address since the switch.** Windows has those
+  addresses as free and may give one out a second time. Renew the
+  address on such a device, or reserve it on the Windows server
+  (#7394). As in 1.1.1.
+- **Windows DNS: the DNS group's Sync with Servers repairs damaged
+  records but shows only zeros.** To see which records are corrected,
+  use **Sync with server** in each zone instead (#7436).
+- **Windows DNS to BIND9: rename hosts with an underscore, such as
+  `print_server`, before you move a zone.** BIND9 does not serve a
+  zone that holds one (#7387).
+- **Windows DNS: do not permanently delete a forward zone while
+  another Windows server of the group serves a primary zone of the
+  same name.** That zone would be deleted too (#7388). As in 1.1.1.
+- **Deleting any subnet, block or IP space removes the DNS names of
+  all DHCP clients, on every kind of DNS server (#7425).** Only
+  installs that publish the names of DHCP clients (DDNS) are affected.
+  A name comes back when its device renews its lease. To bring them
+  back at once, use **Sync → DNS** on each subnet that has leases,
+  leave the entries under **Missing in DNS** ticked and press
+  **Apply**. A scope with **Track dynamic-lease DNS drift** off is not
+  listed there: its names come back with the renewal. Every release
+  since 1.0.0 has this.
+- **Windows DNS on a domain controller: tick the box in the Dynamic
+  Updates dialog before you save anything there.** The dialog shows
+  updates as off for a zone where the domain's computers register
+  their names. Saving it unticked can switch those updates off
+  (#7389). As in 1.1.1.
+- **Windows DNS: a TXT record of several strings cannot be cut to
+  exactly its first one.** Delete the record and add it again with the
+  new text (#7417).
+- **Windows DHCP: a scope name that 1.1.1 stored as question marks is
+  written to Windows by the next save.** This concerns letters the
+  server's console does not have, such as Cyrillic names on an English
+  server. Correct the name in SpatiumDDI before you save such a scope
+  (#7413). As in 1.1.1.
+- **An empty zone that 1.1.1 made on a domain controller for a
+  forward, stub or secondary zone stays there**, and Sync with Servers
+  does not mention it. Delete it in DNS Manager: it answers "no such
+  name" for names that should be forwarded (#6170).
+- The known issues of 1.1.1 that do not concern Windows still apply.
+
+### Fixed
+
+- **A restore drill replays the archive under a temporary database account of its own**, which owns the throwaway database and nothing else, and plain-format dumps are replayed (in a drill and in a restore) with `psql`'s backslash commands turned off. Docker Compose, the appliance and the Helm chart's databases need nothing; on an **external PostgreSQL**, drills need the application's role to be a superuser, or to have `CREATEDB` and `CREATEROLE` on PostgreSQL 16 or later (`ALTER ROLE <user> CREATEDB CREATEROLE;`). Without that they stop, say why, and the destination reads as unverified.
+- **A restore that fails or is refused is now recorded in the audit log** (`backup_restore_failed`), with who asked, where the archive came from, its name, size and SHA-256, and the reason. A restore also no longer commits a plain dump that breaks off inside a comment or a string, and says so when a dump's script ends the restore's transaction itself.
+- A plain dump with Windows line endings no longer hangs a restore.
+
+- **An address with a zone index (`%...`) is checked before it reaches the
+  DNS server's configuration (#6611).** Only a link-local server address
+  (primaries, forwarders, also-notify) may carry one, and it must be an
+  interface name, such as `fe80::1%eth0`. In DNS access lists, records,
+  pool members and block list targets an address with a zone index is now
+  refused. In an access list stored earlier the address stays and only the
+  zone index is dropped, which matches the same clients: BIND9 never
+  looked at it. Other entries that hold a `%` are left out and logged, and
+  an access list that would admit more without one denies instead.
+
+- **A load-balancing Kea pair no longer offers the single addresses between excluded ranges from both servers.** Where exclusions left single addresses, for example every second address of a range, each of them stayed with both servers, so two new devices that asked at the same moment could be offered the same one. The two servers now take those addresses in turn, and their totals over all the parts of a pool differ by at most one. A scope that serves one address in all still offers it from both. A device that holds a lease on such an address keeps it when it renews or reboots; if it asks as if it had no address, and the address now belongs to the other server, it is given a new one, or none while that server has no free address. Upgrade both servers: until then the one not yet upgraded still offers every single address ([#6410](https://github.com/spatiumnorth/spatiumddi/issues/6410)).
+
+- **Windows DHCP: two MAC block syncs at once no longer report a false "deny filter change refused"** (#6281). One sync now runs per server; a sync that finds the server busy queues itself again, so the change that started it is still pushed. A manual **Sync** during a running one says so and leaves the Deny list to it. Removing an entry that is already gone, or adding one that is already there with the same description, is no longer counted as a refusal.
+
+- DHCP: with the same network in more than one IP space, a Windows sync (and a DHCP import with no space picked) no longer writes a scope, reservations or leases onto whichever subnet it finds first. It uses the subnet the server group's scope is already on, or the one assigned to the group, and otherwise imports and updates nothing in IPAM for that network and says so ([#6200](https://github.com/spatiumnorth/spatiumddi/issues/6200)).
+
+- **Kea no longer refuses its whole configuration when a reservation has both a MAC address and a client ID** (#6199). Every reservation imported from Windows DHCP carried both, so the agent stayed on the old configuration and no later DHCP change was applied. Kea now gets one identifier per reservation (the MAC), existing rows are fixed without editing them, and the import no longer stores a Windows client ID that only repeats the MAC.
+
+- **Kea no longer leases addresses that a Windows scope excluded** (#6198). An imported or synced Windows scope keeps each exclusion as a range inside the dynamic pool, and Kea got the whole pool. Excluded and reserved ranges are now cut out of the pools Kea serves, and pool occupancy and next-free-address allocation count the same way. Pools with nothing inside them are rendered as before. After the upgrade, a client holding a lease on an excluded address keeps it until the lease ends (its renewals get no answer) or it restarts, and then gets a free one. An affected pool reports a smaller size and a higher occupancy, so a pool exhaustion alert can start firing.
+
+- **Scopes imported from a Windows DHCP server now arrive disabled** (#6197). They were enabled at once, so Kea could answer a subnet that Windows was still serving. Enable each scope once Windows has stopped, use the guided cutover, or tick "Enable the imported scopes on commit" (API: `enable_scopes: true`). Scripts that call `POST /dhcp/import/windows/commit` and expect live scopes must now send that field. Imported into the group the Windows server itself is in, each scope keeps the state it has on Windows.
+
+- Windows DHCP: host names, which Windows reports fully qualified, are no longer folded into one label (`host-lab-example-com`) or published with the domain twice. A lease takes its first label and a reservation loses its own network's domain; names already stored that way are corrected, and their DNS records replaced, at the next sync ([#6196](https://github.com/spatiumnorth/spatiumddi/issues/6196)). A CNAME alias you added to such an address keeps pointing at the old name: check it after the first sync.
+
+- Windows DHCP: leases of clients that identify themselves with a DUID or another id that is not a MAC (the `systemd-networkd` default on many Linux hosts) are now imported and shown in IPAM, keyed on that id, instead of being left out in silence while their address read as free. A reservation keyed on such an id is still not imported, but the sync now names it in its warnings ([#6194](https://github.com/spatiumnorth/spatiumddi/issues/6194)).
+
+- **Windows DHCP: a save that fails no longer leaves part of it behind
+  (#6182, #6175, #6177).** A scope, reservation or exclusion change that
+  Windows refuses is undone on every server of the group, and one that
+  cannot be reached is found before anything is written. Creating a
+  failover relationship no longer hangs, and changing one to hot standby
+  works; Windows keeps the roles fixed when the relationship was created. An address import
+  no longer keeps Static DHCP addresses that Windows refused to reserve.
+
+- **Windows DHCP: deleting many reservations at once works (#6182).** With
+  more than about 75 reservations in one Windows scope, the delete was
+  refused and nothing changed. Undoing a failed change also puts
+  reservations with long names and descriptions back.
+
+- **Windows DHCP: saving a scope, editing a reservation and blocking a
+  MAC now do what they say (#6178, #6183, #6180, #6173, #6184).** A
+  scope save no longer sets the lease time to 0 or ignores a new one,
+  or resets the scope's DNS update settings; a scope already at 0 is
+  written again when you save it. A server holding a scope with an
+  unlimited lease can be synced and imported again. A reservation's name and description
+  can be changed, and a DNS server Windows cannot reach no longer makes
+  the save fail. A call that hits a PowerShell confirmation prompt now
+  fails at once instead of hanging. A MAC block now turns on the server's Deny filter
+  list, and unblocking removes the entry. SpatiumDDI removes only the Deny
+  entries it added: entries added by hand are kept and listed under
+  **MAC Blocks**. Entries an earlier release wrote are taken over at the first
+  sync when their text is exactly what that release wrote for a block that
+  still exists at the upgrade (disabled and expired ones are then removed);
+  others, such as one for a block edited after it was pushed, stay and are
+  listed too. **Check before upgrading:** an old entry for a block DELETED
+  before the upgrade stays, and refuses that device a lease once the Deny list
+  is switched on. Find these with `Get-DhcpServerv4Filter -List Deny` or under
+  **MAC Blocks**, and remove them on the Windows server. **Note:** turning the
+  Deny list
+  on also enforces those entries. Test Connection shows the server version.
+
+- **Moving a zone off a Windows DNS server no longer destroys records SpatiumDDI never read** ([#6171](https://github.com/spatiumnorth/spatiumddi/issues/6171)). The move is refused, naming them. A zone read that Windows refuses is now reported as an error instead of an empty zone.
+
+- **A forward, stub or secondary zone is no longer created as an empty primary zone on Windows DNS** ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). It is now refused, including when a zone is moved to a Windows group. One that is missing on the Windows server is reported as a push error by Sync with Servers; an empty zone an earlier version already made there is not. Primary zones can also be created on a DNS server that is not a domain controller (they are file-backed there). If an earlier version created such a zone on a domain controller, delete it in DNS Manager: it answers "no such name" for names that should be forwarded.
+
+- **Windows DNS and DHCP: an unreachable WinRM port is reported in 10 seconds** ([#6169](https://github.com/spatiumnorth/spatiumddi/issues/6169)). Test Connection, record and zone writes and other calls waited about 135 seconds, so the web page showed "did not answer" after 60 seconds and never the connection error.
+
+- **Windows DNS and DHCP: non-ASCII text read over WinRM arrives intact** ([#6168](https://github.com/spatiumnorth/spatiumddi/issues/6168)). PowerShell wrote its output in the server's console code page and SpatiumDDI read it as UTF-8, so a TXT value, zone name, scope name or description such as `Zürich café` came back damaged, and a later sync or save wrote the damaged text to Windows. DNS records an earlier version already stored damaged are repaired from the server by Sync with Servers or the scheduled pull, and are never written over the correct value. A write that cannot tell which server value a damaged one stands for is refused, and asks for a sync. A record still not repaired (it matches several server values, or none) is named in the sync result and not sent: correct or delete it. DHCP scope names, scope descriptions and reservation descriptions stored damaged are never written back; a Windows DHCP sync reads the right text again. A reservation's name on Windows is changed only by an edit of its host name, so a name with accents, which SpatiumDDI stores without them, survives an edit of the tags or description. On a Windows server a change that is refused this way is marked failed and not retried, and a failed change is no longer retried after a newer one for the same name, which could put the old value back.
+
+- **A single CAA, SSHFP, NAPTR or TLSA record can be written to Windows DNS with WinRM credentials** ([#6167](https://github.com/spatiumnorth/spatiumddi/issues/6167)), and these types are now read back by sync, drift and import.
+
+- **TXT records over 254 characters work on Windows DNS** ([#6166](https://github.com/spatiumnorth/spatiumddi/issues/6166)). They are published as several strings, and reading a zone returns every string, not only the first. A value an earlier version stored cut to its first string is repaired from the server by Sync with Servers or the scheduled pull, and an edit of another value at the same name keeps the server's full text.
+
+- **Sync no longer imports Windows secondary, stub and forwarder zones as primary zones, and deleting a zone never removes one of them from Windows** ([#6164](https://github.com/spatiumnorth/spatiumddi/issues/6164)). A zone an earlier version imported this way stays listed as primary: Sync names it and leaves it alone, and deleting it in SpatiumDDI keeps it on the server.
+
+- **A refused Windows DNS write no longer loses the old records** ([#6163](https://github.com/spatiumnorth/spatiumddi/issues/6163)). If Windows refuses any value of a new record set, the previous records are put back and the failure is reported. Writes run one at a time on the server, so two changes to one name at once cannot empty it, and a name with many values, a long zone name or a bulk edit is no longer limited by the Windows command line.
+
+- **A short CNAME, MX, SRV or NS target on Windows DNS now means a name in the zone** ([#6162](https://github.com/spatiumnorth/spatiumddi/issues/6162)). `host1` was published as `host1.` at the root. Run **Sync with Servers** to correct records written by an earlier version.
+
+- **A Windows conditional forwarder is imported with its forwarders** ([#6161](https://github.com/spatiumnorth/spatiumddi/issues/6161)), instead of as a forward zone with none. One whose forwarders cannot be read is left out and named. A zone imported empty by an earlier version needs its forwarders added by hand.
+
+- **Windows DNS import and cutover parity now name the records they cannot read** ([#6160](https://github.com/spatiumnorth/spatiumddi/issues/6160)). Such records were left out silently and parity reported the zone in sync.
+
+- **Adding a name server at the root of a Windows DNS zone no longer removes the ones Windows created** ([#6156](https://github.com/spatiumnorth/spatiumddi/issues/6156)). Apex NS records are added and removed one at a time, and the last one is never removed. If an earlier version replaced them, check the zone's name servers in DNS Manager.
+
 ## 1.1.1 — 2026-12-30
 
 SpatiumDDI 1.1.1, the first patch release on 1.1. Most of it is
@@ -30,9 +265,10 @@ fixes: for appliances and clusters under load and during an upgrade,
 for DHCP on Kea, for DNS and IPAM, and for what the console says
 when something is refused or cannot be read. It is built from
 1.1.1-soak.4, which ran for 48 hours on a three-node appliance;
-since then it adds two fixes for the Operator Copilot (#6985, #6694)
-and one for the plain Kubernetes manifests (#6664). It adds two
-small database migrations. Please read "Known issues" before you
+since then it adds two fixes for the Operator Copilot (#6985, #6694),
+one for the plain Kubernetes manifests (#6664), one for upgrades with
+the Helm chart (#7181) and one for packet forwarding on the
+appliance. It adds two small database migrations. Please read "Known issues" before you
 upgrade a cluster or import data.
 
 ### Highlights
@@ -69,9 +305,21 @@ upgrade a cluster or import data.
 
 - **Take a Full backup before upgrading** and copy the archive off
   the appliance, as for every release.
-- **This release adds two Alembic migrations over 1.1.0.** A
-  rollback to 1.1.0 needs the pre-upgrade snapshot put-back
-  described in "Rolling back" in `docs/deployment/APPLIANCE.md`.
+- **This release adds two Alembic migrations over 1.1.0.** On the
+  appliance, a rollback to 1.1.0 needs the pre-upgrade snapshot
+  put-back described in "Rolling back" in
+  `docs/deployment/APPLIANCE.md`. On Docker Compose, follow "Going
+  back to the release before" in `docs/deployment/DOCKER.md` (#7186).
+- **Docker Compose: write the new version into `.env`** if you
+  upgrade with the command of the console's "Manual upgrade" dialog.
+  The dialog sets it for that one command only. The next plain
+  `docker compose up -d` would put 1.1.0 back over the newer
+  database, and the API, DNS and DHCP would stay down until `.env`
+  names 1.1.1 (#7185).
+- **Helm: check `image.tag`.** If an earlier upgrade set it, as the
+  command of the console's "Manual upgrade" dialog does, Helm reports
+  1.1.1 as deployed while the old release goes on running. Add
+  `--set image.tag=` (empty) to the upgrade command (#7189).
 - **Clusters: check the database first.** Before any upgrade, the
   database row on Cluster → Overview has to read 3 of 3. If it reads
   2 of 3 while every node is Ready, one node may have two copies of
@@ -125,6 +373,18 @@ upgrade a cluster or import data.
 
 Unless it says otherwise, the fix is planned for 1.1.2.
 
+Docker Compose and Helm:
+
+- **After a restore on another host, or when a DHCP machine is
+  replaced, its DHCP server waits for an approval** and hands out no
+  address, although approval is switched off. Open the server under
+  DHCP and press Approve. The appliance is not affected (#7184).
+- **While one server of a DHCP failover pair is off, the next saved DHCP change or a restart stops the other one too,** and nobody gets an address. This happens when the HA Peer URLs hold names, as on Docker Compose and Kubernetes; the addresses an appliance fills in are not affected. Do not change or restart anything in DHCP while a partner is off. If it has happened, set the absent partner's HA Peer URL to an address nobody uses, such as `http://192.0.2.1:8000/`: the other server answers again after about a minute. On Docker Compose, if that server was restarted too, also run `docker compose up -d --force-recreate dhcp-kea` (the service of the server that is left). Put the name back once the partner's container runs, not before. 1.1.0 has the same fault (#7209).
+- **`helm rollback` to 1.1.0 does not work:** it reports success, but
+  the 1.1.0 pods wait for a database they cannot use, and no
+  scheduled task runs. Go forward again with `helm rollback` to the
+  revision of 1.1.1 (#7186).
+
 Addresses and subnets:
 
 - **Making a subnet with a DHCP scope larger (Tools, Resize; Merge
@@ -132,6 +392,19 @@ Addresses and subnets:
   are refused and get another address, or none when the pool is more
   than half full, until the old leases end. Do it out of hours, or
   shorten the lease time a day before (#6867).
+- **While one server of a hot-standby DHCP pair is off, do not add a
+  subnet or make one larger.** A new subnet does not reach the server
+  that still runs when that one is the primary, so nobody in it gets an
+  address. A subnet that is made larger (Tools, Resize) goes missing on
+  that server altogether: its clients are refused until the other
+  server is back. The console shows nothing of either. Bring the other
+  server back first. If that takes long and the HA Peer URLs hold
+  addresses, as on an appliance, set the group to Load Balancing: after
+  about a minute without DHCP the new subnet is served too. Every
+  further DHCP change costs that minute again while the server is off.
+  Go back to Hot Standby once both have run for a minute. With names in
+  the URLs do not do this, see the DHCP failover entry above. 1.1.0 has
+  the same fault (#7221).
 - **Deleting a subnet whose addresses a firewall integration mirrors
   from DHCP leases** (FortiGate, PAN-OS, Meraki, OPNsense) also
   deletes the E911 bindings, OT and BACnet devices and multicast
@@ -198,7 +471,10 @@ DNS and DHCP servers:
   is already live in with Import, never with Add Zone: Add Zone can
   take over the live zone at Azure DNS and Cloudflare. If you then
   delete it, the live zone goes too once the Trash is emptied, which
-  happens by itself after 30 days. SPF, DKIM and DMARC records at
+  happens by itself after 30 days. Turn on every server of both groups
+  before you move a zone between two server groups that use the same
+  account: with one of them off, the move can delete the live zone.
+  SPF, DKIM and DMARC records at
   Route 53, Google and Azure can be refused or published wrong. All of
   this is in 1.1.0 too (#7074 to #7084).
 - **Names from the Kubernetes, NetBird and Tailscale integrations can
@@ -253,21 +529,16 @@ Appliance:
   not finish in that state. Ask us before you upgrade such an
   install (#6269, #6516).
 
-### Added
-
-- **Release notes carry a screenshot for each new UI feature
-  (#5623).** A changelog bullet cites a route from
-  `scripts/screenshots/routes.mjs` with an indented `Screenshot: <id>`
-  line (or `Screenshot: none — <why>`); `make release-screenshots
-  VERSION=X` captures the routes a release names from a seeded demo
-  stack into `docs/assets/screenshots/releases/X/`, the release body
-  shows each as an image, and CI asks for the line on any PR that
-  changes the UI and adds an `### Added` entry. A route can click
-  through tabs and dialogs and shows only the feature, cropped or
-  boxed in red; 1.1.0's set is captured from a seeded demo stack.
-  <!-- screenshot: none — tooling -->
-
 ### Changed
+
+- The Kubernetes guide has an "Upgrading to 1.1.0 on Helm" section:
+  the chart's new api / worker / frontend PodDisruptionBudgets can
+  carry the same names as ones an operator made by hand (delete those,
+  or set `<component>.podDisruptionBudget.enabled: false`), and the
+  first rollout to 1.1.0 still stops each old DNS agent at once, since
+  the `preStop` arrives with the new pod spec (hold the agent
+  StatefulSets with a `partition` and release them one at a time)
+  (#5945).
 
 - **Palo Alto: the API key and password are no longer part of a request address.** The key goes in the `X-PAN-KEY` header only (documented for the XML API from PAN-OS 9.1), and Test Connection sends the user name and password in the request body when it makes a key. An answer of the firewall that is quoted in an error is masked like other integration errors. The API, worker and beat log only warnings and errors of the HTTP client, at every `LOG_LEVEL`, and log views and bundles mask `key=` and `token=` values in request addresses.
 
@@ -800,6 +1071,24 @@ database migrations.
   fixed addresses still count as live when their subnet is in the
   Trash (#5802), and renaming a target to an empty name gives a 500
   error (#5803).
+- **Sync DNS can publish a view's record in every view after
+  Populate IPAM from DNS (#5826).** When Populate links an address
+  to a record that is scoped to one DNS view, in a zone that has no
+  view of its own, the subnet's Sync DNS then lists that record as
+  missing, and applying it adds a copy with no view, which every
+  view serving the zone then answers with. An AAAA record written in
+  a different spelling is listed as missing the same way. Until the
+  fix, do not apply Sync DNS's missing records for addresses Populate
+  linked to view-scoped records. Fix planned for 1.1.1.
+
+- **Three paths can create a subnet inside a range held for a future
+  project (#5831).** New Subnet refuses a CIDR that overlaps an active
+  hold, but the Subnet planner's Apply, Import subnets and a block
+  template's child subnets do not check holds, so they can create a
+  subnet inside a held range without a warning; the hold then fails
+  only when it is converted. Until the fix, check a block's Holds
+  panel before applying a plan, importing subnets or carving a
+  template into it. Fix planned for 1.1.1.
 
 ### Added
 
@@ -983,6 +1272,18 @@ database migrations.
 
 - Capacity forecasting: each subnet's utilization history now projects when it will be full. A "full in N d" caption sits beside the utilization bar in the subnet tables, the Trend tab states the projected date, `GET /api/v1/ipam/subnets/capacity-forecast` returns the forecasts, a new `subnet_capacity_forecast` alert rule fires when a subnet will fill within a set number of days, and the Copilot gets a `find_subnet_forecasts` tool. No forecast is shown for a flat or falling trend, under 14 days of history, or a prefix excluded from utilization. (#43)
   <!-- screenshot: ipam-capacity-forecast -->
+
+- **Release notes carry a screenshot for each new UI feature
+  (#5623).** A changelog bullet cites a route from
+  `scripts/screenshots/routes.mjs` with an indented `Screenshot: <id>`
+  line (or `Screenshot: none — <why>`); `make release-screenshots
+  VERSION=X` captures the routes a release names from a seeded demo
+  stack into `docs/assets/screenshots/releases/X/`, the release body
+  shows each as an image, and CI asks for the line on any PR that
+  changes the UI and adds an `### Added` entry. A route can click
+  through tabs and dialogs and shows only the feature, cropped or
+  boxed in red; 1.1.0's set is captured from a seeded demo stack.
+  Screenshot: none — tooling
 
 ### Changed
 
@@ -1350,6 +1651,8 @@ database migrations.
 
 - The IPAM confirm warning for a private address published into a public-facing DNS server group (#25), on address create, edit and Allocate next IP, now names the zone only to a user who can read that zone and the server group only to a user who can read that group; otherwise it says the address's DNS zone is served by a public-facing server group, and the `zone` / `group` fields are left out of the warning.
 
+- **Docs: six more passages now match what 1.0.3 does.** APPLIANCE.md and the 1.0.3 release notes name the real places (BGP peers are under Network & Host → MetalLB; Features & Integrations is the sidebar page, not a Settings section), API.md and AUTH.md give each way in as it is (appliance: the installer's web UI password, no forced change; Compose and Helm: `admin` / `admin` with a forced change), and TOPOLOGIES.md, DEVELOPMENT.md and GETTING_STARTED.md say to set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` before turning on the DNS and DHCP Compose profiles (#5674).
+
 ### Security
 
 - The looking-glass image's GoBGP is built with Go 1.27.5 and `golang.org/x/net` 0.64.0. Both fix HIGH findings published since the last build (CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049 and CVE-2026-97053). Go links its standard library into `gobgpd`, so only a rebuild with the newer toolchain clears them (#5746).
@@ -1392,7 +1695,7 @@ carries the fixes listed below, and has no database migration.
 
 - Base images refreshed: the frontend runtime moves to nginx 1.31.10-alpine, and the Red Hat UBI 9.9 images (`ubi9/ubi` and `ubi9/ubi-minimal`) move to their latest digests in the backend, frontend, BIND9 and Kea UBI variants. (#5085)
 
-- The Integrations tab of Settings → Features & Integrations, and the Dashboard's Integrations tab, now list integrations alphabetically, as the sidebar already does ([#5076](https://github.com/spatiumnorth/spatiumddi/issues/5076)).
+- The Integrations tab of Features & Integrations (the sidebar page), and the Dashboard's Integrations tab, now list integrations alphabetically, as the sidebar already does ([#5076](https://github.com/spatiumnorth/spatiumddi/issues/5076)).
 
 - The TLS certificate store is now a top-level **Certificates** page in the left menu (Administration → Identity, next to Auth Providers), the same on Docker Compose, Kubernetes and the appliance. The DNS server group's certificate picker links to it, Appliance → Fleet keeps a Web UI certificate card, and the old Fleet link redirects.
 - Messages that pointed at the old place now name Administration → Certificates: the refusal when DoT / DoH / DoQ is enabled without a certificate, the Let's Encrypt expiry alert, the Certificates (ACME) feature description and the copilot's certificate tool. Opening the page without read access to the store says so instead of showing an empty list.

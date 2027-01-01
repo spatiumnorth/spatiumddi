@@ -32,7 +32,16 @@ A second MACHINE is a different case (#7220): it has its own identity, and
 reaches a server only by registering under the same name. That registration is
 refused while the server's own agent was heard from within
 :data:`NAME_HOLDER_QUIET_AFTER`, whether or not it names a process
-(:func:`refuse_name_takeover`, DNS and DHCP).
+(:func:`refuse_name_takeover`, DNS and DHCP). An appliance's DNS engine switch
+need not wait: the old engine's agent says goodbye as it is stopped, and with
+the switch open the new engine is then let in at once (#7313, #7429,
+:func:`said_goodbye`). A new identity that is let in ends the episode
+(:func:`end_duplicate_episode`).
+
+``agent_fingerprint`` of a DNS server row holds the identity of the agent its
+token was minted for, and two notes about it (no column of their own):
+``[engine-switch:<new driver>:<old driver>:]<fingerprint>[+gone]``. Read it
+with :func:`held_fingerprint`, never as it stands.
 
 Shared by any agent-backed server model carrying the six ownership columns
 (``agent_instance`` / ``agent_instance_seen_at`` / ``agent_instances_displaced``
@@ -133,11 +142,128 @@ def name_in_use_response(kind: str, server_name: str) -> JSONResponse:
             "detail": (
                 f"Another agent is registered as {kind} server '{server_name}' and was "
                 "heard from within the last minute. Every agent needs its own server "
-                "name: give this one another, or stop the other one. A replacement "
-                "is let in by itself about a minute after the old agent stops."
+                "name: give this one another, and clear its agent state directory (or "
+                "volume) if it has run as this server before, or stop the other one. "
+                "A replacement is let in by itself about a minute after the old agent "
+                "stops."
             )
         },
     )
+
+
+_SWITCH_PREFIX = "engine-switch:"
+_GONE_SUFFIX = "+gone"
+_FINGERPRINT_MAX = 128  # the ``agent_fingerprint`` column
+
+
+def _parse_fingerprint(raw: str | None) -> tuple[tuple[str, str] | None, str | None, bool]:
+    """``agent_fingerprint`` as (open switch as (new, old driver), fingerprint,
+    said goodbye)."""
+    if not raw:
+        return None, None, False
+    gone = raw.endswith(_GONE_SUFFIX)
+    value = raw.removesuffix(_GONE_SUFFIX)
+    switch = None
+    parts = value.split(":", 3)
+    if value.startswith(_SWITCH_PREFIX) and len(parts) == 4:
+        switch, value = (parts[1], parts[2]), parts[3]
+    return switch, value, gone
+
+
+def held_fingerprint(server: DNSServer | DHCPServer) -> str | None:
+    """The identity of the agent the row's token was minted for."""
+    return _parse_fingerprint(server.agent_fingerprint)[1]
+
+
+def engine_switch_of(server: DNSServer) -> tuple[str, str] | None:
+    """(new driver, old driver) of a Fleet save that handed the row to another
+    engine whose agent has not registered yet."""
+    return _parse_fingerprint(server.agent_fingerprint)[0]
+
+
+def mark_engine_switch(server: DNSServer, new_driver: str) -> None:
+    """Note on the row that a Fleet save hands it to ``new_driver`` (#7313).
+    Call it BEFORE writing the driver: the save has to write the new driver on
+    the row (#1856), and the old one is kept here so that a save back to it
+    restores the row (#7429). Registration rewrites the column, which ends
+    the note."""
+    switch, fingerprint, gone = _parse_fingerprint(server.agent_fingerprint)
+    if fingerprint is None:
+        return
+    old_driver = switch[1] if switch else server.driver
+    value = f"{_SWITCH_PREFIX}{new_driver}:{old_driver}:{fingerprint}"
+    if gone:
+        value += _GONE_SUFFIX
+    if len(value) <= _FINGERPRINT_MAX:
+        server.agent_fingerprint = value
+
+
+def said_goodbye(server: DNSServer) -> bool:
+    """Whether the agent holding the row's token said it was stopping, and no
+    later process has taken over."""
+    return _parse_fingerprint(server.agent_fingerprint)[2]
+
+
+def forget_goodbye(server: DNSServer) -> None:
+    if said_goodbye(server):
+        server.agent_fingerprint = (server.agent_fingerprint or "").removesuffix(_GONE_SUFFIX)
+
+
+async def note_goodbye(
+    db: AsyncSession, server: DNSServer, instance: str | None, token_hash: str
+) -> bool:
+    """Record that the server's own agent process is stopping (#7429).
+
+    Ignored (False) from a process that does not own the row, and when the
+    token was replaced meanwhile: an agent registered since, and this goodbye
+    is not about it. On its own it opens nothing; see :func:`said_goodbye`."""
+    if instance is None:
+        return False
+    locked = await _lock(db, server)
+    if (
+        locked is None
+        or (locked.agent_jwt_hash and locked.agent_jwt_hash != token_hash)
+        or locked.agent_instance not in (None, instance)
+        or said_goodbye(locked)
+    ):
+        await db.commit()  # nothing written; releases the row lock
+        return False
+    # An agent that has not polled yet owns the row from here, so that the
+    # next process takes over from it and withdraws this.
+    locked.agent_instance = instance
+    value = f"{locked.agent_fingerprint or ''}{_GONE_SUFFIX}"
+    if locked.agent_fingerprint and len(value) <= _FINGERPRINT_MAX:
+        locked.agent_fingerprint = value
+    await db.commit()
+    return True
+
+
+def refused_elsewhere(
+    server: DNSServer, client_ip: str | None, now: datetime | None = None
+) -> bool:
+    """Whether ``client_ip`` was lately refused under this name and is not the
+    address the server's own agent reports from: the other machine, asking
+    again just after the goodbye. Behind NAT or a proxy both addresses are the
+    same and this says nothing."""
+    last = server.duplicate_agent_last_at
+    return (
+        client_ip is not None
+        and server.last_seen_ip is not None
+        and last is not None
+        and (now or datetime.now(UTC)) - last <= DUPLICATE_WINDOW
+        and client_ip == server.duplicate_agent_ip
+        and client_ip != server.last_seen_ip
+    )
+
+
+def end_duplicate_episode(server: DNSServer | DHCPServer) -> None:
+    """Forget the refused registrations: the agent with another identity has
+    been let in (#7313), so there is no second one left to report. Left in
+    place, the next refusal within :data:`DUPLICATE_WINDOW` would join it and
+    the two would read as one long duplicate."""
+    server.duplicate_agent_first_at = None
+    server.duplicate_agent_last_at = None
+    server.duplicate_agent_ip = None
 
 
 async def lock_agent_name(db: AsyncSession, kind: str, name: str) -> None:
@@ -173,7 +299,10 @@ async def refuse_name_takeover(
 
     Not asked when agent approval is on: a new identity then waits for the
     operator instead."""
-    if not server.agent_fingerprint or server.agent_fingerprint == fingerprint:
+    # An open engine switch keeps its prefix here: the old engine registering
+    # again meanwhile does not take the row back at once (#7313).
+    holder = (server.agent_fingerprint or "").removesuffix(_GONE_SUFFIX)
+    if not holder or holder == fingerprint:
         return False
     now = now or datetime.now(UTC)
     heard = [t for t in (heard_at, server.agent_instance_seen_at) if t is not None]

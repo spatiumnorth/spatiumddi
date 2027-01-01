@@ -1,0 +1,27 @@
+#!/bin/sh
+# spatium-install-console — what spatium-install.service runs on tty1.
+#
+# The first start of a boot is the installer. The wizard leaves a root shell
+# behind when it is cancelled or fails (exec, so that shell is the unit's main
+# process), and leaving that shell ends the unit: with nothing else on tty1 the
+# console stayed black (#6472). The unit now restarts, and every later start is
+# a new shell, never the wizard again.
+set -eu
+
+STARTED="${SPATIUM_INSTALL_STARTED:-/run/spatium-install.started}"
+
+if [ -e "$STARTED" ]; then
+    echo "The installer already ran in this boot. 'spatium-install' starts it again,"
+    echo "'reboot' restarts the machine."
+    exec /bin/bash --login
+fi
+: > "$STARTED"
+
+# bash -x forces the trace flag from line 1, so any bail in the
+# pre-set-x setup block (lines 19-50 in the script) writes trace
+# lines to stderr (tty1) before the on_failure handler kicks in.
+# Once the script reaches `exec 19> $TRACE_LOG; export BASH_XTRACEFD=19`
+# (line 41/49), subsequent trace output is captured to the trace log
+# instead. Belt-and-braces diagnostic — set -x at line 51 still
+# enables locally too, so removing `-x` here is harmless.
+exec /bin/bash -x /usr/local/bin/spatium-install

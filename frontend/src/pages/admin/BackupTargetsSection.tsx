@@ -40,6 +40,7 @@ import { ListReadError } from "@/components/ui/list-read-error";
 import { urlKindOf } from "./backupGitUrl";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { AccessRestrictionNotice } from "./AccessRestrictionNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
@@ -1111,6 +1112,9 @@ function RestoreFromArchiveModal({
             <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
           </div>
         )}
+        <div className="mb-3 empty:hidden">
+          <AccessRestrictionNotice preview={previewQ.data} />
+        </div>
         {previewFailed && (
           <div
             role="alert"
@@ -1142,7 +1146,7 @@ function RestoreFromArchiveModal({
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-              autoComplete="off"
+              autoComplete="new-password"
               autoFocus
             />
           </Field>
@@ -1700,7 +1704,7 @@ function TargetFormModal({
                           ? "(set — leave empty to keep, type to replace)"
                           : undefined
                     }
-                    autoComplete={f.secret ? "new-password" : undefined}
+                    autoComplete="new-password"
                     className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                   />
                 )}

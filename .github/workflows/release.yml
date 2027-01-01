@@ -915,11 +915,73 @@ jobs:
           path: openapi.json
           if-no-files-found: error
 
+  # ── Sign the files of the GitHub release (#1251) ───────────────────────────
+  # The ISO, the slot images and the API contract, with the SBOM of every
+  # image: checksums, a keyless signature of them, and build provenance. Its
+  # own job, so that the job that may write the release cannot sign, and this
+  # one cannot publish. ``release`` needs it: nothing is published unsigned.
+  sign-files:
+    name: Sign release files
+    runs-on: ubuntu-latest
+    needs: [meta, images, sign-images, build-appliance-iso, export-openapi]
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: appliance-artifacts-*
+          merge-multiple: true
+          path: files/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openapi-contract
+          path: files/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests/
+      - name: List the scanned digests
+        id: images
+        env:
+          IMAGES: ${{ needs.meta.outputs.images }}
+        run: |
+          set -euo pipefail
+          {
+            echo "refs<<EOF"
+            for image in $(jq -r '.[].image' <<< "$IMAGES"); do
+              echo "${IMAGE_PREFIX}/${image}@$(cat "digests/${image}")"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/sign-files
+        with:
+          directory: files
+          images: ${{ steps.images.outputs.refs }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signatures
+          path: |
+            files/SHA256SUMS
+            files/SHA256SUMS.sigstore.json
+            files/provenance.intoto.jsonl
+            files/sbom-*.spdx.json
+          if-no-files-found: error
+
   # ── Create GitHub Release ──────────────────────────────────────────────────
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [meta, images, sign-images, build-appliance-iso, publish-chart, sign-chart, export-openapi]
+    needs: [meta, images, sign-images, build-appliance-iso, publish-chart, sign-chart, export-openapi, sign-files]
     permissions:
       # gh release create / upload for the GitHub Release.
       contents: write
@@ -1088,7 +1150,24 @@ jobs:
           name: openapi-contract
           path: contract/
 
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - name: Download the signatures, checksums and SBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signatures
+          path: signatures/
+
+      # What is uploaded below must be what was signed, and all of it.
+      - name: Check every file against the signed checksums
+        run: |
+          set -euo pipefail
+          mkdir check
+          ln dist/* contract/openapi.json signatures/sbom-*.spdx.json check/
+          cd check
+          sha256sum --check --strict ../signatures/SHA256SUMS
+          diff <(find . -type f -printf '%P\n' | LC_ALL=C sort) <(awk '{print $2}' ../signatures/SHA256SUMS | LC_ALL=C sort) \
+            || { echo "::error::a file to publish is not in the signed checksums"; exit 1; }
+
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           name: "SpatiumDDI ${{ needs.meta.outputs.version }}"
           # A SemVer pre-release (1.0.0-rc.1) is published as a GitHub
@@ -1104,6 +1183,7 @@ jobs:
             dist/spatiumddi-appliance-slot-*.raw.xz
             dist/spatiumddi-appliance-slot-*.sha256
             contract/openapi.json
+            signatures/*
           body: |
             ${{ needs.meta.outputs.prerelease == 'true' && '> **Pre-release.** Not offered as an in-product update and not tagged `:latest`; install it by its version.' || '' }}
 

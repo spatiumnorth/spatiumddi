@@ -178,6 +178,7 @@ def _audit_error(
         resource_display=f"{row.exception_class} ({row.fingerprint[:12]})",
         user_id=user.id,
         user_display_name=user.username,
+        auth_source=user.auth_source,
         result="success",
         new_value={
             "fingerprint": row.fingerprint,

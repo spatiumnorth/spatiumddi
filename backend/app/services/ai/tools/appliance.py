@@ -1574,6 +1574,14 @@ class ProposeAssignRoleArgs(BaseModel):
             "it unchanged."
         ),
     )
+    acknowledge_service_loss: bool = Field(
+        default=False,
+        description=(
+            "Set true only after the operator has accepted that a DNS or DHCP "
+            "server group is left without a server. The proposal is rejected "
+            "without it when that would happen."
+        ),
+    )
 
 
 @register_tool(

@@ -58,6 +58,7 @@ from app.services.ai.operations_control import (
     maybe_gate_control,
 )
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_with_scopes
+from app.services.mfa import UNREADABLE_SECOND_FACTOR
 from app.services.reauth import ReauthOutcome, reverify_operator
 
 logger = structlog.get_logger(__name__)
@@ -546,7 +547,12 @@ async def break_glass(
         if outcome is not ReauthOutcome.BAD_CREDENTIAL:
             attempt.passed()
     if outcome is not ReauthOutcome.OK:
-        reason = "mfa_required" if outcome is ReauthOutcome.MFA_REQUIRED else "bad_credential"
+        if outcome is ReauthOutcome.MFA_REQUIRED:
+            reason = "mfa_required"
+        elif outcome is ReauthOutcome.FACTOR_UNREADABLE:
+            reason = "factor_unreadable"
+        else:
+            reason = "bad_credential"
         # #4: bump the per-account lockout counter on a genuine BAD CREDENTIAL
         # (not on MFA_REQUIRED, which is a "you haven't enrolled" config issue,
         # not a guess). Mirrors /auth/login's register_failure on bad_password.
@@ -571,6 +577,8 @@ async def break_glass(
                 "Re-confirmation requires MFA. Your account has no local "
                 "password — enrol TOTP under Account → Two-factor authentication, then retry.",
             )
+        if outcome is ReauthOutcome.FACTOR_UNREADABLE:
+            raise HTTPException(status.HTTP_409_CONFLICT, UNREADABLE_SECOND_FACTOR)
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Password or TOTP code is incorrect")
 
     # 4. Execute the control change IMMEDIATELY under the caller, bypassing the

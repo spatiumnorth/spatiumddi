@@ -260,6 +260,21 @@ async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> 
     zone = account.zone
     existing = await _existing_txt_records(db, zone.id, account.subdomain)
 
+    # Idempotency: if the same (subdomain, txt) already exists, don't
+    # create a duplicate — certbot / lego retries can produce
+    # identical /update calls on network blips. Looked at before any room is
+    # made, which a value that is there needs none of (#7230).
+    for rec in existing:
+        if rec.value == txt:
+            # Sent again is newest again: a renewal that repeats a value must
+            # not lose it to its own other value, nor to the stale sweep.
+            rec.created_at = account.last_used_at = datetime.now(UTC)
+            await db.flush()
+            # Listed is not the same as served: a change that has not reached
+            # the server is waited on, or a retry after the first call timed
+            # out would report it live (#7084, #7152).
+            return await _unapplied_txt_op(db, zone, account.subdomain, txt)
+
     # Evict the oldest if we're at the cap, so the new value fits
     # under the 2-value rolling window.
     while len(existing) >= MAX_TXT_VALUES_PER_SUBDOMAIN:
@@ -278,16 +293,6 @@ async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> 
             },
             target_serial=target_serial,
         )
-
-    # Idempotency: if the same (subdomain, txt) already exists, don't
-    # create a duplicate — certbot / lego retries can produce
-    # identical /update calls on network blips.
-    for rec in existing:
-        if rec.value == txt:
-            # Listed is not the same as served: a change that has not reached
-            # the server is waited on, or a retry after the first call timed
-            # out would report it live (#7084, #7152).
-            return await _unapplied_txt_op(db, zone, account.subdomain, txt)
 
     zone_domain = zone.name.rstrip(".")
     new_rec = DNSRecord(

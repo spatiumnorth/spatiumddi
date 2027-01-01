@@ -26,6 +26,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.line_text import clip, one_line
 from app.models.audit import AuditLog
 
 # Hard cap on detail rows in a single report so a huge range can't blow up
@@ -33,6 +34,13 @@ from app.models.audit import AuditLog
 # detail table is the most-recent ``_DETAIL_CAP`` rows, with a note when the
 # range exceeds it.
 _DETAIL_CAP = 2000
+
+
+def _cell(value: str | None, limit: int) -> str:
+    """Row text as one bounded table cell. A cell cannot break across pages,
+    so a value with enough line breaks fitted none and failed the whole report
+    (rows stored by older releases still hold them)."""
+    return clip(one_line(value or ""), limit) or "—"
 
 
 def _grid(header: list[str], rows: list[list[str]], col_widths: list[float]) -> Table:
@@ -147,7 +155,7 @@ async def generate_change_report_pdf(
         story.append(
             _grid(
                 [label, "Events"],
-                [[k, str(n)] for k, n in counts],
+                [[_cell(k, 80), str(n)] for k, n in counts],
                 [4.5 * inch, 1.5 * inch],
             )
         )
@@ -169,11 +177,11 @@ async def generate_change_report_pdf(
     detail_rows = [
         [
             r.timestamp.strftime("%Y-%m-%d %H:%M:%S") if r.timestamp else "—",
-            (r.user_display_name or "—")[:24],
-            (r.action or "—")[:28],
-            (r.resource_type or "—")[:18],
-            (r.resource_display or "—")[:28],
-            (r.result or "—")[:10],
+            _cell(r.user_display_name, 24),
+            _cell(r.action, 28),
+            _cell(r.resource_type, 18),
+            _cell(r.resource_display, 28),
+            _cell(r.result, 10),
         ]
         for r in rows
     ]

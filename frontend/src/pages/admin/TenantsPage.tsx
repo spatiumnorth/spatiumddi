@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Layers, Pencil, Plus, Trash2 } from "lucide-react";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -107,6 +108,7 @@ function SpacesModal({
   tenant: Tenant;
   onClose: () => void;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const spaces = useQuery({
@@ -163,14 +165,16 @@ function SpacesModal({
                 )}
                 {mine ? (
                   <button
-                    onClick={() => unassign.mutate(s.id)}
+                    onClick={(ev) =>
+                      singlePress(ev, () => unassign.mutate(s.id))
+                    }
                     className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
                   >
                     Remove
                   </button>
                 ) : (
                   <button
-                    onClick={() => assign.mutate(s.id)}
+                    onClick={(ev) => singlePress(ev, () => assign.mutate(s.id))}
                     className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
                   >
                     Add
@@ -187,7 +191,7 @@ function SpacesModal({
                 in the Trash
               </span>
               <button
-                onClick={() => unassign.mutate(s.id)}
+                onClick={(ev) => singlePress(ev, () => unassign.mutate(s.id))}
                 className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
               >
                 Remove

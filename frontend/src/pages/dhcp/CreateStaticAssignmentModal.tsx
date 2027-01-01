@@ -9,6 +9,11 @@ import {
 } from "@/lib/api";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
+import {
+  CollisionWarningBanner,
+  parseCollisionWarnings,
+  type CollisionWarning,
+} from "@/components/CollisionWarnings";
 import { hostnameError } from "@/lib/dnsNames";
 import {
   takeoverWarnings,
@@ -19,7 +24,7 @@ import {
   staticIdentityMissing,
   staticMacField,
 } from "@/lib/formPayloads";
-import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { Modal, Field, Btns, inputCls, errMsg, isGone } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
 
 type StaticModalProps = {
@@ -71,11 +76,17 @@ function StaticModalForm({
   const isV6 = scope.address_family === "ipv6";
   const [duid, setDuid] = useState(staticAssignment?.duid ?? "");
   const [error, setError] = useState("");
-  // #6488 / #6489 — the address is the gateway's or another host's; the next
-  // Save takes it anyway.
-  const [warnings, setWarnings] = useState<string[] | null>(null);
+  // What the person has to confirm: the address is the gateway's or another
+  // host's (#6488, #6489), or the name is in use (#6229). The next Save goes on
+  // anyway.
+  const [takeover, setTakeover] = useState<string[] | null>(null);
+  const [shared, setShared] = useState<CollisionWarning[] | null>(null);
+  const confirming = !!(takeover || shared);
   // A warning belongs to the reservation it was given for.
-  useEffect(() => setWarnings(null), [ip, mac, duid, hostname]);
+  useEffect(() => {
+    setTakeover(null);
+    setShared(null);
+  }, [ip, mac, duid, hostname]);
   // #6120 — what the save also changed on the reservation's address.
   const [notes, setNotes] = useState<string[]>([]);
   // Hostname is optional here — only validate (and block submit) when non-empty.
@@ -102,7 +113,7 @@ function StaticModalForm({
         client_id: clientId || null,
         ...staticDuidField({ isV6, duid }, editing),
       };
-      const force = warnings ? { force: true } : {};
+      const force = confirming ? { force: true } : {};
       if (!editing)
         return dhcpApi.createStatic(scope.id, { ...data, ...force });
       // Send only what changed (#3076): an untouched Save writes nothing to
@@ -130,7 +141,12 @@ function StaticModalForm({
       // The mirror row moves the subnet's and its blocks' counts (#2533).
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["subnet-dns-sync", scope.subnet_id] });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-summary", scope.subnet_id],
+      });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", scope.subnet_id],
+      });
       if (saved?.warnings?.length) {
         setNotes(saved.warnings);
         return;
@@ -138,9 +154,16 @@ function StaticModalForm({
       onClose();
     },
     onError: (e) => {
-      const found = takeoverWarnings(e);
-      setWarnings(found);
-      setError(found ? "" : errMsg(e, "Conflict or validation error"));
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
+      const lines = takeoverWarnings(e);
+      const names = parseCollisionWarnings(e)?.filter(
+        (w) => w.kind === "fqdn_collision",
+      );
+      const found = names?.length ? names : null;
+      setTakeover(lines);
+      setShared(found);
+      setError(lines || found ? "" : errMsg(e, "Conflict or validation error"));
     },
   });
 
@@ -254,10 +277,11 @@ function StaticModalForm({
             {error}
           </FormError>
         )}
-        {warnings && <TakeoverWarningBanner messages={warnings} />}
+        {takeover && <TakeoverWarningBanner messages={takeover} />}
+        {shared && <CollisionWarningBanner warnings={shared} />}
         <Btns
           onClose={onClose}
-          label={warnings ? "Save anyway" : undefined}
+          label={confirming ? "Save anyway" : undefined}
           pending={mut.isPending}
           disabled={!!hostnameErr || staticIdentityMissing({ isV6, mac, duid })}
         />

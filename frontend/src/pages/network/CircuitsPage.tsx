@@ -1,4 +1,5 @@
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListEmpty } from "@/components/ui/list-read-error";
@@ -227,6 +228,7 @@ export function CircuitEditorModal({
 
   const mut = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       if (!name.trim()) throw new Error("Name is required");
       if (!providerId) throw new Error("Provider is required");
       const body: CircuitCreate | CircuitUpdate = {
