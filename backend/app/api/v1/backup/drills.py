@@ -169,7 +169,12 @@ async def run_drill_now(
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
     # Close what a dead drill of this destination left behind (#6039).
-    await reap_dead_drill_rows(db, target_id=target_id, actor_display=current_user.username)
+    await reap_dead_drill_rows(
+        db,
+        target_id=target_id,
+        actor_display=current_user.username,
+        actor_source=current_user.auth_source,
+    )
     await db.refresh(row)
     # Same staleness escape the sweep applies. Without it, a mutex
     # stranded by an api restart or a client disconnect would 409 this
@@ -189,6 +194,7 @@ async def run_drill_now(
         triggered_by="manual",
         actor_id=current_user.id,
         actor_display=current_user.username,
+        actor_source=current_user.auth_source,
     )
     await db.commit()
     await db.refresh(drill)

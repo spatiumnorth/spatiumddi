@@ -139,6 +139,17 @@ audit-chain lock while it is still working. A subnet edit, and the resize,
 split, merge, block move and deletes after their own locks, take the gate
 exclusively too, before their first row lock.
 
+A server group's **names lock** (#7485, :func:`lock_dns_group_names`) keeps
+apart the two halves of "DNS objects cite an ACL or a TSIG key by name": a
+request that stores a citation (a zone, a view, the group's options, a zone
+moving in or coming back from the Trash) takes it shared, and one that takes a
+name away or changes the ACL graph (an ACL create, edit or delete, a TSIG key
+rename or delete) takes it exclusively. Both take it BEFORE they read what they
+check, as the transaction's first lock: no row lock and no gate above is held
+while waiting for it, except the IP space write locks of a Trash restore, and
+no holder of the names lock ever takes one of those. A lock not free within
+``IPAM_SPACE_LOCK_TIMEOUT`` answers 423.
+
 A scope's **gate** (#3748, :func:`lock_scope_gates`) sits beside it at step 0,
 ahead of the zone gate: shared for a lease-events batch, for a create or edit
 of a reservation and for the Windows lease pull, exclusive for every
@@ -623,6 +634,35 @@ async def lock_reservation_gate(db: AsyncSession, group_id: Any, *, exclusive: b
         text(f"SELECT {fn}(:ns, :key)"),
         {"ns": RESERVATION_GATE_NS, "key": key - 2**32 if key >= 2**31 else key},
     )
+
+
+#: Advisory-lock namespace of a server group's names lock (#7485), "DNSN".
+DNS_GROUP_NAMES_NS = 0x444E534E
+
+
+async def lock_dns_group_names(
+    db: AsyncSession, group_ids: Iterable[Any], *, exclusive: bool
+) -> None:
+    """Take the names lock (#7485) of each server group in ``group_ids``, in
+    ascending key order, to the end of the transaction: ``exclusive`` to take
+    an ACL / TSIG key name away or to change which ACLs name each other,
+    shared to store a citation of one.
+
+    Call it before reading anything the check depends on, and before the
+    transaction's first row lock. Under READ COMMITTED every statement after it
+    sees what the previous holder committed; an object loaded earlier does not.
+    423 when the lock is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    async with _bounded_lock_wait(
+        db,
+        "Another change to this server group's zones, views, options, ACLs or TSIG "
+        "keys is still running. Try again shortly.",
+    ):
+        for key in sorted({str(g) for g in group_ids if g is not None}):
+            await db.execute(
+                text(f"SELECT {fn}(:ns, hashtext(:key))"),
+                {"ns": DNS_GROUP_NAMES_NS, "key": key},
+            )
 
 
 #: Advisory-lock namespace of the per-zone sync gate (#3724), "ZSYN".

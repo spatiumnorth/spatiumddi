@@ -1413,8 +1413,8 @@ const ACME_CHALLENGE_OPTIONS: {
 
 /** Issue-via-Let's-Encrypt modal (Account / Challenge / Domains tabs).
  *
- * Saves/updates the install's single ACME account (PUT /account) then
- * creates an order (POST /issue) that the Celery task drives. The
+ * Creates an order (POST /issue, with the ACME account settings in the same
+ * request) that the Celery task drives. The
  * Account tab lets the operator point at the LE staging/production
  * directory + optional EAB; the Domains tab prefills the appliance
  * hostname + any control-plane host IPs.
@@ -1522,14 +1522,6 @@ function AcmeIssueModal({
     }
   }, [prefillDomains, domainsTouched]);
 
-  const saveAccount = useMutation({
-    mutationFn: applianceAcmeApi.setAccount,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["appliance", "acme", "account"] });
-    },
-    onError: (err) => setError(extractError(err)),
-  });
-
   const deregister = useMutation({
     mutationFn: applianceAcmeApi.deleteAccount,
     onSuccess: () => {
@@ -1541,7 +1533,10 @@ function AcmeIssueModal({
 
   const issue = useMutation({
     mutationFn: applianceAcmeApi.issue,
-    onSuccess: onIssued,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["appliance", "acme", "account"] });
+      onIssued();
+    },
     onError: (err) => setError(extractError(err)),
   });
 
@@ -1583,7 +1578,7 @@ function AcmeIssueModal({
   const blockedOnUnmanaged =
     challengeType === "dns-01" && unmanagedDomains.length > 0 && !allowManual;
 
-  const submit = async () => {
+  const submit = () => {
     setError(null);
     const dir = directoryUrl.trim();
     if (!dir.toLowerCase().startsWith("https://")) {
@@ -1604,30 +1599,26 @@ function AcmeIssueModal({
       setTab("domains");
       return;
     }
-    try {
-      // Upsert the account first (idempotent), then create the order.
-      await saveAccount.mutateAsync({
+    // One request: a refused one leaves the ACME account as it was (#7582).
+    issue.mutate({
+      account: {
         directory_url: dir,
         email: email.trim() || null,
         eab_kid: eabKid.trim() || null,
         eab_hmac_b64: eabHmac.trim() || null,
-      });
-      await issue.mutateAsync({
-        domains: domainList,
-        challenge_type: challengeType,
-        // allow_manual only matters for dns-01; harmless to omit otherwise.
-        allow_manual: challengeType === "dns-01" ? allowManual : undefined,
-        // #3067 — activating takes over the Web UI certificate, which needs
-        // `admin` on `appliance`; off an appliance nothing serves it. #6426 —
-        // and only when the box says so.
-        activate: canActivate && useForWebUi,
-      });
-    } catch {
-      // onError handlers already surfaced the message.
-    }
+      },
+      domains: domainList,
+      challenge_type: challengeType,
+      // allow_manual only matters for dns-01; harmless to omit otherwise.
+      allow_manual: challengeType === "dns-01" ? allowManual : undefined,
+      // #3067 — activating takes over the Web UI certificate, which needs
+      // `admin` on `appliance`; off an appliance nothing serves it. #6426 —
+      // and only when the box says so.
+      activate: canActivate && useForWebUi,
+    });
   };
 
-  const busy = saveAccount.isPending || issue.isPending;
+  const busy = issue.isPending;
 
   return (
     <Modal title="Issue via Let's Encrypt" onClose={onClose} wide>
@@ -1690,7 +1681,9 @@ function AcmeIssueModal({
                 className="mt-1.5 w-full rounded-md border bg-background px-2 py-1.5 font-mono text-xs"
               />
               <p className="mt-0.5 text-[10px] text-muted-foreground">
-                Use staging while testing — production has strict rate limits.
+                Use staging while testing — production has strict rate limits. A
+                request at another CA leaves the account as it is until the
+                certificate is issued.
               </p>
             </div>
 

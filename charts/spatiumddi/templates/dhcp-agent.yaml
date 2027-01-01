@@ -199,6 +199,9 @@ metadata:
     app.kubernetes.io/instance-name: {{ $server.name | quote }}
 spec:
   clusterIP: None
+  {{- /* #7209 — an HA pair finds its own and its partner's address by this
+         name, and a pod that is starting is not ready yet. */}}
+  publishNotReadyAddresses: true
   selector:
     {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dhcp-agent") $root) | nindent 4 }}
     app.kubernetes.io/instance-name: {{ $server.name | quote }}

@@ -1,7 +1,8 @@
 """#7313: follow-up of #7220's refusal of a second identity under a server name.
 
 An appliance's DNS engine switch is a new identity under the same name, but the
-control plane knows of the switch, so it does not wait out the old engine. And
+control plane knows of the switch, so once the old engine's agent has said it is
+stopping (#7429) it does not wait out the old engine. And
 letting a new identity in ends the duplicate episode, or two switches minutes
 apart read as one long duplicate of a single agent.
 """
@@ -11,7 +12,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.appliance import Appliance
@@ -20,6 +21,7 @@ from app.services.agents.instance_ownership import duplicate_active
 from app.services.appliance.dns_group_move import move_appliance_dns_servers
 from tests.test_agent_register_name_in_use_7220 import (  # noqa: F401
     DNS,
+    INSTANCE,
     NAME,
     Kind,
     Machine,
@@ -35,6 +37,21 @@ class Engine(Machine):
 
     def __init__(self, driver: str) -> None:
         super().__init__(Kind("dns", DNS.model, DNS.group_model, driver, DNS.seen, DNS.token_hash))
+        self.token = ""
+
+    async def register(self, client: AsyncClient, version: str = "1.0.0") -> Response:
+        resp = await super().register(client, version)
+        if resp.status_code == 200:
+            self.token = resp.json()["agent_token"]
+        return resp
+
+    async def goodbye(self, client: AsyncClient) -> None:
+        """What the running process does: it has heartbeated, then is stopped."""
+        headers = {"Authorization": f"Bearer {self.token}", INSTANCE: self.agent_id.hex}
+        beat = await client.post("/api/v1/dns/agents/heartbeat", headers=headers, json={})
+        assert beat.status_code == 200, beat.text
+        resp = await client.post("/api/v1/dns/agents/goodbye", headers=headers)
+        assert resp.status_code == 204, resp.text
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +84,7 @@ async def test_an_engine_switch_does_not_wait(
 
     appliance.assigned_roles = ["dns-powerdns"]
     await db_session.commit()
+    await bind.goodbye(client)
     resp = await pdns.register(client)
 
     assert resp.status_code == 200, resp.text
@@ -80,6 +98,7 @@ async def test_an_engine_switch_does_not_wait(
     # And back again, as quickly.
     appliance.assigned_roles = ["dns-bind9"]
     await db_session.commit()
+    await pdns.goodbye(client)
     assert (await bind.register(client)).status_code == 200
 
 
@@ -102,6 +121,7 @@ async def test_an_engine_and_group_switch_does_not_wait(
 
     # The old engine restarting meanwhile does not take the row back.
     _assert_refused(await bind.register(client))
+    await bind.goodbye(client)
     resp = await Engine("powerdns").register(client)
 
     assert resp.status_code == 200, resp.text

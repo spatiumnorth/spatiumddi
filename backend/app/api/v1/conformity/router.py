@@ -309,6 +309,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "name": body.name,
@@ -361,6 +362,7 @@ async def clone_policy(
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "cloned_from": str(src.id),
@@ -436,6 +438,7 @@ async def update_policy(
                 resource_display=p.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=list(changed),
                 new_value=changed,
@@ -470,6 +473,7 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )

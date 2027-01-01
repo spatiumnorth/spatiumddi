@@ -398,6 +398,9 @@ export function FindFreeModal({
   );
 }
 
+/** The most subnets one split makes (`subnet_split.MAX_SPLIT_CHILDREN`). */
+const MAX_SPLIT_CHILDREN = 1024;
+
 // ── SplitSubnetModal ──────────────────────────────────────────────────────
 
 export function SplitSubnetModal({
@@ -414,11 +417,33 @@ export function SplitSubnetModal({
     () => Number(subnet.network.split("/")[1] ?? 32),
     [subnet.network],
   );
-  const [newPrefix, setNewPrefix] = useState(
-    Math.min(currentPrefix + 1, subnet.network.includes(":") ? 126 : 30),
+  // Kept as typed, so the field can be emptied and typed anew.
+  const [prefixText, setPrefixText] = useState(
+    String(
+      Math.min(currentPrefix + 1, subnet.network.includes(":") ? 126 : 30),
+    ),
   );
+  const newPrefix = Number(prefixText);
+  const isLength =
+    Number.isInteger(newPrefix) &&
+    newPrefix > currentPrefix &&
+    newPrefix <= (subnet.network.includes(":") ? 128 : 32);
   const [confirmText, setConfirmText] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  // #7444 — the server refuses more than MAX_SPLIT_CHILDREN new subnets; say
+  // so before Preview can be pressed. Counted as a BigInt: 2^62 is past what
+  // a number holds exactly.
+  const longestPrefix = Math.min(
+    subnet.network.includes(":") ? 126 : 30,
+    currentPrefix + Math.log2(MAX_SPLIT_CHILDREN),
+  );
+  // Only for a length the family has: a mistyped one would be a number too
+  // large to write out.
+  const childCount = isLength
+    ? BigInt(1) << BigInt(newPrefix - currentPrefix)
+    : BigInt(0);
+  const tooMany = childCount > BigInt(MAX_SPLIT_CHILDREN);
 
   // #6913 — the preview lasts only while the prefix length stays as it was.
   const settings = { new_prefix_length: newPrefix };
@@ -480,7 +505,7 @@ export function SplitSubnetModal({
           <button
             type="button"
             onClick={() => previewMut.mutate(beginPreview())}
-            disabled={previewMut.isPending}
+            disabled={previewMut.isPending || tooMany || !isLength}
             className="rounded border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}
@@ -515,21 +540,39 @@ export function SplitSubnetModal({
             id="subnet-ops-modals-new-child-prefix-length"
             type="number"
             min={currentPrefix + 1}
-            max={subnet.network.includes(":") ? 126 : 30}
-            value={newPrefix}
-            onChange={(e) =>
-              setNewPrefix(Number(e.target.value) || currentPrefix + 1)
-            }
+            max={longestPrefix}
+            value={prefixText}
+            onChange={(e) => setPrefixText(e.target.value)}
             className="w-full rounded border bg-background px-2 py-1 text-sm font-mono"
           />
         </div>
         <div className="space-y-1 text-xs text-muted-foreground">
           <p>
-            Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
-            {2 ** (newPrefix - currentPrefix)}
+            {isLength && (
+              <>
+                Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
+                {childCount.toLocaleString("en-US")}
+              </>
+            )}
           </p>
         </div>
       </div>
+
+      {!isLength && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          {longestPrefix > currentPrefix
+            ? `Enter a prefix length from /${currentPrefix + 1} to /${longestPrefix}.`
+            : `A /${currentPrefix} cannot be split.`}
+        </p>
+      )}
+      {tooMany && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          Splitting a /{currentPrefix} into /{newPrefix} parts would make too
+          many subnets: {childCount.toLocaleString("en-US")}. One split makes at
+          most {MAX_SPLIT_CHILDREN.toLocaleString("en-US")}. The longest new
+          prefix length for this subnet is /{longestPrefix}.
+        </p>
+      )}
 
       {error && (
         <FormError className="rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">

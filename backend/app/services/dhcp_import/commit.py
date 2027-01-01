@@ -35,6 +35,7 @@ from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 import structlog
@@ -57,12 +58,14 @@ from app.models.dhcp import (
     DHCPPool,
     DHCPPXEProfile,
     DHCPScope,
+    DHCPServer,
     DHCPServerGroup,
     DHCPStaticAssignment,
 )
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp.class_refs import reserved_name_reason
+from app.services.dhcp.kea_limits import order_client_classes
 from app.services.dhcp.normalize import canonical_duid, distinct_client_id, norm_duid, norm_mac
 from app.services.dhcp.option_spelling import group_drivers, group_raw_codes
 from app.services.dhcp.option_validation import (
@@ -958,6 +961,9 @@ def _overwrite_changes(
     existing: DHCPScope, parsed: ImportedScope, values: dict[str, Any]
 ) -> list[str]:
     out: list[str] = []
+    if values.get("is_active", existing.is_active) != existing.is_active:
+        theirs = "enabled" if values["is_active"] else "disabled"
+        out.append(f"The scope becomes {theirs}, as on the Windows server.")
     for column, label in (
         ("name", "Name"),
         ("description", "Description"),
@@ -1043,17 +1049,24 @@ def _overwrite_changes(
 
 
 async def _overwrite_settings_kept(
-    db: AsyncSession, existing: DHCPScope, parsed: ImportedScope, source: ImportSource
+    db: AsyncSession,
+    existing: DHCPScope,
+    parsed: ImportedScope,
+    source: ImportSource,
+    *,
+    take_state: bool,
 ) -> list[str]:
     """The settings of the scope, away from their defaults, that stay."""
     out: list[str] = []
     state = "enabled" if existing.is_active else "disabled"
     if source == "windows_dhcp" and existing.is_active != parsed.is_active:
-        theirs = "enabled" if parsed.is_active else "disabled"
-        out.append(
-            f"The scope stays {state}, unless 'Enable the imported scopes on commit' is "
-            f"ticked: it is then {theirs}, as on the Windows server."
-        )
+        # With ``take_state`` it is a change, and listed as one.
+        if not take_state:
+            theirs = "enabled" if parsed.is_active else "disabled"
+            out.append(
+                f"The scope stays {state}, unless 'Enable the imported scopes on commit' is "
+                f"ticked: it is then {theirs}, as on the Windows server."
+            )
     elif not existing.is_active:
         out.append("The scope stays disabled.")
     elif not parsed.is_active:
@@ -1452,12 +1465,15 @@ async def _lock_overwrite(
     )
 
 
-async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
+async def describe_overwrites(
+    db: AsyncSession, preview: ImportPreview, *, keeps_state: bool = False
+) -> None:
     """Fill each live conflict with what an Overwrite of it would do: to the
     addresses of the scope's reservations (#6000) and to the scope (#6677).
     The preview's account only: the commit plans again on the state it finds.
     Call after the ``drop_*`` checks, so only reservations the commit will
-    store count as re-reserving.
+    store count as re-reserving. ``keeps_state``: the target group takes the
+    source's enabled state (:func:`windows_group_keeps_state`).
 
     Both import routes and this take a superadmin, who reads every subnet."""
     reserved: dict[str, list[ImportedReservation]] = {}
@@ -1497,11 +1513,11 @@ async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
             address_family=parsed.address_family,
         )
         values = _overwrite_values(
-            existing, parsed, options, source=preview.source, take_state=False
+            existing, parsed, options, source=preview.source, take_state=keeps_state
         )
         c.overwrite_changes = _overwrite_changes(existing, parsed, values)
         c.overwrite_settings_kept = await _overwrite_settings_kept(
-            db, existing, parsed, preview.source
+            db, existing, parsed, preview.source, take_state=keeps_state
         )
 
 
@@ -1743,7 +1759,11 @@ async def _mirror_statics(
                     db,
                     scope,
                     st,
-                    action="create" if row is None else "update",
+                    # A reservation the import makes is a new one, also on an
+                    # address that was already there: its DNS is published, as
+                    # the preview says (#6421). Only a row an Overwrite handed
+                    # to it is the old reservation's own.
+                    action="create",
                     user=user,
                     warnings=warnings,
                     # The summary below counts these; a note per address would be
@@ -1968,7 +1988,12 @@ async def _added_meanwhile(
     )
     for pool in added_pools:
         if pool.pool_type != "pd" and await _check_pool_overlap(
-            db, scope.id, str(pool.start_ip), str(pool.end_ip), exclude_id=pool.id
+            db,
+            scope.id,
+            str(pool.start_ip),
+            str(pool.end_ip),
+            exclude_id=pool.id,
+            pool_type=pool.pool_type,
         ):
             raise ValueError(
                 f"the pool {pool.start_ip}-{pool.end_ip} was added to this scope while this "
@@ -2199,7 +2224,8 @@ async def _commit_one_scope(
             parsed,
             parsed.options,
             source=source,
-            # ``enable`` is only true for Windows when the operator asked.
+            # ``enable`` is only true for Windows when the operator asked, or
+            # the target is the Windows server's own group.
             take_state=source == "windows_dhcp" and enable,
         )
         await db.execute(delete(DHCPPool).where(DHCPPool.id.in_([p.id for p in replaced_pools])))
@@ -2433,6 +2459,32 @@ async def _commit_client_classes(
     preview from the request body.
     """
     created = 0
+    # #6543 / #6544 — the same rules the class API applies: a name, a test Kea
+    # can parse, and ``member()`` calls that resolve without a circle.
+    have = (
+        await db.execute(
+            select(
+                DHCPClientClass.id,
+                DHCPClientClass.name,
+                DHCPClientClass.match_expression,
+                DHCPClientClass.address_family,
+                DHCPClientClass.created_at,
+            ).where(DHCPClientClass.group_id == target_group_id)
+        )
+    ).all()
+    taken = {row.name for row in have}
+    incoming = [
+        SimpleNamespace(
+            id=i,
+            name=cc.name,
+            match_expression=cc.match_expression,
+            address_family=cc.address_family,
+            created_at=f"9999-{i:06d}",
+        )
+        for i, cc in enumerate(preview.client_classes)
+        if cc.supported and cc.name not in taken and reserved_name_reason(cc.name) is None
+    ]
+    unloadable = dict(order_client_classes([*have, *incoming])[1])
     for cc in preview.client_classes:
         if not cc.supported:
             warnings.append(
@@ -2441,6 +2493,12 @@ async def _commit_client_classes(
             continue
         if (reason := reserved_name_reason(cc.name)) is not None:
             warnings.append(f"Client class '{cc.name}' was not imported: {reason}.")
+            continue
+        if cc.name not in taken and (why := unloadable.get(cc.name)) is not None:
+            warnings.append(
+                f"Client class '{cc.name}' was not imported, because Kea would refuse the "
+                f"whole configuration: {why.rstrip('.')}."
+            )
             continue
         try:
             async with entity_savepoint(db):
@@ -2644,6 +2702,33 @@ async def _commit_mac_blocks(
     return created
 
 
+async def windows_group_keeps_state(
+    db: AsyncSession, target_group_id: uuid.UUID, source_server_id: uuid.UUID | None
+) -> bool:
+    """Whether a Windows import into this group must keep each scope's state.
+
+    In the group the source server is in, the stored state is what the next
+    save of the scope writes to that server. Stored disabled while Windows
+    serves it, a change of the lease time would switch the scope off there.
+
+    Any other group is not that case, one of Windows servers included: there
+    the next save creates the scope on a second server, and enabled it would
+    hand out the addresses the source still does. A plan that does not name its
+    source is taken as the group's own when the group has Windows servers only.
+    """
+    rows = (
+        await db.execute(
+            select(DHCPServer.id, DHCPServer.driver).where(
+                DHCPServer.server_group_id == target_group_id
+            )
+        )
+    ).all()
+    windows = {server_id for server_id, driver in rows if driver == "windows_dhcp"}
+    if source_server_id is not None:
+        return source_server_id in windows
+    return bool(windows) and len(windows) == len(rows)
+
+
 async def commit_import(
     db: AsyncSession,
     *,
@@ -2664,9 +2749,11 @@ async def commit_import(
 
     ``enable_scopes`` (#6197): whether imported scopes are enabled as the
     source has them. An overwritten scope keeps its state unless this is true
-    and the source is Windows, which alone has one (#6677). None picks by source: a Windows DHCP server is read
-    live and is still serving, so its scopes are created disabled; a Kea or
-    ISC file keeps each scope's own state."""
+    and the source is Windows, which alone has one (#6677). None picks by
+    source: a Windows DHCP server is read live and is still serving, so its
+    scopes are created disabled; a Kea or ISC file keeps each scope's own
+    state. A Windows server imported into its own group keeps the state Windows
+    has, whatever is asked (:func:`windows_group_keeps_state`)."""
     grp = (
         await db.execute(select(DHCPServerGroup).where(DHCPServerGroup.id == target_group_id))
     ).scalar_one_or_none()
@@ -2758,6 +2845,18 @@ async def commit_import(
             )
 
     enable = preview.source != "windows_dhcp" if enable_scopes is None else enable_scopes
+    if (
+        not enable
+        and preview.source == "windows_dhcp"
+        and await windows_group_keeps_state(db, target_group_id, preview.source_server_id)
+    ):
+        enable = True
+        if enable_scopes is False:
+            warnings.append(
+                "The target group holds the Windows DHCP server, so each scope was imported "
+                "enabled or disabled as Windows has it. Stored as disabled, the next change "
+                "of a scope would switch it off on Windows."
+            )
     held_back = 0
     done = 0
     for index, parsed in enumerate(preview.scopes):

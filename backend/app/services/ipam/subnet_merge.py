@@ -56,11 +56,13 @@ from __future__ import annotations
 import ipaddress
 import uuid
 import zlib
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dhcp_server_channel
@@ -69,6 +71,7 @@ from app.models.dhcp import (
     DHCPPool,
     DHCPScope,
     DHCPServer,
+    DHCPServerGroup,
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
@@ -347,6 +350,85 @@ def _summarise_or_none(nets: list[IPNetwork]) -> IPNetwork | None:
 # ── Preview ──────────────────────────────────────────────────────────────────
 
 
+async def _multiple_scopes_detail(
+    db: AsyncSession, sources: list[Subnet], scopes: Sequence[DHCPScope]
+) -> str:
+    """The refusal of a merge with several DHCP scopes (#7402).
+
+    A scope cannot be moved or combined, so no way merges and keeps both. Name
+    the one that keeps the addresses and their names, and what it loses: a
+    delete of a scope takes its reservations' addresses with it, while a change
+    of their status first keeps them.
+    """
+    held = dict(
+        (
+            await db.execute(
+                select(DHCPStaticAssignment.scope_id, func.count())
+                .where(DHCPStaticAssignment.scope_id.in_([s.id for s in scopes]))
+                .group_by(DHCPStaticAssignment.scope_id)
+            )
+        )
+        .tuples()
+        .all()
+    )
+    cidrs = {s.id: str(s.network) for s in sources}
+    groups = dict(
+        (
+            await db.execute(
+                select(DHCPServerGroup.id, DHCPServerGroup.name).where(
+                    DHCPServerGroup.id.in_([s.group_id for s in scopes])
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    per_subnet = Counter(s.subnet_id for s in scopes)
+
+    def _named(scope: DHCPScope) -> str:
+        # A subnet with a scope in two groups is listed twice (#7563).
+        group = (
+            f" in server group {groups.get(scope.group_id)!r}"
+            if per_subnet[scope.subnet_id] > 1
+            else ""
+        )
+        return f"{cidrs[scope.subnet_id]}{group} ({held.get(scope.id, 0)} reservation(s))"
+
+    listed = ", ".join(_named(s) for s in scopes)
+    windows = await db.scalar(
+        select(DHCPServer.id)
+        .where(
+            DHCPServer.server_group_id.in_([s.group_id for s in scopes]),
+            DHCPServer.driver == "windows_dhcp",
+        )
+        .limit(1)
+    )
+    # Step 4 is refused while the Windows server lacks the scope (#7563).
+    on_windows = (
+        ""
+        if windows is None
+        else (
+            ", then make the remaining scope anew on the Windows DHCP server at the "
+            "merged size (it keeps the old range after a merge, and step 4 is refused "
+            "until the scope is there; Windows takes one dynamic range per scope, so a "
+            "second dynamic pool cannot be added again)"
+        )
+    )
+    detail = (
+        f"{len(scopes)} DHCP scopes are on the source subnets: {listed}. Merge takes "
+        "one at most, and a scope cannot be moved or combined with another, so the "
+        "pools and settings of every other scope are lost. To keep the reserved "
+        "addresses, their host names and DNS names: (1) write down the pools, settings "
+        "and reservations of each scope that goes, then in its subnet use Bulk edit to set its static_dhcp addresses to allocated; (2) delete "
+        "that scope, then delete it permanently in Administration → Trash (superadmin); "
+        f"(3) merge{on_windows}; (4) set those addresses to static_dhcp again and add the pools "
+        "again. Each of those reservations loses its own description, options, client "
+        "ID and tags, and its device has no reservation until step 4. A scope deleted "
+        "with its reservations still in it takes their addresses and DNS names with it."
+    )
+    return detail
+
+
 async def preview_subnet_merge(
     db: AsyncSession,
     target: Subnet,
@@ -521,17 +603,12 @@ async def preview_subnet_merge(
     if len(scopes) == 1:
         surviving_scope = scopes[0]
     elif len(scopes) > 1:
-        # Group scopes per (group_id, subnet_id) — different groups
-        # serving different sources is the multi-scope case the V1
-        # design explicitly defers.
+        # Different groups serving different sources, or two scopes of one
+        # group: V1 picks no survivor either way.
         conflicts.append(
             MergeConflict(
                 type="multiple_dhcp_scopes",
-                detail=(
-                    f"{len(scopes)} DHCP scope(s) found across the source "
-                    "subnets. Merge supports at most one scope per merge "
-                    "set in V1 — delete or relocate the others first."
-                ),
+                detail=await _multiple_scopes_detail(db, sources, scopes),
             )
         )
 
@@ -569,14 +646,16 @@ async def preview_subnet_merge(
                     f"DHCP scope {trashed_name!r} ({trashed_id}) is in the Trash on "
                     "a source subnet and would be permanently deleted with it. "
                     "Restore it (Administration, Trash) or delete it "
-                    "permanently there first."
+                    "permanently there first. Deleting it permanently loses its "
+                    "pools and reservations for good, with any address and DNS "
+                    "name that went to the Trash with them."
                 ),
             )
         )
 
-    if scopes:
+    if surviving_scope is not None:
         # Even with a single survivor, surface a warning so operators
-        # know what's happening.
+        # know what's happening. With several, none is re-bound (#7563).
         warnings.append(
             "DHCP scope will be re-bound to the merged subnet. Pools and "
             "static assignments stay where they are."

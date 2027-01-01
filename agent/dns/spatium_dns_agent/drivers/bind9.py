@@ -3075,7 +3075,8 @@ def _key_file_refusal(zname: str) -> str:
         f"the zone name is {len(zname)} characters, too long to sign with "
         f"DNSSEC: the DNS server cannot write the key files it names after the "
         f"zone, and would serve the zone unsigned. A signed zone's name can be "
-        f"at most {limit} characters. Shorten the zone name or turn DNSSEC off"
+        f"at most {limit} characters. Shorten the zone name or turn DNSSEC off "
+        f"(if the parent holds a DS record for it, remove that first and wait out its TTL)"
     )
 
 

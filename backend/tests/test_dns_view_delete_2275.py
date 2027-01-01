@@ -60,7 +60,8 @@ async def _view(client: AsyncClient, hdr: dict, group_id: Any, name: str, cidr: 
     r = await client.post(
         f"/api/v1/dns/groups/{group_id}/views",
         headers=hdr,
-        json={"name": name, "match_clients": [cidr]},
+        # Most tests here make views for one network each (#7378 asks about that).
+        json={"name": name, "match_clients": [cidr], "acknowledge_refused_clients": True},
     )
     assert r.status_code == 201, r.text
     return r.json()["id"]

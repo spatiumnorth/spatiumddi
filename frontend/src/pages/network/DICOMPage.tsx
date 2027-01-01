@@ -1100,7 +1100,10 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
           <button
             type="button"
             onClick={() => previewMut.mutate(beginPreview())}
-            disabled={!csvText.trim() || previewMut.isPending}
+            // Off during an import: a late answer would replace its result (#6976).
+            disabled={
+              !csvText.trim() || previewMut.isPending || commitMut.isPending
+            }
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}

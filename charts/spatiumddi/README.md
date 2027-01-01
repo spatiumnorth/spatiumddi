@@ -42,7 +42,7 @@ Default login: **`admin` / `admin`** (forced password change on first login).
 ## Prerequisites
 
 - Kubernetes 1.31+
-- Helm 3.8+ (needed for OCI)
+- Helm 3.8+ (needed for OCI). CI and the appliance use Helm 4, which is the tested version
 - A StorageClass supporting `ReadWriteOnce` (Postgres, Redis, and
   agent state all use PVCs)
 - Ingress controller or LoadBalancer for external access (optional)
@@ -528,6 +528,12 @@ helm upgrade ddi oci://ghcr.io/spatiumnorth/charts/spatiumddi \
   --namespace spatiumddi --reset-then-reuse-values
 ```
 
+If you have ever set `image.tag` (the command of the console's "Manual upgrade"
+dialog does), both forms keep it: Helm reports the new chart as deployed while
+the old release goes on running. `helm get values ddi -n spatiumddi` shows it.
+Add `--set image.tag=` (empty) to the command, and the images follow the chart
+again.
+
 ### Changing the Redis password (#7123)
 
 Another `redis.auth.password` restarts Redis, the api, the worker and beat, and
@@ -557,7 +563,8 @@ of three ways:
   Dropping it from the chart sets it to 1 for a moment: one api pod stops,
   and the HPA restores `minReplicas` at its next sync (15 s by default). To
   avoid that, first hand the count to another field manager at its current
-  value (the Deployment is `<release>-spatiumddi-api`):
+  value (the Deployment is `<release>-spatiumddi-api`, or `<release>-api` when the
+  release name already contains `spatiumddi`):
 
   ```bash
   kubectl -n spatiumddi apply --server-side --field-manager=handover-to-hpa \
@@ -705,7 +712,8 @@ kubectl -n spatiumddi delete pvc -l app.kubernetes.io/instance=ddi
   `helm upgrade` against the same release name, or pre-create the
   secret and set `auth.existingSecret`.
 - **DNS agent can't reach control plane:** the chart sets
-  `CONTROL_PLANE_URL` to `http://<release>-spatiumddi-api.<ns>.svc.cluster.local:8000`.
+  `CONTROL_PLANE_URL` to `http://<release>-spatiumddi-api.<ns>.svc.cluster.local:8000`
+  (`<release>-api` when the release name already contains `spatiumddi`).
   Agents running outside the cluster need a different URL via a custom
   `values.yaml` override (not currently exposed — raise an issue).
 

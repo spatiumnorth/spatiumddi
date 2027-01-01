@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -244,6 +245,7 @@ function CertTargetEditorModal({
 
   const mut = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       if (!host.trim()) throw new Error("Host is required");
       // An emptied box must not move the check to 443 unasked (#6762).
       if (!port.trim()) throw new Error("Port is required");

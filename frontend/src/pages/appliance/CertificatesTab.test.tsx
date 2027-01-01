@@ -235,6 +235,11 @@ describe("Web UI certificate only when asked for (#6426)", () => {
       expect(vi.mocked(applianceAcmeApi.issue).mock.calls[0][0].activate).toBe(
         tick,
       );
+      // #7582: the account goes with the order, not ahead of it.
+      expect(applianceAcmeApi.setAccount).not.toHaveBeenCalled();
+      expect(
+        vi.mocked(applianceAcmeApi.issue).mock.calls[0][0].account,
+      ).toMatchObject({ directory_url: expect.stringMatching(/^https:/) });
     },
   );
 });

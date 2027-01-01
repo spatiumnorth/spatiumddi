@@ -64,7 +64,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
-from app.core.dns_names import host_in_zone_error_for_user
+from app.core.dns_names import host_in_zone_error_for_user, same_dns_name
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
 from app.models.audit import AuditLog
@@ -160,6 +160,10 @@ _OPERATOR_MIRROR_FIELDS: tuple[str, ...] = (
 # Snapshot key holding the address's ``ip_mac_history`` rows (#4913); not an
 # ``ip_address`` column, so ``_restore_operator_fields`` ignores it.
 _MAC_HISTORY_KEY = "mac_history"
+
+# Snapshot key holding the name of an address that was kept out of DNS (#6421),
+# so the row a Trash restore re-creates stays out of it.
+_KEPT_OUT_KEY = "kept_out_of_dns"
 
 # Snapshot key holding the row a reservation took over, as it was before (#6488,
 # #6489): what releasing the reservation gives back. Lives as long as the
@@ -495,6 +499,31 @@ async def static_hostname_cname_error(
     )
 
 
+async def _kept_out_of_dns(db: AsyncSession, row: IPAddress) -> bool:
+    """Is ``row`` an address with nothing in DNS: no forward zone, no additional
+    zone and no record of its own? That is what DNS Zone "None" leaves (#2466,
+    #6421). Nothing stores the choice itself, so a row that never had a zone to
+    publish into reads the same.
+    """
+    from app.api.v1.ipam.router import _has_host_records  # noqa: PLC0415
+
+    return (
+        row.forward_zone_id is None
+        and not row.extra_zone_ids
+        and not await _has_host_records(db, row)
+    )
+
+
+async def _kept_out_of_a_zone(db: AsyncSession, row: IPAddress) -> bool:
+    """:func:`_kept_out_of_dns`, in a subnet that has a zone to publish into."""
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+
+    if not await _kept_out_of_dns(db, row):
+        return False
+    subnet = await db.get(Subnet, row.subnet_id)
+    return subnet is not None and await _resolve_effective_zone(db, subnet) is not None
+
+
 async def static_hostname_taken_warnings(
     db: AsyncSession,
     scope: DHCPScope,
@@ -786,11 +815,18 @@ async def upsert_ipam_for_static(
     kept: list[str] | None = None,
     audits: list[AuditLog] | None = None,
     guard: Callable[[IPAddress], str | None] | None = None,
+    dns_settled: bool = False,
 ) -> str | None:
     """Create or update the IPAM row mirroring a static DHCP assignment.
 
     Audited as ``ip_address`` (create when the address row is new, update when
     a field changed), attributed to ``user`` (#4240).
+
+    An address that is out of DNS stays out of it (#6421): a later change of
+    its reservation that keeps the DNS name publishes nothing, also when the
+    reservation moves or comes back from the Trash. A new reservation and a
+    new name publish. ``dns_settled`` is for IPAM's own save, which has already
+    decided what the address has in DNS.
 
     A reservation that moved takes the DNS aliases and device records of its
     old address with it (#6025). When one cannot move, because the new address
@@ -859,6 +895,17 @@ async def upsert_ipam_for_static(
         if refusal is not None:
             return refusal
     audit_before = None if created else _mirror_audit_view(row)
+    # #6421 — read before anything below rewrites the row: was this already
+    # the reservation's address (or an existing one it is being written onto),
+    # and under the same DNS name?
+    edits_named_row = (
+        not created
+        and not row.auto_from_lease
+        and (action != "create" or row.static_assignment_id == str(st.id))
+        and same_dns_name(row.hostname, st.hostname)
+    )
+    # For a move, what the address left behind says instead.
+    moved_kept_out: bool | None = None
     description_before = row.description
     # What releasing the reservation has to give back (#6488, #6489).
     taken: dict[str, Any] | None = None
@@ -928,6 +975,11 @@ async def upsert_ipam_for_static(
     await _lock_hand_overs(db, left, others, also=[row], gone=[st], moving=True)
     for old in left:
         if old.status == "static_dhcp":
+            # #6421 — asked first: a taken-over row is given back below, and the
+            # reservation's move from it is a move all the same.
+            moved_kept_out = same_dns_name(old.hostname, st.hostname) and await _kept_out_of_dns(
+                db, old
+            )
             # A row taken over from another host, or the gateway's, goes back
             # to what it was, with everything that hangs off it.
             state = _state_to_give_back(st, old, subnet_row, moving=True)
@@ -1012,7 +1064,10 @@ async def upsert_ipam_for_static(
     # Restore any operator-authored columns captured when this reservation's
     # mirror was deleted (lossless Trash restore, #630), then clear the
     # snapshot so it can't go stale or re-apply on a later ordinary edit.
+    restored_kept_out = False
     if st.ipam_metadata_snapshot:
+        was_kept_out = st.ipam_metadata_snapshot.get(_KEPT_OUT_KEY)
+        restored_kept_out = was_kept_out is not None and same_dns_name(was_kept_out, st.hostname)
         _restore_operator_fields(row, st.ipam_metadata_snapshot)
         await _restore_mac_history(
             db, row.id, st.ipam_metadata_snapshot.get(_MAC_HISTORY_KEY) or []
@@ -1056,7 +1111,12 @@ async def upsert_ipam_for_static(
     # Run even when the reservation carries no name: the sync then retracts
     # the A / PTR an earlier name published, rather than leaving them served
     # for a name the row no longer carries.
-    if subnet_row is not None:
+    # #6421 — but not to publish an address that is out of DNS: with no zone
+    # the sync reads "the subnet's".
+    stay_out = dns_settled or (
+        moved_kept_out if moved_kept_out is not None else edits_named_row or restored_kept_out
+    )
+    if subnet_row is not None and not (stay_out and await _kept_out_of_dns(db, row)):
         try:
             # #2104 — keep the row in the zone it was put in (#493): with no
             # zone the sync resolves the subnet's and re-homes the host.
@@ -1962,8 +2022,8 @@ async def remirror_available_rows_with_live_leases(
 
     Operator edits (``user_modified_at``) are respected the way the
     integration mirrors respect them. A row an operator edited AFTER the lease
-    was last seen (its grant or renewal, #6144; a polled lease's last poll) is
-    their later word, and the backstop leaves it alone
+    was last seen (its grant or renewal, #6144, #6155) is their later word, and
+    the backstop leaves it alone
     (the lease's own next report still takes it, as it always has). A row
     edited before that is mirrored, but its hostname stays the operator's.
 
@@ -2275,6 +2335,10 @@ async def _delete_mirror_row(
         # reservation before we hard-delete the mirror, so a Trash restore is
         # lossless (#630). The last mirror row wins — there is realistically one.
         snapshot = _snapshot_operator_fields(row)
+        # ...that it was out of DNS (#6421), asked before the retraction below
+        # and only of a subnet that has a zone to be kept out of...
+        if (row.hostname or "").strip() and await _kept_out_of_a_zone(db, row):
+            snapshot = {**(snapshot or {}), _KEPT_OUT_KEY: row.hostname}
         # ...and the MAC history, which cascades off the row (#4913).
         history = await _snapshot_mac_history(db, row)
         if history:
@@ -3352,7 +3416,7 @@ async def _sync_trashed_static(
         if perm_warning is not None:
             return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
         row.static_assignment_id = None
-        notice = reservation_removed(acting_user, linked, address_state(row), was, in_trash=True)
+        notice = reservation_removed(acting_user, linked, address_state(row), in_trash=True)
         audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
@@ -3497,6 +3561,8 @@ async def _take_row_back(
     st: DHCPStaticAssignment,
     was: AddressState,
     user: User | None,
+    *,
+    dns_settled: bool,
 ) -> tuple[IPAMStaticSync | None, str | None]:
     """Give a rewritten mirrored row back to its reservation (#6934): one made
     before the takeover locked its row (#6870).
@@ -3556,7 +3622,14 @@ async def _take_row_back(
         notes: list[str] = []
         # Writes the row, its DNS and audit row, and locks it against the sync.
         await upsert_ipam_for_static(
-            db, scope, st, action="update", user=user, warnings=notes, asked=asked
+            db,
+            scope,
+            st,
+            action="update",
+            user=user,
+            warnings=notes,
+            asked=asked,
+            dns_settled=dns_settled,
         )
         # The notes name what changed; else say that the row went back.
         notice = " ".join(notes) or note
@@ -3579,6 +3652,7 @@ async def sync_static_for_ipam_row(
     created_by_user_id: uuid.UUID | None = None,
     user: User | None = None,
     was: AddressState | None = None,
+    publish: bool = False,
 ) -> IPAMStaticSync:
     """Keep the DHCP reservation for an IPAM row in step with the row (#1628).
 
@@ -3603,7 +3677,12 @@ async def sync_static_for_ipam_row(
 
     ``was`` is the row as it stood before the caller's edit (``None`` for a new
     address). It tells a change the caller asked for from one this sync makes
-    on its own, which the result's ``notice`` names (#6120).
+    on its own, which the result's ``notice`` names (#6120). A removed
+    reservation is named there either way (#7396).
+
+    ``publish``: the caller has not published ``row`` itself, so its DNS records
+    come from here (Re-provision). Otherwise an address that is out of DNS stays
+    out of it (#6421).
 
     Driver push + agent wake mirror ``api/v1/dhcp/statics.py``; a Windows /
     cloud push failure propagates so the caller's transaction rolls back,
@@ -3629,7 +3708,9 @@ async def sync_static_for_ipam_row(
 
     if linked is not None and was is not None and _still_the_reservations(linked, row, was):
         if linked.deleted_at is None:
-            done, back_note = await _take_row_back(db, row, linked, was, acting_user)
+            done, back_note = await _take_row_back(
+                db, row, linked, was, acting_user, dns_settled=not publish
+            )
             if done is not None:
                 return done
             taken_back = True
@@ -3655,7 +3736,7 @@ async def sync_static_for_ipam_row(
         # The row is the caller's to keep (it merely changed status) — do NOT
         # detach_ipam_for_static here, which would free the row itself.
         row.static_assignment_id = None
-        notice = reservation_removed(acting_user, linked, address_state(row), was)
+        notice = reservation_removed(acting_user, linked, address_state(row))
         audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
@@ -3768,7 +3849,9 @@ async def sync_static_for_ipam_row(
                 hostname_changed="hostname" in changed_fields,
             )
             collect_wake(dhcp_group_channel(scope.group_id))
-        await upsert_ipam_for_static(db, scope, linked, action="update", user=acting_user)
+        await upsert_ipam_for_static(
+            db, scope, linked, action="update", user=acting_user, dns_settled=not publish
+        )
         moved = await settle_moved_reservation(db, scope, linked, removed, user=acting_user)
         notice = " ".join(filter(None, [back_note, notice, *moved])) or None
         _audit_static_change(
@@ -3843,7 +3926,13 @@ async def sync_static_for_ipam_row(
             # may just have typed.
             notes: list[str] = []
             await upsert_ipam_for_static(
-                db, scope, existing, action="update", user=acting_user, warnings=notes
+                db,
+                scope,
+                existing,
+                action="update",
+                user=acting_user,
+                warnings=notes,
+                dns_settled=not publish,
             )
             if was is not None and was.is_reservation:
                 notes.insert(0, reservation_linked(str(row.address)))
@@ -3893,7 +3982,9 @@ async def sync_static_for_ipam_row(
     await db.flush()
     removed = await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, action="create", user=acting_user)
+    await upsert_ipam_for_static(
+        db, scope, st, action="create", user=acting_user, dns_settled=not publish
+    )
     moved = await settle_moved_reservation(db, scope, st, removed, user=acting_user)
     _audit_static_change(
         db,
