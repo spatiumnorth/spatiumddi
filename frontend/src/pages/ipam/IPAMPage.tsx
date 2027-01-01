@@ -7133,6 +7133,12 @@ export function SubnetDetail({
                     ` · ${dnsDriftSummary.missing} missing`}
                   {!!dnsDriftSummary.blocked &&
                     ` · ${dnsDriftSummary.blocked} held by a CNAME`}
+                  {!!dnsDriftSummary.reverse_zones_to_create?.length &&
+                    ` · Sync DNS also creates ${
+                      dnsDriftSummary.reverse_zones_to_create.length === 1
+                        ? `reverse zone ${dnsDriftSummary.reverse_zones_to_create[0]}`
+                        : `${dnsDriftSummary.reverse_zones_to_create.length} reverse zones`
+                    }`}
                 </span>
               </div>
               <button
@@ -9092,6 +9098,37 @@ export function DnsSyncModal({
               )}
 
               <WarningNotes notes={data.zone_warnings} />
+
+              {/* #6882 — what Apply will make, by the API's own judgement. */}
+              {!result &&
+                !!data.reverse_zones_to_create?.length &&
+                data.missing.length +
+                  data.mismatched.length +
+                  data.stale.length >
+                  0 && (
+                  <p
+                    role="status"
+                    className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+                  >
+                    Apply first creates{" "}
+                    {data.reverse_zones_to_create.length === 1
+                      ? "the reverse zone"
+                      : `${data.reverse_zones_to_create.length} reverse zones`}{" "}
+                    <span
+                      className="font-mono break-all"
+                      title={data.reverse_zones_to_create.join("\n")}
+                    >
+                      {summarizeZoneNames(data.reverse_zones_to_create)}
+                    </span>
+                    , whatever is ticked below, and each address you apply gets
+                    its PTR record there. Other PTR records of{" "}
+                    {data.reverse_zones_to_create.length === 1
+                      ? "that zone"
+                      : "those zones"}
+                    , such as a gateway&apos;s, are listed afterwards: open Sync
+                    DNS again to write them.
+                  </p>
+                )}
 
               {result && (
                 <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">

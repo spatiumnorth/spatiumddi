@@ -11121,6 +11121,9 @@ class DnsSyncPreviewResponse(BaseModel):
     # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
     # whose forward zone is served in every view: the other views get none.
     reverse_view_gap: str | None = None
+    # #6882 — the reverse zones Sync DNS makes when it is applied, on every
+    # scope: the console's Apply runs the reverse-zone backfill first.
+    reverse_zones_to_create: list[str] = []
     # #6157 — zones of the scope an agentless DNS server does not have, and why.
     zone_warnings: list[str] = []
     missing: list[_DnsSyncMissingResp]
@@ -11190,6 +11193,7 @@ class DnsSyncSummaryResponse(BaseModel):
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
+    reverse_zones_to_create: list[str] = []
     zone_warnings: list[str] = []
 
 
@@ -11223,6 +11227,7 @@ async def dns_sync_summary(
         held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
     )
 
@@ -11250,6 +11255,7 @@ async def dns_sync_preview(
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=await _dns_sync_missing(db, report.missing),
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
@@ -11820,6 +11826,7 @@ async def dns_sync_preview_block(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=await _dns_sync_missing(db, report.missing),
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
@@ -11906,6 +11913,7 @@ async def dns_sync_preview_space(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=await _dns_sync_missing(db, report.missing),
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
