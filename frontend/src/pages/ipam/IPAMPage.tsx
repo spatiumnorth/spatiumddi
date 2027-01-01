@@ -4039,6 +4039,10 @@ export function AddAddressModal({
     })),
   });
   const allPools = poolQueries.flatMap((q) => q.data ?? []);
+  // #6494 — the pools this reader cannot be shown: a range may be DHCP's.
+  const poolsUnknown =
+    dhcpOn &&
+    (tenantUser || !!dhcpScopesError || poolQueries.some((q) => q.isError));
 
   // Which dynamic pool does the manually-entered IP fall in, if any?
   // In-pool allocation is allowed (#631) — the server returns a soft,
@@ -4451,12 +4455,13 @@ export function AddAddressModal({
             {presetRange && (
               <div className="mb-2 rounded-md border border-emerald-400/40 bg-emerald-500/[0.06] px-3 py-2 text-xs">
                 <div className="mb-1 text-emerald-700 dark:text-emerald-400">
-                  Allocating from free range{" "}
+                  Allocating from {poolsUnknown ? "the" : "free"} range{" "}
                   <span className="font-mono">
                     {intToIpv4(presetRange.startIpInt)} –{" "}
                     {intToIpv4(presetRange.endIpInt)}
                   </span>{" "}
-                  ({presetRange.endIpInt - presetRange.startIpInt + 1} free)
+                  ({presetRange.endIpInt - presetRange.startIpInt + 1}{" "}
+                  {poolsUnknown ? "not allocated in IPAM" : "free"})
                 </div>
                 <div className="flex flex-wrap gap-1">
                   <button
@@ -6276,7 +6281,7 @@ export function SubnetDetail({
   // not asked of a user without it (#3466), whom it would refuse on every
   // opening of the subnet (and so of every IP detail opened from it).
   const canReadScopes = perms.can("read", "dhcp_scope");
-  const { data: dhcpScopes = [] } = useQuery({
+  const { data: dhcpScopes = [], isError: scopesFailed } = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnet.id],
     queryFn: () => dhcpApi.listScopesBySubnet(subnet.id),
     enabled: dhcpOn && !tenantUser && canReadScopes,
@@ -6289,6 +6294,16 @@ export function SubnetDetail({
     })),
   });
   const allPools = allPoolQueries.flatMap((q) => q.data ?? []);
+  // #6494 — with DHCP on but the pools not readable, an address the table
+  // would call free may be the DHCP server's, so the table does not say it.
+  const poolsUnknown =
+    dhcpFeatureReady &&
+    dhcpFeature("core.dhcp") &&
+    (tenantUser ||
+      !canReadScopes ||
+      scopesFailed ||
+      allPoolQueries.some((q) => q.isError));
+  const freeWord = poolsUnknown ? "not allocated in IPAM" : "free";
 
   // Manual refresh — bust every query the subnet panel consumes. Broad
   // keys (``dhcp-pools``, ``dhcp-leases``) match all per-scope variants
@@ -7345,6 +7360,12 @@ export function SubnetDetail({
             </div>
           ) : (
             <>
+              {poolsUnknown && (
+                <p className="px-4 py-2 text-xs text-muted-foreground">
+                  This subnet&apos;s DHCP pools are not visible to your role, so
+                  an address that is not allocated in IPAM may belong to DHCP.
+                </p>
+              )}
               <div className="mb-2 flex items-center gap-2 px-1 max-md:flex-wrap">
                 <div className="min-w-0 flex-1 max-md:basis-full">
                   <TagFilterChips
@@ -7795,8 +7816,10 @@ export function SubnetDetail({
                             }}
                             title={
                               canAllocate
-                                ? `Allocate an IP from this free range (${count} available)`
-                                : `${count} free`
+                                ? poolsUnknown
+                                  ? `Allocate an IP from this range (${count} not allocated in IPAM)`
+                                  : `Allocate an IP from this free range (${count} available)`
+                                : `${count} ${freeWord}`
                             }
                           >
                             <td
@@ -7805,7 +7828,7 @@ export function SubnetDetail({
                             >
                               <span className="font-mono">{label}</span>
                               <span className="ml-2 opacity-70">
-                                · {count} free
+                                · {count} {freeWord}
                               </span>
                               {canAllocate && (
                                 <span className="ml-2 opacity-60">
