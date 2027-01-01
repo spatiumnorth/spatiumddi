@@ -3,7 +3,7 @@
 # Issue #127, Phase 1 — LMDB backend, no external DB dependency.
 # Multi-arch: linux/amd64, linux/arm64 (non-negotiable #11)
 #
-# ⚠️ alpine:3.24 ships pdns 5.0.7 (3.23 shipped 5.0.5; 3.22 shipped 4.9.5) —
+# ⚠️ alpine:3.24 ships pdns 5.0 (3.23 shipped 5.0.5; 3.22 shipped 4.9.5) —
 # READ THIS BEFORE TOUCHING THE BASE OR THE ENTRYPOINT (issue #638).
 #
 # PowerDNS 5.0 performs an AUTOMATIC, SILENT, IRREVERSIBLE LMDB schema
@@ -63,12 +63,13 @@ FROM alpine:3.24 AS runtime
 # explicit lower bounds — they pin the fixed version AND guarantee the
 # rebuild. Bump the bound when a new CVE lands.
 #
-# * ``bind-tools`` ``>=9.20.29-r0`` — 7 HIGH CVEs fixed in that release
-#   (#1218; see the bind9 image's Dockerfile for the list).
-# * ``pdns`` ``>=5.0.7-r0`` — no CVE; a floor so the version is a
-#   ``versions.json`` component (#1240) the weekly upstream check can see. Only ``dig`` is
-#   wanted here, but pdns also drags ``bind-libs`` transitively for the
-#   DNS-name parser, and both come from the same source package.
+# * ``pdns`` ``>=5.0.10-r0`` — PowerDNS advisories 2026-13 and 2026-14.
+#   A ``versions.json`` component (#1240), so the weekly upstream check
+#   can see it.
+# * ``bind-tools`` ``>=9.20.30-r0`` — see the bind9 image's Dockerfile
+#   for the CVEs behind this floor. Only ``dig`` is wanted here, but
+#   pdns also drags ``bind-libs`` transitively for the DNS-name parser,
+#   and both come from the same source package.
 # * ``libcrypto3`` / ``libssl3`` ``>=3.5.7-r0`` — CVE-2026-45447 (HIGH,
 #   OpenSSL). The 3.24 base already satisfies it; the bound is kept
 #   because it still busts a pre-3.24 cache layer.
@@ -82,8 +83,8 @@ ARG APK_SNAPSHOT=dev
 RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
  && apk upgrade --no-cache \
  && apk add --no-cache \
-      'pdns>=5.0.7-r0' pdns-backend-lmdb \
-      'bind-tools>=9.20.29-r0' \
+      'pdns>=5.0.10-r0' pdns-backend-lmdb \
+      'bind-tools>=9.20.30-r0' \
       tini su-exec \
       python3 py3-pip \
       libcap \
