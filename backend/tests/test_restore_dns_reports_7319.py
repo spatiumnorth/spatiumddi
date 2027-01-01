@@ -77,6 +77,17 @@ def _transfers_from(site: Site, agent: Agent) -> None:
     site.monkeypatch.setattr(pfs, "pull_zone_records_signed", pull)
 
 
+async def _turn(site: Site, group: uuid.UUID, agent: Agent, on: bool) -> None:
+    """`agent` is the only server of its group. With #7472 the API asks before such a server
+    is turned off, and the second field is the answer. Without #7472 it is ignored."""
+    resp = await site.client.put(
+        f"/api/v1/dns/groups/{group}/servers/{agent.server_id}",
+        json={"is_enabled": on, "acknowledge_service_loss": True},
+        headers=site.headers,
+    )
+    assert resp.status_code == 200, resp.text
+
+
 async def _sync_with_server(site: Site, group: uuid.UUID, zone: uuid.UUID) -> Any:
     return await site.client.post(
         f"/api/v1/dns/groups/{group}/zones/{zone}/sync-with-server",
@@ -290,20 +301,14 @@ async def test_a_server_that_is_turned_on_again_takes_the_names_out(site: Site, 
     """What waits for a server is dropped as it is turned on, since it writes all its zones.
     The names to take out are the exception, unless one was added again meanwhile."""
     group, (agent,) = await site.group("powerdns")
-
-    async def turned(on: bool) -> None:
-        server = f"/api/v1/dns/groups/{group}/servers/{agent.server_id}"
-        resp = await site.client.put(server, json={"is_enabled": on}, headers=site.headers)
-        assert resp.status_code == 200, resp.text
-
     zone = await site.dynamic_zone(group, ZONE)
     await site.add(group, zone, "www", "192.0.2.1")
     await agent.sync()
     if case == "off-in-the-backup":
-        await turned(False)
+        await _turn(site, group, agent, False)
     dump = await site.backup()
     if case == "off-in-the-backup":
-        await turned(True)
+        await _turn(site, group, agent, True)
         await agent.read_back(ZONE)
     await site.add(group, zone, "new", "192.0.2.3")
     await agent.sync()
@@ -313,11 +318,11 @@ async def test_a_server_that_is_turned_on_again_takes_the_names_out(site: Site, 
     await site.restore(dump)
 
     if case != "off-in-the-backup":
-        await turned(False)
+        await _turn(site, group, agent, False)
     if case == "added-again":
         await site.add(group, zone, "new", "192.0.2.33")
         left["new"] = "192.0.2.33"
-    await turned(True)
+    await _turn(site, group, agent, True)
     await agent.sync()
     assert agent.a_records(ZONE) == left
 
@@ -351,14 +356,11 @@ async def test_a_server_that_was_off_does_not_wait_for_its_own_reports(site: Sit
     zone = await site.dynamic_zone(group, ZONE)
     await site.add(group, zone, "www", "192.0.2.1")
     await agent.sync()
-    server = f"/api/v1/dns/groups/{group}/servers/{agent.server_id}"
-    resp = await site.client.put(server, json={"is_enabled": False}, headers=site.headers)
-    assert resp.status_code == 200, resp.text
+    await _turn(site, group, agent, False)
     dump = await site.backup()
     await site.restore(dump)
 
-    resp = await site.client.put(server, json={"is_enabled": True}, headers=site.headers)
-    assert resp.status_code == 200, resp.text
+    await _turn(site, group, agent, True)
     assert (await site.row(DNSServer, agent.server_id)).zone_resync_pending_since is None
     assert (await agent.ingest(ZONE, ("old", "192.0.2.9")))["skipped"] == "awaiting_restored_zone"
     writes = agent.full_writes
@@ -380,10 +382,8 @@ async def test_a_zone_in_the_trash_is_not_waited_for(site: Site) -> None:
     assert resp.status_code in (200, 204), resp.text
     await agent.sync()
 
-    server = f"/api/v1/dns/groups/{group}/servers/{agent.server_id}"
-    for enabled in (False, True):
-        resp = await site.client.put(server, json={"is_enabled": enabled}, headers=site.headers)
-        assert resp.status_code == 200, resp.text
+    for on in (False, True):
+        await _turn(site, group, agent, on)
     assert (await site.row(DNSServer, agent.server_id)).zone_resync_pending_since is not None
     assert (await agent.ingest(ZONE, ("laptop", "192.0.2.50")))["added"] == 1
 
