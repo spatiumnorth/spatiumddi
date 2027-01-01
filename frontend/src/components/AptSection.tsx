@@ -578,6 +578,7 @@ export function AptSection({
               />
               <input
                 className={cn(inputCls, "flex-1")}
+                autoComplete="new-password"
                 type="password"
                 placeholder={a.password_set ? "•••• (stored)" : "password"}
                 value={a.password}

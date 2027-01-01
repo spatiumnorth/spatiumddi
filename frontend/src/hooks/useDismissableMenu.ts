@@ -55,14 +55,19 @@ export function useDismissableMenu({
     // layer and so is the Esc. The blur handler on the container
     // normally closes the menu before that can happen; this is the
     // backstop, so a missed blur cannot yank focus back behind the
-    // layer the operator is in.
+    // layer the operator is in. An element AROUND the menu counts as
+    // nowhere too: Safari does not focus a button on click, it focuses
+    // the nearest focusable ancestor, such as a <main> that a dialog's
+    // focus return once gave a tabindex (#7175).
     const onDocKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.isComposing) return;
       const active = document.activeElement;
       const inMenu =
         !active ||
         active === document.body ||
-        (containerRef.current?.contains(active) ?? false);
+        (containerRef.current !== null &&
+          (containerRef.current.contains(active) ||
+            active.contains(containerRef.current)));
       if (!inMenu) return;
       e.preventDefault();
       e.stopPropagation();

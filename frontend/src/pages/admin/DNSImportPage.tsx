@@ -1389,6 +1389,7 @@ function PowerDNSPullForm({
             </p>
             <input
               id="dnsimport-api-key"
+              autoComplete="new-password"
               type="password"
               value={state.apiKey}
               onChange={(e) =>
@@ -1788,6 +1789,7 @@ function TechnitiumPullForm({
             </p>
             <input
               id="dnsimport-api-key-2"
+              autoComplete="new-password"
               type="password"
               value={state.apiToken}
               onChange={(e) =>

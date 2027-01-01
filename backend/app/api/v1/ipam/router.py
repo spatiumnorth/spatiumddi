@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, NamedTuple, cast
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import (
     AfterValidator,
@@ -6397,16 +6398,13 @@ class IPAddressUpdate(BaseModel):
 
     @field_validator("hostname")
     @classmethod
-    def hostname_valid(cls, v: str | None) -> str | None:
+    def blank_hostname(cls, v: str | None) -> str | None:
         # Update-path hostname is optional. ``None`` (omitted) leaves it
-        # untouched; an empty string clears it. A non-empty value must be a
-        # valid RFC 1123 host name (issue #597 — the update path previously
-        # validated nothing).
-        if v is None:
+        # untouched; an empty string clears it. A non-empty value is judged
+        # in the handler, which knows whether it changed (#7171).
+        if v is None or v.strip():
             return v
-        if v.strip() == "":
-            return ""
-        return validate_hostname(v, preserve_case=True)
+        return ""
 
     @field_validator("status")
     @classmethod
@@ -12929,6 +12927,23 @@ async def update_address(
     await _require_ip_writable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id, "write")
     _refuse_tenant_shared_refs(db, body, ip)
+
+    # A changed name must be a valid RFC 1123 host name (#597). The stored
+    # one sent back as it is must not block the edit (#7171).
+    if body.hostname and body.hostname != ip.hostname:
+        try:
+            body.hostname = validate_hostname(body.hostname, preserve_case=True)
+        except ValueError as exc:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("body", "hostname"),
+                        "msg": f"Value error, {exc}",
+                        "input": body.hostname,
+                    }
+                ]
+            ) from exc
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
     # here would be overwritten on the next pull cycle, so refuse outright —

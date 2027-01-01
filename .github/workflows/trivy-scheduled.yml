@@ -70,9 +70,7 @@ jobs:
           # backend is pinned to ``runtime`` — the documented production stage
           # (backend/Dockerfile); its final ``dev`` stage only layers test
           # tooling on top, which we don't ship-scan. frontend's last stage is
-          # already the nginx ``runtime``, so no target is needed;
-          # ``VITE_APP_VERSION`` defaults to ``dev`` in the Dockerfile and is
-          # irrelevant to a CVE scan.
+          # already the nginx ``runtime``, so no target is needed.
           specs=(
             "kea|agent/dhcp/images/kea/Dockerfile|.|"
             "bind9|agent/dns/images/bind9/Dockerfile|.|"
