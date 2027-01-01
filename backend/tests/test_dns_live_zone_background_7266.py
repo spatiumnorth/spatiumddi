@@ -413,6 +413,40 @@ async def test_the_zones_own_sync_takes_over_only_for_who_manages_the_group(
     assert zone is not None and not zone.agentless_create_error
 
 
+async def test_a_record_editor_syncs_a_zone_that_only_another_server_still_waits_for(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = install(monkeypatch, "cloudflare")
+    _live(world, "cloudflare")
+    grp, srv = await _group(db_session, "cloudflare")
+    zone = DNSZone(
+        group_id=grp.id,
+        name=ZONE,
+        zone_type="primary",
+        kind="forward",
+        agentless_created_server_ids=[str(srv.id)],
+        agentless_create_due_at=datetime.now(UTC),
+    )
+    db_session.add(zone)
+    await db_session.commit()
+    gid, zid = grp.id, zone.id
+    editor = await _role_headers(
+        db_session,
+        [{"action": "read", "resource_type": t} for t in ("dns_zone", "dns_group")]
+        + [{"action": a, "resource_type": "dns_record"} for a in ("read", "write")],
+    )
+    r = await client.post(
+        f"/api/v1/dns/groups/{gid}/zones/{zid}/sync-with-server",
+        headers=editor,
+        json={"apply": True},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["imported"] > 0
+    db_session.expire_all()
+    row = await db_session.get(DNSZone, zid)
+    assert row is not None and row.agentless_create_due_at is not None
+
+
 @pytest.mark.parametrize("driver", ["cloudflare", "linode", "hetzner", "digitalocean"])
 @pytest.mark.parametrize("via", ["permanent", "trash"])
 async def test_deleting_a_refused_zone_leaves_the_live_one(

@@ -14378,7 +14378,10 @@ async def sync_zone_with_server_endpoint(
     primary: DNSServer | None = None
     if body.apply and zone.agentless_create_due_at is not None:
         primary = await resolve_primary_server(db, zone)
-        takes_over = primary is not None and is_agentless(primary.driver)
+        # About the server that is read: another one of the group may still wait.
+        takes_over = primary is not None and await agentless_held.waits_for_create(
+            db, zone, primary
+        )
         if takes_over and not user_has_permission(current_user, "write", "dns_group", group_id):
             raise HTTPException(
                 status_code=403,
