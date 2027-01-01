@@ -4417,8 +4417,9 @@ def _windows_primary_in_place_of(
     return (
         f"the server has a primary zone of this name, which answers for these names "
         f"itself and {does}, while SpatiumDDI holds a {zone.zone_type} zone. An earlier "
-        "version made such a zone empty: delete it in DNS Manager on the server and "
-        f"make the {zone.zone_type} zone there by hand."
+        "version made such zones, empty. Look at it in DNS Manager on the server: if it "
+        "holds only its SOA and NS records, delete it there and make the "
+        f"{zone.zone_type} zone by hand."
     )
 
 

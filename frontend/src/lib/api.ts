@@ -665,9 +665,9 @@ export interface DnsSyncPreview {
   /** #1932 — why the subnet has no reverse zone when its DNS group runs a
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
+  reverse_zone_skipped_reason?: string | null;
   // #6882 — reverse zones that Apply creates before it writes anything.
   reverse_zones_to_create?: string[];
-  reverse_zone_skipped_reason?: string | null;
   /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
    * whose forward zone is served in every view; the other views get none. */
   reverse_view_gap?: string | null;
@@ -713,9 +713,9 @@ export interface DnsSyncSummary {
   /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
   held_back?: number;
   /** Why the counts say nothing about some PTRs, as on the preview. */
+  reverse_zone_skipped_reason?: string | null;
   // #6882 — reverse zones that Apply creates before it writes anything.
   reverse_zones_to_create?: string[];
-  reverse_zone_skipped_reason?: string | null;
   reverse_view_gap?: string | null;
   zone_warnings?: string[];
 }

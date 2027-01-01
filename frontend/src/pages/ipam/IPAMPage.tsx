@@ -5015,7 +5015,6 @@ const ADDRESS_COLUMNS = [
   "pool",
   "dns",
 ] as const;
-// ``dns`` reads the DNS sync state, so it goes with ``core.dns`` (#2135).
 /** #7563 — a status change leaves a DHCP reservation in place for a user who
  *  may not delete reservations. While the rights are unread, the dialogs keep
  *  warning of the delete. */
@@ -5023,6 +5022,7 @@ function keepsReservations(perms: ReturnType<typeof usePermissions>): boolean {
   return !perms.unanswered && !perms.can("delete", "dhcp_static");
 }
 
+// ``dns`` reads the DNS sync state, so it goes with ``core.dns`` (#2135).
 function addressColumns(dhcpOn: boolean, dnsOn: boolean) {
   return ADDRESS_COLUMNS.filter(
     (c) => (dhcpOn || c !== "pool") && (dnsOn || c !== "dns"),
