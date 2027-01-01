@@ -65,10 +65,12 @@ from app.services.approvals.service import (
     DecisionError,
     approval_refusal,
     approve_change_request,
+    approve_noop_reason,
     count_change_requests,
     get_change_request,
     list_change_requests,
     mark_cancelled,
+    not_made_reason,
     reject_change_request,
     scope_drift_refusal,
 )
@@ -107,6 +109,12 @@ class ChangeRequestResponse(BaseModel):
     # server's own refusal text when a pending row is refused.
     can_approve: bool = False
     approve_blocked_reason: str | None = None
+    # Why an ``executed`` request's change was not carried out (#7424); null
+    # when it was, or when nothing was left to change (``result.idempotent``).
+    not_made: str | None = None
+    # Why approving this pending row would change nothing (#7424). Only the
+    # single GET fills it.
+    approve_noop_reason: str | None = None
 
 
 class DecisionBody(BaseModel):
@@ -194,6 +202,7 @@ def _cr_to_response(cr: ChangeRequest, viewer: User) -> ChangeRequestResponse:
         decided_by_display=cr.decided_by_display,
         decision_note=cr.decision_note,
         result=cr.result,
+        not_made=not_made_reason(cr.result),
         error=cr.error,
         expires_at=cr.expires_at,
         decided_at=cr.decided_at,
@@ -206,7 +215,8 @@ def _cr_to_response(cr: ChangeRequest, viewer: User) -> ChangeRequestResponse:
 async def _cr_to_response_with_drift(
     db: DB, cr: ChangeRequest, viewer: User
 ) -> ChangeRequestResponse:
-    """:func:`_cr_to_response`, plus the scope-drift refusal the press would give (#5142).
+    """:func:`_cr_to_response`, plus the scope-drift refusal the press would give (#5142)
+    and whether it would change nothing (#7424).
 
     Without it a pending row whose scope drifted since it was queued reads as
     approvable to every approver, and on every reload, until a press is
@@ -220,6 +230,8 @@ async def _cr_to_response_with_drift(
         if drift is not None:
             item.can_approve = False
             item.approve_blocked_reason = str(drift)
+        else:
+            item.approve_noop_reason = await approve_noop_reason(db, viewer, cr)
     return item
 
 
