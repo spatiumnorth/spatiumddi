@@ -6,6 +6,7 @@ was saved without a word.
 
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup, DNSView
+from app.services.dns.view_coverage import coverage, loses_clients
 
 CODE = "view_clients_refused"
 
@@ -195,3 +197,31 @@ async def test_narrowing_with_the_acknowledgement_saves(
     )
     assert r.status_code == 200, r.text
     assert r.json()["match_clients"] == ["10.20.0.0/16"]
+
+
+def test_a_long_match_list_is_judged_quickly() -> None:
+    """Judged in the request, on the one event loop: 500 ``!`` hosts before
+    ``any`` held the whole API for 20 s."""
+    hosts = [f"!10.{i >> 8}.{i & 255}.7/32" for i in range(5000)]
+    began = time.process_time()
+    before = coverage([([*hosts, "any"], [])], {})
+    after = coverage([([*hosts[1:], "any"], [])], {})
+    assert time.process_time() - began < 5
+    # One host less is refused, and the other way round one more.
+    assert loses_clients(before, after) is False
+    assert loses_clients(after, before) is True
+
+
+@pytest.mark.parametrize(
+    ("clients", "open_to_all"),
+    [
+        (["0.0.0.0/1", "128.0.0.0/1", "::/0"], True),
+        (["0.0.0.0/0"], False),
+        (["::/0"], False),
+        (["10.0.0.0/8", "!10.0.0.1", "any"], True),
+        (["!10.0.0.1", "10.0.0.0/8", "any"], False),
+        (["!::1", "any"], False),
+    ],
+)
+def test_what_a_match_list_admits(clients: list[str], open_to_all: bool) -> None:
+    assert (coverage([(clients, [])], {}) is None) is open_to_all

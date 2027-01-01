@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from bisect import bisect_left
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from fastapi import HTTPException, status
@@ -28,8 +29,12 @@ from app.services.dns.pool_geo import build_geo_steering
 REFUSAL_CODE = "view_clients_refused"
 ACKNOWLEDGE_HINT = "Resend with acknowledge_refused_clients=true to go on anyway."
 
-Network = ipaddress.IPv4Network | ipaddress.IPv6Network
-_ALL: tuple[Network, ...] = (ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0"))
+#: Addresses as inclusive ``(first, last)`` ranges on one number line: IPv4 at
+#: its own value, IPv6 above it. Ranges and not blocks, so that a list of many
+#: ``!`` hosts stays as short as it was written.
+Range = tuple[int, int]
+_V6 = 1 << 32
+_ALL: tuple[Range, ...] = ((0, _V6 + (1 << 128) - 1),)
 
 #: An ACL as the evaluation reads it: ``(negate, value)`` in order.
 AclEntries = Sequence[tuple[bool, str]]
@@ -37,29 +42,54 @@ AclEntries = Sequence[tuple[bool, str]]
 ViewLists = tuple[Sequence[str], Sequence[str]]
 
 
-def _subtract(nets: Collection[Network], taken: Collection[Network]) -> list[Network]:
-    left = list(nets)
-    for cut in taken:
-        rest: list[Network] = []
-        for net in left:
-            if net.version != cut.version or not net.overlaps(cut):
-                rest.append(net)
-            elif not net.subnet_of(cut):  # type: ignore[arg-type]
-                rest.extend(net.address_exclude(cut))  # type: ignore[arg-type]
-        left = rest
-    return left
+def _range(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> Range:
+    base = _V6 if net.version == 6 else 0
+    return base + int(net.network_address), base + int(net.broadcast_address)
 
 
-def _within(nets: Collection[Network], others: Collection[Network]) -> bool:
-    """True when every address of ``nets`` is in ``others``."""
-    # A block inside a union of blocks is inside one block of the collapsed union.
-    merged: list[Network] = []
-    for version in (4, 6):
-        merged += ipaddress.collapse_addresses(n for n in others if n.version == version)  # type: ignore[type-var]
-    return all(
-        any(net.version == other.version and net.subnet_of(other) for other in merged)  # type: ignore[arg-type]
-        for net in nets
-    )
+def _take(decided: list[Range], new: Range) -> list[Range]:
+    """Add ``new`` to ``decided`` (sorted, apart) and return its parts that
+    were not in it. The ranges it meets become one, so a whole list costs about
+    one sort."""
+    first, last = new
+    start = bisect_left(decided, first, key=lambda r: r[1] + 1)
+    end = start
+    gaps: list[Range] = []
+    at = first
+    while end < len(decided) and decided[end][0] <= last + 1:
+        lo, hi = decided[end]
+        if lo > at:
+            gaps.append((at, lo - 1))
+        at = max(at, hi + 1)
+        end += 1
+    if at <= last:
+        gaps.append((at, last))
+    if start < end:
+        first, last = min(first, decided[start][0]), max(last, decided[end - 1][1])
+    decided[start:end] = [(first, last)]
+    return gaps
+
+
+def _merged(ranges: Iterable[Range]) -> list[Range]:
+    out: list[Range] = []
+    for lo, hi in sorted(ranges):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _within(ranges: Iterable[Range], others: Iterable[Range]) -> bool:
+    """True when every address of ``ranges`` is in ``others``."""
+    union = _merged(others)
+    i = 0
+    for lo, hi in _merged(ranges):
+        while i < len(union) and union[i][1] < hi:
+            i += 1
+        if i == len(union) or union[i][0] > lo:
+            return False
+    return True
 
 
 @dataclass
@@ -70,7 +100,7 @@ class _Match:
     ``holes`` are such parts taken out by a ``!`` before the rest was admitted.
     """
 
-    nets: list[Network] = field(default_factory=list)
+    nets: list[Range] = field(default_factory=list)
     names: set[str] = field(default_factory=set)
     holes: set[str] = field(default_factory=set)
 
@@ -79,13 +109,14 @@ def _match(
     elements: Sequence[tuple[bool, str]], acls: Mapping[str, AclEntries], seen: frozenset[str]
 ) -> _Match:
     out = _Match()
-    excluded: list[Network] = []
+    # The first element that covers an address decides it.
+    decided: list[Range] = []
     for negate, raw in elements:
         body = raw.strip()
         if body.startswith("!"):
             negate, body = True, body[1:].strip()
         lowered = body.lower()
-        nets: list[Network] = []
+        nets: list[Range] = []
         name: str | None = None
         if lowered == "any":
             nets = list(_ALL)
@@ -94,7 +125,7 @@ def _match(
             continue
         else:
             try:
-                nets = [ipaddress.ip_network(body, strict=False)]
+                nets = [_range(ipaddress.ip_network(body, strict=False))]
             except ValueError:
                 if body in acls and body not in seen:
                     # A "!" match inside a nested ACL is only "no match" here.
@@ -107,14 +138,13 @@ def _match(
                         out.holes |= sub.holes
                 else:
                     name = lowered
-        if negate:
-            excluded += nets
-            if name:
-                out.holes.add(name)
-        else:
-            out.nets += _subtract(nets, excluded)
-            if name and name not in out.holes:
-                out.names.add(name)
+        fresh = [gap for net in nets for gap in _take(decided, net)]
+        if not negate:
+            out.nets += fresh
+        if name and negate:
+            out.holes.add(name)
+        elif name and name not in out.holes:
+            out.names.add(name)
     return out
 
 
@@ -122,7 +152,7 @@ def coverage(views: Collection[ViewLists], acls: Mapping[str, AclEntries]) -> _M
     """What the views admit together; ``None`` for every client."""
     if not views:
         return None
-    whole: list[Network] = []
+    whole: list[Range] = []
     total = _Match()
     for clients, destinations in views:
         # A view tied to some of the server's addresses catches nobody else.
