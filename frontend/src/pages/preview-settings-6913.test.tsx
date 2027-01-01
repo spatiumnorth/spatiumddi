@@ -710,6 +710,19 @@ describe("Split subnet over the limit (#7444)", () => {
     expect(button("Preview")).toHaveProperty("disabled", true);
   });
 
+  it.each(["9999999999", "1261", "", "64", "70.5"])(
+    "asks for a length there is when %j is typed",
+    async (typed) => {
+      await show(<SplitSubnetModal subnet={large} onClose={() => {}} />);
+      await change(prefix(), typed);
+      expect((prefix() as HTMLInputElement).value).toBe(typed);
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Enter a prefix length from /65 to /74.",
+      );
+      expect(button("Preview")).toHaveProperty("disabled", true);
+    },
+  );
+
   it("offers Preview at the limit", async () => {
     await show(<SplitSubnetModal subnet={large} onClose={() => {}} />);
     await change(prefix(), "74");

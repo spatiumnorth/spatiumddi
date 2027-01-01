@@ -417,9 +417,17 @@ export function SplitSubnetModal({
     () => Number(subnet.network.split("/")[1] ?? 32),
     [subnet.network],
   );
-  const [newPrefix, setNewPrefix] = useState(
-    Math.min(currentPrefix + 1, subnet.network.includes(":") ? 126 : 30),
+  // Kept as typed, so the field can be emptied and typed anew.
+  const [prefixText, setPrefixText] = useState(
+    String(
+      Math.min(currentPrefix + 1, subnet.network.includes(":") ? 126 : 30),
+    ),
   );
+  const newPrefix = Number(prefixText);
+  const isLength =
+    Number.isInteger(newPrefix) &&
+    newPrefix > currentPrefix &&
+    newPrefix <= (subnet.network.includes(":") ? 128 : 32);
   const [confirmText, setConfirmText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -430,8 +438,11 @@ export function SplitSubnetModal({
     subnet.network.includes(":") ? 126 : 30,
     currentPrefix + Math.log2(MAX_SPLIT_CHILDREN),
   );
-  const childCount =
-    BigInt(1) << BigInt(Math.max(0, Math.trunc(newPrefix - currentPrefix)));
+  // Only for a length the family has: a mistyped one would be a number too
+  // large to write out.
+  const childCount = isLength
+    ? BigInt(1) << BigInt(newPrefix - currentPrefix)
+    : BigInt(0);
   const tooMany = childCount > BigInt(MAX_SPLIT_CHILDREN);
 
   // #6913 — the preview lasts only while the prefix length stays as it was.
@@ -494,7 +505,7 @@ export function SplitSubnetModal({
           <button
             type="button"
             onClick={() => previewMut.mutate(beginPreview())}
-            disabled={previewMut.isPending || tooMany}
+            disabled={previewMut.isPending || tooMany || !isLength}
             className="rounded border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}
@@ -530,23 +541,30 @@ export function SplitSubnetModal({
             type="number"
             min={currentPrefix + 1}
             max={longestPrefix}
-            value={newPrefix}
-            onChange={(e) =>
-              setNewPrefix(Number(e.target.value) || currentPrefix + 1)
-            }
+            value={prefixText}
+            onChange={(e) => setPrefixText(e.target.value)}
             className="w-full rounded border bg-background px-2 py-1 text-sm font-mono"
           />
         </div>
         <div className="space-y-1 text-xs text-muted-foreground">
           <p>
-            Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
-            {tooMany
-              ? childCount.toLocaleString("en-US")
-              : 2 ** (newPrefix - currentPrefix)}
+            {isLength && (
+              <>
+                Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
+                {childCount.toLocaleString("en-US")}
+              </>
+            )}
           </p>
         </div>
       </div>
 
+      {!isLength && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          {longestPrefix > currentPrefix
+            ? `Enter a prefix length from /${currentPrefix + 1} to /${longestPrefix}.`
+            : `A /${currentPrefix} cannot be split.`}
+        </p>
+      )}
       {tooMany && (
         <p role="alert" className="text-xs text-red-600 dark:text-red-400">
           Splitting a /{currentPrefix} into /{newPrefix} parts would make too
