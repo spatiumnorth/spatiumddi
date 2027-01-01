@@ -48,6 +48,7 @@ from app.models.dns import DNSServer, DNSServerGroup
 from app.services.agents.instance_ownership import engine_switch_marker
 from app.services.appliance.ownership import current_dns_drivers, own_server_condition
 from app.services.audit_chain import lock_audit_chain
+from app.services.dns.ingest import forget_reporting_engine
 from app.services.dns.server_move import (
     ServerMoveError,
     lock_server_row,
@@ -267,6 +268,8 @@ async def move_appliance_dns_servers(
                 issue="#1856",
             )
             old_drivers[adoptee.id] = adoptee.driver
+            if new_driver != adoptee.driver:
+                await forget_reporting_engine(db, adoptee.id)
             adoptee.driver = new_driver
             if adoptee.agent_fingerprint:
                 # #7313 — let the new engine's agent in without the wait a

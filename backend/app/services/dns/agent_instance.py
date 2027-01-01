@@ -43,7 +43,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSServer
+from app.models.dns import DNSRecordOp, DNSServer
 from app.services.agents.config_apply import forget_stale_ok as config_forget_stale_ok
 from app.services.agents.daemon_state import forget_stale_ok as daemon_forget_stale_ok
 
@@ -175,6 +175,25 @@ async def refuse_registration(
     return True
 
 
+async def _handed_since(db: AsyncSession, server: DNSServer, seen: datetime) -> bool:
+    """Whether record ops handed over after ``seen`` wait for their ack. This
+    poll then shows that the agent took them, which an Enabled off and on needs
+    to know (``server_resync``, #7517), so it is stamped."""
+    return bool(
+        await db.scalar(
+            select(
+                select(DNSRecordOp.id)
+                .where(
+                    DNSRecordOp.server_id == server.id,
+                    DNSRecordOp.state == "in_flight",
+                    DNSRecordOp.updated_at >= seen,
+                )
+                .exists()
+            )
+        )
+    )
+
+
 async def claim_poll(
     db: AsyncSession,
     server: DNSServer,
@@ -191,7 +210,12 @@ async def claim_poll(
     """
     now = now or datetime.now(UTC)
     seen = server.agent_instance_seen_at
-    if server.agent_instance == instance and seen is not None and now - seen < SEEN_REFRESH:
+    if (
+        server.agent_instance == instance
+        and seen is not None
+        and now - seen < SEEN_REFRESH
+        and not await _handed_since(db, server, seen)
+    ):
         return True  # the owner, recently stamped: no write
 
     locked = (
