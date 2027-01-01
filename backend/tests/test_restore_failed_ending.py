@@ -227,6 +227,7 @@ async def test_the_answer_and_the_audit_row_name_the_safety_dump(
         error,
         user_id=None,  # type: ignore[arg-type]
         username="restorer",
+        auth_source="local",
         resource_type="platform",
         resource_id="backup",
         resource_display="uploaded archive",
@@ -268,6 +269,7 @@ async def test_a_row_that_cannot_be_written_is_tried_again(
         restore.BackupRestoreError("stopped"),
         user_id=None,  # type: ignore[arg-type]
         username="restorer",
+        auth_source="local",
         resource_type="platform",
         resource_id="backup",
         resource_display="uploaded archive",
