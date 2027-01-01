@@ -707,6 +707,17 @@ class CloudDNSDriverBase(DNSDriver):
         )
         return False
 
+    async def existing_zone_refusal(self, server: Any, zone_name: str) -> str | None:
+        """Why a zone create would refuse the zone the provider lists under this
+        name, or None where it would take it. Only reads (#7266)."""
+        creds = self._load_credentials(server)
+        live = await self._live_records(server, creds, zone_name)
+        try:
+            self._take_existing_zone(server, zone_name, live, False)
+        except CloudDNSConflictError as exc:
+            return str(exc)
+        return None
+
     #: Added to a zone delete that fails after SpatiumDDI's records were
     #: taken out to make way for it (#7306).
     records_gone_note = (

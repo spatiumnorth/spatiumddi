@@ -14568,6 +14568,25 @@ async def sync_zone_with_server_endpoint(
     from app.services.dns.pull_from_server import sync_zone_with_server
 
     zone = await _require_zone(group_id, zone_id, db, current_user)
+    # #7266 — a zone still owed to its provider is taken over by this sync: the
+    # group's decision, as with Sync with Servers.
+    takes_over = False
+    primary: DNSServer | None = None
+    if body.apply and zone.agentless_create_due_at is not None:
+        primary = await resolve_primary_server(db, zone)
+        # About the server that is read: another one of the group may still wait.
+        takes_over = primary is not None and await agentless_held.waits_for_create(
+            db, zone, primary
+        )
+        if takes_over and not user_has_permission(current_user, "write", "dns_group", group_id):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "This zone is not in use at its provider yet, and the sync would take over "
+                    "the zone that is live there. That needs 'write' on 'dns_group': ask somebody "
+                    "who manages the server group."
+                ),
+            )
     try:
         result = await sync_zone_with_server(db, zone, apply=body.apply)
     except ValueError as exc:
@@ -14586,6 +14605,12 @@ async def sync_zone_with_server_endpoint(
                 "updates from this host."
             ),
         ) from exc
+
+    if takes_over and primary is not None:
+        # #7266 — its records were read, so the zone is there, and the operator
+        # has asked for it: taken over, as by the group's Sync with Servers.
+        await note_zones_seen_at_provider(db, primary, [(zone, None, False)])
+        await db.commit()
 
     if body.apply and (
         result.pull.imported

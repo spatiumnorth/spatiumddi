@@ -8685,6 +8685,8 @@ export interface DNSImportPreview {
   warnings: string[];
   total_records: number;
   record_type_histogram: Record<string, number>;
+  /** #7266: zones the commit refuses as live at a hosted provider, and why. */
+  provider_refusals?: Record<string, string>;
 }
 
 export interface DNSImportConflictDecision {

@@ -60,7 +60,12 @@ from app.services.dns_import.canonical import (
     ZoneConflict,
 )
 from app.services.dns_import.cname_check import annotate_cname_conflicts
-from app.services.dns_import.commit import annotate_overwrites, commit_import, detect_conflicts
+from app.services.dns_import.commit import (
+    annotate_live_zones,
+    annotate_overwrites,
+    commit_import,
+    detect_conflicts,
+)
 from app.services.dns_import.overwrite import OverwriteSummary
 from app.services.dns_import.soa_mailbox import annotate_admin_email
 
@@ -169,6 +174,9 @@ class PreviewOut(BaseModel):
     # Set by the live-pull previews (cloud, Windows DNS) to the server the
     # records came from; the commit doesn't push them back to it (#1456).
     source_server_id: uuid.UUID | None = None
+    # #7266 — zones that are live at a hosted provider of the target group, or
+    # could not be checked, and why. Set by the preview, never read back.
+    provider_refusals: dict[str, str] = Field(default_factory=dict)
 
 
 class ConflictDecision(BaseModel):
@@ -400,6 +408,7 @@ def _preview_to_pydantic(p: ImportPreview, tlds: frozenset[str] | None = None) -
         total_records=p.total_records,
         record_type_histogram=dict(p.record_type_histogram),
         source_server_id=p.source_server_id,
+        provider_refusals=dict(p.provider_refusals),
     )
 
 
@@ -563,6 +572,7 @@ async def bind9_preview(
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     await annotate_overwrites(db, preview)
+    await annotate_live_zones(db, preview, target_group_id)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -732,6 +742,7 @@ async def windows_dns_preview(
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     await annotate_overwrites(db, preview)
+    await annotate_live_zones(db, preview, body.target_group_id)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -885,6 +896,7 @@ async def powerdns_preview(
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     await annotate_overwrites(db, preview)
+    await annotate_live_zones(db, preview, body.target_group_id)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -1028,6 +1040,7 @@ async def technitium_preview(
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     await annotate_overwrites(db, preview)
+    await annotate_live_zones(db, preview, body.target_group_id)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -1168,6 +1181,7 @@ async def cloud_dns_preview(
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
     await annotate_overwrites(db, preview)
+    await annotate_live_zones(db, preview, body.target_group_id)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 

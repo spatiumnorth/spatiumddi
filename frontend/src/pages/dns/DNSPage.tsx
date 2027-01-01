@@ -5296,6 +5296,8 @@ export function ZoneDetailView({
     mutationFn: () => dnsApi.syncZoneWithServer(group.id, zone.id, true),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
+      // The zone carries its create warning, which the sync can settle (#7266).
+      qc.invalidateQueries({ queryKey: ["dns-zones", group.id] });
       setSyncResult({ ok: true, ...res });
     },
     onError: (err) => {
