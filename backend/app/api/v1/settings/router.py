@@ -48,6 +48,7 @@ from app.core.permissions import (
 from app.core.request_meta import get_trusted_client_ip
 from app.core.safe_fetch import mask_url_credentials
 from app.core.stored_secret_guard import require_secret_with_destination_change
+from app.core.web_url import is_absolute_web_url
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
 from app.models.dns import DNS_TTL_MAX
@@ -1693,9 +1694,19 @@ class SettingsUpdate(BaseModel):
     @field_validator("app_base_url")
     @classmethod
     def _valid_app_base_url(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
         # Mirrors the column width (VARCHAR(500)) (#2205).
-        if v is not None and len(v) > 500:
+        if len(v) > 500:
             raise ValueError("app_base_url must be 500 characters or fewer")
+        # Sign-in redirects and alert links are built from it (#6587).
+        # Empty stays: the address then comes from each request.
+        if v and not is_absolute_web_url(v):
+            raise ValueError(
+                "External URL must be a full http:// or https:// address, "
+                "such as https://ddi.example.com, or empty"
+            )
         return v
 
     @field_validator("env_banner_text")

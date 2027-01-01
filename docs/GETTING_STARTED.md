@@ -106,7 +106,7 @@ Steps 3–10 each carry a short worked example so you can watch one setup come t
 After signing in as `admin` (and changing the password, if you were asked to):
 
 1. Go to **Settings**.
-2. Set **Branding & URL** — especially **External URL** if you're going to use OIDC or SAML (those redirect flows need it).
+2. Set **Branding & URL** — especially **External URL** if you're going to use OIDC or SAML (those redirect flows need it). It is a full address, such as `https://ddi.example.com`.
 3. Tune **DNS Defaults** (default zone [TTL](#ttl), [DNSSEC](#dnssec) mode) and **DHCP Defaults** (default DNS servers, search domain, lease time) — these are the pre-filled values when you later create zones and scopes, so setting them up front saves repetition.
 4. Leave the two sync jobs **off** for now:
    - *IPAM → DNS Reconciliation* — turn this on once you have zones + subnets.
@@ -126,7 +126,7 @@ Each section has a **Reset to defaults** button at the top. It populates the sec
 If you want SSO before anyone logs in, do it now. Otherwise, skip and come back later.
 
 - **LDAP** — fastest to set up. Add a service account, point at your DC, test the connection, map groups.
-- **OIDC** — needs your External URL from step 1. The redirect URL is `https://<External URL>/api/v1/auth/{provider_id}/callback`.
+- **OIDC** — needs your External URL from step 1. The redirect URL is `<External URL>/api/v1/auth/{provider_id}/callback`.
 - **SAML** — needs External URL and an IdP that can consume the SP metadata at `/api/v1/auth/{provider_id}/metadata`.
 - **RADIUS / TACACS+** — point at your network-device auth infra. Primary + optional backup hosts share the same shared secret.
 

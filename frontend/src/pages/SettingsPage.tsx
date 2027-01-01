@@ -1848,6 +1848,17 @@ export function SettingsPage() {
                     disabled={!isSuperadmin}
                     className={cn(inputCls, "w-72")}
                   />
+                  {/* #6587: a value saved before this was checked. */}
+                  {data?.app_base_url &&
+                    !/^https?:\/\/[^\s/?#]+[^\s?#]*$/i.test(
+                      data.app_base_url,
+                    ) &&
+                    form.app_base_url === undefined && (
+                      <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                        The stored value is not a full http:// or https://
+                        address, so links built from it do not work.
+                      </p>
+                    )}
                 </Field>
 
                 {/* ── Logo (#886) ──────────────────────────────────── */}
