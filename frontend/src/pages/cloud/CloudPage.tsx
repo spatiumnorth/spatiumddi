@@ -739,7 +739,7 @@ function EndpointModal({
                   value={awsSecretAccessKey}
                   onChange={(e) => setAwsSecretAccessKey(e.target.value)}
                   placeholder={credPlaceholder}
-                  autoComplete="off"
+                  autoComplete="new-password"
                   required={!editing}
                 />
               </Field>
@@ -777,7 +777,7 @@ function EndpointModal({
                   value={azClientSecret}
                   onChange={(e) => setAzClientSecret(e.target.value)}
                   placeholder={credPlaceholder}
-                  autoComplete="off"
+                  autoComplete="new-password"
                   required={!editing}
                 />
               </Field>

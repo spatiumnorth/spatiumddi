@@ -1,7 +1,11 @@
 <!doctype html>
-<html lang="en">
+<!-- A browser translator swaps the page's text nodes for its own, after which
+     React updates nodes that are no longer shown, or fails to remove them
+     (#6921). The console has no translations of its own yet (#168). -->
+<html lang="en" translate="no" class="notranslate">
   <head>
     <meta charset="UTF-8" />
+    <meta name="google" content="notranslate" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SpatiumDDI</title>

@@ -88,6 +88,8 @@ SpatiumDDI does not query the parent, so it cannot tell whether a DS is there an
 
 **A zone that is at the provider already.** Use **Import**  to bring it in. **Add Zone** refuses a zone that holds records ([#7080](https://github.com/spatiumnorth/spatiumddi/issues/7080)), and takes only an empty one. A zone is never deleted at the provider while it holds a record SpatiumDDI does not have: *Delete permanently* and the nightly purge fail and keep it in the Trash, naming the records. Remove them at the provider (or bring them in with **Sync with Servers** before deleting). At Google Cloud DNS a private or forwarding zone of the same name is left alone: SpatiumDDI works on the public one.
 
+The same holds for zones made in the background ([#7266](https://github.com/spatiumnorth/spatiumddi/issues/7266)). A DNS file import says in its preview which zones are live at a hosted provider of the target group, or could not be checked, and its commit does not create them. An automatic reverse zone, or the zone a Tailscale or NetBird integration makes, is not written into a live zone: the zone stays in SpatiumDDI and shows the refusal, the address save answers with it, and no record is sent. **Sync with Servers** takes the zone over, and the waiting records are then sent.
+
 **Aliases and routing policies.** A Route 53 or Azure DNS alias, and a Route 53 weighted, latency, failover, geolocation or multivalue record, is read-only here. Adding a record at the name of an alias keeps the alias and reports that the record was not published. Deleting or editing a Route 53 alias or routing-policy record is refused and the record stays listed; change it at the provider. Azure aliases are not listed.
 
 **TXT records after an upgrade.** Run **Sync with Servers** on each hosted zone, before changing other records at a name that holds TXT. Drift does not show two records with the same text at one name: look for them, above all SPF, DMARC and DKIM, where two records count as none (or are undefined). Sync with Servers (also as a preview) names the pairs it can tell in a note beside its result, until one of the two is deleted. A note is not an error, and the scheduled sync does not list them. At Google Cloud DNS the extra one is the cut value, such as `"v=DMARC1;" "p=reject"` beside `v=DMARC1; p=reject`; at Azure DNS and Hetzner it is the joined one ([#7309](https://github.com/spatiumnorth/spatiumddi/issues/7309)).
@@ -2580,9 +2582,25 @@ A hosted provider, Windows DNS or Technitium API server has no agent that catche
 
 A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
 
-Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. Where only deletes waited for a name, just those values are removed and nothing is written, so a value made at the provider stays (#7474). A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
 
 Two servers of one group can use the same provider account. When one of them has the zone already, the other is checked against it before anything is created or deleted there: at Cloudflare, Linode, Hetzner and Route 53 by the zone's id, at DigitalOcean by the ids of its records, at Vultr by those and the date the zone was made, elsewhere by the account, domain or address of the server. The same copy is accepted as it is, and a delete still waiting for an earlier zone of the name is dropped. That also holds when the server that has the zone was removed from the group in the meantime, and for a zone moved from another group: the ids are kept with what is waiting. A copy in another account is a zone of its own: the waiting delete is sent and the zone is created there. Where nothing tells the two apart, the delete is dropped, so an old zone can stay behind at that server.
+
+**Replaced credentials (#7155).** A waiting zone delete goes by name, so it is sent only to the account it was queued for. When the server's credentials are saved while a delete waits, SpatiumDDI reads the zone with the old and with the new ones: the same copy, and the delete stays. Otherwise it is not sent, and the server's **Sync** tab shows the `zone_delete` as `superseded` with the reason. If the zone is still at the provider and is yours, delete it there. How each provider is judged:
+
+| Provider | A replaced secret of the same account still deletes |
+|---|---|
+| Azure DNS | always, while subscription and resource group are the same |
+| Google Cloud DNS | always, while the project is the same |
+| Technitium (API) | always, while the API URL is the same |
+| Cloudflare with an account id | always, while the account id is the same. A token that cannot see that account finds no zone, and the delete reads as `applied` |
+| Cloudflare without one, Hetzner, Linode | while the old token still works: both must see the zone's id, and no other zone of the name. So with a Cloudflare token that sees another account with a zone of the name, nothing is deleted |
+| DigitalOcean, Vultr | while the old token still works: both must see the same records (at Vultr or the same creation date) |
+| Route 53 | while the old access key still works: both must see the hosted zone's id |
+
+So to replace a token at the last three rows, save the new one before the old one is revoked. Revoked first, or with the credentials cleared in one save and entered in the next, nothing can be compared and the zone stays at the provider. Record changes that wait are not held back: like any change made afterwards, they go to whatever account the server now reaches, so a server should keep to one account. A zone deleted while the server is on is also deleted with the credentials it has at that moment.
+
+**A zone that was never made (#7237).** A zone of a name in the Trash, or in another view, that no server has had and that still waits to be made uses no copy at the provider. It does not keep the copy of another zone of the name from being deleted; restoring it makes it.
 
 ---
 
@@ -2702,7 +2720,7 @@ Implementation: `app.tasks.ipam_dns_sync.auto_sync_ipam_dns` (Celery beat fires 
 
 ### 14.2 Zone ↔ Server Reconciliation
 
-Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. Identical to pressing "Sync with Servers" on every group, on a timer. AXFR imports out-of-band edits, then any DB-only records are pushed back the way the server takes writes (RFC 2136, or WinRM for a Windows server with credentials). Additive only.
+Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. Like pressing "Sync with Servers" on every group, on a timer, with one exception: a zone that is still to be created at its hosted provider, or was refused there because a live zone has its name, is left out, so nobody's zone is taken over unasked ([#7266](https://github.com/spatiumnorth/spatiumddi/issues/7266)). The zone's own **Sync with server** does take it over: it is managed from here from then on, and deleting it here then deletes it at the provider. It needs `write` on `dns_group`, as the group's button does. A refused zone that was not taken over is only deleted here. AXFR imports out-of-band edits, then any DB-only records are pushed back the way the server takes writes (RFC 2136, or WinRM for a Windows server with credentials). Additive only.
 
 | Setting | Default | Description |
 |---|---|---|
@@ -2899,28 +2917,30 @@ way: a Technitium forward zone may carry a hostname or DoH URL there.
 ## 16. Multi-group / split-horizon publishing at the IPAM layer (issue #25)
 
 Distinct from §2's DNS Views (which split horizons at the
-recursive-resolver layer): #25 splits at the **IPAM** layer so an
-operator can publish the same address into both an internal zone
-and a public zone simultaneously, with per-record routing overrides
-when a single host should appear only inside.
+recursive-resolver layer): #25 lets one address be published in more
+than one zone, for example an internal zone and a public one. The extra
+zones are picked per address; nothing is published to them on its own.
 
-**Block-level flag.** `IPBlock.dns_split_horizon` is a boolean. When
-true, descendant subnets that inherit DNS settings publish records
-to **both** `dns_zone_id` (the internal / primary zone) AND every
-entry in `dns_additional_zone_ids` (DMZ / external zones). The
-existing `dns_inherit_settings` walk picks this up, so flipping the
-flag at the block level cascades down without per-subnet edits.
+**Where an address is published.** In its forward zone, and in each zone
+listed in its `extra_zone_ids`. Nothing else: `dns_additional_zone_ids`
+on a space, block or subnet only says which zones the dialogs offer
+beside the primary one.
 
-**Per-record override.** `IPAddress.dns_zone_overrides` is a JSONB
-list of `[{zone_id, record_type}]` pairs. When set, the auto-sync
-emits records only into the listed zones for the listed record
-types — useful for "this one bastion should only have an A record
-in the internal zone, no PTR, no external A".
+**The flag.** `Subnet.dns_split_horizon`, set in Edit Subnet, makes
+Allocate IP offer a second picker, "Also publish in (extra zones)",
+when more than one zone is available. Nothing is ticked to begin with.
+Only the subnet's own flag counts: a block stores a `dns_split_horizon`
+of its own, but nothing reads it and it is not inherited.
 
-**Auto-sync.** The scheduled IPAM ↔ DNS auto-sync respects the
-split: each address that lands in a split-horizon subnet emits one
-record per zone that survives the override filter. DDNS for DHCP
-leases follows the same path.
+**Setting the extra zones.** Through that picker, or `extra_zone_ids` on
+the address create and update API. Populate from DNS also records the
+further zones in which it finds an address's records. There is no
+per-record override: one record type cannot be left out of one zone.
+
+**DHCP leases and requests.** A DDNS lease and an address created through
+the request portal get no extra zones of their own, so they are published
+in the one forward zone. An address that already has `extra_zone_ids`
+keeps them.
 
 **DNS zone "None" and extra zones.** An address with no zone is published
 nowhere, so `dns_zone_id: ""` with `extra_zone_ids` is a 422 and Allocate IP does

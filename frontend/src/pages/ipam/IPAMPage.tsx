@@ -15,6 +15,7 @@ import { FormError } from "@/components/ui/form-error";
 import { DHCPSubnetPanel } from "@/pages/dhcp/DHCPSubnetPanel";
 import { CreateScopeModal } from "@/pages/dhcp/CreateScopeModal";
 import { Field } from "@/pages/dhcp/_shared";
+import { SubnetClientFields } from "./SubnetClientFields";
 import { ReprovisionAddressModal } from "@/pages/dhcp/ReprovisionLeaseModal";
 import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
@@ -3065,6 +3066,14 @@ function withTemplateTagRows(
   return add.length > 0 ? [...rows, ...add] : rows;
 }
 
+/** The comma-separated text of the DNS servers box as the list the API takes. */
+function splitServers(text: string): string[] {
+  return text
+    .split(/[,\s]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
 export function CreateSubnetModal({
   spaceId,
   defaultBlockId,
@@ -3083,6 +3092,8 @@ export function CreateSubnetModal({
   const [name, setName] = useState("");
   const [blockId, setBlockId] = useState(defaultBlockId ?? "");
   const [gateway, setGateway] = useState("");
+  const [domainName, setDomainName] = useState("");
+  const [dnsServers, setDnsServers] = useState("");
   const [vlanRefId, setVlanRefId] = useState<string | null>(null);
   const [vxlanId, setVxlanId] = useState<string>("");
   const [skipAuto, setSkipAuto] = useState(false);
@@ -3327,6 +3338,10 @@ export function CreateSubnetModal({
       const common = {
         name: name || undefined,
         gateway: gateway || undefined,
+        ...(domainName.trim() ? { domain_name: domainName.trim() } : {}),
+        ...(splitServers(dnsServers).length
+          ? { dns_servers: splitServers(dnsServers) }
+          : {}),
         vlan_ref_id: vlanRefId ?? undefined,
         vxlan_id: vxlanId.trim() ? Number(vxlanId.trim()) : null,
         status: "active",
@@ -3688,14 +3703,22 @@ export function CreateSubnetModal({
       )}
 
       {tab === "dhcp" && (
-        <DhcpSettingsSection
-          inherit={dhcpInherit}
-          serverGroupId={dhcpServerGroupId}
-          onInheritChange={setDhcpInherit}
-          onServerGroupIdChange={setDhcpServerGroupId}
-          parentBlockId={blockId || null}
-          fallbackSpaceId={spaceId}
-        />
+        <div className="space-y-4">
+          <DhcpSettingsSection
+            inherit={dhcpInherit}
+            serverGroupId={dhcpServerGroupId}
+            onInheritChange={setDhcpInherit}
+            onServerGroupIdChange={setDhcpServerGroupId}
+            parentBlockId={blockId || null}
+            fallbackSpaceId={spaceId}
+          />
+          <SubnetClientFields
+            domainName={domainName}
+            dnsServers={dnsServers}
+            onDomainNameChange={setDomainName}
+            onDnsServersChange={setDnsServers}
+          />
+        </div>
       )}
 
       {tab === "ddns" && (
@@ -4039,6 +4062,10 @@ export function AddAddressModal({
     })),
   });
   const allPools = poolQueries.flatMap((q) => q.data ?? []);
+  // #6494 — the pools this reader cannot be shown: a range may be DHCP's.
+  const poolsUnknown =
+    dhcpOn &&
+    (tenantUser || !!dhcpScopesError || poolQueries.some((q) => q.isError));
 
   // Which dynamic pool does the manually-entered IP fall in, if any?
   // In-pool allocation is allowed (#631) — the server returns a soft,
@@ -4451,12 +4478,13 @@ export function AddAddressModal({
             {presetRange && (
               <div className="mb-2 rounded-md border border-emerald-400/40 bg-emerald-500/[0.06] px-3 py-2 text-xs">
                 <div className="mb-1 text-emerald-700 dark:text-emerald-400">
-                  Allocating from free range{" "}
+                  Allocating from {poolsUnknown ? "the" : "free"} range{" "}
                   <span className="font-mono">
                     {intToIpv4(presetRange.startIpInt)} –{" "}
                     {intToIpv4(presetRange.endIpInt)}
                   </span>{" "}
-                  ({presetRange.endIpInt - presetRange.startIpInt + 1} free)
+                  ({presetRange.endIpInt - presetRange.startIpInt + 1}{" "}
+                  {poolsUnknown ? "not allocated in IPAM" : "free"})
                 </div>
                 <div className="flex flex-wrap gap-1">
                   <button
@@ -6281,7 +6309,7 @@ export function SubnetDetail({
   // not asked of a user without it (#3466), whom it would refuse on every
   // opening of the subnet (and so of every IP detail opened from it).
   const canReadScopes = perms.can("read", "dhcp_scope");
-  const { data: dhcpScopes = [] } = useQuery({
+  const { data: dhcpScopes = [], isError: scopesFailed } = useQuery({
     queryKey: ["dhcp-scopes-subnet", subnet.id],
     queryFn: () => dhcpApi.listScopesBySubnet(subnet.id),
     enabled: dhcpOn && !tenantUser && canReadScopes,
@@ -6294,6 +6322,16 @@ export function SubnetDetail({
     })),
   });
   const allPools = allPoolQueries.flatMap((q) => q.data ?? []);
+  // #6494 — with DHCP on but the pools not readable, an address the table
+  // would call free may be the DHCP server's, so the table does not say it.
+  const poolsUnknown =
+    dhcpFeatureReady &&
+    dhcpFeature("core.dhcp") &&
+    (tenantUser ||
+      !canReadScopes ||
+      scopesFailed ||
+      allPoolQueries.some((q) => q.isError));
+  const freeWord = poolsUnknown ? "not allocated in IPAM" : "free";
 
   // Manual refresh — bust every query the subnet panel consumes. Broad
   // keys (``dhcp-pools``, ``dhcp-leases``) match all per-scope variants
@@ -7350,6 +7388,12 @@ export function SubnetDetail({
             </div>
           ) : (
             <>
+              {poolsUnknown && (
+                <p className="px-4 py-2 text-xs text-muted-foreground">
+                  This subnet&apos;s DHCP pools are not visible to your role, so
+                  an address that is not allocated in IPAM may belong to DHCP.
+                </p>
+              )}
               <div className="mb-2 flex items-center gap-2 px-1 max-md:flex-wrap">
                 <div className="min-w-0 flex-1 max-md:basis-full">
                   <TagFilterChips
@@ -7800,8 +7844,10 @@ export function SubnetDetail({
                             }}
                             title={
                               canAllocate
-                                ? `Allocate an IP from this free range (${count} available)`
-                                : `${count} free`
+                                ? poolsUnknown
+                                  ? `Allocate an IP from this range (${count} not allocated in IPAM)`
+                                  : `Allocate an IP from this free range (${count} available)`
+                                : `${count} ${freeWord}`
                             }
                           >
                             <td
@@ -7810,7 +7856,7 @@ export function SubnetDetail({
                             >
                               <span className="font-mono">{label}</span>
                               <span className="ml-2 opacity-70">
-                                · {count} free
+                                · {count} {freeWord}
                               </span>
                               {canAllocate && (
                                 <span className="ml-2 opacity-60">
@@ -9691,6 +9737,10 @@ function EditSubnetModalForm({
   const [name, setName] = useState(subnet.name ?? "");
   const [description, setDescription] = useState(subnet.description ?? "");
   const [gateway, setGateway] = useState(subnet.gateway ?? "");
+  const [domainName, setDomainName] = useState(subnet.domain_name ?? "");
+  const [dnsServers, setDnsServers] = useState(
+    (subnet.dns_servers ?? []).join(", "),
+  );
   const [vlanRefId, setVlanRefId] = useState<string | null>(
     subnet.vlan_ref_id ?? null,
   );
@@ -9919,6 +9969,9 @@ function EditSubnetModalForm({
         // Explicit null so the operator can clear the gateway (nullable
         // column); ``|| undefined`` was silently dropped (#502).
         gateway: gateway || null,
+        // "" and [] clear: a null is dropped by the API for both (#7218).
+        domain_name: domainName.trim(),
+        dns_servers: splitServers(dnsServers),
         vlan_ref_id: vlanRefId,
         vxlan_id: vxlanId.trim() ? Number(vxlanId.trim()) : null,
         status,
@@ -9974,6 +10027,8 @@ function EditSubnetModalForm({
         name: subnet.name ?? "",
         description: subnet.description ?? "",
         gateway: subnet.gateway || null,
+        domain_name: subnet.domain_name ?? "",
+        dns_servers: subnet.dns_servers ?? [],
         vlan_ref_id: subnet.vlan_ref_id ?? null,
         vxlan_id: subnet.vxlan_id ?? null,
         status: subnet.status,
@@ -10400,14 +10455,22 @@ function EditSubnetModalForm({
       )}
 
       {tab === "dhcp" && (
-        <DhcpSettingsSection
-          inherit={dhcpInherit}
-          serverGroupId={dhcpServerGroupId}
-          onInheritChange={setDhcpInherit}
-          onServerGroupIdChange={setDhcpServerGroupId}
-          parentBlockId={subnet.block_id}
-          fallbackSpaceId={subnet.space_id}
-        />
+        <div className="space-y-4">
+          <DhcpSettingsSection
+            inherit={dhcpInherit}
+            serverGroupId={dhcpServerGroupId}
+            onInheritChange={setDhcpInherit}
+            onServerGroupIdChange={setDhcpServerGroupId}
+            parentBlockId={subnet.block_id}
+            fallbackSpaceId={subnet.space_id}
+          />
+          <SubnetClientFields
+            domainName={domainName}
+            dnsServers={dnsServers}
+            onDomainNameChange={setDomainName}
+            onDnsServersChange={setDnsServers}
+          />
+        </div>
       )}
 
       {tab === "ddns" && (
@@ -11466,8 +11529,12 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   }, [hostname, macAddress, dnsZoneId]);
 
   // Hostname is optional on edit (clearing it is allowed) — only validate
-  // when non-empty.
-  const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
+  // a changed, non-empty one: a stored name the rule refuses must not block
+  // an edit of something else (#7171).
+  const hostnameErr =
+    hostname.trim() && hostname !== (address.hostname ?? "")
+      ? hostnameError(hostname)
+      : null;
 
   // ── Tabs ────────────────────────────────────────────────────────────
   // EditAddressModal is also the "IP detail panel" surface — the
@@ -16112,6 +16179,15 @@ export function BlockTreeRow({
 
 // ─── Block Detail View (right panel when block is selected) ──────────────────
 
+/** The API cuts the block and subnet lists to the rows the caller may read and
+ *  does not say so (#6495). Without `read` on both types, a short or empty list
+ *  is not the whole of a block or space. */
+function listsNarrowed(perms: ReturnType<typeof usePermissions>): boolean {
+  return !perms.can("read", "ip_block") || !perms.can("read", "subnet");
+}
+
+const NARROWED_NOTE = "Only the blocks and subnets you may read are listed.";
+
 export function BlockDetailView({
   block: initialBlock,
   spaceName,
@@ -16999,6 +17075,8 @@ export function BlockDetailView({
                     />
                   ) : hasBlockFilter || hasTagFilter || hasRoleFilter ? (
                     "No results match the active filters."
+                  ) : listsNarrowed(perms) ? (
+                    NARROWED_NOTE
                   ) : (
                     "This block has no child blocks or subnets yet."
                   )}
@@ -17017,6 +17095,11 @@ export function BlockDetailView({
                     error={readError}
                     what="all of this block's contents"
                   />
+                </p>
+              )}
+              {readError == null && listsNarrowed(perms) && (
+                <p className="px-4 py-2 text-xs text-muted-foreground">
+                  {NARROWED_NOTE}
                 </p>
               )}
               <table className="w-full min-w-[720px] text-sm">
@@ -18126,12 +18209,21 @@ export function SpaceTableView({
                       : "this space's subnets"
                 }
               />
+            ) : listsNarrowed(perms) ? (
+              NARROWED_NOTE
             ) : (
               "No blocks or subnets in this space yet."
             )}
           </p>
         ) : (
           <div className="overflow-x-auto">
+            {blocksError == null &&
+              subnetsError == null &&
+              listsNarrowed(perms) && (
+                <p className="px-6 py-2 text-xs text-muted-foreground">
+                  {NARROWED_NOTE}
+                </p>
+              )}
             {/* One of the two reads answered and the other was refused: the
                 rows shown are not the whole space (#3337). */}
             {(blocksError != null || subnetsError != null) && (
@@ -19296,7 +19388,7 @@ export function SpaceSection({
               blocksError == null &&
               subnetsError == null && (
                 <p className="py-1 pl-2 text-xs text-muted-foreground">
-                  No blocks yet.
+                  {listsNarrowed(perms) ? NARROWED_NOTE : "No blocks yet."}
                 </p>
               )}
           </div>

@@ -172,6 +172,7 @@ function CreateUserModal({ onClose }: { onClose: () => void }) {
           <Field label="Password">
             <input
               className={inputCls}
+              autoComplete="new-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -611,6 +612,7 @@ function ResetPasswordModal({
         <Field label="New Password">
           <input
             className={inputCls}
+            autoComplete="new-password"
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
@@ -620,6 +622,7 @@ function ResetPasswordModal({
         <Field label="Confirm Password">
           <input
             className={cn(inputCls, mismatch && "border-destructive")}
+            autoComplete="new-password"
             type="password"
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}

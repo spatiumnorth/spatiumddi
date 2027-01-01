@@ -989,6 +989,7 @@ function TargetModal({
           </Field>
           <Field label="Password" hint={mustEnter ? reask.hint : undefined}>
             <input
+              autoComplete="new-password"
               type="password"
               className={inputCls}
               value={password}

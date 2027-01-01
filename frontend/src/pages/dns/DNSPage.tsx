@@ -2276,6 +2276,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                     }
                   >
                     <input
+                      autoComplete="new-password"
                       type="password"
                       className={inputCls}
                       value={apiKey}
@@ -2525,7 +2526,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                         ? "(unchanged)"
                         : "optional"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="WinRM Port">
@@ -2747,7 +2748,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                               ? "(unchanged)"
                               : (f.placeholder ?? "")
                         }
-                        autoComplete="off"
+                        autoComplete="new-password"
                       />
                     )}
                     {f.help && (
@@ -5296,6 +5297,8 @@ export function ZoneDetailView({
     mutationFn: () => dnsApi.syncZoneWithServer(group.id, zone.id, true),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
+      // The zone carries its create warning, which the sync can settle (#7266).
+      qc.invalidateQueries({ queryKey: ["dns-zones", group.id] });
       setSyncResult({ ok: true, ...res });
     },
     onError: (err) => {

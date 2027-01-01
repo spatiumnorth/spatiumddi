@@ -169,16 +169,19 @@ def record_rows(records: Iterable[DNSRecord], view_names: dict[uuid.UUID, str]) 
     """One export row per record, sorted by name then type then value."""
     rows: list[dict[str, Any]] = []
     for r in sorted(records, key=lambda x: (x.name.lower(), x.record_type, x.value)):
+        # #6854 — a row stored before #6797 may hold its numbers in the value;
+        # they are exported in their own columns, where an edit is applied.
+        fields = canonical_record_fields(r.record_type, r.value, r.priority, r.weight, r.port)
         rows.append(
             {
                 "id": str(r.id),
                 "name": r.name,
                 "type": r.record_type,
                 "ttl": r.ttl,
-                "value": r.value,
-                "priority": r.priority,
-                "weight": r.weight,
-                "port": r.port,
+                "value": fields.value,
+                "priority": fields.priority,
+                "weight": fields.weight,
+                "port": fields.port,
                 "view": view_names.get(r.view_id) if r.view_id else None,
                 "comment": record_comment(r),
                 "managed": managed_by(r),
