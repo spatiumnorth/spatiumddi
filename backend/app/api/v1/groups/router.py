@@ -588,11 +588,28 @@ async def update_group(
     response_model=GroupDeleteImpact,
     dependencies=[Depends(require_permission("admin", "group"))],
 )
-async def get_group_delete_impact(group_id: uuid.UUID, db: DB) -> GroupDeleteImpact:
+async def get_group_delete_impact(
+    group_id: uuid.UUID, request: Request, current_user: CurrentUser, db: DB
+) -> GroupDeleteImpact:
     """The rows a delete of this group takes with it (``ON DELETE CASCADE``),
     for the confirmation. A deleted mapping refuses, at their next sign-in,
-    the people no other mapping matches."""
+    the people no other mapping matches. Only for who may delete the group:
+    the checks are those of :func:`delete_group`."""
     g = await _load_group(db, group_id)
+    if g.tenant_id is not None:
+        _check_tenant_member_removal(current_user)
+    grants = await load_active_grants_for_groups(db, [g.id])
+    await _enforce_ceiling(
+        db,
+        current_user,
+        request,
+        roles=list(g.roles),
+        extra=grants,
+        reason="delete preview of a group above the caller's privilege ceiling",
+        action="read",
+        resource_id=str(g.id),
+        resource_display=f"delete preview of group {g.name}",
+    )
     rows = (
         await db.execute(
             select(AuthProvider.name, AuthProvider.type, AuthGroupMapping.external_group)
@@ -605,7 +622,7 @@ async def get_group_delete_impact(group_id: uuid.UUID, db: DB) -> GroupDeleteImp
         sign_in_mappings=[
             SignInMapping(provider_name=n, provider_type=t, external_group=x) for n, t, x in rows
         ],
-        active_time_bound_grants=len(await load_active_grants_for_groups(db, [g.id])),
+        active_time_bound_grants=len(grants),
     )
 
 
