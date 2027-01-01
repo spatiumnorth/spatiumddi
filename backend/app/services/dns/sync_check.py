@@ -1366,7 +1366,7 @@ async def compute_subnet_dns_drift(
             # hold, and always the same of several (#7540).
             kept = min(
                 held,
-                key=lambda r: (r.name.lower() == ip.hostname.lower(), r.fqdn.lower()),
+                key=lambda r: (r.name.lower() == (ip.hostname or "").lower(), r.fqdn.lower()),
                 default=None,
             )
             published = kept.fqdn.rstrip(".") if kept else None
