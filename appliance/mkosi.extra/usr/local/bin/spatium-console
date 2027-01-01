@@ -572,18 +572,23 @@ def _metrics_scrape_token(refresh: bool = False) -> str | None:
 
 
 def _get_api_metrics(api_ip: str, token: str | None, timeout: float) -> str:
-    # ``business=false``: this panel reads two API families, so don't make
-    # the api build the per-subnet series every 5 s (#6716). An older api
-    # ignores the parameter and answers with everything.
-    request = urllib.request.Request(f"http://{api_ip}:8000/metrics?business=false")
+    # This panel reads two samples, so ask for those alone (``name[]``,
+    # #7327): the whole text reached 3.3 MB. ``business=false`` (#6716) is
+    # for an api that predates ``name[]``; it ignores that one and answers
+    # with all its process metrics, which parse the same.
+    request = urllib.request.Request(
+        f"http://{api_ip}:8000/metrics?business=false"
+        "&name%5B%5D=spatiumddi_api_requests_total"
+        "&name%5B%5D=spatiumddi_api_active_requests"
+    )
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     return urllib.request.urlopen(request, timeout=timeout).read().decode("utf-8", "replace")
 
 
 def fetch_api_metrics(api_ip: str, timeout: float = 3.0) -> dict:
-    """Spatium API request metrics from ClusterIP:8000/metrics (~12 ms,
-    stdlib urllib). Returns {rate, active, total}; ``rate`` is requests/sec
+    """Spatium API request metrics from ClusterIP:8000/metrics (the two
+    samples shown, stdlib urllib). Returns {rate, active, total}; ``rate`` is requests/sec
     since the previous sample (0.0 on the first call / on a counter reset).
     {} on any error → the API box renders dim "n/a"."""
     global _API_REQ_PREV

@@ -42,7 +42,7 @@ from app.services.dns.record_ops import (
     resolve_primary_server,
 )
 from app.services.dns.serial import bump_zone_serial
-from app.services.dns.server_move import powerdns_zone_type_refusal
+from app.services.dns.server_move import served_zone_type_refusal
 from app.services.dns.zone_apex import apex_name_length_error
 from app.services.dns.zone_synthesis import synthesised_zone_error
 from app.services.dns_io.diff import RecordChange, ZoneDiff, apply_cname_rule, diff_records
@@ -154,7 +154,7 @@ async def _type_refusal(
         .all()
         if d
     }
-    refusal = powerdns_zone_type_refusal(drivers, new_type)
+    refusal = served_zone_type_refusal(drivers, new_type)
     if refusal is not None:
         return refusal
     if new_type == "primary":
@@ -287,6 +287,7 @@ async def plan_overwrite(
     # Records the file does not have but the source cannot carry either.
     has_apex_ns = any(r.record_type == "NS" and r.name in ("", "@") for r in records)
     unread = {t.upper() for t in parsed.skipped_record_types}
+    left_out = {(x[0].lower(), x[1].upper()) for x in parsed.left_out if len(x) == 2}
     by_id = {str(r.id): r for r in existing}
     deletes: list[RecordChange] = []
     for c in diff.to_delete:
@@ -296,6 +297,9 @@ async def plan_overwrite(
             )
         elif c.record_type.upper() in unread:
             label = "of a type the source did not give in full"
+            summary.kept[label] = summary.kept.get(label, 0) + 1
+        elif (c.name.lower(), c.record_type.upper()) in left_out:
+            label = "at a name the source holds as an alias or could not give"
             summary.kept[label] = summary.kept.get(label, 0) + 1
         else:
             deletes.append(c)

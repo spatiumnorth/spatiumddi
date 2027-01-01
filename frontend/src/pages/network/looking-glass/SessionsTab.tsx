@@ -1,3 +1,5 @@
+import { allNetworkDevices } from "@/lib/allNetworkDevices";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -7,7 +9,6 @@ import {
   applianceApprovalApi,
   asnsApi,
   lookingGlassApi,
-  networkApi,
   type BGPLGAddressFamily,
   type BGPLGCollector,
   type BGPLGImportFilter,
@@ -406,7 +407,7 @@ export function PeerFormModal({
   });
   const devicesQ = useQuery({
     queryKey: ["network-devices-picker"],
-    queryFn: () => networkApi.listDevices({ page_size: 500 }),
+    queryFn: () => allNetworkDevices(),
     staleTime: 60_000,
   });
 
@@ -473,6 +474,12 @@ export function PeerFormModal({
 
   function handleSubmit() {
     setErr(null);
+    // First of all: an unfinished number box reads as an emptied one (#6918).
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setErr(unfinished);
+      return;
+    }
     const localAsnNum = Number(localAsn);
     const peerAsnNum = Number(peerAsn);
     if (!name.trim() || !collectorId || !peerAddress.trim()) {
@@ -684,7 +691,7 @@ export function PeerFormModal({
               onChange={(e) => setPeerRouterId(e.target.value)}
             >
               <option value="">None</option>
-              {(devicesQ.data?.items ?? []).map((d) => (
+              {(devicesQ.data ?? []).map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.name} ({d.ip_address})
                 </option>

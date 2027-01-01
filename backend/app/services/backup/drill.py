@@ -215,6 +215,7 @@ async def reap_dead_drill_rows(
     *,
     target_id: uuid.UUID | None = None,
     actor_display: str = "system (stale-drill reaper)",
+    actor_source: str | None = None,
 ) -> int:
     """Stamp ``error`` on drill rows whose process died while they were
     ``running`` (#6039), and release a claim such a drill left behind.
@@ -287,6 +288,7 @@ async def reap_dead_drill_rows(
                 resource_display=target.name if target else str(row.target_id),
                 user_id=None,
                 user_display_name=actor_display,
+                auth_source=actor_source or "local",
                 result="failure",
                 error_detail=error,
                 new_value={
@@ -1384,6 +1386,7 @@ async def run_drill_for_target(
     triggered_by: str = "manual",
     actor_id: uuid.UUID | None = None,
     actor_display: str = "system (schedule)",
+    actor_source: str | None = None,
 ) -> RestoreDrill:
     """Run one restore-verification drill against ``target``.
 
@@ -1428,6 +1431,7 @@ async def run_drill_for_target(
             triggered_by=triggered_by,
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
         )
         await db.commit()
     finally:
@@ -1445,6 +1449,7 @@ async def _record_outcome(
     triggered_by: str,
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None,
 ) -> None:
     """Stamp the verdict on the row and the destination, and audit it."""
     finished = datetime.now(UTC)
@@ -1488,6 +1493,7 @@ async def _record_outcome(
             resource_display=target.name,
             user_id=actor_id,
             user_display_name=actor_display,
+            auth_source=actor_source or "local",
             result="success" if outcome.state == "passed" else "failure",
             error_detail=outcome.error,
             new_value={

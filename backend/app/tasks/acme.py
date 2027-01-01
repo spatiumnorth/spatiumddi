@@ -209,14 +209,16 @@ async def _renew() -> str:
                 allow_manual = False  # fully managed — plain dns-01 renewal
             if frozenset(domains) in inflight_domainsets:
                 continue  # already being (re)issued
+            # #7582 — at the CA that issued it, when its account is still here.
+            renew_with = await _issuing_account(db, cert, account)
             # #3061 — point the order at the cert it renews, so the
             # orchestrator rewrites THAT row in place: a DNS group's
             # ``tls_certificate_id`` keeps naming the live material, and a
             # DoT-only cert is not promoted to the Web UI cert on renewal.
             order = ACMEOrder(
-                account_id=account.id,
+                account_id=renew_with.id,
                 domains=domains,
-                directory_url=account.directory_url,  # #5361
+                directory_url=renew_with.directory_url,  # #5361
                 challenge_type=challenge_type,
                 dns_provider=dns_provider,
                 status="pending",
@@ -325,6 +327,35 @@ async def _issuance_shape(db, cert, settings):  # type: ignore[no-untyped-def]
         )
     domains = list(settings.acme_domains or []) or list(cert.sans_json or [])
     return domains, settings.acme_challenge_type or "dns-01", settings.acme_dns_provider, False
+
+
+async def _issuing_account(db, cert, current):  # type: ignore[no-untyped-def]
+    """The account at the CA that issued ``cert``, else the current one (#7582).
+
+    ``current`` also serves a certificate whose order names no CA, and one
+    whose CA has no account any more because the account was re-pointed.
+    """
+    from app.models.acme_client import (  # noqa: PLC0415
+        ACME_ORDER_VALID,
+        ACMEClientAccount,
+        ACMEOrder,
+    )
+    from app.services.acme_client.directory import same_directory  # noqa: PLC0415
+
+    issued_at = (
+        await db.execute(
+            select(ACMEOrder.directory_url)
+            .where(ACMEOrder.certificate_id == cert.id, ACMEOrder.status == ACME_ORDER_VALID)
+            .order_by(ACMEOrder.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if issued_at is None or same_directory(issued_at, current.directory_url):
+        return current
+    rows = (
+        await db.execute(select(ACMEClientAccount).order_by(ACMEClientAccount.created_at.desc()))
+    ).scalars()
+    return next((r for r in rows if same_directory(r.directory_url, issued_at)), current)
 
 
 async def _emit_manual_renewal_alert(db, cert, domains, uncovered) -> None:  # type: ignore[no-untyped-def]

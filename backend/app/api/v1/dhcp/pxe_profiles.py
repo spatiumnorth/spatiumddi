@@ -56,6 +56,7 @@ from app.services.dhcp.class_refs import (
     pxe_pool_refs,
     trash_hint,
 )
+from app.services.dhcp.kea_limits import boot_file_problem, is_ipv4
 from app.services.dhcp.option_validation import check_vendor_class_match, pxe_vendor_class_match
 
 router = APIRouter(
@@ -421,6 +422,32 @@ def _reject_duplicate_selectors(
             )
 
 
+def _reject_unservable(
+    next_server: str | None,
+    rows: list[ArchMatchInput],
+    stored: DHCPPXEProfile | None = None,
+) -> None:
+    """422 on a value Kea cannot be given (#6543, #6554). ``stored`` values sent
+    back unchanged pass, so an unrelated Save of an older profile still works;
+    the bundle leaves them out."""
+    if (
+        next_server is not None
+        and (stored is None or next_server != stored.next_server)
+        and not is_ipv4(next_server.strip())
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Next-server must be an IPv4 address; Kea takes nothing else, and "
+                f"'{next_server}' would never be sent to clients."
+            ),
+        )
+    kept = {m.boot_filename for m in stored.matches} if stored is not None else set()
+    for r in rows:
+        if r.boot_filename not in kept and (problem := boot_file_problem(r.boot_filename)):
+            raise HTTPException(status_code=422, detail=problem)
+
+
 # ── Endpoints ───────────────────────────────────────────────────────────────
 
 
@@ -463,6 +490,7 @@ async def create_profile(
         raise HTTPException(status_code=409, detail="A PXE profile with that name exists")
 
     _reject_duplicate_selectors(body.matches)
+    _reject_unservable(body.next_server, body.matches)
     # Construct the profile with its matches in one shot so SQLAlchemy
     # never lazy-loads ``matches`` on the just-added row (which would
     # try a sync DB read inside the async session and trip
@@ -564,6 +592,7 @@ async def update_profile(
         await refuse_if_pxe_pools_lose_class(db, prof, f"disable PXE profile '{prof.name}'")
     if matches_input is not None:
         _reject_duplicate_selectors(matches_input, list(prof.matches))
+    _reject_unservable(body.next_server, matches_input or [], prof)
 
     before = snapshot(prof, payload)
     for k, v in payload.items():

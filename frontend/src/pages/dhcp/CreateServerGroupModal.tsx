@@ -95,6 +95,13 @@ function ServerGroupModalForm({ group, onClose }: CreateServerGroupModalProps) {
       ) {
         throw new Error("Lease cache threshold must be between 0 and 1.");
       }
+      // #6543 — Kea refuses 1; a stored 1 sent back unchanged is left alone.
+      if (
+        parsedCacheThreshold === 1 &&
+        parsedCacheThreshold !== group?.lease_cache_threshold
+      ) {
+        throw new Error("Lease cache threshold must be below 1.");
+      }
       if (
         parsedCacheMaxAge !== null &&
         (Number.isNaN(parsedCacheMaxAge) || parsedCacheMaxAge < 1)
@@ -286,7 +293,7 @@ function ServerGroupModalForm({ group, onClose }: CreateServerGroupModalProps) {
           <div className="grid grid-cols-2 gap-3">
             <Field
               label="Cache threshold"
-              hint="Fraction of the lease lifetime (0–1). 0 disables caching — every renewal writes through, matching pre-3.0 behaviour. 0.25 is Kea's own default: a client renewing with more than 75% of its lease left is handed the same lease with no database write."
+              hint="Fraction of the lease lifetime, from 0 to below 1. 0 disables caching — every renewal writes through, matching pre-3.0 behaviour. 0.25 is Kea's own default: a client renewing with more than 75% of its lease left is handed the same lease with no database write."
             >
               <input
                 className={inputCls}

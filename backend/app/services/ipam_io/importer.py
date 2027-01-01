@@ -37,7 +37,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake
-from app.core.dns_names import validate_fqdn, validate_hostname
+from app.core.dns_names import same_dns_name, validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
 from app.models.dns import DNSZone
 from app.models.ipam import (
@@ -209,6 +209,23 @@ def _subnet_status_domain(row: dict[str, Any]) -> tuple[str | None, str | None, 
         except ValueError as exc:
             return None, None, str(exc)
     return status_val, domain or None, None
+
+
+def _subnet_dns_servers(row: dict[str, Any]) -> tuple[list[str] | None, str | None]:
+    """A subnet row's ``(dns_servers, error)``: a list (JSON) or comma-separated
+    text (CSV / XLSX). A blank or missing cell is ``None`` (keep the current
+    value). Held to what the API holds them to, no more, so that whatever a
+    subnet stores comes back from its export (#7218)."""
+    raw = row.get("dns_servers")
+    if raw in (None, "", []):
+        return None, None
+    items = raw if isinstance(raw, list) else re.split(r"[,;\s]+", str(raw))
+    servers = [text for item in items if (text := str(item).strip())]
+    for text in servers:
+        # These reach router advertisements as written.
+        if "%" in text:
+            return None, f"dns_servers: {text!r}: a zone index (%...) is not accepted here"
+    return servers or None, None
 
 
 def _canon_network(value: str) -> str:
@@ -509,6 +526,7 @@ async def preview_import(
             continue
 
         _status, _domain, sd_error = _subnet_status_domain(row)
+        sd_error = sd_error or _subnet_dns_servers(row)[1]
         if sd_error is not None:
             preview.errors.append(
                 DiffRow(
@@ -587,6 +605,7 @@ async def preview_import(
             "gateway": str(existing.gateway) if existing.gateway else None,
             "status": existing.status,
             "domain_name": existing.domain_name,
+            "dns_servers": [str(a) for a in existing.dns_servers or []],
         }
         diff_details = {"old": old_snapshot, "new": {**row, "network": canonical}}
         if strategy == "overwrite":
@@ -680,6 +699,7 @@ class _Overwrite:
     gateway: str | None
     status: str | None
     domain_name: str | None
+    dns_servers: list[str] | None
     custom_fields: dict[str, Any]
     tags: dict[str, Any]
 
@@ -899,6 +919,8 @@ async def _commit_import(
             continue
 
         subnet_status, domain_name, sd_error = _subnet_status_domain(row)
+        dns_servers, dns_error = _subnet_dns_servers(row)
+        sd_error = sd_error or dns_error
         if sd_error is not None:
             row_errors[index] = f"{raw_network}: {sd_error}"
             continue
@@ -919,6 +941,7 @@ async def _commit_import(
                     gateway=gateway,
                     status=subnet_status,
                     domain_name=domain_name,
+                    dns_servers=dns_servers,
                     custom_fields=custom_fields,
                     tags=tags,
                 )
@@ -995,6 +1018,7 @@ async def _commit_import(
             gateway=gateway,
             status=subnet_status or "active",
             domain_name=domain_name,
+            dns_servers=dns_servers,
             kind=subnet_kind,
             total_ips=total,
             allocated_ips=0,
@@ -1033,6 +1057,7 @@ async def _commit_import(
                     "gateway": gateway,
                     "status": subnet.status,
                     "domain_name": domain_name,
+                    "dns_servers": dns_servers,
                     "import": True,
                 },
             )
@@ -1078,6 +1103,7 @@ async def _commit_import(
             "gateway": str(existing.gateway) if existing.gateway else None,
             "status": existing.status,
             "domain_name": existing.domain_name,
+            "dns_servers": [str(a) for a in existing.dns_servers or []],
         }
         existing.name = item.name or existing.name
         if item.status is not None:
@@ -1088,6 +1114,11 @@ async def _commit_import(
                 # Edit Subnet wakes the serving groups, so the import does.
                 collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
             existing.domain_name = item.domain_name
+        if item.dns_servers is not None:
+            if item.dns_servers != [str(a) for a in existing.dns_servers or []]:
+                # Router advertisements carry the IPv6 ones (RDNSS).
+                collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
+            existing.dns_servers = item.dns_servers
         existing.description = item.description or existing.description
         if item.vlan_id is not None:
             existing.vlan_id = item.vlan_id
@@ -1134,6 +1165,7 @@ async def _commit_import(
                     "gateway": gateway,
                     "status": existing.status,
                     "domain_name": existing.domain_name,
+                    "dns_servers": [str(a) for a in existing.dns_servers or []],
                     "import": True,
                 },
                 result="success",
@@ -1660,6 +1692,27 @@ async def preview_address_import(
             )
         }
 
+    async def _dhcp_removal_flag(
+        canonical: str, fields: dict[str, Any], existing_ip: IPAddress
+    ) -> dict[str, Any]:
+        """#7396 — say on the row that the commit deletes its reservation."""
+        new_status = fields.get("status")
+        if not new_status or new_status in ("static_dhcp", existing_ip.status):
+            return {}
+        if current_user is not None:
+            from app.core.permissions import user_has_permission  # noqa: PLC0415
+
+            if not user_has_permission(current_user, "delete", "dhcp_static"):
+                return {}
+        if await _linked_static_for_row(db, existing_ip, include_deleted=True) is None:
+            return {}
+        return {
+            "dhcp_static_removes": (
+                f"Deletes the DHCP reservation of {canonical}: the file sets the "
+                f"status to '{new_status}'."
+            )
+        }
+
     def _dns_flag(fields: dict[str, Any], existing_ip: IPAddress | None) -> dict[str, Any]:
         """#6621 — say on the row that the commit writes it without DNS."""
         status = fields.get("status") or (existing_ip.status if existing_ip else None)
@@ -1789,6 +1842,7 @@ async def preview_address_import(
                 )
                 continue
             diff_details.update(await _dhcp_flag(canonical, fields, existing_ip))
+            diff_details.update(await _dhcp_removal_flag(canonical, fields, existing_ip))
             diff_details.update(_dns_flag(fields, existing_ip))
         if strategy == "overwrite":
             preview.updates.append(
@@ -1896,6 +1950,7 @@ async def commit_address_import(
     """
     from app.api.v1.ipam.router import (
         _aliases_to_restore,
+        _has_host_records,
         _resolve_effective_zone,
         _restore_aliases_after_orphan,
         _sync_dns_record,
@@ -2179,7 +2234,18 @@ async def commit_address_import(
                     except Exception as exc:  # noqa: BLE001
                         result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
                 elif had_hostname and (
-                    "hostname" in fields
+                    # #6421 — an address that is out of DNS stays out of it
+                    # unless the file renames it or names its zone.
+                    (
+                        "hostname" in fields
+                        and not (
+                            same_dns_name(old_snapshot["hostname"], existing_ip.hostname)
+                            and existing_ip.forward_zone_id is None
+                            and not existing_ip.extra_zone_ids
+                            and not await _has_host_records(db, existing_ip)
+                            and _fqdn_zone(row, existing_ip.hostname, zone_names)[0] is None
+                        )
+                    )
                     # Back from orphan: only into a remembered zone, as Restore.
                     # The gateway placeholder has a PTR and no forward zone.
                     or (

@@ -299,6 +299,30 @@ async def _try_advisory_lock(db: AsyncSession, resource_id: uuid.UUID, namespace
 # ── Shared validation ────────────────────────────────────────────────────────
 
 
+def _smaller_size_advice(old_net: IPNetwork, new_net: IPNetwork, what: str) -> str:
+    """What to do instead of a shrink: the way that keeps what is there (#7397).
+
+    Split (``subnet_split``) divides a subnet's own range, down to a /30 (IPv6:
+    /126). A block has none, and a delete takes everything under it.
+    """
+    if what == "block":
+        return (
+            "A block cannot be split, and deleting it takes every block and subnet "
+            "in it, with their addresses, DNS records and DHCP reservations."
+        )
+    deepest = 30 if old_net.version == 4 else 126
+    if new_net.prefixlen <= deepest and new_net.subnet_of(old_net):  # type: ignore[arg-type]
+        return (
+            f"To get a smaller subnet and keep what is in it, use Tools → Split… into "
+            f"/{new_net.prefixlen} parts, then delete the parts you do not need. Split's "
+            "preview names anything that is in the way."
+        )
+    return (
+        f"Split cannot make {new_net} out of {old_net}. Deleting the subnet takes its "
+        "addresses, DNS records and DHCP reservations with it."
+    )
+
+
 def _validate_grow(old_net: IPNetwork, new_net: IPNetwork, *, _what: str = "subnet") -> None:
     if isinstance(old_net, ipaddress.IPv4Network) != isinstance(new_net, ipaddress.IPv4Network):
         raise ResizeError(
@@ -307,12 +331,13 @@ def _validate_grow(old_net: IPNetwork, new_net: IPNetwork, *, _what: str = "subn
             status_code=422,
         )
     if new_net.prefixlen >= old_net.prefixlen:
-        raise ResizeError(
+        detail = (
             "Resize is grow-only — the new CIDR must have a smaller prefix "
-            f"length (shorter mask) than the current /{old_net.prefixlen}. "
-            f"To reduce a {_what}, delete it and recreate at the smaller size.",
-            status_code=422,
+            f"length (shorter mask) than the current /{old_net.prefixlen}."
         )
+        if new_net.prefixlen > old_net.prefixlen:
+            detail += f" {_smaller_size_advice(old_net, new_net, _what)}"
+        raise ResizeError(detail, status_code=422)
     if not old_net.subnet_of(new_net):  # type: ignore[arg-type]
         raise ResizeError(
             f"{old_net} is not contained within {new_net} — resize only grows; "
@@ -409,14 +434,24 @@ async def _overlap_conflicts_space_blocks_for_subnet(
     it; those are supplied in ``exclude_block_ids`` and filtered out.
     Anything else (cousins, nested children of ancestors) is a true conflict
     — the subnet would claim address space already attributed to a block.
+
+    Except a block around the subnet's own one that is not its ancestor: an
+    integration used to leave its private block beside the blocks inside it
+    (#7324). It held the subnet's whole range before, and holds it after.
     """
     q = (
-        "SELECT id, network FROM ip_block "
-        "WHERE space_id = CAST(:space_id AS uuid) "
-        "AND network && CAST(:network AS cidr) "
-        "AND deleted_at IS NULL"  # raw SQL skips the ORM soft-delete filter (#490)
+        "SELECT b.id, b.network FROM ip_block b "
+        "WHERE b.space_id = CAST(:space_id AS uuid) "
+        "AND b.network && CAST(:network AS cidr) "
+        "AND b.deleted_at IS NULL "  # raw SQL skips the ORM soft-delete filter (#490)
+        "AND NOT EXISTS (SELECT 1 FROM ip_block own "
+        "WHERE own.id = ANY(CAST(:own AS uuid[])) AND own.network <<= b.network)"
     )
-    params: dict[str, Any] = {"space_id": str(space_id), "network": new_cidr}
+    params: dict[str, Any] = {
+        "space_id": str(space_id),
+        "network": new_cidr,
+        "own": [str(block_id) for block_id in exclude_block_ids],
+    }
     rows = (await db.execute(text(q), params)).fetchall()
     conflicts: list[ResizeConflict] = []
     for row in rows:
@@ -459,11 +494,15 @@ async def _overlap_conflicts_space_blocks(
     refused every nested block's growth with its own parent named as the
     obstacle. Whether the new CIDR still fits inside the parent is
     ``_parent_containment_conflicts_block``'s question, asked on its own.
+
+    So is any other block around the whole new CIDR: it stood around the
+    block before as well (#7324, see the check for a subnet above).
     """
     q = (
         "SELECT id, network FROM ip_block "
         "WHERE space_id = CAST(:space_id AS uuid) "
         "AND network && CAST(:network AS cidr) "
+        "AND NOT network >> CAST(:network AS cidr) "
         "AND deleted_at IS NULL"  # raw SQL skips the ORM soft-delete filter (#490)
     )
     params: dict[str, Any] = {"space_id": str(space_id), "network": new_cidr}

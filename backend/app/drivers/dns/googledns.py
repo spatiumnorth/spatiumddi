@@ -58,10 +58,10 @@ from app.drivers.dns._cloud_base import (
     managed_value_index,
     normalize_fqdn,
     parse_txt_rdata,
+    record_key,
     records_in_zone,
     split_structured_rdata,
     unmanaged_records,
-    value_is_managed,
 )
 from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData, first_ttl
@@ -321,9 +321,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         # columns into the rdata string Cloud DNS stores (#1526). The live
         # rrset's rrdatas are already in that form.
         composed = compose_structured_rdata(rr)
-        wanted = self._live_value(rtype, composed)
+        wanted = record_key(rr, apex)
         members = change.rrset.as_records(rr) if change.rrset else []
-        legacy = self._legacy_keys(rr, members)
+        legacy = self._legacy_live_keys(rr, members, apex)
 
         # Cloud DNS groups every same-{name,type} value under a single
         # rrset (round-robin A, multiple MX/NS/TXT, …) but SpatiumDDI
@@ -338,8 +338,8 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             if change.op == "create":
                 existing = self._find_rrset(zone, absolute, rtype)
                 values = [] if existing is None else self._rrdatas(existing)
-                kept = [v for v in values if self._live_value(rtype, v) not in legacy]
-                present = wanted in {self._live_value(rtype, v) for v in kept}
+                kept = [v for v in values if self._live_key(rtype, v, apex) not in legacy]
+                present = wanted in {self._live_key(rtype, v, apex) for v in kept}
                 merged, ttl = self._merge_create(
                     existing, kept, None if present else composed, rr.ttl
                 )
@@ -358,8 +358,8 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             if change.op == "delete":
                 existing = self._find_rrset(zone, absolute, rtype)
                 values = [] if existing is None else self._rrdatas(existing)
-                doomed = legacy | {wanted}
-                reduced = [v for v in values if self._live_value(rtype, v) not in doomed]
+                doomed = self._doomed(rr, members, apex)
+                reduced = [v for v in values if not doomed(v)]
                 if existing is None or reduced == values:
                     # Value (or whole rrset) already gone — idempotent
                     # no-op. Skip the commit so we don't fire an empty
@@ -385,7 +385,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             # ``rrset_action``) the single-value replace is kept — right for
             # the common single-value rrset (CNAME, a host with one A/TXT).
             if change.rrset is not None and change.rrset.members:
-                values = [compose_structured_rdata(m) for m in change.rrset.as_records(rr)]
+                values = self._distinct_rdata(
+                    rtype, [compose_structured_rdata(m) for m in members], apex
+                )
                 ttl = first_ttl(change.rrset.ttl, rr.ttl, default=300)
             else:
                 values = [composed]
@@ -624,9 +626,7 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             if not candidates:
                 continue
             rrdatas = self._rrdatas(rrset)
-            kept = [
-                v for v in rrdatas if not value_is_managed(self._live_value(rtype, v), candidates)
-            ]
+            kept = [v for v in rrdatas if self._live_key(rtype, v, apex) not in candidates]
             if len(kept) == len(rrdatas):
                 continue  # none of this rrset's values are ours
             ops.append((rrset, kept or None))

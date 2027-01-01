@@ -327,8 +327,8 @@ async def _require_zone(db: DB, item: CutoverItem) -> DNSZone:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Item {item.source_ref!r} is not linked to a SpatiumDDI zone. Run Discover "
-                "and re-add it, or set zone_id."
+                f"Item {item.source_ref!r} is not linked to a SpatiumDDI zone. Import or "
+                "create it in the plan's target group, then run Discover to link it."
             ),
         )
     zone = await db.get(DNSZone, item.zone_id)
@@ -345,8 +345,8 @@ async def _require_scope(db: DB, item: CutoverItem) -> DHCPScope:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Item {item.source_ref!r} is not linked to a SpatiumDDI scope. Run Discover "
-                "and re-add it, or set scope_id."
+                f"Item {item.source_ref!r} is not linked to a SpatiumDDI scope. Import or "
+                "create it in the plan's target group, then run Discover to link it."
             ),
         )
     scope = await db.get(DHCPScope, item.scope_id)
@@ -591,21 +591,43 @@ async def delete_plan(plan_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
 
 
 @router.post("/plans/{plan_id}/discover")
-async def discover(plan_id: uuid.UUID, db: DB, _user: SuperAdmin) -> dict[str, Any]:
+async def discover(plan_id: uuid.UUID, db: DB, user: SuperAdmin) -> dict[str, Any]:
     """Live-pull the Windows source estate and return addable candidates.
 
-    Read-only, so no audit row: it writes nothing and reads the same data the
-    parity check does. The DNS and DHCP halves are independent — a WinRM failure
-    on one comes back as an ``error`` string on that side only.
+    The one write: an item already on the plan without a zone / scope is linked
+    to the one that now matches it (``linked`` in the answer, #7401), with an
+    audit row. Nothing is added and neither server is changed. The DNS and DHCP
+    halves are independent — a WinRM failure on one comes back as an ``error``
+    string on that side only.
     """
     plan = await _require_plan(db, plan_id)
-    return await plans_svc.discover_candidates(db, plan=plan)
+    result = await plans_svc.discover_candidates(db, plan=plan)
+    linked = await plans_svc.link_discovered_items(db, plan=plan, discovered=result)
+    if linked:
+        _record_links(db, user, plan=plan, items=linked)
+        await db.commit()
+    return {**result, "linked": [item.source_ref for item in linked]}
+
+
+def _record_links(db: DB, user: User, *, plan: CutoverPlan, items: list[CutoverItem]) -> None:
+    refs = [item.source_ref for item in items]
+    _audit(db, user, action="link_cutover_items", plan=plan, detail={"source_refs": refs})
+    _event(
+        db,
+        user,
+        plan=plan,
+        item=None,
+        kind="plan",
+        summary=f"Linked {len(refs)} item(s) to their SpatiumDDI zone / scope",
+        detail={"source_refs": refs},
+    )
 
 
 @router.post("/plans/{plan_id}/items", response_model=list[ItemOut], status_code=201)
 async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin) -> list[ItemOut]:
     plan = await _require_plan(db, plan_id)
-    existing = {(i.kind, i.source_ref) for i in plan.items}
+    existing = {(i.kind, i.source_ref): i for i in plan.items}
+    linked: list[CutoverItem] = []
 
     created: list[CutoverItem] = []
     # ``ItemIn.kind`` is a Literal, so pydantic has already rejected anything
@@ -615,7 +637,18 @@ async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin)
         if (spec.kind, ref) in existing:
             # Idempotent add: re-selecting a candidate that is already on the
             # plan is a no-op rather than a 409, because the discover UI
-            # legitimately re-offers rows the operator already picked.
+            # legitimately re-offers rows the operator already picked. One that
+            # has no zone / scope yet takes the one named here (#7401).
+            old = existing[(spec.kind, ref)]
+            target = spec.zone_id if spec.kind == "dns_zone" else spec.scope_id
+            model = DNSZone if spec.kind == "dns_zone" else DHCPScope
+            if (
+                target is not None
+                and not await plans_svc.has_live_link(db, old)
+                and await db.scalar(select(model.id).where(model.id == target))
+            ):
+                plans_svc.link_item(old, target)
+                linked.append(old)
             continue
         item = CutoverItem(
             plan_id=plan.id,
@@ -629,10 +662,18 @@ async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin)
         )
         db.add(item)
         created.append(item)
-        existing.add((spec.kind, ref))
+        existing[(spec.kind, ref)] = item
 
-    if not created:
+    if not created and not linked:
         return []
+
+    if linked:
+        _record_links(db, user, plan=plan, items=linked)
+    if not created:
+        await db.commit()
+        for item in linked:
+            await db.refresh(item)
+        return [_item_out(i) for i in linked]
 
     await db.flush()
     _audit(
@@ -652,9 +693,9 @@ async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin)
         detail={"source_refs": [i.source_ref for i in created]},
     )
     await db.commit()
-    for item in created:
+    for item in created + linked:
         await db.refresh(item)
-    return [_item_out(i) for i in created]
+    return [_item_out(i) for i in created + linked]
 
 
 @router.delete("/plans/{plan_id}/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)

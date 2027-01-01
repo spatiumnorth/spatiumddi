@@ -182,7 +182,9 @@ async def check_preconditions(
     )
 
 
-async def put_back(db: AsyncSession, plan: PutBackPlan) -> RestoreOutcome:
+async def put_back(
+    db: AsyncSession, plan: PutBackPlan, *, restorer_ip: str | None = None
+) -> RestoreOutcome:
     """Replay the snapshot's database dump. Raises the restore's own errors."""
     archive_bytes = await asyncio.to_thread(plan.path.read_bytes)
     logger.warning(
@@ -200,4 +202,5 @@ async def put_back(db: AsyncSession, plan: PutBackPlan) -> RestoreOutcome:
         confirmation_phrase=CONFIRM_PHRASE,
         db_url=str(settings.database_url),
         put_back=True,
+        restorer_ip=restorer_ip,
     )

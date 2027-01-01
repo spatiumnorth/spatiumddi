@@ -114,7 +114,7 @@ def save_config(state_dir: Path, bundle: dict[str, Any], etag: str) -> None:
 def commit_config(state_dir: Path, etag: str) -> None:
     """Promote ``current`` to ``previous`` — the last-known-GOOD bundle (#882).
 
-    Called only after the ``-t`` preflight and ``config-reload`` both
+    Called only after the ``-T`` preflight and ``config-reload`` both
     succeeded, so whatever lands here is known to load.
 
     Copies rather than renames: ``current`` stays in place because it is

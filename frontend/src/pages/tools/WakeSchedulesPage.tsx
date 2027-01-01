@@ -1,4 +1,8 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import {
+  assertBoxesComplete,
+  incompleteBoxMessage,
+} from "@/lib/incompleteBoxes";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
@@ -1837,6 +1841,7 @@ function CalendarModal({
 
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (existing) {
         // PATCH — password: "" clears; a typed value re-encrypts; omitting the
         // key leaves the stored secret unchanged.
@@ -2279,6 +2284,7 @@ export function WolScheduleModal({
 
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const body = scheduleBody({
         name,
         description,
@@ -2436,7 +2442,12 @@ export function WolScheduleModal({
             { key: "verify", label: "Verify" },
           ]}
           active={tab}
-          onChange={setTab}
+          // A half-typed date would be gone with its tab (#6918).
+          onChange={(next) => {
+            const unfinished = incompleteBoxMessage();
+            if (unfinished) setError(unfinished);
+            else setTab(next);
+          }}
         />
 
         {tab === "target" && (
@@ -2918,6 +2929,11 @@ function HolidayStep({
             type="date"
             className={inputCls}
             value={draft}
+            data-unadded={
+              draft
+                ? `The blackout date ${draft} is not added yet. Press Add beside it, or clear the box.`
+                : undefined
+            }
             onChange={(e) => setDraft(e.target.value)}
           />
           <button

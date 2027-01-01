@@ -24,7 +24,7 @@ import {
   staticIdentityMissing,
   staticMacField,
 } from "@/lib/formPayloads";
-import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { Modal, Field, Btns, inputCls, errMsg, isGone } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
 
 type StaticModalProps = {
@@ -141,7 +141,12 @@ function StaticModalForm({
       // The mirror row moves the subnet's and its blocks' counts (#2533).
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["subnet-dns-sync", scope.subnet_id] });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-summary", scope.subnet_id],
+      });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", scope.subnet_id],
+      });
       if (saved?.warnings?.length) {
         setNotes(saved.warnings);
         return;
@@ -149,6 +154,8 @@ function StaticModalForm({
       onClose();
     },
     onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
       const lines = takeoverWarnings(e);
       const names = parseCollisionWarnings(e)?.filter(
         (w) => w.kind === "fqdn_collision",

@@ -52,13 +52,14 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
+from app.services import service_loss
 from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns import signed_zone_ttl
 from app.services.dns.name_targets import absolute_target_error, dotless_target
 from app.services.dns.new_object_defaults import default_zone_ttl
-from app.services.dns.server_move import powerdns_zone_type_refusal
+from app.services.dns.server_move import served_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
 from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
@@ -2032,6 +2033,7 @@ async def _apply_run_wol_schedule_now(
             trigger="manual",
             actor_id=user.id,
             actor_display=user.display_name,
+            actor_source=user.auth_source,
             apply_gate=False,
             resolve_user=principal,
             db=db,
@@ -4030,7 +4032,7 @@ async def _preview_create_dns_zone(
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
     # #4570 — the REST create's PowerDNS zone-type refusal.
-    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    conflict = served_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
     # #6159 — and its Windows zone-type refusal.
@@ -4134,7 +4136,7 @@ async def _apply_create_dns_zone(
     if conflict is not None:
         raise ValueError(conflict)
     # #4570 — re-checked at apply, like the gates above.
-    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    conflict = served_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
@@ -5440,6 +5442,8 @@ class AssignApplianceRoleArgs(BaseModel):
     # #1562 — present-but-null unassigns the group; omitted leaves it.
     dns_group_id: str | None = None
     dhcp_group_id: str | None = None
+    # #7379 — same acknowledgement as the REST route's.
+    acknowledge_service_loss: bool = False
 
 
 _APPL_VALID_ROLES = {
@@ -5561,6 +5565,9 @@ async def _preview_assign_appliance_role(
     ]
     if move_problems:
         return PreviewResult(ok=False, detail=" ".join(move_problems))
+    losses = await _assign_role_service_losses(db, row, args)
+    if losses and not args.acknowledge_service_loss:
+        return PreviewResult(ok=False, detail=_service_loss_refusal(losses))
 
     blocklist_warning = await _assign_role_blocklist_warning(db, user, row, args)
 
@@ -5576,6 +5583,7 @@ async def _preview_assign_appliance_role(
         preview_lines.append(f"dhcp_group_id: {args.dhcp_group_id}")
     elif "dhcp_group_id" in args.model_fields_set:
         preview_lines.append("dhcp_group_id: (unassigned — clears the current group)")
+    preview_lines += [f"Warning: {loss.sentence()}" for loss in losses]
     if blocklist_warning:
         preview_lines.append(f"Warning: {blocklist_warning}")
     preview_lines.append(
@@ -5583,6 +5591,33 @@ async def _preview_assign_appliance_role(
         "starts / stops service containers accordingly."
     )
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(preview_lines))
+
+
+async def _assign_role_service_losses(
+    db: AsyncSession, row: Any, args: AssignApplianceRoleArgs
+) -> list[Any]:
+    """#7379 — the server groups this assignment leaves without a server."""
+
+    def _group(value: str | None) -> UUID | None:
+        try:
+            return UUID(value) if value else None
+        except ValueError:
+            return None  # _assign_role_group_problem reports the bad UUID
+
+    return await service_loss.appliance_losses(
+        db,
+        row,
+        roles=args.roles,
+        dns_group_id=_group(args.dns_group_id),
+        dhcp_group_id=_group(args.dhcp_group_id),
+    )
+
+
+def _service_loss_refusal(losses: list[Any]) -> str:
+    return (
+        " ".join(loss.sentence() for loss in losses)
+        + " Set acknowledge_service_loss=true only when the operator has said to go on."
+    )
 
 
 async def _assign_role_group_problem(db: AsyncSession, args: AssignApplianceRoleArgs) -> str | None:
@@ -5763,15 +5798,15 @@ async def _assign_role_catalog_problem(
         # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
         # refusals as the REST route (and as adding a PowerDNS server to the group).
         from app.services.dns.server_move import (  # noqa: PLC0415
-            group_powerdns_refusal,
             group_views_refusal,
+            group_zone_type_refusal,
         )
 
         if (
             "dns-powerdns" not in (row.assigned_roles or [])
             or group_id != row.assigned_dns_group_id
         ):
-            return await group_powerdns_refusal(db, group) or await group_views_refusal(
+            return await group_zone_type_refusal(db, group) or await group_views_refusal(
                 db, group, "powerdns"
             )
         return None
@@ -5914,6 +5949,10 @@ async def _apply_assign_appliance_role_locked(
     signer_problem = await _assign_role_signer_problem(db, row, args, lock=True)
     if signer_problem is not None:
         raise ValueError(signer_problem)
+    # Re-checked at apply: the group's other server can be gone by now.
+    if not args.acknowledge_service_loss:
+        if losses := await _assign_role_service_losses(db, row, args):
+            raise ValueError(_service_loss_refusal(losses))
     prev_roles = list(row.assigned_roles or [])
     row.assigned_roles = list(args.roles)
     # #1562 — same contract as the REST roles endpoint: a group field
@@ -5922,6 +5961,12 @@ async def _apply_assign_appliance_role_locked(
     # keep the distinction: ``null_is_a_value``.)
     moved_servers: list[dict[str, Any]] = []
     retired_servers: list[str] = []
+    if not args.dns_group_id:
+        # #7429 / #7454 — a save that names no group, or clears it, can return
+        # to the previous engine too; one that names a group does so in the move.
+        from app.services.appliance.dns_group_move import restore_running_engine  # noqa: PLC0415
+
+        await restore_running_engine(db, row, user)
     if "dns_group_id" in args.model_fields_set:
         if args.dns_group_id:
             dns_group = await db.get(DNSServerGroup, UUID(args.dns_group_id))
@@ -6075,6 +6120,7 @@ async def _apply_toggle_firewall_policy(
             resource_display=p.name,
             user_id=user.id,
             user_display_name=user.username,
+            auth_source=user.auth_source,
             result="success",
             changed_fields=["enabled"],
             new_value={"enabled": args.enabled},
@@ -6761,66 +6807,57 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
         )
     ).scalar_one()
     warn = f" Note: {active} active lease(s) currently held by this MAC." if active else ""
+    from app.services.dhcp import mac_block_support as support  # noqa: PLC0415
+
+    if unenforced := await support.unenforced_mac_block_servers(db, groups):
+        warn += " " + support.not_enforced_text(unenforced)
+    from app.services.dhcp.mac_blocks import block_in_force, blocks_by_group  # noqa: PLC0415
+
+    rows = await blocks_by_group(db, args.mac_address, groups)
+    in_force = sum(1 for row in rows.values() if block_in_force(row))
+    notes = ""
+    if len(rows) > in_force:
+        notes += (
+            f" {len(rows) - in_force} group(s) hold a block that is switched off or has "
+            "ended; it is switched on again, with no end."
+        )
+    if in_force:
+        notes += f" {in_force} group(s) block it already."
     return PreviewResult(
         ok=True,
         detail="ready",
-        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)." + warn,
+        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)."
+        + notes
+        + warn,
     )
 
 
 async def _apply_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -> dict[str, Any]:
-    from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
-    from app.core.agent_wake import collect_wake, dhcp_group_channel  # noqa: PLC0415
-    from app.models.dhcp import DHCPMACBlock  # noqa: PLC0415
+    from app.api.v1.dhcp.mac_blocks import _kick_windows_sync  # noqa: PLC0415
+    from app.services.dhcp.mac_blocks import put_blocks_in_force  # noqa: PLC0415
 
     enforce_operation_permission(user, _OPERATIONS["block_mac"])
     groups = await _block_target_groups(db, args)
     if not groups:
         raise ValueError("No DHCP server groups to block in")
-    already = {
-        r[0]
-        for r in (
-            await db.execute(
-                select(DHCPMACBlock.group_id).where(
-                    DHCPMACBlock.mac_address == args.mac_address,
-                    DHCPMACBlock.group_id.in_(groups),
-                )
-            )
-        ).all()
-    }
-    blocked: list[str] = []
-    for gid in groups:
-        if gid in already:
-            continue
-        db.add(
-            DHCPMACBlock(
-                group_id=gid,
-                mac_address=args.mac_address,
-                reason=args.reason,
-                description=args.description or "Blocked from new-device review (#459)",
-                enabled=True,
-                created_by_user_id=user.id,
-                updated_by_user_id=user.id,
-            )
-        )
-        collect_wake(dhcp_group_channel(gid))
-        blocked.append(str(gid))
-    if blocked:
-        write_audit(
-            db,
-            user=user,
-            action="create",
-            resource_type="dhcp_mac_block",
-            resource_id=args.mac_address,
-            resource_display=args.mac_address,
-            new_value={
-                "mac_address": args.mac_address,
-                "blocked_groups": len(blocked),
-                "via": "ai_proposal",
-            },
-        )
+    outcome = await put_blocks_in_force(
+        db,
+        user,
+        mac_address=args.mac_address,
+        group_ids=groups,
+        reason=args.reason,
+        description=args.description,
+        via="ai_proposal",
+    )
     await db.commit()
-    return {"mac_address": args.mac_address, "blocked_group_ids": blocked}
+    if outcome.changed:
+        _kick_windows_sync()
+    return {
+        "mac_address": args.mac_address,
+        "blocked_group_ids": [str(g) for g in outcome.changed],
+        "reactivated_group_ids": [str(g) for g in outcome.reactivated],
+        "already_blocked_group_ids": [str(g) for g in outcome.already],
+    }
 
 
 register(
@@ -6828,8 +6865,8 @@ register(
         name="block_mac",
         description=(
             "Block a MAC from getting a DHCP lease (creates a dhcp_mac_block in "
-            "one or every server group) — arpwatch with teeth. Always route via "
-            "propose_block_mac."
+            "one or every server group, or switches on again one that is off or "
+            "has ended) — arpwatch with teeth. Always route via propose_block_mac."
         ),
         args_model=BlockMacArgs,
         preview=_preview_block_mac,

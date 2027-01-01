@@ -348,3 +348,41 @@ describe("a grant scoped to one customer", () => {
     expect(del.disabled).toBe(true);
   });
 });
+
+describe("lists cut to a few grants (#6495)", () => {
+  // `read` on one block and on one subnet elsewhere: both lists answer 200,
+  // cut to those rows, so nothing says the block holds more.
+  function narrowed(typeLevel: boolean) {
+    blockScoped();
+    answers.authApi = {
+      myPermissions: () =>
+        Promise.resolve({
+          is_superadmin: false,
+          grants: ["ip_block", "subnet"].map((resource_type) => ({
+            action: "read",
+            resource_type,
+            resource_id: typeLevel ? null : "blk-x",
+          })),
+        }),
+    };
+    answers.ipamApi.listSubnets = () => Promise.resolve([]);
+  }
+  const EMPTY = "This block has no child blocks or subnets yet.";
+  const NOTE = "Only the blocks and subnets you may read are listed.";
+
+  it("does not call the block empty", async () => {
+    narrowed(false);
+    mount(<IPAMPage />, "/ipam?block=blk-x");
+
+    expect(await screen.findByText(NOTE)).toBeTruthy();
+    expect(screen.queryByText(EMPTY)).toBeNull();
+  });
+
+  it("calls it empty to a reader of every block and subnet", async () => {
+    narrowed(true);
+    mount(<IPAMPage />, "/ipam?block=blk-x");
+
+    expect(await screen.findByText(EMPTY)).toBeTruthy();
+    expect(screen.queryByText(NOTE)).toBeNull();
+  });
+});

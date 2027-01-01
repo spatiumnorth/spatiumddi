@@ -470,6 +470,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "name": body.name,
@@ -524,6 +525,7 @@ async def update_policy(
                 resource_display=p.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=list(changed),
                 new_value=changed,
@@ -552,6 +554,7 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -588,6 +591,7 @@ async def replace_rules(
             resource_display=f"{p.name} rules",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=["rules"],
             new_value={"count": len(body.rules)},
@@ -618,6 +622,7 @@ async def add_rule(
             resource_display=f"{p.name} seq {body.seq}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={"seq": body.seq, "protocol": body.protocol, "action": body.action},
         )
@@ -646,6 +651,7 @@ async def update_rule(
             resource_display=f"rule {rule_id}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=["rule"],
         )
@@ -672,6 +678,7 @@ async def delete_rule(
             resource_display=f"rule {rule_id}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -705,6 +712,7 @@ async def create_alias(body: AliasCreate, db: DB, current_user: CurrentUser) -> 
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={"name": body.name, "kind": body.kind},
         )
@@ -747,6 +755,7 @@ async def update_alias(
             resource_display=a.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=list(payload),
         )
@@ -774,6 +783,7 @@ async def delete_alias(alias_id: uuid.UUID, db: DB, current_user: CurrentUser) -
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -1230,6 +1240,7 @@ async def set_enforcement(
                 resource_display="firewall enforcement",
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=["firewall_enabled"],
                 new_value={
@@ -1273,6 +1284,7 @@ async def set_logging(
                 resource_display="firewall logging",
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=["firewall_logging_enabled"],
                 new_value={"firewall_logging_enabled": body.enabled},
@@ -1375,6 +1387,7 @@ async def apply_posture(
             resource_display=f"fleet posture → {body.preset}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=["rules"],
             new_value={"preset": body.preset, "rule_count": len(_POSTURE_PRESETS[body.preset])},
@@ -1550,6 +1563,7 @@ async def set_web_ui_access(
                 resource_display="web UI source restriction",
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=["web_ui_allowed_cidrs"],
                 old_value={"web_ui_allowed_cidrs": old},

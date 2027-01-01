@@ -54,6 +54,7 @@ from .config_apply import (
     Quarantine,
     truncate_error,
 )
+from .ha_peers import CACHE_FILE_NAME, PeerCache
 from .ha_tls import materialise as materialise_ha_tls
 from .iface_watch import unopened_interfaces
 from .instance import (
@@ -139,7 +140,7 @@ _BOOTSTRAP_RELOAD_INTERVAL = 1.0
 
 # Outcomes of one daemon's reload attempt. Only REJECTED is a verdict about
 # the config itself; UNREACHABLE means we never got to ask (#882); UNVALIDATED
-# means the ``-t`` preflight could not run, so the config was not reloaded
+# means the ``-T`` preflight could not run, so the config was not reloaded
 # and is not known to be good either (#1447).
 RELOAD_OK = "ok"
 RELOAD_REJECTED = "rejected"
@@ -171,6 +172,8 @@ class SyncLoop:
         self.heartbeat = heartbeat
         self.ha_poller = ha_poller
         self.peer_watcher = peer_watcher
+        # #7209 — shared, through the state dir, with the peer watcher.
+        self._peer_cache = PeerCache(cfg.state_dir / CACHE_FILE_NAME)
         self._stop = threading.Event()
         # #1247 — every apply goes through this. The sync loop is not the
         # only thread that applies: the HA peer-IP watcher re-renders from
@@ -409,7 +412,7 @@ class SyncLoop:
 
         Unlike the DNS agent, a revert here always rewrites the on-disk Kea
         documents even when the running daemon was never disturbed. The
-        ``-t`` preflight rejects without touching the running server, so the
+        ``-T`` preflight rejects without touching the running server, so the
         daemon is fine — but ``_apply_bundle`` has already written the
         refused document to ``kea_config_path``, and that file is what Kea
         reads on its next start. Leaving it would turn a rejected apply into
@@ -517,7 +520,11 @@ class SyncLoop:
         """
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(doc, indent=2, sort_keys=True))
+        # #6543 — the characters as they are: Kea's JSON reader takes no
+        # ``\uXXXX`` above 00ff and refuses the whole configuration for one.
+        tmp.write_text(
+            json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8"
+        )
         tmp.replace(path)
 
     def _reload_socket(
@@ -527,7 +534,7 @@ class SyncLoop:
         daemon: str,
         reload_retry_timeout: float,
     ) -> str:
-        """Preflight (``kea-dhcpX -t``) then reload one Kea daemon.
+        """Preflight (``kea-dhcpX -T``) then reload one Kea daemon.
 
         Returns ``RELOAD_OK`` / ``RELOAD_REJECTED`` / ``RELOAD_UNVALIDATED``
         / ``RELOAD_UNREACHABLE``. Never raises, so a v6 failure can't abort
@@ -538,13 +545,13 @@ class SyncLoop:
         about the config — reverting there would discard a perfectly good
         bundle because Kea happened to be restarting.
 
-        * **Config rejected** — ``-t`` exits 1, or the reload itself answers
+        * **Config rejected** — ``-T`` exits 1, or the reload itself answers
           with a non-zero result. Terminal (retrying won't fix a bad render),
           so surface Kea's *actual* error text in ``daemon_status`` and skip
           the reload rather than disturb a running daemon with a config it
           will reject. This is what turns an opaque "degraded" into "pool
           10.0.0.0/24 is not part of the subnet …".
-        * **Preflight could not run** — ``-t`` missing, timed out, crashed.
+        * **Preflight could not run** — ``-T`` missing, timed out, crashed.
           No verdict either way, so fail closed: no reload, and the apply
           is not reported as OK (#1447).
         * **Socket not ready** — an ``OSError`` connecting to the control
@@ -655,7 +662,7 @@ class SyncLoop:
         if self._applied_doc4 is not None:
             return list(self._applied_doc4[0].get("subnet4") or [])
         try:
-            doc = json.loads(self.cfg.kea_config_path.read_text())
+            doc = json.loads(self.cfg.kea_config_path.read_text(encoding="utf-8"))
             return list((doc.get("Dhcp4") or {}).get("subnet4") or [])
         except (OSError, ValueError):
             return []
@@ -717,7 +724,7 @@ class SyncLoop:
         permission: dict[str, Any] | None,
     ) -> str | None:
         """Apply a subnet-only change in memory. Returns ``RELOAD_OK`` when it
-        landed, ``RELOAD_REJECTED`` when ``kea-dhcp4 -t`` refused the document,
+        landed, ``RELOAD_REJECTED`` when ``kea-dhcp4 -T`` refused the document,
         and None for "not applicable or failed: reload in full"."""
         base = self._applied_doc4
         if (
@@ -845,6 +852,7 @@ class SyncLoop:
                 v6_unicast=v6_unicast,
                 ha_tls_dir=str(ha_tls_dir),
                 extra_hooks=incremental.hook_libraries(),
+                peer_cache=self._peer_cache,
             )
             if incremental.hooks_installed():
                 # #3790 — an HA member never carries a subnet its partner lacks.
@@ -929,7 +937,7 @@ class SyncLoop:
                     RuntimeError(self._last_reload_error or "Kea rejected the config"),
                 )
             elif RELOAD_UNVALIDATED in (r4, r6):
-                # #1447 — the ``-t`` preflight gave no verdict (missing,
+                # #1447 — the ``-T`` preflight gave no verdict (missing,
                 # timed out, crashed). Fail closed: the daemon was not
                 # reloaded with this document, and it must not be committed
                 # or reported as applied. Raised as a VALIDATE failure so the
@@ -1197,6 +1205,14 @@ class SyncLoop:
         except httpx.HTTPError:
             self.heartbeat.pending_acks.append(ack)
 
+    def peer_addresses_changed(self) -> bool | None:
+        """An HA peer's name resolves differently from what Kea's file says, or
+        from before (#1247, #7209). A refused bundle is tried again at once
+        rather than at the end of its backoff, and the live one re-rendered."""
+        with self._apply_lock:
+            self._quarantine.retry_now()
+            return self.reapply_current_bundle("ha_peer_ip_changed")
+
     def reapply_current_bundle(self, reason: str) -> bool | None:
         """Re-render the bundle Kea is running now, for a HOST change (#1247).
 
@@ -1268,7 +1284,7 @@ class SyncLoop:
         never again, so an address that appeared or moved after the last
         reload needs a reload of the SAME document. ``_reload_if_changed``
         would skip that as unchanged, so this goes straight to
-        ``_reload_socket`` (the ``-t`` preflight, then ``config-reload``),
+        ``_reload_socket`` (the ``-T`` preflight, then ``config-reload``),
         under the apply lock so it cannot interleave with a bundle apply.
 
         True when Kea took it, False when it did not, None when nothing is
@@ -1328,7 +1344,7 @@ class SyncLoop:
         back (#1247). ``None`` for a file that does not exist yet."""
         files: dict[Path, str | None] = {}
         for path in (self.cfg.kea_config_path, self.cfg.kea_config_path_v6):
-            files[path] = path.read_text() if path.exists() else None
+            files[path] = path.read_text(encoding="utf-8") if path.exists() else None
         return {"files": files, "v6_unicast": self._v6_unicast_applied}
 
     def _put_back_unaccepted(self, snapshot: dict[str, Any]) -> None:
@@ -1340,7 +1356,7 @@ class SyncLoop:
         it ran, or the image's idle one, which answers nobody. No reload: the
         refusing daemon never left its old document, and one that accepted keeps
         both the new document and its file. So does one whose control socket did
-        not answer: its document passed ``-t``, and the file is how that daemon
+        not answer: its document passed ``-T``, and the file is how that daemon
         gets it when it starts.
         """
         for daemon, path in (
@@ -1352,7 +1368,7 @@ class SyncLoop:
             if text is None or result in (RELOAD_OK, RELOAD_UNREACHABLE):
                 continue
             tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(text)
+            tmp.write_text(text, encoding="utf-8")
             tmp.replace(path)
 
     def _restore_kea_documents(self, snapshot: dict[str, Any]) -> None:
@@ -1361,7 +1377,7 @@ class SyncLoop:
         independently, so one can have taken it while the other refused;
         the refuser never left its old document and is not touched, since a
         Kea reload restarts the HA hook's state machine. ``_reload_socket``
-        runs the ``-t`` preflight first and never raises."""
+        runs the ``-T`` preflight first and never raises."""
         self._v6_unicast_applied = snapshot["v6_unicast"]
         sockets = {
             self.cfg.kea_config_path: (self.cfg.kea_control_socket, "dhcp4"),

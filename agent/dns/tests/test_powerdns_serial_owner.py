@@ -397,6 +397,7 @@ def test_a_record_op_carries_the_zone_to_the_control_planes_serial_and_notifies(
     drv._reconcile_zones("k", [_zone("example.com.", 2026101600)])
     fake.calls.clear()
     drv.apply_record_op(_op(2026101601))
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 2026101601
     assert drv.reached_serial("example.com.") == 2026101601
     (patch,) = [c for c in fake.calls if c[0] == "PATCH"]
@@ -417,6 +418,7 @@ def test_a_record_op_made_before_adoption_moves_the_serial_past_the_served_one(
     drv._reconcile_zones("k", [_zone("example.com.", 2026101605)])
     fake.calls.clear()
     drv.apply_record_op(_op(2026101601))
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 2026101606, "forward of the served serial"
     served = fake.zones["example.com."]["rrsets"]
     assert served[("www.example.com.", "A")] == ["192.0.2.1"]
@@ -436,9 +438,11 @@ def test_a_retried_op_whose_change_is_already_served_leaves_the_soa(
     drv = _driver(tmp_path)
     drv._reconcile_zones("k", [_zone("example.com.", 2026101600)])
     drv.apply_record_op(_op(2026101601))
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 2026101601
     fake.calls.clear()
     drv.apply_record_op(_op(2026101601))
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 2026101601, "no creep"
     assert drv.reached_serial("example.com.") == 2026101601
     assert not [c for c in fake.calls if c[1].endswith("/notify")]
@@ -457,12 +461,14 @@ def test_a_stale_delete_of_a_record_still_served_moves_the_serial(
     delete["record"]["rrset"] = {"ttl": 60, "members": []}
     fake.calls.clear()
     drv.apply_record_op(delete)
+    drv.send_due_notifies()
     assert ("www.example.com.", "A") not in fake.zones["example.com."]["rrsets"]
     assert fake.serial("example.com.") == 2026101602
     assert ("PUT", "/zones/example.com./notify", None) in fake.calls
     # and once it is gone, the same delete again changes nothing
     fake.calls.clear()
     drv.apply_record_op(delete)
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 2026101602
     assert not [c for c in fake.calls if c[1].endswith("/notify")]
 
@@ -479,6 +485,7 @@ def test_a_stale_op_without_an_rrset_payload_moves_the_serial_too(
     del op["record"]["rrset"]
     fake.calls.clear()
     drv.apply_record_op(op)
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 2026101606
     assert ("PUT", "/zones/example.com./notify", None) in fake.calls
 
@@ -696,10 +703,12 @@ def test_a_reconcile_that_changes_the_serial_notifies_a_primary_only(
     drv._reconcile_zones("k", [_zone("m.test.", 1), _zone("n.test.", 1, kind="Native")])
     fake.calls.clear()
     drv._reconcile_zones("k", [_zone("m.test.", 2), _zone("n.test.", 2, kind="Native")])
+    drv.send_due_notifies()
     assert ("PUT", "/zones/m.test./notify", None) in fake.calls
     assert ("PUT", "/zones/n.test./notify", None) not in fake.calls
     fake.calls.clear()
     drv._reconcile_zones("k", [_zone("m.test.", 2)])
+    drv.send_due_notifies()
     assert not [c for c in fake.calls if c[1].endswith("/notify")], "nothing changed"
 
 

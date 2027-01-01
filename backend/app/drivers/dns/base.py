@@ -538,6 +538,11 @@ class DNSDriver(ABC):
         """
         return None
 
+    def unnamed_destination(self, server: Any) -> str | None:
+        """What a request of ``server`` goes to where ``provider_identity`` cannot
+        name it (#7155): unchanged here means the same place is reached."""
+        return str(getattr(server, "host", "") or "").strip().lower() or None
+
     # ── Rendering ─────────────────────────────────────────────────────────
 
     @abstractmethod
