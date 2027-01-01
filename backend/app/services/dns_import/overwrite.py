@@ -287,6 +287,7 @@ async def plan_overwrite(
     # Records the file does not have but the source cannot carry either.
     has_apex_ns = any(r.record_type == "NS" and r.name in ("", "@") for r in records)
     unread = {t.upper() for t in parsed.skipped_record_types}
+    left_out = {(x[0].lower(), x[1].upper()) for x in parsed.left_out if len(x) == 2}
     by_id = {str(r.id): r for r in existing}
     deletes: list[RecordChange] = []
     for c in diff.to_delete:
@@ -296,6 +297,9 @@ async def plan_overwrite(
             )
         elif c.record_type.upper() in unread:
             label = "of a type the source did not give in full"
+            summary.kept[label] = summary.kept.get(label, 0) + 1
+        elif (c.name.lower(), c.record_type.upper()) in left_out:
+            label = "at a name the source holds as an alias or could not give"
             summary.kept[label] = summary.kept.get(label, 0) + 1
         else:
             deletes.append(c)

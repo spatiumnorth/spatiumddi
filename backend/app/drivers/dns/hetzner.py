@@ -402,6 +402,15 @@ class HetznerDNSDriver(CloudDNSDriverBase):
                 )
         return zones
 
+    async def zones_left_out(self, server: Any) -> list[str]:
+        """The secondary zones ``_list_zones`` passes over (#7577)."""
+        token = self._token(self._load_credentials(server))
+        async with self._client(token) as client:
+            zones = await self._paged(client, "/zones", "zones", _ZONES_PER_PAGE)
+        return [
+            normalize_fqdn(z["name"]) for z in zones if (z.get("mode") or "primary") != "primary"
+        ]
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:

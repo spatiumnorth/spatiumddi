@@ -713,6 +713,17 @@ class CloudDNSDriverBase(DNSDriver):
         )
         return records
 
+    async def pull_zone_for_import(
+        self, server: Any, zone_name: str
+    ) -> tuple[list[RecordData], list[tuple[str, str]]]:
+        """``pull_zone_records``, plus ``(name, type)`` of every record set that
+        cannot be imported, so the import can name it (#7577)."""
+        return await self.pull_zone_records(server, zone_name), []
+
+    async def zones_left_out(self, server: Any) -> list[str]:  # noqa: ARG002
+        """Zones the account has that ``pull_zones_from_server`` does not list."""
+        return []
+
     async def probe(self, server: Any) -> CloudDNSProbe:
         """Cheap credential check for the Add-DNS-server test button.
 
