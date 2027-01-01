@@ -6,6 +6,7 @@
  * automatically.
  */
 
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Modal } from "@/components/ui/modal";
@@ -207,6 +208,7 @@ function HoldFormModal({
 
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const iso = fromLocalInputValue(expires);
       if (hold) {
         // Send only what the person changed (#5697): the other field may have

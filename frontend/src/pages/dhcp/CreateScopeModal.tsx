@@ -9,6 +9,7 @@ import {
   type DHCPScope,
   type DHCPOption,
 } from "@/lib/api";
+import { isIpv4 } from "@/lib/ipv4";
 import {
   Modal,
   Field,
@@ -208,7 +209,6 @@ function ScopeModalForm({
   const poolNoticeRef = useRef<typeof poolNotice>(null);
   // #7442 — what the save says a Windows server did not take.
   const [notes, setNotes] = useState<string[]>([]);
-  const poolWarningsRef = useRef<string[]>([]);
   // 409 + X-Adoption-Required from a cloud (FortiGate) group member: a DHCP
   // server already exists on the interface that SpatiumDDI didn't create
   // (#865). Holds the provider detail so we can offer an adopt-and-retry —
@@ -284,14 +284,22 @@ function ScopeModalForm({
   // Read fresh on open and pre-fill only from the settled answer (#4026): the
   // tab usually holds a copy from sign-in, and another client may have changed
   // the platform defaults since (same pattern as #3865).
-  const { data: settings, isFetching: settingsReading } = useQuery({
+  const {
+    data: settings,
+    isFetching: settingsReading,
+    isError: settingsFailed,
+  } = useQuery({
     queryKey: ["settings"],
     queryFn: settingsApi.get,
     enabled: !editing,
     staleTime: 0,
     refetchOnMount: "always",
   });
-  const { data: subnetDetail, isFetching: subnetReading } = useQuery({
+  const {
+    data: subnetDetail,
+    isFetching: subnetReading,
+    isError: subnetFailed,
+  } = useQuery({
     queryKey: ["subnet", subnetId],
     queryFn: () => ipamApi.getSubnet(subnetId),
     enabled: !editing && !!subnetId,
@@ -299,6 +307,14 @@ function ScopeModalForm({
     // pre-fill only from that answer (#3865).
     staleTime: 0,
     refetchOnMount: "always",
+  });
+
+  // The subnet's domain name, which a scope with none of its own hands out
+  // (#7218). Same key as the pre-fill's read, and asked for on edit too.
+  const { data: clientSubnet } = useQuery({
+    queryKey: ["subnet", subnetId],
+    queryFn: () => ipamApi.getSubnet(subnetId),
+    enabled: !!subnetId,
   });
 
   // Is this an IPv6 scope? On edit we trust the stored family; on create
@@ -490,6 +506,30 @@ function ScopeModalForm({
     poolEnd,
   ]);
 
+  // #6750 — Save waits until both reads have answered and what they answered
+  // is in the form; a Save before that stored a scope with no router, pool or
+  // platform defaults, without a word. A read that failed does not hold Save:
+  // it is said below.
+  const prefillPending =
+    !editing &&
+    (settingsReading ||
+      (!!subnetId && subnetReading) ||
+      (!!settings && familyKnown && settingsPrefill?.v6 !== isV6) ||
+      (!!subnetDetail && subnetPrefill?.subnetId !== subnetId));
+  const unread: string[] = [];
+  if (!editing && !prefillPending) {
+    if (!!subnetId && subnetFailed)
+      unread.push(
+        "Couldn't read the subnet: Routers (option 3) and the initial pool are not filled in from it.",
+      );
+    if (settingsFailed || (!settingsPrefill && !familyKnown))
+      unread.push(
+        settingsPrefill
+          ? "Couldn't read Settings: the lease time, DNS servers, domain name, search list and NTP servers shown may be out of date."
+          : "The defaults from Settings (lease time, DNS servers, domain name, search list, NTP servers) are not filled in.",
+      );
+  }
+
   const mut = useMutation({
     mutationFn: async (adoptExisting: boolean) => {
       // #3082 — never send a lease time the field does not show. The API
@@ -523,6 +563,14 @@ function ScopeModalForm({
         throw new ScopeFormError(
           "Lease cache threshold must be between 0 and 1.",
         );
+      }
+      // #6543 — Kea refuses 1. A stored 1 sent back unchanged is left to the
+      // server, which renders it as "inherit".
+      if (
+        parsedCacheThreshold === 1 &&
+        parsedCacheThreshold !== scope?.lease_cache_threshold
+      ) {
+        throw new ScopeFormError("Lease cache threshold must be below 1.");
       }
 
       if (parsedMinLease !== null && parsedMinLease > parsedLeaseTime) {
@@ -701,23 +749,24 @@ function ScopeModalForm({
       // existing scope that previously had a profile bound.
       if (pxeProfileId) data.pxe_profile_id = pxeProfileId;
       poolNoticeRef.current = null;
-      poolWarningsRef.current = [];
-      return dhcpApi
-        .createScope(subnetId, data, adoptExisting)
-        .then(async (created) => {
-          if (poolStart && poolEnd) {
-            const pool = await dhcpApi.createPool(created.id, {
-              name: "default",
-              start_ip: poolStart,
-              end_ip: poolEnd,
-              pool_type: "dynamic",
-            });
-            const existing = pool.existing_ips_in_range;
-            poolNoticeRef.current = existing?.length ? existing : null;
-            poolWarningsRef.current = pool.warnings ?? [];
-          }
-          return created;
-        });
+      // #6758 — one request: a refused pool leaves no half-made scope.
+      const created = await dhcpApi.createScope(
+        subnetId,
+        poolStart && poolEnd
+          ? {
+              ...data,
+              initial_pool: {
+                name: "default",
+                start_ip: poolStart,
+                end_ip: poolEnd,
+              },
+            }
+          : data,
+        adoptExisting,
+      );
+      const existing = created.initial_pool_existing_ips;
+      poolNoticeRef.current = existing?.length ? existing : null;
+      return created;
     },
     onSuccess: (saved) => {
       // Invalidate every shape of the scope query so the DHCP page
@@ -737,7 +786,7 @@ function ScopeModalForm({
           queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
         });
       }
-      const said = [...(saved.warnings ?? []), ...poolWarningsRef.current];
+      const said = saved.warnings ?? [];
       setNotes(said);
       if (poolNoticeRef.current) setPoolNotice(poolNoticeRef.current);
       else if (said.length === 0) onClose();
@@ -780,7 +829,7 @@ function ScopeModalForm({
           e.preventDefault();
           // The scope exists once the notice is up; Enter must not create a
           // second one (#3867).
-          if (poolNotice) return;
+          if (poolNotice || prefillPending) return;
           // Always try without adopting first; the 409 banner below offers
           // the explicit adopt-and-retry (#865).
           mut.mutate(false);
@@ -981,7 +1030,7 @@ function ScopeModalForm({
         <div className="grid grid-cols-2 gap-3">
           <Field
             label="Lease cache threshold"
-            hint="Overrides the server group's setting for this scope. Leave blank to inherit. 0 disables caching here (every renewal writes through); a value up to 1 lets Kea reuse a lease without a database write, which also means no DDNS update and no IPAM last-seen refresh for that client."
+            hint="Overrides the server group's setting for this scope. Leave blank to inherit. 0 disables caching here (every renewal writes through); a value below 1 lets Kea reuse a lease without a database write, which also means no DDNS update and no IPAM last-seen refresh for that client."
           >
             <input
               type="number"
@@ -1277,6 +1326,11 @@ function ScopeModalForm({
             key={prefillGeneration}
             value={options}
             onChange={setOptions}
+            subnetDomain={
+              clientSubnet?.domain_name && !(isV6 && v6Mode === "slaac")
+                ? { name: clientSubnet.domain_name, v6: isV6 }
+                : undefined
+            }
           />
         </div>
 
@@ -1284,8 +1338,26 @@ function ScopeModalForm({
           groupId={groupId}
           value={pxeProfileId}
           onChange={setPxeProfileId}
+          scopeBootFile={
+            isV6 ? "" : String(options.find((o) => o.code === 67)?.value ?? "")
+          }
         />
 
+        {unread.length > 0 && (
+          <div
+            role="alert"
+            className="rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {unread.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+          </div>
+        )}
+        {prefillPending && (
+          <p className="text-xs text-muted-foreground">
+            Reading the subnet and the defaults from Settings…
+          </p>
+        )}
         {error && <FormError>{error}</FormError>}
         {adoptConflict && (
           <div
@@ -1346,7 +1418,13 @@ function ScopeModalForm({
             </button>
           </div>
         )}
-        {!poolNotice && <Btns onClose={onClose} pending={mut.isPending} />}
+        {!poolNotice && (
+          <Btns
+            onClose={onClose}
+            pending={mut.isPending}
+            disabled={prefillPending}
+          />
+        )}
       </form>
     </Modal>
   );
@@ -1367,10 +1445,13 @@ export function PXEProfileSection({
   groupId,
   value,
   onChange,
+  scopeBootFile = "",
 }: {
   groupId: string;
   value: string;
   onChange: (v: string) => void;
+  /** The scope's own Bootfile Name (option 67), "" when it has none. */
+  scopeBootFile?: string;
 }) {
   const { data: profiles = [] } = useQuery({
     queryKey: ["dhcp-pxe-profiles", groupId],
@@ -1425,6 +1506,12 @@ export function PXEProfileSection({
           <p>
             <strong>next-server:</strong>{" "}
             <code className="font-mono">{selected.next_server}</code>
+            {!isIpv4(selected.next_server) && (
+              <span className="text-amber-700 dark:text-amber-400">
+                {" "}
+                (not sent: not an IPv4 address)
+              </span>
+            )}
           </p>
           <p className="mt-0.5">
             <strong>matches</strong> (priority order):
@@ -1448,6 +1535,22 @@ export function PXEProfileSection({
           </ul>
         </div>
       )}
+      {/* #6547 — Kea sends the scope's option 67 beside the profile's boot
+          file field, and UEFI firmware reads the option first. */}
+      {selected?.enabled &&
+        selected.matches.length > 0 &&
+        scopeBootFile.trim() !== "" && (
+          <p
+            role="alert"
+            className="rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+          >
+            This scope also has a Bootfile Name (option 67),{" "}
+            <code className="font-mono">{scopeBootFile}</code>. Clients that ask
+            for option 67, UEFI firmware among them, load that file and not the
+            profile&apos;s. Clear the scope&apos;s Bootfile Name to let the
+            profile decide.
+          </p>
+        )}
     </div>
   );
 }

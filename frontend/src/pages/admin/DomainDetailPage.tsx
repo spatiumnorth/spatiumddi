@@ -410,15 +410,16 @@ function CertificatesTab({ domainId }: { domainId: string }) {
 // ── Alert history tab ────────────────────────────────────────────────────────
 
 function AlertHistoryTab({ domainId }: { domainId: string }) {
-  const { data: allEvents = [], isLoading } = useQuery({
-    queryKey: ["alert-events-all"],
-    queryFn: () => alertsApi.listEvents({ limit: 500 }),
+  const { data: events = [], isLoading } = useQuery({
+    queryKey: ["alert-events", { subject: "domain", id: domainId }],
+    // Asked for by subject: newer alerts of other kinds hide none (#6811).
+    queryFn: () =>
+      alertsApi.listEvents({
+        subject_type: "domain",
+        subject_id: domainId,
+        limit: 500,
+      }),
   });
-
-  // Filter client-side to events for this domain.
-  const events = allEvents.filter(
-    (e) => e.subject_type === "domain" && e.subject_id === domainId,
-  );
 
   return (
     <div className="rounded-lg border bg-card">

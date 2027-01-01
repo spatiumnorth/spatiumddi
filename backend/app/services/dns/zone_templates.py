@@ -24,6 +24,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from app.services.dns.name_targets import record_target
+
 _CATALOG_PATH = Path(__file__).resolve().parents[2] / "data" / "dns_zone_templates.json"
 _PLACEHOLDER_RE = re.compile(r"\{\{(\w+)\}\}")
 
@@ -72,6 +74,14 @@ class ZoneTemplate:
         the filled-in parameter writes instead, so counting it would promise
         a record no zone gets (#3267)."""
         return sum(1 for r in self.records if not r.skip_if_set)
+
+    @property
+    def name_target_keys(self) -> set[str]:
+        """Parameters whose text becomes a record's target name (SRV, MX,
+        CNAME …). Such a name is relative to the zone without a final dot, so
+        the dialogs say where it points (#6425)."""
+        targets = {record_target(r.record_type, r.value) for r in self.records}
+        return {p.key for p in self.parameters if f"{{{{{p.key}}}}}" in targets}
 
 
 @lru_cache(maxsize=1)

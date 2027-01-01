@@ -505,6 +505,17 @@ def _classify_pysnmp_error(
     return None
 
 
+def _build_context(device: NetworkDevice, hlapi: Any) -> Any:
+    """The context every request of ``device`` is asked in (#7580).
+
+    SNMPv3 only: pysnmp refuses a v1 / v2c request that names one, and a
+    device changed away from v3 keeps the stored name.
+    """
+    if device.snmp_version == "v3" and device.v3_context_name:
+        return hlapi.ContextData(contextName=device.v3_context_name)
+    return hlapi.ContextData()
+
+
 # ── Walks ───────────────────────────────────────────────────────────
 
 
@@ -544,7 +555,7 @@ async def _walk_oids(
                 hlapi.SnmpEngine(),
                 auth,
                 target,
-                hlapi.ContextData(),
+                _build_context(device, hlapi),
                 hlapi.ObjectType(hlapi.ObjectIdentity(oid)),
                 lexicographicMode=False,
             )
@@ -553,7 +564,7 @@ async def _walk_oids(
                 hlapi.SnmpEngine(),
                 auth,
                 target,
-                hlapi.ContextData(),
+                _build_context(device, hlapi),
                 0,  # non-repeaters
                 10,  # max-repetitions per PDU (was 25 — see above)
                 hlapi.ObjectType(hlapi.ObjectIdentity(oid)),
@@ -591,7 +602,7 @@ async def test_connection(device: NetworkDevice) -> SysInfo:
         hlapi.SnmpEngine(),
         auth,
         target,
-        hlapi.ContextData(),
+        _build_context(device, hlapi),
         *object_types,
     )
     err = _classify_pysnmp_error(ei, es, eidx)

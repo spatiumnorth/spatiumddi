@@ -3,7 +3,7 @@ import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dhcpApi, type DHCPPool, type DHCPScope } from "@/lib/api";
-import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { Modal, Field, Btns, inputCls, errMsg, isGone } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
 import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 
@@ -154,7 +154,11 @@ function PoolModalForm({
         onClose();
       }
     },
-    onError: (e) => setError(errMsg(e, "Failed to save pool")),
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
+      setError(errMsg(e, "Failed to save pool"));
+    },
   });
 
   if (notes.length > 0 && !existingWarning)
@@ -232,7 +236,10 @@ function PoolModalForm({
                   required={isPd}
                 />
               </Field>
-              <Field label="Excluded prefix (optional CIDR)">
+              <Field
+                label="Excluded prefix (optional CIDR)"
+                hint="A part of the first delegated prefix, for the link to the customer (RFC 6603). It is not a range kept back from the pool."
+              >
                 <input
                   className={inputCls}
                   value={excludedPrefix}

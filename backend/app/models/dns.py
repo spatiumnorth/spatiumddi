@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    ColumnElement,
     DateTime,
     ForeignKey,
     Index,
@@ -62,6 +63,15 @@ class DNSServerZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     surface "N of M on serial X, rest on Y" on the zone detail page
     and (optionally, via the alerts framework) as a ``zone_serial_drift``
     alert rule.
+
+    **After a restore** (#7319) the row of each agent server and primary zone
+    says instead which serial the server is awaited at: ``current_serial``
+    holds MINUS that serial until the server, sent the restored zones, reports
+    it or a later one. Until then it has reported nothing. A sign rather than
+    a column of its own, because the replay writes it into the archive's
+    schema, and no archive taken so far has such a column. So nothing reads
+    ``current_serial`` itself: ``reported_serial`` is what the server reported,
+    ``awaited_serial`` what it is awaited at, and one of them is None.
     """
 
     __tablename__ = "dns_server_zone_state"
@@ -85,6 +95,19 @@ class DNSServerZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     reported_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+    @property
+    def reported_serial(self) -> int | None:
+        return None if self.current_serial < 0 else int(self.current_serial)
+
+    @property
+    def awaited_serial(self) -> int | None:
+        return -int(self.current_serial) if self.current_serial < 0 else None
+
+    @classmethod
+    def is_awaited(cls) -> ColumnElement[bool]:
+        """For a query: the rows with an ``awaited_serial``."""
+        return cls.current_serial < 0
 
 
 class DNSSecondaryZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -1598,6 +1621,12 @@ class DNSRecord(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         # The DDNS name-holder check (#3807) matches ``lower(name)``.
         Index("ix_dns_record_zone_lower_name", "zone_id", sa_text("lower(name)")),
         Index("ix_dns_record_fqdn", "fqdn"),
+        # The foreign key's own lookup when the row pointed at is deleted (#6277).
+        Index(
+            "ix_dns_record_ip_address_id",
+            "ip_address_id",
+            postgresql_where=sa_text("ip_address_id IS NOT NULL"),
+        ),
     )
 
     zone_id: Mapped[uuid.UUID] = mapped_column(

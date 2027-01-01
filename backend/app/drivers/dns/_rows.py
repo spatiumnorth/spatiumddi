@@ -4,7 +4,7 @@ Cloudflare, DigitalOcean, Linode and Vultr have no RRset: every value is a
 row with its own id, and a provider does not spell a value the way it was
 typed (no root dot, SRV split into fields, a TXT in quotation marks). One
 routine reads the rows at a name + type and compares values in one canonical
-form (:func:`value_key`), for create, update and delete alike (#7075, #7078).
+form (:func:`~app.drivers.dns._cloud_base.value_key`), for create, update and delete alike (#7075, #7078).
 
 * A create or update that carries ``change.rrset`` (#783) makes the rows at
   that name + type match the set: missing values are written first, rows no
@@ -18,79 +18,27 @@ form (:func:`value_key`), for create, update and delete alike (#7075, #7078).
 
 from __future__ import annotations
 
-import ipaddress
 from abc import abstractmethod
 from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
 
-from app.drivers.dns._caa import caa_key, caa_text, parse_caa
-from app.drivers.dns._cloud_base import CloudDNSDriverBase, CloudDNSError, normalize_fqdn
-from app.drivers.dns._txt import txt_strings
+from app.drivers.dns._cloud_base import (
+    CloudDNSDriverBase,
+    CloudDNSError,
+    host_key,
+    normalize_fqdn,
+    value_key,
+    value_priority,
+)
 from app.drivers.dns.base import RecordChange, RecordData
 
 logger = structlog.get_logger(__name__)
 
-# Types whose value is a host name: the same with or without the root dot, in
-# any case.
-_HOST_TYPES = frozenset({"CNAME", "NS", "MX", "PTR", "DNAME"})
-# Types whose priority is part of the record's identity (two MX with the same
-# exchange and different preferences are two records).
-_PRIORITY_TYPES = frozenset({"MX", "SRV", "URI"})
 # Types a name can hold only once: the row is changed in place, because a
 # provider refuses a second one beside it.
 _SINGLE_VALUE_TYPES = frozenset({"CNAME", "DNAME"})
-
-
-def _host_key(value: str, zone_fqdn: str) -> str:
-    text = (value or "").strip().lower()
-    if text == "@":
-        text = normalize_fqdn(zone_fqdn)
-    return text.rstrip(".")
-
-
-def _caa_value_key(value: str) -> str:
-    parsed = parse_caa(value)
-    if parsed is None:
-        return caa_key(value)
-    flags, tag, raw = parsed
-    tag = tag.lower()
-    if tag in ("issue", "issuewild"):
-        # The value starts with the CA's domain name, which DigitalOcean wants
-        # with a root dot and gives back without one.
-        domain, sep, rest = raw.partition(b";")
-        raw = domain.strip().lower().rstrip(b".") + sep + rest
-    return caa_text(flags, tag, raw)
-
-
-def value_key(record: RecordData, zone_fqdn: str) -> tuple[Any, ...]:
-    """The form in which two spellings of one value compare equal. The
-    priority is compared separately (:func:`_priority`)."""
-    rtype = record.record_type.upper()
-    value = record.value or ""
-    if rtype == "TXT":
-        # The character-strings, so quoted and unquoted text are one value.
-        return tuple(txt_strings(value))
-    if rtype == "CAA":
-        return (_caa_value_key(value),)
-    if rtype in ("A", "AAAA"):
-        try:
-            return (ipaddress.ip_address(value.strip()).compressed,)
-        except ValueError:
-            return (value.strip().lower(),)
-    if rtype == "SRV":
-        return (record.weight or 0, record.port or 0, _host_key(value, zone_fqdn))
-    if rtype in _HOST_TYPES:
-        return (_host_key(value, zone_fqdn),)
-    return (value.strip(),)
-
-
-def _priority(record: RecordData) -> int | None:
-    rtype = record.record_type.upper()
-    if rtype == "SRV":
-        return record.priority or 0
-    return record.priority if rtype in _PRIORITY_TYPES else None
 
 
 def _a_labels(name: str) -> str:
@@ -126,7 +74,7 @@ def _holds(row: HeldRow, want: RecordData, zone_fqdn: str) -> bool:
     priority matches any."""
     if value_key(row.record, zone_fqdn) != value_key(want, zone_fqdn):
         return False
-    return _priority(want) is None or _priority(row.record) == _priority(want)
+    return value_priority(want) is None or value_priority(row.record) == value_priority(want)
 
 
 def _claim(
@@ -251,15 +199,15 @@ class RowDNSDriverBase(CloudDNSDriverBase):
             want = self._member_record(change, member)
             if not any(
                 value_key(want, zone_fqdn) == value_key(w, zone_fqdn)
-                and _priority(want) == _priority(w)
+                and value_priority(want) == value_priority(w)
                 for w in wanted
             ):
                 wanted.append(want)
 
         def is_own(want: RecordData) -> bool:
-            return value_key(want, zone_fqdn) == value_key(rec, zone_fqdn) and _priority(
+            return value_key(want, zone_fqdn) == value_key(rec, zone_fqdn) and value_priority(
                 want
-            ) == _priority(rec)
+            ) == value_priority(rec)
 
         unmatched = list(held)
         missing: list[RecordData] = []
@@ -296,7 +244,7 @@ class RowDNSDriverBase(CloudDNSDriverBase):
             bool(self.provider_ns_suffix)
             and record.record_type.upper() == "NS"
             and _relative(record.name, zone_fqdn) == "@"
-            and _host_key(record.value, zone_fqdn).endswith(self.provider_ns_suffix)
+            and host_key(record.value, zone_fqdn).endswith(self.provider_ns_suffix)
         )
 
     async def _delete_value(

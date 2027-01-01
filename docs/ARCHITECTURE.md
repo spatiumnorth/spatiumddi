@@ -107,6 +107,11 @@ proxies the API. The host-published port defaults to `8077`
 (`HTTP_PORT`); see [`deployment/DOCKER.md`](deployment/DOCKER.md) for
 the full port reference and TLS setup.
 
+Every question and message is the console's own dialog
+(`components/ui/`), never the browser's `confirm()`, `alert()` or
+`prompt()`; see
+[`DEVELOPMENT.md`](DEVELOPMENT.md#dialogs--never-the-browsers-own).
+
 ### migrate — one-shot Alembic job
 
 `alembic upgrade head` runs as a short-lived job/container before the

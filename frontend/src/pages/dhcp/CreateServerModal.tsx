@@ -16,6 +16,11 @@ import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import {
+  acknowledgeAsk,
+  GROUP_LEFT_WITHOUT_SERVER,
+} from "@/lib/acknowledge-409";
 import { FormError } from "@/components/ui/form-error";
 import { useTestResult } from "@/lib/testResult";
 
@@ -222,8 +227,11 @@ function ServerModalForm({
     queryFn: dhcpApi.listGroups,
   });
 
+  // #7379 — set when the Save would leave the group without a server.
+  const [serviceLoss, setServiceLoss] = useState<string | null>(null);
+
   const mut = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (acknowledge: boolean) => {
       const data: Partial<DHCPServer> & {
         windows_credentials?: WindowsDHCPCredentials | Record<string, never>;
         cloud_credentials?: FortiGateCredentials | Record<string, never>;
@@ -315,7 +323,10 @@ function ServerModalForm({
       if (winCreds) diff.windows_credentials = winCreds;
       if (cloudCreds) diff.cloud_credentials = cloudCreds;
       if (Object.keys(diff).length === 0) return server!;
-      return dhcpApi.updateServer(server!.id, diff);
+      return dhcpApi.updateServer(server!.id, {
+        ...diff,
+        ...(acknowledge ? { acknowledge_service_loss: true } : {}),
+      });
     },
     onSuccess: (saved) => {
       // #3366 — the server page reads ["dhcp-server", id] on a 30 s poll and
@@ -339,7 +350,11 @@ function ServerModalForm({
       qc.invalidateQueries({ queryKey: ["dhcp-groups"] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Failed to save server")),
+    onError: (e) => {
+      const message = acknowledgeAsk(e, GROUP_LEFT_WITHOUT_SERVER);
+      setServiceLoss(message);
+      if (!message) setError(errMsg(e, "Failed to save server"));
+    },
   });
 
   const isWindows = driver === "windows_dhcp";
@@ -356,7 +371,7 @@ function ServerModalForm({
           e.preventDefault();
           setError("");
           try {
-            mut.mutate();
+            mut.mutate(false);
           } catch (err) {
             setError(formatApiError(err));
           }
@@ -561,7 +576,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={fgToken}
                   onChange={(e) => setFgToken(e.target.value)}
-                  required={mustEnterFgToken}
+                  required={!editing || mustEnterFgToken}
                   placeholder={
                     mustEnterFgToken
                       ? reask.placeholder
@@ -569,7 +584,7 @@ function ServerModalForm({
                         ? "(unchanged)"
                         : "required"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="VDOM" hint="Virtual domain (default: root)">
@@ -857,7 +872,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  required={mustEnterWinUsername}
+                  required={!editing || mustEnterWinUsername}
                   placeholder={
                     mustEnterWinUsername
                       ? reask.placeholder
@@ -875,7 +890,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={winPassword}
                   onChange={(e) => setWinPassword(e.target.value)}
-                  required={mustEnterWinPassword}
+                  required={!editing || mustEnterWinPassword}
                   placeholder={
                     mustEnterWinPassword
                       ? reask.placeholder
@@ -883,7 +898,7 @@ function ServerModalForm({
                         ? "(unchanged)"
                         : "required"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="WinRM Port">
@@ -989,6 +1004,18 @@ function ServerModalForm({
           }
         />
       </form>
+      <ConfirmModal
+        open={serviceLoss !== null}
+        title="Leave a server group without a server?"
+        message={serviceLoss}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={mut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() => mut.mutate(true)}
+        onClose={() => setServiceLoss(null)}
+      />
     </Modal>
   );
 }

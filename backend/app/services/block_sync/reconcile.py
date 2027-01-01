@@ -110,13 +110,19 @@ def normalize_block_value(kind: str, value: str) -> str:
 
 async def applicable_targets_for_kind(db: AsyncSession, kind: str) -> list[tuple[str, uuid.UUID]]:
     """Armed targets that consume a block of ``kind`` — OPNsense (firewall
-    alias) for IPs, UniFi (L2 quarantine) for MACs."""
+    alias) for IPs, UniFi (L2 quarantine) for MACs.
+
+    Ordered: an approval compares a text built from this list with the one
+    of the request, and unordered rows change places whenever a reconcile
+    writes to one (#7054)."""
     out: list[tuple[str, uuid.UUID]] = []
     if kind == "ip":
         rows = (
             (
                 await db.execute(
-                    select(OPNsenseRouter.id).where(OPNsenseRouter.block_sync_enabled.is_(True))
+                    select(OPNsenseRouter.id)
+                    .where(OPNsenseRouter.block_sync_enabled.is_(True))
+                    .order_by(OPNsenseRouter.id)
                 )
             )
             .scalars()
@@ -126,7 +132,9 @@ async def applicable_targets_for_kind(db: AsyncSession, kind: str) -> list[tuple
         panos_rows = (
             (
                 await db.execute(
-                    select(PANOSFirewall.id).where(PANOSFirewall.block_sync_enabled.is_(True))
+                    select(PANOSFirewall.id)
+                    .where(PANOSFirewall.block_sync_enabled.is_(True))
+                    .order_by(PANOSFirewall.id)
                 )
             )
             .scalars()
@@ -137,7 +145,9 @@ async def applicable_targets_for_kind(db: AsyncSession, kind: str) -> list[tuple
         rows = (
             (
                 await db.execute(
-                    select(UnifiController.id).where(UnifiController.block_sync_enabled.is_(True))
+                    select(UnifiController.id)
+                    .where(UnifiController.block_sync_enabled.is_(True))
+                    .order_by(UnifiController.id)
                 )
             )
             .scalars()
@@ -145,7 +155,13 @@ async def applicable_targets_for_kind(db: AsyncSession, kind: str) -> list[tuple
         )
         out.extend(("unifi", cid) for cid in rows)
         meraki_rows = (
-            (await db.execute(select(MerakiOrg.id).where(MerakiOrg.block_sync_enabled.is_(True))))
+            (
+                await db.execute(
+                    select(MerakiOrg.id)
+                    .where(MerakiOrg.block_sync_enabled.is_(True))
+                    .order_by(MerakiOrg.id)
+                )
+            )
             .scalars()
             .all()
         )

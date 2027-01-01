@@ -112,7 +112,7 @@ Subnet
   -- DNS Integration
   forward_zone_id (FK → DNSZone, nullable)    -- primary A records zone
   reverse_zone_id (FK → DNSZone, nullable)    -- PTR records zone
-  dns_servers: inet[] (nullable)              -- override IPs to push to DHCP clients
+  dns_servers: inet[] (nullable)              -- for the IPv6 router advertisement only (RDNSS, the IPv6 addresses); no DHCP client is sent these, set DNS Servers on the scope
   domain_name: str (nullable)                 -- primary domain suffix: DHCPv4 option 15 and DHCPv6 domain-search, for a scope that sets none itself; also the RA DNSSL
   -- Multiple domains: see SubnetDomain junction table (section 11)
   
@@ -206,6 +206,10 @@ IPAddress
   tags: JSONB
   created_at, modified_at, created_by_user_id
 ```
+
+### DNS Zone "None"
+
+Allocate IP and Edit address offer a DNS Zone of "None": the address keeps its host name and gets no forward zone, no A and no PTR. It stays out of DNS through later edits that keep the name, also for an address with a DHCP reservation: editing the reservation from either side, moving it, restoring its scope from the Trash and an overwriting address import publish nothing (#2466, #6421). Picking a zone publishes it, a new host name publishes it in the subnet's zone, and so does a new reservation (made on the DHCP page, by a DHCP import or read from a Windows server). The choice itself is not stored: an address that never had a zone to publish into (its subnet had none yet, or the zone was in the Trash) reads the same, so use **Check DNS Sync** to publish it. For the same reason Check DNS Sync lists a "None" address as missing its records, and **DNS auto-sync**, when it is on, publishes them.
 
 ### Hostname case (#5335)
 
@@ -929,7 +933,7 @@ Import behavior:
 
 - Export a block, subnet, or entire space
 - Formats: CSV, JSON, Excel (`.xlsx`)
-- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
+- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). The subnet's `domain_name` and `dns_servers` are columns of their own (`dns_servers` comma-separated in CSV and XLSX, a list in JSON), and the import reads both; a blank cell keeps what is stored (#7218). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
 - **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
 - **The address importer reads `fqdn` (#5671).** On a row the import *creates*, an `fqdn` of `<hostname>.<zone>` puts the address in that zone when it is the subnet's primary or one of its additional zones (the longest-suffix question never arises: the zone is whatever follows the row's own hostname; case and a trailing dot are ignored), so an address exported from an additional zone returns to it. A zone the subnet does not offer is a per-row preview error and a commit refusal. A blank cell, a file without the column, or an `fqdn` that is not `<hostname>.<zone>` leaves the zone to the subnet. A row that already exists keeps its zone, including under the overwrite strategy; use Edit IP to move it. JSON and XLSX read the column the same way as CSV
 
@@ -1215,7 +1219,9 @@ whatever the budget.
 | `status_mismatch` | Marked `available` but a host is answering right now |
 
 `stale_minutes` (default 24 h) is the window after which a row's
-`last_seen_at` counts as stale.
+`last_seen_at` counts as stale. A row whose presence is
+[unknown](DHCP.md#unknown-reservations-and-unlimited-leases) is in neither the
+unseen nor the answering bucket.
 
 ### New-device detection — arpwatch-style (issue #459)
 
@@ -1269,7 +1275,9 @@ target DHCP group, and is refused whole (403, audited `denied`) otherwise
 — with `group_id` omitted that means every group). The
 **Tools → New Devices** review queue lists sightings with one-click
 **Acknowledge / Add to allowlist / Block** (block creates a
-`DHCPMACBlock` — arpwatch with teeth). Run a **baseline import** when
+`DHCPMACBlock` — arpwatch with teeth; where a group already has one for the
+device that is switched off or has ended, block switches it on again with no
+end and the new reason, and audits it as an update). Run a **baseline import** when
 arming the feature to mark the existing fleet as `known` so day-one isn't
 a wall of alerts. Operator-Copilot tools: `find_new_devices` /
 `count_new_devices` / `find_mac_allowlist` (read) +
@@ -1333,11 +1341,14 @@ A subnet's reverse zone is made where its PTRs are written:
 
 A scheduled, platform-opt-in sweep that names IP rows from reverse DNS.
 The reverse-DNS beat task (every 60 s, gated on `reverse_dns_enabled` +
-`reverse_dns_interval_minutes`) finds rows where `hostname IS NULL`,
+`reverse_dns_interval_minutes`) finds rows without a name (`hostname`
+NULL or empty, as a DHCP reservation made without one has it),
 issues a PTR lookup against the configured resolvers, and fills:
 
 - `hostname` ← the **short, leftmost label** of the PTR FQDN
-  (`server01` from `server01.corp.example.com`);
+  (`server01` from `server01.corp.example.com`). A label that is not a
+  legal host name is folded into one (`web_01` is stored as `web-01`),
+  and a row whose label has nothing usable stays without a name;
 - `description` ← the **full PTR FQDN**, but **only when the description
   is currently empty** so an operator's note is never clobbered. (The
   dedicated `fqdn` column is intentionally left to the forward-DNS sync,
@@ -1349,7 +1360,7 @@ integration are skipped — anything carrying an integration provenance FK
 (Docker / Kubernetes / Proxmox / Tailscale / UniFi) or `auto_from_lease`
 (a DHCP lease mirror). `discovered` rows *are* included because
 ping/ARP/nmap discovery (#23) never provides a hostname. The sweep only
-ever touches `hostname IS NULL` rows, so it never overwrites a name.
+ever touches rows without a name, so it never overwrites one.
 
 Configured under **Settings → IPAM → Reverse DNS (PTR)**: enable toggle,
 sweep interval, and a comma-separated resolver list (blank = the
@@ -1481,6 +1492,28 @@ The left-side IPAM menu expands into a unified tree view. There are no separate 
 
 Clicking a subnet opens its IP address list panel on the right. Unallocated ranges inside the subnet appear there as gap rows; for large subnets (larger than a /16) free ranges are hidden by default behind a "Hide free ranges" toggle.
 
+### Keyboard shortcuts
+
+`?` opens a help overlay listing every binding. It is rendered from one
+shared map (`frontend/src/lib/shortcuts.ts`) rather than a hand-written
+copy that goes stale: the global-search handler and its trigger keycap both
+read the same definition, so retuning a combo moves the handler, the keycap
+and the help together. Shortcuts stand down inside text inputs and do not
+stack over an open dialog.
+
+### Saved views
+
+A saved view is a per-user, named filter / sort / column preset: "every
+circuit with this provider whose term expires inside 90 days" becomes one
+click.
+
+- Set a **default** view per page, applied when the page opens.
+- Views are **personal only** and never shared across users.
+- Wired into the Services, Circuits, Sites and Certificates list pages
+  today; other pages opt in with two props.
+- REST: `/api/v1/saved-views` (module `ui.saved_views`, see
+  [API.md](../API.md#5-feature-module-gating)).
+
 ### Subnet Column Customization
 
 The subnet list table supports:
@@ -1569,7 +1602,9 @@ signals:
   squatting; both matter before the address is handed out again.
 * **`stale_reservations`** — `reserved` / `static_dhcp` rows nothing has seen
   in `stale_reservation_days`. Requires at least one prior sighting, so a
-  subnet where discovery was never enabled does not read as dead.
+  subnet where discovery was never enabled does not read as dead. A row whose
+  polled lease shows no renewals is
+  [unknown](DHCP.md#unknown-reservations-and-unlimited-leases) and left out.
 * **`unknown_mac_in_static_range`** — a reservation whose recently observed
   MAC differs from the recorded one. Operator-set `mac_address` is never
   overwritten by discovery, so a differing recent observation is a genuine
@@ -1631,7 +1666,7 @@ POST /api/v1/presence
 hex); duplicates collapse. A malformed entry is a `422` naming every bad entry,
 and more than 500 is a `422`. `window_seconds` defaults to 600 (30 to 86400).
 The response has one row per distinct MAC, in the order first given:
-`mac` (canonical), `present`, `randomized`, `ip`, `hostname`, `last_seen_at`,
+`mac` (canonical), `present`, `unknown_reason`, `randomized`, `ip`, `hostname`, `last_seen_at`,
 `source`, `lease_expires_at`, `leases[]` (every active lease with its scope and
 subnet) and `freshness_s`.
 
@@ -1649,7 +1684,14 @@ subnet) and `freshness_s`.
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
   state can lag; `freshness_s` is then the lease-pull interval, and null for
-  agent-reported leases.
+  agent-reported leases. It says nothing about `last_seen_at`, which is the last
+  renewal a poll saw, not the last poll (#6155). See
+  [DHCP: polled leases](DHCP.md#what-last_seen_at-means-for-a-polled-lease).
+- **Unknown.** A polled lease that is a reservation or unlimited shows no
+  renewals. When nothing else saw its MAC within the window, `present` is
+  **`null`** (not `false`) and `unknown_reason` says why. Treat `null` as "no
+  information": do not mark the device away on it. See
+  [DHCP: unknown](DHCP.md#unknown-reservations-and-unlimited-leases).
 - **Grant or renewal (Kea).** A DHCP agent re-sends every lease after a
   restart or a control-plane outage; an unchanged lease is not a new sighting.
   A device that renews less often than the window needs another signal (ARP,
@@ -1705,6 +1747,10 @@ NetworkDevice
 A poll stores each table (interfaces, ARP, FDB, LLDP neighbours) on its own. When one cannot be read or stored, the others are still saved, the status is `partial`, and the device page names the table and the error.
 
 ### VRF-Aware ARP Polling
+
+Built today: one SNMPv3 **Context name** per device, sent with Test Connection
+and every poll (#7580); over SNMPv2c the community is sent as typed. The loop
+over VRFs described below is not built.
 
 When a router has multiple VRFs, the standard ARP table (`ipNetToMediaTable`, OID `1.3.6.1.2.1.4.22`) only returns the global routing table. To get ARP entries from named VRFs, the poller must query per-VRF using SNMP **community string indexing** (SNMPv2c) or **context names** (SNMPv3):
 
@@ -1773,8 +1819,9 @@ pinned > nat_egress > internet_facing > ipam):
 - NAT / hide-NAT / PAT external (egress) addresses (`nat_mapping.external_ip`);
 - operator-pinned IPs (`dnsbl_pinned_ip`).
 
-**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat daily at 04:30).
-Gated inside the task on the `security.dnsbl` module + the
+**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat hourly). It runs when
+the **Sweep interval** (6–168 hours, default 24) has passed since the last
+sweep began; a run that was missed is made up at the next hour. Gated inside the task on the `security.dnsbl` module + the
 `PlatformSettings.dnsbl_monitoring_enabled` master switch. For each
 candidate × enabled list it issues a reversed-octet lookup
 (`4.3.2.1.zen.spamhaus.org`, A + TXT) via dnspython's async resolver,
@@ -1954,6 +2001,17 @@ addresses. You can set them in:
 - a subnet / block **template**'s tags (copied into the Tags field when the
   template is picked);
 - **import** (CSV / JSON / XLSX) and the REST API / MCP.
+
+**Platform-wide.** The same `tags JSONB` column exists across IPAM (spaces,
+blocks, subnets, addresses), network modeling (ASNs, VRFs, circuits,
+services, overlays, customers, sites, providers), DNS (zones, records) and
+DHCP (scopes, static assignments; pools carry no tags). Every list view shows tag chips,
+and the pills on the IP detail modal navigate to a filtered IPAM view. Most
+REST list endpoints accept a `?tag=` filter (see
+[API.md](../API.md#63-filtering-by-tag)); the customers, sites and providers
+lists do not, and ignore it. `GET /api/v1/tags/keys` and
+`/tags/values` feed the tag-picker typeahead from the tables the filter covers,
+so they never offer a customer's, site's or provider's tags.
 
 The update endpoints replace the whole `tags` object, so a dialog sends `tags`
 only when you changed it; an edit that leaves the field alone keeps the stored
@@ -2162,8 +2220,8 @@ Resize is a **restricted, validated, audited** operation with two
 explicit guarantees:
 
 1. The new CIDR is strictly **larger** than the old (smaller prefix
-   length). Shrinking is rejected with a 422 that explains the workflow
-   (delete + recreate is the safer path).
+   length). Shrinking is rejected with a 422 that names the way to a smaller
+   size (see "A smaller subnet or block" below).
 2. The old CIDR is a **sub-network** of the new CIDR (``old.subnet_of(new)``
    in Python ``ipaddress`` semantics). A "resize" that would move the
    network address to an entirely different range is really a recreate
@@ -2179,6 +2237,18 @@ POST requires ``write`` on subnet / ip_block):
 | POST | `/api/v1/ipam/blocks/{id}/resize/preview` | Same for blocks |
 | POST | `/api/v1/ipam/blocks/{id}/resize` | Same for blocks |
 
+**A smaller subnet or block.** A subnet becomes smaller through **Split**
+(Tools → Split…, §15.15): split it into parts of the size you want and delete
+the parts you do not need. What is in the parts you keep stays, with its DNS
+records and DHCP reservations; Split's preview names what is in the way (a host
+on a part's network or broadcast address, a DHCP pool or reservations that cross
+two parts). Split makes nothing smaller than a /30 (IPv6: /126) and only divides
+the subnet's own range. Deleting the subnet and creating it again is not the same:
+its addresses, their DNS records and its DHCP reservations go with it, and it
+cannot be restored while the new subnet holds the range. A block has no Split,
+and deleting it takes every child block and subnet in it, with their addresses,
+DNS records and DHCP reservations.
+
 **Validation rules** (every rule re-run at commit time — TOCTOU guard):
 
 - Grow-only, same address family (v4 ↔ v6 is a recreate, not a resize).
@@ -2189,6 +2259,9 @@ POST requires ``write`` on subnet / ip_block):
   parent. A silent recursive resize is how a network tree gets a hole
   punched through it.
 - No overlap with siblings or cousins anywhere in the same ``IPSpace``.
+  A block that already stands around the block being resized, or around
+  the block the subnet is in, is not in the way, whether it is its parent
+  or not (#7324).
 - Subnet resize and merge: the new range may not overlap another active DHCP
   scope in a server group the subnet's active scope is in, in any IP space
   (see DHCP.md section 16). Deactivate or delete one of the two scopes first.
@@ -2277,7 +2350,7 @@ preview → confirm flow with:
 
 **Out of scope** (deliberate non-goals):
 
-- Shrinking — explicit 422 rejection with guidance.
+- Shrinking — explicit 422 rejection with guidance (below).
 - Cross-space moves — rejected; space is invariant.
 - Chain-resizing parent blocks — rejected; the operator must resize the
   parent first.
@@ -2518,7 +2591,9 @@ advisory locks held through commit:
   Service layer in `app.services.ipam.free_space`.
 
 - `POST /ipam/subnets/{id}/split/preview` + `/commit` — break a
-  subnet into 2^k aligned children at a longer prefix. Preview
+  subnet into 2^k aligned children at a longer prefix, at most 1,024
+  of them in one split (a /16 into /26, an IPv6 /48 into /58); more is
+  refused, in the preview and the commit, before any is made. Preview
   reports the prospective children + any IP-address conflicts
   (rows that wouldn't fit cleanly into one child or the other);
   commit refuses if the typed CIDR doesn't match. A host sitting on
@@ -2536,14 +2611,32 @@ advisory locks held through commit:
   contiguous siblings back into one supernet via
   `ipaddress.collapse_addresses`. Preview reports the prospective
   merged CIDR + any conflicts. Single-source gateways are
-  preserved; differing source gateways are nulled (operator must
-  re-set). PCI scope, HIPAA scope, internet-facing and do-not-probe
+  preserved; for differing source gateways the merged subnet takes
+  the one a new subnet of that size gets, or is left without one (the
+  preview says which). PCI scope, HIPAA scope, internet-facing and do-not-probe
   are the safe union (true when any source has it, and the preview
   says so); sources that disagree on kind, customer or site are a
   conflict; any other disagreeing setting (role, discovery, tags, custom
   fields, VXLAN ID, domain, DNS servers, ...) is a
   preview warning naming each value and the target's value is kept. Service in
   `app.services.ipam.subnet_merge`.
+
+  Merge takes **at most one DHCP scope** across the source subnets, in one
+  server group or in several, and a scope cannot be moved or combined. So two
+  subnets that both have DHCP cannot be merged without losing something: the
+  extra scope's pools and settings. To keep its reserved addresses, with their
+  host names and DNS names: (1) write down the scope's pools, settings and
+  reservations, then in that subnet set the `static_dhcp` addresses
+  to `allocated` with Bulk edit; (2) delete the scope, then delete it
+  permanently in Administration → Trash; (3) merge; (4) set the addresses to
+  `static_dhcp` again with Bulk edit, and add the pools again. A reservation's
+  own description, options, client ID and tags are lost, and the devices have
+  no reservation between steps 1 and 4. A scope deleted with its reservations
+  still in it takes their addresses and DNS names with it. With a Windows DHCP
+  server in the group, that server keeps the remaining scope's old range: after
+  step 3, make the scope anew on the server at the merged size, as step 4 is
+  refused until it is there. Windows takes one dynamic range per scope, so a
+  second dynamic pool cannot be added again.
 
 UI surfaces all three on the subnet-detail header, *and* via the
 bulk-action toolbar on the block- and space-level subnet tables:
@@ -2716,15 +2809,14 @@ Compliance card on Platform Insights shows rolled-up counts.
 
 ### ✅ 15.23 Split-horizon DNS publishing at the IPAM layer (issue #25)
 
-`IPBlock.dns_split_horizon` boolean + the existing
-`dns_inherit_settings` walk. When set, descendant subnets publish
-records to `dns_zone_id` (internal) AND every entry in
-`dns_additional_zone_ids` (DMZ / external). Per-record routing is
-decided by the new `IPAddress.dns_zone_overrides` JSONB list
-(`[{zone_id, record_type}]`) so an operator can pin one address to
-publish only into the internal zone. Auto-sync task respects the
-split. Closes the IPAM-layer half of the split-horizon roadmap;
-DNS Views (#24) covers the recursive-resolver-side split.
+An address is published in its forward zone and in each zone listed in
+its `extra_zone_ids`. `Subnet.dns_split_horizon` (Edit Subnet; the
+subnet's own value, a block's is not read) makes Allocate IP offer the
+picker for them, with nothing ticked. `dns_additional_zone_ids` only
+says which zones are offered: nothing is published to them on its own,
+and there is no per-record override. A DHCP lease and a request from the
+portal are published in the one forward zone. See `docs/features/DNS.md`
+§16; DNS Views (#24) covers the recursive-resolver-side split.
 
 ## 16. Rules & constraints
 
@@ -2895,7 +2987,8 @@ spaces, blocks, subnets, addresses in a visual tree.
   FQDN collisions, optionally creates A + PTR records
 - **IP table polish** — sticky column headers, shift-click range
   select, "Seen" recency dot per row (alive / stale / cold /
-  never), subtle gap markers between non-contiguous IPs so a
+  never, or a hollow
+  [unknown](DHCP.md#unknown-reservations-and-unlimited-leases)), subtle gap markers between non-contiguous IPs so a
   deleted hole doesn't go unnoticed
 
 ### Subnet planner + planning tools

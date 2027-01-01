@@ -5,7 +5,7 @@ meanwhile. The counter is how it sees a write that began and ended within the
 read; see ``app.services.dhcp.windows_write_mark``.
 
 Revision ID: d7443a1c9e02
-Revises: c3a8f5d1b649
+Revises: a7c3e9f1b624
 Create Date: 2026-12-31 12:00:00.000000
 """
 
@@ -15,7 +15,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "d7443a1c9e02"
-down_revision = "c3a8f5d1b649"
+down_revision = "a7c3e9f1b624"
 branch_labels = None
 depends_on = None
 

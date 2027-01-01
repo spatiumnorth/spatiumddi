@@ -25,7 +25,6 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
-from app.core.schema_check import expected_alembic_head
 from app.services.backup import restore
 from tests.test_selective_restore_app_role_1693 import _archive, _pg_dump, _restore
 
@@ -305,6 +304,7 @@ async def test_a_backup_from_before_the_change_restores(
     # A full restore lands on an upgraded install; so does a selective one.
     live = await scratch()
     await _alembic(live, "upgrade", "head")
+    head = [r[0] for r in await _fetch(live, "SELECT version_num FROM alembic_version")]
     outcome = await _restore(live, archive, monkeypatch, sections)
     assert isinstance(outcome, restore.RestoreOutcome)
     assert outcome.migration is not None
@@ -322,8 +322,7 @@ async def test_a_backup_from_before_the_change_restores(
     assert not _DROPPED & await _indexes(live)
     assert _TWINS <= await _indexes(live)
     version = [r[0] for r in await _fetch(live, "SELECT version_num FROM alembic_version")]
-    head, _ = expected_alembic_head()
-    assert version == [head]
+    assert version == head
     # The triggers of #7245 are there and record a change.
     revisions = "SELECT revision FROM dns_blocklist_revision"
     was = {r[0] for r in await _fetch(live, revisions)}

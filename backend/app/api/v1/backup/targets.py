@@ -31,12 +31,14 @@ from app.core.content_disposition import content_disposition
 from app.core.crypto import decrypt_str, encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.http_etag import etag_matches, format_etag
+from app.core.request_meta import get_trusted_client_ip
 from app.core.responses import ZipResponse
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
+from app.models.settings import PlatformSettings
 from app.services.api_token_scopes import token_outbound, token_write
-from app.services.backup import node_local, ownership
+from app.services.backup import access_restrictions, node_local, ownership
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
 from app.services.backup.restore_audit import record_failed_restore
@@ -564,6 +566,7 @@ async def create_target(
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "kind": body.kind,
@@ -900,6 +903,7 @@ async def update_target(
                 resource_display=row.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=changed_fields,
                 old_value=old_value or None,
@@ -957,6 +961,7 @@ async def delete_target(target_id: uuid.UUID, db: DB, current_user: SuperAdmin) 
             resource_display=row.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -1005,7 +1010,12 @@ async def run_target_now(target_id: uuid.UUID, db: DB, current_user: SuperAdmin)
     # A run stranded by a dead process (#1515) is reaped to ``failed``
     # first — otherwise a manual-only target (which the schedule
     # sweep never visits) would 409 here forever.
-    await reap_stale_backup_run(db, target=row, actor_display=current_user.username)
+    await reap_stale_backup_run(
+        db,
+        target=row,
+        actor_display=current_user.username,
+        actor_source=current_user.auth_source,
+    )
     try:
         result = await run_backup_for_target(
             db,
@@ -1013,6 +1023,7 @@ async def run_target_now(target_id: uuid.UUID, db: DB, current_user: SuperAdmin)
             triggered_by="manual",
             actor_id=current_user.id,
             actor_display=current_user.username,
+            actor_source=current_user.auth_source,
         )
     except BackupRunBusyError as exc:
         # The runner's atomic claim lost to a run already in flight
@@ -1193,6 +1204,7 @@ async def _audit_download(
             resource_display=row.name,
             user_id=user.id,
             user_display_name=user.username,
+            auth_source=user.auth_source,
             result="success",
             new_value={"filename": filename, "stepup_method": method},
         )
@@ -1462,6 +1474,7 @@ class ArchiveManifestPreviewResponse(BaseModel):
     restorable: bool
     restore_refusal: str | None = None
     secrets_excluded: bool = False
+    access_warnings: list[str] = []
 
 
 @router.get(
@@ -1472,6 +1485,7 @@ class ArchiveManifestPreviewResponse(BaseModel):
 async def preview_target_archive_manifest(
     target_id: uuid.UUID,
     filename: str,
+    request: Request,
     db: DB,
     current_user: SuperAdmin,
 ) -> dict[str, Any]:
@@ -1512,9 +1526,13 @@ async def preview_target_archive_manifest(
         raise await _archive_miss(db, row, safe_name, exc) from exc
     _enforce_download_size(len(archive_bytes), filename=safe_name)
     try:
-        return manifest_preview_payload(archive_bytes)
+        payload = manifest_preview_payload(archive_bytes)
     except BackupArchiveError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    payload["access_warnings"] = await access_restrictions.preview_warnings(
+        archive_bytes, await db.get(PlatformSettings, 1), get_trusted_client_ip(request)
+    )
+    return payload
 
 
 class RestoreFromArchiveBody(BaseModel):
@@ -1539,6 +1557,7 @@ class RestoreFromArchiveBody(BaseModel):
 async def restore_from_archive(
     target_id: uuid.UUID,
     body: RestoreFromArchiveBody,
+    request: Request,
     db: DB,
     current_user: SuperAdmin,
 ) -> dict[str, Any]:
@@ -1597,6 +1616,7 @@ async def restore_from_archive(
     # Read now: the restore closes ``db`` and replaces the row behind it.
     target_id_str, target_name = str(row.id), row.name
     user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     try:
         if not archive_bytes:
             raise HTTPException(
@@ -1612,6 +1632,7 @@ async def restore_from_archive(
             db_url=str(settings.database_url),
             sections=body.sections or None,
             allow_newer_schema=body.allow_newer_schema,
+            restorer_ip=get_trusted_client_ip(request),
         )
     except Exception as exc:
         await db.rollback()
@@ -1619,6 +1640,7 @@ async def restore_from_archive(
             exc,
             user_id=user_id,
             username=username,
+            auth_source=auth_source,
             resource_type="backup_target",
             resource_id=target_id_str,
             resource_display=target_name,
@@ -1647,6 +1669,7 @@ async def restore_from_archive(
                 resource_display=row.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 new_value={
                     "source": "destination",
@@ -1816,6 +1839,7 @@ async def delete_unmarked_archives(
         raise HTTPException(status_code=409, detail=ownership.IDENTITY_UNREADABLE)
     row_id, row_name, config = row.id, row.name, row.config
     user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     # The destination may be slow: hold no transaction across it. Each delete
     # is recorded and committed on its own.
     await db.commit()
@@ -1867,6 +1891,7 @@ async def delete_unmarked_archives(
                 resource_display=row_name,
                 user_id=user_id,
                 user_display_name=username,
+                auth_source=auth_source,
                 result="failure" if error else "success",
                 new_value={"filename": filename, "reason": "unmarked_cleanup"},
                 # Not ``new_value``: that is forwarded, and a driver's error
@@ -1912,6 +1937,7 @@ async def delete_target_archive(
             resource_display=row.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={"filename": filename},
         )

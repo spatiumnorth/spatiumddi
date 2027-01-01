@@ -357,6 +357,7 @@ function ProviderEditor({
               </label>
               <input
                 id="aiproviders-api-key"
+                autoComplete="new-password"
                 type="password"
                 value={form.api_key ?? ""}
                 // Blank = leave the stored key alone; removing it is the

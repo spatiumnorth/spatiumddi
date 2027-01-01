@@ -43,6 +43,8 @@ from app.services.dns.cname_conflict import find_record_insert_conflict
 from app.services.dns.mirror_record_ops import (
     MirrorRecordChanges,
     queue_mirror_record_changes,
+    release_unbound_mirror_zones,
+    remove_mirror_names,
 )
 from app.services.dns.record_ops import (
     provision_zone_at_agentless_servers,
@@ -507,8 +509,21 @@ async def _apply_synthetic_dns(
         summary.dns_skipped = True
         return
     if not summary.dns_domain:
+        # No machine has a name: the names of the last sync go (#7395).
+        summary.dns_records_deleted += await remove_mirror_names(
+            db, own_fk="netbird_instance_id", target_id=instance.id, group_id=instance.dns_group_id
+        )
         summary.dns_skipped = True
         return
+    # #7395 — a zone of a domain the source has left is handed to the operator.
+    await release_unbound_mirror_zones(
+        db,
+        own_fk="netbird_instance_id",
+        target_id=instance.id,
+        bound_group_id=instance.dns_group_id,
+        domain=summary.dns_domain,
+        host_names=[p.dns_label or "" for p in peers],
+    )
 
     zone_name = summary.dns_domain.rstrip(".") + "."
 
@@ -615,6 +630,15 @@ async def _apply_synthetic_dns(
 
 async def reconcile_instance(db: AsyncSession, instance: NetbirdInstance) -> ReconcileSummary:
     summary = ReconcileSummary(ok=False)
+    # #7395 — zones left behind by an unbind or a rebind. Needs nothing from the
+    # source, so it comes first, and commits before the fetch.
+    if await release_unbound_mirror_zones(
+        db,
+        own_fk="netbird_instance_id",
+        target_id=instance.id,
+        bound_group_id=instance.dns_group_id,
+    ):
+        await db.commit()
     # #2577 — a target whose IP space is in Trash syncs nothing: it would
     # rebuild its rows as live rows inside the trashed space.
     if await refuse_sync_into_trashed_space(db, instance, summary):
@@ -663,6 +687,8 @@ async def reconcile_instance(db: AsyncSession, instance: NetbirdInstance) -> Rec
     # Phase 2 — synthesise the mesh DNS surface in the bound group.
     # Skipped when no group is bound; an operator-managed same-name zone
     # is left alone (warning surfaced via summary.warnings).
+    # The group as it is now: it may have been changed during the fetch (#7395).
+    await db.refresh(instance, ["dns_group_id"])
     await _apply_synthetic_dns(db, instance, peers, summary)
 
     instance.last_synced_at = datetime.now(UTC)

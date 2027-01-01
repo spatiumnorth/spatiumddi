@@ -28,7 +28,7 @@ import {
 } from "@/lib/approvalQueue";
 import { CreateScopeModal } from "./CreateScopeModal";
 import { CreatePoolModal } from "./CreatePoolModal";
-import { DeleteConfirmModal, Modal, V6NoHaTag } from "./_shared";
+import { DeleteConfirmModal, isGone, Modal, V6NoHaTag } from "./_shared";
 import { scopeDeleteCopy } from "@/lib/dhcp-scope-delete";
 import { v6ScopeLacksHa } from "@/lib/dhcpHa";
 import { ScopeServingStrip } from "./WindowsFailoverPanel";
@@ -158,6 +158,10 @@ function PoolRow({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
       setDel(false);
+    },
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
     },
   });
   return (
@@ -308,6 +312,12 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
         queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
       });
       setDeleteScope(false);
+    },
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({
+          queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
+        });
     },
   });
 

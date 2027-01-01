@@ -325,6 +325,7 @@ async def create_mute(body: MuteBody, db: DB, current_user: CurrentUser) -> Mute
             resource_display=ip,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "reason": body.reason,
@@ -359,6 +360,7 @@ async def delete_mute(client_ip: str, db: DB, current_user: CurrentUser) -> None
             resource_display=ip,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             old_value={"reason": row.reason},
         )

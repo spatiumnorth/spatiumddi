@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
 from app.core.auth.name_fold import NAME_KEYED_TYPES, person_key, taken_key
+from app.core.line_text import is_storable
 from app.models.auth import Group, User
 from app.models.auth_provider import AuthGroupMapping, AuthProvider
 
@@ -332,6 +333,32 @@ async def _email_held_elsewhere(
     return (await db.execute(stmt.limit(1))).scalar_one_or_none() is not None
 
 
+def _fits(value: str, column: InstrumentedAttribute) -> bool:
+    """Whether ``column`` can hold ``value`` as it is."""
+    return is_storable(value) and len(value) <= column.type.length
+
+
+def _unusable(what: str, column: InstrumentedAttribute, user: User | None) -> ExternalSyncRejected:
+    """The refusal for a value an account cannot hold. It is never cut to fit:
+    two people could then share one name or one external id."""
+    limit = column.type.length
+    return ExternalSyncRejected(
+        "unusable_value",
+        f"The provider's {what} is longer than {limit} characters or cannot be stored",
+        user=user,
+        audit={"value": what, "limit": limit},
+    )
+
+
+def _usable_email(email: str | None, provider: AuthProvider, username: str) -> str:
+    """``email`` if an account can hold it, else no email: it identifies
+    nobody here, so it is not a reason to refuse the sign-in."""
+    if not email or _fits(email, User.email):
+        return email or ""
+    logger.warning("external_user_email_unusable", username=username[:150], provider=provider.name)
+    return ""
+
+
 async def sync_external_user(
     db: AsyncSession, provider: AuthProvider, result: ExternalAuthResult
 ) -> User:
@@ -341,7 +368,7 @@ async def sync_external_user(
     ``provider.id`` for ``User.auth_provider_id``. Raises
     ``ExternalSyncRejected`` if the login should be refused (no mapping
     match, username already taken, an unlinked account, auto-create off,
-    or a disabled account).
+    a disabled account, or a value an account cannot hold).
     """
     key = (result.external_id or "").strip()
     if not key:
@@ -357,6 +384,10 @@ async def sync_external_user(
 
     auth_source = provider.type
     username = (result.username or "").strip() or key
+    if not _fits(key, User.external_id):
+        raise _unusable("subject", User.external_id, None)
+    if not is_storable(username):
+        raise _unusable("user name", User.username, None)
 
     # 2) The account this subject is linked to, if any.
     name_keyed = provider.type in NAME_KEYED_TYPES
@@ -384,6 +415,17 @@ async def sync_external_user(
     if user is not None and not user.is_active:
         raise ExternalSyncRejected("account_disabled", "User account is disabled", user=user)
 
+    # 3c) The display name an update would write, checked before anything on
+    # the account changes: the caller's failure row commits this session.
+    display_name = result.display_name
+    if user is not None and provider.auto_update_users and display_name:
+        # RADIUS / TACACS+ send the typed name as the display name: write the
+        # account's own spelling, not this sign-in's.
+        if name_keyed and person_key(display_name) == person_key(user.username):
+            display_name = user.username
+        if display_name != user.display_name and not _fits(display_name, User.display_name):
+            raise _unusable("display name", User.display_name, user)
+
     # 4) Create or refresh.
     if user is None:
         if not provider.auto_create_users:
@@ -391,7 +433,14 @@ async def sync_external_user(
                 "auto_create_disabled",
                 "Provider does not permit auto-creating users",
             )
-        email = result.email or ""
+        # Checked only where it is about to be stored: an account that
+        # already exists signs in whatever its name has become upstream.
+        if not _fits(username, User.username):
+            raise _unusable("user name", User.username, None)
+        display_name = result.display_name or username
+        if not _fits(display_name, User.display_name):
+            raise _unusable("display name", User.display_name, None)
+        email = _usable_email(result.email, provider, username)
         if await _email_held_elsewhere(db, email):
             logger.warning(
                 "external_user_email_in_use",
@@ -403,7 +452,7 @@ async def sync_external_user(
         user = User(
             username=username,
             email=email,
-            display_name=result.display_name or username,
+            display_name=display_name,
             hashed_password=None,
             auth_source=auth_source,
             auth_provider_id=provider.id,
@@ -438,8 +487,9 @@ async def sync_external_user(
         user.auth_source = auth_source
         user.external_id = key
         if provider.auto_update_users:
-            if result.email and user.email != result.email:
-                if await _email_held_elsewhere(db, result.email, exclude_id=user.id):
+            new_email = _usable_email(result.email, provider, user.username)
+            if new_email and user.email != new_email:
+                if await _email_held_elsewhere(db, new_email, exclude_id=user.id):
                     logger.warning(
                         "external_user_email_in_use",
                         username=user.username,
@@ -447,16 +497,7 @@ async def sync_external_user(
                         detail="email not updated: another account holds it",
                     )
                 else:
-                    user.email = result.email
-            display_name = result.display_name
-            # RADIUS / TACACS+ send the typed name as the display name: write
-            # the account's own spelling, not this sign-in's.
-            if (
-                name_keyed
-                and display_name
-                and person_key(display_name) == person_key(user.username)
-            ):
-                display_name = user.username
+                    user.email = new_email
             if display_name and user.display_name != display_name:
                 user.display_name = display_name
 

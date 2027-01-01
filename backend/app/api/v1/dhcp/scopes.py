@@ -25,13 +25,20 @@ from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classe
 from app.api.v1.dhcp.pxe_profiles import refuse_if_pxe_pools_lose_class
 from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dhcp_group_channel
-from app.core.permissions import require_resource_permission
+from app.core.permissions import require_resource_permission, user_has_permission
 from app.core.update_nulls import changed_keys, snapshot
-from app.models.dhcp import DHCPPXEProfile, DHCPScope, DHCPServer, DHCPServerGroup
+from app.models.dhcp import (
+    DHCPPool,
+    DHCPPXEProfile,
+    DHCPScope,
+    DHCPServer,
+    DHCPServerGroup,
+)
 from app.models.ipam import Subnet
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteScopeArgs
 from app.services.approvals.gate import gate_or_execute
+from app.services.dhcp.kea_limits import cache_threshold_problem
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import (
     RAW_CODES_KEA,
@@ -303,6 +310,23 @@ def _placement(value: WindowsPlacementIn | None) -> WindowsPlacement | None:
     )
 
 
+class InitialPool(BaseModel):
+    """The first dynamic pool, made with the scope in one request (#6758)."""
+
+    name: str = "default"
+    start_ip: str
+    end_ip: str
+
+    @field_validator("start_ip", "end_ip")
+    @classmethod
+    def _ip_literal(cls, v: str) -> str:
+        try:
+            ipaddress.ip_address(v.strip())
+        except ValueError as exc:
+            raise ValueError(f"{v!r} is not a valid IP address") from exc
+        return v.strip()
+
+
 class ScopeCreate(BaseModel):
     model_config = {"extra": "ignore"}
 
@@ -353,6 +377,8 @@ class ScopeCreate(BaseModel):
     # #1110 — see ``WindowsPlacementIn``. Only consulted when no Windows
     # member holds the scope yet; an existing one stays where it is held.
     windows_placement: WindowsPlacementIn | None = None
+    # #6758 — the scope's first pool, stored in the same transaction.
+    initial_pool: InitialPool | None = None
 
     @model_validator(mode="after")
     def _field_aliases(self) -> ScopeCreate:
@@ -544,6 +570,9 @@ class ScopeResponse(BaseModel):
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     modified_at: datetime
+    # Set by a create with ``initial_pool`` only: IPAM addresses already in
+    # use inside that pool's range.
+    initial_pool_existing_ips: list[dict[str, str]] | None = None
 
 
 def _scope_to_response(scope: DHCPScope) -> ScopeResponse:
@@ -698,7 +727,8 @@ async def create_scope(
     user: CurrentUser,
     adopt_existing: bool = False,
 ) -> ScopeResponse:
-    """Create a scope.
+    """Create a scope, with its first pool when ``initial_pool`` is given.
+    Both are stored or neither is (#6758).
 
     ``adopt_existing`` (cloud/FortiGate members only, #865) opts in to
     overwriting a pre-existing provider DHCP object SpatiumDDI never created;
@@ -765,6 +795,18 @@ async def create_scope(
             ),
         )
     _validate_lease_times(body.lease_time, body.min_lease_time, body.max_lease_time)
+    if problem := cache_threshold_problem(body.lease_cache_threshold):
+        raise HTTPException(status_code=422, detail=problem)
+    pool_body = body.initial_pool
+    if pool_body is not None:
+        # The pool API's own rules, before anything is written.
+        from app.api.v1.dhcp.pools import _check_range_in_subnet  # noqa: PLC0415
+
+        if not user_has_permission(user, "write", "dhcp_pool"):
+            raise HTTPException(status_code=403, detail="Permission denied: write on dhcp_pool")
+        await _check_range_in_subnet(
+            db, DHCPScope(subnet_id=subnet_id), pool_body.start_ip, pool_body.end_ip
+        )
     _create_options = normalize_dhcp_options(
         body.options, raw_codes=await group_raw_codes(db, group_id)
     )
@@ -834,6 +876,11 @@ async def create_scope(
             status_code=409,
             detail="A scope for this group+subnet already exists",
         ) from exc
+    pool: DHCPPool | None = None
+    if pool_body is not None:
+        pool = DHCPPool(scope_id=scope.id, pool_type="dynamic", **pool_body.model_dump())
+        db.add(pool)
+        await db.flush()
     # Push to every Windows DHCP member of the group BEFORE commit so a
     # WinRM failure rolls the DB row back.
     notes: list[str] = []
@@ -854,11 +901,28 @@ async def create_scope(
         resource_display=f"{grp.name}:{subnet.network}",
         new_value=body.model_dump(mode="json"),
     )
+    if pool is not None and pool_body is not None:
+        write_audit(
+            db,
+            user=user,
+            action="create",
+            resource_type="dhcp_pool",
+            resource_id=str(pool.id),
+            resource_display=f"{pool_body.start_ip}-{pool_body.end_ip}",
+            new_value=pool_body.model_dump(mode="json"),
+        )
     await db.commit()
     await db.refresh(scope)
-    resp = _scope_to_response(scope)
-    resp.warnings = notes
-    return resp
+    response = _scope_to_response(scope)
+    response.warnings = notes
+    if pool_body is not None:
+        from app.api.v1.dhcp.pools import _existing_ips_in_range  # noqa: PLC0415
+
+        response.initial_pool_existing_ips = (
+            await _existing_ips_in_range(db, subnet_id, pool_body.start_ip, pool_body.end_ip)
+            or None
+        )
+    return response
 
 
 @router.get("/scopes/{scope_id}", response_model=ScopeResponse)
@@ -957,6 +1021,11 @@ async def update_scope(
             changes.get("min_lease_time", scope.min_lease_time),
             changes.get("max_lease_time", scope.max_lease_time),
         )
+    # #6543 — only a change: the edit dialog sends a stored 1 back on every Save.
+    if changes.get("lease_cache_threshold") != scope.lease_cache_threshold and (
+        problem := cache_threshold_problem(changes.get("lease_cache_threshold"))
+    ):
+        raise HTTPException(status_code=422, detail=problem)
     # Same alias resolution, same guarantee: the write model refuses a body
     # where the two names disagree, so preferring one can no longer shadow a
     # deliberate edit to the other (#774).

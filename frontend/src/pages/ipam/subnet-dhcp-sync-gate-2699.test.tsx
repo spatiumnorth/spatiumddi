@@ -186,3 +186,44 @@ describe("DHCP Sync dialog refusal (#2699)", () => {
     expect(screen.queryByText(/status code 403/)).toBeNull();
   });
 });
+
+describe("DHCP Sync dialog warnings (#7468)", () => {
+  it.each([null, "Nothing to pull from this server."])(
+    "shows what the sync warns about (note: %s)",
+    async (note) => {
+      answers.dhcpApi = {
+        listScopesBySubnet: () =>
+          Promise.resolve([{ id: "sc-1", group_id: "g-1" }]),
+        listServers: () =>
+          Promise.resolve([
+            { id: "srv-1", name: "fgt1", server_group_id: "g-1" },
+          ]),
+        syncLeasesNow: () =>
+          Promise.resolve({
+            note,
+            server_leases: 0,
+            refreshed: 0,
+            imported: 0,
+            removed: 0,
+            ipam_created: 0,
+            ipam_revoked: 0,
+            errors: [],
+            warnings: ["fgt1 does not enforce MAC blocks"],
+          }),
+      };
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter>
+            <DhcpSyncModal subnetId="sub-1" onClose={() => {}} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(
+        await screen.findByText("fgt1 does not enforce MAC blocks"),
+      ).toBeTruthy();
+    },
+  );
+});

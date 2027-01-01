@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { Ban, Search, ShieldCheck, ShieldOff } from "lucide-react";
@@ -9,6 +9,7 @@ import {
   formatApiError,
   ipamApi,
   type BlocklistMatch,
+  type BlocklistMatchEntry,
   type DNSBlockList,
   type DNSQueryLogRow,
 } from "@/lib/api";
@@ -775,13 +776,45 @@ export function AllowDomainDialog({
   const invalidate = () =>
     void qc.invalidateQueries({ queryKey: ["blocklist-match"] });
 
+  // What this dialog took away, over all its presses (#7587): a press can
+  // fail half way, and the next one sees only what is left. `unanswered` are
+  // deletes whose answer was lost, which the server may have carried out.
+  const taken = useRef(new Map<string, BlocklistMatchEntry>());
+  const unanswered = useRef(new Map<string, BlocklistMatchEntry>());
+  const removedByUs = () => {
+    const left = new Set(blocking.map((m) => m.entry_id));
+    const out = new Map(taken.current);
+    for (const [id, m] of unanswered.current) {
+      if (!left.has(id)) out.set(id, m);
+    }
+    return [...out.values()];
+  };
+  // Closing after a press that failed half way still offers the Undo.
+  const close = () => {
+    const entries = removedByUs();
+    if (entries.length > 0) {
+      onDone({ kind: "removed", entries, domain: qname });
+    } else {
+      onClose();
+    }
+  };
+
   const act = useMutation({
     mutationFn: async (): Promise<TriageDone> => {
       if (mode === "remove") {
         for (const m of blocking) {
-          await dnsBlocklistApi.deleteEntry(m.list_id, m.entry_id);
+          try {
+            await dnsBlocklistApi.deleteEntry(m.list_id, m.entry_id);
+          } catch (e) {
+            const status = (e as { response?: { status?: number } }).response
+              ?.status;
+            if (status === undefined) unanswered.current.set(m.entry_id, m);
+            // Gone, after a delete of ours that got no answer: that one did it.
+            if (status !== 404 || !unanswered.current.has(m.entry_id)) throw e;
+          }
+          taken.current.set(m.entry_id, m);
         }
-        return { kind: "removed", entries: blocking, domain: qname };
+        return { kind: "removed", entries: removedByUs(), domain: qname };
       }
       const ex = await dnsBlocklistApi.addException(listId, {
         domain: qname,
@@ -807,7 +840,7 @@ export function AllowDomainDialog({
 
   const first = blocking[0];
   return (
-    <Modal title="Allow domain" onClose={onClose}>
+    <Modal title="Allow domain" onClose={close}>
       <form
         className="space-y-3"
         onSubmit={(e) => {
@@ -915,7 +948,7 @@ export function AllowDomainDialog({
         </p>
         <ErrorLine message={error} />
         <DialogButtons
-          onClose={onClose}
+          onClose={close}
           busy={act.isPending}
           disabled={mode === "except" && !listId}
           confirmLabel={`Allow ${qname}`}
@@ -940,6 +973,8 @@ export function UndoBanner({
 }) {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
+  // Entries an earlier, half failed, Undo has put back already.
+  const restored = useRef(new Set<string>());
   const undo = useMutation({
     mutationFn: async (): Promise<string> => {
       if (done.kind === "blocked") {
@@ -951,14 +986,39 @@ export function UndoBanner({
         return `Removed the exception for ${done.domain} from ${done.listName}.`;
       }
       if (done.kind === "removed") {
+        // One list that refuses does not keep the entry off the others.
+        const refused: string[] = [];
         for (const m of done.entries) {
-          await dnsBlocklistApi.addEntry(m.list_id, {
-            domain: m.entry_domain,
-            entry_type: m.entry_type,
-            target: m.target,
-            is_wildcard: m.is_wildcard,
-            reason: m.reason,
-          });
+          if (restored.current.has(m.entry_id)) continue;
+          try {
+            await dnsBlocklistApi.addEntry(m.list_id, {
+              domain: m.entry_domain,
+              entry_type: m.entry_type,
+              target: m.target,
+              is_wildcard: m.is_wildcard,
+              reason: m.reason,
+            });
+          } catch (e) {
+            // 409: the list has the name already.
+            const status = (e as { response?: { status?: number } }).response
+              ?.status;
+            if (status !== 409) {
+              refused.push(
+                `${m.list_name}: ${formatApiError(e, "Undo failed")}`,
+              );
+              continue;
+            }
+          }
+          restored.current.add(m.entry_id);
+        }
+        if (refused.length > 0) {
+          void qc.invalidateQueries({ queryKey: ["blocklist-match"] });
+          throw new Error(
+            `Not put back on ${refused.join("; ")}` +
+              (restored.current.size > 0
+                ? ". The entry is back on the other lists."
+                : ""),
+          );
         }
         return `Put back the entry for ${done.domain}.`;
       }
@@ -989,8 +1049,11 @@ export function UndoBanner({
         : `Blocked ${done.entry.domain}${done.entry.is_wildcard ? " and subdomains" : ""} on ${done.listName}.`
       : done.kind === "excepted"
         ? `Allowed ${done.domain} on ${done.listName}.`
-        : `Removed the block entry for ${done.domain}.`;
-  const mayUndo = done.kind === "removed" ? canWrite : canDelete;
+        : done.entries.length > 0
+          ? `Removed the block entry for ${done.domain}.`
+          : `There was no block entry left to remove for ${done.domain}.`;
+  const mayUndo =
+    done.kind === "removed" ? canWrite && done.entries.length > 0 : canDelete;
   return (
     <div role="status" className="mb-3 rounded border bg-muted/40 p-2 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">

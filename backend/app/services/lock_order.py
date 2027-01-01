@@ -9,13 +9,45 @@ them takes its locks in ONE order:
 
 1. ``dhcp_lease`` rows, ascending ``id``;
 2. ``ip_address`` rows (the lease mirrors and any other address the work
-   touches), ascending ``id``;
+   touches), ascending ``id``. A writer of a reservation takes its address
+   rows here, before it writes the reservation row
+   (``static_ipam.lock_reservation_rows``, #6208), as an address delete does;
 3. ``dns_zone`` rows, ascending ``id``, forward and reverse alike. A DNS
    write bumps its zone's serial, an UPDATE that holds the zone row until
    commit, so "locking a zone" and "writing a record into it" are the same
    event as far as other writers are concerned;
 4. the audit-chain advisory lock, at commit (#3389, #3503 — see
-   ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``).
+   ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``);
+5. ``dhcp_server`` rows. They come last: a commit that changes anything an
+   agent bundle reads bumps every agent server's row, in id order
+   (``services.dhcp.agent_bundle``, #4980), after its audit row is written. So
+   no transaction may hold a server row and then wait for anything above: a
+   lease pull writes its server's columns as its last statements, and a writer
+   of an agent server's row that also audits takes the chain lock first
+   (#6480).
+
+A reservation row (``dhcp_static_assignment``) has no step of its own: it is
+written by whoever holds its address rows (step 2), since an address delete
+takes them and then, through the ``ip_address_id`` foreign key, the
+reservation.
+
+The **reservation gate** of a server group (#6208,
+:func:`lock_reservation_gate`) is step 0 too: shared for a create or an edit
+of one reservation (held over the push to the server) and for each scope of a
+DHCP import, exclusive for the Windows lease pull. The writers that share it
+run beside each other (#6829). A pull that reads a reservation off the server
+before its create has committed waits here, holding no row, instead of inserting a twin and waiting on the unique index with rows
+the create wants. It comes before the scope gates (below), which a create or
+an edit takes next, and the Windows pull takes them shared for the scopes it
+may write: a delete of a scope holds the scope row before the address rows,
+and the pull writes that row with the addresses in hand. The per-server pull
+lock and the MAC block sync lock (#6281) are only ever tried, never waited
+for, so they are in no order.
+
+A permanent delete of many addresses also marks its zones, before it locks
+their rows (``services.dns.zone_delete_hold``): a shared advisory lock that
+nothing takes exclusively, so it makes no one wait and has no place in the
+order. It is read after a timeout, to answer 423.
 
 A zone's **sync gate** (#3724, :func:`lock_zone_gate`) comes before all four:
 a transaction-scoped advisory lock per zone, shared by a long writer that
@@ -102,9 +134,20 @@ it exclusively. Those two hold the subnet row ``FOR UPDATE``, and a delete
 holds the audit-chain lock and then recounts that row: without the gate each
 could wait on the other (#6448).
 
+A server group's **names lock** (#7485, :func:`lock_dns_group_names`) keeps
+apart the two halves of "DNS objects cite an ACL or a TSIG key by name": a
+request that stores a citation (a zone, a view, the group's options, a zone
+moving in or coming back from the Trash) takes it shared, and one that takes a
+name away or changes the ACL graph (an ACL create, edit or delete, a TSIG key
+rename or delete) takes it exclusively. Both take it BEFORE they read what they
+check, as the transaction's first lock: no row lock and no gate above is held
+while waiting for it, except the IP space write locks of a Trash restore, and
+no holder of the names lock ever takes one of those. A lock not free within
+``IPAM_SPACE_LOCK_TIMEOUT`` answers 423.
+
 A scope's **gate** (#3748, :func:`lock_scope_gates`) sits beside it at step 0,
-ahead of the zone gate: shared for a lease-events batch and for a create or edit
-of a reservation, exclusive for every
+ahead of the zone gate: shared for a lease-events batch, for a create or edit
+of a reservation and for the Windows lease pull, exclusive for every
 delete that takes scope rows ``FOR UPDATE`` or deletes them — the scope delete,
 and the subnet, block and space deletes, for every live scope their cascade
 reaches (soft: before ``_lock_scope_batch_rows``; a permanent subnet delete:
@@ -129,7 +172,9 @@ reservation it replaces, ``FOR UPDATE``, and deletes only those, so one added
 while it runs is kept (#6829). A create takes the row at its address before it
 inserts the reservation. Both take the scope's gate shared first
 (``hold_scope_for_reservation``): a delete of the scope takes the scope row
-before the address rows, and the insert's foreign key takes it after them.
+before the address rows, and the insert's foreign key takes it after them. The
+Windows lease pull takes the same gates, shared, for the scopes it may write
+(#6208): it writes the scope row with their address rows in hand.
 
 A scope row (``dhcp_scope``) sits between steps 1 and 2 for the lease writers
 that must not write into a scope in the Trash and the delete that puts it there
@@ -565,6 +610,54 @@ async def claim_mirror_subnets[T](
         f"{len(new)} new subnet(s) deferred to the next pass: the IP space is being changed"
     )
     return [item for item in desired if cidr_of(item) not in new]
+
+
+#: Advisory-lock namespace of the per-group reservation gate (#6208), "DRSV".
+RESERVATION_GATE_NS = 0x44525356
+
+
+async def lock_reservation_gate(db: AsyncSession, group_id: Any, *, exclusive: bool) -> None:
+    """Step 0 (#6208): take the reservation gate of a DHCP server group, shared
+    (a reservation's create or edit, a DHCP import) or ``exclusive`` (a lease
+    pull), to the end of the transaction. Call it before
+    any row lock. A group with no id takes nothing."""
+    if group_id is None:
+        return
+    key = zlib.crc32(str(group_id).encode("utf-8"))
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    await db.execute(
+        text(f"SELECT {fn}(:ns, :key)"),
+        {"ns": RESERVATION_GATE_NS, "key": key - 2**32 if key >= 2**31 else key},
+    )
+
+
+#: Advisory-lock namespace of a server group's names lock (#7485), "DNSN".
+DNS_GROUP_NAMES_NS = 0x444E534E
+
+
+async def lock_dns_group_names(
+    db: AsyncSession, group_ids: Iterable[Any], *, exclusive: bool
+) -> None:
+    """Take the names lock (#7485) of each server group in ``group_ids``, in
+    ascending key order, to the end of the transaction: ``exclusive`` to take
+    an ACL / TSIG key name away or to change which ACLs name each other,
+    shared to store a citation of one.
+
+    Call it before reading anything the check depends on, and before the
+    transaction's first row lock. Under READ COMMITTED every statement after it
+    sees what the previous holder committed; an object loaded earlier does not.
+    423 when the lock is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    async with _bounded_lock_wait(
+        db,
+        "Another change to this server group's zones, views, options, ACLs or TSIG "
+        "keys is still running. Try again shortly.",
+    ):
+        for key in sorted({str(g) for g in group_ids if g is not None}):
+            await db.execute(
+                text(f"SELECT {fn}(:ns, hashtext(:key))"),
+                {"ns": DNS_GROUP_NAMES_NS, "key": key},
+            )
 
 
 #: Advisory-lock namespace of the per-zone sync gate (#3724), "ZSYN".
@@ -1059,6 +1152,7 @@ async def lock_zones_for_addresses(
     zone_id: Any = None,
     ddns: bool = False,
     extra_zone_ids: Iterable[Any] = (),
+    large_delete: bool = False,
 ) -> None:
     """Lock, in one id-ordered pass, every zone the DNS syncs of a unit of
     work may write (:func:`zone_ids_for_addresses`).
@@ -1077,6 +1171,13 @@ async def lock_zones_for_addresses(
         extra_zone_ids=extra_zone_ids,
     )
     if zones:
+        if large_delete:
+            # Before the rows, so a writer waiting for one finds the marker.
+            from app.services.dns.zone_delete_hold import (  # noqa: PLC0415
+                mark_zones_held_by_delete,
+            )
+
+            await mark_zones_held_by_delete(db, zones)
         await lock_zone_rows(db, zones)
 
 
