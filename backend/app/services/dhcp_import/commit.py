@@ -99,7 +99,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces, share_ipam_hold
+from app.services.lock_order import lock_ipam_spaces, lock_reservation_gate, share_ipam_hold
 
 from .canonical import (
     MAX_LEASE_SECONDS,
@@ -2041,6 +2041,10 @@ async def _commit_one_scope(
     the scope + pools + reservations. Caller wraps in try/except +
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
+    # #6208 — no pull of the group beside it, which would import a reservation
+    # not committed yet. Shared: one added by hand meanwhile is kept and named
+    # (#6829, ``lock_order``).
+    await lock_reservation_gate(db, target_group_id, exclusive=False)
 
     try:
         subnet = await _hold_subnet(db, cidr, ipam_space_id, target_group_id)
@@ -2197,6 +2201,10 @@ async def _commit_one_scope(
             if row_id in overwrite.taken and (record := await takeover_record(db, planned.row)):
                 records[overwrite.taken[row_id]] = record
         overwrote = True
+    else:
+        # #6208 — the addresses that already have a row, in id order and before
+        # the reservations, as an address delete takes them (``lock_order``).
+        await lock_reservation_rows(db, [], subnet.id, [r.ip_address for r in parsed.reservations])
 
     # What a pool or reservation the file states again had and no source has a
     # word for (#6677). Read before the rows go.

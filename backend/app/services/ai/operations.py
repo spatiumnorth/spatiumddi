@@ -4566,6 +4566,7 @@ async def _apply_create_dhcp_static(
     )
     from app.services.dhcp.sync_notes import requested_of_new  # noqa: PLC0415
     from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
+    from app.services.lock_order import lock_reservation_gate  # noqa: PLC0415
 
     # SECURITY (#400, C2): RBAC backstop — matches the DHCP statics
     # router's require_resource_permission("dhcp_static") write gate.
@@ -4593,6 +4594,8 @@ async def _apply_create_dhcp_static(
     await check_static_conflicts(db, scope, args.ip_address, mac, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
 
+    # #6208 — the group's reservation gate before the scope's, as the REST create.
+    await lock_reservation_gate(db, scope.group_id, exclusive=False)
     # #6829 — the address row before the reservation, as the REST create.
     if not await hold_scope_for_reservation(db, scope.id):
         raise ValueError(f"DHCP scope {args.scope_id} not found.")

@@ -1203,7 +1203,6 @@ async def sync_server(
             ),
         )
     bundle = await build_config_bundle(db, s)
-    s.config_etag = bundle.etag
     existing = await db.execute(
         select(DHCPConfigOp).where(
             DHCPConfigOp.server_id == s.id,
@@ -1234,6 +1233,9 @@ async def sync_server(
         resource_display=s.name,
         new_value={"etag": bundle.etag, "op_id": str(op.id)},
     )
+    # #6480 — set after the last query, so the commit's flush takes the
+    # audit-chain lock before this server's row (``lock_order``).
+    s.config_etag = bundle.etag
     await db.commit()
     return ServerSyncResponse(status="queued", op_id=op.id, etag=bundle.etag)
 
@@ -1554,6 +1556,11 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             status_code=409,
             detail="A lease pull for this server is already running; try again shortly.",
         )
+
+    # #6208 — commit before the next call to the server: the pull holds its
+    # addresses, reservations and zones, and a delete beside it would wait out
+    # the WinRM round trip for them. The recount below takes a second commit.
+    await db.commit()
 
     # Reconcile the server's MAC deny-filter list against the group's
     # active blocks while we're already holding the WinRM session up.

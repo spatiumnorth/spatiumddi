@@ -868,6 +868,9 @@ async def upsert_ipam_for_static(
     prior = _taken_over(st)
     # Find or create the IPAM row for this IP within the scope's subnet. First,
     # so a binding on a row left behind can be carried onto it (#3964).
+    # #6208 — held before anything is read or written: read unlocked, a row a
+    # delete was removing was then written to, and answered 500.
+    await lock_reservation_rows(db, [st.id], scope.subnet_id, [ip_str])
     stmt = select(IPAddress).where(
         IPAddress.subnet_id == scope.subnet_id, IPAddress.address == ip_str
     )
@@ -2662,18 +2665,25 @@ async def lock_reservation_rows(
 
     For a caller that reads what it will do with them and then does it: taken
     first, a reservation deleted by hand either has committed, and is read, or
-    waits (#6787)."""
+    waits (#6787).
+
+    Called before the reservation row is written (#6208). ``no_autoflush``
+    keeps a change the caller has not flushed unflushed until the rows are
+    held, as an address delete takes them first."""
     from app.services.lock_order import lock_address_rows  # noqa: PLC0415
 
-    linked = await db.scalars(
-        select(IPAddress.id).where(IPAddress.static_assignment_id.in_([str(i) for i in static_ids]))
-    )
-    at = await db.scalars(
-        select(IPAddress.id).where(
-            IPAddress.subnet_id == subnet_id, IPAddress.address.in_(list(addresses))
+    with db.no_autoflush:
+        linked = await db.scalars(
+            select(IPAddress.id).where(
+                IPAddress.static_assignment_id.in_([str(i) for i in static_ids])
+            )
         )
-    )
-    await lock_address_rows(db, [*linked, *at])
+        at = await db.scalars(
+            select(IPAddress.id).where(
+                IPAddress.subnet_id == subnet_id, IPAddress.address.in_(list(addresses))
+            )
+        )
+        await lock_address_rows(db, [*linked, *at])
 
 
 async def plan_scope_overwrite(
@@ -3214,6 +3224,17 @@ def _static_audit_value(
     }
 
 
+def removed_static_value(st: DHCPStaticAssignment) -> dict[str, Any]:
+    """The ``old_value`` of a removed reservation's audit row."""
+    return {
+        "scope_id": str(st.scope_id),
+        "ip_address": str(st.ip_address),
+        "mac_address": str(st.mac_address) if st.mac_address else None,
+        "duid": st.duid,
+        "hostname": st.hostname or "",
+    }
+
+
 def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssignment) -> None:
     """Audit a reservation removed as a side effect of an IPAM delete
     (GHSA-hxpx-gjqf-6p4f): the same ``dhcp_static_assignment`` row the
@@ -3225,13 +3246,7 @@ def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssi
         static_id=st.id,
         mac=_identity_label(st),
         ip=str(st.ip_address),
-        old_value={
-            "scope_id": str(st.scope_id),
-            "ip_address": str(st.ip_address),
-            "mac_address": str(st.mac_address) if st.mac_address else None,
-            "duid": st.duid,
-            "hostname": st.hostname or "",
-        },
+        old_value=removed_static_value(st),
     )
 
 
