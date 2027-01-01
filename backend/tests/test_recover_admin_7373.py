@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core import recover_admin
 from app.core.schema_check import expected_alembic_head
-from app.core.security import hash_password, verify_password
+from app.core.security import SCRUBBED_DIGEST_PREFIX, hash_password, verify_password
 from app.models.audit import AuditLog
 from app.models.auth import APIToken, User, UserSession
 from app.models.settings import PlatformSettings
@@ -200,6 +200,29 @@ async def test_api_tokens_of_an_active_account_are_kept_unless_asked(
     assert await _run(monkeypatch, *args) == 0
     db_session.expire_all()
     assert (await db_session.execute(select(APIToken.is_active))).scalars().all() == [False]
+
+
+async def test_a_token_that_a_restore_cleared_is_not_said_to_work_again(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """This command is the way back in after the restore of an "Exclude
+    secrets" archive, and no token matches what such an archive holds (#6782)."""
+    user = await _user(db_session, hashed_password=None)
+    db_session.add(
+        APIToken(
+            name="t",
+            token_hash=f"{SCRUBBED_DIGEST_PREFIX}{uuid.uuid4().hex}",
+            prefix="sddi_abc",
+            user_id=user.id,
+            created_by_user_id=user.id,
+        )
+    )
+    await db_session.commit()
+
+    assert await _run(monkeypatch, "--username", "admin", "--password-stdin") == 0
+    assert "API token" not in capsys.readouterr().out
 
 
 async def test_a_deleted_admin_is_created_only_with_the_flag(

@@ -41,7 +41,7 @@ async def _run_and_capture(db: AsyncSession, monkeypatch, target: BackupTarget):
     return the written archive's manifest and filename."""
     captured: dict = {}
 
-    async def _dump(path):
+    async def _dump(path, **_kw):
         path.write_bytes(b"dump")
 
     async def _head(_db):
@@ -276,7 +276,7 @@ async def test_an_archive_no_run_wrote_carries_no_run_record(
 ) -> None:
     """A manual download (and the pre-restore safety dump) claims no target."""
 
-    async def _dump(path):
+    async def _dump(path, **_kw):
         path.write_bytes(b"dump")
 
     async def _head(_db):

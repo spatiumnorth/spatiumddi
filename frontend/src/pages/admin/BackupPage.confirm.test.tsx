@@ -118,6 +118,7 @@ describe("Create + download", () => {
         "",
         false,
         ANSWER,
+        false,
       ),
     );
   });
@@ -126,7 +127,7 @@ describe("Create + download", () => {
     mount(<BackupPage />);
     fill();
     const before = screen.getAllByLabelText(/^Password/).length;
-    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Exclude secrets/ }));
     expect(screen.getAllByLabelText(/^Password/).length).toBe(before - 1);
     fireEvent.click(screen.getByText("Build + download"));
     await waitFor(() =>
@@ -135,6 +136,7 @@ describe("Create + download", () => {
         "",
         true,
         undefined,
+        false,
       ),
     );
   });

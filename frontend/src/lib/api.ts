@@ -3345,6 +3345,9 @@ export interface BackupManifest {
   hostname?: string;
   created_at?: string;
   included_sections?: string[];
+  /** Sections whose rows the archive does not hold (#6582). Absent from an
+   *  archive of an older release, which held everything. */
+  excluded_sections?: string[];
   secret_passphrase_hint?: string;
   /** Written by an Exclude-secrets build (#5433). */
   secrets_excluded?: boolean;
@@ -3359,8 +3362,8 @@ export interface BackupRestoreResponse {
   note: string;
   selective?: boolean;
   restored_sections?: string[] | null;
-  // Operator-actionable post-restore advisories (issue #127 Phase 4d) —
-  // currently surfaces the PowerDNS DNSSEC re-sign / re-publish caveat.
+  // Operator-actionable post-restore advisories (issue #127 Phase 4d): the
+  // signed zones, whose DS records may have to be published again, and others.
   warnings?: string[];
   /** Null when the restore did not touch the sessions, -1 when ending them
    *  failed. */
@@ -3380,6 +3383,9 @@ export interface BackupSection {
   description: string;
   table_count: number;
   volatile: boolean;
+  /** A backup leaves this section's rows out unless it is made with them
+   *  (#6582). Absent from an older server. */
+  left_out?: boolean;
   selectable: boolean;
   /** Tables of OTHER sections a selective restore of this one also
    *  replaces from the archive (FK cascade, #4333). Absent from an older
@@ -3409,6 +3415,10 @@ export interface BackupManifestPreviewResponse {
    *  (#5433). Absent from an older server; the manifest carries the same
    *  flag. */
   secrets_excluded?: boolean;
+  /** Keys of the sections this archive has no rows of: empty after a full
+   *  restore, and refused on their own (#6582). Absent from an older
+   *  server. */
+  left_out_sections?: string[];
 }
 
 /** The operator step-up: a local account's password, or an authenticator
@@ -3439,12 +3449,16 @@ export const backupApi = {
     excludeSecrets: boolean = false,
     /** Needed unless ``excludeSecrets``: the archive carries the keys. */
     stepUp?: StepUpFields,
+    /** With the logs, metric samples and scan history a backup leaves out
+     *  (#6582). */
+    whole: boolean = false,
   ): Promise<void> => {
     const fd = new FormData();
     fd.append("passphrase", passphrase);
     fd.append("passphrase_hint", passphraseHint);
     if (excludeSecrets) fd.append("exclude_secrets", "true");
     else appendStepUp(fd, stepUp);
+    if (whole) fd.append("whole", "true");
     let res;
     try {
       res = await api.post<Blob>("/backup/create-and-download", fd, {
@@ -12568,6 +12582,9 @@ export interface ApiToken {
    *  its own flag says (#3431). Set by the list endpoint. */
   owner_is_active?: boolean | null;
   owner_password_change_required?: boolean | null;
+  /** True when a restore of an "Exclude secrets" archive cleared the token:
+   *  it is refused and cannot be re-enabled (#6782). Older servers omit it. */
+  cleared_by_restore?: boolean;
   /** Effective state at auth (#3784); older servers omit it. */
   status?:
     | "active"

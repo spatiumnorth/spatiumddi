@@ -19,6 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core.security import SCRUBBED_DIGEST_PREFIX
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
@@ -370,3 +371,10 @@ class APIToken(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     user: Mapped[User | None] = relationship(
         "User", foreign_keys=[user_id], back_populates="api_tokens"
     )
+
+    @property
+    def cleared_by_restore(self) -> bool:
+        """The row came from an "Exclude secrets" archive, which does not hold
+        what the token hashes to: no token matches it, whatever ``is_active``
+        says, and nothing can bring it back (#6782)."""
+        return self.token_hash.startswith(SCRUBBED_DIGEST_PREFIX)

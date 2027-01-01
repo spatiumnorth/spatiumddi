@@ -157,6 +157,7 @@ function CreateBackupCard() {
   const [passphrase2, setPassphrase2] = useState("");
   const [hint, setHint] = useState("");
   const [excludeSecrets, setExcludeSecrets] = useState(false);
+  const [whole, setWhole] = useState(false);
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
 
@@ -167,6 +168,7 @@ function CreateBackupCard() {
         hint,
         excludeSecrets,
         excludeSecrets ? undefined : stepUpBody(password, totp),
+        whole,
       ),
   });
 
@@ -269,9 +271,28 @@ function CreateBackupCard() {
             container or pod).
           </span>
         </label>
+        <label className="flex items-start gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
+          <input
+            type="checkbox"
+            checked={whole}
+            onChange={(e) => setWhole(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            <strong>Include logs, metric samples and scan history.</strong> A
+            backup leaves out the DNS query and DHCP activity logs, the DNS and
+            DHCP metric samples, the agents&rsquo; ingest receipts and the nmap
+            scan history: they start empty after a restore. With them the
+            archive can be many times larger, and the query log shows which
+            client asked for which name. Every backup still shows which device
+            had which address and when and, if DNS threat analytics is or was
+            on, names that clients asked for: in the blocked lookups of the last
+            30 days and in the threat scores.
+          </span>
+        </label>
         {!excludeSecrets && (
           <StepUpSection
-            reason="This archive holds the whole install, its keys included. Confirm it is you."
+            reason="This archive holds the install's data and its keys. Confirm it is you."
             password={password}
             onPassword={setPassword}
             totp={totp}
@@ -492,6 +513,7 @@ function RestoreBackupCard() {
             onModeChange={setMode}
             selected={sections}
             onChange={setSections}
+            leftOut={preview.left_out_sections}
           />
         )}
         {restoreRefused && (

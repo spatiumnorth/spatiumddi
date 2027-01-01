@@ -1462,6 +1462,8 @@ class ArchiveManifestPreviewResponse(BaseModel):
     restorable: bool
     restore_refusal: str | None = None
     secrets_excluded: bool = False
+    # #6582 — keys of the sections this archive has no rows of.
+    left_out_sections: list[str] = []
 
 
 @router.get(

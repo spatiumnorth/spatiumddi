@@ -817,7 +817,7 @@ PowerDNS does the full DNSSEC dance internally:
 
 After signing, the agent enumerates DS records via `GET /cryptokeys` and POSTs them back to the control plane through the new `POST /api/v1/dns/agents/dnssec-state` endpoint. The control plane caches them in `dns_zone.dnssec_ds_records` (JSONB) so the operator-facing zone-edit page renders them without round-tripping the agent. The cryptokeys are per container, so signing is refused on a group with more than one PowerDNS server (§2.5, #1762).
 
-**Backup integration.** DNSSEC keys live in the agent's LMDB store, **not** in the control-plane backup. Restoring a DNSSEC-signed zone to a fresh agent regenerates keys and produces NEW DS records, which must be re-published to the parent registrar. The restore endpoint surfaces this as a `RestoreOutcomeResponse.warnings[]` advisory. See [issue #127 Phase 4d](https://github.com/spatiumnorth/spatiumddi/issues/127).
+**Backup integration.** DNSSEC keys live in the agent's LMDB store, **not** in the control-plane backup. Restoring a DNSSEC-signed zone to a fresh agent regenerates keys and produces NEW DS records, which must be re-published to the parent registrar. The same holds for BIND9 (its key directory) and Technitium (its data folder). The restore endpoint surfaces this as a `RestoreOutcomeResponse.warnings[]` advisory that names the signed zones of all three engines (#6583). See [issue #127 Phase 4d](https://github.com/spatiumnorth/spatiumddi/issues/127) and [DNS.md, After a restore](../features/DNS.md#after-a-restore-or-on-a-new-dns-server).
 
 ### 4.6 Catalog zones (RFC 9432)
 

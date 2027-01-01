@@ -275,7 +275,7 @@ def stub_pg_dump(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _custom(path, **_kw) -> None:
         path.write_bytes(b"PGDMP-stub")
 
-    async def _plain(path) -> None:
+    async def _plain(path, **_kw) -> None:
         path.write_text("SELECT 1;\n", encoding="utf-8")
 
     monkeypatch.setattr(archive_mod, "_read_alembic_head", _head)

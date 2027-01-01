@@ -38,16 +38,18 @@ Safety rails:
   restore, emptying) and replay run in one transaction of one ``psql``
   script, and a ``pg_restore`` that fails part way never lets psql reach the
   ``COMMIT``. The archive's own SQL could end that transaction; that is
-  detected and said, not prevented. What is *not* atomic is the restore as
-  a whole: the post-replay secret rewrap walks 65 columns/fields
-  committing one at a time, so it can leave a half-migrated credential
-  store. That is reported rather than hidden — see ``RewrapOutcome``'s
-  ``aborted`` flag.
+  detected and said, not prevented, and "nothing was applied" is said only
+  when ``psql``'s output could be read as a whole. What is *not* atomic is
+  the restore as a whole: the post-replay secret rewrap walks 65
+  columns/fields committing one at a time, so it can leave a half-migrated
+  credential store. That is reported rather than hidden — see
+  ``RewrapOutcome``'s ``aborted`` flag.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -62,15 +64,23 @@ import structlog
 
 from app.core.restore_gate import RESTORE_LOCK_HOLDERS_SQL, RESTORE_LOCK_KEY
 from app.services import forward_status
-from app.services.backup import appliance_identity, cluster_nodes, host_intents, ownership
+from app.services.backup import (
+    appliance_identity,
+    cluster_nodes,
+    dns_servers,
+    host_intents,
+    ownership,
+)
 from app.services.backup.archive import (
     BackupArchiveError,
     _pg_env_from_url,
     _pg_subprocess_env,
     build_backup_archive,
     extract_archive_members,
+    left_out_sections,
 )
 from app.services.backup.crypto import BackupCryptoError, decrypt_secrets
+from app.services.backup.custom_script import _stop, custom_script, empty_pointers_sql
 from app.services.backup.legacy_columns import (
     disabled_since,
     disabled_warning,
@@ -91,6 +101,7 @@ from app.services.backup.rewrap import (
     rewrap_secrets,
 )
 from app.services.backup.targets.base import PRE_RESTORE_KEEP_LAST_N, PRE_RESTORE_PREFIX
+from app.services.dns.dnssec_signers import PER_SERVER_SIGNING_DRIVERS
 from app.services.domain_refresh import forget_unanswered_dnssec
 
 logger = structlog.get_logger(__name__)
@@ -152,11 +163,8 @@ class RestoreOutcome:
     migration: MigrationOutcome | None = None
     rewrap: RewrapOutcome | None = None
     # Operator-actionable post-restore advisories that don't block
-    # the restore. Currently used to flag PowerDNS DNSSEC zones —
-    # signing keys live in the agent's LMDB volume (not in this
-    # archive), so a restored DNSSEC-enabled zone re-signs on the
-    # destination agent and produces *new* DS records the operator
-    # must re-publish to the parent registrar.
+    # the restore: the signed zones, whose private keys are not in an
+    # archive, the tables a selective restore reached, and the like.
     warnings: list[str] = field(default_factory=list)
     # Backup targets whose ``in_progress`` claim came back inside the
     # archive and was settled (#2097). Empty when none.
@@ -235,11 +243,12 @@ async def _terminate_other_db_connections(pg_env: dict[str, str]) -> None:
 # every table, view, sequence, standalone type and routine in ``public``
 # except an extension's members — ``CREATE EXTENSION IF NOT EXISTS`` in the
 # dump is then a no-op, and no extension needs re-creating (pg_trgm, #879, is
-# optional and may not be creatable by this role). Backups dump the whole
-# database with no exclusions, so nothing dropped here is lost: the archive
-# recreates everything that should exist. Names are captured as text up
-# front, because a CASCADE drop removes later rows' objects and a regclass of
-# a dropped oid renders as a bare number.
+# optional and may not be creatable by this role). The archive holds every
+# table, so everything dropped here that should exist is made again. The rows
+# are too, but for the sections a backup leaves out (the logs, the metric
+# samples, the ingest receipts, the nmap history), which start empty (#6582).
+# Names are captured as text up front, because a CASCADE drop removes later
+# rows' objects and a regclass of a dropped oid renders as a bare number.
 #
 # Before that block, ``_LOCK_PUBLIC_TABLES_SQL`` takes every table at once. The
 # drops lock as they go, and every lock is held to the end of the transaction,
@@ -378,8 +387,10 @@ _CLEAR_PUBLIC_SCHEMA_SQL = (
     # One NOTICE per cascaded constraint would otherwise bury the error, if any.
     "SET client_min_messages = warning;\n"
     + _LOCK_PUBLIC_TABLES_SQL
-    # #6256 — read the live cluster membership while it is still there.
-    + host_intents.CAPTURE_LIVE_MEMBERSHIP
+    # #6256, #6714 — read what the live install keeps while it is still there.
+    + host_intents.capture()
+    # #7319 — and what the DNS servers serve.
+    + dns_servers.capture()
     + _DROP_PUBLIC_SCHEMA_SQL
 )
 
@@ -393,20 +404,6 @@ def _error_excerpt(stderr: str, limit: int = 1500) -> str:
     if idx != -1:
         stderr = stderr[stderr.rfind("\n", 0, idx) + 1 :]
     return stderr[:limit]
-
-
-async def _stop(proc: asyncio.subprocess.Process) -> None:
-    """Kill ``proc`` if it is running, and reap it.
-
-    Its stdout is drained first: ``Process.wait()`` returns only once every
-    pipe has closed, and a killed producer's stdout still holds output
-    nobody will read, so without the drain the wait never returns.
-    """
-    if proc.returncode is None:
-        proc.kill()
-    if proc.stdout is not None:
-        await proc.stdout.read()
-    await proc.wait()
 
 
 # The command tags of the statements that end a transaction, as ``psql`` prints
@@ -426,6 +423,40 @@ class _ReplayOutput:
     ended_transaction: bool = False
 
 
+# A replay of our own archives prints command tags and a few one-value results,
+# all of them short lines of text.
+_MAX_OUTPUT_LINE_BYTES = 64 * 1024
+
+
+def _is_text(line: bytes) -> bool:
+    if b"\0" in line:
+        return False
+    try:
+        line.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _is_transaction_end(line: bytes) -> bool:
+    """Whether ``line`` ends in the tag of a statement that ends a transaction.
+
+    Output with no line end of its own (a binary ``COPY``) puts bytes in front
+    of the tag that follows it. A space before the word is a table cell's
+    padding, which ``psql`` never puts before a tag.
+    """
+    return any(
+        line == tag or (line.endswith(tag) and not line.endswith(b" " + tag))
+        for tag in _TRANSACTION_END_TAGS
+    )
+
+
+# ``psql`` exits with these when it ran to a stop by itself: 0 at the end of its
+# input, 3 on a failed statement of the script. Killed, or with its connection
+# lost (2), what it printed may lack the tags of statements that did run.
+_PSQL_OWN_EXITS = frozenset({0, 3})
+
+
 async def _watch_replay(
     stream: asyncio.StreamReader, before_commit: bytes, finished: bytes
 ) -> _ReplayOutput:
@@ -434,23 +465,37 @@ async def _watch_replay(
     Line by line, keeping only the unfinished last line between reads, so a
     script that prints a lot costs no memory. ``before_commit`` is echoed just
     ahead of our own ``COMMIT``; a tag that ends a transaction before it can
-    only come from the archive. Both markers are random per replay.
+    only come from the archive. Both markers are random per replay, and are
+    looked for at the end of a line, since output before them may not have
+    ended its own. A line that is too long or is not text could hide a tag, so
+    it counts as the transaction having ended.
     """
     out = _ReplayOutput()
     ours = False
+
+    def read_line(line: bytes) -> None:
+        nonlocal ours
+        line = line.rstrip(b"\r")
+        if len(line) > _MAX_OUTPUT_LINE_BYTES or not _is_text(line):
+            out.ended_transaction = True
+        if line.endswith(before_commit):
+            ours = True
+        elif line.endswith(finished):
+            out.finished = True
+        elif not ours and _is_transaction_end(line):
+            out.ended_transaction = True
+
     tail = b""
     while chunk := await stream.read(_REPLAY_CHUNK_BYTES):
         *lines, tail = (tail + chunk).split(b"\n")
         for line in lines:
-            line = line.rstrip(b"\r")
-            if line == before_commit:
-                ours = True
-            elif line == finished:
-                out.finished = True
-            elif not ours and line in _TRANSACTION_END_TAGS:
-                out.ended_transaction = True
-        # Neither a marker nor a tag is this long; do not hoard a huge line.
-        tail = tail[-4096:]
+            read_line(line)
+        if len(tail) > _MAX_OUTPUT_LINE_BYTES:
+            # Do not hoard it; its end is all a marker or a tag needs.
+            out.ended_transaction = True
+            tail = tail[-4096:]
+    if tail:
+        read_line(tail)
     return out
 
 
@@ -461,6 +506,22 @@ _CLIENT_COMMAND_RE = re.compile(
 
 _CLIENT_COMMANDS_REASON = "the archive holds commands a SpatiumDDI backup never has"
 _ENDED_TRANSACTION_REASON = "the archive's script ended the restore's transaction itself"
+_STATE_UNKNOWN = (
+    "whether anything was applied is not known. Check the data against the "
+    "pre-restore safety dump, or restore that dump"
+)
+# Not a command ``psql`` has: it stops there, with an error, by itself.
+_STOP_LINE = b"\n\\spatium_stop\n"
+
+
+def _ended_transaction_error(stderr: str) -> BackupRestoreError:
+    return BackupRestoreError(
+        f"the restore failed and {_ENDED_TRANSACTION_REASON}, so part of the archive "
+        "may have been applied. Restore the pre-restore safety dump, and do not use "
+        f"this archive again ({_error_excerpt(stderr)})",
+        audit_reason=_ENDED_TRANSACTION_REASON,
+    )
+
 
 # Runs between the archive's script and the restore's closing checks, so the
 # checks see their own session settings and not what the script left behind: a
@@ -481,14 +542,16 @@ async def _replay_clean(
     r"""Clear the schema and replay a SQL script, in ONE transaction (#1363).
 
     ``source`` yields the script's bytes: a plain dump read from disk, or
-    ``pg_restore``'s script output for a custom-format archive (``producer``
-    is that process, so its failure can be told apart). Everything reaches
+    ``pg_restore``'s script output for a custom-format archive. ``producer``
+    is that process, so its failure can be told apart; a source that runs
+    ``pg_restore`` itself (:mod:`.custom_script`) raises instead, which counts
+    as the same failure. Everything reaches
     ``psql`` through stdin as one script, which opens the transaction
     (``BEGIN``), runs ``prelude``, the source and ``postlude``, and commits.
     The ``COMMIT`` is written into the script rather than left to
     ``psql --single-transaction``, which commits at end of input: a source that
     ends inside a comment or a string would swallow the postlude and still be
-    committed. The prelude is
+    committed. It is written only once the source has come whole. The prelude is
     :data:`_CLEAR_PUBLIC_SCHEMA_SQL` for a full restore (read when called, not
     bound at import); a selective restore passes its own, which empties only
     the tables it reloads (#1693), and a ``postlude`` that runs after the
@@ -496,9 +559,9 @@ async def _replay_clean(
 
     The script is streamed, not staged: an install's dump can be larger than
     the api pod's scratch space. A producer that dies half way through must
-    never let psql reach our ``COMMIT``, so psql is then killed with its
-    stdin still open — the server sees the connection drop mid transaction and
-    rolls everything back, the clearing included.
+    never let psql reach our ``COMMIT``: psql is then given a line it refuses
+    instead, and its exit drops the connection mid transaction, which rolls
+    everything back, the clearing included.
 
     Returns psql's stderr, where the postlude reports what it did.
 
@@ -511,7 +574,10 @@ async def _replay_clean(
     The source is the archive's SQL and runs with this role's rights, so it
     can also end the transaction itself. Nothing on the server forbids that;
     it is seen in the command tags psql prints (hence no ``--quiet``), and the
-    error then says that part of the script may be applied.
+    error then says that part of the script may be applied. "Nothing was
+    applied" is said only when no such sign was printed AND ``psql`` stopped
+    by itself, so that all it printed arrived; otherwise the error says that
+    the state is not known.
     """
     if prelude is None:
         prelude = _CLEAR_PUBLIC_SCHEMA_SQL
@@ -556,8 +622,23 @@ async def _replay_clean(
     def psql_gone() -> bool:
         return psql.returncode is not None or stdin.is_closing()
 
+    source_error: Exception | None = None
+
+    async def script():
+        """``source``, and what it raised is kept for the ending below: raised
+        through the replay it would have psql killed, with what it printed
+        unread and so nothing known about what it applied."""
+        nonlocal source_error
+        try:
+            async for chunk in source:
+                yield chunk
+        except Exception as exc:  # noqa: BLE001 — reported with what psql did
+            source_error = exc
+
     async def copy() -> bool:
         """Stream the script into psql; False when psql stopped reading.
+
+        Our ending is left out when ``source`` or ``producer`` failed.
 
         Checked per chunk rather than left to the write: once psql exits,
         asyncio's pipe transport DISCARDS further writes and ``drain()`` does
@@ -567,11 +648,19 @@ async def _replay_clean(
         try:
             stdin.write(b"BEGIN;\n" + prelude.encode("utf-8"))
             await stdin.drain()
-            async for chunk in source:
+            async for chunk in script():
                 if psql_gone():
                     return False
                 stdin.write(chunk)
                 await stdin.drain()
+            # psql runs what it reads as it reads it, so our COMMIT goes to it
+            # only once the script is known to be whole.
+            if source_error is not None:
+                return True
+            if producer is not None:
+                await producer.wait()
+                if producer.returncode != 0:
+                    return True
             # On its own line: the script need not end with a newline.
             stdin.write(
                 b"\n"
@@ -602,21 +691,35 @@ async def _replay_clean(
                 # drains. psql's own error is the one to report.
                 if producer is not None:
                     await _stop(producer)
-            elif producer is not None:
-                await producer.wait()
-                if producer.returncode != 0:
-                    # psql has not seen end of input, so it has not committed;
-                    # the handler below kills it.
+            elif source_error is not None or (producer is not None and producer.returncode != 0):
+                # Our COMMIT is never written. psql is stopped by a line it
+                # refuses rather than killed, so that everything it printed
+                # arrives and can be read.
+                if source_error is not None:
+                    said = str(source_error) or type(source_error).__name__
+                else:
                     err = (
                         (await producer_stderr).decode(errors="replace")[:1500]
                         if producer_stderr is not None
                         else ""
                     )
+                    said = f"pg_restore failed (exit {producer.returncode}): {err}"
+                said, failed = said.strip(), said.partition(":")[0]
+                stdin.write(_STOP_LINE)
+                stdin.close()
+                await psql.wait()
+                output = await watched
+                if output.ended_transaction:
+                    raise _ended_transaction_error(
+                        (await psql_stderr).decode(errors="replace")
+                    ) from source_error
+                if psql.returncode not in _PSQL_OWN_EXITS:
                     raise BackupRestoreError(
-                        f"pg_restore failed (exit {producer.returncode}): {err}; "
-                        "nothing was applied",
-                        audit_reason=f"pg_restore failed (exit {producer.returncode})",
-                    )
+                        f"{said}; {_STATE_UNKNOWN}", audit_reason=f"{failed}; {_STATE_UNKNOWN}"
+                    ) from source_error
+                raise BackupRestoreError(
+                    f"{said}; nothing was applied", audit_reason=failed
+                ) from source_error
             if delivered:
                 # End of input: psql COMMITs, or rolls back on an error in the
                 # final statements.
@@ -626,26 +729,25 @@ async def _replay_clean(
             output = await watched
     except TimeoutError as exc:
         await kill_all()
+        # psql was killed, so a sign of an ended transaction counts but its
+        # absence proves nothing.
+        seen = None if watched.cancelled() or watched.exception() else watched.result()
+        if seen is not None and seen.ended_transaction:
+            raise _ended_transaction_error("the replay exceeded its time limit") from exc
         outcome = (
             "the outcome is unknown — psql may have committed before it was stopped"
             if eof_sent
-            else "nothing was applied"
+            else _STATE_UNKNOWN
         )
         raise BackupRestoreError(
             f"restore replay exceeded {_PG_RESTORE_TIMEOUT_SECONDS}s timeout; {outcome}",
-            audit_reason="the replay exceeded its time limit",
+            audit_reason=f"the replay exceeded its time limit; {_STATE_UNKNOWN}",
         ) from exc
     except BaseException:
         await kill_all()
         raise
     if output.ended_transaction and (psql.returncode != 0 or not output.finished):
-        err = _error_excerpt((await psql_stderr).decode(errors="replace"))
-        raise BackupRestoreError(
-            f"the restore failed and {_ENDED_TRANSACTION_REASON}, so part of the archive "
-            "may have been applied. Restore the pre-restore safety dump, and do not use "
-            f"this archive again ({err})",
-            audit_reason=_ENDED_TRANSACTION_REASON,
-        )
+        raise _ended_transaction_error((await psql_stderr).decode(errors="replace"))
     if psql.returncode != 0:
         stderr_text = (await psql_stderr).decode(errors="replace")
         if _CLIENT_COMMAND_RE.search(stderr_text):
@@ -654,11 +756,13 @@ async def _replay_clean(
                 "and it was not restored",
                 audit_reason=_CLIENT_COMMANDS_REASON,
             )
-        raise BackupRestoreError(
-            f"replay failed (psql exit {psql.returncode}): {_error_excerpt(stderr_text)}; "
-            "nothing was applied",
-            audit_reason=f"the dump did not replay (psql exit {psql.returncode})",
-        )
+        failed = f"replay failed (psql exit {psql.returncode}): {_error_excerpt(stderr_text)}"
+        reason = f"the dump did not replay (psql exit {psql.returncode})"
+        if psql.returncode not in _PSQL_OWN_EXITS:
+            raise BackupRestoreError(
+                f"{failed}; {_STATE_UNKNOWN}", audit_reason=f"{reason}; {_STATE_UNKNOWN}"
+            )
+        raise BackupRestoreError(f"{failed}; nothing was applied", audit_reason=reason)
     if not output.finished:
         # psql left before the end of the script yet reported success (a
         # ``\q`` in it, say): it never reached the COMMIT.
@@ -672,6 +776,16 @@ async def _replay_clean(
         logger.error("backup_restore_script_ended_transaction")
         report += f"\n{host_intents.ENDED_TRANSACTION_MARKER}\n"
     return report
+
+
+def _settle(tables: list[str] | None = None) -> str:
+    """What every replay ends with: the restored rows that describe hosts and DNS
+    servers, brought in line with the ones there are (#6151, #6256, #7319)."""
+    return host_intents.replay_postlude(tables) + dns_servers.replay_postlude(tables)
+
+
+def _replay_warnings(report: str) -> list[str]:
+    return host_intents.restore_warnings(report) + dns_servers.restore_warnings(report)
 
 
 async def _run_psql(script: bytes | Path, db_url: str) -> list[str]:
@@ -688,8 +802,8 @@ async def _run_psql(script: bytes | Path, db_url: str) -> list[str]:
         for chunk in restricted_script(dump):
             yield chunk
 
-    report = await _replay_clean(framed(), db_url, postlude=host_intents.replay_postlude())
-    return host_intents.restore_warnings(report)
+    report = await _replay_clean(framed(), db_url, postlude=_settle())
+    return _replay_warnings(report)
 
 
 async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
@@ -699,39 +813,20 @@ async def _run_pg_restore(dump_path: Path, db_url: str) -> list[str]:
     :func:`_replay_clean` applies it after clearing the schema, in one
     transaction (#1363). ``--clean`` is gone: everything it would drop is
     already gone, and it never dropped what mattered — the tables the archive
-    does not contain. ``--no-owner`` + ``--no-acl`` strip role/grant clauses
-    (matched to pg_dump's flags). The same transaction ends by dropping the
-    archive's one-time host requests and keeping the live install's cluster
-    membership (:mod:`.host_intents`, #6151, #6256).
+    does not contain. Between the rows and the constraints, what points at a
+    row the archive leaves out is emptied (:mod:`.custom_script`, #6582). The
+    same transaction ends by dropping the archive's one-time host requests and
+    keeping the live install's cluster membership (:mod:`.host_intents`,
+    #6151, #6256).
     """
-    producer = await asyncio.create_subprocess_exec(
-        "pg_restore",
-        "--no-owner",
-        "--no-acl",
-        "--file=-",
-        str(dump_path),
-        # Script mode never connects, so it gets no connection credentials.
-        env=_pg_subprocess_env({}),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout = producer.stdout
-    assert stdout is not None
-
-    async def script():
-        while chunk := await stdout.read(_REPLAY_CHUNK_BYTES):
-            yield chunk
-
+    script = custom_script(dump_path)
     try:
-        report = await _replay_clean(
-            script(), db_url, producer=producer, postlude=host_intents.replay_postlude()
-        )
+        report = await _replay_clean(script, db_url, postlude=_settle())
     finally:
-        # _replay_clean reaps the producer on every path it owns; this covers
-        # a failure before it gets that far (terminating connections, starting
-        # psql), which would otherwise leave pg_restore blocked on a full pipe.
-        await _stop(producer)
-    return host_intents.restore_warnings(report)
+        # Stops a pg_restore the replay left unread: psql gave up early, or
+        # never started.
+        await script.aclose()
+    return _replay_warnings(report)
 
 
 # #1693 — the foreign keys of the tables a selective restore reloads are set
@@ -908,8 +1003,9 @@ def _selective_prelude(tables: list[str]) -> str:
         "SET client_min_messages = warning;\n"
         + _LOCK_PUBLIC_TABLES_SQL
         + _REFUSE_A_WIDER_CASCADE_SQL.format(tables=array)
-        # #6256 — as in a full restore, read before the rows go.
-        + (host_intents.CAPTURE_LIVE_MEMBERSHIP if "appliance" in tables else "")
+        # As in a full restore, read before the rows go.
+        + host_intents.capture(tables)
+        + dns_servers.capture(tables)
         + f"TRUNCATE TABLE {quoted} RESTART IDENTITY CASCADE;\n"
         + _SET_ASIDE_FOREIGN_KEYS_SQL.format(tables=array)
         # An archive taken before a contract migration still names the
@@ -921,12 +1017,15 @@ def _selective_prelude(tables: list[str]) -> str:
 
 def _selective_postlude(tables: list[str]) -> str:
     """What a selective replay runs after the archive's rows, before its one
-    transaction commits: put the foreign keys back, which checks every row
-    loaded (:data:`_PUT_BACK_FOREIGN_KEYS_SQL`), then set each sequence the
-    reloaded tables own past their rows
+    transaction commits: empty what points at a row the archive leaves out
+    (:func:`.custom_script.empty_pointers_sql`), put the foreign keys back,
+    which checks every row loaded (:data:`_PUT_BACK_FOREIGN_KEYS_SQL`), then
+    set each sequence the reloaded tables own past their rows
     (:data:`_PUT_SEQUENCES_PAST_THEIR_ROWS_SQL`)."""
-    return _PUT_BACK_FOREIGN_KEYS_SQL + _PUT_SEQUENCES_PAST_THEIR_ROWS_SQL.format(
-        tables=_sql_text_array(tables)
+    return (
+        empty_pointers_sql()
+        + _PUT_BACK_FOREIGN_KEYS_SQL
+        + _PUT_SEQUENCES_PAST_THEIR_ROWS_SQL.format(tables=_sql_text_array(tables))
     )
 
 
@@ -988,13 +1087,13 @@ async def _run_selective_restore(dump_path: Path, db_url: str, tables: list[str]
             db_url,
             producer=producer,
             prelude=_selective_prelude(tables),
-            postlude=_selective_postlude(tables) + host_intents.replay_postlude(tables),
+            postlude=_selective_postlude(tables) + _settle(tables),
         )
     finally:
         # As in _run_pg_restore: reap the producer on a failure before the
         # replay owned it.
         await _stop(producer)
-    return host_intents.restore_warnings(report)
+    return _replay_warnings(report)
 
 
 async def _write_pre_restore_safety_dump(db) -> str | None:
@@ -1047,6 +1146,7 @@ async def _write_pre_restore_safety_dump(db) -> str | None:
             db,
             passphrase="pre-restore-safety",
             passphrase_hint="auto pre-restore safety dump (issue #117 Phase 1a)",
+            whole=True,
         )
         fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
@@ -1104,27 +1204,31 @@ def _prune_pre_restore_safety_dumps(*, keep: Path) -> None:
 
 
 async def _collect_post_restore_warnings(db_url: str) -> list[str]:
-    """Surface operator-actionable advisories after a restore.
+    """Name the DNSSEC-signed zones whose private keys are not in the archive.
 
-    Currently flags PowerDNS DNSSEC zones (issue #127 Phase 4d):
-    DNSSEC signing keys live in the agent's LMDB volume (NOT in
-    this archive), so the destination agent will regenerate keys
-    and produce *new* DS records on its first sync. The operator
-    must re-publish those DS records to the parent registrar or
-    DNSSEC validation will fail externally. The warning includes
-    the count + a sample of zone names so the operator knows how
-    much registrar work is queued up.
+    Every engine that signs keeps its keys on the DNS server's own disk
+    (``PER_SERVER_SIGNING_DRIVERS``: BIND9, PowerDNS, Technitium, #127 Phase 4d,
+    #6583). A new or emptied server signs with new ones, and until their DS
+    records stand at the parent, validating resolvers refuse the zone. Whether a
+    server still has its keys cannot be seen from here, so the words hold for
+    both cases.
     """
     pg_env, _dbname = _pg_env_from_url(db_url)
     full_env = _pg_subprocess_env(pg_env)  # allowlisted env, not the full api env (#1572)
+    drivers = ", ".join(f"'{d}'" for d in sorted(PER_SERVER_SIGNING_DRIVERS))
+    # The count is of all of them, the rows are the first ten. One name in two
+    # views or two groups is two zones, each with a DNSSEC card of its own, so a
+    # name that comes twice says where. As JSON: a group's name may hold anything.
     sql = (
-        "SELECT z.name FROM dns_zone z "
-        "JOIN dns_server_group g ON g.id = z.group_id "
-        "JOIN dns_server s ON s.group_id = g.id "
-        "WHERE z.dnssec_enabled = TRUE "
-        "AND z.deleted_at IS NULL "
-        "AND s.driver = 'powerdns' "
-        "GROUP BY z.name ORDER BY z.name LIMIT 11;"
+        "SELECT json_build_array(count(*) OVER (), z.name, "
+        "CASE WHEN count(*) OVER (PARTITION BY z.name) > 1 "
+        "THEN concat_ws(', ', 'group ' || g.name, 'view ' || v.name) END) "
+        "FROM dns_zone z JOIN dns_server_group g ON g.id = z.group_id "
+        "LEFT JOIN dns_view v ON v.id = z.view_id "
+        "WHERE z.dnssec_enabled AND z.deleted_at IS NULL "
+        "AND EXISTS (SELECT 1 FROM dns_server s "
+        f"WHERE s.group_id = z.group_id AND s.driver IN ({drivers})) "
+        "ORDER BY z.name, g.name, v.name LIMIT 10;"
     )
     proc = await asyncio.create_subprocess_exec(
         "psql",
@@ -1144,20 +1248,23 @@ async def _collect_post_restore_warnings(db_url: str) -> list[str]:
         return []
     if proc.returncode != 0:
         return []
-    zones = [line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
-    if not zones:
+    rows = [json.loads(line) for line in stdout.decode(errors="replace").split("\n") if line]
+    if not rows:
         return []
-    sample = ", ".join(zones[:10])
-    suffix = f" (and {len(zones) - 10} more)" if len(zones) > 10 else ""
+    total = rows[0][0]
+    more = f" (and {total - len(rows)} more)" if total > len(rows) else ""
     return [
-        (
-            f"PowerDNS DNSSEC: {len(zones)} signed zone(s) restored — "
-            f"{sample}{suffix}. Signing keys live in the agent's LMDB "
-            f"volume (not in this archive), so the destination agent "
-            f"will regenerate keys on first sync and produce NEW DS "
-            f"records. Re-publish those DS records to each zone's "
-            f"parent registrar or external DNSSEC validation will fail."
-        )
+        f"DNSSEC: {total} signed zone{'' if total == 1 else 's'} restored: "
+        + ", ".join(f"{name} ({where})" if where else name for _total, name, where in rows)
+        + more
+        + ". The private signing keys are not in a backup: each DNS server keeps its own on "
+        "its own disk. A server that still has them signs as before. A new or emptied server "
+        "makes new keys, and validating resolvers refuse the zone until its new DS records are "
+        "published at the parent. Open each zone's DNSSEC card, and publish the DS records it "
+        "shows where the parent has others. BIND9 shows those of a new key about a day after "
+        "signing; until then, taking the old DS records out at the parent lets the zone "
+        "resolve, unsigned. If the new server has another name than the old one, delete the "
+        "old one from the group first, or the card goes on showing the old DS records."
     ]
 
 
@@ -1453,6 +1560,7 @@ async def _apply_backup_restore_inner(
     # invalid selective attempt paid for a safety dump and a pool cycle
     # and got refused anyway.
     selective = bool(sections)
+    left_out = left_out_sections(manifest)
     if selective and dump_format != "custom":
         raise BackupRestoreError(
             "selective restore needs an archive whose database dump is in "
@@ -1467,6 +1575,17 @@ async def _apply_backup_restore_inner(
             raise BackupRestoreError(
                 f"unknown section keys: {unknown_sections}. Call GET /backup/sections "
                 "for the catalog."
+            )
+        # #6582 — a backup leaves some sections out. Restored on its own, such
+        # a section would be emptied here and filled with nothing.
+        absent = [k for k in left_out if k in (sections or [])]
+        if absent:
+            raise BackupRestoreError(
+                "this archive does not hold "
+                + ", ".join(SECTIONS_BY_KEY[k].label for k in absent)
+                + ": a backup leaves these out unless it is asked for a whole one, so "
+                "restoring them from it would only empty them here. Leave them out of "
+                "the selection, or use an archive that holds them."
             )
 
     # Phase 3: pre-restore safety dump. Soft-fails — if the api
@@ -1505,6 +1624,7 @@ async def _apply_backup_restore_inner(
     restored_sections: list[str] | None = None
     restored_tables: list[str] | None = None
     cascade_widened: list[str] = []
+    emptied: list[str] = []
     # The appliance registry is replaced by a full restore, and by a selective
     # one whose TRUNCATE ... CASCADE reaches it. Capture the live rows first
     # so the running supervisor stays known to the restored database (#4677).
@@ -1553,6 +1673,10 @@ async def _apply_backup_restore_inner(
             # append the widened set; pg_restore resolves its own
             # dependency order, so this only affects readability.
             restored_tables = selected_tables + cascade_widened
+            # #6582 — what the archive has no rows of is emptied, not restored.
+            absent_tables = set(tables_for_sections(left_out))
+            emptied = [t for t in cascade_widened if t in absent_tables]
+            cascade_widened = [t for t in cascade_widened if t not in absent_tables]
             if cascade_widened:
                 logger.info(
                     "backup_restore_cascade_widened",
@@ -1665,6 +1789,10 @@ async def _apply_backup_restore_inner(
     except Exception as exc:  # noqa: BLE001
         logger.error("backup_restore_unmapped_columns_drop_failed", error=str(exc))
 
+    # #7319 — what the replay could not settle for the DNS servers in an older schema,
+    # and which of them a restore does not reach.
+    dns_server_warnings = await dns_servers.after_upgrade(db_url, restored_tables)
+
     # #6255 — an older archive stores "unsigned" for domains nothing had
     # looked up. Non-fatal; a put-back restores an older schema.
     if not put_back and (restored_tables is None or "domain" in restored_tables):
@@ -1763,14 +1891,15 @@ async def _apply_backup_restore_inner(
     if cluster.checked:
         host_warnings = [w for w in host_warnings or [] if not host_intents.is_unchecked(w)]
 
-    # Phase 4d (issue #127): scan the restored DB for PowerDNS
-    # DNSSEC-enabled zones and surface a registrar-republish
-    # advisory. Failure here is non-fatal — the data is in.
-    try:
-        post_warnings = await _collect_post_restore_warnings(db_url)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("backup_restore_warning_scan_failed", error=str(exc))
-        post_warnings = []
+    # Phase 4d (issue #127): scan the restored DB for signed zones and
+    # surface a registrar-republish advisory. Failure here is non-fatal — the
+    # data is in. A selective restore that reached no zone has nothing to say.
+    post_warnings: list[str] = []
+    if restored_tables is None or "dns_zone" in restored_tables:
+        try:
+            post_warnings = await _collect_post_restore_warnings(db_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("backup_restore_warning_scan_failed", error=str(exc))
 
     # #2097 — the archive holds its own run's ``in_progress`` claim. Settle
     # it now, or the target refuses Run now and sits off its schedule until
@@ -1823,6 +1952,7 @@ async def _apply_backup_restore_inner(
     # #6151 — what the replay found pending in the archive and dropped. The
     # ``or []`` is for tests that stand a replay in with a stub.
     post_warnings.extend(host_warnings or [])
+    post_warnings.extend(dns_server_warnings)
     post_warnings.extend(cluster.warnings)
 
     # Say plainly that the restore reached past the ticked sections.
@@ -1837,6 +1967,17 @@ async def _apply_backup_restore_inner(
             + ", ".join(cascade_widened[:12])
             + (f", and {len(cascade_widened) - 12} more" if len(cascade_widened) > 12 else "")
             + "."
+        )
+    if emptied:
+        post_warnings.append(
+            "The selective restore also reached "
+            + ", ".join(emptied)
+            + ". The archive does not hold their rows, so they are empty now"
+            + (
+                ". The pre-restore safety dump has the ones this install had."
+                if pre_restore_path
+                else "."
+            )
         )
 
     # A half-migrated credential store is the one restore outcome an

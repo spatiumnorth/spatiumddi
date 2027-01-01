@@ -877,6 +877,26 @@ so there is no private-key custody.
   RFC 9276 (iterations 0 + salt-length 0 recommended) — the policy editor
   warns when iterations > 0.
 
+#### After a restore or on a new DNS server
+
+The private signing keys are on the DNS server's own disk and nowhere else, not
+in the database and not in a backup, whichever engine signs (#6583). A server
+that comes back with its disk goes on signing with them. A new one, or one
+whose disk was emptied, makes new keys, and validating resolvers refuse the
+zone (SERVFAIL) while the parent holds only the old DS records.
+
+1. The result of a restore names the signed zones (**Administration → Backup**,
+   the *Last restore* card).
+2. If the new server has another name than the old one, delete the old one from
+   the group first. While both are there the group keeps the old one's report,
+   and the DNSSEC card goes on showing the old DS records.
+3. Compare the DS records on each zone's DNSSEC card with the parent's
+   (`dig DS <zone>`), and publish the card's where they differ.
+4. BIND9 shows the DS of a new key about a day after signing (see **DS export**
+   above). Until then, take the old DS records out at the parent: the zone then
+   resolves as an unsigned one. PowerDNS and Technitium report theirs as soon as
+   they have signed.
+
 ### 3.4 GSS-TSIG
 
 **Not supported yet.** GSS-TSIG (Kerberos-signed RFC 2136 updates, which AD-integrated zones set to "Secure only" require) is not implemented, so SpatiumDDI cannot accept or send such updates. The `gss_tsig_*` server options that used to appear here were stored but never rendered, and were removed in #3561. Real support is tracked in [#1128](https://github.com/spatiumnorth/spatiumddi/issues/1128) (Kerberos transport) and [#444](https://github.com/spatiumnorth/spatiumddi/issues/444); it will use `tkey-gssapi-keytab` with a mounted keytab and `krb5-*` / `ms-*` update-policy rules. `tkey-domain` is obsolete (no effect since BIND 9.20, removed in 9.21.15) and must not be configured.

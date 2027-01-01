@@ -304,7 +304,7 @@ async def _classify_transferred(
         e.target_serial = target
         st = states.get(uuid.UUID(e.server_id))
         if st is not None:
-            e.current_serial = int(st.current_serial)
+            e.current_serial = st.reported_serial
         behind_serial = e.current_serial is not None and _serial_behind(
             zone,
             e.current_serial,

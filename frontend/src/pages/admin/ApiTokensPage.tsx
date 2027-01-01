@@ -1031,15 +1031,17 @@ export function ApiTokensPage() {
                             : "bg-muted text-muted-foreground",
                         )}
                       >
-                        {!t.is_active
-                          ? "Revoked"
-                          : isExpired(t.expires_at)
-                            ? "Expired"
-                            : t.owner_is_active === false
-                              ? "Owner disabled"
-                              : t.owner_password_change_required
-                                ? "Blocked: password change required"
-                                : "Active"}
+                        {t.cleared_by_restore
+                          ? "Cleared by a restore"
+                          : !t.is_active
+                            ? "Revoked"
+                            : isExpired(t.expires_at)
+                              ? "Expired"
+                              : t.owner_is_active === false
+                                ? "Owner disabled"
+                                : t.owner_password_change_required
+                                  ? "Blocked: password change required"
+                                  : "Active"}
                       </span>
                     </td>
                     <td className="px-3 py-2">
@@ -1054,7 +1056,15 @@ export function ApiTokensPage() {
                           </button>
                         ) : (
                           isSuperadmin &&
-                          (isExpired(t.expires_at) ? (
+                          (t.cleared_by_restore ? (
+                            <button
+                              disabled
+                              className="rounded p-1 text-muted-foreground opacity-40"
+                              title="Cleared by a restore. Create a new token instead"
+                            >
+                              <Power className="h-3.5 w-3.5" />
+                            </button>
+                          ) : isExpired(t.expires_at) ? (
                             <button
                               disabled
                               className="rounded p-1 text-muted-foreground opacity-40"

@@ -426,7 +426,8 @@ What it does to the account, in one step:
 - ends the account's open sessions. Its API tokens are kept, and work again once
   you have changed the new password at the sign-in; until then they answer 403.
   They are revoked if you add `--revoke-api-tokens`, or if the account was
-  disabled;
+  disabled. A token that the restore of an "Exclude secrets" backup cleared
+  does not work again: create a new one;
 - writes a `user.recovered` row to the audit log.
 
 Other cases:

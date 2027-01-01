@@ -216,10 +216,10 @@ def stub_dumps(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _head(_db: object) -> str:
         return "head"
 
-    async def _custom(path: Path) -> None:
+    async def _custom(path: Path, **_kw: object) -> None:
         path.write_bytes(b"PGDMP-stub")
 
-    async def _plain(path: Path) -> None:
+    async def _plain(path: Path, **_kw: object) -> None:
         path.write_text("-- plain\n", encoding="utf-8")
 
     monkeypatch.setattr(archive_mod, "_read_alembic_head", _head)

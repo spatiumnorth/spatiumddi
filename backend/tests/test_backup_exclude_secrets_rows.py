@@ -157,9 +157,9 @@ async def test_an_archive_with_such_values_restores_without_the_hashes(
     scrubbing_threads: list[threading.Thread] = []
     real = archive_mod._scrub_dump_file  # noqa: SLF001
 
-    def _spy(source: Path, target: Path) -> None:
+    def _spy(*args: object) -> None:
         scrubbing_threads.append(threading.current_thread())
-        real(source, target)
+        real(*args)
 
     monkeypatch.setattr(archive_mod, "_scrub_dump_file", _spy)
     data = await _archive(db_session, monkeypatch, masked=True)

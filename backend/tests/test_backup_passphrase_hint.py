@@ -96,7 +96,7 @@ def no_pg_dump(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _head(_db) -> str:
         return "head"
 
-    async def _dump(path: Path) -> None:
+    async def _dump(path: Path, **_kw: object) -> None:
         path.write_bytes(b"PGDMP-stub")
 
     monkeypatch.setattr(archive_mod, "_read_alembic_head", _head)
