@@ -1212,6 +1212,13 @@ its **own savepoint** together with its IPAM mirror, so one failure
 fails exactly one entry — the same ledger idiom the importers use — and
 the rollup lands on `cutover_item.lease_handover`.
 
+**A Windows DHCP server or a FortiGate in the target group** has no agent, so
+the commit also writes the managed scope to it, with its exclusions and every
+reservation (#7574). The scope stays switched on or off as that server has it,
+and a server that did not have it gets it switched off. A reservation the
+server refuses is reported `failed` and is not stored here; when the server
+cannot be written at all, none is stored.
+
 ### Phase 3c — the switch, and rollback
 
 `POST …/items/{id}/cutover` re-evaluates blockers first and returns
@@ -1224,12 +1231,22 @@ Windows scope is deactivated **first**
 the managed scope activated. Between the two steps the subnet has *no*
 DHCP server, which costs renewing clients nothing — they hold their
 lease until half its lifetime elapses — and lasts about one WinRM
-round-trip. The reverse order would leave **both** servers answering
+round-trip (a Windows or FortiGate target takes one write more). The reverse order would leave **both** servers answering
 the same subnet, which hands two clients the same address within
 seconds. If activating the managed scope then fails, the Windows scope
 is put back (best-effort, logged); if that compensation also fails, the
 log says in so many words that the subnet may currently have no active
 DHCP server.
+
+**A Windows DHCP server or a FortiGate in the target group is written at both
+presses** (#7574). Cut over reads it before Windows is deactivated, and refuses
+with nothing changed when it cannot be read. It then writes the whole scope. If
+that fails, the new server is switched off and read back, and only then is the
+Windows scope activated again; if it cannot be confirmed off, the Windows scope
+stays off and the answer says which server stands how. Roll back switches the
+new server off first and activates the Windows scope only once it reads off.
+While it cannot be read, Roll back is refused: switch the scope off there, or
+take a server that is gone for good out of the group.
 
 The item's stage, its time and the timeline entry are stored with the
 switch. When Windows does not change its scope (access denied, service
@@ -1246,7 +1263,7 @@ was serving, it is activated all the same, and the answer says to make
 sure that the Windows scope is not active too: a change whose answer was
 lost may have applied, and then both are answering. If the SpatiumDDI
 scope was already off (after an interrupted way back) and Windows cannot
-be read, it stays off and the answer says that the subnet may have no
+be read, or the group has a Windows or FortiGate server of its own, it stays off and the answer says that the subnet may have no
 active DHCP server.
 
 SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the

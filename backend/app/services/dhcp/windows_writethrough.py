@@ -139,6 +139,9 @@ _norm_ip = norm_ip
 class WindowsPushError(HTTPException):
     """502 — a Windows DHCP write-through failed; caller rolled back."""
 
+    #: True when it failed before the first cmdlet that changes a server.
+    nothing_written = False
+
     def __init__(self, detail: str) -> None:
         super().__init__(status_code=502, detail=f"Windows DHCP push failed: {detail}")
 
@@ -271,6 +274,28 @@ class WindowsPlacement:
 
     server_id: uuid.UUID | None = None
     failover_relationship: str | None = None
+
+
+@dataclass(frozen=True)
+class ScopeRewrite:
+    """Write the whole scope also to a server that already has it (#7574, #7576).
+
+    For the paths that changed a scope without writing it: the guided cutover,
+    the lease handover and the DHCP import. Without this, a server that has the
+    scope gets its settings and exclusions, and no reservation.
+    """
+
+    #: Collect the reservations a server refused (address -> what it said)
+    #: instead of failing the write.
+    refused: dict[str, str] | None = None
+    #: MACs whose reservation SpatiumDDI no longer has: removed on the server.
+    stale_macs: Sequence[str] = ()
+    #: Leave each server's scope switched on or off as it is; a server that
+    #: does not have the scope yet gets it switched off.
+    keep_state: bool = False
+    #: Write the FortiGate-type members only: a Windows member already has
+    #: what is being written (it is where an import read it).
+    skip_windows: bool = False
 
 
 @dataclass
@@ -514,9 +539,11 @@ async def _all_or_nothing(
             before[server.id] = await read(server)
         except Exception as exc:  # noqa: BLE001 — surface the error
             logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
-            raise WindowsPushError(
+            error = WindowsPushError(
                 f"{server.name}: {exc}. Nothing was written to any Windows DHCP server."
-            ) from exc
+            )
+            error.nothing_written = True
+            raise error from exc
 
     written: list[DHCPServer] = []
     for server in servers:
@@ -713,12 +740,20 @@ async def _scope_reservations(
     ]
 
 
-async def _send_reservations(server: DHCPServer, items: list[ReservationItem]) -> None:
+async def _send_reservations(
+    server: DHCPServer,
+    items: list[ReservationItem],
+    refused: dict[str, str] | None = None,
+) -> None:
     results = await get_driver(server.driver).apply_reservations(  # type: ignore[attr-defined]
         server, items=items
     )
     # The driver answers one result per item, in order.
     failed = [(it, r.error) for it, r in zip(items, results, strict=True) if not r.ok]
+    if failed and refused is not None:
+        for it, error in failed:
+            refused[it.ip_address] = f"{server.name}: {error}"
+        return
     if failed:
         named = "; ".join(f"{it.ip_address}: {error}" for it, error in failed[:3])
         more = f" (and {len(failed) - 3} more)" if len(failed) > 3 else ""
@@ -733,6 +768,7 @@ async def push_scope_upsert(
     *,
     adopt_existing: bool = False,
     placement: WindowsPlacement | None = None,
+    rewrite: ScopeRewrite | None = None,
     exclude_pool_ids: set[uuid.UUID] | None = None,
     drop_exclusions: Sequence[tuple[str, str]] = (),
     with_children: bool = True,
@@ -759,15 +795,21 @@ async def push_scope_upsert(
     there. ``with_children=False`` is for the Trash restore, which sends them
     one by one and keeps what it can. ``exclude_pool_ids`` are pools being
     deleted; ``drop_exclusions`` are ranges that stopped being excluded.
+    ``rewrite`` (:class:`ScopeRewrite`) sends the exclusions and reservations
+    to a member that has the scope too.
     """
     # Cloud/REST members first — independent of, and not gated by, the Windows
     # early-return below (a cloud-only group has no Windows members).
     await push_cloud_scope_upsert(
-        db, scope, adopt_existing=adopt_existing, exclude_pool_ids=exclude_pool_ids
+        db,
+        scope,
+        adopt_existing=adopt_existing,
+        exclude_pool_ids=exclude_pool_ids,
+        keep_state=rewrite is not None and rewrite.keep_state,
     )
 
     win_servers = await _windows_servers_for_group(db, scope.group_id)
-    if not win_servers:
+    if not win_servers or (rewrite is not None and rewrite.skip_windows):
         return
 
     if "opt-51" in (scope.options or {}):
@@ -798,14 +840,20 @@ async def push_scope_upsert(
     absent: set[Any] = set()
     blanketed: set[Any] = set()
     seen: set[Any] = set()
+    switched_on: set[Any] = set()
 
     async def _write(server: DHCPServer) -> None:
         creating = create[server.id] and server.id in absent
-        items = await _scope_reservations(db, scope, scope_id) if creating and with_children else []
+        # Gets all of the scope: it is new there, or the caller asks for it.
+        whole = creating or (rewrite is not None and server.id not in absent)
+        items = await _scope_reservations(db, scope, scope_id) if whole and with_children else []
+        active = bool(scope.is_active)
+        if rewrite is not None and rewrite.keep_state:
+            active = server.id in switched_on
         exclusions: dict[str, Any]
         if serves_none:
             exclusions = {"exact": True, "want": [block]}
-        elif creating:
+        elif whole:
             exclusions = {"exact": True, "want": keep if with_children else []}
         else:
             exclusions = {
@@ -816,7 +864,7 @@ async def push_scope_upsert(
             }
         # Switched on after the reservations, so no device with one is given
         # another address in between.
-        held = bool(scope.is_active and items)
+        held = bool(active and items)
         applied = await get_driver(server.driver).apply_scope(  # type: ignore[attr-defined]
             server,
             scope_id=scope_id,
@@ -826,7 +874,7 @@ async def push_scope_upsert(
             name=scope.name or "",
             description=scope.description or "",
             lease_seconds=lease_seconds,
-            is_active=bool(scope.is_active) and not held,
+            is_active=active and not held,
             options=canonical_domain_options(scope.options),
             create_if_missing=create[server.id],
             exclusions=exclusions,
@@ -840,7 +888,7 @@ async def push_scope_upsert(
                 f"try again.",
                 status_code=409,
             )
-        if with_children and (creating or server.id in blanketed):
+        if with_children and (whole or server.id in blanketed):
             for first, last in outside:
                 try:
                     await get_driver(server.driver).apply_exclusion(  # type: ignore[attr-defined]
@@ -854,8 +902,11 @@ async def push_scope_upsert(
                         range=f"{first}-{last}",
                         error=str(exc),
                     )
+        if rewrite is not None and rewrite.stale_macs and server.id not in absent:
+            # First: one may sit on an address that is now another device's.
+            await _remove_stale(server, scope_id, rewrite.stale_macs)
         if items:
-            await _send_reservations(server, items)
+            await _send_reservations(server, items, rewrite.refused if rewrite else None)
         if held:
             await get_driver(server.driver).set_scope_state(  # type: ignore[attr-defined]
                 server, scope_id, active=True
@@ -873,6 +924,8 @@ async def push_scope_upsert(
                 absent.add(server.id)
             if block in state.get("exclusions", []):
                 blanketed.add(server.id)
+            if str(state.get("state", "")).lower() == "active":
+                switched_on.add(server.id)
         return state
 
     async def _restore(server: DHCPServer, state: Any) -> None:
@@ -890,6 +943,15 @@ async def push_scope_upsert(
     )
     if plan.add_to_relationship is not None:
         await _join_relationship(scope, net, *plan.add_to_relationship)
+
+
+async def _remove_stale(server: DHCPServer, scope_id: str, macs: Sequence[str]) -> None:
+    results = await get_driver(server.driver).remove_reservations(  # type: ignore[attr-defined]
+        server, items=[RemoveReservationItem(scope_id=scope_id, mac_address=m) for m in macs]
+    )
+    errors = [r.error for r in results if not r.ok and r.error]
+    if errors:
+        raise RuntimeError(f"an old reservation could not be removed: {errors[0]}")
 
 
 async def _join_relationship(
@@ -1544,6 +1606,7 @@ async def push_statics_bulk_delete(
 
 __all__ = [
     "ScopePlan",
+    "ScopeRewrite",
     "WindowsPlacement",
     "WindowsPushError",
     "WindowsServingRefused",
