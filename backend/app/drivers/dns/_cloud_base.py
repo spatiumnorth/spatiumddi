@@ -44,7 +44,7 @@ from typing import Any
 import structlog
 
 from app.core.crypto import decrypt_dict
-from app.drivers.dns._caa import caa_key, caa_presentation
+from app.drivers.dns._caa import caa_key, caa_presentation, caa_text, parse_caa
 from app.drivers.dns._txt import quote_strings, quote_txt, txt_strings
 from app.drivers.dns.base import (
     ConfigBundle,
@@ -136,67 +136,25 @@ def render_txt_rdata(strings: list[bytes], base: int = 10) -> str:
     return " ".join('"' + "".join(map(_octet, s)) + '"' for s in strings)
 
 
-def provider_value_candidates(record: RecordData) -> set[str]:
-    """Spellings a cloud provider may store for one DB record's value.
-
-    Most providers store the value verbatim, but MX / SRV bake the
-    numeric fields into the rdata string (``"10 mail.example.com."``,
-    ``"0 5 5060 sip.example.com."``) while a SpatiumDDI DB row keeps
-    them in separate columns — so a managed-record match has to try
-    both shapes. Trailing-dot variants are included because providers
-    normalise host targets to FQDNs while DB rows may not.
-    """
-    value = record.value
-    rtype = record.record_type.upper()
-    if rtype == "TXT":
-        # The character-strings, in one form; a live value is put in the same
-        # one before it is matched (``_live_value``).
-        return {quote_txt(value)}
-    candidates = {value, value.rstrip(".")}
-    if record.priority is not None and rtype == "MX":
-        baked = f"{record.priority} {value}"
-        candidates.update({baked, baked.rstrip(".")})
-    elif (
-        record.priority is not None
-        and record.weight is not None
-        and record.port is not None
-        and rtype == "SRV"
-    ):
-        baked = f"{record.priority} {record.weight} {record.port} {value}"
-        candidates.update({baked, baked.rstrip(".")})
-    if rtype in ("MX", "SRV", "CAA"):
-        # Exactly what the write path sends, defaults included (#1526):
-        # an MX with no stored priority went out as "10 <target>", and a
-        # bare CAA value goes out quoted (#2943).
-        composed = compose_structured_rdata(record)
-        candidates.update({composed, composed.rstrip(".")})
-    return candidates
-
-
 def managed_value_index(
     records: list[RecordData],
     apex: str,
     absolutize: Callable[[str, str], str],
     legacy: Callable[[str], list[list[bytes]]] | None = None,
-) -> dict[tuple[str, str], set[str]]:
-    """Index managed (DB) records by (absolute name, type) → value spellings.
+) -> dict[tuple[str, str], set[tuple[Any, ...]]]:
+    """Index managed (DB) records by (absolute name, type) → value keys.
 
     Used by zone-delete emptying: a provider rrset value may only be
-    deleted when it appears in this index — anything else belongs to
+    deleted when its key appears in this index — anything else belongs to
     whoever else writes to the zone and must be left untouched.
     """
-    index: dict[tuple[str, str], set[str]] = {}
+    index: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
     for rec in records:
         key = (normalize_fqdn(absolutize(rec.name, apex)), rec.record_type.upper())
-        index.setdefault(key, set()).update(provider_value_candidates(rec))
+        index.setdefault(key, set()).update(record_keys(rec, apex))
         if legacy is not None and key[1] == "TXT":
-            index[key].update(quote_strings(s) for s in legacy(rec.value))
+            index[key].update(rdata_key("TXT", quote_strings(s), apex) for s in legacy(rec.value))
     return index
-
-
-def value_is_managed(live_value: str, candidates: set[str]) -> bool:
-    """True when a provider-side rrset value matches a managed spelling."""
-    return live_value in candidates or live_value.rstrip(".") in candidates
 
 
 _NAME_VALUED_TYPES = frozenset({"ALIAS", "CNAME", "DNAME", "MX", "NS", "PTR", "SRV"})
@@ -374,6 +332,103 @@ def split_structured_rdata(
     return raw, None, None, None
 
 
+# Types whose value is a host name: the same with or without the root dot, in
+# any case.
+_HOST_TYPES = frozenset({"CNAME", "NS", "MX", "PTR", "DNAME"})
+# Types whose priority is part of the record's identity (two MX with the same
+# exchange and different preferences are two records).
+_PRIORITY_TYPES = frozenset({"MX", "SRV", "URI"})
+
+
+def host_key(value: str, zone_fqdn: str) -> str:
+    text = (value or "").strip().lower()
+    if text == "@":
+        text = normalize_fqdn(zone_fqdn)
+    return text.rstrip(".")
+
+
+def _caa_value_key(value: str) -> str:
+    parsed = parse_caa(value)
+    if parsed is None:
+        return caa_key(value)
+    flags, tag, raw = parsed
+    tag = tag.lower()
+    if tag in ("issue", "issuewild"):
+        # The value starts with the CA's domain name, which DigitalOcean wants
+        # with a root dot and gives back without one.
+        domain, sep, rest = raw.partition(b";")
+        raw = domain.strip().lower().rstrip(b".") + sep + rest
+    return caa_text(flags, tag, raw)
+
+
+def value_key(record: RecordData, zone_fqdn: str) -> tuple[Any, ...]:
+    """The form in which two spellings of one value compare equal, for every
+    hosted driver's create, update and delete (#7328). The priority is
+    compared separately (:func:`value_priority`)."""
+    rtype = record.record_type.upper()
+    value = record.value or ""
+    if rtype == "TXT":
+        # The character-strings, so quoted and unquoted text are one value.
+        return tuple(txt_strings(value))
+    if rtype == "CAA":
+        return (_caa_value_key(value),)
+    if rtype in ("A", "AAAA"):
+        try:
+            return (ipaddress.ip_address(value.strip()).compressed,)
+        except ValueError:
+            # An alias target under an address type (Route 53).
+            return (host_key(value, zone_fqdn),)
+    if rtype == "SRV":
+        return (record.weight or 0, record.port or 0, host_key(value, zone_fqdn))
+    if rtype in _HOST_TYPES:
+        return (host_key(value, zone_fqdn),)
+    return (value.strip(),)
+
+
+def value_priority(record: RecordData) -> int | None:
+    rtype = record.record_type.upper()
+    if rtype == "SRV":
+        return record.priority or 0
+    return record.priority if rtype in _PRIORITY_TYPES else None
+
+
+def rdata_key(rtype: str, rdata: str, zone_fqdn: str, txt_base: int = 10) -> tuple[Any, ...]:
+    """:func:`value_key` and priority of one rdata string, for the providers
+    that keep the whole rdata in one (Route 53, Google, Hetzner). TXT escapes
+    are read in ``txt_base``."""
+    rtype = rtype.upper()
+    priority = weight = port = None
+    if rtype == "TXT":
+        value = quote_strings(parse_txt_rdata(rdata, txt_base))
+    else:
+        value, priority, weight, port = split_structured_rdata(rtype, rdata)
+    record = RecordData(
+        name="@",
+        record_type=rtype,
+        value=value,
+        ttl=None,
+        priority=priority,
+        weight=weight,
+        port=port,
+    )
+    return (value_key(record, zone_fqdn), value_priority(record))
+
+
+def record_key(record: RecordData, zone_fqdn: str) -> tuple[Any, ...]:
+    """:func:`rdata_key` of one of our records, defaults filled in as the
+    write sends them."""
+    return rdata_key(record.record_type, compose_structured_rdata(record), zone_fqdn)
+
+
+def record_keys(record: RecordData, zone_fqdn: str) -> set[tuple[Any, ...]]:
+    """Every key a provider may hold one DB record's value under."""
+    keys = {record_key(record, zone_fqdn)}
+    if record.priority is None and record.record_type.upper() in ("MX", "SRV"):
+        # A row whose numbers are still inside its value.
+        keys.add(rdata_key(record.record_type, record.value, zone_fqdn))
+    return keys
+
+
 class CloudDNSDriverBase(DNSDriver):
     """Agentless base for cloud-hosted authoritative DNS providers."""
 
@@ -441,11 +496,37 @@ class CloudDNSDriverBase(DNSDriver):
         stored TXT ``value``. Empty when it could not write one wrong."""
         return []
 
-    def _live_value(self, rtype: str, rdata: str) -> str:
-        """A live rdata in the form ``provider_value_candidates`` uses."""
-        if rtype != "TXT":
-            return rdata
-        return quote_strings(parse_txt_rdata(rdata, self.txt_escape_base))
+    def _live_key(self, rtype: str, rdata: str, zone_fqdn: str) -> tuple[Any, ...]:
+        """A live rdata in the form :func:`record_key` gives ours (#7328)."""
+        return rdata_key(rtype, rdata, zone_fqdn, self.txt_escape_base)
+
+    def _legacy_live_keys(
+        self, record: RecordData, members: Iterable[RecordData], zone_fqdn: str
+    ) -> set[tuple[Any, ...]]:
+        """:meth:`_legacy_keys` as keys (``quote_strings`` escapes in decimal)."""
+        return {
+            rdata_key(record.record_type, v, zone_fqdn) for v in self._legacy_keys(record, members)
+        }
+
+    def _doomed(
+        self, record: RecordData, members: list[RecordData], zone_fqdn: str
+    ) -> Callable[[str], bool]:
+        """Which live rdata a delete of ``record`` takes out: its value in any
+        spelling, or as an older release wrote it, unless a record that stays
+        (``members``) is that value too."""
+        rtype = record.record_type.upper()
+        keys = {record_key(record, zone_fqdn)}
+        keys |= self._legacy_live_keys(record, members, zone_fqdn)
+        spared = {record_key(m, zone_fqdn) for m in members}
+        return lambda rdata: (k := self._live_key(rtype, rdata, zone_fqdn)) in keys - spared
+
+    def _distinct_rdata(self, rtype: str, values: list[str], zone_fqdn: str) -> list[str]:
+        """``values`` with one spelling of each: a provider refuses a set that
+        holds a value twice."""
+        out: dict[tuple[Any, ...], str] = {}
+        for value in values:
+            out.setdefault(self._live_key(rtype, value, zone_fqdn), value)
+        return list(out.values())
 
     def _legacy_keys(self, record: RecordData, members: Iterable[RecordData]) -> set[str]:
         """Live values that are ``record`` as an older release wrote it, and
@@ -785,8 +866,12 @@ __all__ = [
     "managed_value_index",
     "normalize_fqdn",
     "parse_txt_rdata",
-    "provider_value_candidates",
+    "rdata_key",
+    "record_key",
+    "record_keys",
     "render_txt_rdata",
     "split_structured_rdata",
-    "value_is_managed",
+    "value_key",
+    "value_priority",
+    "host_key",
 ]

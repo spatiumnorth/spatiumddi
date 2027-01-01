@@ -55,12 +55,13 @@ from urllib.parse import quote
 
 import httpx
 
-from app.drivers.dns._caa import caa_key, caa_presentation
+from app.drivers.dns._caa import caa_presentation
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
     normalize_fqdn,
+    rdata_key,
 )
 from app.drivers.dns.base import RecordChange, RecordData
 
@@ -495,7 +496,8 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             # to exactly that in one write. Replaying the op is harmless.
             if change.rrset is not None:
                 desired = [self._wire_value(r) for r in change.rrset.as_records(rec)]
-                desired = list(dict.fromkeys(desired))  # API refuses duplicates
+                # The API refuses a value twice, in any spelling.
+                desired = self._distinct_rdata(rtype, desired, zone_fqdn)
                 ttl = change.rrset.ttl if change.rrset.ttl is not None else rec.ttl
                 current = await self._get_rrset(client, zone_fqdn, name, rtype)
                 if not desired:
@@ -523,16 +525,15 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             value = self._wire_value(rec)
             current = await self._get_rrset(client, zone_fqdn, name, rtype)
             values = [r.get("value") for r in (current or {}).get("records") or []]
-            # A held CAA value may be spelled differently from ours (a release
-            # before #2959 sent the stored value as typed, e.g. unquoted). It
-            # is the same record, and Hetzner identifies a record by its exact
-            # value, so match by CAA key and remove the HELD spelling.
-            held = value
-            if rtype == "CAA":
-                held = next(
-                    (v for v in values if isinstance(v, str) and caa_key(v) == caa_key(value)),
-                    value,
-                )
+            # A held value may be spelled differently from ours (#7328, and a
+            # CAA value a release before #2959 sent as typed). It is the same
+            # record, and Hetzner identifies a record by its exact value, so
+            # match by key and remove the HELD spelling.
+            key = rdata_key(rtype, value, zone_fqdn)
+            held = next(
+                (v for v in values if isinstance(v, str) and rdata_key(rtype, v, zone_fqdn) == key),
+                value,
+            )
 
             if change.op == "delete":
                 if current is None or held not in values:
