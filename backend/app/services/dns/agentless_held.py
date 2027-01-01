@@ -173,8 +173,8 @@ async def _waiting_ops(s: AsyncSession, zone: DNSZone) -> list[DNSRecordOp]:
     return list(rows)
 
 
-def _copies(op: DNSRecordOp, zone: DNSZone) -> dict[str, dict[str, Any]]:
-    kept = (op.record or {}).get("copies") or {}
+def _copies(record: dict[str, Any] | None, zone: DNSZone) -> dict[str, dict[str, Any]]:
+    kept = (record or {}).get("copies") or {}
     return dict(kept.get("at") or {}) if kept.get("zone") == str(zone.id) else {}
 
 
@@ -190,7 +190,7 @@ async def remember_copies(s: AsyncSession, zone: DNSZone, servers: Sequence[DNSS
     group = select(DNSServer.id, DNSServer.driver).where(DNSServer.group_id == zone.group_id)
     drivers = dict((await s.execute(group)).tuples().all())
     for op in await _waiting_ops(s, zone):
-        at = _copies(op, zone)
+        at = _copies(op.record, zone)
         for server in servers:
             if server.id != op.server_id and server.driver == drivers.get(op.server_id):
                 at.setdefault(str(server.id), {"identity": _identity(server), "ids": None})
@@ -207,7 +207,7 @@ async def note_copy_ids(bind: Any, zone: DNSZone, have_it: Sequence[DNSServer]) 
         missing = {
             uuid.UUID(sid)
             for op in await _waiting_ops(s, zone)
-            for sid, copy in _copies(op, zone).items()
+            for sid, copy in _copies(op.record, zone).items()
             if not copy.get("ids")
         }
         servers = (
@@ -236,7 +236,7 @@ async def note_copy_ids(bind: Any, zone: DNSZone, have_it: Sequence[DNSServer]) 
         return
     async with AsyncSession(bind) as s:
         for op in await _waiting_ops(s, zone):
-            at = _copies(op, zone)
+            at = _copies(op.record, zone)
             if not at.keys() & found.keys():
                 continue
             at = {sid: {**c, "ids": found.get(sid, c.get("ids"))} for sid, c in at.items()}
@@ -250,7 +250,7 @@ async def remembered_copies(
     """Per waiting server, the copies of ``zone`` written into its ops."""
     out: dict[uuid.UUID, dict[str, dict[str, Any]]] = {}
     for op in await _waiting_ops(s, zone):
-        out.setdefault(op.server_id, {}).update(_copies(op, zone))
+        out.setdefault(op.server_id, {}).update(_copies(op.record, zone))
     return out
 
 
@@ -296,6 +296,32 @@ async def never_created_on(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
     zone of this name there is not SpatiumDDI's, so a delete leaves it."""
     created = set(zone.agentless_created_server_ids or [])
     return {sid for sid in await creates_owed(db, zone.id) if str(sid) not in created}
+
+
+async def uses_no_copy_at(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
+    """Servers at which ``zone`` uses no provider copy (#7237): they still owe it
+    its create, and no server is known to have had it."""
+    if zone.agentless_create_due_at is None or zone.agentless_created_server_ids:
+        return set()
+    rows = await db.execute(
+        select(DNSRecordOp.server_id, DNSRecordOp.record, DNSRecordOp.state).where(
+            DNSRecordOp.op == ZONE_CREATE, DNSRecordOp.zone_id == zone.id
+        )
+    )
+    owed: set[uuid.UUID] = set()
+    for server_id, record, state in rows.all():
+        if state == "applied" or record.get("moved_copy") or _copies(record, zone):
+            return set()
+        if state in _UNSENT:
+            owed.add(server_id)
+    return owed
+
+
+async def held_as_ours_by(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
+    """Servers known to have the copy of ``zone`` that SpatiumDDI made or moved."""
+    moved, in_place = await known_copies(db, zone.id)
+    created = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    return created | moved | in_place
 
 
 async def forget_zone_creates(
