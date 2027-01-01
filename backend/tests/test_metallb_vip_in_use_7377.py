@@ -53,7 +53,8 @@ async def _headers(db: AsyncSession) -> dict[str, str]:
         _node(
             "node1",
             ["192.0.2.11/24", "2001:db8::11/64"],
-            ["192.0.2.1", "2001:db8::1"],
+            # A node reaches the others' pod networks through them.
+            ["192.0.2.1", "2001:db8::1", "192.0.2.12"],
             cluster_role="primary",
         )
     )

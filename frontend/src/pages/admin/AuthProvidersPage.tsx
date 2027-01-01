@@ -317,6 +317,15 @@ function emptyForm(): ProviderForm {
 
 // Why the server asks for a step-up. A password-type provider may be asked
 // about for another provider's superadmins: it is handed what they type.
+/** An edit without its step-up, to tell a repeated save from a changed one. */
+function riskKey(body: AuthProviderUpdate & StepUp): string {
+  return JSON.stringify({
+    ...body,
+    stepup_password: undefined,
+    stepup_totp_code: undefined,
+  });
+}
+
 function stepUpReason(type: AuthProviderType): string {
   return type === "oidc" || type === "saml"
     ? "This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
@@ -2464,6 +2473,10 @@ export function AuthProvidersPage() {
     id: string;
     body: AuthProviderUpdate;
   } | null>(null);
+  // The edit the operator chose to save anyway. Saving the same edit again
+  // (with the step-up the server asked for next) does not ask twice; a
+  // changed one does.
+  const [acceptedRisk, setAcceptedRisk] = useState<string | null>(null);
   const updateMut = useMutation({
     mutationFn: ({
       id,
@@ -2569,6 +2582,7 @@ export function AuthProvidersPage() {
     }
     setEditing(p);
     setNeedsStepUp(false);
+    setAcceptedRisk(null);
     setInitialForm(initialFormFromProvider(p));
     setModalMode("edit");
   }
@@ -2625,7 +2639,16 @@ export function AuthProvidersPage() {
         setEditing(null);
         return;
       }
-      updateMut.mutate({ id: editing.id, body: { ...body, ...stepUp } });
+      updateMut.mutate({
+        id: editing.id,
+        body: {
+          ...body,
+          ...stepUp,
+          ...(acceptedRisk === riskKey(body) && {
+            acknowledge_sign_in_risk: true,
+          }),
+        },
+      });
     }
   }
 
@@ -2778,6 +2801,7 @@ export function AuthProvidersPage() {
         tone="destructive"
         onConfirm={() => {
           if (!riskyUpdate) return;
+          setAcceptedRisk(riskKey(riskyUpdate.body));
           updateMut.mutate({
             id: riskyUpdate.id,
             body: { ...riskyUpdate.body, acknowledge_sign_in_risk: true },

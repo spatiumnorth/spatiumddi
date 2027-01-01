@@ -117,6 +117,59 @@ describe("an edit that could leave no superadmin able to sign in (#7375)", () =>
     });
   });
 
+  it("asks once when the step-up is needed too, and again for another edit", async () => {
+    const stepUp = {
+      response: {
+        status: 403,
+        headers: { "x-stepup-required": "true" },
+        data: { detail: "Confirm it's you" },
+      },
+    };
+    update
+      .mockRejectedValueOnce(risk)
+      .mockRejectedValueOnce(stepUp)
+      .mockRejectedValueOnce(stepUp)
+      .mockResolvedValue({});
+    await openProvider();
+    const name = screen.getByDisplayValue("corp-radius");
+    fireEvent.change(name, { target: { value: "corp-radius-2" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" }).at(-1)!);
+    await screen.findByText("Nobody may be able to sign in.");
+    fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
+
+    const password = await waitFor(() => {
+      const found = document.querySelector<HTMLInputElement>(
+        'input[autocomplete="current-password"]',
+      );
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    fireEvent.change(password, { target: { value: "pw" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" }).at(-1)!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    expect(update.mock.calls[2][1]).toMatchObject({
+      name: "corp-radius-2",
+      stepup_password: "pw",
+      acknowledge_sign_in_risk: true,
+    });
+
+    fireEvent.change(name, { target: { value: "corp-radius-3" } });
+    await waitFor(() =>
+      expect(
+        (
+          screen
+            .getAllByRole("button", { name: "Save" })
+            .at(-1) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" }).at(-1)!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(4));
+    expect(update.mock.calls[3][1]).not.toHaveProperty(
+      "acknowledge_sign_in_risk",
+    );
+  });
+
   it("asks before saving a provider, and cancelling saves nothing", async () => {
     update.mockRejectedValue(risk);
     await openProvider();

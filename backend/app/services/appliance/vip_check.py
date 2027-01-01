@@ -76,12 +76,15 @@ def _refuse_reason(address: _Address, rows: Sequence[Appliance]) -> str | None:
         return f"it is {kind}"
 
     cluster = [r for r in rows if is_control_plane_node(r.cluster_role, r.appliance_variant)]
+    # Whose own address it is comes first: a node is also the gateway of the
+    # others' routes to its pod network.
+    for row in cluster:
+        if address in _reported_addresses(row):
+            return f"it is an address of the node {row.hostname}"
     for row in cluster:
         for route in netif.inventory_routes(row.cluster_health):
             if route["gateway"] and _address(route["gateway"]) == address:
                 return f"it is a gateway of {row.hostname}"
-        if address in _reported_addresses(row):
-            return f"it is an address of the node {row.hostname}"
 
     segments = [n for r in cluster for n in _subnets(r)]
     for network in segments:
