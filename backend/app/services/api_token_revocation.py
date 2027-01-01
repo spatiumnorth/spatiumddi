@@ -56,7 +56,7 @@ async def count_live_api_tokens_by_user(db: AsyncSession) -> dict[uuid.UUID, int
 
 
 async def revoke_user_api_tokens(
-    db: AsyncSession, actor: User, target_id: uuid.UUID, reason: str
+    db: AsyncSession, actor: User | None, target_id: uuid.UUID, reason: str
 ) -> int:
     """Deactivate every live (active, unexpired) token of ``target_id``; returns how many.
 
@@ -64,6 +64,9 @@ async def revoke_user_api_tokens(
     ``is_active`` under a share lock, so a mint racing a disable either
     commits before the SELECT below (and is revoked by it) or waits for this
     commit and is refused. The caller commits.
+
+    ``actor`` is None for the host command ``app.core.recover_admin``, where
+    no signed-in user acts.
     """
     await db.execute(select(User.id).where(User.id == target_id).with_for_update())
     # Live tokens only: an expired one can no longer authenticate, so it is
@@ -84,9 +87,9 @@ async def revoke_user_api_tokens(
     for tid, name in live:
         db.add(
             AuditLog(
-                user_id=actor.id,
-                user_display_name=actor.display_name,
-                auth_source=actor.auth_source,
+                user_id=actor.id if actor else None,
+                user_display_name=actor.display_name if actor else "<system>",
+                auth_source=actor.auth_source if actor else "system",
                 action="update",
                 resource_type="api_token",
                 resource_id=str(tid),

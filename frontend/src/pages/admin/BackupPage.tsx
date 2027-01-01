@@ -267,8 +267,8 @@ function CreateBackupCard() {
             re-enter integration / auth-provider creds and re-key appliances,
             and <strong>nobody can sign in after restoring it</strong> until a
             local password is reset by hand outside the console (see the
-            password-reset recipe in the troubleshooting guide; on the appliance
-            or Helm, run it inside the api container or pod).
+            recovery command in the troubleshooting guide, run inside the api
+            container or pod).
           </span>
         </label>
         <label className="flex items-start gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">

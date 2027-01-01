@@ -2129,8 +2129,11 @@ no token is issued, and the same chip and alert follow. A replaced machine, a
 lost state directory or a re-made container has a new identity too, and is let
 in by itself once the old agent has been silent for a minute (its next retry,
 so up to about 90 seconds). With `DHCP_REQUIRE_AGENT_APPROVAL=true` a new
-identity waits for approval instead, as before. Give every machine its own
-server name (`DHCP_HOSTNAME` in `docker-compose.agent-dhcp.yml`).
+identity waits for approval instead, as before. Being let in also clears the
+duplicate episode. Give every machine its own server name (`DHCP_HOSTNAME` in
+`docker-compose.agent-dhcp.yml`). A machine that has already run as that
+server keeps its `agent_id` in the agent state directory and is refused under
+a new name too: clear the state directory (or volume) when renaming it.
 
 Kea HA pairs are not affected: each peer has its own `agent_id` and its own
 server name. An agent

@@ -45,6 +45,7 @@ from app.core.agent_wake import collect_wake, dns_group_channel, dns_server_chan
 from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.models.dns import DNSServer, DNSServerGroup
+from app.services.agents.instance_ownership import engine_switch_marker
 from app.services.appliance.ownership import current_dns_drivers, own_server_condition
 from app.services.audit_chain import lock_audit_chain
 from app.services.dns.server_move import (
@@ -267,6 +268,10 @@ async def move_appliance_dns_servers(
             )
             old_drivers[adoptee.id] = adoptee.driver
             adoptee.driver = new_driver
+            if adoptee.agent_fingerprint:
+                # #7313 — let the new engine's agent in without the wait a
+                # second machine gets (the driver no longer tells them apart).
+                adoptee.agent_fingerprint = engine_switch_marker(new_driver)
             own_dns = [adoptee]
     if own_dns:
         # #6855 — the rows above need the strongest lock and so come first; the
