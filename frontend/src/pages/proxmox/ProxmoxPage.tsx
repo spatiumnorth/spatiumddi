@@ -994,6 +994,7 @@ function NodeModal({
           </Field>
           <Field label="Token Secret" hint={mustEnter ? reask.hint : undefined}>
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={tokenSecret}

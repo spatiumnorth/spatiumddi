@@ -242,6 +242,47 @@ def legacy_group_key(group: DNSServerGroup | None) -> TsigKey | None:
     )
 
 
+async def group_key_material(
+    db: AsyncSession, group_id: uuid.UUID
+) -> dict[str, tuple[str, bytes | None]]:
+    """``normalised name -> (algorithm, secret bytes)`` of every key a group renders.
+
+    For comparing two groups' keys of one name (#7392). The secret bytes never
+    leave the comparison: not into a response, a log or an audit row. ``None``
+    is a stored secret that does not decrypt or decode, which equals nothing.
+    """
+
+    def raw(secret: str) -> bytes | None:
+        try:
+            return base64.b64decode(secret, validate=False)
+        except (binascii.Error, ValueError):
+            return None
+
+    out: dict[str, tuple[str, bytes | None]] = {}
+    legacy = legacy_group_key(await db.get(DNSServerGroup, group_id))
+    if legacy is not None:
+        out[normalize_tsig_name(legacy.name)] = (legacy.algorithm, raw(legacy.secret))
+    rows = (
+        await db.execute(
+            select(DNSTSIGKey).where(DNSTSIGKey.group_id == group_id).order_by(DNSTSIGKey.name)
+        )
+    ).scalars()
+    for row in rows:
+        try:
+            secret = raw(decrypt_str(row.secret_encrypted))
+        except ValueError:
+            secret = None
+        out.setdefault(normalize_tsig_name(row.name), (row.algorithm, secret))
+    return out
+
+
+def same_key_material(a: tuple[str, bytes | None], b: tuple[str, bytes | None]) -> bool:
+    """Whether a client of key ``a`` is accepted by key ``b`` (same name assumed)."""
+    if a[0].lower() != b[0].lower() or a[1] is None or b[1] is None:
+        return False
+    return hmac.compare_digest(a[1], b[1])
+
+
 def zone_master_key_names(master_options: Any) -> list[str]:
     """The TSIG key names a zone's per-primary options sign its transfers with (#5685).
 

@@ -645,6 +645,8 @@ _NOT_AN_OPERATOR_EDIT = {
         "settle_moved_reservation",
         "settle_refused_reservation",
     },
+    # Writes blocks and subnets only, never an address.
+    "services/netbox_import/commit.py": {"_apply"},
     # A mirror claiming and releasing its rows (#6908).
     "services/integration_claim.py": {
         "claim_address",

@@ -200,9 +200,9 @@ describe("refused reads are not polled (#3149)", () => {
   it("Dashboard Compliance and Security tabs (#3456)", async () => {
     localStorage.setItem("dashboard-tab", "compliance");
     await held(<DashboardPage />, 130_000);
-    // Two queries read events (the header's open alerts and this tab's):
-    // each asks once.
-    expect(calls.get("alertsApi.listEvents")).toBe(2);
+    // The header's open alerts ask once. This tab's events are asked for by
+    // compliance rule (#6811), so a refused rule list asks for none.
+    expect(calls.get("alertsApi.listEvents")).toBe(1);
     cleanup();
     calls.clear();
     localStorage.setItem("dashboard-tab", "security");

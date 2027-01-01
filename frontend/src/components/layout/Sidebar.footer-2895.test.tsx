@@ -87,7 +87,7 @@ describe("sidebar footer (#2895)", () => {
     }
   });
 
-  it("puts About, GitHub and Collapse on one row as labelled icons", () => {
+  it("puts About, GitHub and Collapse on one row as labelled icons", async () => {
     mount();
     const row = utilityRow();
 
@@ -109,7 +109,9 @@ describe("sidebar footer (#2895)", () => {
       expect(el.textContent).toBe("");
     }
     // The version shares the row.
-    expect(row.textContent).toContain("v");
+    // As the API answers it: the script carries none of its own (#6561).
+    expect(await screen.findByText("v1.0.0")).toBeTruthy();
+    expect(row.textContent).toContain("v1.0.0");
   });
 
   it("collapses and expands from the row, and About stays reachable", () => {

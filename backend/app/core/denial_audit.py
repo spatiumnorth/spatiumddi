@@ -39,6 +39,7 @@ lock, therefore neither delays the agent nor takes the pool's connections.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ import structlog
 from fastapi import HTTPException, Request
 
 from app.core.auth_throttle import login_throttle_key
+from app.core.line_text import clip
 from app.core.request_meta import clean_user_agent, get_trusted_client_ip
 from app.db import AsyncSessionLocal, get_db
 from app.models.audit import AuditLog
@@ -133,6 +135,11 @@ async def _write(request: Request, row: AuditLog, failed_event: str) -> None:
 AGENT_REFUSAL_WINDOW_S = 900
 AGENT_REFUSAL_MAX_ROWS = 100
 AGENT_REFUSAL_WRITE_WAIT_S = 1.0
+
+# A refused agent request's path is free text: the row keeps only what a route
+# and an id are made of, and not much of it.
+_AGENT_PATH_OTHER = re.compile(r"[^A-Za-z0-9/.:~_-]")
+_AGENT_PATH_MAX = 200
 
 _RESOURCE_TYPES = {
     "dns": "dns_server",
@@ -252,7 +259,7 @@ async def audit_agent_refusal(request: Request, exc: AgentAuthRefused) -> None:
         action=f"{exc.agent}.agent.auth_refused",
         resource_type=_RESOURCE_TYPES[exc.agent],
         resource_id=exc.subject_id or "unknown",
-        resource_display=f"{method} {request.url.path}"[:500],
+        resource_display=f"{method} {_agent_path(request.url.path)}",
         new_value=new_value,
         result="denied",
     )
@@ -261,6 +268,10 @@ async def audit_agent_refusal(request: Request, exc: AgentAuthRefused) -> None:
     task.add_done_callback(_pending_writes.discard)
     # ``wait`` leaves the task running when the time is up.
     await asyncio.wait({task}, timeout=AGENT_REFUSAL_WRITE_WAIT_S)
+
+
+def _agent_path(path: str) -> str:
+    return clip(_AGENT_PATH_OTHER.sub("_", path), _AGENT_PATH_MAX)
 
 
 def _action(request: Request) -> str:

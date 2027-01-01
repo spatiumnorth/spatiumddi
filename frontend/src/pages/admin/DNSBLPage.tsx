@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { putBack } from "@/lib/putBack";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -85,14 +86,17 @@ export function DNSBLPage() {
   const addPinned = useMutation({
     mutationFn: (data: { ip: string; note?: string }) =>
       dnsblApi.addPinned(data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["dnsbl-pinned"] });
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setPinError(null);
       setNewIp("");
       setNewNote("");
-      setPinError(null);
     },
-    onError: (err: unknown) => {
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["dnsbl-pinned"] }),
+    onError: (err: unknown, sent) => {
       setPinError(formatApiError(err, "Failed to pin IP"));
+      setNewIp(putBack(sent.ip));
+      setNewNote(putBack(sent.note));
     },
   });
   const deletePinned = useMutation({
@@ -161,7 +165,7 @@ export function DNSBLPage() {
                 Sweep interval (hours)
               </label>
               <div className="text-xs text-muted-foreground">
-                Beat fires daily; this bounds re-check cadence (6–168).
+                How long after a sweep the lists are asked again (6–168).
               </div>
             </div>
             <input
@@ -281,7 +285,7 @@ export function DNSBLPage() {
           <button
             type="button"
             className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
-            disabled={!canWrite || !newIp.trim() || addPinned.isPending}
+            disabled={!canWrite || !newIp.trim()}
             title={writeGate.title}
             onClick={() =>
               addPinned.mutate({ ip: newIp.trim(), note: newNote.trim() })

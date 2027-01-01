@@ -1434,7 +1434,8 @@ def _verify_slot_image_download_token(image_id: uuid.UUID, token: str) -> bool:
     """Constant-time compare of the supplied ``?t=...`` query param
     against the expected HMAC."""
     expected = slot_image_download_token(image_id)
-    return hmac.compare_digest(expected, token)
+    # Bytes: compare_digest raises on a str with non-ASCII characters (#6613).
+    return hmac.compare_digest(expected.encode(), token.encode())
 
 
 @router.get(

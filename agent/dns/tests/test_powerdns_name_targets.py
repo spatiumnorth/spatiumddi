@@ -352,14 +352,13 @@ def test_a_zone_refused_whole_is_bounded_and_says_what_was_not_tried(
 
     seen = _api(monkeypatch, _pdns("example.com.", refuse=refuse_all))
     drv = PowerDNSDriver(state_dir=tmp_path)
-    notified: list[str] = []
-    monkeypatch.setattr(drv, "_send_notify", lambda *a: notified.append(a[-1]))
     drv._reconcile_zones("k", _rendered(tmp_path, _many(1000)))
+    drv.send_due_notifies()
     patches = [r for r in seen if r.method == "PATCH"]
     assert len(patches) <= powerdns._PIECEMEAL_PATCH_BUDGET + 1
     (refusal,) = drv.refused_zones()
     assert "not attempted" in refusal
-    assert notified == []
+    assert not [r for r in seen if r.url.path.endswith("/notify")]
 
 
 def test_a_replaced_rrset_is_never_deleted_first(tmp_path: Path, monkeypatch) -> None:

@@ -12,6 +12,7 @@
  * without waiting for the next audited write.
  */
 
+import { ListInput } from "@/components/ui/list-input";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
@@ -1124,19 +1125,15 @@ function TargetModal({
               <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                 Recipients (comma-separated)
               </div>
-              <input
+              <ListInput
                 className={inputCls}
-                value={(form.smtp_to_addresses ?? []).join(", ")}
-                onChange={(e) => {
-                  const list = e.target.value
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean);
+                value={form.smtp_to_addresses ?? []}
+                onChange={(list) =>
                   setForm({
                     ...form,
                     smtp_to_addresses: list.length > 0 ? list : null,
-                  });
-                }}
+                  })
+                }
                 placeholder="oncall@example.com, soc@example.com"
               />
             </label>
@@ -1184,19 +1181,16 @@ function TargetModal({
             <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               Resource Types (comma-separated)
             </div>
-            <input
+            <ListInput
               className={inputCls}
-              value={(form.resource_types ?? []).join(",")}
-              onChange={(e) => {
-                const list = e.target.value
-                  .split(",")
-                  .map((s) => s.trim())
-                  .filter(Boolean);
+              value={form.resource_types ?? []}
+              joinWith=","
+              onChange={(list) =>
                 setForm({
                   ...form,
                   resource_types: list.length > 0 ? list : null,
-                });
-              }}
+                })
+              }
               placeholder="dns_zone,subnet,dhcp_scope (blank = all)"
             />
           </label>
@@ -1253,13 +1247,6 @@ const STREAM_FORMATS: AuditForwardFormat[] = [
   "rfc3164",
   "json_lines",
 ];
-
-function splitList(text: string): string[] {
-  return text
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
 
 function CheckList({
   label,
@@ -1438,12 +1425,11 @@ function LogStreamsSection({
             <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               Response codes
             </div>
-            <input
+            <ListInput
               className={inputCls}
-              value={get("dns_rcodes").join(",")}
-              onChange={(e) =>
-                setFilter("dns_rcodes", splitList(e.target.value))
-              }
+              value={get("dns_rcodes")}
+              joinWith=","
+              onChange={(list) => setFilter("dns_rcodes", list)}
               placeholder="NXDOMAIN,SERVFAIL (blank = all)"
             />
           </label>
@@ -1451,12 +1437,11 @@ function LogStreamsSection({
             <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               Query types
             </div>
-            <input
+            <ListInput
               className={inputCls}
-              value={get("dns_qtypes").join(",")}
-              onChange={(e) =>
-                setFilter("dns_qtypes", splitList(e.target.value))
-              }
+              value={get("dns_qtypes")}
+              joinWith=","
+              onChange={(list) => setFilter("dns_qtypes", list)}
               placeholder="A,AAAA,TXT (blank = all)"
             />
           </label>
@@ -1521,12 +1506,11 @@ function LogStreamsSection({
             <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
               Message types (Kea log codes)
             </div>
-            <input
+            <ListInput
               className={inputCls}
-              value={get("dhcp_codes").join(",")}
-              onChange={(e) =>
-                setFilter("dhcp_codes", splitList(e.target.value))
-              }
+              value={get("dhcp_codes")}
+              joinWith=","
+              onChange={(list) => setFilter("dhcp_codes", list)}
               placeholder="DHCP4_LEASE_ALLOC,DHCP4_PACKET_DROP_0001 (blank = all)"
             />
           </label>

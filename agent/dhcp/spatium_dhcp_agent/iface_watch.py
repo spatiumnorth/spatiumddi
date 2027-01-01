@@ -302,7 +302,7 @@ def serves_interfaces(config_path: Path) -> bool:
     """Does the rendered config name any interface? The idle kea-dhcp6 has
     none, and is not asked anything."""
     try:
-        document = json.loads(config_path.read_text())
+        document = json.loads(config_path.read_text(encoding="utf-8"))
         daemon = document.get("Dhcp4") or document.get("Dhcp6") or {}
         return bool(daemon.get("interfaces-config", {}).get("interfaces"))
     except (OSError, ValueError, AttributeError):

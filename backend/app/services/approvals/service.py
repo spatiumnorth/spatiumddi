@@ -875,7 +875,7 @@ async def requester_preview_text(
         op = get_operation(cr.operation)
         if requester is None or op is None:
             return None
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         with previewing_for_requester(zone_free=zone_free):
             again = await op.preview(db, requester, args)
     except Exception as exc:  # noqa: BLE001 — the caller keeps what it has
@@ -929,7 +929,7 @@ async def _requester_error(
     if requester is None or op is None:
         return _SAFE_FALLBACK
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         hidden = unreadable_target_detail(requester, op, args)
         if hidden is not None:
             return hidden
@@ -1075,7 +1075,7 @@ def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
     # request pending for one who may.
     if op.superadmin_when is not None:
         try:
-            step_args = op.args_model.model_validate(cr.args or {})
+            step_args = op.load_args(cr.args)
         except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
             step_args = None
         if step_args is not None and op.superadmin_when(step_args):
@@ -1115,7 +1115,7 @@ async def approval_refusal_at_target(
     if op is None or op.target_refusal is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
     except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
         return None
     target = await op.target_refusal(db, approver, args)
@@ -1144,7 +1144,7 @@ async def scope_drift_refusal(
     if op is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         preview = await op.preview(db, approver, args)
     except Exception:  # noqa: BLE001 — the press answers a failing preview itself
         return None
@@ -1159,6 +1159,56 @@ async def scope_drift_refusal(
     if preview.idempotent or preview.preview_text == cr.preview_text:
         return None
     return DecisionConflict(SCOPE_CHANGED_MESSAGE)
+
+
+# Why a control request approved after the lock was lifted changes nothing
+# (#7250), and the note such a row carried before it had ``not_made``.
+LOCK_LIFTED_REASON = (
+    "the approval lock was lifted before the decision, so the request no longer applies"
+)
+_LOCK_LIFTED_NOTE = "self-protection lock already off; gated change no longer applies"
+
+
+def not_made_reason(result: dict[str, Any] | None) -> str | None:
+    """Why an ``executed`` request's change was not carried out, else ``None``.
+
+    Reads both the ``not_made`` key and the older rows that only carry the note.
+    """
+    if not result:
+        return None
+    if result.get("not_made"):
+        return str(result["not_made"])
+    return LOCK_LIFTED_REASON if result.get("note") == _LOCK_LIFTED_NOTE else None
+
+
+async def approve_noop_reason(db: AsyncSession, approver: User, cr: ChangeRequest) -> str | None:
+    """Why approving this pending request would change nothing, read without pressing (#7424).
+
+    Only approval-control requests can resolve that way: the lock was lifted
+    (step 4c) or the change is already in place (step 5a). Read-only; ``None``
+    when unsure, which leaves the press to decide.
+    """
+    from app.services.ai import operations  # noqa: PLC0415
+    from app.services.ai.operations_control import (  # noqa: PLC0415
+        CONTROL_OPERATION_NAMES,
+        is_controls_protected,
+    )
+
+    if cr.state != "pending" or cr.operation not in CONTROL_OPERATION_NAMES:
+        return None
+    op = operations.get_operation(cr.operation)
+    if op is None:
+        return None
+    try:
+        args = op.load_args(cr.args)
+        preview = await op.preview(db, approver, args)
+    except Exception:  # noqa: BLE001 — the press answers a failing preview itself
+        return None
+    if preview.idempotent:
+        return "the change is already in place"
+    if getattr(args, "kind", None) != "unlock" and not await is_controls_protected(db):
+        return LOCK_LIFTED_REASON
+    return None
 
 
 async def approve_change_request(
@@ -1218,7 +1268,7 @@ async def approve_change_request(
     # interpolates ``input_value`` (the frozen args). Log the detail
     # server-side and surface a generic message.
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "change_request.args_revalidation_failed",
@@ -1258,10 +1308,10 @@ async def approve_change_request(
                 request=request,
                 result={
                     "idempotent": True,
-                    "note": "self-protection lock already off; gated change no longer applies",
-                    # The forwarded message gives this as the reason (#7250).
-                    "not_made": "the approval lock was lifted before the decision, "
-                    "so the request no longer applies",
+                    "note": _LOCK_LIFTED_NOTE,
+                    # The forwarded message and the console give this as the
+                    # reason (#7250, #7424).
+                    "not_made": LOCK_LIFTED_REASON,
                 },
             )
             await db.commit()

@@ -159,4 +159,5 @@ async def parse_windows_dhcp_server(server: Any) -> ImportPreview:
         total_pools=sum(len(s.pools) for s in scopes),
         total_reservations=sum(len(s.reservations) for s in scopes),
         address_family_histogram=af_hist,
+        source_server_id=server.id,
     )

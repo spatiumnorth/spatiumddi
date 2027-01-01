@@ -23,6 +23,12 @@ Include in your report:
 
 We aim to acknowledge reports within **two business days** and provide an initial assessment within **five business days**. If the issue is confirmed, we will work toward a fix and coordinated disclosure.
 
+## Disclosure
+
+Every confirmed vulnerability is fixed privately and disclosed once the fix ships in a release. Disclosure is a published [GitHub Security Advisory](https://github.com/spatiumnorth/spatiumddi/security/advisories) naming the affected versions and the first fixed version, so Dependabot and scanners that read the GitHub Advisory Database flag affected installs.
+
+Advisories rated **high** or **critical** are also assigned a CVE identifier, through GitHub as the CVE Numbering Authority, so scanners that read only CVEs see them too. Low and medium advisories are published on GitHub without a CVE.
+
 ## Security Design Principles
 
 - **All auth enforced server-side** — the API validates every request independently of the UI
