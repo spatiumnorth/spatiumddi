@@ -16,7 +16,7 @@ import {
 import {
   markSignOut,
   signOutPending,
-  signOutSettled,
+  signInAfterSignOut,
 } from "@/lib/pendingSignOut";
 import { queryClient } from "@/lib/queryClient";
 
@@ -115,12 +115,13 @@ export function useAuth() {
    * establishing a session on a half-completed login. */
   const login = useCallback(
     async (username: string, password: string): Promise<LoginResponse> => {
-      await signOutSettled();
-      const resp = await authApi.login(username, password);
-      if (!resp.mfa_required && resp.access_token) {
-        startSession(resp.access_token, !!resp.force_password_change);
-      }
-      return resp;
+      return signInAfterSignOut(async () => {
+        const resp = await authApi.login(username, password);
+        if (!resp.mfa_required && resp.access_token) {
+          startSession(resp.access_token, !!resp.force_password_change);
+        }
+        return resp;
+      });
     },
     [],
   );
@@ -133,12 +134,13 @@ export function useAuth() {
       mfa_token: string,
       body: { code?: string; recovery_code?: string },
     ): Promise<LoginResponse> => {
-      await signOutSettled();
-      const resp = await authApi.loginMfa(mfa_token, body);
-      if (resp.access_token) {
-        startSession(resp.access_token, !!resp.force_password_change);
-      }
-      return resp;
+      return signInAfterSignOut(async () => {
+        const resp = await authApi.loginMfa(mfa_token, body);
+        if (resp.access_token) {
+          startSession(resp.access_token, !!resp.force_password_change);
+        }
+        return resp;
+      });
     },
     [],
   );

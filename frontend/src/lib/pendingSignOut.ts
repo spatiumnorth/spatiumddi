@@ -19,7 +19,7 @@ export const SIGN_OUT_TIMEOUT_MS = 10_000;
 /** How often the sign-in page tries again. */
 export const SIGN_OUT_RETRY_MS = 10_000;
 
-// Also kept in memory, for a browser that refuses localStorage.
+// Only for a browser that refuses localStorage: there every tab is alone.
 let marked = false;
 let running: Promise<boolean> | null = null;
 const listeners = new Set<() => void>();
@@ -33,12 +33,13 @@ export function signOutPending(): boolean {
 }
 
 export function markSignOut(pending: boolean): void {
-  marked = pending;
+  marked = false;
   try {
     if (pending) localStorage.setItem(KEY, "1");
     else localStorage.removeItem(KEY);
   } catch {
     // Storage is blocked: the mark lasts as long as this page.
+    marked = pending;
   }
   listeners.forEach((l) => l());
 }
@@ -46,9 +47,7 @@ export function markSignOut(pending: boolean): void {
 /** For useSyncExternalStore. Hears the other tabs too. */
 export function subscribeSignOut(listener: () => void): () => void {
   const onStorage = (e: StorageEvent) => {
-    if (e.key !== KEY && e.key !== null) return;
-    if (e.key === null || e.newValue === null) marked = false;
-    listener();
+    if (e.key === KEY || e.key === null) listener();
   };
   listeners.add(listener);
   window.addEventListener("storage", onStorage);
@@ -68,6 +67,19 @@ async function bounded<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+let last: Promise<unknown> = Promise.resolve();
+
+/** One at a time, across the tabs too where the browser has Web Locks (HTTPS). */
+function alone<T>(work: () => Promise<T>): Promise<T> {
+  const start = async (): Promise<T> => {
+    const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+    return locks ? await locks.request(KEY, work) : await work();
+  };
+  const result = last.then(start);
+  last = result.catch(() => undefined);
+  return result;
 }
 
 async function attempt(): Promise<boolean> {
@@ -96,14 +108,20 @@ async function attempt(): Promise<boolean> {
 /** Repeat an unconfirmed sign-out. True when no session is left. */
 export function finishSignOut(): Promise<boolean> {
   if (!signOutPending()) return Promise.resolve(true);
-  running ??= attempt().finally(() => {
-    running = null;
-  });
+  // Asked again when its turn comes: another tab may have done it, or signed in.
+  running ??= alone(async () => !signOutPending() || (await attempt())).finally(
+    () => {
+      running = null;
+    },
+  );
   return running;
 }
 
-/** Wait for a repeat that is under way, so that it cannot end, or replace the
- *  cookie of, a sign-in that starts beside it. */
-export async function signOutSettled(): Promise<void> {
-  if (running) await running;
+/** Sign in once the sign-out still owed is done. If the server does not confirm
+ *  it, no repeat starts until ``signIn`` is answered: a repeat ends whatever
+ *  session the cookie holds by then. */
+export async function signInAfterSignOut<T>(
+  signIn: () => Promise<T>,
+): Promise<T> {
+  return (await finishSignOut()) ? signIn() : alone(signIn);
 }

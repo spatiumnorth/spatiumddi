@@ -113,6 +113,102 @@ describe("a sign-out the server does not answer", () => {
     expect(page.signOutPending()).toBe(false);
   });
 
+  it("is finished before a sign-in, so that the old session is not left open", async () => {
+    await signOutUnanswered();
+    const page = await pageLoad();
+    const order: string[] = [];
+    vi.spyOn(page.authApi, "refresh").mockResolvedValue({
+      access_token: "t2",
+    } as never);
+    vi.spyOn(page.api, "post").mockImplementation((async (url: string) => {
+      order.push(url);
+      return {};
+    }) as never);
+    vi.spyOn(page.authApi, "login").mockImplementation((async () => {
+      order.push("login");
+      return { access_token: "t3" };
+    }) as never);
+    const { result } = renderHook(() => page.useAuth());
+    await act(() => result.current.login("u", "p"));
+    expect(order).toEqual(["/auth/logout", "login"]);
+    expect(page.getAccessToken()).toBe("t3");
+  });
+
+  it.each(["login", "loginMfa"] as const)(
+    "is not repeated while the server answers a %s",
+    async (step) => {
+      await signOutUnanswered();
+      const page = await pageLoad();
+      const refresh = vi
+        .spyOn(page.authApi, "refresh")
+        .mockRejectedValue(new Error("Network Error"));
+      const post = vi.spyOn(page.api, "post").mockResolvedValue({} as never);
+      let answer: (v: unknown) => void = () => {};
+      const sent = vi
+        .spyOn(page.authApi, step)
+        .mockReturnValue(new Promise((r) => (answer = r)) as never);
+      const { result } = renderHook(() => page.useAuth());
+      let signedIn: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        signedIn =
+          step === "login"
+            ? result.current.login("u", "p")
+            : result.current.completeMfa("m", { code: "1" });
+      });
+      await vi.waitFor(() => expect(sent).toHaveBeenCalled());
+      // The server is back, and the next repeat is due.
+      refresh.mockClear();
+      refresh.mockResolvedValue({ access_token: "t3" } as never);
+      const repeat = page.finishSignOut();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        answer({ access_token: "t3" });
+        await signedIn;
+      });
+      expect(await repeat).toBe(true);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+      expect(page.getAccessToken()).toBe("t3");
+    },
+  );
+
+  it("waits for a sign-in in another tab", async () => {
+    await signOutUnanswered();
+    // Two page loads with one localStorage and one lock are two tabs.
+    let held: Promise<unknown> = Promise.resolve();
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      locks: {
+        request: (_: string, work: () => Promise<unknown>) =>
+          (held = held.then(work, work)),
+      },
+    });
+    const other = await pageLoad();
+    const refresh = vi
+      .spyOn(other.authApi, "refresh")
+      .mockResolvedValue({ access_token: "t3" } as never);
+    const page = await pageLoad();
+    vi.spyOn(page.authApi, "refresh").mockRejectedValue(new Error("away"));
+    let answer: (v: unknown) => void = () => {};
+    const login = vi
+      .spyOn(page.authApi, "login")
+      .mockReturnValue(new Promise((r) => (answer = r)) as never);
+    const { result } = renderHook(() => page.useAuth());
+    let signedIn: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      signedIn = result.current.login("u", "p");
+    });
+    await vi.waitFor(() => expect(login).toHaveBeenCalled());
+    const repeat = other.finishSignOut();
+    await act(async () => {
+      answer({ access_token: "t3" });
+      await signedIn;
+    });
+    expect(await repeat).toBe(true);
+    expect(refresh).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
   it("leaves nothing behind when the server answers", async () => {
     const page = await pageLoad();
     page.setAccessToken("t1");
