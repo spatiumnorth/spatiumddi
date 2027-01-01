@@ -63,6 +63,11 @@ _MAX_REDIRECTS = 5
 _SSRF_GENERIC_MESSAGE = "calendar feed target is not permitted"
 
 
+class CalendarFetchRefused(ValueError):
+    """The product will not fetch this address (#6521). Its message names no
+    host or IP, so the reconciler shows it to the operator as it is."""
+
+
 def _rrule_freq(rule_text: str) -> str | None:
     """Pull the ``FREQ=`` token (upper-cased) out of a canonical RRULE string."""
     for token in rule_text.replace("\n", ";").split(";"):
@@ -329,7 +334,7 @@ def _guard_target(target: str) -> None:
         assert_safe_target(target, label="wol_calendar", block=True)
     except SSRFBlockedError as exc:
         logger.warning("wol_calendar_ssrf_blocked", detail=str(exc))
-        raise ValueError(_SSRF_GENERIC_MESSAGE) from None
+        raise CalendarFetchRefused(_SSRF_GENERIC_MESSAGE) from None
 
 
 async def fetch_ical_url(url: str, *, timeout: float = 60.0) -> str:
@@ -355,8 +360,8 @@ async def fetch_ical_url(url: str, *, timeout: float = 60.0) -> str:
         )
     except FetchRefusedError as exc:
         if str(exc) == TARGET_REFUSED_MESSAGE:
-            raise ValueError(_SSRF_GENERIC_MESSAGE) from None
-        raise ValueError(f"calendar {exc}") from None
+            raise CalendarFetchRefused(_SSRF_GENERIC_MESSAGE) from None
+        raise CalendarFetchRefused(f"calendar {exc}") from None
 
 
 def fetch_caldav_events(

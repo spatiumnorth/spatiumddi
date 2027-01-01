@@ -1980,7 +1980,13 @@ export function DashboardPage() {
   const reportingV6 = subnetsScoped.filter((s) => s.network.includes(":"));
   const totalIPs = reportingV4.reduce((s, n) => s + n.total_ips, 0);
   const allocatedIPs = reportingV4.reduce((s, n) => s + n.allocated_ips, 0);
-  const freeIPs = totalIPs - allocatedIPs;
+  // Summed per subnet and never below zero: a subnet can count more than its
+  // usable size (a lease or an import on its network or broadcast address),
+  // and that must not eat another subnet's free addresses (#6427).
+  const freeIPs = reportingV4.reduce(
+    (s, n) => s + Math.max(0, n.total_ips - n.allocated_ips),
+    0,
+  );
   const overallUtil = totalIPs > 0 ? (allocatedIPs / totalIPs) * 100 : 0;
   // IPv6 allocation count is meaningful per-subnet but the totals don't
   // make sense (a /64 has 2^64 hosts); track subnet count + alloc count
@@ -2733,7 +2739,7 @@ export function DashboardPage() {
 
         {/* ── Overview: Top subnets (compact) + Live activity ─────────── */}
         {tab === "overview" && (
-          <div className="grid gap-5 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             {/* Top Subnets */}
             <div className="rounded-lg border bg-card">
               <div className="flex items-center justify-between border-b px-4 py-2.5">
@@ -4717,15 +4723,23 @@ function CompliancePanel({
 
   // Open + recently-resolved compliance-change events. ``subject_type``
   // for these is ``audit:<resource_type>`` (see services/alerts.py).
+  // Asked for by rule: the newest alerts of every kind would leave these out
+  // once enough newer ones exist (#6811).
+  const ruleIds = complianceRules.map((r) => r.id);
   const { data: events = [], error: eventsFailure } = useQuery<AlertEvent[]>({
-    queryKey: ["alert-events", { compliance: true }],
-    queryFn: () => alertsApi.listEvents({ limit: 200 }),
+    queryKey: ["alert-events", { compliance: ruleIds }],
+    queryFn: async () =>
+      (
+        await Promise.all(
+          ruleIds.map((id) => alertsApi.listEvents({ rule_id: id, limit: 20 })),
+        )
+      ).flat(),
     refetchInterval: pollUnlessRefused(30_000),
-    enabled: gate.may,
+    enabled: gate.may && ruleIds.length > 0,
   });
-  const eventsError = eventsFailure ?? gate.error;
-  const complianceEvents = events
-    .filter((e) => e.subject_type.startsWith("audit:"))
+  const eventsError = eventsFailure ?? rulesError;
+  const complianceEvents = [...events]
+    .sort((a, b) => Date.parse(b.fired_at) - Date.parse(a.fired_at))
     .slice(0, 20);
 
   return (
@@ -4759,7 +4773,7 @@ function CompliancePanel({
         <CertsExpiringKpi />
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Rule coverage card */}
         <div className="rounded-lg border bg-card">
           <div className="flex items-center justify-between border-b px-4 py-2.5">
@@ -5485,7 +5499,7 @@ function NetworkPanel() {
         />
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <DashboardListCard
           title="ASN holder drift"
           withheld={w.asn}
@@ -6356,7 +6370,7 @@ function SecurityPanel() {
         </Link>
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <DashboardListCard
           title={
             withheld

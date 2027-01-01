@@ -31,7 +31,19 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
-from sqlalchemy import Boolean, Text, and_, cast, func, literal, literal_column, not_, or_, select
+from sqlalchemy import (
+    Boolean,
+    Text,
+    and_,
+    cast,
+    exists,
+    func,
+    literal,
+    literal_column,
+    not_,
+    or_,
+    select,
+)
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -2627,6 +2639,7 @@ async def retire_queued_ops(
     *,
     up_to: datetime | None = None,
     visible_xacts: str | None = None,
+    but_removals: bool = False,
 ) -> int:
     """Split-horizon: retire this server's queued ops as ``applied``.
 
@@ -2656,6 +2669,20 @@ async def retire_queued_ops(
     covered = _covered_by(up_to, visible_xacts)
     if covered is not None:
         conds.append(covered)
+    if but_removals:
+        # #7319 — the deletes stay that are still true: the zone has no such RRset.
+        conds.append(
+            or_(
+                DNSRecordOp.op != "delete",
+                DNSRecordOp.zone_id.is_(None),
+                exists().where(
+                    DNSRecord.zone_id == DNSRecordOp.zone_id,
+                    func.lower(DNSRecord.name) == func.lower(DNSRecordOp.record["name"].astext),
+                    DNSRecord.record_type == DNSRecordOp.record["type"].astext,
+                    DNSRecord.deleted_at.is_(None),
+                ),
+            )
+        )
     # #2227 — a chunk of ids at a time, never the rows: a group that went
     # unrendered while it was being loaded has a queue the size of its
     # records (813k per server on the scale lab), and loading them as ORM

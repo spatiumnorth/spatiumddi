@@ -1,4 +1,6 @@
 import { recordTypeServable } from "@/lib/recordTypeGates";
+import { putBack } from "@/lib/putBack";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import {
   armRemovalFocus,
   handOffFocusOnRemove,
@@ -132,6 +134,11 @@ import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
 import { SHOW_ICONS_KEY, useLocalBoolPref } from "@/lib/useLocalPref";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import {
+  acknowledgeAsk,
+  GROUP_LEFT_WITHOUT_SERVER,
+  VIEW_CLIENTS_REFUSED,
+} from "@/lib/acknowledge-409";
 import { HeaderButton } from "@/components/ui/header-button";
 import { HeaderMenu } from "@/components/ui/header-menu";
 import {
@@ -238,6 +245,7 @@ import {
 } from "@/lib/approvalQueue";
 import { countNoun } from "@/lib/count-noun";
 import { useTestResult } from "@/lib/testResult";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -1884,6 +1892,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       setTestResult({ ok: false, message: formatApiError(e, "Test failed") }),
   });
 
+  // #7379 — the refused Save that would leave the group without a server,
+  // kept so that confirming sends it again with the acknowledgement.
+  const [serviceLoss, setServiceLoss] = useState<{
+    message: string;
+    payload: Record<string, unknown>;
+  } | null>(null);
+
   const mut = useMutation({
     mutationFn: (d: Record<string, unknown>) =>
       server
@@ -1905,7 +1920,14 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-groups"] });
       onClose();
     },
-    onError: (e: ApiError) => setError(formatApiError(e)),
+    onError: (e: ApiError, payload) => {
+      const message = acknowledgeAsk(e, GROUP_LEFT_WITHOUT_SERVER);
+      if (message) setServiceLoss({ message, payload });
+      else {
+        setServiceLoss(null);
+        setError(formatApiError(e));
+      }
+    },
   });
 
   function submit(e: React.FormEvent) {
@@ -2279,6 +2301,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                     }
                   >
                     <input
+                      autoComplete="new-password"
                       type="password"
                       className={inputCls}
                       value={apiKey}
@@ -2528,7 +2551,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                         ? "(unchanged)"
                         : "optional"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="WinRM Port">
@@ -2750,7 +2773,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                               ? "(unchanged)"
                               : (f.placeholder ?? "")
                         }
-                        autoComplete="off"
+                        autoComplete="new-password"
                       />
                     )}
                     {f.help && (
@@ -2821,6 +2844,23 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           }
         />
       </form>
+      <ConfirmModal
+        open={serviceLoss !== null}
+        title="Leave a server group without a server?"
+        message={serviceLoss?.message}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={mut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() =>
+          mut.mutate({
+            ...serviceLoss!.payload,
+            acknowledge_service_loss: true,
+          })
+        }
+        onClose={() => setServiceLoss(null)}
+      />
     </Modal>
   );
 }
@@ -2838,6 +2878,11 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
  * via the mutation's onError. Operators get the message inline rather
  * than the button being mysteriously absent.
  */
+// #7391 — the order that keeps a zone answering. SpatiumDDI does not look at
+// the parent zone, so every text that says "unsign" says this instead.
+const UNSIGN_ORDER =
+  "Before unsigning, remove the DS record at the parent (registrar) and wait for its TTL to run out: with a DS and no signatures, validating resolvers answer SERVFAIL for every name in the zone.";
+
 function DnssecCard({
   groupId,
   zoneId,
@@ -2856,6 +2901,10 @@ function DnssecCard({
   const [error, setError] = useState<string | null>(null);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [policyId, setPolicyId] = useState<string>("");
+  // Picked here and not applied (#6919). A policy the zone has stored fills
+  // the picker too, and must not hold back a Save.
+  const [policyPicked, setPolicyPicked] = useState(false);
+  const [confirmUnsign, setConfirmUnsign] = useState(false);
   // #1861 — the zone is editable by a DNS Editor, but DNSSEC signing and key
   // management stay superadmin-only (the sign / unsign / rollover routes).
   const { isSuperadmin } = usePermissions();
@@ -2892,6 +2941,7 @@ function DnssecCard({
       dnsApi.signZoneDnssec(groupId, zoneId, policy),
     onSuccess: () => {
       setError(null);
+      setPolicyPicked(false);
       invalidate();
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Sign failed")),
@@ -2900,6 +2950,7 @@ function DnssecCard({
     mutationFn: () => dnsApi.unsignZoneDnssec(groupId, zoneId),
     onSuccess: () => {
       setError(null);
+      setConfirmUnsign(false);
       invalidate();
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Unsign failed")),
@@ -2924,6 +2975,7 @@ function DnssecCard({
 
   const enabled = info.data?.dnssec_enabled ?? initiallyEnabled;
   const dsRecords = info.data?.dnssec_ds_records ?? [];
+  const unsignedDs = info.data?.unsigned_ds_records ?? [];
   const syncedAt = info.data?.dnssec_synced_at ?? null;
   const dsChangedAt = info.data?.dnssec_ds_changed_at ?? null;
   const keys = info.data?.keys ?? [];
@@ -2963,8 +3015,8 @@ function DnssecCard({
           below matches at most one of them and validating resolvers get
           SERVFAIL from the others. Keep a single DNS server in the group
           (delete or move the others — disabling a server does not stop it
-          serving the zone), or unsign the zone. Re-signing is refused until
-          then.
+          serving the zone), or unsign the zone. {UNSIGN_ORDER} Re-signing is
+          refused until then.
         </div>
       )}
       {info.data?.unapplied_warning && (
@@ -3041,8 +3093,11 @@ function DnssecCard({
               )}
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => unsignMut.mutate()}
+                disabled={busy || info.isLoading}
+                onClick={() => {
+                  setError(null);
+                  setConfirmUnsign(true);
+                }}
                 className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs text-destructive hover:bg-destructive/20 disabled:opacity-50"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
               >
@@ -3053,9 +3108,17 @@ function DnssecCard({
             <>
               <select
                 value={policyId}
-                onChange={(e) => setPolicyId(e.target.value)}
+                onChange={(e) => {
+                  setPolicyId(e.target.value);
+                  setPolicyPicked(e.target.value !== "");
+                }}
                 className="min-w-0 max-w-full rounded border bg-background px-2 py-1 text-xs"
                 aria-label="DNSSEC signing policy"
+                data-unadded={
+                  policyPicked
+                    ? "The DNSSEC signing policy is picked and the zone is not signed. Press Sign zone, or set the picker back to the default policy."
+                    : undefined
+                }
                 title="DNSSEC signing policy (applied by BIND9 and Technitium; PowerDNS ignores it)"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
               >
@@ -3084,10 +3147,80 @@ function DnssecCard({
         </div>
       </div>
 
-      {error && (
+      {error && !confirmUnsign && (
         <FormError className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1.5">
           {error}
         </FormError>
+      )}
+
+      <ConfirmModal
+        open={confirmUnsign}
+        title={`Unsign ${zoneName.replace(/\.$/, "")}`}
+        tone="destructive"
+        autoFocusCancel
+        confirmLabel="Unsign"
+        loading={unsignMut.isPending}
+        error={error}
+        requireCheckboxLabel="The parent zone holds no DS record for this zone, or I removed it and its TTL has run out."
+        onConfirm={() => unsignMut.mutate()}
+        onClose={() => {
+          setError(null);
+          setConfirmUnsign(false);
+        }}
+        message={
+          <div className="space-y-2">
+            <p>{UNSIGN_ORDER}</p>
+            <p>SpatiumDDI does not look at the parent zone.</p>
+            {dsRecords.length > 0 ? (
+              <>
+                <p>The DS records of this zone&apos;s keys:</p>
+                <ul className="space-y-1">
+                  {dsRecords.map((ds, idx) => (
+                    <li key={idx}>
+                      <code className="break-all font-mono text-[11px]">
+                        {ds}
+                      </code>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <p>
+                No DS records are reported for this zone here. A DS published
+                earlier, or for a zone signed elsewhere, can still be at the
+                parent.
+              </p>
+            )}
+          </div>
+        }
+      />
+
+      {!enabled && unsignedDs.length > 0 && (
+        <div>
+          <div className="mb-1 text-xs text-muted-foreground">
+            DS records the zone had when it was unsigned. None of them may stay
+            at the parent: remove any that is still there.
+          </div>
+          <ul className="space-y-1">
+            {unsignedDs.map((ds, idx) => (
+              <li
+                key={idx}
+                className="flex items-center gap-2 rounded border bg-background px-2 py-1.5"
+              >
+                <code className="flex-1 break-all font-mono text-[11px]">
+                  {ds}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => copyDs(idx, ds)}
+                  className="shrink-0 rounded border px-2 py-0.5 text-[10px] hover:bg-accent"
+                >
+                  {copiedIdx === idx ? "Copied" : "Copy"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {enabled && keys.length > 0 && (
@@ -3472,6 +3605,13 @@ function ZoneModalForm({
     // Both checks run, so a zone wrong in two ways names both reasons at
     // once instead of making the operator fix one to discover the other.
     const problems: string[] = [];
+    // A signing policy picked and not applied would be dropped (#6919), also
+    // when nothing else has changed.
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setError(unfinished);
+      return;
+    }
     // #2075 — a Primary NS that is not a host name stops BIND loading the
     // zone; a stored legacy value saved unchanged is let through (flagged).
     if (primaryNsBlocks && primaryNsErr) problems.push(primaryNsErr);
@@ -4681,7 +4821,13 @@ const ACK_LABELS: Record<string, string> = {
     "I understand this zone will be re-signed with new keys, and DNSSEC validation fails until I publish the new DS record at the registrar.",
   lost_update_grants:
     "I understand the listed dynamic-update grants will be deleted, and the clients using them can no longer update this zone.",
+  tsig_key_differs:
+    "I understand the listed TSIG keys have another secret or algorithm in the target group, and whatever holds the current one is refused after the move.",
 };
+
+/** A group's own generated key (the server's reserved ``spatium-`` prefix). */
+const isGeneratedTsigKey = (name: string) =>
+  name.trim().toLowerCase().startsWith("spatium-");
 
 export function MoveZoneModal({
   zone,
@@ -4694,6 +4840,7 @@ export function MoveZoneModal({
 }) {
   const [targetGroupId, setTargetGroupId] = useState("");
   const [acks, setAcks] = useState<Record<string, boolean>>({});
+  const [copyKeys, setCopyKeys] = useState(false);
   const [confirmName, setConfirmName] = useState("");
   const [error, setError] = useState("");
 
@@ -4703,17 +4850,26 @@ export function MoveZoneModal({
   });
 
   // Preview is a pure read, so it re-runs freely as the target changes.
-  const { data: preview, isFetching: previewing } = useQuery({
-    queryKey: ["zone-move-preview", zone.id, targetGroupId],
+  const {
+    data: preview,
+    isFetching: previewing,
+    isPlaceholderData,
+  } = useQuery({
+    queryKey: ["zone-move-preview", zone.id, targetGroupId, copyKeys],
     queryFn: () =>
-      dnsApi.previewZoneMove(zone.group_id, zone.id, targetGroupId),
+      dnsApi.previewZoneMove(zone.group_id, zone.id, targetGroupId, copyKeys),
     enabled: !!targetGroupId,
+    // Ticking "copy the keys" keeps the plan on screen while it is re-read;
+    // another target group starts from nothing.
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === targetGroupId ? previous : undefined,
   });
 
   // Clear stale acknowledgements when the target changes — a box ticked
   // for one group's consequences must not carry over to another's.
   useEffect(() => {
     setAcks({});
+    setCopyKeys(false);
   }, [targetGroupId]);
 
   const mut = useMutation({
@@ -4722,6 +4878,7 @@ export function MoveZoneModal({
         target_group_id: targetGroupId,
         confirmation_zone_name: confirmName,
         acknowledgements: Object.keys(acks).filter((k) => acks[k]),
+        ...(copyKeys && { copy_tsig_keys: true }),
       }),
     onSuccess: () => onMoved(targetGroupId),
     onError: (e: ApiError) => setError(formatApiError(e)),
@@ -4750,6 +4907,7 @@ export function MoveZoneModal({
   const canSubmit =
     !!targetGroupId &&
     !!preview &&
+    !isPlaceholderData &&
     !blocked &&
     allAcked &&
     nameOk &&
@@ -4805,7 +4963,7 @@ export function MoveZoneModal({
                 <code>{preview.dnssec_unsupported_drivers.join(", ")}</code>,
                 which cannot sign. It would keep reporting as signed while being
                 served unsigned. Unsign it first, or pick a BIND9 / PowerDNS
-                group.
+                group. {UNSIGN_ORDER}
               </div>
             )}
             {preview.technitium_api_refusal && (
@@ -4913,7 +5071,20 @@ export function MoveZoneModal({
                 Moving it would leave an undefined symbol in that group&rsquo;s{" "}
                 <code>named.conf</code>, which BIND rejects whole &mdash; the
                 entire target group would stop converging, not just this zone.
-                Create keys with those names there first.
+                {preview.key_names_lost.some((n) => !isGeneratedTsigKey(n)) &&
+                  "Copy the keys with this move, or create keys there first with the same name, algorithm and secret. "}
+                {preview.key_names_lost.some(isGeneratedTsigKey) && (
+                  <>
+                    <code>
+                      {preview.key_names_lost
+                        .filter(isGeneratedTsigKey)
+                        .join(", ")}
+                    </code>{" "}
+                    is this group&rsquo;s own generated key, which cannot be
+                    copied or created: take it out of the zone&rsquo;s
+                    address-match lists first, through the API.
+                  </>
+                )}
               </div>
             )}
 
@@ -4968,6 +5139,23 @@ export function MoveZoneModal({
                 )}
               </div>
             </div>
+
+            {(preview.keys_copyable?.length ?? 0) > 0 && (
+              <label className="flex items-start gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={copyKeys}
+                  onChange={(e) => setCopyKeys(e.target.checked)}
+                />
+                <span>
+                  Copy TSIG key(s){" "}
+                  <code>{preview.keys_copyable?.join(", ")}</code>, with their
+                  secret and algorithm, into{" "}
+                  <strong>{preview.target_group_name}</strong>.
+                </span>
+              </label>
+            )}
 
             {preview.warnings.length > 0 && (
               <ul className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
@@ -5170,6 +5358,8 @@ export function ZoneDetailView({
     mutationFn: () => dnsApi.syncZoneWithServer(group.id, zone.id, true),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
+      // The zone carries its create warning, which the sync can settle (#7266).
+      qc.invalidateQueries({ queryKey: ["dns-zones", group.id] });
       setSyncResult({ ok: true, ...res });
     },
     onError: (err) => {
@@ -5537,7 +5727,7 @@ export function ZoneDetailView({
             {zone.dnssec_multi_signer && (
               <span
                 className="inline-flex items-center rounded px-1.5 py-0.5 text-xs bg-destructive/15 text-destructive"
-                title="This zone is DNSSEC-signed on a group with more than one DNS server. Each server signs it with its own keys, so the DS published at the parent matches at most one of them and validating resolvers get SERVFAIL from the others. Keep one server in the group (disabling a server does not stop it serving the zone), or unsign the zone."
+                title={`This zone is DNSSEC-signed on a group with more than one DNS server. Each server signs it with its own keys, so the DS published at the parent matches at most one of them and validating resolvers get SERVFAIL from the others. Keep one server in the group (disabling a server does not stop it serving the zone), or unsign the zone. ${UNSIGN_ORDER}`}
               >
                 DNSSEC: multiple signers
               </span>
@@ -5829,7 +6019,7 @@ export function ZoneDetailView({
                 onSelect: () => setConfirmDelete(true),
                 disabled: !!zone.tailscale_tenant_id,
                 title: zone.tailscale_tenant_id
-                  ? "Delete the Tailscale tenant or unbind its DNS group to release this zone."
+                  ? "Unbind the DNS group on the Tailscale tenant to release this zone."
                   : undefined,
                 ...permissionGate(can("delete", "dns_zone"), NEEDS_ZONE_DELETE),
               },
@@ -6918,9 +7108,29 @@ type SyncResultPayload =
       pushed: number;
       pushed_records: SyncRecord[];
       push_errors: string[];
+      notes?: string[];
       queued_for_agent?: boolean;
     }
   | { ok: false; error: string };
+
+/** Things a sync found that are worth a look and are not errors (#7309). */
+function SyncNotes({ notes, total }: { notes: string[]; total?: number }) {
+  return (
+    <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+      <div className="mb-1 font-medium">Notes ({total ?? notes.length})</div>
+      <ul className="list-disc space-y-0.5 pl-4">
+        {notes.map((n, i) => (
+          <li key={i} className="font-mono break-all">
+            {n}
+          </li>
+        ))}
+      </ul>
+      {total !== undefined && total > notes.length && (
+        <p className="mt-1">{total - notes.length} more are not listed.</p>
+      )}
+    </div>
+  );
+}
 
 export function SyncResultModal({
   zoneName,
@@ -6973,6 +7183,7 @@ export function SyncResultModal({
     pushed,
     pushed_records,
     push_errors,
+    notes = [],
     queued_for_agent,
   } = result;
   const somethingHappened =
@@ -7082,6 +7293,7 @@ export function SyncResultModal({
               </ul>
             </div>
           )}
+          {notes.length > 0 && <SyncNotes notes={notes} />}
         </div>
 
         {!somethingHappened && (
@@ -7763,6 +7975,13 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
           description={
             <>
               {`Remove "${confirmDeleteServer.name}" (${confirmDeleteServer.host}:${confirmDeleteServer.port}) from this group? Its query log and RPZ history is kept; the rest is removed in the background.`}
+              {/* #7379 — as the DHCP delete says it. */}
+              {servers.length === 1 && !!zones?.length && (
+                <span className="mt-1 block text-amber-700 dark:text-amber-400">
+                  It is the only server in this group: with none left, no server
+                  managed by SpatiumDDI is given the group&rsquo;s zones.
+                </span>
+              )}
               <ServerDeleteAgentNote />
             </>
           }
@@ -7868,11 +8087,12 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
   const delMut = useMutation({
     // The modal lists the blocking lists scoped to the view, so confirming
     // it is the acknowledgement the API asks for (#2275).
-    mutationFn: (id: string) =>
+    mutationFn: ({ id, refuse }: { id: string; refuse: boolean }) =>
       dnsApi.deleteView(group.id, id, {
         acknowledgeBlocklistDetach: blocklists.some((b) =>
           b.applied_view_ids?.includes(id),
         ),
+        acknowledgeRefusedClients: refuse,
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dns-views", group.id] });
@@ -7881,6 +8101,9 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
     },
     // A refusal stays in the open confirm (announced there).
   });
+  // #7378 — the delete that would leave clients no view answers: the open
+  // confirm says so, and its button then acknowledges it.
+  const delRefuses = acknowledgeAsk(delMut.error, VIEW_CLIENTS_REFUSED);
 
   return (
     <div>
@@ -8095,7 +8318,7 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
         <ConfirmModal
           open
           title={`Delete view "${confirmDelete.name}"?`}
-          confirmLabel="Delete view"
+          confirmLabel={delRefuses ? "Delete anyway" : "Delete view"}
           tone="destructive"
           loading={delMut.isPending}
           error={
@@ -8105,7 +8328,12 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
             setConfirmDelete(null);
             delMut.reset();
           }}
-          onConfirm={() => delMut.mutate(confirmDelete.id)}
+          onConfirm={() =>
+            delMut.mutate({
+              id: confirmDelete.id,
+              refuse: delRefuses !== null,
+            })
+          }
           message={
             <div className="space-y-2 text-sm">
               <p>
@@ -8341,8 +8569,17 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       .map((l) => l.trim())
       .filter(Boolean);
 
+  // #7378 — the refused Save that would leave clients no view answers, kept
+  // so that confirming sends it again with the acknowledgement.
+  const [refused, setRefused] = useState<{
+    message: string;
+    payload: Partial<DNSView>;
+  } | null>(null);
+
   const saveMut = useMutation({
-    mutationFn: (payload: Partial<DNSView>) =>
+    mutationFn: (
+      payload: Partial<DNSView> & { acknowledge_refused_clients?: boolean },
+    ) =>
       view
         ? dnsApi.updateView(groupId, view.id, payload)
         : dnsApi.createView(groupId, payload),
@@ -8352,7 +8589,14 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-blocklists"] });
       onClose();
     },
-    onError: (e: ApiError) => setError(formatApiError(e, "Save failed")),
+    onError: (e: ApiError, payload) => {
+      const message = acknowledgeAsk(e, VIEW_CLIENTS_REFUSED);
+      if (message) setRefused({ message, payload });
+      else {
+        setRefused(null);
+        setError(formatApiError(e, "Save failed"));
+      }
+    },
   });
 
   function submit(e: React.FormEvent) {
@@ -8481,6 +8725,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           Order is a whole number, 0 or higher; lower is evaluated first. Views
           are evaluated low order first, and a client is served by the first
           view it matches — so put the most specific view above the catch-all.
+          Once a group has a view, a client that matches none is refused.
         </p>
 
         <Field label="Description">
@@ -8652,6 +8897,24 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           </button>
         </div>
       </form>
+
+      <ConfirmModal
+        open={refused !== null}
+        title="Refuse the clients that match no view?"
+        message={refused?.message}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={saveMut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() =>
+          saveMut.mutate({
+            ...refused!.payload,
+            acknowledge_refused_clients: true,
+          })
+        }
+        onClose={() => setRefused(null)}
+      />
 
       {showSubnets && (
         <SubnetPickerModal
@@ -9557,6 +9820,7 @@ function TrustAnchorEditor({
   locked: boolean;
   canWrite: boolean;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [zone, setZone] = useState(".");
   const [algorithm, setAlgorithm] = useState("8");
@@ -9569,10 +9833,15 @@ function TrustAnchorEditor({
   const addMut = useMutation({
     mutationFn: (d: Omit<DNSTrustAnchor, "id" | "added_at">) =>
       dnsApi.addTrustAnchor(groupId, d),
-    onSuccess: () => {
-      refresh();
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
       setKeyTag("");
       setPublicKey("");
+    },
+    onSuccess: refresh,
+    onError: (_e, sent) => {
+      setKeyTag(putBack(String(sent.key_tag)));
+      setPublicKey(putBack(sent.public_key));
     },
   });
   const delMut = useMutation({
@@ -9631,7 +9900,7 @@ function TrustAnchorEditor({
                 aria-label={`Delete trust anchor ${a.zone_name} ${a.key_tag}`}
                 disabled={delMut.isPending || !canWrite}
                 {...permissionGate(canWrite, NEEDS_SUPERADMIN)}
-                onClick={() => delMut.mutate(a.id)}
+                onClick={(ev) => singlePress(ev, () => delMut.mutate(a.id))}
                 className="text-destructive hover:underline disabled:opacity-50"
               >
                 Delete
@@ -10286,7 +10555,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   }
 
   return (
-    <div className="space-y-5 max-w-xl">
+    // #6914: off while its own Save runs, whose answer fills every box again.
+    <fieldset
+      disabled={saveMut.isPending || checking}
+      className="min-w-0 space-y-5 max-w-xl"
+    >
       <div className="flex items-center justify-between">
         <p className="text-xs text-muted-foreground">
           Zone/view overrides take precedence over server defaults.
@@ -11570,7 +11843,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           </>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -14251,6 +14524,7 @@ export function BlocklistDetail({
   list: DNSBlockList;
   onBack: () => void;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   // Every blocklist write takes a superadmin (blocklist_router.py).
   const { isSuperadmin, can } = useDnsGrants();
@@ -14262,6 +14536,8 @@ export function BlocklistDetail({
   const [newReason, setNewReason] = useState("");
   const [bulkText, setBulkText] = useState("");
   const [showBulk, setShowBulk] = useState(false);
+  // #6753: as the single Add, which covers what is under the name.
+  const [bulkSubdomains, setBulkSubdomains] = useState(true);
   // A refused Add Domains is said inside the dialog (#5211).
   const [bulkErr, setBulkErr] = useState<string | null>(null);
   // What the last Bulk Add Domains did; it stays beside the Bulk add control
@@ -14299,19 +14575,30 @@ export function BlocklistDetail({
   });
   const exceptions = exceptionsData ?? [];
 
+  // #6914: the add boxes are emptied at the press (putBack), and what a
+  // refusal says is kept here, as a later add resets the mutation's error.
+  const [addRefused, setAddRefused] = useState<string | null>(null);
+  const [excRefused, setExcRefused] = useState<string | null>(null);
   const addEntry = useMutation({
-    onMutate: () => setBulkResult(null),
-    // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
-    // per-entry via the Subdomains column after adding.
-    mutationFn: () =>
-      dnsBlocklistApi.addEntry(list.id, {
-        domain: newDomain,
-        reason: newReason || undefined,
-      }),
-    onSuccess: () => {
+    onMutate: () => {
+      setBulkResult(null);
+      setAddRefused(null);
       setNewDomain("");
       setNewReason("");
-      qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] });
+    },
+    // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
+    // per-entry via the Subdomains column after adding.
+    mutationFn: (sent: { domain: string; reason: string }) =>
+      dnsBlocklistApi.addEntry(list.id, {
+        domain: sent.domain,
+        reason: sent.reason || undefined,
+      }),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
+    onError: (e: unknown, sent) => {
+      setAddRefused(`Add: ${formatApiError(e, "Could not add the domain")}`);
+      setNewDomain(putBack(sent.domain));
+      setNewReason(putBack(sent.reason));
     },
   });
   const bulkAdd = useMutation({
@@ -14322,6 +14609,7 @@ export function BlocklistDetail({
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean),
+        bulkSubdomains,
       ),
     // A retry drops the last refusal while it runs.
     onMutate: () => {
@@ -14352,15 +14640,21 @@ export function BlocklistDetail({
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
   });
   const addException = useMutation({
-    mutationFn: () =>
-      dnsBlocklistApi.addException(list.id, {
-        domain: excDomain,
-        reason: excReason,
-      }),
-    onSuccess: () => {
+    mutationFn: (sent: { domain: string; reason: string }) =>
+      dnsBlocklistApi.addException(list.id, sent),
+    onMutate: () => {
+      setExcRefused(null);
       setExcDomain("");
       setExcReason("");
-      qc.invalidateQueries({ queryKey: ["dns-blocklist-exceptions", list.id] });
+    },
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["dns-blocklist-exceptions", list.id] }),
+    onError: (e: unknown, sent) => {
+      setExcRefused(
+        `Add exception: ${formatApiError(e, "Could not add the exception")}`,
+      );
+      setExcDomain(putBack(sent.domain));
+      setExcReason(putBack(sent.reason));
     },
   });
   const deleteException = useMutation({
@@ -14503,7 +14797,7 @@ export function BlocklistDetail({
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
                   if (can("write", "dns_blocklist") && !newTooLong)
-                    addEntry.mutate();
+                    addEntry.mutate({ domain: newDomain, reason: newReason });
                 }
               }}
             />
@@ -14517,13 +14811,16 @@ export function BlocklistDetail({
                   e.preventDefault();
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
-                  if (can("write", "dns_blocklist")) addEntry.mutate();
+                  if (can("write", "dns_blocklist"))
+                    addEntry.mutate({ domain: newDomain, reason: newReason });
                 }
               }}
             />
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-              onClick={() => addEntry.mutate()}
+              onClick={() =>
+                addEntry.mutate({ domain: newDomain, reason: newReason })
+              }
               disabled={!newDomain || newTooLong}
               {...permissionGate(
                 can("write", "dns_blocklist"),
@@ -14549,7 +14846,7 @@ export function BlocklistDetail({
           <FormError>
             {newTooLong
               ? `Add: the name is too long (over the ${BLOCKLIST_DOMAIN_MAX}-character limit)`
-              : refusal(addEntry, "Add", "Could not add the domain")}
+              : addRefused}
           </FormError>
           {bulkResult && (
             <p role="status" className="text-xs text-muted-foreground">
@@ -14668,10 +14965,12 @@ export function BlocklistDetail({
                       )}
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          armRemovalFocus();
-                          deleteEntry.mutate(e.id);
-                        }}
+                        onClick={(ev) =>
+                          singlePress(ev, () => {
+                            armRemovalFocus();
+                            deleteEntry.mutate(e.id);
+                          })
+                        }
                         title={
                           e.source === "manual"
                             ? "Remove entry"
@@ -14742,7 +15041,9 @@ export function BlocklistDetail({
           />
           <button
             className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-            onClick={() => addException.mutate()}
+            onClick={() =>
+              addException.mutate({ domain: excDomain, reason: excReason })
+            }
             disabled={!excDomain}
             {...permissionGate(
               can("write", "dns_blocklist"),
@@ -14752,13 +15053,7 @@ export function BlocklistDetail({
             Add
           </button>
         </div>
-        <FormError className="px-2 pt-2">
-          {refusal(
-            addException,
-            "Add exception",
-            "Could not add the exception",
-          )}
-        </FormError>
+        <FormError className="px-2 pt-2">{excRefused}</FormError>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] text-sm">
             <thead>
@@ -14820,10 +15115,12 @@ export function BlocklistDetail({
                       </button>
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          armRemovalFocus();
-                          deleteException.mutate(ex.id);
-                        }}
+                        onClick={(ev) =>
+                          singlePress(ev, () => {
+                            armRemovalFocus();
+                            deleteException.mutate(ex.id);
+                          })
+                        }
                         title="Remove exception"
                         aria-label="Remove exception"
                         {...permissionGate(
@@ -14878,6 +15175,14 @@ export function BlocklistDetail({
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
             />
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={bulkSubdomains}
+                onChange={(e) => setBulkSubdomains(e.target.checked)}
+              />
+              Also block every subdomain of each domain
+            </label>
             <FormError>{bulkErr}</FormError>
             <Btns
               onClose={() => setShowBulk(false)}
@@ -15338,6 +15643,13 @@ export function SyncWithServersResultModal({
               />
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-2 text-xs">
+              {(result.total_repaired ?? 0) > 0 && (
+                <SyncStat
+                  label="Records repaired"
+                  value={result.total_repaired ?? 0}
+                  accent="good"
+                />
+              )}
               <SyncStat
                 label="Records pushed"
                 value={result.total_pushed - (result.total_queued ?? 0)}
@@ -15389,8 +15701,12 @@ export function SyncWithServersResultModal({
                   (srv.result?.zones_pushed_to_server?.length ?? 0) > 0 ||
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
                   (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0 ||
+                  (srv.result?.notes?.length ?? 0) > 0 ||
                   (srv.result?.items ?? []).some(
-                    (it) => (it.push_errors?.length ?? 0) > 0 || !!it.error,
+                    (it) =>
+                      (it.push_errors?.length ?? 0) > 0 ||
+                      !!it.error ||
+                      !!it.repaired,
                   )
                 }
               >
@@ -15503,6 +15819,12 @@ export function SyncWithServersResultModal({
                           </ul>
                         </div>
                       )}
+                      {(srv.result.notes?.length ?? 0) > 0 && (
+                        <SyncNotes
+                          notes={srv.result.notes ?? []}
+                          total={srv.result.notes_total}
+                        />
+                      )}
                       {srv.result.zones_skipped_system.length > 0 && (
                         <div className="text-[11px] text-muted-foreground">
                           Zones not imported or synced:{" "}
@@ -15544,10 +15866,9 @@ export function SyncWithServersResultModal({
                                     {item.server_records}
                                   </td>
                                   <td className="px-3 py-1 tabular-nums text-emerald-600">
-                                    {item.imported || "—"}
                                     {item.repaired
-                                      ? `, ${item.repaired} repaired`
-                                      : ""}
+                                      ? `${item.imported ? `${item.imported}, ` : ""}${item.repaired} repaired`
+                                      : item.imported || "—"}
                                   </td>
                                   <td
                                     className={`px-3 py-1 tabular-nums ${item.queued_for_agent ? "text-amber-600" : "text-emerald-600"}`}

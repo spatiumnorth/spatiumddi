@@ -105,9 +105,8 @@ class NetworkDevice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # v3_priv_protocol: DES | 3DES | AES128 | AES192 | AES256
     v3_priv_protocol: Mapped[str | None] = mapped_column(String(16), nullable=True)
     v3_priv_key_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
-    # Reserved for future VRF / SNMPv3 context support. The poller does
-    # not loop over VRFs in v1 — column exists so we can populate it
-    # without a follow-up migration.
+    # Sent with every SNMPv3 request of the device (#7580). One context per
+    # device: walking one VRF after the other is not built yet.
     v3_context_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # ── Polling cadence + scope ────────────────────────────────────────

@@ -54,13 +54,21 @@ def _server_summary(result: Any) -> dict[str, Any]:
     """The part of one server's result worth keeping on the job.
 
     A 20,000-zone result carries 20,000 per-zone items; only the ones that
-    failed (capped) are kept, the rest are counted.
+    failed and the ones with repaired records (each capped) are kept, the rest
+    are counted.
     """
     summary = result.model_dump(mode="json", exclude={"items", "zones_on_server"})
     summary["zones_on_server_count"] = len(result.zones_on_server)
     failed = [i for i in result.items if i.error or i.push_errors]
     summary["failed_items"] = [i.model_dump(mode="json") for i in failed[: sj.MAX_FAILED_ITEMS]]
     summary["failed_items_total"] = len(failed)
+    notes = [f"{i.zone}: {n}" for i in result.items for n in i.notes]
+    summary["notes"] = notes[: sj.MAX_FAILED_ITEMS]
+    summary["notes_total"] = len(notes)
+    # #7436 — zones that did not fail but had damaged records repaired.
+    repaired = [i for i in result.items if i.repaired and not (i.error or i.push_errors)]
+    summary["repaired_items"] = [i.model_dump(mode="json") for i in repaired[: sj.MAX_FAILED_ITEMS]]
+    summary["repaired_items_total"] = len(repaired)
     return summary
 
 
@@ -274,6 +282,8 @@ async def _walk(
             job["total_pushed"] += result.total_pushed
             job["total_queued"] += result.total_queued
             job["total_push_errors"] += result.total_push_errors
+            # ``get``: a job queued before the upgrade has no such key.
+            job["total_repaired"] = job.get("total_repaired", 0) + result.total_repaired
         except sj.SyncClaimLost:
             raise
         except Exception as exc:  # noqa: BLE001 — per-server isolation
@@ -318,6 +328,7 @@ async def _walk(
                         "total_imported": job["total_imported"],
                         "total_pushed": job["total_pushed"],
                         "total_push_errors": job["total_push_errors"],
+                        "total_repaired": job.get("total_repaired", 0),
                     },
                 )
             )

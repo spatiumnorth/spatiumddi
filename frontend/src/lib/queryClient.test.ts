@@ -1,4 +1,9 @@
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import {
+  MutationObserver,
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -110,6 +115,26 @@ describe("query retry (#2944)", () => {
       client.clear();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("a write without a network (#6920)", () => {
+  it("fails at once and is not sent later", async () => {
+    const send = vi.fn(() => Promise.reject(new Error("Network Error")));
+    onlineManager.setOnline(false);
+    try {
+      const m = new MutationObserver(queryClient, { mutationFn: send });
+      m.mutate().catch(() => {});
+      await vi.waitFor(() => expect(m.getCurrentResult().isError).toBe(true));
+      expect(m.getCurrentResult().isPaused).toBe(false);
+      expect(m.getCurrentResult().error?.message).toBe("Network Error");
+      onlineManager.setOnline(true);
+      await queryClient.resumePausedMutations();
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      onlineManager.setOnline(true);
+      queryClient.getMutationCache().clear();
     }
   });
 });

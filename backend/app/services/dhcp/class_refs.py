@@ -40,6 +40,8 @@ _GENERATED_RE = re.compile(r"^(pxe-[0-9a-f]{8}-[0-9a-f]{8}|voip-[0-9a-f]{8})$")
 # a pool's restriction (``is_builtin_or_generated``): Kea evaluates it only
 # after it has picked the pool, so a pool restricted to it would serve no one.
 _GENERATED_BOOT_RE = re.compile(r"^pxe-[0-9a-f]{8}-[0-9a-f]{8}-boot$")
+# The second class of a phone profile without a match (#6420).
+_GENERATED_PHONE_OPTIONS_RE = re.compile(r"^voip-[0-9a-f]{8}-options$")
 
 
 # Prefix of the class a device policy compiles to (``slugify_class_name``).
@@ -63,7 +65,7 @@ def reserved_name_reason(name: str) -> str | None:
         return f"names starting with {name[: name.index('_') + 1].upper()} are reserved by Kea"
     if name.startswith(_DEVICE_POLICY_PREFIX):
         return f"names starting with '{_DEVICE_POLICY_PREFIX}' are generated from device policies"
-    if _GENERATED_RE.match(name) or _GENERATED_BOOT_RE.match(name):
+    if any(r.match(name) for r in (_GENERATED_RE, _GENERATED_BOOT_RE, _GENERATED_PHONE_OPTIONS_RE)):
         return f"'{name}' is a name generated for a PXE / phone profile"
     return None
 
@@ -157,6 +159,20 @@ async def classes_testing_membership(
         if calls_member(expr, name):
             out.append(cname)
     return out
+
+
+async def policies_testing_membership(
+    db: AsyncSession, group_id: uuid.UUID, name: str
+) -> list[str]:
+    """Device policies whose match expression override calls ``member('<name>')``."""
+    rows = (
+        await db.execute(
+            select(DHCPDevicePolicy.name, DHCPDevicePolicy.match_override)
+            .where(DHCPDevicePolicy.group_id == group_id)
+            .order_by(DHCPDevicePolicy.name)
+        )
+    ).all()
+    return [pname for pname, expr in rows if expr and calls_member(expr, name)]
 
 
 def describe_pools(pools: list[tuple[str, str, str]]) -> str:

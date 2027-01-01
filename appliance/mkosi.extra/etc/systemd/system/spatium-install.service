@@ -1,6 +1,8 @@
 [Unit]
 Description=SpatiumDDI installer wizard (runs when boot cmdline has spatium-mode=install)
 ConditionKernelCommandLine=spatium-mode=install
+# #6472 — never give up: each shell the operator leaves is one restart.
+StartLimitIntervalSec=0
 # NOTE: do NOT use `Conflicts=getty@tty1.service` here. systemd
 # evaluates Conflicts= at unit-load time even when the unit's
 # ConditionKernelCommandLine prevents activation — so on the
@@ -23,14 +25,9 @@ After=systemd-networkd.service
 [Service]
 Type=idle
 ExecStartPre=-/usr/bin/systemctl stop getty@tty1.service
-# bash -x forces the trace flag from line 1, so any bail in the
-# pre-set-x setup block (lines 19-50 in the script) writes trace
-# lines to stderr (tty1) before the on_failure handler kicks in.
-# Once the script reaches `exec 19> $TRACE_LOG; export BASH_XTRACEFD=19`
-# (line 41/49), subsequent trace output is captured to the trace log
-# instead. Belt-and-braces diagnostic — set -x at line 51 still
-# enables locally too, so removing `-x` here is harmless.
-ExecStart=/bin/bash -x /usr/local/bin/spatium-install
+# #6472 — spatium-install-console runs the wizard once per boot, then hands
+# out a shell.
+ExecStart=/usr/local/bin/spatium-install-console
 StandardInput=tty
 StandardOutput=tty
 StandardError=tty
@@ -41,11 +38,12 @@ TTYVTDisallocate=yes
 KillMode=process
 IgnoreSIGPIPE=no
 SendSIGHUP=yes
-# DO NOT auto-restart. The wizard handles its own failure path
-# (drops to shell with an error). Restarting would loop the
-# operator back to question 1, which is what they hit before
-# the kernel-console-spam fix landed.
-Restart=no
+# #6472 — restart when the shell the wizard leaves (Cancel, a failure) is
+# exited, or tty1 stays black. The wizard itself is never started again:
+# that would loop the operator back to question 1, or run an unattended
+# install again after one that failed. See spatium-install-console.
+Restart=always
+RestartSec=1
 
 [Install]
 WantedBy=multi-user.target

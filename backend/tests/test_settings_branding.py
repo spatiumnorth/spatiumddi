@@ -219,13 +219,17 @@ async def test_rejects_overlong_title_and_base_url_naming_the_field(
     )
     assert resp.status_code == 422, resp.text
     assert f"{field} must be {limit} characters or fewer" in resp.text
+    longest = "a" * limit
+    if field == "app_base_url":
+        longest = "https://" + "a" * (limit - len("https://"))
     ok = await client.put(
         "/api/v1/settings",
         headers={"Authorization": f"Bearer {token}"},
-        json={field: "a" * limit},
+        # An External URL also has to be an address (#6587).
+        json={field: longest},
     )
     assert ok.status_code == 200, ok.text
-    assert ok.json()[field] == "a" * limit
+    assert ok.json()[field] == longest
 
 
 @pytest.mark.asyncio

@@ -42,6 +42,13 @@ export function Btns({
 
 export type ApiError = { response?: { data?: { detail?: unknown } } };
 
+/** #7557 — the row the request named has gone or was replaced meanwhile, so the
+ * list on screen is out of date and wants reading again. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function isGone(e: unknown): boolean {
+  return (e as { response?: { status?: number } })?.response?.status === 404;
+}
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function errMsg(e: unknown, fallback = "Request failed"): string {
   // A Save refused before it was sent (#5178) carries its own reason.

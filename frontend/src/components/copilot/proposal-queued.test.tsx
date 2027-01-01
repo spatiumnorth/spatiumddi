@@ -93,4 +93,22 @@ describe("a Copilot proposal", () => {
     expect(screen.queryByText("approved")).toBeNull();
     expect(screen.getAllByText(/driver exploded/).length).toBeGreaterThan(0);
   });
+
+  it("an approve whose change was not made does not read approved (#7424)", async () => {
+    proposal = {
+      ...base,
+      operation: "approve_change_request",
+      result: {
+        id: "cr-1",
+        state: "executed",
+        result: { idempotent: true, not_made: "the lock was lifted" },
+      },
+    };
+    show();
+    expect(await screen.findByText("not carried out")).toBeTruthy();
+    expect(screen.queryByText("approved")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Approved, but the change was not made: the lock was lifted.",
+    );
+  });
 });

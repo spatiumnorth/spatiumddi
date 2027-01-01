@@ -395,12 +395,15 @@ async def test_an_imported_zone_takes_changes(
 async def test_a_zone_left_waiting_is_taken_as_there(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, driver: str
 ) -> None:
-    """A zone imported before the upgrade, or a reverse zone that is at the
-    provider already: the retry finds it, and its changes go out."""
+    """A zone imported from the provider before the upgrade: the retry finds
+    it, and its changes go out. A zone that was not read from there is left
+    alone (#7266)."""
     world = install(monkeypatch, driver)
     _live(world, driver)
     grp, srv = await _group(db_session, driver)
-    zone = DNSZone(group_id=grp.id, name=ZONE, zone_type="primary", kind="forward")
+    zone = DNSZone(
+        group_id=grp.id, name=ZONE, zone_type="primary", kind="forward", import_source=driver
+    )
     db_session.add(zone)
     await db_session.flush()
     await record_ops.provision_zone_at_agentless_servers(db_session, zone)

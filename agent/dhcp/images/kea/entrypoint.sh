@@ -243,6 +243,12 @@ supervise_radvd() {
     return 0
 }
 
+# #7209 — a restarted container keeps Kea's file and may have a new address;
+# its HA listener is rewritten before Kea reads it. Never stops the start.
+# shellcheck disable=SC2086
+$RUN_AS python3 -m spatium_dhcp_agent.ha_peers "$KEA_CFG" \
+    "${CACHE_DIR:-/var/lib/spatium-dhcp-agent}" || true
+
 supervise_kea &
 KEA_PID=$!
 

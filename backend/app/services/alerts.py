@@ -97,6 +97,7 @@ from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 # deliberately not in ``RULE_TYPES`` (operators cannot create one).
 from app.services.ipam.mac_history import OBSERVED_SOURCES
 from app.services.ipam.new_device import TYPED_SOURCES
+from app.services.ipam.renewal_blind import holds_blind_lease, seen_only_by_blind_lease
 from app.services.upgrades.alerts import (
     RULE_TYPE_CLUSTER_UPGRADE_FAILED as _CLUSTER_UPGRADE_FAILED,
 )
@@ -610,6 +611,8 @@ RULE_TYPE_DHCP_DISCOVER_FLOOD = "dhcp_discover_flood"
 # observations through the same report the group's Windows failover panel
 # shows, so the alarm and the panel cannot disagree.
 RULE_TYPE_DHCP_SCOPE_UNCOORDINATED = "dhcp_scope_uncoordinated"
+# #7219 — how long a Kea HA pair must serve apart before the rule says so.
+_DHCP_PAIR_ALONE_GRACE = timedelta(minutes=5)
 
 # Issue #2899 — a DHCP server group in ``direct`` socket mode (Kea raw
 # sockets) behind the MetalLB DHCP relay VIP. kube-proxy keeps about one relay
@@ -1469,6 +1472,9 @@ async def _matching_ip_free_but_responding_subjects(
                     IPAddress.status == "available",
                     IPAddress.last_seen_at.is_not(None),
                     IPAddress.last_seen_at >= cutoff,
+                    # #6155 — a lease that shows no renewals being listed
+                    # is not the host answering.
+                    ~func.coalesce(seen_only_by_blind_lease(), False),
                 )
                 .limit(_IP_HYGIENE_MAX_EVENTS)
             )
@@ -1507,6 +1513,8 @@ async def _matching_stale_reservation_subjects(
                     IPAddress.status.in_(("reserved", "static_dhcp")),
                     IPAddress.last_seen_at.is_not(None),
                     IPAddress.last_seen_at < cutoff,
+                    # #6155 — unseen is not gone when renewals cannot be seen.
+                    ~holds_blind_lease(),
                 )
                 .limit(_IP_HYGIENE_MAX_EVENTS)
             )
@@ -5028,7 +5036,10 @@ async def _matching_dnssec_multi_signer_subjects(
     agent DNS server (#1762). Critical: it is an outage for validating
     resolvers, not an early warning. Auto-resolves when the zone is unsigned
     or the group is back to one server."""
-    from app.services.dns.dnssec_signers import multi_signer_zones  # noqa: PLC0415
+    from app.services.dns.dnssec_signers import (  # noqa: PLC0415
+        UNSIGN_ORDER,
+        multi_signer_zones,
+    )
 
     matches: list[tuple[str, str, str, str | None]] = []
     for zone, n in await multi_signer_zones(db):
@@ -5042,7 +5053,7 @@ async def _matching_dnssec_multi_signer_subjects(
                     f"published at the parent matches at most one of them, so validating "
                     f"resolvers that reach another server get SERVFAIL. Keep one server in "
                     f"the group (delete or move the others; disabling a server does not "
-                    f"stop it serving the zone), or unsign the zone."
+                    f"stop it serving the zone), or unsign the zone. {UNSIGN_ORDER}"
                 ),
                 "critical",
             )
@@ -5052,7 +5063,8 @@ async def _matching_dnssec_multi_signer_subjects(
 
 async def _matching_dhcp_scope_uncoordinated_subjects(
     db: AsyncSession,
-    rule: AlertRule,  # noqa: ARG001
+    rule: AlertRule,
+    now: datetime | None = None,
 ) -> list[tuple[str, str, str, str | None]]:
     """``dhcp_scope_uncoordinated`` — every scope the group failover report
     (#1110) marks ``uncoordinated``, in every group with a Windows member.
@@ -5061,6 +5073,9 @@ async def _matching_dhcp_scope_uncoordinated_subjects(
     deliberately not a match: it is a read failure the panel already shows,
     and paging on it would page on every denied read. Auto-resolves when the
     poll next reads the scope in a relationship, or on one server only.
+
+    Kea groups are added by the two matches below: ``standalone`` (#2969) and
+    an HA-mode pair that does not work (#7219).
     """
     from app.models.dhcp import DHCPServer, DHCPServerGroup  # noqa: PLC0415
     from app.services.dhcp.windows_failover_report import (  # noqa: PLC0415
@@ -5099,6 +5114,7 @@ async def _matching_dhcp_scope_uncoordinated_subjects(
                 )
             )
     matches.extend(await _standalone_kea_group_matches(db))
+    matches.extend(await _unpaired_kea_group_matches(db, rule, now or datetime.now(UTC)))
     return matches
 
 
@@ -5115,7 +5131,8 @@ async def _standalone_kea_group_matches(
     failover report above already reports each of its scopes uncoordinated
     (a mixed group is, #1110), and a second, group-level event for the same
     fault would page twice. An inactive scope is not rendered into any
-    bundle, so it is not served and does not count."""
+    bundle, so it is not served and does not count. A paused server (#182)
+    is not counted: the operator is working on it."""
     from app.models.dhcp import DHCPScope, DHCPServer, DHCPServerGroup  # noqa: PLC0415
 
     kea_count = func.count(DHCPServer.id)
@@ -5134,6 +5151,7 @@ async def _standalone_kea_group_matches(
             .where(
                 DHCPServerGroup.mode == "standalone",
                 DHCPServer.driver == "kea",
+                DHCPServer.maintenance_mode.is_(False),
                 ~has_windows,
             )
             .group_by(DHCPServerGroup.id, DHCPServerGroup.name)
@@ -5156,11 +5174,162 @@ async def _standalone_kea_group_matches(
                 f"DHCP server group '{name}' is standalone but has {n} Kea servers "
                 "serving the same scopes with no coordination: each can hand the "
                 "same address to a different client. Set the group mode to "
-                "hot-standby or load-balancing, or keep one Kea server in it.",
+                "hot-standby or load-balancing and an HA Peer URL on each server, "
+                "or keep one Kea server in it.",
                 "critical",
             )
         )
     return out
+
+
+def _kea_serves_alone(server: Any, now: datetime) -> bool:
+    """#7219 — whether an HA participant is known to hand out addresses without
+    its partner. Either its Kea says ``partner-down``, or its agent refused the
+    configuration and reports no HA state, so what it still runs has no failover.
+    A report older than ``PARTNER_REPORT_MAX_AGE`` says nothing: a server that
+    is switched off keeps its last ``ha_state``."""
+    from app.services.agents.config_apply import STATUS_REVERTED  # noqa: PLC0415
+    from app.services.dhcp.config_bundle import PARTNER_REPORT_MAX_AGE  # noqa: PLC0415
+
+    def _fresh(at: datetime | None) -> bool:
+        return at is not None and now - at <= PARTNER_REPORT_MAX_AGE
+
+    if _fresh(server.ha_last_heartbeat_at):
+        return server.ha_state == "partner-down"
+    return server.config_apply_status == STATUS_REVERTED and _fresh(server.agent_last_seen)
+
+
+async def _unpaired_kea_group_matches(
+    db: AsyncSession,
+    rule: AlertRule | None,
+    now: datetime,
+) -> list[tuple[str, str, str, str | None]]:
+    """#7219 — a hot-standby / load-balancing group whose Kea servers serve the
+    same scopes on their own: no failover renders (``kea_ha_members``, the rule
+    the config bundle follows), or both partners serve alone
+    (``_kea_serves_alone``). One partner in ``partner-down`` while the other is
+    off or paused is a plain failover, not a match.
+
+    It must hold for ``_DHCP_PAIR_ALONE_GRACE`` before it matches, so a restart
+    or a pair being set up stays quiet. The start of that wait is kept in Redis;
+    an event that is already open does not wait again.
+    """
+    from app.models.dhcp import (  # noqa: PLC0415
+        HA_MODES,
+        DHCPScope,
+        DHCPServer,
+        DHCPServerGroup,
+    )
+    from app.services.dhcp.ha_members import kea_ha_members  # noqa: PLC0415
+
+    groups = (
+        (await db.execute(select(DHCPServerGroup).order_by(DHCPServerGroup.name))).scalars().all()
+    )
+    # subject id -> (group name, message), or None where the pair is fine or the
+    # group is no pair: that forgets its wait, so a group made a pair again
+    # waits anew.
+    found: dict[str, tuple[str, str] | None] = {}
+    for group in groups:
+        subject = f"{group.id}:ha-alone"
+        found[subject] = None
+        if group.mode not in HA_MODES:
+            continue
+        servers = list(
+            (await db.execute(select(DHCPServer).where(DHCPServer.server_group_id == group.id)))
+            .scalars()
+            .all()
+        )
+        kea = [s for s in servers if s.driver == "kea"]
+        # A group with a Windows member is the failover report's (#1110).
+        if len(kea) < 2 or any(s.driver == "windows_dhcp" for s in servers):
+            continue
+        has_scope = await db.scalar(
+            select(DHCPScope.id)
+            .where(DHCPScope.group_id == group.id, DHCPScope.is_active.is_(True))
+            .limit(1)
+        )
+        if has_scope is None:
+            continue
+        pair = kea_ha_members(group.mode, kea).participants[:2]
+        if not pair:
+            active = [s for s in kea if not s.maintenance_mode]
+            if len(active) < 2:
+                continue
+            missing = ", ".join(sorted(s.name for s in active if not s.ha_peer_url))
+            found[subject] = (
+                group.name,
+                f"DHCP server group '{group.name}' is {group.mode} but has no failover: "
+                f"no HA Peer URL on {missing}. Its {len(active)} Kea servers serve the "
+                "same scopes on their own, and each can hand the same address to a "
+                "different client. Set an HA Peer URL on each server, or keep one Kea "
+                "server in the group.",
+            )
+        elif all(not s.maintenance_mode and _kea_serves_alone(s, now) for s in pair):
+            names = " and ".join(f"'{s.name}'" for s in pair)
+            found[subject] = (
+                group.name,
+                f"DHCP server group '{group.name}' is {group.mode}, but {names} are both "
+                "serving without each other (partner-down, or running an old "
+                "configuration after refusing the failover one), and each can hand the "
+                "same address to a different client. Check that each can reach the "
+                "other's HA Peer URL, and each server's configuration status.",
+            )
+
+    if not found:
+        return []
+    open_subjects: set[str] = set()
+    if rule is not None:
+        open_subjects = set(
+            (
+                await db.execute(
+                    select(AlertEvent.subject_id).where(
+                        AlertEvent.rule_id == rule.id,
+                        AlertEvent.resolved_at.is_(None),
+                        AlertEvent.subject_id.in_(list(found)),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    waited = await _held_for_dhcp_pair_grace(
+        {subject: hit is not None for subject, hit in found.items()}, now
+    )
+    return [
+        (subject, f"{hit[0]} (failover)", hit[1], "critical")
+        for subject, hit in found.items()
+        if hit is not None and (subject in waited or subject in open_subjects)
+    ]
+
+
+async def _held_for_dhcp_pair_grace(holding: dict[str, bool], now: datetime) -> set[str]:
+    """The subjects that have held for ``_DHCP_PAIR_ALONE_GRACE``. Redis keeps
+    when each was first seen; one that no longer holds is forgotten. Without
+    Redis nothing new has waited long enough."""
+    from redis.exceptions import RedisError  # noqa: PLC0415
+
+    from app.config import settings  # noqa: PLC0415
+    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+
+    held: set[str] = set()
+    client = make_async_redis(settings.redis_url, decode_responses=True)
+    try:
+        for subject, holds in holding.items():
+            key = f"spatium:alerts:dhcp-pair:{subject}"
+            if not holds:
+                await client.delete(key)
+                continue
+            await client.set(key, now.isoformat(), nx=True)
+            since = await client.get(key)
+            # Outlives a few missed passes, not a condition nobody looks at.
+            await client.expire(key, _DHCP_PAIR_ALONE_GRACE * 3)
+            if since and now - datetime.fromisoformat(since) >= _DHCP_PAIR_ALONE_GRACE:
+                held.add(subject)
+    except (RedisError, OSError) as exc:
+        logger.warning("alert_dhcp_pair_wait_unavailable", error=str(exc))
+    finally:
+        await client.aclose()
+    return held
 
 
 async def _matching_dhcp_relay_vip_direct_socket_subjects(
@@ -7679,9 +7848,9 @@ _DHCP_SCOPE_UNCOORDINATED_RULE_NAME = "DHCP scope served uncoordinated"
 async def seed_dhcp_scope_uncoordinated_alert_rule() -> None:
     """Seed the #1110 rule, ENABLED by default.
 
-    Silent on every install without a Windows DHCP server, and on one with a
-    single Windows server per group; it only speaks when two servers already
-    hand out the same addresses. That is the outage, not an early warning,
+    Silent on every install with one server per group and on a working pair; it
+    only speaks when two servers already hand out, or can hand out, the same
+    addresses. That is the outage, not an early warning,
     and nothing else says it: both servers report the scope healthy. Keyed on
     ``name``; an operator who disables or renames it is never overridden.
     """
@@ -7701,10 +7870,11 @@ async def seed_dhcp_scope_uncoordinated_alert_rule() -> None:
                     "Fires for each DHCP scope that two or more servers serve without "
                     "coordinating: Windows DHCP servers holding it with no failover "
                     "relationship covering it, over overlapping ranges, or a Windows "
-                    "server holding a scope a Kea server in the same group also serves. "
+                    "server holding a scope a Kea server in the same group also serves; "
+                    "or two Kea servers of one group with no working failover. "
                     "Each server can hand the same address to a different client, while "
                     "both report the scope healthy. Resolves when the scope is put in a "
-                    "failover relationship or left on one server only."
+                    "failover relationship that works or left on one server only."
                 ),
                 rule_type=RULE_TYPE_DHCP_SCOPE_UNCOORDINATED,
                 severity="critical",
@@ -9837,7 +10007,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 # node a replica sits on is already in the message.
                 subject_type = "cluster"
             elif rule.rule_type == RULE_TYPE_DHCP_SCOPE_UNCOORDINATED:
-                uncoordinated = await _matching_dhcp_scope_uncoordinated_subjects(db, rule)
+                uncoordinated = await _matching_dhcp_scope_uncoordinated_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in uncoordinated]
                 # A scope held on Windows need not have a SpatiumDDI row, so the
                 # subject is "<group id>:<cidr>", not a dhcp_scope id.

@@ -22,10 +22,11 @@ a TSIG-signed AXFR (#734), the rest over their own authenticated API.
 
 from __future__ import annotations
 
+import itertools
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import dns.rdata
@@ -39,7 +40,7 @@ from app.core.agent_wake import collect_wake, dns_server_channel
 from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
-from app.drivers.dns._cloud_base import CloudDNSDriverBase
+from app.drivers.dns._cloud_base import CloudDNSDriverBase, joined_form
 from app.drivers.dns._damaged import damaged_value, garbled, holds_replacement, same_content
 from app.drivers.dns._txt import quote_txt, txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData, TsigKey
@@ -54,6 +55,7 @@ from app.services.dns.record_ops import (
 )
 from app.services.dns.rrset import stamp_rrsets_for_ops
 from app.services.dns.serial import bump_zone_serial
+from app.services.dns.server_resync import awaits_restored_zones
 from app.services.dns.signed_zone_ttl import mirror_ttl_cap
 from app.services.dns.tsig import (
     is_view_transfer_key,
@@ -134,6 +136,8 @@ class SyncResult:
 
     pull: PullResult
     push: PushResult
+    # #7309 — things to look at, which are not failures of this sync.
+    notes: list[str] = field(default_factory=list)
 
 
 # Record types we import — matches the IP/host model. Excludes zone-level
@@ -834,6 +838,87 @@ def _hosted_txt_keys(
     return out
 
 
+def txt_in_stored_strings(
+    driver_name: str, db_rows: Sequence[DNSRecord], on_wire: list[RecordData]
+) -> list[RecordData]:
+    """``on_wire`` with a TXT that an older release stored joined read in the
+    stored strings, so it is neither missing nor sent again (#7309).
+
+    Only at a provider whose reads were joined, only for the same text, and only
+    while no record there has exactly the stored strings.
+    """
+    if driver_name not in CLOUD_DNS_DRIVERS:
+        return on_wire
+    driver = get_driver(driver_name)
+    if not isinstance(driver, CloudDNSDriverBase) or not driver.joined_txt_on_read:
+        return on_wire
+
+    def spot(name: str, value: str) -> tuple[str, tuple[bytes, ...]]:
+        return name.lower(), tuple(txt_strings(value))
+
+    held = {spot(w.name, w.value) for w in on_wire if w.record_type.upper() == "TXT"}
+    rows = [r for r in db_rows if r.record_type.upper() == "TXT"]
+    stored = {spot(r.name, r.value) for r in rows}
+    out = list(on_wire)
+    for row in rows:
+        strings = txt_strings(row.value)
+        if spot(row.name, row.value) in held or not joined_form(strings):
+            continue
+        same = [
+            i
+            for i, w in enumerate(out)
+            if w.record_type.upper() == "TXT"
+            and w.name.lower() == row.name.lower()
+            and b"".join(txt_strings(w.value)) == b"".join(strings)
+        ]
+        if not same:
+            continue
+        # Stand in for a value no other row is; else beside the row that is it.
+        free = [i for i in same if spot(out[i].name, out[i].value) not in stored]
+        standin = replace(out[(free or same)[0]], value=row.value)
+        if free:
+            out[free[0]] = standin
+        else:
+            out.append(standin)
+        held.add(spot(row.name, row.value))
+    return out
+
+
+def _same_text_pairs(driver: Any, db_rows: Sequence[DNSRecord]) -> list[str]:
+    """Saved TXT records at one name that an older release may have left beside
+    the right one: the same text in other strings, or the right one as that
+    release cut it (#7309). They are only named: which to keep is the
+    operator's choice."""
+    if not isinstance(driver, CloudDNSDriverBase):
+        return []
+    at_name: dict[str, list[DNSRecord]] = {}
+    for row in db_rows:
+        if row.record_type.upper() == "TXT":
+            at_name.setdefault(row.name.lower(), []).append(row)
+    out: list[str] = []
+    for rows in at_name.values():
+        for a, b in itertools.combinations(sorted(rows, key=lambda r: r.value), 2):
+            x, y = txt_strings(a.value), txt_strings(b.value)
+            if x == y:
+                continue
+            if (
+                (driver.joined_txt_on_read and b"".join(x) == b"".join(y))
+                or y in driver.legacy_txt_strings(a.value)
+                or x in driver.legacy_txt_strings(b.value)
+            ):
+                shown = " and ".join(
+                    f"{v[:60]!r} ({len(s)} string{'s' if len(s) > 1 else ''})"
+                    for v, s in ((a.value, x), (b.value, y))
+                )
+                out.append(
+                    f"{a.name} TXT: two saved records may be one that an older release "
+                    f"stored twice, {shown}. Delete the one you do not want."
+                )
+    if len(out) > 10:
+        out[10:] = [f"{len(out) - 10} more such pairs in this zone are not listed."]
+    return out
+
+
 def _not_importable(
     primary: Any,
     db_rows: list[DNSRecord],
@@ -877,6 +962,52 @@ class _Damage:
         return {row.id for row, _ in [*self.repairs, *self.leftovers]} | set(self.held)
 
 
+def _octal_rows(
+    plan: _Damage,
+    rows: list[DNSRecord],
+    on_wire: list[RecordData],
+    in_flight: Callable[[str, str], bool] | None,
+) -> None:
+    """Rows whose ``\\nnn`` codes Route 53 holds read as octal (#7309).
+
+    A release before #7076 sent and stored such a value as Route 53 writes it.
+    The codes are read as decimal now, so pushing the row would change what is
+    served. Where the zone holds the octal reading and not the decimal one, the
+    row takes the served value. It is held back instead while a change to the
+    name waits, or when that reading is another record's.
+    """
+    driver = get_driver("route53")
+    assert isinstance(driver, CloudDNSDriverBase)
+    wire = {
+        (w.name.lower(), tuple(txt_strings(w.value))): w
+        for w in on_wire
+        if w.record_type.upper() == "TXT"
+    }
+    txt = [r for r in rows if r.record_type.upper() == "TXT"]
+    claimed = {(r.name.lower(), tuple(txt_strings(r.value))) for r in txt}
+    for row in txt:
+        name = row.name.lower()
+        if (name, tuple(txt_strings(row.value))) in wire:
+            continue
+        for strings in driver.legacy_txt_strings(row.value):
+            spot = (name, tuple(strings))
+            if spot not in wire:
+                continue
+            if spot in claimed:
+                plan.held[row.id] = (
+                    f"{row.name} TXT: its codes read as another record at the name, which the "
+                    "server holds, so it was left as it is and not sent: correct or delete it"
+                )
+            elif in_flight is not None and in_flight(row.name, "TXT"):
+                plan.held[row.id] = (
+                    f"{row.name} TXT: its codes are served in another reading, and a change to "
+                    "this name is still queued, so it was not sent: sync again later"
+                )
+            else:
+                plan.repairs.append((row, replace(wire[spot], name=row.name)))
+                claimed.add(spot)
+
+
 def _damaged_rows(
     server: Any,
     rows: list[DNSRecord],
@@ -884,12 +1015,16 @@ def _damaged_rows(
     zone_name: str,
     in_flight: Callable[[str, str], bool] | None = None,
 ) -> _Damage:
-    """Rows with no counterpart on a Windows server that are a damaged copy of
+    """Rows of a Route 53 zone to rewrite (:func:`_octal_rows`), or else
+    rows with no counterpart on a Windows server that are a damaged copy of
     a record it does hold: a TXT cut to its first string (#6166), or non-ASCII
     text read as U+FFFD or ``?`` (#6168). The rule is in
     :mod:`app.drivers.dns._damaged`. Nothing is changed here.
     """
     plan = _Damage()
+    if getattr(server, "driver", None) == "route53":
+        _octal_rows(plan, rows, on_wire, in_flight)
+        return plan
     if getattr(server, "driver", None) != "windows_dns" or not getattr(
         server, "credentials_encrypted", None
     ):
@@ -1536,8 +1671,15 @@ class WireRead:
 async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None = None) -> WireRead:
     """The database half of reading ``zone`` from its server: primary, driver,
     TSIG key(s) and the fallback address. Raises ``ValueError`` as
-    :func:`_resolve_primary_and_driver` does."""
+    :func:`_resolve_primary_and_driver` does, and for a server that has yet to
+    write the zone as a restore left it (#7319)."""
     primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone, server)
+    if await awaits_restored_zones(db, primary.id, zone.id):
+        raise ValueError(
+            f"{primary.name} has not reported {zone.name} since the database was restored, so "
+            "it may still serve the records from before. Nothing was imported or pushed. Try "
+            "again when the zone shows a serial for this server."
+        )
     rows = list(
         (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
     )
@@ -1769,13 +1911,14 @@ async def sync_zone_with_server(
         await db.flush()
         await _send_imports_to_peers(db, zone, primary, pull_result)
 
+    push_rows = [r for r in db_rows if r.id not in removed_ids]
     push_result = await _additive_push(
         db,
         primary,
         driver,
         zone,
-        on_wire,
-        [r for r in db_rows if r.id not in removed_ids],
+        txt_in_stored_strings(primary.driver, push_rows, on_wire),
+        push_rows,
         apply=apply,
         skip_apex_ns=not read_sees_apex_ns,
         before_send=before_send,
@@ -1795,4 +1938,4 @@ async def sync_zone_with_server(
         push_errors=len(push_result.push_errors),
         mode="apply" if apply else "preview",
     )
-    return SyncResult(pull=pull_result, push=push_result)
+    return SyncResult(pull=pull_result, push=push_result, notes=_same_text_pairs(driver, push_rows))

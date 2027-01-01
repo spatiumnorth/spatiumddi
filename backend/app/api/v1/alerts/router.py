@@ -392,6 +392,7 @@ async def create_rule(body: AlertRuleCreate, db: DB, current_user: SuperAdmin) -
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "name": body.name,
@@ -494,6 +495,7 @@ async def update_rule(
                 resource_display=rule.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=list(changed.keys()),
                 new_value=changed,
@@ -543,6 +545,7 @@ async def delete_rule(rule_id: uuid.UUID, db: DB, current_user: SuperAdmin) -> N
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -636,6 +639,7 @@ async def resolve_event(event_id: uuid.UUID, db: DB, current_user: SuperAdmin) -
                 resource_display=event.subject_display,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 new_value={"rule_id": str(event.rule_id), "subject_type": event.subject_type},
             )
@@ -666,6 +670,7 @@ async def evaluate_now(db: DB, current_user: SuperAdmin) -> EvaluateResponse:
             resource_display="alert evaluator (manual run)",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={k: result.get(k) for k in EvaluateResponse.model_fields},
         )

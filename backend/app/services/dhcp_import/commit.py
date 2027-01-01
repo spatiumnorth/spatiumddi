@@ -35,6 +35,7 @@ from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 import structlog
@@ -64,6 +65,7 @@ from app.models.dhcp import (
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp.class_refs import reserved_name_reason
+from app.services.dhcp.kea_limits import order_client_classes
 from app.services.dhcp.normalize import canonical_duid, distinct_client_id, norm_duid, norm_mac
 from app.services.dhcp.option_spelling import group_drivers, group_raw_codes
 from app.services.dhcp.option_validation import (
@@ -97,7 +99,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import lock_ipam_spaces, share_ipam_hold
+from app.services.lock_order import lock_ipam_spaces, lock_reservation_gate, share_ipam_hold
 
 from .canonical import (
     MAX_LEASE_SECONDS,
@@ -1757,7 +1759,11 @@ async def _mirror_statics(
                     db,
                     scope,
                     st,
-                    action="create" if row is None else "update",
+                    # A reservation the import makes is a new one, also on an
+                    # address that was already there: its DNS is published, as
+                    # the preview says (#6421). Only a row an Overwrite handed
+                    # to it is the old reservation's own.
+                    action="create",
                     user=user,
                     warnings=warnings,
                     # The summary below counts these; a note per address would be
@@ -1982,7 +1988,12 @@ async def _added_meanwhile(
     )
     for pool in added_pools:
         if pool.pool_type != "pd" and await _check_pool_overlap(
-            db, scope.id, str(pool.start_ip), str(pool.end_ip), exclude_id=pool.id
+            db,
+            scope.id,
+            str(pool.start_ip),
+            str(pool.end_ip),
+            exclude_id=pool.id,
+            pool_type=pool.pool_type,
         ):
             raise ValueError(
                 f"the pool {pool.start_ip}-{pool.end_ip} was added to this scope while this "
@@ -2030,6 +2041,10 @@ async def _commit_one_scope(
     the scope + pools + reservations. Caller wraps in try/except +
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
+    # #6208 — no pull of the group beside it, which would import a reservation
+    # not committed yet. Shared: one added by hand meanwhile is kept and named
+    # (#6829, ``lock_order``).
+    await lock_reservation_gate(db, target_group_id, exclusive=False)
 
     try:
         subnet = await _hold_subnet(db, cidr, ipam_space_id, target_group_id)
@@ -2186,6 +2201,10 @@ async def _commit_one_scope(
             if row_id in overwrite.taken and (record := await takeover_record(db, planned.row)):
                 records[overwrite.taken[row_id]] = record
         overwrote = True
+    else:
+        # #6208 — the addresses that already have a row, in id order and before
+        # the reservations, as an address delete takes them (``lock_order``).
+        await lock_reservation_rows(db, [], subnet.id, [r.ip_address for r in parsed.reservations])
 
     # What a pool or reservation the file states again had and no source has a
     # word for (#6677). Read before the rows go.
@@ -2440,6 +2459,32 @@ async def _commit_client_classes(
     preview from the request body.
     """
     created = 0
+    # #6543 / #6544 — the same rules the class API applies: a name, a test Kea
+    # can parse, and ``member()`` calls that resolve without a circle.
+    have = (
+        await db.execute(
+            select(
+                DHCPClientClass.id,
+                DHCPClientClass.name,
+                DHCPClientClass.match_expression,
+                DHCPClientClass.address_family,
+                DHCPClientClass.created_at,
+            ).where(DHCPClientClass.group_id == target_group_id)
+        )
+    ).all()
+    taken = {row.name for row in have}
+    incoming = [
+        SimpleNamespace(
+            id=i,
+            name=cc.name,
+            match_expression=cc.match_expression,
+            address_family=cc.address_family,
+            created_at=f"9999-{i:06d}",
+        )
+        for i, cc in enumerate(preview.client_classes)
+        if cc.supported and cc.name not in taken and reserved_name_reason(cc.name) is None
+    ]
+    unloadable = dict(order_client_classes([*have, *incoming])[1])
     for cc in preview.client_classes:
         if not cc.supported:
             warnings.append(
@@ -2448,6 +2493,12 @@ async def _commit_client_classes(
             continue
         if (reason := reserved_name_reason(cc.name)) is not None:
             warnings.append(f"Client class '{cc.name}' was not imported: {reason}.")
+            continue
+        if cc.name not in taken and (why := unloadable.get(cc.name)) is not None:
+            warnings.append(
+                f"Client class '{cc.name}' was not imported, because Kea would refuse the "
+                f"whole configuration: {why.rstrip('.')}."
+            )
             continue
         try:
             async with entity_savepoint(db):

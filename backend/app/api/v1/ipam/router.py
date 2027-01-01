@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, NamedTuple, cast
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import (
     AfterValidator,
@@ -46,6 +47,7 @@ from app.core.dns_names import (
     host_in_zone_error,
     host_in_zone_error_for_user,
     publishable_host_owner_error,
+    same_dns_name,
     validate_fqdn,
     validate_host_label,
     validate_hostname,
@@ -112,12 +114,14 @@ from app.services.dns.alias_targets import (
     hand_edited_values,
     host_names,
 )
+from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.ddns import (
     EffectiveDDNS,
     resolve_effective_ddns,
     resolve_effective_ddns_for_block,
 )
 from app.services.dns.record_ops import (
+    DELETE_BATCH,
     purge_trashed_address_records,
     zone_not_on_server_messages,
     zone_provision_warnings,
@@ -163,6 +167,7 @@ from app.services.ipam.custom_field_rules import (
     is_empty_value,
     validate_custom_field_values,
 )
+from app.services.ipam.free_space import free_networks as _free_networks
 from app.services.ipam.gateway_rules import gateway_problem
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.hung_records import kept_through_trash_clause
@@ -192,6 +197,7 @@ from app.services.ipam.orphan_aliases import (
     zone_none_alias_batch_id,
 )
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.renewal_blind import blind_address_ids, mark_unknown_presence
 from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
 from app.services.ipam.subnet_boundary import boundary_addresses
 from app.services.ipam.subnet_placeholders import (
@@ -221,9 +227,11 @@ from app.services.ipam.zone_binding import (
     stored_zone_uuid,
 )
 from app.services.lock_order import (
+    lock_address_rows,
     lock_ipam_restructure,
     lock_ipam_spaces,
     lock_subnet_allocation,
+    lock_zones_for_addresses,
     require_live_target,
     share_address_write,
     share_address_write_of_addresses,
@@ -828,8 +836,9 @@ async def _assert_no_block_overlap(
                     detail=(
                         f"Block {network} cannot be restored at the top level: its range is "
                         f"now inside live block {sibling_net}, and a restore does not "
-                        f"re-parent a block. Move, resize or delete block {sibling_net} "
-                        "first, then restore this one."
+                        f"re-parent a block. Move block {sibling_net} to another IP space, "
+                        "or delete it (which takes everything in it to the Trash), "
+                        "then restore this one."
                     ),
                 )
             raise HTTPException(
@@ -2155,16 +2164,51 @@ async def _linked_statics_by_ip(
     return out
 
 
+async def _lock_live_addresses(db: AsyncSession, rows: list[IPAddress]) -> list[IPAddress]:
+    """Lock ``rows`` in id order (step 2 of ``app.services.lock_order``) and
+    read them again, keeping their order. A row another request deleted while
+    this one waited for it is left out (#6208)."""
+    ids = await lock_address_rows(db, [ip.id for ip in rows])
+    res = await db.execute(
+        select(IPAddress)
+        .where(IPAddress.id.in_(ids), live_subnet_clause())
+        .execution_options(populate_existing=True)
+    )
+    live = {ip.id: ip for ip in res.scalars().all()}
+    return [live[ip.id] for ip in rows if ip.id in live]
+
+
+async def _lock_live_address(db: AsyncSession, ip: IPAddress) -> IPAddress:
+    """:func:`_lock_live_addresses` for one row: 404 when it is gone."""
+    rows = await _lock_live_addresses(db, [ip])
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    return rows[0]
+
+
+async def _push_statics_removal(db: AsyncSession, statics: list[DHCPStaticAssignment]) -> None:
+    """Push the removal of these reservations to their servers, batched per
+    server; a refusal raises 502 before anything commits."""
+    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
+    # its scope's delete already retracted it.
+    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
+
+
 async def _remove_linked_statics(
     db: AsyncSession, user: Any, statics: list[DHCPStaticAssignment]
 ) -> None:
     """Remove reservations an IPAM delete takes with it: push the removal to
-    the servers first (batched per server; a refusal raises 502 before
-    anything commits), then audit and delete the rows."""
-    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
-    # its scope's delete already retracted it.
-    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
-    for static in statics:
+    the servers first, then audit and delete the rows."""
+    await _push_statics_removal(db, statics)
+    await _audit_and_delete_statics(db, user, statics)
+
+
+async def _audit_and_delete_statics(
+    db: AsyncSession, user: Any, statics: list[DHCPStaticAssignment]
+) -> None:
+    for i, static in enumerate(statics):
+        if i and i % DELETE_BATCH == 0:
+            await db.flush()  # #6208 — see ``DELETE_BATCH``
         audit_static_removed(db, user, static)
         await db.delete(static)
 
@@ -3586,18 +3630,96 @@ async def _purge_withdrawn_aliases(db: AsyncSession, ip_ids: list[uuid.UUID]) ->
     """
     if not ip_ids:
         return
-    await db.execute(
-        sa_delete(DNSRecord)
-        .where(
-            DNSRecord.ip_address_id.in_(ip_ids),
-            DNSRecord.ip_alias.is_(True),
-            DNSRecord.deleted_at.is_not(None),
-            DNSRecord.deletion_batch_id.in_(
-                [batch for i in ip_ids for batch in waiting_alias_batch_ids(i)]
-            ),
-        )
-        .execution_options(include_deleted=True, synchronize_session=False)
+    withdrawn = (
+        DNSRecord.ip_address_id.in_(ip_ids),
+        DNSRecord.ip_alias.is_(True),
+        DNSRecord.deleted_at.is_not(None),
+        DNSRecord.deletion_batch_id.in_(
+            [batch for i in ip_ids for batch in waiting_alias_batch_ids(i)]
+        ),
     )
+    found = list(
+        (
+            await db.execute(
+                select(DNSRecord.id).where(*withdrawn).execution_options(include_deleted=True)
+            )
+        ).scalars()
+    )
+    # #6208 — one statement over them all is one command: see ``DELETE_BATCH``.
+    for i in range(0, len(found), DELETE_BATCH):
+        await db.execute(
+            sa_delete(DNSRecord)
+            .where(DNSRecord.id.in_(found[i : i + DELETE_BATCH]), *withdrawn)
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
+
+
+async def _delete_in_batches(
+    db: AsyncSession,
+    model: type[DNSRecord] | type[IPAddress],
+    rows: Sequence[DNSRecord | IPAddress],
+) -> None:
+    """Delete the rows, one statement for each ``DELETE_BATCH`` of them, in id
+    order.
+
+    A statement per batch and not ``db.delete``, which sends a row at a time:
+    the zones of a large delete stay locked until its commit, and a write
+    waiting for one has ``command_timeout`` to get it. A Core delete, so the
+    bundle-dirty listener does not see it: a caller deleting records marks
+    their zones (``mark_bundles_dirty``).
+    """
+    ids = sorted(r.id for r in rows)
+    for i in range(0, len(ids), DELETE_BATCH):
+        await db.execute(
+            sa_delete(model).where(model.id.in_(ids[i : i + DELETE_BATCH]))
+            # "fetch" drops the returned rows from the session by key; the
+            # default checks every loaded object against each statement.
+            .execution_options(synchronize_session="fetch")
+        )
+
+
+async def _delete_address_rows(db: AsyncSession, rows: list[IPAddress]) -> None:
+    """Delete locked address rows for good, with the DNS teardown
+    ``_sync_dns_record(action="delete")`` does for one, in statements over the
+    whole set (#6259): one read of their records and one batch of record ops
+    per zone, then the deletes in batches (#6208), all in the caller's
+    transaction. Writes no audit row."""
+    ids = [ip.id for ip in rows]
+    # Aliases an orphan among them withdrew go with it (#2604).
+    await _purge_withdrawn_aliases(db, ids)
+    await purge_trashed_address_records(db, ids)
+    records: list[DNSRecord] = []
+    for i in range(0, len(ids), 5000):
+        res = await db.execute(
+            select(DNSRecord)
+            .where(
+                DNSRecord.ip_address_id.in_(ids[i : i + 5000]),
+                DNSRecord.auto_generated.is_(True),
+            )
+            .options(selectinload(DNSRecord.zone))
+        )
+        records.extend(res.scalars().all())
+    records.sort(key=lambda r: r.record_type != "PTR")  # #1800 — PTRs first
+    # Queued while the records are still rows: each op's RRset is read from them.
+    async with _batched_dns_ops(db):
+        for record in records:
+            zone = record.zone
+            # #1419 — a zone IPAM does not author never took the record.
+            if zone is not None and ipam_authors_zone(zone):
+                await _enqueue_dns_op(
+                    db,
+                    zone,
+                    "delete",
+                    record.name,
+                    record.record_type,
+                    record.value,
+                    record.ttl,
+                    record_id=record.id,
+                )
+    zone_ids = {record.zone_id for record in records}
+    await _delete_in_batches(db, DNSRecord, records)
+    await mark_bundles_dirty(db, zone_ids=zone_ids)
+    await _delete_in_batches(db, IPAddress, rows)
 
 
 def _invalidate_ip_dns_cache(rec: DNSRecord, ip: IPAddress | None) -> None:
@@ -5218,44 +5340,6 @@ async def _sync_dns_record(
     return True
 
 
-def _free_networks(
-    block_network: str, child_networks: list[str]
-) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    """Every free CIDR inside ``block_network``, sorted by address, uncapped.
-
-    One sweep over the children sorted by address (O(n log n + output)): merge
-    the occupied intervals, then split each gap into its maximal aligned CIDRs.
-    The earlier repeated ``address_exclude`` was O(children x pieces), which
-    for a few thousand children in a /8 or an IPv6 /16 ran for minutes. Same
-    set and order of ranges as that algorithm (pinned by a fuzz test).
-    """
-    block = ipaddress.ip_network(block_network, strict=False)
-    lo = int(block.network_address)
-    hi = int(block.broadcast_address)
-    version = block.version
-    spans: list[tuple[int, int]] = []
-    for raw in child_networks:
-        child = ipaddress.ip_network(raw, strict=False)
-        if child.version != version:
-            continue
-        c_lo, c_hi = int(child.network_address), int(child.broadcast_address)
-        if c_hi < lo or c_lo > hi:
-            continue
-        spans.append((max(c_lo, lo), min(c_hi, hi)))
-    spans.sort()
-
-    addr = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
-    out: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
-    cursor = lo  # first address not yet known to be occupied
-    for s_lo, s_hi in spans:
-        if s_lo > cursor:
-            out.extend(ipaddress.summarize_address_range(addr(cursor), addr(s_lo - 1)))
-        cursor = max(cursor, s_hi + 1)
-    if cursor <= hi:
-        out.extend(ipaddress.summarize_address_range(addr(cursor), addr(hi)))
-    return out
-
-
 def _compute_free_cidrs(
     block_network: str,
     child_networks: list[str],
@@ -6433,16 +6517,13 @@ class IPAddressUpdate(BaseModel):
 
     @field_validator("hostname")
     @classmethod
-    def hostname_valid(cls, v: str | None) -> str | None:
+    def blank_hostname(cls, v: str | None) -> str | None:
         # Update-path hostname is optional. ``None`` (omitted) leaves it
-        # untouched; an empty string clears it. A non-empty value must be a
-        # valid RFC 1123 host name (issue #597 — the update path previously
-        # validated nothing).
-        if v is None:
+        # untouched; an empty string clears it. A non-empty value is judged
+        # in the handler, which knows whether it changed (#7171).
+        if v is None or v.strip():
             return v
-        if v.strip() == "":
-            return ""
-        return validate_hostname(v, preserve_case=True)
+        return ""
 
     @field_validator("status")
     @classmethod
@@ -6497,6 +6578,9 @@ class IPAddressResponse(BaseModel):
     owner_user_id: uuid.UUID | None
     last_seen_at: datetime | None
     last_seen_method: str | None
+    # #6155 — set on list / get / search when whether the device is there
+    # cannot be told: its lease shows no renewals and nothing else saw it.
+    seen_unknown_reason: str | None = None
     custom_fields: dict[str, Any]
     tags: dict[str, Any]
     # Linkage (§3) — populated by Wave 3 DDNS/DHCP integration.
@@ -6514,7 +6598,8 @@ class IPAddressResponse(BaseModel):
     dhcp_static_warning: str | None = None
     # #6120 — True when ``dhcp_static_warning`` is not a reservation the server
     # could not write, but says what this save changed on the reservation (or
-    # through it on the address) beyond what was asked for.
+    # through it on the address) beyond what was asked for, or that it removed
+    # it (#7396).
     dhcp_static_changed: bool = False
     # True when this IPAM row was auto-created by the DHCP lease-pull task
     # mirroring a dynamic lease. Surfaced so the UI can suppress the per-IP
@@ -6636,6 +6721,9 @@ class AddressSearchIdsResponse(BaseModel):
     ids: list[str]
     total: int
     capped: bool
+    # The ids among ``ids`` that have a DHCP reservation, so Bulk edit can say
+    # how many a change of status deletes (#7396).
+    reservation_ids: list[str] = []
 
 
 class NextIPRequest(BaseModel):
@@ -9387,6 +9475,9 @@ async def deprecate_stale_ips(
 
     await share_address_write_of_addresses(db, ids)  # #6448: before any row lock
     batch_id = uuid.uuid4()
+    # #6208 — all of them in id order, before the first audit row. The read
+    # below then sees each row as it is now.
+    await lock_address_rows(db, ids)
     rows = list(
         (await db.execute(select(IPAddress).where(IPAddress.id.in_(ids), live_subnet_clause())))
         .scalars()
@@ -9394,6 +9485,7 @@ async def deprecate_stale_ips(
     )
     deprecated = 0
     skipped_count = unwritable_count
+    blind = await blind_address_ids(db, [ip.id for ip in rows])
 
     def _skip(ip: IPAddress) -> None:
         nonlocal skipped_count
@@ -9421,6 +9513,9 @@ async def deprecate_stale_ips(
         # under a live host. The all_matching path already filtered on this,
         # so the re-check is a no-op there and the real guard for explicit
         # ip_ids (the frontend passes the filter it showed the operator).
+        if ip.id in blind:  # #6155 — unknown, not stale
+            _skip(ip)
+            continue
         is_stale = ip.last_seen_at is not None and ip.last_seen_at < stale_cutoff
         if not is_stale and not (body.include_never_seen and ip.last_seen_at is None):
             _skip(ip)
@@ -11116,6 +11211,9 @@ class DnsSyncPreviewResponse(BaseModel):
     # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
     # whose forward zone is served in every view: the other views get none.
     reverse_view_gap: str | None = None
+    # #6882 — the reverse zones Sync DNS makes when it is applied, on every
+    # scope: the console's Apply runs the reverse-zone backfill first.
+    reverse_zones_to_create: list[str] = []
     # #6157 — zones of the scope an agentless DNS server does not have, and why.
     zone_warnings: list[str] = []
     missing: list[_DnsSyncMissingResp]
@@ -11185,6 +11283,7 @@ class DnsSyncSummaryResponse(BaseModel):
     # As on the preview: why no drift does not mean the PTRs are all there.
     reverse_zone_skipped_reason: str | None = None
     reverse_view_gap: str | None = None
+    reverse_zones_to_create: list[str] = []
     zone_warnings: list[str] = []
 
 
@@ -11218,6 +11317,7 @@ async def dns_sync_summary(
         held_back=len(report.held_back),
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
     )
 
@@ -11245,6 +11345,7 @@ async def dns_sync_preview(
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
         reverse_view_gap=report.reverse_view_gap,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=await _dns_sync_missing(db, report.missing),
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
@@ -11338,9 +11439,7 @@ async def _lock_dns_sync_rows(
     none): a permanent zone delete takes it exclusive, so it queues ahead of
     the caller's next batch instead of losing to it at the commit boundary."""
     from app.services.lock_order import (  # noqa: PLC0415
-        lock_address_rows,
         lock_zone_gate,
-        lock_zones_for_addresses,
         zone_ids_for_addresses,
     )
 
@@ -11815,6 +11914,7 @@ async def dns_sync_preview_block(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=await _dns_sync_missing(db, report.missing),
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
@@ -11901,6 +12001,7 @@ async def dns_sync_preview_space(
         forward_zone_name=None,
         reverse_zone_id=None,
         reverse_zone_name=None,
+        reverse_zones_to_create=report.reverse_zones_to_create,
         zone_warnings=zone_not_on_server_messages(report.pending_zones, current_user),
         missing=await _dns_sync_missing(db, report.missing),
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
@@ -12287,7 +12388,8 @@ def _validate_sort_order(sort: str | None, order: str) -> None:
 
 
 async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
-    """Stamp alias / NAT-mapping counts + OUI vendor onto a page of IP rows.
+    """Stamp alias / NAT-mapping counts, OUI vendor and unknown presence onto a
+    page of IP rows.
 
     Mutates the ORM objects in place (the response schema reads the extra
     attributes via ``from_attributes``). Only ever called on the returned
@@ -12310,6 +12412,7 @@ async def _enrich_addresses(db: AsyncSession, rows: list[IPAddress]) -> None:
         vendor = vendors.get(key) if key else None
         ip.vendor = vendor  # type: ignore[attr-defined]
         ip.is_voip_phone = is_voip_phone_vendor(vendor)  # type: ignore[attr-defined]
+    await mark_unknown_presence(db, rows)
 
 
 async def _readable_subnet_ids(
@@ -12786,7 +12889,9 @@ async def search_address_ids(
 
     if q or hostname or mac:
         await plan_for_the_search_term(db)
-    stmt = select(IPAddress.id).join(Subnet, Subnet.id == IPAddress.subnet_id)
+    stmt = select(IPAddress.id, IPAddress.static_assignment_id).join(
+        Subnet, Subnet.id == IPAddress.subnet_id
+    )
     for cond in structural:
         stmt = stmt.where(cond)
     for cond in _address_search_conditions(
@@ -12799,8 +12904,13 @@ async def search_address_ids(
 
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     capped_stmt = stmt.order_by(text("CAST(address AS inet) ASC")).limit(_SEARCH_IDS_CAP)
-    ids = [str(row[0]) for row in (await db.execute(capped_stmt)).all()]
-    return AddressSearchIdsResponse(ids=ids, total=total, capped=total > _SEARCH_IDS_CAP)
+    rows = (await db.execute(capped_stmt)).all()
+    return AddressSearchIdsResponse(
+        ids=[str(row[0]) for row in rows],
+        total=total,
+        capped=total > _SEARCH_IDS_CAP,
+        reservation_ids=[str(row[0]) for row in rows if row[1]],
+    )
 
 
 @router.get("/addresses/{address_id}", response_model=IPAddressResponse)
@@ -12953,7 +13063,27 @@ async def update_address(
     # said about the row, so a caller without access learns nothing of it.
     await _require_ip_writable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id, "write")
+    # #6208 — wait here for a delete that holds the row, before this request
+    # holds anything, and read the row as that delete left it.
+    ip = await _lock_live_address(db, ip)
     _refuse_tenant_shared_refs(db, body, ip)
+
+    # A changed name must be a valid RFC 1123 host name (#597). The stored
+    # one sent back as it is must not block the edit (#7171).
+    if body.hostname and body.hostname != ip.hostname:
+        try:
+            body.hostname = validate_hostname(body.hostname, preserve_case=True)
+        except ValueError as exc:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("body", "hostname"),
+                        "msg": f"Value error, {exc}",
+                        "input": body.hostname,
+                    }
+                ]
+            ) from exc
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
     # here would be overwritten on the next pull cycle, so refuse outright —
@@ -13041,7 +13171,9 @@ async def update_address(
     # row back (the Edit dialog did), so presence alone re-ran every
     # collision check and an untouched Save of a row that already shared a MAC
     # or hostname (stored with a confirmation) was refused again (#2467).
-    hostname_changed = "hostname" in touched and (body.hostname or None) != (ip.hostname or None)
+    # A new case of the same name is no DNS rename (#5335): nothing to collide
+    # with, hold or publish.
+    hostname_changed = "hostname" in touched and not same_dns_name(body.hostname, ip.hostname)
     zone_changed = (
         "dns_zone_id" in touched
         and (uuid.UUID(body.dns_zone_id) if body.dns_zone_id else None) != ip.forward_zone_id
@@ -13314,12 +13446,13 @@ async def update_address(
         and not dns_zone_explicit
         and not extras_changed
         and ip.forward_zone_id is None
-        and not (old["hostname"] != ip.hostname)
+        and same_dns_name(old["hostname"], ip.hostname)
     ):
-        # An address with no forward zone and an unchanged hostname has no DNS
+        # An address with no forward zone that keeps its DNS name has no DNS
         # presence to keep in step — an untouched Save must not resolve the
         # subnet's zone and publish the A / PTR an operator removed with "None"
-        # (#2466). A *changed* hostname still falls through to the sync below.
+        # (#2466), and neither must a change of case (#6424). A new name still
+        # falls through to the sync below.
         pass
     elif subnet and ("hostname" in changes or dns_zone_explicit or extras_changed):
         # zone_cleared is handled above, so an explicit zone here is a real
@@ -13481,6 +13614,9 @@ async def add_alias(
     # An alias is a DNS record on this address: the same per-address write
     # check as editing the address itself (#103).
     await _require_ip_writable(db, current_user, ip)
+    # #6208 — the alias is a record that references the row: not while a
+    # delete holds it.
+    ip = await _lock_live_address(db, ip)
     subnet = await db.get(Subnet, ip.subnet_id)
     if subnet is None:
         raise HTTPException(status_code=404, detail="Subnet not found")
@@ -13839,6 +13975,9 @@ async def delete_address(
     await _require_ip_writable(db, current_user, ip)
     await _require_ip_deletable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id, "delete")
+    # #6208 — the row before anything that hangs off it (reservation, zones,
+    # audit chain), as every other writer of it takes them.
+    ip = await _lock_live_address(db, ip)
 
     # Dynamic-lease mirrors are owned by the DHCP server. Deleting one here
     # would just get recreated on the next pull cycle — block it so the user
@@ -13875,6 +14014,8 @@ async def delete_address(
     # would already have left the process.
     if permanent:
         await refuse_if_e911_bound(db, f"address {ip.address}", ip_ids=[ip.id])
+    # Zones before the reservation's audit row (``app.services.lock_order``).
+    await lock_zones_for_addresses(db, retracting=[ip])
     await _remove_linked_statics(db, current_user, statics_rows)
 
     if permanent:
@@ -13966,7 +14107,13 @@ async def purge_orphans(
             IPAddress.status == "orphan",
         )
     )
-    rows = list(res.scalars().all())
+    # #6208 — every row before the first audit row; one that stopped being an
+    # orphan or was purged while this request waited is left alone.
+    rows = [
+        ip
+        for ip in await _lock_live_addresses(db, list(res.scalars().all()))
+        if ip.status == "orphan"
+    ]
     await refuse_if_e911_bound(db, "these orphan addresses", ip_ids=[ip.id for ip in rows])  # #3891
     # Gather any lingering DHCP reservations across all orphan IPs in one
     # query, then push-delete them in one batched WinRM round trip per
@@ -13981,18 +14128,15 @@ async def purge_orphans(
         }.values()
     )
     _require_static_delete(current_user, lingering_statics, "This purge")
-    await _remove_linked_statics(db, current_user, lingering_statics)
+    await _push_statics_removal(db, lingering_statics)
 
-    # The aliases these orphans withdrew go with them (#2604).
-    await _purge_withdrawn_aliases(db, [ip.id for ip in rows])
-    await purge_trashed_address_records(db, [ip.id for ip in rows])
-    for ip in rows:
-        # Best-effort DNS teardown (the FK would null it, but be explicit).
-        try:
-            await _sync_dns_record(db, ip, subnet, action="delete")
-        except Exception:  # noqa: BLE001
-            pass
-        db.add(
+    await lock_zones_for_addresses(db, retracting=rows, large_delete=True)
+    await _delete_address_rows(db, rows)
+    # Audit rows last: the first takes the audit-chain lock, which every other
+    # write needs, so it is held only from here to the commit (#6259).
+    await _audit_and_delete_statics(db, current_user, lingering_statics)
+    db.add_all(
+        [
             _audit(
                 current_user,
                 "delete",
@@ -14001,8 +14145,9 @@ async def purge_orphans(
                 str(ip.address),
                 old_value={"address": str(ip.address), "status": "orphan"},
             )
-        )
-        await db.delete(ip)
+            for ip in rows
+        ]
+    )
     await db.flush()
     await _update_utilization(db, subnet_id)
     await _update_block_utilization(db, subnet.block_id)
@@ -15604,6 +15749,9 @@ async def bulk_delete_addresses(
     # as an unknown id is, rather than skipped with a reason about the row.
     see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
     rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
+    # #6208 — every row before the first audit row, in id order. An edit of
+    # one of them then waits for this delete, and not this delete for it.
+    rows = await _lock_live_addresses(db, rows)
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     deleted = 0
@@ -15649,7 +15797,8 @@ async def bulk_delete_addresses(
     # A permanent delete takes an address's E911 binding with it (#3891): skip
     # those rows, with the reason, the way the other refusals here do.
     e911_bound: dict[uuid.UUID, list[str]] = {}
-    if body.permanent:
+    # One query for the whole set; row by row only when some row is bound.
+    if body.permanent and await e911_bindings_blocking(db, ip_ids=[ip.id for ip in rows]):
         for ip in rows:
             lines = await e911_bindings_blocking(db, ip_ids=[ip.id])
             if lines:
@@ -15710,29 +15859,17 @@ async def bulk_delete_addresses(
             removed_statics[st.id] = st
         to_delete.append(ip)
 
-    # Reservations first, as the single delete does (soft and permanent
-    # alike): one batch per server, then audit + delete.
-    await _remove_linked_statics(db, current_user, list(removed_statics.values()))
-
-    # Pass 2: tear down DNS and delete / orphan the rows.
+    statics = list(removed_statics.values())
     if body.permanent:
-        # Aliases an orphan among them withdrew go with it (#2604).
-        await _purge_withdrawn_aliases(db, [ip.id for ip in to_delete])
-        await purge_trashed_address_records(db, [ip.id for ip in to_delete])
-    for ip in to_delete:
-        if not body.permanent:
-            # Withdrawn, not deleted, so the row's Restore brings them back (#2604).
-            await _withdraw_aliases(db, current_user, ip)
-        subnet = await db.get(Subnet, ip.subnet_id)
-        if subnet is not None:
-            try:
-                await _sync_dns_record(
-                    db, ip, subnet, action="delete", marking_orphan=not body.permanent
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        if body.permanent:
-            db.add(
+        # #6259 — in statements over the whole selection, and the audit rows
+        # last: the first takes the audit-chain lock, which every other write
+        # needs, so it is held only from there to the commit.
+        await _push_statics_removal(db, statics)
+        await lock_zones_for_addresses(db, retracting=to_delete, large_delete=True)
+        await _delete_address_rows(db, to_delete)
+        await _audit_and_delete_statics(db, current_user, statics)
+        db.add_all(
+            [
                 _audit(
                     current_user,
                     "delete",
@@ -15742,9 +15879,25 @@ async def bulk_delete_addresses(
                     old_value={"address": str(ip.address), "status": ip.status},
                     new_value={"batch_id": str(batch_id)},
                 )
-            )
-            await db.delete(ip)
-        else:
+                for ip in to_delete
+            ]
+        )
+        subnets_touched.update(ip.subnet_id for ip in to_delete)
+        deleted = len(to_delete)
+    else:
+        # Reservations first, as the single delete does. Every zone before
+        # that, since the first audit row takes the audit-chain lock.
+        await lock_zones_for_addresses(db, retracting=to_delete)
+        await _remove_linked_statics(db, current_user, statics)
+        for ip in to_delete:
+            # Withdrawn, not deleted, so the row's Restore brings them back (#2604).
+            await _withdraw_aliases(db, current_user, ip)
+            subnet = await db.get(Subnet, ip.subnet_id)
+            if subnet is not None:
+                try:
+                    await _sync_dns_record(db, ip, subnet, action="delete", marking_orphan=True)
+                except Exception:  # noqa: BLE001
+                    pass
             old_status = ip.status
             before_edit = edit_snapshot(ip)
             ip.status = "orphan"
@@ -15760,8 +15913,8 @@ async def bulk_delete_addresses(
                     new_value={"status": "orphan", "batch_id": str(batch_id)},
                 )
             )
-        subnets_touched.add(ip.subnet_id)
-        deleted += 1
+            subnets_touched.add(ip.subnet_id)
+            deleted += 1
 
     await db.flush()
     for sid in subnets_touched:
@@ -15859,9 +16012,8 @@ class IPAddressBulkEditResponse(BaseModel):
     skipped_reasons: dict[str, str] = {}
     # Updated addresses whose DNS could not follow the edit, one line each: a
     # CNAME holds the name in the new zone (#6090).
-    # What the edit changed on the addresses' DHCP reservations beyond what was
-    # asked for, one sentence each (#6120), and why a status change made or
-    # removed none (#6492).
+    # Each reservation the edit removed (#7396), what else it changed on them
+    # unasked (#6120), and why a status change made or removed none (#6492).
     warnings: list[str] = []
     # Addresses a zone change moved under a name that is shared there, one line
     # each (#6229). The change is made: two addresses may share a name on
@@ -15915,6 +16067,8 @@ async def bulk_edit_addresses(
     # as an unknown id is, rather than skipped with a reason about the row.
     see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
     rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
+    # #6208 — all of them in id order, before the first is written.
+    rows = await _lock_live_addresses(db, rows)
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     updated = 0
