@@ -84,6 +84,13 @@ _TAKES_UPDATES = (
     " AND attname = 'dynamic_update_enabled' AND NOT attisdropped)"
 )
 
+# Which machine a server is: the identity that its agent registered with. The column can also
+# note that the agent was stopped, and that a Fleet save gives the row to another engine.
+_MACHINE = (
+    "NULLIF(regexp_replace(to_jsonb(s) ->> 'agent_fingerprint',"
+    " '^engine-switch:[^:]*:[^:]*:|[+]gone$', '', 'g'), '')"
+)
+
 _TODAY = "to_char(now() AT TIME ZONE 'UTC', 'YYYYMMDD')::bigint * 100"
 
 # How far past ours a reported serial is believed, or past today's number, as when an
@@ -113,7 +120,7 @@ BEGIN
         RETURN;  -- a new database: nothing was served from it
     END IF;
     CREATE TEMPORARY TABLE spatium_live_dns_server ON COMMIT DROP AS
-        SELECT s.id, NULLIF(to_jsonb(s) ->> 'agent_fingerprint', '') AS machine,
+        SELECT s.id, {_MACHINE} AS machine,
                (to_jsonb(s) ->> 'zone_resync_seq')::bigint AS zone_resync_seq,
                (to_jsonb(s) ->> 'bundle_dirty_seq')::bigint AS bundle_dirty_seq
           FROM public.dns_server s;
@@ -314,7 +321,7 @@ BEGIN
     ) ON COMMIT DROP;
     IF to_regclass('public.dns_ingest_snapshot') IS NOT NULL THEN
         INSERT INTO pg_temp.spatium_archived_dns_report
-            SELECT p.zone_id, to_jsonb(s) ->> 'agent_fingerprint', p.reported_at
+            SELECT p.zone_id, {machine}, p.reported_at
               FROM public.dns_ingest_snapshot p JOIN public.dns_server s ON s.id = p.server_id;
     END IF;
     ANALYZE pg_temp.spatium_archived_dns_report;
@@ -636,6 +643,7 @@ def _fill(block: str, tables: Collection[str] | None = None) -> str:
         "has_agent": _HAS_AGENT,
         "queued": _QUEUED,
         "takes_updates": _TAKES_UPDATES,
+        "machine": _MACHINE,
         "columns": ", ".join(f"('{c}', $e${e}$e$)" for c, e in _SERVER_COLUMNS.items()),
         "ahead": _ahead("l.serial", "r.serial"),
         "today": _TODAY,

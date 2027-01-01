@@ -30,7 +30,7 @@ from app.models.dns import (
 )
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.services.backup import restore
-from tests._restored_dns import Agent, Site, make_site, needs_postgres_tools
+from tests._restored_dns import Agent, Site, _fingerprint, make_site, needs_postgres_tools
 
 pytestmark = needs_postgres_tools
 
@@ -939,6 +939,33 @@ async def test_servers_without_an_identity_are_not_the_same_one(
         "pc2": "203.0.113.2",
         **_NOW,
     }
+
+
+@pytest.mark.parametrize(
+    ("at_the_backup", "at_the_restore"),
+    [
+        ("{}", "{}+gone"),
+        ("{}+gone", "{}"),
+        ("{}", "engine-switch:powerdns:bind9:{}+gone"),
+    ],
+    ids=["stopped-since", "stopped-at-the-backup", "its-engine-changes"],
+)
+async def test_what_is_noted_beside_an_identity_does_not_make_it_another_one(
+    site: Site, at_the_backup: str, at_the_restore: str
+) -> None:
+    """The column also says that the agent was stopped, and that a Fleet save gives the row to
+    another engine (#7429). It is the same server all the same, and ``pc2`` stays away."""
+    _group, zone, (agent,) = await _registered(site, "bind9")
+    identity = await site.db.scalar(select(DNSServer.agent_fingerprint))
+    assert identity == _fingerprint(agent.agent_id)
+    await site.execute(update(DNSServer).values(agent_fingerprint=at_the_backup.format(identity)))
+    dump = await site.backup()
+    await agent.clients_write(ZONE, pc1=_NOW["pc1"], pc2=None, pc4=_NOW["pc4"])
+    await site.execute(update(DNSServer).values(agent_fingerprint=at_the_restore.format(identity)))
+
+    await site.restore(dump)
+
+    assert await _settled(site, zone, agent) == {"www": "192.0.2.1", **_NOW}
 
 
 async def _another_machine(site: Site) -> None:
