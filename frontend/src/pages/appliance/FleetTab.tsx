@@ -58,6 +58,10 @@ import {
 } from "@/lib/schema-rollback";
 import { controlPlaneOutage } from "@/lib/control-plane-outage";
 import {
+  acknowledgeAsk,
+  GROUP_LEFT_WITHOUT_SERVER,
+} from "@/lib/acknowledge-409";
+import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
 } from "@/lib/upgrade-cancel";
@@ -5524,12 +5528,13 @@ export function ApplianceRoleAssignmentSection({
   });
 
   const save = useMutation({
-    mutationFn: () =>
+    mutationFn: (acknowledge: boolean) =>
       applianceApprovalApi.updateRoles(row.id, {
         roles: Array.from(roles),
         dns_group_id: dnsGroupId,
         dhcp_group_id: dhcpGroupId,
         firewall_extra: firewallExtra,
+        ...(acknowledge ? { acknowledge_service_loss: true } : {}),
       }),
     onSuccess: (updated) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
@@ -5542,6 +5547,9 @@ export function ApplianceRoleAssignmentSection({
       onSaved(updated);
     },
   });
+
+  // #7379 — the save that would leave a server group without a server asks.
+  const serviceLoss = acknowledgeAsk(save.error, GROUP_LEFT_WITHOUT_SERVER);
 
   function toggleRole(role: string) {
     setRoles((current) => {
@@ -5806,7 +5814,7 @@ export function ApplianceRoleAssignmentSection({
         <button
           type="button"
           disabled={!dirty || save.isPending}
-          onClick={() => save.mutate()}
+          onClick={() => save.mutate(false)}
           className="inline-flex items-center gap-1 rounded-md border border-primary bg-primary/10 px-3 py-1.5 text-xs text-foreground disabled:cursor-not-allowed disabled:opacity-50"
         >
           {save.isPending ? (
@@ -5820,7 +5828,7 @@ export function ApplianceRoleAssignmentSection({
             Saved
           </span>
         )}
-        {save.error && (
+        {save.error && !serviceLoss && (
           <span
             role="alert"
             className="text-xs text-rose-700 dark:text-rose-300"
@@ -5829,6 +5837,18 @@ export function ApplianceRoleAssignmentSection({
           </span>
         )}
       </div>
+      <ConfirmModal
+        open={serviceLoss !== null}
+        title="Leave a server group without a server?"
+        message={serviceLoss}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={save.isPending}
+        // A refused re-send is another error, drawn by the line above.
+        error={null}
+        onConfirm={() => save.mutate(true)}
+        onClose={() => save.reset()}
+      />
     </div>
   );
 }

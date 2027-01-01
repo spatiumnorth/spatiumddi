@@ -155,6 +155,7 @@ from app.models.dns import (
     dnssec_algorithm_name,
 )
 from app.models.metrics import DNSMetricSample
+from app.services import service_loss
 from app.services.agents.config_apply import held_zone_state
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
@@ -1147,6 +1148,9 @@ class ServerUpdate(BaseModel):
     notes: str | None = None
     is_enabled: bool | None = None
     # #934 — move this server to another server group. Same contract as the
+    # #7379 — accept that the change leaves a server group with zones without a
+    # working server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
     # DHCP side's ``server_group_id``: omitted / null leaves it alone,
     # re-sending the current group is a no-op. The handler routes it through
     # ``move_server_to_group`` rather than the generic setattr loop, because
@@ -3615,6 +3619,7 @@ async def update_server(
     # the UI pill updates without waiting for the next 60s health-sweep
     # tick. The sweep then re-asserts on schedule.
     if body.is_enabled is not None and body.is_enabled != server.is_enabled:
+            "acknowledge_service_loss",
         if body.is_enabled:
             # Re-enabling → transitional "syncing" state. Next sweep tick
             # will probe and set active/unreachable.
@@ -3657,6 +3662,15 @@ async def update_server(
         # so a record a writer added on it while it was off is mirrored first.
         changes["zone_resync_ops_retired"] = await resync_after_reenable(db, server)
     elif body.is_enabled is False:
+    # #7379 — judged on the row as it still is: the group it leaves or is
+    # disabled in. Asked for after every other refusal, before the commit.
+    disabling = body.is_enabled is False and server.is_enabled
+    moving = body.group_id is not None and body.group_id != server.group_id
+    losses = (
+        await service_loss.dns_losses(db, [server])
+        if (moving or disabling) and not body.acknowledge_service_loss
+        else []
+    )
         # A re-render still owed from an earlier re-enable is owed again,
         # from the next one; nothing is done for a disabled server.
         server.zone_resync_pending_since = None
@@ -3842,6 +3856,9 @@ async def update_server(
             resource_id=str(server.id),
             resource_display=server.name,
             changed_fields=changed_keys(before, changes),
+    if losses:
+        raise service_loss.refusal(losses, disabled=not moving)
+
             new_value=_server_update_audit_value(move_result, winrm_diff),
             result="success",
         )

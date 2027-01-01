@@ -214,6 +214,8 @@ simply unreachable. The pointer is only moved when it currently names the
 group being left; an appliance deliberately assigned elsewhere is not
 redirected on the strength of one server row moving.
 
+**Leaving a group with no server asks first ([#7379](https://github.com/spatiumnorth/spatiumddi/issues/7379)).** A move or a disable that takes away the only working agent server of a group with zones is a `409` (`detail.code` `group_left_without_server`) unless the request carries `acknowledge_service_loss`; the dialogs ask. The same holds for a Fleet save or a Copilot role assignment that moves that server or drops its role. A working server is one whose agent has registered and is let in, that is enabled and not being removed. Windows, FortiGate and cloud servers keep what they were sent, so nothing is asked for them.
+
 ### Moving a zone between groups (#935)
 
 Zones are group-bound too, but a zone is a much sharper thing to move than a

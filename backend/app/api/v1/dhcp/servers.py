@@ -51,6 +51,7 @@ from app.models.audit import AuditLog
 from app.models.dhcp import DHCPConfigOp, DHCPLease, DHCPMACBlock, DHCPScope, DHCPServer
 from app.models.ipam import Subnet
 from app.models.metrics import DHCPMetricSample
+from app.services import service_loss
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
@@ -192,6 +193,9 @@ class ServerUpdate(BaseModel):
     port: int | None = None
     roles: list[str] | None = None
     server_group_id: uuid.UUID | None = None
+    # #7379 — accept that the change leaves a server group with active scopes
+    # without a working Kea server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
     ha_peer_url: str | None = None
     status: str | None = None
     # Pass a full ``WindowsCredentialsInput`` to replace creds; ``null``
@@ -842,7 +846,8 @@ async def update_server(
     old_ha_peer_url = s.ha_peer_url
 
     changes = body.model_dump(
-        exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
+        exclude_none=True,
+        exclude={"windows_credentials", "cloud_credentials", "acknowledge_service_loss"},
     )
     # #1458 — ``exclude_none`` treats an explicit ``null`` like an absent
     # key, so a server could be moved to another group but never taken out
@@ -908,6 +913,10 @@ async def update_server(
         # A delete marks the server under that lock: it did not get in between.
         await db.refresh(s, ["removing_at", "removing_name"])
         _refuse_removing(s)
+        # #7379 — judged on the row as it still is, in the group it leaves.
+        if not body.acknowledge_service_loss:
+            if losses := await service_loss.dhcp_losses(db, [s]):
+                raise service_loss.refusal(losses)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -1023,7 +1032,11 @@ async def update_server(
                 changes["cloud_credentials_set"] = True
 
     audit_payload = body.model_dump(
-        mode="json", exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
+        mode="json",
+        exclude_none=True,
+        exclude={"windows_credentials", "cloud_credentials"}
+        # Audited only when it was said.
+        | ({"acknowledge_service_loss"} if not body.acknowledge_service_loss else set()),
     )
     if clear_group:
         audit_payload["server_group_id"] = None

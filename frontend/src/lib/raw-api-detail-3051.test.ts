@@ -71,6 +71,7 @@ const ALLOWED: Record<string, Entry> = {
   ),
   "/src/lib/schema-rollback.ts": structured(),
   "/src/lib/control-plane-outage.ts": structured(),
+  "/src/lib/acknowledge-409.ts": structured(1, " (#7379 coded 409; else null)"),
   "/src/lib/requestWords.ts": {
     why: "submitErrorWords reads only a 422 field-error array; anything else returns null and the caller uses formatApiError (#3253)",
     reads: 1,

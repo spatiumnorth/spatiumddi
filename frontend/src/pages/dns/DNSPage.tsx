@@ -132,6 +132,10 @@ import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
 import { SHOW_ICONS_KEY, useLocalBoolPref } from "@/lib/useLocalPref";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import {
+  acknowledgeAsk,
+  GROUP_LEFT_WITHOUT_SERVER,
+} from "@/lib/acknowledge-409";
 import { HeaderButton } from "@/components/ui/header-button";
 import { HeaderMenu } from "@/components/ui/header-menu";
 import {
@@ -1882,6 +1886,13 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   });
 
   const mut = useMutation({
+  // #7379 — the refused Save that would leave the group without a server,
+  // kept so that confirming sends it again with the acknowledgement.
+  const [serviceLoss, setServiceLoss] = useState<{
+    message: string;
+    payload: Record<string, unknown>;
+  } | null>(null);
+
     mutationFn: (d: Record<string, unknown>) =>
       server
         ? dnsApi.updateServer(groupId, server.id, d)
@@ -1902,7 +1913,14 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-groups"] });
       onClose();
     },
-    onError: (e: ApiError) => setError(formatApiError(e)),
+    onError: (e: ApiError, payload) => {
+      const message = acknowledgeAsk(e, GROUP_LEFT_WITHOUT_SERVER);
+      if (message) setServiceLoss({ message, payload });
+      else {
+        setServiceLoss(null);
+        setError(formatApiError(e));
+      }
+    },
   });
 
   function submit(e: React.FormEvent) {
@@ -2819,6 +2837,23 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
         />
       </form>
     </Modal>
+      <ConfirmModal
+        open={serviceLoss !== null}
+        title="Leave a server group without a server?"
+        message={serviceLoss?.message}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={mut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() =>
+          mut.mutate({
+            ...serviceLoss!.payload,
+            acknowledge_service_loss: true,
+          })
+        }
+        onClose={() => setServiceLoss(null)}
+      />
   );
 }
 
@@ -7761,6 +7796,13 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
             <>
               {`Remove "${confirmDeleteServer.name}" (${confirmDeleteServer.host}:${confirmDeleteServer.port}) from this group? Its query log and RPZ history is kept; the rest is removed in the background.`}
               <ServerDeleteAgentNote />
+              {/* #7379 — as the DHCP delete says it. */}
+              {servers.length === 1 && !!zones?.length && (
+                <span className="mt-1 block text-amber-700 dark:text-amber-400">
+                  It is the only server in this group: with none left, no server
+                  managed by SpatiumDDI is given the group&rsquo;s zones.
+                </span>
+              )}
             </>
           }
           checkLabel="I understand this deletes the server row, and a running agent will register it again."

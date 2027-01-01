@@ -7492,6 +7492,8 @@ export const dnsApi = {
       cloud_credentials?:
         | Record<string, string | boolean>
         | Record<string, never>;
+      // #7379: accept that the old group is left without a server.
+      acknowledge_service_loss?: boolean;
     },
   ) =>
     api
@@ -10784,8 +10786,10 @@ export const dhcpApi = {
     api.get<DHCPServer>(`/dhcp/servers/${id}`).then((r) => r.data),
   createServer: (data: Partial<DHCPServer>) =>
     api.post<DHCPServer>("/dhcp/servers", data).then((r) => r.data),
-  updateServer: (id: string, data: Partial<DHCPServer>) =>
-    api.put<DHCPServer>(`/dhcp/servers/${id}`, data).then((r) => r.data),
+  updateServer: (
+    id: string,
+    data: Partial<DHCPServer> & { acknowledge_service_loss?: boolean },
+  ) => api.put<DHCPServer>(`/dhcp/servers/${id}`, data).then((r) => r.data),
   deleteServer: (id: string) => api.delete(`/dhcp/servers/${id}`),
   // `adoptExisting` (cloud/FortiGate only) opts in to overwriting a
   // pre-existing provider DHCP object SpatiumDDI never created; without it a
@@ -15431,6 +15435,8 @@ export interface MtuFinding {
  *
  * `consistent` is true when nobody reported — the absence of a reading is
  * not a fault, and every appliance installed before #1017 reports
+  /** #7379: accept that a server group is left without a server. */
+  acknowledge_service_loss?: boolean;
  * nothing. `answers` maps each distinct answer ("1400", or the literal
  * "default") to the hostnames giving it; "default" is deliberately not
  * the number 1500, because that would be a guess about hardware nobody

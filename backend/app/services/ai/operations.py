@@ -52,6 +52,7 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
+from app.services import service_loss
 from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
@@ -5349,6 +5350,8 @@ class AssignApplianceRoleArgs(BaseModel):
     # #1562 — present-but-null unassigns the group; omitted leaves it.
     dns_group_id: str | None = None
     dhcp_group_id: str | None = None
+    # #7379 — same acknowledgement as the REST route's.
+    acknowledge_service_loss: bool = False
 
 
 _APPL_VALID_ROLES = {
@@ -5470,6 +5473,9 @@ async def _preview_assign_appliance_role(
     ]
     if move_problems:
         return PreviewResult(ok=False, detail=" ".join(move_problems))
+    losses = await _assign_role_service_losses(db, row, args)
+    if losses and not args.acknowledge_service_loss:
+        return PreviewResult(ok=False, detail=_service_loss_refusal(losses))
 
     blocklist_warning = await _assign_role_blocklist_warning(db, user, row, args)
 
@@ -5485,6 +5491,7 @@ async def _preview_assign_appliance_role(
         preview_lines.append(f"dhcp_group_id: {args.dhcp_group_id}")
     elif "dhcp_group_id" in args.model_fields_set:
         preview_lines.append("dhcp_group_id: (unassigned — clears the current group)")
+    preview_lines += [f"Warning: {loss.sentence()}" for loss in losses]
     if blocklist_warning:
         preview_lines.append(f"Warning: {blocklist_warning}")
     preview_lines.append(
@@ -5492,6 +5499,33 @@ async def _preview_assign_appliance_role(
         "starts / stops service containers accordingly."
     )
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(preview_lines))
+
+
+async def _assign_role_service_losses(
+    db: AsyncSession, row: Any, args: AssignApplianceRoleArgs
+) -> list[Any]:
+    """#7379 — the server groups this assignment leaves without a server."""
+
+    def _group(value: str | None) -> UUID | None:
+        try:
+            return UUID(value) if value else None
+        except ValueError:
+            return None  # _assign_role_group_problem reports the bad UUID
+
+    return await service_loss.appliance_losses(
+        db,
+        row,
+        roles=args.roles,
+        dns_group_id=_group(args.dns_group_id),
+        dhcp_group_id=_group(args.dhcp_group_id),
+    )
+
+
+def _service_loss_refusal(losses: list[Any]) -> str:
+    return (
+        " ".join(loss.sentence() for loss in losses)
+        + " Set acknowledge_service_loss=true only when the operator has said to go on."
+    )
 
 
 async def _assign_role_group_problem(db: AsyncSession, args: AssignApplianceRoleArgs) -> str | None:
@@ -5823,6 +5857,10 @@ async def _apply_assign_appliance_role_locked(
     signer_problem = await _assign_role_signer_problem(db, row, args, lock=True)
     if signer_problem is not None:
         raise ValueError(signer_problem)
+    # Re-checked at apply: the group's other server can be gone by now.
+    if not args.acknowledge_service_loss:
+        if losses := await _assign_role_service_losses(db, row, args):
+            raise ValueError(_service_loss_refusal(losses))
     prev_roles = list(row.assigned_roles or [])
     row.assigned_roles = list(args.roles)
     # #1562 — same contract as the REST roles endpoint: a group field
