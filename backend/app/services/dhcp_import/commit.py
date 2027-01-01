@@ -46,13 +46,14 @@ from app.models.dhcp import (
     DHCPClientClass,
     DHCPPool,
     DHCPScope,
+    DHCPServer,
     DHCPServerGroup,
     DHCPStaticAssignment,
 )
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp.class_refs import reserved_name_reason
-from app.services.dhcp.normalize import norm_mac
+from app.services.dhcp.normalize import distinct_client_id, norm_mac
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
@@ -64,6 +65,7 @@ from app.services.dhcp.static_ipam import (
     remove_ipam_for_scope_statics,
     upsert_ipam_for_static,
 )
+from app.services.dhcp.subnet_choice import choose_group_subnet
 from app.services.import_savepoint import entity_savepoint
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.address_create_rules import boundary_address_refusal
@@ -106,6 +108,8 @@ class CommitScopeResult:
     pools_created: int = 0
     reservations_created: int = 0
     error: str | None = None
+    # #6197 — whether the written scope is enabled; None when none was written.
+    is_active: bool | None = None
     # What happened to the scope's IPAM addresses; joins the result's warnings.
     warnings: list[str] = field(default_factory=list)
 
@@ -334,11 +338,33 @@ def _scope_error(exc: Exception) -> str:
     return str(exc)
 
 
-async def _find_subnet(db: AsyncSession, cidr: str, space_id: uuid.UUID | None) -> Subnet | None:
+class _AmbiguousSubnet(Exception):
+    """Several IP spaces hold the network and none is the target group's."""
+
+
+async def _find_subnet(
+    db: AsyncSession, cidr: str, space_id: uuid.UUID | None, group_id: uuid.UUID
+) -> Subnet | None:
+    """The IPAM subnet for ``cidr``. With no space picked and the network in
+    several, the group's own (#6200); raises rather than guess."""
     stmt = select(Subnet).where(Subnet.network == cidr, Subnet.deleted_at.is_(None))
     if space_id is not None:
         stmt = stmt.where(Subnet.space_id == space_id)
-    return (await db.execute(stmt.limit(1))).scalars().first()
+    found = list((await db.execute(stmt)).scalars().all())
+    if len(found) < 2:
+        return found[0] if found else None
+    scoped = set(
+        (await db.execute(select(DHCPScope.subnet_id).where(DHCPScope.group_id == group_id)))
+        .scalars()
+        .all()
+    )
+    chosen = await choose_group_subnet(db, group_id, found, scoped)
+    if chosen is None:
+        raise _AmbiguousSubnet(
+            f"{cidr} is in more than one IP space and none of them is this server group's. "
+            "Pick an IP space, or assign the right subnet to the group."
+        )
+    return chosen
 
 
 async def _existing_scope(
@@ -385,7 +411,10 @@ async def detect_conflicts(
             cidr = _canonical_cidr(raw)
         except ValueError:
             continue
-        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        try:
+            subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        except _AmbiguousSubnet:
+            continue  # nothing to show for it; the commit refuses the scope
         existing_scope_id: str | None = None
         pool_count = res_count = 0
         soft_deleted = False
@@ -538,7 +567,11 @@ async def describe_mirrors(
             cidr = _canonical_cidr(scope.subnet_cidr)
         except ValueError:
             continue
-        subnet = await _find_subnet(db, cidr, ipam_space_id)
+        try:
+            subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+        except _AmbiguousSubnet as exc:
+            out.append(f"{exc} Until then this scope is not imported.")
+            continue
         rows: dict[str, IPAddress] = {}
         replaces = False
         kept: set[str] = set()
@@ -789,11 +822,12 @@ def _scope_kwargs(
     subnet_id: uuid.UUID,
     source: ImportSource,
     now: datetime,
+    is_active: bool,
 ) -> dict[str, Any]:
     return dict(
         group_id=group_id,
         subnet_id=subnet_id,
-        is_active=parsed.is_active,
+        is_active=is_active,
         name=parsed.name or "",
         description=parsed.description or "",
         address_family=parsed.address_family,
@@ -820,6 +854,7 @@ async def _commit_one_scope(
     action: ConflictAction,
     current_user: User,
     now: datetime,
+    enable: bool,
 ) -> CommitScopeResult:
     """Apply one parsed scope: resolve its IPAM subnet, honour the
     operator's skip/overwrite choice on an existing scope, then create
@@ -827,7 +862,10 @@ async def _commit_one_scope(
     rollback so a failed scope doesn't poison the next one."""
     cidr = _canonical_cidr(parsed.subnet_cidr)
 
-    subnet = await _find_subnet(db, cidr, ipam_space_id)
+    try:
+        subnet = await _find_subnet(db, cidr, ipam_space_id, target_group_id)
+    except _AmbiguousSubnet as exc:
+        return CommitScopeResult(subnet_cidr=cidr, action_taken="failed", error=str(exc))
     subnet_created = False
     if subnet is None:
         if ipam_space_id is None or ipam_block_id is None:
@@ -849,6 +887,10 @@ async def _commit_one_scope(
     # constraint at flush time.
     existing = await _existing_scope(db, target_group_id, subnet.id, include_deleted=True)
     overwrote = False
+    # #6197 — asked to enable, a scope takes the source's state. Otherwise a
+    # new one is created disabled, and an overwritten one keeps the state it
+    # has here: a re-import never takes a serving scope out of service.
+    is_active = parsed.is_active if enable else False
     # Subnets whose counters this scope moves (#3354).
     touched_subnets: set[uuid.UUID] = set()
     # Rows the file reserves again: (address, MAC) -> IPAM row ids.
@@ -907,13 +949,20 @@ async def _commit_one_scope(
             audits=ip_audits,
             keep=set(kept.values()),
         )
+        if not enable:
+            is_active = existing.is_active
         await db.delete(existing)
         await db.flush()
         overwrote = True
 
     scope = DHCPScope(
         **_scope_kwargs(
-            parsed, group_id=target_group_id, subnet_id=subnet.id, source=source, now=now
+            parsed,
+            group_id=target_group_id,
+            subnet_id=subnet.id,
+            source=source,
+            now=now,
+            is_active=is_active,
         )
     )
     db.add(scope)
@@ -941,7 +990,7 @@ async def _commit_one_scope(
             ip_address=r.ip_address,
             mac_address=r.mac_address,
             hostname=r.hostname or "",
-            client_id=r.client_id,
+            client_id=distinct_client_id(r.mac_address, r.client_id),
             options_override=canonical_domain_options(r.options) if r.options else None,
             import_source=source,
             imported_at=now,
@@ -983,6 +1032,7 @@ async def _commit_one_scope(
                 "pools_created": pools_created,
                 "reservations_created": res_created,
                 "overwrote_existing": overwrote,
+                "is_active": is_active,
                 **ipam_counts,
             },
         )
@@ -1000,6 +1050,7 @@ async def _commit_one_scope(
         scope_id=str(scope.id),
         subnet_id=str(subnet.id),
         subnet_created=subnet_created,
+        is_active=is_active,
         pools_created=pools_created,
         reservations_created=res_created,
         warnings=ipam_warnings,
@@ -1081,6 +1132,33 @@ async def _commit_client_classes(
     return created
 
 
+async def windows_group_keeps_state(
+    db: AsyncSession, target_group_id: uuid.UUID, source_server_id: uuid.UUID | None
+) -> bool:
+    """Whether a Windows import into this group must keep each scope's state.
+
+    In the group the source server is in, the stored state is what the next
+    save of the scope writes to that server. Stored disabled while Windows
+    serves it, a change of the lease time would switch the scope off there.
+
+    Any other group is not that case, one of Windows servers included: there
+    the next save creates the scope on a second server, and enabled it would
+    hand out the addresses the source still does. A plan that does not name its
+    source is taken as the group's own when the group has Windows servers only.
+    """
+    rows = (
+        await db.execute(
+            select(DHCPServer.id, DHCPServer.driver).where(
+                DHCPServer.server_group_id == target_group_id
+            )
+        )
+    ).all()
+    windows = {server_id for server_id, driver in rows if driver == "windows_dhcp"}
+    if source_server_id is not None:
+        return source_server_id in windows
+    return bool(windows) and len(windows) == len(rows)
+
+
 async def commit_import(
     db: AsyncSession,
     *,
@@ -1090,12 +1168,20 @@ async def commit_import(
     ipam_block_id: uuid.UUID | None,
     conflict_actions: dict[str, ConflictAction],
     current_user: User,
+    enable_scopes: bool | None = None,
 ) -> CommitResult:
     """Apply ``preview`` to the DB inside per-scope savepoints.
 
     ``conflict_actions`` is keyed by the scope's canonical CIDR.
     Scopes the operator left untouched default to ``skip`` on conflict
-    (don't trample an existing scope) and plain-create otherwise."""
+    (don't trample an existing scope) and plain-create otherwise.
+
+    ``enable_scopes`` (#6197): whether imported scopes are enabled as the
+    source has them. None picks by source: a Windows DHCP server is read
+    live and is still serving, so its scopes are created disabled; a Kea or
+    ISC file keeps each scope's own state. A Windows server imported into its
+    own group keeps the state Windows has, whatever is asked
+    (:func:`windows_group_keeps_state`)."""
     grp = (
         await db.execute(select(DHCPServerGroup).where(DHCPServerGroup.id == target_group_id))
     ).scalar_one_or_none()
@@ -1170,6 +1256,20 @@ async def commit_import(
                 "which no server in the target group can serve"
             )
 
+    enable = preview.source != "windows_dhcp" if enable_scopes is None else enable_scopes
+    if (
+        not enable
+        and preview.source == "windows_dhcp"
+        and await windows_group_keeps_state(db, target_group_id, preview.source_server_id)
+    ):
+        enable = True
+        if enable_scopes is False:
+            warnings.append(
+                "The target group holds the Windows DHCP server, so each scope was imported "
+                "enabled or disabled as Windows has it. Stored as disabled, the next change "
+                "of a scope would switch it off on Windows."
+            )
+    held_back = 0
     for parsed in preview.scopes:
         try:
             cidr = _canonical_cidr(parsed.subnet_cidr)
@@ -1195,6 +1295,7 @@ async def commit_import(
                     action=action,
                     current_user=current_user,
                     now=now,
+                    enable=enable,
                 )
         except Exception as exc:  # noqa: BLE001 — operator-facing error capture
             result = CommitScopeResult(
@@ -1203,7 +1304,21 @@ async def commit_import(
                 error=_scope_error(exc),
             )
         results.append(result)
+        if result.is_active is False and parsed.is_active:
+            held_back += 1
         warnings.extend(result.warnings)
+    if held_back:
+        # The guided cutover takes Windows servers only.
+        cutover = (
+            ", or move it with the guided Windows cutover, which does both"
+            if preview.source == "windows_dhcp"
+            else ""
+        )
+        warnings.append(
+            f"{held_back} scope(s) were imported disabled, so SpatiumDDI does not serve "
+            "them yet. Enable each one once the source server has stopped answering for "
+            f"it{cutover}."
+        )
     classes_created = await _commit_client_classes(
         db,
         preview=preview,

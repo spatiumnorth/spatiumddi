@@ -116,7 +116,12 @@ _MAX_ERROR = 2000
 # 19 (#3567): every bundle's options carry ``recursive_clients``,
 #   ``serve_stale_enabled``, ``stale_answer_ttl`` and ``max_stale_ttl``. The
 #   ETag moves once at the upgrade for every group.
-RENDERER_REVISION = 19
+# 20: an address entry whose zone index (``%...``) is not a usable interface
+#   name is left out. Unchanged for every group without one.
+# 21: an ACL or list that such a left-out entry would widen ships as ``none``.
+# 22: an address in a list that matches clients ships without its zone index
+#   instead of being left out, so 21 is only for text that is no address.
+RENDERER_REVISION = 22
 
 
 def _serves(revision: int | None) -> bool:

@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns.base import RecordData
+from app.drivers.dns.windows import PulledRecords
 from app.models.auth import User
 from app.models.cutover import CutoverItem, CutoverPlan
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup, DHCPStaticAssignment
@@ -545,7 +546,7 @@ async def test_dns_parity_pull_failure_is_reported_not_raised(
 async def test_dns_parity_skips_types_the_read_path_cannot_see(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Path-B pull cannot emit CAA, so a CAA row in the DB must not be
+    """A Path-B pull cannot emit LOC, so a LOC row in the DB must not be
     reported as a difference — that would send the operator to "fix" a record
     that is already correct on both sides."""
     _g, source, _m, zone = await _dns_side(db_session, import_source="windows_dns")
@@ -553,7 +554,7 @@ async def test_dns_parity_skips_types_the_read_path_cannot_see(
     source.credentials_encrypted = b"not-really-encrypted-but-truthy"
     db_session.add_all(
         [
-            DNSRecord(zone_id=zone.id, name="@", record_type="CAA", value='0 issue "le.org"'),
+            DNSRecord(zone_id=zone.id, name="@", record_type="LOC", value="51 30 N 0 7 W 0m"),
             DNSRecord(zone_id=zone.id, name="www", record_type="A", value="10.0.0.1"),
         ]
     )
@@ -569,6 +570,31 @@ async def test_dns_parity_skips_types_the_read_path_cannot_see(
     assert report.is_parity, [d.as_dict() for d in report.differences]
     assert report.not_compared == 1
     assert any("not compared" in w for w in report.warnings)
+
+
+async def test_dns_parity_counts_what_only_windows_serves_and_cannot_be_read(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6160: a record of a type the read cannot carry must not read as parity."""
+    _g, source, _m, zone = await _dns_side(db_session, import_source="windows_dns")
+    db_session.add(DNSRecord(zone_id=zone.id, name="www", record_type="A", value="10.0.0.1"))
+    await db_session.commit()
+
+    wire = PulledRecords()
+    wire.append(RecordData(name="www", record_type="A", value="10.0.0.1"))
+    wire.unread.append(("geo", "LOC"))
+
+    async def pull(server: Any, zone_name: str) -> PulledRecords:
+        return wire
+
+    driver = _FakeDNSDriver()
+    monkeypatch.setattr(driver, "pull_zone_records", pull)
+    monkeypatch.setattr(parity_mod, "get_dns_driver", lambda _d: driver)
+    report = await parity_mod.compute_dns_parity(
+        db_session, source_server=source, zone=zone, source_zone_name=zone.name.rstrip(".")
+    )
+    assert not report.is_parity
+    assert [(d.name, d.record_type) for d in report.differences] == [("geo", "LOC")]
 
 
 # =========================================================================== #

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import ipaddress
 import json
 import re
 import uuid
@@ -56,6 +55,7 @@ from app.api.pagination import (
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
 from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     appliance_channel,
     collect_wake,
@@ -1804,7 +1804,8 @@ def resolved_zone_kind(name: str, kind: str | None, zone_type: str) -> str:
 
 def _validate_masters_format(v: list[str] | None) -> list[str]:
     """Validate each ``masters`` entry is a bare IP or ``ip@port`` — the only
-    shapes the BIND9 ``masters { ... };`` renderer accepts. Rejects anything
+    shapes the BIND9 ``masters { ... };`` renderer accepts; a zone index
+    (``%eth0``) only on a link-local address. Rejects anything
     carrying named-config metacharacters (``;`` ``{`` ``}`` whitespace, etc.)
     so a crafted value can't be injected into the rendered server config
     (issue #336 — config-injection hardening)."""
@@ -1815,10 +1816,11 @@ def _validate_masters_format(v: list[str] | None) -> list[str]:
             continue
         host, sep, port = entry.partition("@")
         try:
-            ipaddress.ip_address(host)
+            parse_address(host, zone_ok=True)
         except ValueError as exc:
+            reason = f": {exc}" if "%" in host else ""
             raise ValueError(
-                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port')"
+                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port'){reason}"
             ) from exc
         if sep and (not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535)):
             raise ValueError(f"master {entry!r}: port must be an integer in 1..65535")
@@ -4082,6 +4084,8 @@ class ZoneSyncItem(BaseModel):
     push_errors: list[str]
     queued_for_agent: bool = False
     error: str | None = None
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired: int = 0
 
 
 class SyncFromServerResponse(BaseModel):
@@ -4182,6 +4186,14 @@ def _infer_zone_kind(name: str, is_reverse: bool | None) -> str:
     return "forward"
 
 
+def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> str:
+    """A zone Sync leaves alone, with why for the Windows zone kinds (#6164)."""
+    if server.driver != "windows_dns":
+        return name
+    kind = str(meta.get("zone_type") or "non-primary").lower()
+    return f"{name} ({kind} zone on the server)"
+
+
 async def _sync_single_server(
     db: DB,
     server: DNSServer,
@@ -4269,7 +4281,7 @@ async def _sync_single_server(
             # server only transfers or forwards. Absent key = adoptable, so
             # every other driver is unaffected.
             if meta.get("manageable") is False:
-                zones_skipped_system.append(name)
+                zones_skipped_system.append(_skipped_zone_label(server, name, meta))
                 continue
             is_reverse = bool(meta.get("is_reverse_lookup"))
             kind = _infer_zone_kind(name, is_reverse)
@@ -4394,6 +4406,15 @@ async def _sync_single_server(
             # #3758 — forward / stub zones aren't held authoritatively; skip.
             if non_authoritative_reason(zone) is not None:
                 continue
+            # #6164 — an earlier version imported Windows secondary, stub and
+            # forwarder zones as primary. Nothing is written to or read from
+            # one; deleting it here leaves it on the server.
+            meta = zone_meta_by_name.get(zone.name.rstrip("."), {})
+            if server.driver == "windows_dns" and meta.get("manageable") is False:
+                zones_skipped_system.append(
+                    _skipped_zone_label(server, zone.name.rstrip("."), meta)
+                )
+                continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()
             zones_succeeded += 1
@@ -4406,6 +4427,7 @@ async def _sync_single_server(
                 ZoneSyncItem(
                     zone=zone_name.rstrip("."),
                     imported=result.pull.imported,
+                    repaired=len(result.pull.repaired_records),
                     pushed=result.push.pushed,
                     server_records=result.pull.server_records,
                     push_errors=result.push.push_errors,
@@ -8472,7 +8494,7 @@ class UpdateAclEntryIn(BaseModel):
             try:
                 # Normalise + validate. strict=False accepts host bits set
                 # (a bare host becomes /32 or /128).
-                self.ip_cidr = str(ipaddress.ip_network(self.ip_cidr, strict=False))
+                self.ip_cidr = str(parse_network(self.ip_cidr))
             except ValueError as exc:
                 raise ValueError(f"invalid ip_cidr: {exc}") from exc
         return self
@@ -10842,6 +10864,7 @@ async def _push_zone_to_agentless_servers(
         CloudDNSDriverBase,
     )
     from app.drivers.dns.base import RecordData  # noqa: PLC0415
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
@@ -10876,6 +10899,12 @@ async def _push_zone_to_agentless_servers(
     targets = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
     if not targets:
         return []
+    # #6170 — refused here with a 422; the driver refuses it again for the
+    # paths that do not come through this function.
+    if op == "create" and any(s.driver == "windows_dns" for s in targets):
+        refusal = zone_type_refusal(zone.zone_type)
+        if refusal:
+            raise HTTPException(status_code=422, detail=refusal)
 
     # On delete, cloud providers that must empty a zone before deleting
     # it scope that emptying to the records SpatiumDDI manages — the
@@ -12049,7 +12078,12 @@ async def update_record(
             "weight": record.weight,
             "port": record.port,
         }
-        if name_changed:
+        # #6156 — Windows never replaces its apex NS set, so an edited apex NS
+        # value has to be retracted by name, like a renamed record.
+        apex_ns_repoint = (
+            record.record_type == "NS" and record.name == "@" and record.value != before_value
+        )
+        if name_changed or apex_ns_repoint:
             # #1773 — a rename is delete-at-old-name + create-at-new-name: an
             # "update" replaces the RRset AT the new name and never touches
             # the old one, so the old name stayed served (#492 fixed only the
@@ -13754,6 +13788,8 @@ class SyncWithServerResponse(BaseModel):
     imported: int
     skipped_unsupported: int
     imported_records: list[dict]
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired_records: list[dict] = []
     # Push (DB → server)
     push_candidates: int
     # #3671 — the zone's records the server already holds, so none was pushed.
@@ -13810,7 +13846,12 @@ async def sync_zone_with_server_endpoint(
             ),
         ) from exc
 
-    if body.apply and (result.pull.imported or result.push.pushed or result.push.push_errors):
+    if body.apply and (
+        result.pull.imported
+        or result.pull.repaired_records
+        or result.push.pushed
+        or result.push.push_errors
+    ):
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -13823,6 +13864,7 @@ async def sync_zone_with_server_endpoint(
                 result="error" if result.push.push_errors else "success",
                 new_value={
                     "imported": result.pull.imported,
+                    "repaired": len(result.pull.repaired_records),
                     "pushed": result.push.pushed,
                     "push_errors": len(result.push.push_errors),
                     "server_records": result.pull.server_records,
@@ -13837,6 +13879,7 @@ async def sync_zone_with_server_endpoint(
         imported=result.pull.imported,
         skipped_unsupported=result.pull.skipped_unsupported,
         imported_records=result.pull.imported_records,
+        repaired_records=result.pull.repaired_records,
         push_candidates=result.push.candidates,
         push_skipped_matching=result.push.already_matched,
         pushed=result.push.pushed,

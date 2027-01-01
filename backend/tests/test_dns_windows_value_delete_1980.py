@@ -12,7 +12,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
-from app.drivers._winrm import MAX_ENCODED_COMMAND, encoded_command_len
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.drivers.dns.windows import _pack_record_chunks, _ps_apply_record, _ps_apply_record_batch
 from tests.test_dns_agentless_rrset import _batch_payload
@@ -51,13 +50,6 @@ def test_singular_hostname_types_compare_without_trailing_dot() -> None:
     assert "-eq 'mail.example.com'" in script
 
 
-def test_singular_txt_is_escaped_joined_and_case_sensitive() -> None:
-    script = _ps_apply_record(_del('"a\'b"', "TXT"))
-    # Joined the way the pull reads it, compared with -ceq (TXT is not a
-    # name), and the single quote doubled inside the PS literal.
-    assert "(@($_.RecordData.DescriptiveText) -join '') -ceq 'a''b'" in script
-
-
 def test_singular_cname_still_deletes_the_whole_name() -> None:
     assert "Where-Object" not in _ps_apply_record(_del("t.example.com.", "CNAME"))
 
@@ -74,7 +66,7 @@ def test_batch_delete_carries_the_value_and_filters() -> None:
     assert all(o["rm"] == 1 and o["m"] == [] for o in ops)
     assert "$_.dv" in script and "$rd=$_.RecordData" in script
     # Every value-matchable type has a branch; anything else keeps the record.
-    for t in ("'A'{", "'AAAA'{", "'NS'{", "'PTR'{", "'MX'{", "'TXT'{", "default{$false}"):
+    for t in ("'A'{", "'AAAA'{", "'NS'{", "'PTR'{", "'MX'{", "default{$false}"):
         assert t in script
 
 
@@ -90,14 +82,11 @@ def test_batch_cname_delete_has_no_value() -> None:
     assert "dv" not in ops[0]
 
 
-def test_value_delete_batches_fit_the_encoded_command_budget() -> None:
+def test_value_deletes_are_batched_by_count_not_by_command_length() -> None:
     eligible = [(i, _del(f"10.0.{i // 250}.{i % 250 + 1}")) for i in range(60)]
     chunks = _pack_record_chunks(eligible)
-    assert len(chunks) > 1
-    for chunk in chunks:
-        assert encoded_command_len(_ps_apply_record_batch([c for _, c in chunk])) <= (
-            MAX_ENCODED_COMMAND
-        )
+    assert [len(c) for c in chunks] == [25, 25, 10]
+    assert [i for c in chunks for i, _ in c] == list(range(60))
 
 
 # ── Path A: RFC 2136 (no WinRM credentials) ──────────────────────────

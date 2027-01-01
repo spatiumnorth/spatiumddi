@@ -131,6 +131,11 @@ externalDatabase:
   existingSecretPasswordKey: password
 ```
 
+Restore drills need the role to be a superuser, or to hold `CREATEDB` and
+`CREATEROLE` on PostgreSQL 16 or later:
+`ALTER ROLE spatiumddi CREATEDB CREATEROLE;`. Without that they do not run and
+say why.
+
 ### Using an external Redis
 
 ```yaml

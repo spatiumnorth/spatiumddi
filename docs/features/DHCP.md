@@ -408,6 +408,8 @@ DHCPPool
 > reservation state, and is served by the endpoints below (#913, corrected
 > in #917).
 
+**Ranges inside a dynamic pool (#6198).** A Windows DHCP import or topology pull stores a Windows scope as it is there: one `dynamic` range with its exclusions as `excluded` pools inside it. Kea has no exclusion ranges, so the control plane cuts every `excluded` and `reserved` range of the scope out of its dynamic pools before it sends them to an agent (an agent that has not been upgraded yet gets the same pools), and the Kea renderers do the same; each remaining part keeps the pool's class and options, and a pool that is covered completely is not rendered. Next-free-address allocation, the discovery sweep and pool occupancy count the same way. A reservation inside an excluded range is still served. A client that already holds a lease on an excluded address is not moved at once. Kea does not answer its renewals, because the address is in none of its pools any more, so the client keeps the address until the lease ends and then gets a free one; a client that restarts gets a free one within seconds. To move a client sooner, restart it. The pools API itself keeps refusing to create overlapping pools.
+
 **Range validation (#2500).** `start_ip` / `end_ip` must be valid IPs of the subnet's address family, `start_ip <= end_ip`, and both must lie inside the scope's subnet, for every range type (`dynamic`, `reserved`, `excluded`); otherwise the API answers 422 naming the subnet. Kea rejects a pool outside its subnet's prefix and the whole group stops converging. On update the merged range (stored row under the patch) is checked, but only when `start_ip` / `end_ip` is edited, so pools stored by the importers or the Windows topology pull (which write rows directly, not through this endpoint) stay editable for other fields.
 
 ### Pool occupancy over REST (issue #913)
@@ -427,7 +429,10 @@ GET /api/v1/dhcp/scopes/{scope_id}/pools/occupancy    # every pool, one call
 }
 ```
 
-`assigned` is the count of distinct in-range addresses **unavailable to
+`total` is the number of addresses the pool serves: its range less the
+scope's `excluded` / `reserved` ranges (#6198).
+
+`assigned` is the count of distinct served addresses **unavailable to
 a dynamic client**: active leases *unioned* with in-pool static
 reservations. Both halves matter and neither is obvious from outside:
 
@@ -555,7 +560,7 @@ DHCPStaticAssignment
   ip_address: inet              -- must fall inside the scope's subnet (422 if not — issue #619)
   mac_address: macaddr (nullable) -- primary identifier; required on a v4 scope, optional on a v6 one that has a duid (#3900)
   duid: str (nullable)          -- DHCPv6 DUID, canonical colon-hex; v6 scopes only (#368, #3900)
-  client_id: str (nullable)     -- DHCP client identifier (alternative to MAC)
+  client_id: str (nullable)     -- DHCP client identifier, kept for reference; Kea matches on the MAC (#6199)
   hostname: str
   description: str
   options_override: JSONB (nullable)  -- host-specific options
@@ -574,7 +579,7 @@ re-create it under the target scope.
 
 | Scope | Accepted identifiers | Kea renders |
 |---|---|---|
-| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` (+ `client-id` when set) |
+| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` only. Kea takes one identifier per reservation, so a stored `client_id` is not rendered |
 | IPv6 | a `duid`, a MAC, or both | `duid` when set, otherwise `hw-address` (Kea matches it via `host-reservation-identifiers`) |
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
@@ -1056,7 +1061,13 @@ DHCPMACBlock
 
 **What a MAC block can and cannot catch on DHCPv6.** A DHCPv6 packet has no hardware address field (Kea has no `pkt6.mac`), so the Dhcp6 `DROP` class derives the MAC from what the client sends: the link-layer address inside an Ethernet DUID-LL (type 3) or DUID-LLT (type 1) client-id, and the client link-layer address option (79, RFC 6939) that a first-hop relay may add (checked on both the innermost relay, which is the first hop, and the outermost, so a chain of relays is covered). It does **not** catch a client using DUID-EN or DUID-UUID, a DUID it randomised (many OSes generate a stable but non-MAC-derived DUID), a client that changes DUID, or a relayed packet whose relay adds no option 79. Treat the v6 block as a partial control: for a hard guarantee also block the device at the switch or router. Windows DHCP's deny filter is IPv4-only and does not apply to DHCPv6 scopes.
 
-**Windows DHCP deny list is authoritative once SpatiumDDI manages it.** The sync diffs the server's whole `Get-DhcpServerv4Filter -List Deny` list against the group's active blocks and removes every entry that is not desired, including entries an operator added by hand on the server. A server that has never been pushed a block (`dhcp_server.mac_blocks_pushed` false, with no active block in its group) is skipped entirely since #4759, so its hand-added deny entries are left alone until the first block applies to it. From then on the list is reconciled to exactly the desired set, and removing the last block clears it once. Servers that existed before the upgrade start with the flag set, so their first sync after upgrading still reconciles (and, with no blocks, clears) the list once. Manage deny entries for a SpatiumDDI-managed Windows server through MAC Blocks, not on the server.
+**On Windows, SpatiumDDI removes only the Deny entries it added.** Each one's description starts with `[SpatiumDDI] `. Unblocking, disabling or expiring a block removes that entry and nothing else. An entry without the marker is never changed or removed, with the one exception below. If a block's MAC already has such an entry, the sync adds nothing and keeps its description, and deleting the block leaves the device blocked on that server until the entry is removed on Windows. Editing a marked entry's description so that it no longer starts with the marker makes it yours. The MAC Blocks tab lists these entries per Windows server, read-only, as the last sync read them (`GET /dhcp/server-groups/{id}/mac-blocks/server-entries`); **Sync leases** on a server reads its list even with nothing blocked. A server whose list could not be read says so.
+
+**Entries written before 1.1.2 are recognised once, by their exact text.** Releases 1.0.0 to 1.1.1 wrote no marker. Their description was the block's description, or its reason when that was empty, of which Windows keeps the first 127 characters. The upgrade records that text for every MAC block that exists at that moment, disabled and expired ones included, and the first successful sync of each Windows server compares it with the server's list. An entry for the same MAC with exactly that text is SpatiumDDI's: it gets the marker (rewritten in place, so the device is never unblocked in between) when the address is blocked then, and is removed when it is not (the block is disabled or expired, or was deleted after the upgrade). A change Windows refuses is tried again at the next sync. The log line `dhcp_mac_blocks_sync` names the MACs in `adopted_entries`. Everything else stays untouched and counts as an entry SpatiumDDI does not recognise, including an entry for a block whose description or reason was edited after it was pushed, and one with other or no text. A hand-added entry whose text is exactly a block's text for that MAC cannot be told from SpatiumDDI's.
+
+**Blocks deleted before the upgrade stay on the server, and take effect.** Releases 1.0.0 to 1.1.1 never managed to remove an entry, so a Windows server can still hold entries for blocks that were deleted long ago. These cannot be recognised: a deleted block leaves nothing to match. Because those releases also left the Deny list disabled, such an entry did nothing until now; once the sync switches the list on for any active block of the group, the device it names is refused a lease again. Check before upgrading with `Get-DhcpServerv4Filter -List Deny`. Afterwards they are listed under **Other entries on the server** on the MAC Blocks tab (after a sync; **Sync leases** reads the list even with nothing blocked). Remove one on the Windows server with `Remove-DhcpServerv4Filter -MacAddress AA-BB-CC-DD-EE-FF`, or in the DHCP console under IPv4 > Filters > Deny.
+
+**The Deny list is switched on for you, and that enforces the other entries too.** Windows ignores the entries of a disabled filter list, and the Deny list is disabled on a new server. When the group has at least one active block, the sync enables it (`Set-DhcpServerv4FilterList -Deny $true`), so every entry already in the list takes effect, not only the new block. Check the list on the server before adding the first block. **Sync leases** warns when the list holds entries SpatiumDDI does not recognise as its own. SpatiumDDI never disables the list again, and never touches the Allow list. Windows does not let one MAC be in both lists, so blocking a MAC that is in the Allow list is refused: the block is not enforced on that server and each sync reports the error until the Allow entry is removed. A change Windows refuses is reported as a sync error. A remove of an entry that is already gone, or an add of one that is already there with the same description, is not a refusal. One sync runs per server at a time: a periodic or forced sync that finds a server busy tries it again a few seconds later, and **Sync leases** during a running one warns that it left the Deny list to it.
 
 Group-global is deliberate. Kea supports per-subnet via class/pool pinning; Windows doesn't support per-scope deny at all. A single "this device is bad, nowhere gets to serve it" rule is the usage pattern — per-scope precision is deferred until a concrete need surfaces.
 
@@ -2048,12 +2059,13 @@ When two DHCP server containers serve the same pool, they must not hand the same
 
 Kea's load balancing decides which server *answers* a client. It does not decide which addresses that server may offer: with one shared pool, two new clients that arrive together can be offered the same address, and Kea's own manual requires the pool to be divided. The agent does this when it renders the config, so the pool in SpatiumDDI stays one pool, with one occupancy figure:
 
-- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address.
+- Each dynamic DHCPv4 pool is cut into thin slices, given to the primary (the first member) and the secondary in turn. A pool is at most 17 slices; up to 16 addresses each slice is a single address, a pool of 129 to 256 addresses is cut into slices of 16, a /16 into slices of 4,096. The two servers' totals differ by at most one address, over all the pools of a scope that have the same class restriction.
+- **Excluded ranges** are cut out first, and each part that is left is sliced on its own. A part of a single address cannot be sliced, so the single addresses take turns between the two servers, afresh in each block of 16 addresses (#6410). With every second address excluded, the first server offers one of them, the other server the next. Both work this out from the configuration, so there is nothing to set.
 - Why slices and not two halves: a server with one shared pool hands addresses out from the low end, so a pair that has been running has its leases there. Cut in two, the lower half would be full and the upper one empty right after the upgrade. With slices both servers keep about the same number of free addresses however full the pool is.
 - A server only chooses from its own slices when it answers a **DHCPDISCOVER**. A **DHCPREQUEST** (renew, rebind, or a client rebooting with the address it remembers) may use any of them, so a lease taken before the upgrade keeps its address.
 - In `partner-down` or maintenance the surviving server serves both shares and renews every lease.
 
-In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
+In the server's own config file a pool therefore appears as many address ranges. **Changing a pool's start or end** leaves the other addresses with their server, apart from a few at the top of the pool, as long as the slice width stays the same. **Changing an exclusion** can move the other single addresses of the same block of 16, and one or two addresses higher up that keep the totals level. A part that is divided or joined by the change is sliced afresh at its new size, so up to about half of its addresses can change server. It changes when the pool grows past (or shrinks to) 16, 32, 64, 128, 256, 512 addresses and so on; then about half of the addresses change server. A very large installation reloads Kea more slowly: with 2,000 scopes of 200 addresses a reload took 1.6 s on our test host, against 0.5 s with whole pools.
 
 What this costs, compared with one shared pool:
 
@@ -2067,11 +2079,11 @@ What this costs, compared with one shared pool:
   | 100 | 75 % | 86 % | 4 |
   | 250 | 85 % | 91 % | 6 |
   | 1,000 | 90 % | 95 % | 13 |
-- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases in a pool you resize past one of the sizes above. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
+- **A client that has forgotten its lease can be renumbered.** A client that sends a DHCPDISCOVER while it still holds a lease in the other server's slices is offered a new address, or none while that server has no free address in its share. That is about half of the clients that do this, and it can happen to leases taken before the upgrade or before the group was switched to `load-balancing`, and to leases whose address changed server because you resized a pool past one of the sizes above or changed an exclusion. Give a device that needs a fixed address a reservation; reservations are honoured in either share. The same applies if the two servers swap which one is primary, for example after replacing one of them.
 
 Pools that are **not** split:
 
-- A pool of one address. Both servers can offer it.
+- A single address that is the only one of its kind: a scope (or a class restriction within a scope) that serves one address in all. Both servers can offer it.
 - A pool you already divided by hand with a client class that is `HA_<server name>`, or that tests `member('HA_<server name>')`. It is rendered as you wrote it.
 - A pool restricted to a class SpatiumDDI cannot combine with the server's: a class with no match expression (assigned only by reservations), or a name that is not one of the group's classes or a Kea built-in. The agent logs `kea_ha_pool_not_split`, and two clients of that class can still be offered one address.
 
@@ -2201,6 +2213,10 @@ Per poll:
 2. For each, call `driver.get_leases(server)` over WinRM.
 3. Upsert the lease into `DHCPLease` by `(server_id, ip_address)`. One pull per server runs at a time: the scheduled pass and the manual Sync share a per-server Postgres advisory lock, so a server another pull is already reconciling is skipped for that pass (#2262). If an address already carries more than one row (left by overlapping pulls before that lock existed), the pull keeps the most recently seen row and deletes the rest instead of failing.
 4. If the lease's IP falls inside a known subnet, mirror it into `IPAddress` with `status="dhcp"` and `auto_from_lease=True`.
+
+   **Windows host names (#6196).** Windows reports `HostName` fully qualified. A lease keeps the first label only, whatever the domain, and DDNS publishes it in the subnet's zone. A reservation's name is free text, so only a domain comes off it: the scope's option 15, the subnet's domain name, DDNS override or DNS zone. When Windows renames a reservation to the client's full name and that is the held name plus a domain, the held name stays. A name in another domain with nothing held for it is taken as reported. Names stored in full by an earlier release are corrected, and their DNS records replaced, at the next poll.
+
+   **Windows client ids (#6194).** Windows reports a `ClientId`, not a MAC. Six octets (or seven behind the `01` Ethernet type) are the MAC. An RFC 4361 id (`ff` + IAID + DUID, the `systemd-networkd` default) is stored as the lease's DUID and IAID, and any other id is stored whole in the same column; such a lease and its IPAM row carry no MAC. A *reservation* keyed on an id that is not a MAC cannot be imported: the sync lists it in its warnings, and IPAM does not show its address as reserved.
 5. **Absence-delete** — any active `DHCPLease` row for this server whose IP didn't appear in the wire response is deleted, along with its mirrored `auto_from_lease=True` IPAM row. The Windows DHCP driver only returns *currently-active* leases, so absence from the response is the server's way of saying "that lease is gone" (admin purged it, client released it, etc.). Before this fix, deleted-on-server leases persisted in our DB indefinitely because `pull_leases` was upsert-only and the time-based cleanup sweep only looked at `expires_at`. The response adds two counters — `removed` (lease rows dropped) and `ipam_revoked` (IPAM mirrors cleaned up alongside) — both surface in the scheduled-task audit row and the manual sync modal.
 **Failures are visible on the server row (#2306).** When a server's scheduled pull raises, the reason is stored on `dhcp_server.last_sync_error` (with `last_sync_error_at`) and the server list shows an amber **Sync failing** chip; the next successful pull clears it. `status` is not used for this because the health probe rewrites it every cycle.
 
@@ -2219,6 +2235,12 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 ### 15.5 Scope auto-import
 
 The first lease pull against a Windows DHCP server also imports its scopes — scopes found on the server but not in SpatiumDDI are created with their options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
+
+**The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, the network's scope, reservations and IPAM addresses are not imported or updated, and the sync warns. The leases are still listed, and one that ends is removed as usual. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
+
+### 15.5a When a write fails
+
+A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
 
 ### 15.6 Not yet (Path B full CRUD)
 

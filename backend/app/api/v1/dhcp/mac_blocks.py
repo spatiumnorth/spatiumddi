@@ -28,6 +28,7 @@ from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.dhcp import DHCPMACBlock, DHCPServerGroup
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.deny_filter import server_deny_entries
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
 
 
@@ -194,6 +195,44 @@ async def list_mac_blocks(group_id: uuid.UUID, db: DB, _: CurrentUser) -> list[M
     )
     rows = list(res.scalars().all())
     return await _build_response(db, rows)
+
+
+class ServerDenyEntry(BaseModel):
+    mac_address: str
+    description: str
+    #: A MAC block here covers this address too. Removing the block leaves
+    #: the entry on the server.
+    also_blocked: bool
+
+
+class ServerDenyEntries(BaseModel):
+    server_id: uuid.UUID
+    server_name: str
+    #: When the list was last read; ``None`` if it never was.
+    read_at: datetime | None
+    #: Whether the server enforces its Deny list.
+    enabled: bool | None
+    #: Why the last sync failed; ``entries`` is then what was read before.
+    error: str | None
+    entries: list[ServerDenyEntry]
+
+
+@router.get(
+    "/server-groups/{group_id}/mac-blocks/server-entries",
+    response_model=list[ServerDenyEntries],
+)
+async def list_server_deny_entries(
+    group_id: uuid.UUID, db: DB, _: CurrentUser
+) -> list[ServerDenyEntries]:
+    """Deny entries on each Windows server that are not SpatiumDDI's.
+
+    Read-only, and from what the last sync saw: no call to the server.
+    """
+    grp = await db.get(DHCPServerGroup, group_id)
+    if grp is None:
+        raise HTTPException(status_code=404, detail="DHCP server group not found")
+    rows = await server_deny_entries(db, group_id)
+    return [ServerDenyEntries.model_validate(row) for row in rows]
 
 
 @router.post(

@@ -44,6 +44,7 @@ from app.services.dhcp_import import (
     parse_isc_config,
     parse_kea_config,
     parse_windows_dhcp_server,
+    windows_group_keeps_state,
 )
 from app.services.dhcp_import.canonical import (
     ConflictAction,
@@ -137,6 +138,14 @@ class PreviewOut(BaseModel):
     total_pools: int
     total_reservations: int
     address_family_histogram: dict[str, int]
+    # #6197 — what a commit does to the scopes' enabled state unless
+    # ``enable_scopes`` says otherwise. Set for a live Windows pull.
+    activation_note: str | None = None
+    # The server a Windows pull read, handed back on commit.
+    source_server_id: uuid.UUID | None = None
+    # True when the target group holds that server: the scopes keep the state
+    # Windows has, and ``enable_scopes`` is not used.
+    keeps_source_state: bool = False
 
 
 class ConflictDecision(BaseModel):
@@ -154,6 +163,11 @@ class CommitIn(BaseModel):
     # Keyed by canonical scope CIDR. Scopes the operator left untouched
     # default to skip-on-conflict / create-otherwise.
     conflict_actions: dict[str, ConflictDecision] = Field(default_factory=dict)
+    # #6197 — true enables each scope as the source has it; false creates it
+    # disabled (an overwritten scope then keeps its current state). Unset:
+    # false for windows_dhcp, true for kea and isc_dhcp. Not used when a Windows
+    # server is imported into its own group (``plan.keeps_source_state``).
+    enable_scopes: bool | None = None
 
 
 class WindowsDHCPPreviewIn(BaseModel):
@@ -180,6 +194,7 @@ class CommitScopeOut(BaseModel):
     pools_created: int = 0
     reservations_created: int = 0
     error: str | None = None
+    is_active: bool | None = None
 
 
 class CommitOut(BaseModel):
@@ -240,6 +255,7 @@ def _preview_to_pydantic(p: ImportPreview) -> PreviewOut:
         total_pools=p.total_pools,
         total_reservations=p.total_reservations,
         address_family_histogram=dict(p.address_family_histogram),
+        source_server_id=p.source_server_id,
     )
 
 
@@ -276,6 +292,7 @@ def _preview_from_pydantic(o: PreviewOut) -> ImportPreview:
         total_pools=o.total_pools,
         total_reservations=o.total_reservations,
         address_family_histogram=dict(o.address_family_histogram),
+        source_server_id=o.source_server_id,
     )
 
 
@@ -292,6 +309,7 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 pools_created=s.pools_created,
                 reservations_created=s.reservations_created,
                 error=s.error,
+                is_active=s.is_active,
             )
             for s in r.scopes
         ],
@@ -341,6 +359,7 @@ async def _run_commit(
             ipam_block_id=body.ipam_block_id,
             conflict_actions=_actions(body),
             current_user=current_user,
+            enable_scopes=body.enable_scopes,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -543,7 +562,20 @@ async def windows_preview(
         conflicts=len(preview.conflicts),
         user=current_user.display_name,
     )
-    return _preview_to_pydantic(preview)
+    out = _preview_to_pydantic(preview)
+    out.keeps_source_state = await windows_group_keeps_state(db, body.target_group_id, server.id)
+    if out.keeps_source_state:
+        out.activation_note = (
+            "The target group holds the Windows server, so each scope is imported enabled or "
+            "disabled as Windows has it."
+        )
+        return out
+    out.activation_note = (
+        "Windows is still serving these scopes, so they are imported disabled. To enable "
+        "them on commit, send enable_scopes=true; do that only if no client can reach "
+        "both servers."
+    )
+    return out
 
 
 @router.post("/windows/commit", response_model=CommitOut)

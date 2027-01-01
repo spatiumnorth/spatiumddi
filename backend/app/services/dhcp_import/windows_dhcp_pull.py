@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.dns_names import reported_reservation_name
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
+from app.services.dhcp.normalize import distinct_client_id
 
 from .canonical import (
     ImportedPool,
@@ -63,9 +65,17 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
             ImportedReservation(
                 ip_address=str(s["ip_address"]),
                 mac_address=mac,
-                hostname=str(s.get("hostname") or ""),
-                client_id=s.get("client_id"),
+                # #6196 — without the scope's own domain, which Windows appends.
+                hostname=reported_reservation_name(
+                    s.get("hostname"), None, [(raw.get("options") or {}).get("domain-name")]
+                ),
+                client_id=distinct_client_id(mac, s.get("client_id")),
             )
+        )
+    if not raw.get("lease_time", 86400):
+        found = "an unlimited lease" if raw.get("lease_unlimited") else "no lease time"
+        parse_warnings.append(
+            f"The server has {found} for this scope; it is imported with 86400 seconds."
         )
     return ImportedScope(
         subnet_cidr=str(cidr),
@@ -122,4 +132,5 @@ async def parse_windows_dhcp_server(server: Any) -> ImportPreview:
         total_pools=sum(len(s.pools) for s in scopes),
         total_reservations=sum(len(s.reservations) for s in scopes),
         address_family_histogram=af_hist,
+        source_server_id=server.id,
     )
