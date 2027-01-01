@@ -2553,7 +2553,7 @@ Two servers of one group can use the same provider account. When one of them has
 | DigitalOcean, Vultr | while the old token still works: both must see the same records (at Vultr or the same creation date) |
 | Route 53 | while the old access key still works: both must see the hosted zone's id |
 
-So to replace a token at the last four rows, save the new one before the old one is revoked. Revoked first, or with the credentials cleared in one save and entered in the next, nothing can be compared and the zone stays at the provider. Record changes that wait are not held back: like any change made afterwards, they go to whatever account the server now reaches, so a server should keep to one account. A zone deleted while the server is on is also deleted with the credentials it has at that moment.
+So to replace a token at the last three rows, save the new one before the old one is revoked. Revoked first, or with the credentials cleared in one save and entered in the next, nothing can be compared and the zone stays at the provider. Record changes that wait are not held back: like any change made afterwards, they go to whatever account the server now reaches, so a server should keep to one account. A zone deleted while the server is on is also deleted with the credentials it has at that moment.
 
 **A zone that was never made (#7237).** A zone of a name in the Trash, or in another view, that no server has had and that still waits to be made uses no copy at the provider. It does not keep the copy of another zone of the name from being deleted; restoring it makes it.
 
