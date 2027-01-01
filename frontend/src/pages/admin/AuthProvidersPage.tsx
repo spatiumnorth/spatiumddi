@@ -1304,13 +1304,15 @@ function TacacsConfigFields({
 // The test is about what the dialog shows (#6414): the form's config and
 // secret go to `POST /auth-providers/test`, and nothing is persisted. In edit
 // mode `provider_id` goes along, so that a secret field left blank means the
-// stored secret, which the server uses only at the address it was entered for.
+// stored secret, which the server uses only at the address it was entered for,
+// and so that the answer and the audit row are about that provider.
 
 type DryRunTestPayload = {
   type: AuthProviderType;
   config: Record<string, unknown>;
   secrets: Record<string, unknown>;
   provider_id?: string;
+  clear_secrets?: boolean;
 };
 
 function TestConnectionPanel({
@@ -2320,8 +2322,11 @@ function ProviderModal({
               providerType={form.type}
               payload={{
                 ...buildDryRunPayload(form),
-                ...(hasStoredSecret && !form.clear_secrets
-                  ? { provider_id: initialProvider!.id }
+                ...(mode === "edit" && initialProvider
+                  ? {
+                      provider_id: initialProvider.id,
+                      clear_secrets: form.clear_secrets,
+                    }
                   : {}),
               }}
               configError={

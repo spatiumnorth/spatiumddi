@@ -5291,12 +5291,13 @@ export const authProvidersApi = {
   // Dry-run test against unsaved provider settings. Nothing is persisted —
   // lets admins iterate on config + secrets before saving. With `provider_id`,
   // empty `secrets` means that provider's stored ones, which the server only
-  // uses at the address they were entered for.
+  // uses at the address they were entered for; `clear_secrets` means none.
   testUnsaved: (body: {
     type: AuthProviderType;
     config: Record<string, unknown>;
     secrets: Record<string, unknown>;
     provider_id?: string;
+    clear_secrets?: boolean;
     username?: string;
     password?: string;
   }) =>

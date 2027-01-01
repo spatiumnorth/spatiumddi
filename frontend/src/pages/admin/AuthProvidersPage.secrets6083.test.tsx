@@ -260,7 +260,10 @@ describe("Test connection follows what Save would do (#6083)", () => {
     click("Test service bind");
     await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
     expect(api.testUnsaved.mock.calls[0][0].secrets).toEqual({});
-    expect(api.testUnsaved.mock.calls[0][0].provider_id).toBeUndefined();
+    expect(api.testUnsaved.mock.calls[0][0]).toMatchObject({
+      provider_id: "ap1",
+      clear_secrets: true,
+    });
   });
 });
 
@@ -278,6 +281,18 @@ describe("Test connection is about what the dialog shows (#6414)", () => {
       provider_id: "ap1",
     });
     expect(api.test).not.toHaveBeenCalled();
+  });
+
+  it("names the provider when it has no stored secret", async () => {
+    renderPage([{ ...provider(TYPES[0]), has_secrets: false }]);
+    fireEvent.click(await screen.findByTitle("Edit"));
+    await screen.findByDisplayValue("corp");
+    click("Test service bind");
+    await waitFor(() => expect(api.testUnsaved).toHaveBeenCalledTimes(1));
+    expect(api.testUnsaved.mock.calls[0][0]).toMatchObject({
+      provider_id: "ap1",
+      clear_secrets: false,
+    });
   });
 
   it("tests a changed setting that is not saved yet", async () => {

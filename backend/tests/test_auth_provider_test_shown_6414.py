@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth_providers.router import _audit_message, _tested_address
 from app.core.auth import ldap, oidc
 from app.core.auth.oidc import OIDCConfig
+from app.models.auth_provider import AuthProvider
 from tests import test_auth_provider_test_limit as base
 
 pytestmark = pytest.mark.asyncio
@@ -114,6 +115,48 @@ async def test_a_secret_entered_again_goes_to_the_new_address(
 
     assert r.status_code == 200 and r.json()["ok"], r.text
     assert [(h, p) for h, _, p in binds] == [("new.example.test", "typed-again")]
+
+
+async def test_cleared_secrets_are_tested_as_that_provider_without_one(
+    client: AsyncClient, db_session: AsyncSession, binds: list
+):
+    admin, headers = await base._admin(db_session)
+    provider = await base._provider(db_session)
+    body = {**_body(provider, host="new.example.test"), "clear_secrets": True}
+
+    r = await client.post(base.UNSAVED, headers=headers, json=body)
+
+    assert r.status_code == 200, r.text
+    assert base.BIND_SECRET not in [p for _, _, p in binds]
+    [row] = await base._rows(db_session, admin)
+    assert (row.resource_id, row.resource_display) == (str(provider.id), provider.name)
+
+
+async def test_a_saved_saml_provider_without_a_secret_names_its_acs_url(
+    client: AsyncClient, db_session: AsyncSession
+):
+    admin, headers = await base._admin(db_session)
+    config = {
+        "idp_entity_id": "https://idp.example.test/id",
+        "idp_sso_url": "https://idp.example.test/sso",
+        "idp_x509_cert": "MIIB",
+    }
+    provider = AuthProvider(name=f"saml-{uuid.uuid4().hex[:6]}", type="saml", config=config)
+    db_session.add(provider)
+    await db_session.commit()
+    pid = str(provider.id)
+
+    r = await client.post(
+        base.UNSAVED,
+        # python3-saml refuses an SP address without a real host name.
+        headers={**headers, "Host": "ddi.example.com"},
+        json={"type": "saml", "provider_id": pid, "config": config, "clear_secrets": False},
+    )
+
+    assert r.status_code == 200 and r.json()["ok"], r.text
+    assert f"/auth/{pid}/callback" in r.json()["details"]["sp_acs_url"]
+    [row] = await base._rows(db_session, admin)
+    assert row.resource_id == pid
 
 
 async def test_the_type_and_the_id_have_to_fit(

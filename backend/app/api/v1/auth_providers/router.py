@@ -662,7 +662,8 @@ class TestUnsavedRequest(BaseModel):
     credentials for the LDAP "Test as user" path.
 
     ``provider_id`` says these are unsaved settings of that saved provider:
-    ``secrets`` left empty then means its stored ones, as on save."""
+    ``secrets`` left empty then means its stored ones, as on save, and
+    ``clear_secrets`` none at all ("Clear stored secret" in the dialog)."""
 
     model_config = {"extra": "ignore"}
 
@@ -670,6 +671,7 @@ class TestUnsavedRequest(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
     secrets: dict[str, Any] = Field(default_factory=dict)
     provider_id: uuid.UUID | None = None
+    clear_secrets: bool = False
     username: str | None = None
     password: str | None = None
 
@@ -924,7 +926,7 @@ async def test_unsaved_provider(
 
     With ``provider_id`` and no ``secrets``, the stored secret is used, but
     only where an edit could keep it: 422 if the address moved or the
-    connection is checked less strictly.
+    connection is checked less strictly. ``clear_secrets`` tests without one.
     """
     saved = None
     secrets_encrypted = encrypt_dict(body.secrets) if body.secrets else None
@@ -935,7 +937,7 @@ async def test_unsaved_provider(
                 status_code=422,
                 detail=f"Provider {saved.name!r} is of type {saved.type!r}, not {body.type!r}",
             )
-        if not body.secrets:
+        if not body.secrets and not body.clear_secrets:
             _require_secret_for_new_address(saved, body.config, None)
             secrets_encrypted = saved.secrets_encrypted
     transient = AuthProvider(
