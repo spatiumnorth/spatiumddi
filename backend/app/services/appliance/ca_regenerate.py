@@ -50,12 +50,21 @@ class RegenerateResult:
     new_fingerprint: str
     resigned: int
     skipped: int
-    # Hostnames of re-signed appliances not heard from within
-    # ONLINE_STALE_SECONDS: they get the new certificate only when they next
-    # heartbeat, and any that cannot must be re-paired.
+    # Hostnames of re-signed REMOTE appliances not heard from within
+    # ONLINE_STALE_SECONDS. A heartbeat is the only way the new CA reaches
+    # them, and they may be unable to verify the connection that carries it.
+    # Control-plane nodes are not listed: they follow through their cluster.
     offline: list[str] = field(default_factory=list)
     # Approved rows with no stored public key: nothing to re-sign.
     skipped_hostnames: list[str] = field(default_factory=list)
+
+
+_CONTROL_PLANE_VARIANTS = ("control-plane", "full-stack", "frontend-core")
+
+
+def is_control_plane_node(cluster_role: str | None, variant: str | None) -> bool:
+    """Whether an appliance row is a node of the control plane's cluster."""
+    return cluster_role is not None or variant in _CONTROL_PLANE_VARIANTS
 
 
 def ca_fingerprint(cert_pem: str) -> str:
@@ -128,6 +137,8 @@ async def regenerate_ca(db: AsyncSession, *, force: bool = False) -> RegenerateR
             )
         )
         result.resigned += 1
-        if r.last_seen_at is None or r.last_seen_at < stale_before:
+        if not is_control_plane_node(r.cluster_role, r.appliance_variant) and (
+            r.last_seen_at is None or r.last_seen_at < stale_before
+        ):
             result.offline.append(r.hostname)
     return result
