@@ -208,6 +208,7 @@ def _write_audit(
     new_value: dict[str, Any],
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None = None,
     error_detail: str | None = None,
 ) -> None:
     """Append one append-only audit row for a fire (non-negotiable #4).
@@ -223,6 +224,7 @@ def _write_audit(
             resource_display=schedule.name,
             user_id=actor_id,
             user_display_name=actor_display,
+            auth_source=actor_source or "local",
             result=result_state,
             new_value=new_value,
             error_detail=error_detail,
@@ -245,6 +247,7 @@ async def run_wol_schedule(
     trigger: str,
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None = None,
     apply_gate: bool,
     resolve_user: User | None = None,
 ) -> dict[str, Any]:
@@ -347,6 +350,7 @@ async def run_wol_schedule(
                     trigger=trigger,
                     actor_id=actor_id,
                     actor_display=actor_display,
+                    actor_source=actor_source,
                 )
 
         # ── 3. Resolve the target fleet against the owner's read scope ─────
@@ -362,6 +366,7 @@ async def run_wol_schedule(
                 trigger=trigger,
                 actor_id=actor_id,
                 actor_display=actor_display,
+                actor_source=actor_source,
                 error="schedule owner unavailable for permission scoping",
             )
 
@@ -401,6 +406,7 @@ async def run_wol_schedule(
                 trigger=trigger,
                 actor_id=actor_id,
                 actor_display=actor_display,
+                actor_source=actor_source,
                 skipped_count=len(resolved.skipped),
                 error=refusal,
             )
@@ -494,6 +500,7 @@ async def run_wol_schedule(
             },
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
         )
         # Snapshot the enqueue inputs BEFORE commit — ``expire_on_commit`` blanks
         # the ORM instances, and a post-commit attribute read would trip an async
@@ -546,6 +553,7 @@ async def run_wol_schedule(
             new_value={"trigger": trigger, "target_count": 0},
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
             error_detail=str(exc),
         )
         await db.commit()
@@ -576,6 +584,7 @@ async def _finalise_skip(
     trigger: str,
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None = None,
     skipped_count: int = 0,
     error: str | None = None,
 ) -> dict[str, Any]:
@@ -614,6 +623,7 @@ async def _finalise_skip(
         },
         actor_id=actor_id,
         actor_display=actor_display,
+        actor_source=actor_source,
         error_detail=error,
     )
     await db.commit()
@@ -636,6 +646,7 @@ async def run_schedule_now(
     trigger: str = "manual",
     actor_id: uuid.UUID | None = None,
     actor_display: str = "system",
+    actor_source: str | None = None,
     apply_gate: bool = False,
     resolve_user: User | None = None,
     db: AsyncSession | None = None,
@@ -664,6 +675,7 @@ async def run_schedule_now(
             trigger=trigger,
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
             apply_gate=apply_gate,
             resolve_user=resolve_user,
         )

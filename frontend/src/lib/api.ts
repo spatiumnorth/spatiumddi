@@ -10270,6 +10270,8 @@ export interface DHCPServer {
   // Driver runs from the control plane without a co-located agent
   // (windows_dhcp). Drives lease-pull visibility.
   is_agentless: boolean;
+  // #7468 — false when the group's MAC blocks are never sent to this server.
+  enforces_mac_blocks?: boolean;
   // Driver takes no whole-config push — UI hides Force Sync. Not "read-only":
   // windows_dhcp is still written to as scopes are saved (#6201).
   is_read_only: boolean;
@@ -11479,6 +11481,8 @@ export interface NewDeviceBlockResult {
   // the active block-sync set (or queued it for two-person approval).
   upstream_block_created: boolean;
   upstream_change_request_id: string | null;
+  // #7468 — servers of the chosen groups that never get the block.
+  not_enforced_by?: string[];
 }
 
 export const newDeviceApi = {

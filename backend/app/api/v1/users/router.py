@@ -293,6 +293,7 @@ def _audit(actor: User, action: str, resource_id: str, summary: str) -> AuditLog
     return AuditLog(
         user_id=actor.id,
         user_display_name=actor.display_name,
+        auth_source=actor.auth_source,
         action=action,
         resource_type="user",
         resource_id=resource_id,

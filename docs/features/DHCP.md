@@ -1251,7 +1251,9 @@ same data.
 
 ## 4a. DHCP MAC Blocklist
 
-A group-level deny list. Any MAC address listed here is dropped on every scope served by every member of the group — no leases, no response packets at all.
+A group-level deny list. Any MAC address listed here is dropped on every scope served by every Kea and Windows DHCP member of the group — no leases, no response packets at all.
+
+**A FortiGate member does not enforce it.** SpatiumDDI stores the block but does not send it to the FortiGate, so the device can still get a lease there and keeps its reservation. Block the device on the FortiGate itself. The MAC Blocks tab, the block dialog and answer on New Devices (`not_enforced_by`), the Copilot's `block_mac` preview and **Sync leases** say so, and name the server.
 
 ```
 DHCPMACBlock
@@ -1272,6 +1274,7 @@ DHCPMACBlock
 |---|---|---|
 | Kea | Packets matching the reserved `DROP` client class are silently dropped before allocation. The agent renders active blocks as `hexstring(pkt4.mac, ':') == '…'` OR-clauses inside `DROP.test`. On DHCPv6 scopes the same class is rendered best-effort (#2268), see below. | ConfigBundle — blocklist changes shift the bundle ETag; agent long-poll picks them up and re-renders. |
 | Windows DHCP | Server-level deny filter list (`Add-DhcpServerv4Filter -List Deny`). Deny filter is server-global — every scope on the server enforces it. | 60 s Celery beat task diffs desired-set against `Get-DhcpServerv4Filter -List Deny` and ships one batched PS script per WinRM round trip. |
+| FortiGate | Not enforced. | None. The block sync leaves a FortiGate out. Block the device on the FortiGate itself. |
 
 **What a MAC block can and cannot catch on DHCPv6.** A DHCPv6 packet has no hardware address field (Kea has no `pkt6.mac`), so the Dhcp6 `DROP` class derives the MAC from what the client sends: the link-layer address inside an Ethernet DUID-LL (type 3) or DUID-LLT (type 1) client-id, and the client link-layer address option (79, RFC 6939) that a first-hop relay may add (checked on both the innermost relay, which is the first hop, and the outermost, so a chain of relays is covered). It does **not** catch a client using DUID-EN or DUID-UUID, a DUID it randomised (many OSes generate a stable but non-MAC-derived DUID), a client that changes DUID, or a relayed packet whose relay adds no option 79. Treat the v6 block as a partial control: for a hard guarantee also block the device at the switch or router. Windows DHCP's deny filter is IPv4-only and does not apply to DHCPv6 scopes.
 

@@ -3,7 +3,8 @@
 Blocks a MAC address from getting a lease anywhere in the group. Kea
 picks this up via the rendered ``DROP`` class (ConfigBundle → agent);
 Windows DHCP picks it up via a beat-driven ``sync_mac_blocks`` call
-that reconciles the server-level deny filter list.
+that reconciles the server-level deny filter list. A FortiGate is sent
+nothing: the blocks are stored, and not enforced there (#7468).
 
 List reads join OUI vendor lookups and an IPAM cross-reference so the
 UI can surface both the device vendor (if known) and any IPAM row

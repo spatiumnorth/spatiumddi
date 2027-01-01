@@ -620,6 +620,7 @@ async def run_now(schedule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
             trigger="manual",
             actor_id=current_user.id,
             actor_display=current_user.display_name,
+            actor_source=current_user.auth_source,
             apply_gate=False,
             resolve_user=principal,
             db=db,

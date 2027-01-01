@@ -1998,6 +1998,7 @@ async def _apply_run_wol_schedule_now(
             trigger="manual",
             actor_id=user.id,
             actor_display=user.display_name,
+            actor_source=user.auth_source,
             apply_gate=False,
             resolve_user=principal,
             db=db,
@@ -6082,6 +6083,7 @@ async def _apply_toggle_firewall_policy(
             resource_display=p.name,
             user_id=user.id,
             user_display_name=user.username,
+            auth_source=user.auth_source,
             result="success",
             changed_fields=["enabled"],
             new_value={"enabled": args.enabled},
@@ -6768,6 +6770,10 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
         )
     ).scalar_one()
     warn = f" Note: {active} active lease(s) currently held by this MAC." if active else ""
+    from app.services.dhcp import mac_block_support as support  # noqa: PLC0415
+
+    if unenforced := await support.unenforced_mac_block_servers(db, groups):
+        warn += " " + support.not_enforced_text(unenforced)
     from app.services.dhcp.mac_blocks import block_in_force, blocks_by_group  # noqa: PLC0415
 
     rows = await blocks_by_group(db, args.mac_address, groups)

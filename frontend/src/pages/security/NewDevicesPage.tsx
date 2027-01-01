@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 
 import {
+  dhcpApi,
   newDeviceApi,
   ipamApi,
   type NewDeviceSighting,
@@ -27,6 +28,8 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { Pager } from "@/components/ui/pager";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { errMsg, inputCls } from "@/pages/dhcp/_shared";
+import { MacBlockNotEnforced } from "@/pages/dhcp/MacBlockNotEnforced";
+import { macBlockNotEnforcedText } from "@/lib/macBlockSupport";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
@@ -948,6 +951,16 @@ function BlockSelectedModal({
   // #601 — optionally also push an L2 quarantine to armed UniFi block-sync
   // targets, not just starve the device of DHCP.
   const [blockUpstream, setBlockUpstream] = useState(false);
+  // #7468 — the block goes into every group: name the servers that never get
+  // it. The list needs DHCP server read; the block's answer names them too.
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dhcp-servers"],
+    queryFn: () => dhcpApi.listServers(),
+    enabled: dhcpOn,
+  });
+  const notEnforcing = servers.filter(
+    (s) => s.server_group_id && s.enforces_mac_blocks === false,
+  );
   const mut = useMutation({
     mutationFn: async () => {
       const results = await Promise.allSettled(
@@ -975,6 +988,7 @@ function BlockSelectedModal({
       // L2 quarantine landed or is waiting on a second approver.
       let upstreamCreated = 0;
       let upstreamQueued = 0;
+      const notEnforcedBy = new Set<string>();
       // Devices whose earlier block was off or had ended (#7281).
       let reactivated = 0;
       for (const r of results) {
@@ -982,6 +996,7 @@ function BlockSelectedModal({
         if (r.value.reactivated_group_ids?.length) reactivated += 1;
         if (r.value.upstream_block_created) upstreamCreated += 1;
         if (r.value.upstream_change_request_id) upstreamQueued += 1;
+        r.value.not_enforced_by?.forEach((name) => notEnforcedBy.add(name));
       }
       const parts: string[] = [];
       if (reactivated > 0)
@@ -994,7 +1009,10 @@ function BlockSelectedModal({
         parts.push(
           `${upstreamQueued} upstream quarantine(s) queued for approval`,
         );
-      return parts.length > 0 ? parts.join("; ") + "." : undefined;
+      const notice = parts.length > 0 ? [parts.join("; ") + "."] : [];
+      if (notEnforcedBy.size > 0)
+        notice.push(macBlockNotEnforcedText([...notEnforcedBy].sort()));
+      return notice.length > 0 ? notice.join(" ") : undefined;
     },
     onSuccess: (notice) => onDone(notice),
     onError: (e) => onError(errMsg(e, "Failed to block")),
@@ -1027,6 +1045,9 @@ function BlockSelectedModal({
             </>
           )}
         </p>
+        {dhcpOn && (
+          <MacBlockNotEnforced names={notEnforcing.map((s) => s.name)} />
+        )}
         <div className="max-h-32 overflow-auto rounded-md border bg-muted/30 p-2">
           {sightings.map((s) => (
             <div key={s.id} className="break-all font-mono text-xs">

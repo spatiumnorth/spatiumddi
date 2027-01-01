@@ -215,6 +215,7 @@ async def create_and_download_backup(
             resource_display=filename,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "filename": filename,
@@ -520,6 +521,7 @@ async def restore_backup(
     sections_list = [s.strip() for s in sections.split(",") if s.strip()] or None
     # Read now: the restore closes ``db`` and replaces the user row behind it.
     user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     try:
         if not archive_bytes:
             raise HTTPException(status_code=422, detail="archive is empty")
@@ -550,6 +552,7 @@ async def restore_backup(
             exc,
             user_id=user_id,
             username=username,
+            auth_source=auth_source,
             resource_type="platform",
             resource_id="backup",
             resource_display="uploaded archive",
@@ -588,6 +591,7 @@ async def restore_backup(
                 resource_display=str(outcome.manifest.get("hostname", "unknown-source")),
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 new_value={
                     "stepup_method": method,
@@ -877,6 +881,7 @@ async def put_back_pre_upgrade_snapshot(
                     resource_display=plan.filename,
                     user_id=current_user.id,
                     user_display_name=current_user.username,
+                    auth_source=current_user.auth_source,
                     result="success",
                     new_value=summary,
                 )

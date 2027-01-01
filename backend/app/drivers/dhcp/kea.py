@@ -775,6 +775,7 @@ class KeaDriver(DHCPDriver):
     """Kea DHCPv4 driver — emits a ``Dhcp4`` JSON config structure."""
 
     name = "kea"
+    enforces_mac_blocks = True
 
     def render_config(self, bundle: ConfigBundle) -> str:
         # Split scopes by address family. The Kea daemons Dhcp4 and Dhcp6

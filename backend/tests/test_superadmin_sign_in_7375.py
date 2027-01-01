@@ -324,5 +324,6 @@ async def test_factory_reset_of_auth_keeps_a_way_in(db_session: AsyncSession) ->
             section_keys=["auth_rbac"],
             calling_user_id=actor.id,
             calling_user_display="u",
+            calling_user_source="local",
             db_url="unused",
         )
