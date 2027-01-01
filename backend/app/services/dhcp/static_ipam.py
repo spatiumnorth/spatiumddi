@@ -3337,7 +3337,7 @@ async def _sync_trashed_static(
         if perm_warning is not None:
             return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
         row.static_assignment_id = None
-        notice = reservation_removed(acting_user, linked, address_state(row), was, in_trash=True)
+        notice = reservation_removed(acting_user, linked, address_state(row), in_trash=True)
         audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
@@ -3588,7 +3588,8 @@ async def sync_static_for_ipam_row(
 
     ``was`` is the row as it stood before the caller's edit (``None`` for a new
     address). It tells a change the caller asked for from one this sync makes
-    on its own, which the result's ``notice`` names (#6120).
+    on its own, which the result's ``notice`` names (#6120). A removed
+    reservation is named there either way (#7396).
 
     Driver push + agent wake mirror ``api/v1/dhcp/statics.py``; a Windows /
     cloud push failure propagates so the caller's transaction rolls back,
@@ -3640,7 +3641,7 @@ async def sync_static_for_ipam_row(
         # The row is the caller's to keep (it merely changed status) — do NOT
         # detach_ipam_for_static here, which would free the row itself.
         row.static_assignment_id = None
-        notice = reservation_removed(acting_user, linked, address_state(row), was)
+        notice = reservation_removed(acting_user, linked, address_state(row))
         audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()

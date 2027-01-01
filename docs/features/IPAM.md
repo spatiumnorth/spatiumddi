@@ -2162,8 +2162,8 @@ Resize is a **restricted, validated, audited** operation with two
 explicit guarantees:
 
 1. The new CIDR is strictly **larger** than the old (smaller prefix
-   length). Shrinking is rejected with a 422 that explains the workflow
-   (delete + recreate is the safer path).
+   length). Shrinking is rejected with a 422 that names the way to a smaller
+   size (see "A smaller subnet or block" below).
 2. The old CIDR is a **sub-network** of the new CIDR (``old.subnet_of(new)``
    in Python ``ipaddress`` semantics). A "resize" that would move the
    network address to an entirely different range is really a recreate
@@ -2178,6 +2178,18 @@ POST requires ``write`` on subnet / ip_block):
 | POST | `/api/v1/ipam/subnets/{id}/resize` | Commit under advisory lock |
 | POST | `/api/v1/ipam/blocks/{id}/resize/preview` | Same for blocks |
 | POST | `/api/v1/ipam/blocks/{id}/resize` | Same for blocks |
+
+**A smaller subnet or block.** A subnet becomes smaller through **Split**
+(Tools → Split…, §15.15): split it into parts of the size you want and delete
+the parts you do not need. What is in the parts you keep stays, with its DNS
+records and DHCP reservations; Split's preview names what is in the way (a host
+on a part's network or broadcast address, a DHCP pool or reservations that cross
+two parts). Split makes nothing smaller than a /30 (IPv6: /126) and only divides
+the subnet's own range. Deleting the subnet and creating it again is not the same:
+its addresses, their DNS records and its DHCP reservations go with it, and it
+cannot be restored while the new subnet holds the range. A block has no Split,
+and deleting it takes every child block and subnet in it, with their addresses,
+DNS records and DHCP reservations.
 
 **Validation rules** (every rule re-run at commit time — TOCTOU guard):
 
@@ -2277,7 +2289,7 @@ preview → confirm flow with:
 
 **Out of scope** (deliberate non-goals):
 
-- Shrinking — explicit 422 rejection with guidance.
+- Shrinking — explicit 422 rejection with guidance (below).
 - Cross-space moves — rejected; space is invariant.
 - Chain-resizing parent blocks — rejected; the operator must resize the
   parent first.
@@ -2536,14 +2548,29 @@ advisory locks held through commit:
   contiguous siblings back into one supernet via
   `ipaddress.collapse_addresses`. Preview reports the prospective
   merged CIDR + any conflicts. Single-source gateways are
-  preserved; differing source gateways are nulled (operator must
-  re-set). PCI scope, HIPAA scope, internet-facing and do-not-probe
+  preserved; for differing source gateways the merged subnet takes
+  the one a new subnet of that size gets, or is left without one (the
+  preview says which). PCI scope, HIPAA scope, internet-facing and do-not-probe
   are the safe union (true when any source has it, and the preview
   says so); sources that disagree on kind, customer or site are a
   conflict; any other disagreeing setting (role, discovery, tags, custom
   fields, VXLAN ID, domain, DNS servers, ...) is a
   preview warning naming each value and the target's value is kept. Service in
   `app.services.ipam.subnet_merge`.
+
+  Merge takes **at most one DHCP scope** across the source subnets, in one
+  server group or in several, and a scope cannot be moved or combined. So two
+  subnets that both have DHCP cannot be merged without losing something: the
+  extra scope's pools and settings. To keep its reserved addresses, with their
+  host names and DNS names: (1) in that subnet, set the `static_dhcp` addresses
+  to `allocated` with Bulk edit; (2) delete the scope, then delete it
+  permanently in Administration → Trash; (3) merge; (4) set the addresses to
+  `static_dhcp` again with Bulk edit, and add the pools again. A reservation's
+  own description, options, client ID and tags are lost, and the devices have
+  no reservation between steps 1 and 4. A scope deleted with its reservations
+  still in it takes their addresses and DNS names with it. With a Windows DHCP
+  server in the group, that server keeps the remaining scope's old range: change
+  it on the server.
 
 UI surfaces all three on the subnet-detail header, *and* via the
 bulk-action toolbar on the block- and space-level subnet tables:

@@ -6115,6 +6115,11 @@ export function SubnetDetail({
   const noteReservationChange = (row: IPAddress) => {
     if (row.dhcp_static_warning) setReservationNote(row.dhcp_static_warning);
   };
+  // #7396 — a status pick that deletes the DHCP reservation is asked first.
+  const [statusAsk, setStatusAsk] = useState<{
+    addr: IPAddress;
+    status: string;
+  } | null>(null);
   // Inline (double-click) edits of hostname / description / status on the IP
   // table.
   const inlineEditMut = useMutation({
@@ -8130,12 +8135,19 @@ export function SubnetDetail({
                                   <InlineStatusSelect
                                     status={addr.status}
                                     disabled={!canEdit}
-                                    onSave={(v) =>
-                                      inlineEditMut.mutate({
-                                        id: addr.id,
-                                        data: { status: v },
-                                      })
-                                    }
+                                    onSave={(v) => {
+                                      if (
+                                        addr.static_assignment_id &&
+                                        v !== "static_dhcp"
+                                      ) {
+                                        inlineEditMut.reset();
+                                        setStatusAsk({ addr, status: v });
+                                      } else
+                                        inlineEditMut.mutate({
+                                          id: addr.id,
+                                          data: { status: v },
+                                        });
+                                    }}
                                   />
                                   {addr.role ? (
                                     <RoleBadge role={addr.role} />
@@ -8662,9 +8674,39 @@ export function SubnetDetail({
           error={deleteError ?? undefined}
         />
       )}
+      <ConfirmModal
+        open={statusAsk !== null}
+        title="Delete the DHCP reservation?"
+        message={
+          statusAsk
+            ? `${addressWithHost(statusAsk.addr)} has a DHCP reservation. Changing its status to ${statusAsk.status} deletes it, with its description, options and client ID. It does not go to the Trash.`
+            : ""
+        }
+        confirmLabel="Change status and delete"
+        tone="destructive"
+        autoFocusCancel
+        loading={inlineEditMut.isPending}
+        error={inlineEditMut.error ? formatApiError(inlineEditMut.error) : null}
+        onConfirm={() => {
+          if (statusAsk)
+            inlineEditMut.mutate(
+              { id: statusAsk.addr.id, data: { status: statusAsk.status } },
+              { onSuccess: () => setStatusAsk(null) },
+            );
+        }}
+        onClose={() => {
+          setStatusAsk(null);
+          inlineEditMut.reset();
+        }}
+      />
       {showBulkEdit && (
         <BulkEditAddressesModal
           ipIds={[...selectedIpIds]}
+          reservationCount={
+            (addresses ?? []).filter(
+              (a) => selectedIpIds.has(a.id) && a.static_assignment_id,
+            ).length
+          }
           subnetId={subnet.id}
           onClose={() => setShowBulkEdit(false)}
           onDone={() => {
@@ -12858,11 +12900,15 @@ function AddressSetModalForm({
 
 export function BulkEditAddressesModal({
   ipIds,
+  reservationCount = 0,
   subnetId,
   onClose,
   onDone,
 }: {
   ipIds: string[];
+  // How many of ipIds have a DHCP reservation: a change of status away from
+  // static_dhcp deletes them (#7396).
+  reservationCount?: number;
   // Absent when editing a cross-subnet selection from the global IP search
   // (issue #520). In that mode the subnet-scoped DNS-zone assignment and
   // "replace all tags" affordances are hidden (both need a single subnet's
@@ -13082,6 +13128,8 @@ export function BulkEditAddressesModal({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({ queryKey: ["ip-aliases"] });
+      // The global search counts reservations from its rows (#7396).
+      qc.invalidateQueries({ queryKey: ["ip-search"] });
       if (subnetId)
         qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
       const skippedReasons = [
@@ -13188,6 +13236,18 @@ export function BulkEditAddressesModal({
                 </option>
               ))}
             </select>
+          )}
+          {editStatus && status !== "static_dhcp" && reservationCount > 0 && (
+            <p
+              role="alert"
+              className="text-xs text-amber-700 dark:text-amber-400"
+            >
+              {reservationCount} of the{" "}
+              {countNoun(ipIds.length, "address", "addresses")}{" "}
+              {reservationCount === 1 ? "has" : "have"} a DHCP reservation,
+              which this deletes, with its description, options and client ID.
+              It does not go to the Trash.
+            </p>
           )}
         </div>
 
@@ -19492,6 +19552,15 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
 
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
+  // #7396 — which ids seen so far have a DHCP reservation. A selection spans
+  // pages (and "select all"), so the current page alone cannot count them.
+  const reserved = useRef(new Set<string>());
+  useEffect(() => {
+    for (const it of data?.items ?? []) {
+      if (it.static_assignment_id) reserved.current.add(it.id);
+      else reserved.current.delete(it.id);
+    }
+  }, [data]);
   // A search that was refused or failed has no count and no "no match" (#6498).
   const failed = !!error && !data;
 
@@ -19521,6 +19590,11 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
         q: applied.q || undefined,
         status_filter: applied.status || undefined,
       });
+      const held = new Set(res.reservation_ids ?? []);
+      for (const id of res.ids) {
+        if (held.has(id)) reserved.current.add(id);
+        else reserved.current.delete(id);
+      }
       setSelected(new Set(res.ids));
       if (res.capped)
         setSelectAllError(
@@ -19803,6 +19877,9 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
       {showBulkEdit && (
         <BulkEditAddressesModal
           ipIds={[...selected]}
+          reservationCount={
+            [...selected].filter((id) => reserved.current.has(id)).length
+          }
           onClose={() => setShowBulkEdit(false)}
           onDone={() => {
             setShowBulkEdit(false);

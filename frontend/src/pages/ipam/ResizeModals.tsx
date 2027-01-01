@@ -84,10 +84,17 @@ function WarningList({ warnings }: { warnings: string[] }) {
   );
 }
 
+// #7397 — Split makes nothing smaller than a /30 (IPv6: /126).
+function splitCanMake(cidr: string): boolean {
+  return Number(cidr.split("/")[1]) <= (cidr.includes(":") ? 126 : 30);
+}
+
 export function BigYellowBanner({
+  oldCidr,
   newCidr,
   kind,
 }: {
+  oldCidr: string;
   newCidr: string;
   kind: "subnet" | "block";
 }) {
@@ -121,8 +128,22 @@ export function BigYellowBanner({
             </li>
             <li>
               Resize is grow-only, so this cannot be undone by resizing back to
-              the original CIDR. To return to a smaller size, delete the {kind}{" "}
-              and recreate it at the smaller size.
+              the original CIDR.{" "}
+              {isBlock ? (
+                <>
+                  A block cannot be split, and deleting it takes every block and
+                  subnet in it, with their addresses, DNS records and DHCP
+                  reservations.
+                </>
+              ) : (
+                <>
+                  {splitCanMake(oldCidr)
+                    ? "To get a smaller subnet again, use Tools → Split… and delete the parts you do not need."
+                    : `Split cannot make a subnet as small as ${oldCidr}.`}{" "}
+                  Deleting the whole subnet takes its addresses, DNS records and
+                  DHCP reservations with it.
+                </>
+              )}
             </li>
           </ul>
         </div>
@@ -447,7 +468,11 @@ export function ResizeSubnetModal({
         <div className="space-y-3">
           <ConflictList conflicts={preview.value.conflicts} />
           {!hasConflicts && (
-            <BigYellowBanner newCidr={preview.value.new_cidr} kind="subnet" />
+            <BigYellowBanner
+              oldCidr={subnet.network}
+              newCidr={preview.value.new_cidr}
+              kind="subnet"
+            />
           )}
 
           <div className="rounded border bg-muted/30 p-3 text-xs space-y-2">
@@ -774,7 +799,11 @@ export function ResizeBlockModal({
         <div className="space-y-3">
           <ConflictList conflicts={preview.value.conflicts} />
           {!hasConflicts && (
-            <BigYellowBanner newCidr={preview.value.new_cidr} kind="block" />
+            <BigYellowBanner
+              oldCidr={block.network}
+              newCidr={preview.value.new_cidr}
+              kind="block"
+            />
           )}
 
           <div className="rounded border bg-muted/30 p-3 text-xs space-y-2">

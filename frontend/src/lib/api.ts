@@ -1141,6 +1141,8 @@ export interface AddressSearchIdsResponse {
   ids: string[];
   total: number;
   capped: boolean;
+  /** The ids among `ids` that have a DHCP reservation (#7396). */
+  reservation_ids?: string[];
 }
 
 /** Page size ``ipamApi.listAddresses`` reads a whole subnet in (#1256). */

@@ -828,8 +828,9 @@ async def _assert_no_block_overlap(
                     detail=(
                         f"Block {network} cannot be restored at the top level: its range is "
                         f"now inside live block {sibling_net}, and a restore does not "
-                        f"re-parent a block. Move, resize or delete block {sibling_net} "
-                        "first, then restore this one."
+                        f"re-parent a block. Move block {sibling_net} to another IP space, "
+                        "or delete it (which takes everything in it to the Trash), "
+                        "then restore this one."
                     ),
                 )
             raise HTTPException(
@@ -6514,7 +6515,8 @@ class IPAddressResponse(BaseModel):
     dhcp_static_warning: str | None = None
     # #6120 — True when ``dhcp_static_warning`` is not a reservation the server
     # could not write, but says what this save changed on the reservation (or
-    # through it on the address) beyond what was asked for.
+    # through it on the address) beyond what was asked for, or that it removed
+    # it (#7396).
     dhcp_static_changed: bool = False
     # True when this IPAM row was auto-created by the DHCP lease-pull task
     # mirroring a dynamic lease. Surfaced so the UI can suppress the per-IP
@@ -6636,6 +6638,9 @@ class AddressSearchIdsResponse(BaseModel):
     ids: list[str]
     total: int
     capped: bool
+    # The ids among ``ids`` that have a DHCP reservation, so Bulk edit can say
+    # how many a change of status deletes (#7396).
+    reservation_ids: list[str] = []
 
 
 class NextIPRequest(BaseModel):
@@ -12786,7 +12791,9 @@ async def search_address_ids(
 
     if q or hostname or mac:
         await plan_for_the_search_term(db)
-    stmt = select(IPAddress.id).join(Subnet, Subnet.id == IPAddress.subnet_id)
+    stmt = select(IPAddress.id, IPAddress.static_assignment_id).join(
+        Subnet, Subnet.id == IPAddress.subnet_id
+    )
     for cond in structural:
         stmt = stmt.where(cond)
     for cond in _address_search_conditions(
@@ -12799,8 +12806,13 @@ async def search_address_ids(
 
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     capped_stmt = stmt.order_by(text("CAST(address AS inet) ASC")).limit(_SEARCH_IDS_CAP)
-    ids = [str(row[0]) for row in (await db.execute(capped_stmt)).all()]
-    return AddressSearchIdsResponse(ids=ids, total=total, capped=total > _SEARCH_IDS_CAP)
+    rows = (await db.execute(capped_stmt)).all()
+    return AddressSearchIdsResponse(
+        ids=[str(row[0]) for row in rows],
+        total=total,
+        capped=total > _SEARCH_IDS_CAP,
+        reservation_ids=[str(row[0]) for row in rows if row[1]],
+    )
 
 
 @router.get("/addresses/{address_id}", response_model=IPAddressResponse)
@@ -15859,9 +15871,8 @@ class IPAddressBulkEditResponse(BaseModel):
     skipped_reasons: dict[str, str] = {}
     # Updated addresses whose DNS could not follow the edit, one line each: a
     # CNAME holds the name in the new zone (#6090).
-    # What the edit changed on the addresses' DHCP reservations beyond what was
-    # asked for, one sentence each (#6120), and why a status change made or
-    # removed none (#6492).
+    # Each reservation the edit removed (#7396), what else it changed on them
+    # unasked (#6120), and why a status change made or removed none (#6492).
     warnings: list[str] = []
     # Addresses a zone change moved under a name that is shared there, one line
     # each (#6229). The change is made: two addresses may share a name on
