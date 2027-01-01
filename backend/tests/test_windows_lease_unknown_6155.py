@@ -20,7 +20,7 @@ from app.core.security import create_access_token, hash_password
 from app.models.alerts import AlertRule
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPServer
-from app.models.ipam import IPAddress, IpMacHistory, Subnet
+from app.models.ipam import IPAddress, IPBlock, IpMacHistory, IPSpace, Subnet
 from app.services import alerts
 from app.services.ai.tools.ipam import FindIPArgs, find_ip
 from app.services.conformity.checks import check_last_seen_within
@@ -285,3 +285,50 @@ async def test_a_subnet_of_more_rows_than_one_statement_takes(
         now=datetime.now(UTC),
     )
     assert outcome.status == "fail"
+
+
+async def test_a_lease_without_a_scope_speaks_for_one_ip_space_only(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    windows: _Windows,  # noqa: F811
+) -> None:
+    """The pull leaves the scope out where it cannot tell whose network it is."""
+    _, headers = await _admin(db_session)
+    server = await _server(db_session)
+    windows.answer(None, state="ActiveReservation")
+    await _poll(db_session, server)
+    row = await db_session.scalar(select(IPAddress).where(IPAddress.address == IP))
+    assert row is not None
+    row_id, subnet_id = row.id, row.subnet_id
+    await db_session.execute(update(DHCPLease).values(scope_id=None))
+    await db_session.commit()
+    # The number stands in one network: the lease is about this row.
+    assert await blind_address_ids(db_session, [row_id]) == {row_id}
+
+    network = str(await db_session.scalar(select(Subnet.network).where(Subnet.id == subnet_id)))
+    space = IPSpace(name=f"twin-{uuid.uuid4().hex[:6]}")
+    db_session.add(space)
+    await db_session.flush()
+    block = IPBlock(space_id=space.id, network=network, name="twin")
+    db_session.add(block)
+    await db_session.flush()
+    subnet = Subnet(space_id=space.id, block_id=block.id, network=network, name="twin")
+    db_session.add(subnet)
+    await db_session.flush()
+    twin = IPAddress(subnet_id=subnet.id, address=IP, status="allocated")
+    db_session.add(twin)
+    await db_session.commit()
+    twin_id, twin_subnet_id = twin.id, subnet.id
+
+    assert await blind_address_ids(db_session, [row_id, twin_id]) == set()
+    for sid in (subnet_id, twin_subnet_id):
+        resp = await client.get(f"/api/v1/ipam/subnets/{sid}/addresses", headers=headers)
+        shown = next(a for a in resp.json() if a["address"] == IP)
+        assert shown["seen_unknown_reason"] is None
+
+    # A network in the Trash does not count.
+    await db_session.execute(
+        update(Subnet).where(Subnet.id == twin_subnet_id).values(deleted_at=datetime.now(UTC))
+    )
+    await db_session.commit()
+    assert await blind_address_ids(db_session, [row_id]) == {row_id}

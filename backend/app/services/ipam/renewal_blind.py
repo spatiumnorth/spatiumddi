@@ -19,11 +19,12 @@ from typing import Any
 
 from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.drivers.dhcp.registry import AGENTLESS_DRIVERS, is_agentless
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
-from app.models.ipam import IPAddress
+from app.models.ipam import IPAddress, Subnet
 
 # An unlimited lease expires at the end of time (``infinity`` in the database).
 _UNLIMITED_FROM = datetime(9999, 1, 1, tzinfo=UTC)
@@ -48,7 +49,21 @@ def lease_unknown_reason(driver: str, expires_at: datetime | None) -> str | None
 
 
 def _blind_lease_select(*columns: Any) -> Any:
-    """Active blind leases held on an ``IPAddress`` row (correlated)."""
+    """Active blind leases held on an ``IPAddress`` row (correlated).
+
+    A lease the pull could place has a scope, and holds the row in that scope's
+    subnet. One it could not place has none, and only says something about the
+    row while no other live subnet contains the number: with the same network in
+    two IP spaces nothing tells whose address it is.
+    """
+    other = aliased(Subnet)
+    elsewhere = exists(
+        select(other.id).where(
+            other.id != IPAddress.subnet_id,
+            other.deleted_at.is_(None),
+            other.network.op(">>=")(DHCPLease.ip_address),
+        )
+    ).correlate(IPAddress, DHCPLease)
     return (
         select(*columns)
         .select_from(DHCPLease)
@@ -59,7 +74,10 @@ def _blind_lease_select(*columns: Any) -> Any:
             DHCPLease.state == "active",
             or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at >= _UNLIMITED_FROM),
             DHCPLease.ip_address == IPAddress.address,
-            or_(DHCPLease.scope_id.is_(None), DHCPScope.subnet_id == IPAddress.subnet_id),
+            or_(
+                DHCPScope.subnet_id == IPAddress.subnet_id,
+                and_(DHCPLease.scope_id.is_(None), ~elsewhere),
+            ),
             or_(IPAddress.mac_address.is_(None), DHCPLease.mac_address == IPAddress.mac_address),
         )
     )
