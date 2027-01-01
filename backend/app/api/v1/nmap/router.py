@@ -203,7 +203,8 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
     # do-not-probe scope before anything is persisted or dispatched.
     # nmap targets can be a CIDR, so the check covers overlap in both
     # directions (see services/ipam/probe_policy).
-    await enforce_probe_target(
+    # A blocked verdict that comes back is an override that was accepted.
+    probe = await enforce_probe_target(
         db,
         target=target_ip,
         tool="nmap",
@@ -242,6 +243,9 @@ async def create_scan(body: NmapScanCreate, db: DB, current_user: CurrentUser) -
             "port_spec": body.port_spec,
             "extra_args": body.extra_args,
             "target_ip": target_ip,
+            # The runner reads this back: without it, a mark on the target
+            # stops the scan (#6363).
+            **({"override_do_not_probe": True} if probe.blocked else {}),
         },
     )
     await db.commit()
@@ -333,7 +337,9 @@ async def cancel_scan(scan_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
     in any terminal state (completed / failed / cancelled / timeout)
     is removed entirely — that's the "delete old scan" path.
     """
-    row = await db.get(NmapScan, scan_id)
+    # Locked, as the runner locks it to write the result: whichever comes
+    # second sees what the first did.
+    row = await db.get(NmapScan, scan_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Scan not found")
     target = str(row.target_ip)
@@ -391,8 +397,9 @@ async def bulk_delete_scans(
     cancelled = 0
     deleted = 0
     now = datetime.now(UTC)
-    for sid in scan_ids:
-        row = await db.get(NmapScan, sid)
+    # In one order, so two bulk calls cannot lock each other out.
+    for sid in sorted(set(scan_ids)):
+        row = await db.get(NmapScan, sid, with_for_update=True)
         if row is None:
             continue
         target = str(row.target_ip)
@@ -499,6 +506,7 @@ async def stamp_discovered(
     bumped = 0  # status flipped to discovered
     refreshed = 0  # last_seen stamped, status preserved
     skipped_no_subnet = 0
+    skipped_no_reply = 0
     skipped_address: list[str] = []
     skipped_ambiguous: list[str] = []
     counted_subnets: list[uuid.UUID] = []  # rows that now count toward utilization
@@ -508,6 +516,10 @@ async def stamp_discovered(
             continue
         addr = host.get("address")
         if not addr:
+            continue
+        # A -Pn scan lists silent addresses as up; they were not seen.
+        if host.get("replied") is False:
+            skipped_no_reply += 1
             continue
         try:
             # Validate the address parses as IP — nmap can in theory
@@ -598,6 +610,7 @@ async def stamp_discovered(
             "bumped": bumped,
             "refreshed": refreshed,
             "skipped_no_subnet": skipped_no_subnet,
+            "skipped_no_reply": skipped_no_reply,
             "skipped_addresses": skipped_address[:50],
             "skipped_ambiguous": skipped_ambiguous[:50],
             "space_id": str(context_space_id) if context_space_id else None,
@@ -610,6 +623,7 @@ async def stamp_discovered(
         "bumped": bumped,
         "refreshed": refreshed,
         "skipped_no_subnet": skipped_no_subnet,
+        "skipped_no_reply": skipped_no_reply,
         "skipped_addresses": skipped_address,
         "skipped_ambiguous": skipped_ambiguous,
         # Which space the hosts were stamped into, and why: ``requested``
@@ -698,13 +712,16 @@ async def stream_scan(
         # Re-import inside the coroutine so the streaming generator
         # owns its own engine — the request session is closed as soon
         # as FastAPI returns the StreamingResponse.
-        from app.services.nmap.runner import stream_scan_lines  # noqa: PLC0415
+        from app.services.nmap.runner import (  # noqa: PLC0415
+            STREAM_CAP_SECONDS,
+            stream_scan_lines,
+        )
 
         # Initial heartbeat so the browser knows the connection is open.
         yield ": connected\n\n"
-        deadline = time.monotonic() + 600.0
+        deadline = time.monotonic() + STREAM_CAP_SECONDS
         try:
-            async for line in stream_scan_lines(scan_id, poll_interval=0.5, cap_seconds=600.0):
+            async for line in stream_scan_lines(scan_id, poll_interval=0.5):
                 if not await guard.still_authorized():
                     return
                 if time.monotonic() > deadline:

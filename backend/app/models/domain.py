@@ -75,9 +75,9 @@ class Domain(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     nameserver_drift: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
-    dnssec_signed: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default="false"
-    )
+    # NULL until a registry has answered (#6255): "false" is an answer
+    # (unsigned), so it cannot also stand for "nothing has been asked yet".
+    dnssec_signed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     # ── WHOIS bookkeeping ────────────────────────────────────────────
     # ``whois_data`` carries the raw RDAP response (or None on

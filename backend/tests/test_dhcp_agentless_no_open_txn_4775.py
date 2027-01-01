@@ -15,10 +15,13 @@ from app.drivers.dhcp import windows as dhcp_windows
 from app.drivers.dhcp.base import MACSyncResult
 from app.models.dhcp import DHCPMACBlock, DHCPServer, DHCPServerGroup
 from app.tasks import dhcp_health, dhcp_mac_blocks
-from tests.conftest import _TestSessionLocal
+from tests.conftest import _test_engine, _TestSessionLocal
 
 
 class _FakeEngine:
+    def connect(self) -> Any:  # the MAC sync's lock connection (#6281)
+        return _test_engine.connect()
+
     async def dispose(self) -> None:
         return None
 

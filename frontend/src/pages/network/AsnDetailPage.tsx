@@ -21,7 +21,10 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { RdapPanel } from "@/components/network/rdap-panel";
 import { cn } from "@/lib/utils";
-import { ListReadError } from "@/components/ui/list-read-error";
+import {
+  ListReadError,
+  RecordReadError,
+} from "@/components/ui/list-read-error";
 import { isRefused } from "@/lib/refusal";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { CommunitiesTab } from "./CommunitiesTab";
@@ -149,6 +152,7 @@ export function AsnDetailPage() {
     data: asn,
     isFetching,
     isError,
+    error,
   } = useQuery({
     queryKey: ["asn", id],
     queryFn: () => asnsApi.get(id),
@@ -209,7 +213,13 @@ export function AsnDetailPage() {
   if (isError) {
     return (
       <div className="p-6">
-        <p className="text-sm text-destructive">ASN not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this ASN"
+            notFound="ASN not found."
+          />
+        </p>
         <Link
           to="/network/asns"
           className="mt-2 inline-flex items-center gap-1 text-sm text-primary hover:underline"

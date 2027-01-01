@@ -8,7 +8,8 @@ Drift buckets:
                   (either ``ip.dns_record_id`` is NULL, or it points to a row
                   that was deleted out-of-band). Not an ``available`` address
                   still carrying a released client's MAC or DUID, which is
-                  listed in ``held_back`` instead (#6134).
+                  listed in ``held_back`` instead (#6134); the commit creates no
+                  record for it either (#6306).
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
@@ -55,6 +56,7 @@ from app.services.dns.record_identity import (
 )
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
+from app.services.tenancy import every_tenant
 
 logger = structlog.get_logger(__name__)
 
@@ -108,6 +110,21 @@ class StaleItem:
 
 
 @dataclass
+class BlockedItem:
+    """An address whose name a CNAME holds (#6090): no record can be written
+    there, so the sync offers nothing for it and removes nothing."""
+
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    zone_id: uuid.UUID
+    zone_name: str
+    reason: str
+    # The name the address is still published under, when there is one.
+    published_name: str | None = None
+
+
+@dataclass
 class HeldBackItem:
     """A released address whose name is not published automatically (#6134)."""
 
@@ -128,6 +145,7 @@ class DriftReport:
     missing: list[MissingItem] = field(default_factory=list)
     mismatched: list[MismatchItem] = field(default_factory=list)
     stale: list[StaleItem] = field(default_factory=list)
+    blocked: list[BlockedItem] = field(default_factory=list)
     # Every reverse zone the subnet's addresses resolve to, in address order
     # (spatiumddi#1840: a /23 spans two, a /17 128). ``reverse_zone_id`` /
     # ``reverse_zone_name`` are the first of them, kept for older clients.
@@ -143,6 +161,14 @@ class DriftReport:
     # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
     # nothing is created or deleted for them, and the operator is told.
     held_back: list[HeldBackItem] = field(default_factory=list)
+    # #6157 — the zones of the subnet still waiting to be created on their
+    # agentless DNS server. Not drift: the records are right here and cannot be
+    # published there. The router words them for its reader.
+    pending_zones: list[DNSZone] = field(default_factory=list)
+    # #6306 — the records of those addresses taken out of ``missing``, as
+    # (ip_id, record_type, zone_id): the commit writes none of them. Not part
+    # of any API response.
+    held_back_records: list[tuple[uuid.UUID, str, uuid.UUID]] = field(default_factory=list)
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -494,11 +520,14 @@ async def load_reverse_candidates(
     # widen the search once an ancestor's settings have taken over.
     wide_groups = stored_uuid_list(group_ids) or own_groups
     if wide_groups:
-        rows = await db.execute(
-            select(DNSZone, Subnet.space_id, Subnet.network)
-            .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
-        )
+        # The owner's space and network, whoever asks (#844): through a
+        # tenant's filter another tenant's zone would read as ownerless.
+        with every_tenant(db):
+            rows = await db.execute(
+                select(DNSZone, Subnet.space_id, Subnet.network)
+                .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
+                .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
+            )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
     return list(out.values())
@@ -662,6 +691,12 @@ def forward_zone_ids_in_order(
         seen.add(extra)
         ordered.append(extra)
     return ordered
+
+
+# Address statuses IPAM never publishes DNS for: the subnet's own network and
+# broadcast rows, and a deleted address kept as ``orphan``. The drift check
+# calls a record of one stale; the address import writes none (#6621).
+NO_DNS_STATUSES = frozenset({"network", "broadcast", "orphan"})
 
 
 async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.UUID | None:
@@ -832,7 +867,11 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         agg.missing.extend(sub_report.missing)
         agg.mismatched.extend(sub_report.mismatched)
         agg.stale.extend(sub_report.stale)
+        agg.blocked.extend(sub_report.blocked)
         agg.held_back.extend(sub_report.held_back)
+        # Subnets of one block can share a zone: say it once.
+        seen = {z.id for z in agg.pending_zones}
+        agg.pending_zones.extend(z for z in sub_report.pending_zones if z.id not in seen)
     return agg
 
 
@@ -925,6 +964,11 @@ async def compute_subnet_dns_drift(
         reverse_zone_name=reverse_zone.name if reverse_zone else None,
         reverse_zone_names=[z.name for z in subnet_rev_zones],
     )
+    report.pending_zones = [
+        z
+        for z in ([forward_zone] if forward_zone else []) + subnet_rev_zones
+        if z.agentless_create_due_at is not None
+    ]
     if not subnet_rev_zones:
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
@@ -1202,7 +1246,7 @@ async def compute_subnet_dns_drift(
         # A blank or whitespace-only name is no name: its records are stale
         # (offered for deletion), never an update to a blank owner.
         if (
-            ip.status in ("network", "broadcast", "orphan")
+            ip.status in NO_DNS_STATUSES
             or ip.hostname is None
             or not ip.hostname.strip()
             or dns_suppressed
@@ -1227,7 +1271,7 @@ async def compute_subnet_dns_drift(
                         ip_id=ip.id,
                         blank_name_host_record=(
                             blank_name
-                            and ip.status not in ("network", "broadcast", "orphan")
+                            and ip.status not in NO_DNS_STATUSES
                             and not dns_suppressed
                             and not r.ip_alias
                             and r.record_type in ("A", "AAAA", "PTR")
@@ -1288,13 +1332,74 @@ async def compute_subnet_dns_drift(
         # ``_sync_dns_record``. Renaming the IP turns forward sync back on.
         is_default_gateway = ip.hostname == "gateway"
 
+        # ── A CNAME at the name (#6090) ──────────────────────────────────────
+        # ``_sync_dns_record`` writes no host record beside one. An address
+        # that is published keeps all it has, so nothing else is offered for
+        # it; one with nothing published just has no A / AAAA and no PTR.
+        blocked_primary = False
+        # Names an additional zone still serves, which its aliases stay on.
+        kept_here: set[str] = set()
+        # The names a CNAME holds: no alias can be pointed at one (#6205).
+        held_names: set[str] = set()
+        for name_zone in [ip_zone, *extra_zones]:
+            if (
+                name_zone is None
+                or unpublishable
+                or is_default_gateway
+                or not ipam_authors_zone(name_zone)
+                or ip.hostname.lower() not in await _cname_names(name_zone.id)
+                or any(
+                    r.zone_id == name_zone.id and r.name.lower() == ip.hostname.lower()
+                    for r in ip_forward_records
+                )
+            ):
+                continue
+            primary = ip_zone is not None and name_zone.id == ip_zone.id
+            held_names.add(fqdn_key(f"{ip.hostname.lower()}.{name_zone.name}"))
+            held = [r for r in ip_forward_records if primary or r.zone_id == name_zone.id]
+            # The record's own name: its zone may be one no address names now.
+            published = held[0].fqdn.rstrip(".") if held else None
+            reason = (
+                f"{ip.hostname.lower()}.{name_zone.name.rstrip('.')} holds a CNAME, so no "
+                f"{forward_rtype} record can be published there. "
+            )
+            reason += (
+                f"{published} keeps its records until the CNAME is deleted or the address "
+                "is renamed."
+                if published
+                else "Delete the CNAME, or rename the address."
+            )
+            report.blocked.append(
+                BlockedItem(
+                    ip_id=ip.id,
+                    ip_address=str(ip.address),
+                    hostname=ip.hostname,
+                    zone_id=name_zone.id,
+                    zone_name=name_zone.name,
+                    reason=reason,
+                    published_name=published,
+                )
+            )
+            if primary:
+                blocked_primary = True
+            else:
+                kept_here |= {fqdn_key(r.fqdn) for r in held}
+                extra_zones = [z for z in extra_zones if z.id != name_zone.id]
+                primary_forward_records = [
+                    r for r in primary_forward_records if r.zone_id != name_zone.id
+                ]
+        if blocked_primary and ip_forward_records:
+            continue
+
         # ── Forward A / AAAA ─────────────────────────────────────────────────
         # Only in a zone IPAM authors (spatiumddi#1633). A forwarder, a
         # secondary or a stub as the subnet's zone still names its hosts (the
         # PTR below points into it), but takes no A/AAAA from IPAM, so none is
         # expected; a row an earlier release wrote there leaves, with no op,
         # the next time IPAM syncs the address.
-        if (
+        if blocked_primary:
+            pass  # reported above; nothing of it can be written
+        elif (
             ip_zone
             and not primary_unpublishable
             and ipam_authors_zone(ip_zone)
@@ -1426,7 +1531,7 @@ async def compute_subnet_dns_drift(
         # ── CNAME aliases (#6028) ────────────────────────────────────────────
         if ip_zone and not unpublishable:
             host_zones = [ip_zone.name, *(z.name for z in extra_zones)]
-            current = host_names(ip.hostname.lower(), host_zones)
+            current = host_names(ip.hostname.lower(), host_zones) | kept_here
             for r in recs_by_ip.get(ip.id, []):
                 if not (r.ip_alias and r.record_type == "CNAME") or fqdn_key(r.value) in current:
                     continue
@@ -1434,7 +1539,7 @@ async def compute_subnet_dns_drift(
                 if alias_zone is None or not ipam_authors_zone(alias_zone):
                     continue
                 target = cname_alias_target(ip.hostname.lower(), alias_zone.name, host_zones)
-                if target != fqdn_key(f"{r.name}.{alias_zone.name}"):
+                if target not in held_names and target != fqdn_key(f"{r.name}.{alias_zone.name}"):
                     stray_aliases.append((ip, r, alias_zone, target))
 
         # ── Reverse PTR ──────────────────────────────────────────────────────
@@ -1455,7 +1560,7 @@ async def compute_subnet_dns_drift(
             )
         except ValueError:
             continue
-        if rz and ip_zone and primary_unpublishable:
+        if rz and ip_zone and (primary_unpublishable or blocked_primary):
             # Nothing the commit could write; see ``primary_unpublishable``.
             pass
         elif rz and ip_zone:
@@ -1586,6 +1691,12 @@ def is_released_address(ip: IPAddress) -> bool:
     return bool(ip.status == "available" and (ip.mac_address or ip.duid) and not ip.auto_from_lease)
 
 
+def is_held_back(ip: IPAddress) -> bool:
+    """An address whose name Sync DNS does not publish: released, and still
+    named. The report and the commit both ask this (#6306)."""
+    return is_released_address(ip) and bool((ip.hostname or "").strip())
+
+
 def _hold_back_released(
     report: DriftReport,
     ips: Sequence[IPAddress],
@@ -1597,11 +1708,18 @@ def _hold_back_released(
     (an earlier sync republished it, or an operator typed the MAC and the name)
     is listed too: the two cannot be told apart, so it is not called stale.
     """
-    released = {ip.id: ip for ip in ips if is_released_address(ip) and (ip.hostname or "").strip()}
+    released = {ip.id: ip for ip in ips if is_held_back(ip)}
     if not released:
         return
+    report.held_back_records = [
+        (m.ip_id, m.record_type, m.zone_id) for m in report.missing if m.ip_id in released
+    ]
     unpublished = {m.ip_id for m in report.missing if m.ip_id in released}
     report.missing = [m for m in report.missing if m.ip_id not in released]
+    # One whose name a CNAME holds as well (#6090) is said here only: deleting
+    # the CNAME, as the other list advises, would not publish it.
+    unpublished |= {b.ip_id for b in report.blocked if b.ip_id in released}
+    report.blocked = [b for b in report.blocked if b.ip_id not in released]
     for ip_id, ip in released.items():
         published = any(
             not r.ip_alias and r.record_type in ("A", "AAAA", "PTR")

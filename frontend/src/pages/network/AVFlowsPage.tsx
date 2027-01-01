@@ -238,6 +238,7 @@ export function AVFlowsPage() {
               <Pager
                 page={page}
                 total={total}
+                answered={flowsQ.data !== undefined && !flowsQ.isFetching}
                 pageSize={PAGE_SIZE}
                 onChange={setPage}
               />

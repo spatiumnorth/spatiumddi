@@ -40,7 +40,8 @@ than not shipping the detector.
 from __future__ import annotations
 
 import math
-from collections import Counter, defaultdict
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -236,10 +237,9 @@ class ClientFeatures:
     allowlisted: bool = False
     # Each distinct non-allowlisted parent domain this client queried,
     # mapped to its registrable label (``xkqjfhwbz.com`` →
-    # ``xkqjfhwbz``). Populated here because this walk already derives
-    # every parent, so the DGA scorer costs no second pass over what can
-    # be tens of thousands of log lines. Not persisted as a column — the
-    # DGA verdict it produces is.
+    # ``xkqjfhwbz``), for the DGA scorer. Filled by ``extract_features``
+    # only: the rollup hands each domain to that scorer as it comes
+    # (``FeatureScan.on_parent``), because one client can have a million.
     parent_labels: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -249,46 +249,77 @@ class ClientFeatures:
         )
 
 
-def extract_features(
-    rows: list[tuple[str | None, str | None, UuidLike]],
-    *,
-    allowlist: frozenset[str] | set[str] = DEFAULT_BENIGN_PARENTS,
-) -> ClientFeatures:
-    """Summarise one client's queries in a window.
+def name_order(qname: str) -> tuple[str, bool]:
+    """Sort key for the order :class:`FeatureScan` needs one client's names in.
 
-    ``rows`` is ``(qname, qtype, server_id)`` — the three columns the
-    scoring needs, kept narrow so the aggregator can select just those
-    rather than hydrating whole ORM objects for what may be tens of
-    thousands of log lines.
+    A name is read from its end, and the dot sorts before every character a
+    name can have, so the names of one domain stand together, whatever comes
+    before the domain in them. As the plain character the dot sorts after
+    ``-``, and ``x-example.com`` would come between ``example.com`` and
+    ``www.example.com``. A final dot does not make another domain, so it
+    counts only between two names that are otherwise the same.
 
-    Allowlisted and unparseable rows are excluded from every ratio and
-    from the minimum-sample gate, via ``scored_query_count``. Counting
-    them (as an earlier version did) meant a host could suppress its own
-    payload-qtype ratio simply by emitting DNSBL-shaped noise alongside
-    the tunnel, and could clear the 25-query floor on 24 real samples.
-    ``query_count`` keeps the raw total for display.
+    ``aggregate_window`` has the same order in SQL.
     """
-    feats = ClientFeatures()
-    qnames: set[str] = set()
-    servers: set[Any] = set()
-    per_parent: dict[str, set[str]] = defaultdict(set)
-    label_lengths: list[int] = []
-    entropies: list[float] = []
+    name = qname.lower()
+    return name.rstrip(".")[::-1].replace(".", "\x01"), name.endswith(".")
 
-    for qname, qtype, server_id in rows:
+
+class FeatureScan:
+    """:func:`extract_features` for queries that go by one at a time.
+
+    The queries must come in the order of :func:`name_order`. The scan
+    knows the name and the domain it is at, and has only counted the ones
+    before, so a name or a domain that came back later would count twice.
+    That keeps it small: one client can ask for a million names in an hour
+    (a site's forwarder is ONE client, and a tunnel never asks for a name
+    twice), and holding them got the worker OOM-killed (#6978).
+
+    ``on_parent`` is called with each distinct non-allowlisted parent
+    domain and its registrable label.
+    """
+
+    def __init__(
+        self,
+        *,
+        allowlist: frozenset[str] | set[str] = DEFAULT_BENIGN_PARENTS,
+        on_parent: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._allowlist = allowlist
+        self._on_parent = on_parent
+        self._feats = ClientFeatures()
+        self._servers: set[Any] = set()
+        # The name the scan is at, and what each query for it adds.
+        self._name: str | None = None
+        self._name_benign = False
+        self._name_parent = ""
+        self._name_labels = 0
+        self._name_label_chars = 0
+        self._name_entropy = 0.0
+        # The domain it is at, and the subdomains seen under it.
+        self._parent: str | None = None
+        self._subdomain: str | None = None
+        self._subdomains = 0
+        # Sums over every scored query, for the means.
+        self._labels = 0
+        self._label_chars = 0
+        self._payloads = 0
+        self._entropy = 0.0
+
+    def add(self, qname: str | None, qtype: str | None, server_id: UuidLike) -> None:
+        feats = self._feats
         feats.query_count += 1
         if server_id is not None:
-            servers.add(server_id)
+            self._servers.add(server_id)
         if not qname:
             feats.unparseable_count += 1
-            continue
-        qnames.add(qname.lower())
-        # Allowlist against the full name before deriving the parent —
-        # entries are routinely deeper than the two-label parent.
-        if is_benign_parent(qname, allowlist):
-            continue
-        sub_labels, parent = split_qname(qname)
-        if not parent:
+            return
+        name = qname.lower()
+        if name != self._name:
+            self._next_name(name)
+        if self._name_benign:
+            return
+        if not self._name_parent:
             # Root / single-label / otherwise unsplittable. Counted as
             # unparseable rather than silently skipped: skipping left
             # scored_query_count at 0 with unparseable_count also 0,
@@ -297,50 +328,98 @@ def extract_features(
             # precisely the failure the unparseable branch exists to
             # prevent.
             feats.unparseable_count += 1
-            continue
+            return
         feats.scored_query_count += 1
+        if (qtype or "").upper() in _PAYLOAD_QTYPES:
+            feats.payload_qtype_count += 1
+        if self._name_labels:
+            self._labels += self._name_labels
+            self._label_chars += self._name_label_chars
+            self._payloads += 1
+            self._entropy += self._name_entropy
+
+    def _next_name(self, name: str) -> None:
+        feats = self._feats
+        feats.distinct_qnames += 1
+        self._name = name
+        # Allowlist against the full name before deriving the parent —
+        # entries are routinely deeper than the two-label parent.
+        self._name_benign = is_benign_parent(name, self._allowlist)
+        if self._name_benign:
+            return
+        sub_labels, parent = split_qname(name)
+        self._name_parent = parent
+        if not parent:
+            return
+        if parent != self._parent:
+            self._parent, self._subdomain, self._subdomains = parent, None, 0
+            feats.distinct_parents += 1
+            if self._on_parent is not None:
+                # The parent's leftmost label is the registrable one — the
+                # part a DGA actually generates. ``split_qname`` has already
+                # trimmed the public suffix, so ``example.co.uk`` yields
+                # ``example`` rather than ``co``.
+                self._on_parent(parent, parent.split(".")[0])
         # The whole subdomain path is the fan-out key, so a tunnel that
         # chunks payload across labels still counts as one unique name
         # per packet rather than collapsing onto a shared first label.
-        per_parent[parent].add(".".join(sub_labels))
-        if (qtype or "").upper() in _PAYLOAD_QTYPES:
-            feats.payload_qtype_count += 1
-        for label in sub_labels:
-            label_lengths.append(len(label))
-        if sub_labels:
-            # Entropy over the joined payload region rather than per
-            # label: multi-label encodings are one payload split by
-            # dots, and averaging per label would understate them.
-            entropies.append(shannon_entropy("".join(sub_labels)))
+        subdomain = ".".join(sub_labels)
+        if subdomain != self._subdomain:
+            self._subdomain = subdomain
+            self._subdomains += 1
+            if self._subdomains > feats.top_parent_subdomains:
+                feats.top_parent, feats.top_parent_subdomains = parent, self._subdomains
+        lengths = [len(label) for label in sub_labels]
+        feats.max_label_length = max([feats.max_label_length, *lengths])
+        self._name_labels = len(lengths)
+        self._name_label_chars = sum(lengths)
+        # Entropy over the joined payload region rather than per
+        # label: multi-label encodings are one payload split by
+        # dots, and averaging per label would understate them.
+        self._name_entropy = shannon_entropy("".join(sub_labels))
 
-    feats.distinct_qnames = len(qnames)
-    feats.distinct_parents = len(per_parent)
-    feats.server_count = len(servers) or 1
-    # "Everything this client asked for was benign" — genuinely cleared.
-    # Distinct from "nothing was parseable", which is a data problem and
-    # must NOT read as cleared, because every surface filters allowlisted
-    # rows out of view.
-    feats.allowlisted = (
-        feats.query_count > 0
-        and feats.scored_query_count == 0
-        and feats.unparseable_count < feats.query_count
-    )
+    def finish(self) -> ClientFeatures:
+        feats = self._feats
+        feats.server_count = len(self._servers) or 1
+        # "Everything this client asked for was benign" — genuinely cleared.
+        # Distinct from "nothing was parseable", which is a data problem and
+        # must NOT read as cleared, because every surface filters allowlisted
+        # rows out of view.
+        feats.allowlisted = (
+            feats.query_count > 0
+            and feats.scored_query_count == 0
+            and feats.unparseable_count < feats.query_count
+        )
+        if self._labels:
+            feats.avg_label_length = self._label_chars / self._labels
+            feats.mean_label_entropy = self._entropy / self._payloads
+        return feats
 
-    # The parent's leftmost label is the registrable one — the part a
-    # DGA actually generates. ``split_qname`` has already trimmed the
-    # public suffix, so ``example.co.uk`` yields ``example`` rather than
-    # ``co``.
-    feats.parent_labels = {parent: parent.split(".")[0] for parent in per_parent}
 
-    if per_parent:
-        top_parent, subs = max(per_parent.items(), key=lambda kv: len(kv[1]))
-        feats.top_parent = top_parent
-        feats.top_parent_subdomains = len(subs)
-    if label_lengths:
-        feats.max_label_length = max(label_lengths)
-        feats.avg_label_length = sum(label_lengths) / len(label_lengths)
-    if entropies:
-        feats.mean_label_entropy = sum(entropies) / len(entropies)
+def extract_features(
+    rows: list[tuple[str | None, str | None, UuidLike]],
+    *,
+    allowlist: frozenset[str] | set[str] = DEFAULT_BENIGN_PARENTS,
+) -> ClientFeatures:
+    """Summarise one client's queries in a window.
+
+    ``rows`` is ``(qname, qtype, server_id)``, in any order. The rollup,
+    which cannot hold a busy client's rows, feeds :class:`FeatureScan`
+    itself.
+
+    Allowlisted and unparseable rows are excluded from every ratio and
+    from the minimum-sample gate, via ``scored_query_count``. Counting
+    them (as an earlier version did) meant a host could suppress its own
+    payload-qtype ratio simply by emitting DNSBL-shaped noise alongside
+    the tunnel, and could clear the 25-query floor on 24 real samples.
+    ``query_count`` keeps the raw total for display.
+    """
+    parent_labels: dict[str, str] = {}
+    scan = FeatureScan(allowlist=allowlist, on_parent=parent_labels.__setitem__)
+    for qname, qtype, server_id in sorted(rows, key=lambda row: name_order(row[0] or "")):
+        scan.add(qname, qtype, server_id)
+    feats = scan.finish()
+    feats.parent_labels = parent_labels
     return feats
 
 

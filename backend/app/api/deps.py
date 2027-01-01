@@ -204,6 +204,10 @@ async def _resolve_api_token(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Password change required before continuing",
         )
+    # The token and its account are good, so a 403 from here on leaves a
+    # ``denied`` row (#3644): the token-binding and tenant refusals below as
+    # much as the handler's own (#6316). Those above are not recorded.
+    remember_caller(request, user)
     # Record the use in a transaction of its own (#1158): a read handler
     # never commits the request's session, so a bump left on it was lost.
     if record_activity:
@@ -226,7 +230,6 @@ async def _resolve_api_token(
         )
     user._api_token_tenant_id = token.tenant_id
     _apply_tenant_scope(db, request, user)
-    remember_caller(request, user)
     return user
 
 
@@ -399,9 +402,11 @@ async def authenticate_bearer(
             detail="Password change required before continuing",
         )
 
+    # Before the tenant refusal, which is a signed-in caller's 403 and so is
+    # recorded like any other (#6316).
+    remember_caller(request, user)
     await _load_time_bound_grants(db, user)
     _apply_tenant_scope(db, request, user)
-    remember_caller(request, user)
     return user
 
 

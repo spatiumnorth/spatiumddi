@@ -675,3 +675,44 @@ def test_host_patch_003_reruns_the_renderer() -> None:
     assert "exec /usr/local/bin/spatium-grub-render" in text
     assert "set -eu" in text
     assert patch.stat().st_mode & 0o111
+
+
+def _default_after_guards(
+    out: str, default: str, incomplete: set[str]
+) -> tuple[str, str]:
+    """Run the #6071 guard lines the way grub would: (default, sp_act)."""
+    import re
+
+    result = {}
+    for var in ("default", "sp_act"):
+        value = default
+        rules = re.findall(
+            rf'^if \[ "\$\{{{var}\}}" = "(slot_[ab])" -a "\$\{{spatium_incomplete_([ab])\}}" = "1" '
+            rf'-a "\$\{{spatium_incomplete_([ab])\}}" != "1" \]; then set {var}=(slot_[ab]); fi$',
+            out,
+            re.M,
+        )
+        assert len(rules) == 2, f"no guard for {var}"
+        for slot, bad, other, to in rules:
+            if value == slot and bad in incomplete and other not in incomplete:
+                value = to
+        result[var] = value
+    return result["default"], result["sp_act"]
+
+
+@pytest.mark.parametrize(
+    "default,incomplete,expect",
+    [
+        ("slot_b", {"b"}, "slot_a"),
+        ("slot_a", {"a"}, "slot_b"),
+        ("slot_b", {"a"}, "slot_b"),
+        ("slot_a", set(), "slot_a"),
+        ("slot_b", {"a", "b"}, "slot_b"),  # nothing better to offer
+    ],
+)
+def test_a_half_written_slot_is_never_the_default(default, incomplete, expect) -> None:
+    out = _render()
+    assert _default_after_guards(out, default, incomplete) == (expect, expect)
+    # The guard runs after ${default} is chosen and before the menu.
+    assert out.find("set default=slot_a; fi") < out.find('"${spatium_incomplete_a}"')
+    assert out.find('"${spatium_incomplete_a}"') < out.find("menuentry ")

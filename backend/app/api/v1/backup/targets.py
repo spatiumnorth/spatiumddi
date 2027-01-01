@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime
 from email.utils import format_datetime
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal, NoReturn
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -26,6 +26,7 @@ from sqlalchemy.orm import attributes
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.stepup import STEPUP_REQUIRED_HEADER, require_operator_stepup
 from app.core.content_disposition import content_disposition
 from app.core.crypto import decrypt_str, encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
@@ -34,10 +35,11 @@ from app.core.responses import ZipResponse
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
-from app.services.api_token_scopes import token_outbound
-from app.services.backup import node_local
+from app.services.api_token_scopes import token_outbound, token_write
+from app.services.backup import node_local, ownership
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
+from app.services.backup.restore_audit import record_failed_restore
 from app.services.backup.runner import (
     BackupRunBusyError,
     reap_stale_backup_run,
@@ -227,6 +229,8 @@ class BackupTargetCreate(BaseModel):
     retention_keep_last_n: int | None = Field(default=None, ge=1, le=10_000)
     retention_keep_days: int | None = Field(default=None, ge=1, le=10_000)
     write_only: bool = False
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
     @field_validator("kind")
     @classmethod
@@ -260,6 +264,24 @@ class BackupTargetUpdate(BaseModel):
     write_only: bool | None = None
     drill_enabled: bool | None = None
     drill_cron: str | None = Field(default=None, max_length=120)
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+# Small edits, which cannot move an archive or a credential and do not ask for
+# the step-up: the label, when the target runs, how long it keeps archives, and
+# its restore drill. ``_update_needs_stepup`` decides the other fields.
+_NO_STEPUP_UPDATE_KEYS = frozenset(
+    {
+        "name",
+        "description",
+        "schedule_cron",
+        "retention_keep_last_n",
+        "retention_keep_days",
+        "drill_enabled",
+        "drill_cron",
+    }
+)
 
 
 class BackupTargetResponse(BaseModel):
@@ -338,6 +360,59 @@ def _to_response(t: BackupTarget) -> BackupTargetResponse:
     )
 
 
+def _sent_in_the_clear(value: Any) -> bool:
+    """A secret value in a request, not the blank or placeholder that keeps the
+    stored one."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value != REDACTED_SENTINEL
+        and not value.startswith(ENC_PREFIX)
+    )
+
+
+def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]) -> bool:
+    """Whether an update asks for the step-up, judged on what it would change
+    in the stored row: a new address, path or login, another hint or write-only
+    mode, or turning the target on. Turning it off and the small edits do not.
+    A field not named here asks.
+
+    A passphrase or secret sent in the clear always asks, the stored one
+    included: answering a right guess differently would let a session that has
+    not confirmed find it by trying."""
+    for key, value in payload.items():
+        if key in _NO_STEPUP_UPDATE_KEYS:
+            continue
+        # On the fields named here, an explicit null means "leave it".
+        if key == "enabled":
+            if value and not row.enabled:
+                return True
+        elif key == "write_only":
+            if value is not None and _resolve_write_only(driver, value) != row.write_only:
+                return True
+        elif key == "passphrase_hint":
+            if value is not None and value != row.passphrase_hint:
+                return True
+        elif key == "passphrase":
+            if value is not None:
+                return True
+        elif key == "config":
+            if value is None:
+                continue
+            if any(_sent_in_the_clear(value.get(n)) for n in secret_field_names(driver)):
+                return True
+            try:
+                check_config_value_types(driver, value)
+                merged = merge_config_for_update(driver, incoming=value, existing=row.config)
+            except DestinationConfigError:
+                return True
+            if _changed_config_keys(driver, row.config or {}, merged):
+                return True
+        else:
+            return True
+    return False
+
+
 # ── Endpoints ──────────────────────────────────────────────────────────
 
 
@@ -383,6 +458,18 @@ async def create_target(
     body: BackupTargetCreate, db: DB, current_user: SuperAdmin
 ) -> BackupTargetResponse:
     forbid_in_demo_mode("Backup target creation is disabled")
+    # Before the destination is checked or contacted: a new destination is
+    # where every later backup, keys included, is sent.
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="create",
+        resource_type="backup_target",
+        resource_id="?",
+        resource_display=body.name,
+    )
     if body.retention_keep_last_n is not None and body.retention_keep_days is not None:
         raise HTTPException(
             status_code=422,
@@ -483,6 +570,7 @@ async def create_target(
                 "enabled": body.enabled,
                 "schedule_cron": body.schedule_cron,
                 "write_only": write_only,
+                "stepup_method": method,
             },
         )
     )
@@ -598,7 +686,20 @@ async def update_target(
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
 
-    payload = body.model_dump(exclude_unset=True)
+    payload = body.model_dump(exclude_unset=True, exclude={"stepup_password", "stepup_totp_code"})
+    driver = get_destination(row.kind)
+    method: str | None = None
+    if _update_needs_stepup(row, driver, payload):
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="update",
+            resource_type="backup_target",
+            resource_id=str(row.id),
+            resource_display=row.name,
+        )
     # What the row held before this edit, for the audit diff (#3697).
     before = {k: getattr(row, k, None) for k in payload if k not in ("passphrase", "config")}
     # A driver can force ``write_only`` whatever the form sent.
@@ -633,7 +734,6 @@ async def update_target(
                 new_passphrase = None
         _assert_hint_keeps_passphrase_secret(new_passphrase, new_hint)
 
-    driver = get_destination(row.kind)
     # ``exclude_unset`` keeps a key the client explicitly set to null, and
     # ``write_only`` is ``bool | None`` in the update model — so a literal
     # ``{"write_only": null}`` (which the published OpenAPI declares legal,
@@ -691,8 +791,11 @@ async def update_target(
             for name in secret_field_names(driver)
             if row.config.get(name) and not merged.get(name)
         )
-        row.config = encrypt_config_secrets(driver, merged)
-        attributes.flag_modified(row, "config")
+        # An unconfirmed save writes only what it changes: writing the same
+        # settings back would undo a confirmed save made in between.
+        if method or _changed_config_keys(driver, row.config or {}, merged):
+            row.config = encrypt_config_secrets(driver, merged)
+            attributes.flag_modified(row, "config")
 
     if "schedule_cron" in payload:
         if payload["schedule_cron"] is None or payload["schedule_cron"] == "":
@@ -718,7 +821,7 @@ async def update_target(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             row.drill_cron = payload["drill_cron"]
 
-    if "passphrase" in payload and payload["passphrase"] is not None:
+    if payload.get("passphrase") is not None:
         row.passphrase_encrypted = encrypt_str(payload["passphrase"])
 
     for key in (
@@ -766,24 +869,7 @@ async def update_target(
             new_value[k] = cur
     config_keys_changed: list[str] = []
     if "config" in payload and row.config is not None:
-        after_config = row.config
-        secret_names = set(secret_field_names(driver))
-        for key in sorted(set(before_config) | set(after_config)):
-            a, b = before_config.get(key), after_config.get(key)
-            if _reads_as(a) == _reads_as(b):
-                continue
-            if key in secret_names and a and b and a != b:
-                # Re-wrapping an unchanged secret yields fresh ciphertext;
-                # compare plaintext so only a real rotation counts.
-                try:
-                    if (
-                        decrypt_config_secrets(driver, {key: a})[key]
-                        == decrypt_config_secrets(driver, {key: b})[key]
-                    ):
-                        continue
-                except SecretFieldError:
-                    pass
-            config_keys_changed.append(key)
+        config_keys_changed = _changed_config_keys(driver, before_config, row.config)
     passphrase_changed = row.passphrase_encrypted != before_passphrase
     if passphrase_changed:
         try:
@@ -804,6 +890,8 @@ async def update_target(
             new_value["config_keys_changed"] = config_keys_changed
         if secrets_cleared:
             new_value["config_fields_cleared"] = secrets_cleared
+        if method:
+            new_value["stepup_method"] = method
         db.add(
             AuditLog(
                 action="update",
@@ -821,6 +909,28 @@ async def update_target(
     await db.commit()
     await db.refresh(row)
     return _to_response(row)
+
+
+def _changed_config_keys(driver: Any, before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """The config keys that read differently in ``after``. Secrets are compared
+    in the clear, so re-wrapping an unchanged one is not a change."""
+    secret_names = set(secret_field_names(driver))
+    changed: list[str] = []
+    for key in sorted(set(before) | set(after)):
+        a, b = before.get(key), after.get(key)
+        if _reads_as(a) == _reads_as(b):
+            continue
+        if key in secret_names and a and b:
+            try:
+                if (
+                    decrypt_config_secrets(driver, {key: a})[key]
+                    == decrypt_config_secrets(driver, {key: b})[key]
+                ):
+                    continue
+            except SecretFieldError:
+                pass
+        changed.append(key)
+    return changed
 
 
 def _reads_as(value: Any) -> str | None:
@@ -864,6 +974,9 @@ class RunNowResponse(BaseModel):
     duration_ms: int | None
     deleted: int
     error: str | None
+    # Backups at the destination that retention left alone because this
+    # destination of this install did not make them (#6578).
+    kept_unowned: int = 0
     # The node whose pod wrote the archive (#1838); null off the appliance.
     node_name: str | None = None
     # Set when the archive was written but the retention sweep failed.
@@ -950,6 +1063,12 @@ class ArchiveListingResponse(BaseModel):
     # The node whose disk holds the archive (node-local ``local_volume``
     # on the appliance, #1838); null for network destinations.
     node_name: str | None = None
+    # False for an archive retention never deletes: this destination of
+    # this install did not make it (#6578).
+    retention_owned: bool = True
+    # A backup with no owner tag at all, which the admin may delete through
+    # ``.../archives/delete-unmarked`` (#6578).
+    unmarked: bool = False
 
 
 async def _archive_miss(db: DB, row: BackupTarget, filename: str, exc: Exception) -> HTTPException:
@@ -1016,18 +1135,99 @@ async def list_target_archives(
     # than reading as the complete list. When the last successful run's
     # archive is not in it, it is on another node, not missing.
     await _set_listing_note(db, response, row, [a.filename for a in archives])
+    identity = await ownership.database_identity(db)
+    mine = ownership.tag_for_target(row.id, identity)
+    my_dumps = ownership.tag_for_safety_dumps(identity)
     return [
         ArchiveListingResponse(
             filename=a.filename,
             size_bytes=a.size_bytes,
             created_at=a.created_at,
             node_name=a.node_name,
+            retention_owned=ownership.is_own(
+                a.filename, my_dumps if is_pre_restore_archive(a.filename) else mine
+            ),
+            unmarked=ownership.is_unmarked_backup(a.filename),
         )
         for a in archives
     ]
 
 
-@router.get(
+class ArchiveDownloadRequest(BaseModel):
+    """The operator step-up of an archive download."""
+
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+async def _confirm_download(
+    db: DB,
+    user: Any,
+    row: BackupTarget,
+    body: ArchiveDownloadRequest | None,
+    *,
+    filename: str,
+) -> str:
+    """The step-up in front of every read of a stored archive's bytes."""
+    body = body or ArchiveDownloadRequest()
+    return await require_operator_stepup(
+        db,
+        user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_archive_downloaded",
+        resource_type="backup_target",
+        resource_id=str(row.id),
+        resource_display=f"{row.name}: {filename}",
+    )
+
+
+async def _audit_download(
+    db: DB, user: Any, row: BackupTarget, *, filename: str, method: str
+) -> None:
+    db.add(
+        AuditLog(
+            action="backup_archive_downloaded",
+            resource_type="backup_target",
+            resource_id=str(row.id),
+            resource_display=row.name,
+            user_id=user.id,
+            user_display_name=user.username,
+            result="success",
+            new_value={"filename": filename, "stepup_method": method},
+        )
+    )
+    await db.commit()
+
+
+async def _refuse_get_download(
+    db: DB, user: Any, target_id: uuid.UUID, *, filename: str
+) -> NoReturn:
+    """A GET carries no body, so it cannot carry the step-up: refuse it the
+    way an omitted step-up is refused, and say which method to use."""
+    row = await db.get(BackupTarget, target_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="backup target not found")
+    try:
+        await _confirm_download(db, user, row, None, filename=filename)
+    except HTTPException as exc:
+        if (exc.headers or {}).get(STEPUP_REQUIRED_HEADER):
+            exc.detail = f"{exc.detail} Send it in the body of a POST to this same address."
+        raise
+    raise RuntimeError("a step-up with no answer was accepted")  # pragma: no cover
+
+
+@router.get("/{target_id}/archives/latest/download", status_code=403, response_model=None)
+@token_outbound
+async def download_latest_target_archive_unconfirmed(
+    target_id: uuid.UUID, db: DB, current_user: SuperAdmin
+) -> None:
+    """Refused: downloading an archive needs the operator step-up, so use
+    ``POST`` on this path."""
+    await _refuse_get_download(db, current_user, target_id, filename="latest")
+
+
+@router.post(
     "/{target_id}/archives/latest/download",
     # ``response_class`` REPLACES the documented application/json (#921);
     # a ``responses={200: {"content": ...}}`` entry merges with it instead,
@@ -1035,25 +1235,28 @@ async def list_target_archives(
     response_class=ZipResponse,
     responses={200: {"description": "Backup archive"}},
 )
-@token_outbound
+@token_write("Hands out a whole stored archive; SuperAdmin only, behind the operator step-up")
 async def download_latest_target_archive(
     target_id: uuid.UUID,
     db: DB,
     current_user: SuperAdmin,
     request: Request,
+    body: ArchiveDownloadRequest | None = None,
 ):
     """One-shot 'give me the newest archive at this target'
-    download (issue #117 Phase 3). Resolves to the same code path
+    download (issue #117 Phase 3): the newest one this destination made,
+    or the newest of the place when it has made none (#6578). Resolves to the same code path
     as the explicit-filename download below — we just look up the
     newest entry from ``driver.list_archives`` first. Returns 404
     when the target has no archives yet.
 
     This is the pull-mode entry point (#989 item 4): an external backup
     tool (Veeam, Bacula, a cron ``curl``) fetches from here with an API
-    token owned by a superadmin. The token must be unrestricted (no
-    scopes): reading the destination is outbound, which ``@token_outbound``
-    refuses to ``read``, and no write scope covers ``/backup`` (#3302).
-    ``allowed_paths`` cannot narrow it; that column is reserved.
+    token owned by a superadmin, sending that account's step-up
+    (``stepup_password`` / ``stepup_totp_code``) in the POST body. The token
+    must be unrestricted (no scopes): this is a write method to the scope
+    gate and no write scope covers ``/backup`` (#3302). ``allowed_paths``
+    cannot narrow it; that column is reserved.
 
     It is conditional. Archive filenames are timestamped and the bytes
     under a given name never change, so the filename *is* a strong
@@ -1067,6 +1270,7 @@ async def download_latest_target_archive(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    method = await _confirm_download(db, current_user, row, body, filename="latest")
     if row.write_only:
         raise HTTPException(
             status_code=409,
@@ -1087,17 +1291,16 @@ async def download_latest_target_archive(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     if not archives:
         raise HTTPException(status_code=404, detail=f"no archives at target {row.name!r}")
-    # ``list_archives`` already returns newest-first by contract.
-    # "Latest" means the newest real BACKUP (#1574): a pre-restore
+    # "Latest" is the newest this destination made, so a neighbour sharing
+    # the place is not served in its stead (#6578). And "latest" means the newest real BACKUP (#1574): a pre-restore
     # safety dump shares this listing on the recommended local-volume
     # path, is newest by mtime right after a restore, and is encrypted
     # with the public constant passphrase rather than this target's —
     # serving it here hands the puller an archive their passphrase
     # cannot open. Safety dumps stay listed and downloadable by name.
-    real_archives = [a for a in archives if not is_pre_restore_archive(a.filename)]
-    if not real_archives:
+    newest = ownership.newest_backup(archives, await ownership.target_tag(db, row.id))
+    if newest is None:
         raise HTTPException(status_code=404, detail=f"no archives at target {row.name!r}")
-    newest = real_archives[0]
     # ``format_etag`` / ``etag_matches`` from app.core.http_etag rather
     # than a local pair: that module already handles ``*``, comma lists,
     # the ``W/`` prefix and the legacy unquoted spelling, and it mints a
@@ -1125,6 +1328,7 @@ async def download_latest_target_archive(
     except BackupDestinationError as exc:
         raise await _archive_miss(db, row, newest.filename, exc) from exc
     _enforce_download_size(len(archive_bytes), filename=newest.filename)
+    await _audit_download(db, current_user, row, filename=newest.filename, method=method)
 
     def _iter():
         yield archive_bytes
@@ -1144,7 +1348,17 @@ async def download_latest_target_archive(
     )
 
 
-@router.get(
+@router.get("/{target_id}/archives/{filename}/download", status_code=403, response_model=None)
+@token_outbound
+async def download_target_archive_unconfirmed(
+    target_id: uuid.UUID, filename: str, db: DB, current_user: SuperAdmin
+) -> None:
+    """Refused: downloading an archive needs the operator step-up, so use
+    ``POST`` on this path."""
+    await _refuse_get_download(db, current_user, target_id, filename=_archive_name(filename))
+
+
+@router.post(
     "/{target_id}/archives/{filename}/download",
     # ``response_class`` REPLACES the documented application/json (#921);
     # a ``responses={200: {"content": ...}}`` entry merges with it instead,
@@ -1152,13 +1366,14 @@ async def download_latest_target_archive(
     response_class=ZipResponse,
     responses={200: {"description": "Backup archive"}},
 )
-@token_outbound
+@token_write("Hands out a whole stored archive; SuperAdmin only, behind the operator step-up")
 async def download_target_archive(
     target_id: uuid.UUID,
     filename: str,
     db: DB,
     current_user: SuperAdmin,
     request: Request,
+    body: ArchiveDownloadRequest | None = None,
 ):
     """Stream a stored archive back to the operator's browser as a
     zip download. Works the same way for every destination kind —
@@ -1175,6 +1390,7 @@ async def download_target_archive(
         raise HTTPException(status_code=404, detail="backup target not found")
     driver = get_destination(row.kind)
     safe_name = _archive_name(filename)
+    method = await _confirm_download(db, current_user, row, body, filename=safe_name)
     etag = format_etag(safe_name)
     # **The conditional check has to come AFTER the archive is resolved.**
     #
@@ -1214,6 +1430,7 @@ async def download_target_archive(
             status_code=304,
             headers={"ETag": etag, "Cache-Control": "private, no-cache"},
         )
+    await _audit_download(db, current_user, row, filename=safe_name, method=method)
 
     def _iter():
         yield archive_bytes
@@ -1308,6 +1525,8 @@ class RestoreFromArchiveBody(BaseModel):
     #: for selective restore. Empty / None → full hard-overwrite
     #: restore (Phase 1 behaviour).
     sections: list[str] | None = None
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
     #: Override the refusal to restore an archive whose schema head this
     #: build doesn't know. Exists for the A/B-rollback case, where the
     #: operator rolled back *because* the newer build broke and would
@@ -1326,9 +1545,9 @@ async def restore_from_archive(
     """Pull ``filename`` from the destination, decrypt + replay
     via the same code path as ``POST /backup/restore`` (Phase 1a).
     Operator types the passphrase even though the target stores
-    one — symmetric with the upload-based restore + proves the
-    operator knows the key, so a stolen session token can't roll
-    back the install on a hunch.
+    one — symmetric with the upload-based restore. It needs the
+    operator step-up (``stepup_password`` / ``stepup_totp_code``), checked
+    before anything is fetched from the destination.
     """
     _archive_name(body.filename)
     # #4678 — same refusal as POST /backup/restore.
@@ -1340,6 +1559,16 @@ async def restore_from_archive(
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_restored",
+        resource_type="backup_target",
+        resource_id=str(row.id),
+        resource_display=f"{row.name}: {body.filename}",
+    )
     driver = get_destination(row.kind)
     try:
         plain_config = decrypt_config_secrets(driver, row.config)
@@ -1353,12 +1582,6 @@ async def restore_from_archive(
         raise _too_large(exc) from exc
     except BackupDestinationError as exc:
         raise await _archive_miss(db, row, body.filename, exc) from exc
-    if not archive_bytes:
-        raise HTTPException(
-            status_code=502,
-            detail=f"archive {body.filename!r} fetched empty from destination",
-        )
-    _enforce_download_size(len(archive_bytes), filename=body.filename)
 
     # Reuse the Phase 1a restore path so the safety dump +
     # passphrase verify + psql replay + post-replay audit row all
@@ -1371,7 +1594,16 @@ async def restore_from_archive(
         apply_backup_restore,
     )
 
+    # Read now: the restore closes ``db`` and replaces the row behind it.
+    target_id_str, target_name = str(row.id), row.name
+    user_id, username = current_user.id, current_user.username
     try:
+        if not archive_bytes:
+            raise HTTPException(
+                status_code=502,
+                detail=f"archive {body.filename!r} fetched empty from destination",
+            )
+        _enforce_download_size(len(archive_bytes), filename=body.filename)
         outcome = await apply_backup_restore(
             db,
             archive_bytes=archive_bytes,
@@ -1381,8 +1613,22 @@ async def restore_from_archive(
             sections=body.sections or None,
             allow_newer_schema=body.allow_newer_schema,
         )
-    except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        await db.rollback()
+        await record_failed_restore(
+            exc,
+            user_id=user_id,
+            username=username,
+            resource_type="backup_target",
+            resource_id=target_id_str,
+            resource_display=target_name,
+            source="destination",
+            filename=body.filename,
+            archive_bytes=archive_bytes,
+        )
+        if isinstance(exc, (BackupArchiveError, BackupCryptoError, BackupRestoreError)):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise
 
     # Post-replay audit on a fresh session — the current ``db``
     # session was closed inside ``apply_backup_restore`` (engine
@@ -1404,6 +1650,7 @@ async def restore_from_archive(
                 result="success",
                 new_value={
                     "source": "destination",
+                    "stepup_method": method,
                     "target_kind": row.kind,
                     "filename": body.filename,
                     "manifest": outcome.manifest,
@@ -1450,6 +1697,7 @@ async def restore_from_archive(
                     "reconciled_backup_targets": outcome.reconciled_backup_targets,
                     "sessions_ended": outcome.sessions_ended,
                     "adopted_appliances": outcome.adopted_appliances,
+                    "set_aside_appliances": outcome.set_aside_appliances,
                 },
             )
         )
@@ -1499,6 +1747,137 @@ async def restore_from_archive(
     }
 
 
+_WRITE_ONLY_DELETE_REFUSAL = (
+    "this target is write-only: archives cannot be deleted through "
+    "SpatiumDDI. Retention is the destination's own policy — a bucket "
+    "lifecycle rule, an Object Lock retention period, or the receiver's "
+    "cleanup task. Remove it at the destination if you really need to."
+)
+
+#: How many names one clean-up request may carry. Each delete is a round trip
+#: to the destination (a clone and a push, for git), so the page sends more
+#: than this in several requests.
+_MAX_CLEANUP_NAMES = 100
+
+
+class DeleteUnmarkedRequest(BaseModel):
+    # The names the admin was shown. Not "all of them": a file that appeared
+    # since is not deleted.
+    filenames: list[str] = Field(..., min_length=1, max_length=_MAX_CLEANUP_NAMES)
+
+
+class DeleteUnmarkedResult(BaseModel):
+    filename: str
+    outcome: Literal["deleted", "not_found", "refused", "failed"]
+    detail: str | None = None
+
+
+class DeleteUnmarkedResponse(BaseModel):
+    results: list[DeleteUnmarkedResult]
+
+
+def _cleanup_refusal(filename: str) -> str | None:
+    """Why ``filename`` is not one the clean-up may delete, or None."""
+    try:
+        _archive_name(filename)
+    except HTTPException as exc:
+        return str(exc.detail)
+    if is_pre_restore_archive(filename):
+        return "a pre-restore safety dump, not a backup"
+    if ownership.tag_of(filename) is not None:
+        return "marked as made by a destination; only unmarked backups are cleaned up here"
+    return None
+
+
+@router.post("/{target_id}/archives/delete-unmarked", response_model=DeleteUnmarkedResponse)
+@token_write("deletes backup archives at the destination")
+async def delete_unmarked_archives(
+    target_id: uuid.UUID,
+    body: DeleteUnmarkedRequest,
+    db: DB,
+    current_user: SuperAdmin,
+) -> DeleteUnmarkedResponse:
+    """Delete the named backups that carry no owner tag (#6578).
+
+    Retention leaves them alone because it cannot tell whose they are: they
+    may be another destination's or another install's in the same place, so
+    the caller names each one. Refused while this destination has no backup
+    of its own there, which could leave none at all. One failure does not
+    stop the rest, and repeating the request is harmless.
+    """
+    row = await db.get(BackupTarget, target_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="backup target not found")
+    if row.write_only:
+        raise HTTPException(status_code=409, detail=_WRITE_ONLY_DELETE_REFUSAL)
+    driver = get_destination(row.kind)
+    mine = await ownership.target_tag(db, row.id)
+    if mine is None:
+        raise HTTPException(status_code=409, detail=ownership.IDENTITY_UNREADABLE)
+    row_id, row_name, config = row.id, row.name, row.config
+    user_id, username = current_user.id, current_user.username
+    # The destination may be slow: hold no transaction across it. Each delete
+    # is recorded and committed on its own.
+    await db.commit()
+    try:
+        plain_config = decrypt_config_secrets(driver, config)
+        listing = {a.filename for a in await driver.list_archives(config=plain_config)}
+    except (SecretFieldError, UnsupportedOperationError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BackupDestinationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not any(ownership.is_own(n, mine) and not is_pre_restore_archive(n) for n in listing):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "this destination has no backup of its own here yet, so these may be "
+                "the only ones there are. Run a backup first."
+            ),
+        )
+
+    results: list[DeleteUnmarkedResult] = []
+    for filename in dict.fromkeys(body.filenames):
+        refusal = _cleanup_refusal(filename)
+        if refusal is not None:
+            results.append(
+                DeleteUnmarkedResult(filename=filename, outcome="refused", detail=refusal)
+            )
+            continue
+        if filename not in listing:
+            results.append(DeleteUnmarkedResult(filename=filename, outcome="not_found"))
+            continue
+        error: str | None = None
+        try:
+            await driver.delete(config=plain_config, filename=filename)
+        except BackupDestinationError as exc:
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001 — one file must not stop the rest
+            logger.warning("backup_cleanup_delete_failed", filename=filename, error=str(exc))
+            error = f"unexpected error: {exc}"
+        results.append(
+            DeleteUnmarkedResult(
+                filename=filename, outcome="failed" if error else "deleted", detail=error
+            )
+        )
+        db.add(
+            AuditLog(
+                action="backup_archive_deleted",
+                resource_type="backup_target",
+                resource_id=str(row_id),
+                resource_display=row_name,
+                user_id=user_id,
+                user_display_name=username,
+                result="failure" if error else "success",
+                new_value={"filename": filename, "reason": "unmarked_cleanup"},
+                # Not ``new_value``: that is forwarded, and a driver's error
+                # text can name the destination (#1617).
+                error_detail=error,
+            )
+        )
+        await db.commit()
+    return DeleteUnmarkedResponse(results=results)
+
+
 @router.delete("/{target_id}/archives/{filename}", status_code=204)
 async def delete_target_archive(
     target_id: uuid.UUID,
@@ -1516,15 +1895,7 @@ async def delete_target_archive(
         # holds can remove an archive — including this route. Refusing
         # here rather than letting the driver's 403 surface as a 502
         # keeps the reason legible.
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "this target is write-only: archives cannot be deleted through "
-                "SpatiumDDI. Retention is the destination's own policy — a bucket "
-                "lifecycle rule, an Object Lock retention period, or the receiver's "
-                "cleanup task. Remove it at the destination if you really need to."
-            ),
-        )
+        raise HTTPException(status_code=409, detail=_WRITE_ONLY_DELETE_REFUSAL)
     driver = get_destination(row.kind)
     try:
         plain_config = decrypt_config_secrets(driver, row.config)

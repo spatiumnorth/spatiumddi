@@ -6,6 +6,7 @@ import { apiTokensApi, authApi, formatApiError } from "@/lib/api";
 import { setMustChangePassword } from "@/lib/authToken";
 import { evaluatePolicy, parsePasswordError } from "@/lib/password-policy";
 import { cn } from "@/lib/utils";
+import { EnvironmentBanner } from "@/components/layout/EnvironmentBanner";
 import { FormError } from "@/components/ui/form-error";
 import { PasswordInput } from "@/components/ui/password-input";
 
@@ -121,7 +122,7 @@ export function ChangePasswordPage() {
 
   if (tokensLeft !== null) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
+      <Frame>
         <div className="w-full max-w-sm space-y-4 rounded-lg border bg-card p-8 shadow-sm">
           <h1
             ref={doneHeading}
@@ -152,12 +153,12 @@ export function ChangePasswordPage() {
             Continue
           </button>
         </div>
-      </div>
+      </Frame>
     );
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background">
+    <Frame>
       <div className="w-full max-w-sm space-y-6 rounded-lg border bg-card p-8 shadow-sm">
         <div className="space-y-1 text-center">
           <h1 className="text-2xl font-bold tracking-tight">Change Password</h1>
@@ -256,6 +257,20 @@ export function ChangePasswordPage() {
           )}
         </form>
       </div>
+    </Frame>
+  );
+}
+
+/** The screen stands outside the app frame, so it draws the environment
+ *  strip itself, as the sign-in page does (#6592). */
+function Frame({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex min-h-screen flex-col bg-background">
+      <EnvironmentBanner edge="top" />
+      <div className="flex flex-1 items-center justify-center p-4">
+        {children}
+      </div>
+      <EnvironmentBanner edge="bottom" />
     </div>
   );
 }

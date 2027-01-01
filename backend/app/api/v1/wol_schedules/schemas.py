@@ -392,6 +392,12 @@ class TargetPreviewRead(BaseModel):
     # Per-host skips whose reason is ``no_mac`` — the most common miss, worth
     # surfacing on its own so the operator sees "N hosts have no known MAC".
     mac_less_count: int
+    # The grant the resolving principal lacks to wake anything ("write on
+    # subnet"; #6868): the caller for an unsaved selector, the owner for a
+    # saved schedule. ``None`` when they hold it.
+    missing_permission: str | None = None
+    # Hosts the caller can read that would be woken but for that grant.
+    no_permission_count: int = 0
     sample: list[WakeTargetRead]
     skipped_sample: list[SkippedTargetRead]
     # Stagger auto-tune (Phase 3): the suggested inter-host gap (ms) for the

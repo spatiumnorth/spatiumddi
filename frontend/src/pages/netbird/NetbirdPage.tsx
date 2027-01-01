@@ -38,6 +38,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // One-shot notes operators follow to mint a read-only NetBird token.
@@ -411,17 +412,18 @@ function InstanceModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<NetbirdTestResult | null>(null);
+  const testBody = {
+    instance_id: instance?.id,
+    api_url: apiUrl || undefined,
+    verify_tls: verifyTls,
+    api_key: apiKey || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<NetbirdTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      netbirdApi.testConnection({
-        instance_id: instance?.id,
-        api_url: apiUrl || undefined,
-        verify_tls: verifyTls,
-        api_key: apiKey || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => netbirdApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

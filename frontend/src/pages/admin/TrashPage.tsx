@@ -351,6 +351,9 @@ function ConfirmPermanentDeleteModal({
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const [queued, setQueued] = useState(false);
+  // What the delete left at a DNS provider, and why (#7180).
+  const [kept, setKept] = useState<string[]>([]);
+  const done = queued || kept.length > 0;
   const mut = useMutation({
     mutationFn: () => trashApi.permanentDelete(entry.type, entry.id),
     onSuccess: (resp) => {
@@ -362,6 +365,13 @@ function ConfirmPermanentDeleteModal({
         return;
       }
       invalidateAfterTrashChange(qc);
+      // A 204 has no body, so a zone left at the provider is named in a
+      // header. Closing on it would read as "deleted there too".
+      const left = resp.headers?.["x-provider-copies-kept"];
+      if (left) {
+        setKept(String(left).split(" | "));
+        return;
+      }
       onClose();
     },
     onError: (err: unknown) => {
@@ -402,14 +412,29 @@ function ConfirmPermanentDeleteModal({
             approved in Administration, Change Requests.
           </p>
         )}
+        {kept.length > 0 && (
+          <div
+            role="status"
+            className="rounded bg-amber-500/15 p-2 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <p className="font-medium">
+              Deleted here, but not everything at the DNS provider:
+            </p>
+            <ul className="mt-1 list-disc break-words pl-4">
+              {kept.map((note, i) => (
+                <li key={`${i}-${note}`}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm"
           >
-            {queued ? "Close" : "Cancel"}
+            {done ? "Close" : "Cancel"}
           </button>
-          {!queued && (
+          {!done && (
             <button
               onClick={() => {
                 setError(null);

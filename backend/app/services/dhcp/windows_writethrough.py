@@ -471,17 +471,101 @@ def _plan_new_scope(
     )
 
 
+_StateRead = Callable[[DHCPServer], Awaitable[Any]]
+_StateRestore = Callable[[DHCPServer, Any], Awaitable[None]]
+
+
+async def _all_or_nothing(
+    servers: Sequence[DHCPServer],
+    write: Callable[[DHCPServer], Awaitable[None]],
+    *,
+    read: _StateRead,
+    restore: _StateRestore,
+    log_event: str,
+    log_fields: dict[str, Any],
+) -> None:
+    """Run ``write`` on every server; if one fails, put all of them back (#6182).
+
+    Every server is read BEFORE any is written, so one that cannot answer
+    (down, DHCP service stopped) stops the change while nothing has happened
+    yet. After a failed write each server written so far, the failed one
+    included, is read again and restored where it differs. The error says what,
+    if anything, was left behind: the caller rolls back, so there is no audit
+    row and this answer is the record.
+
+    A single cmdlet on a single server is read too: a call that times out may
+    or may not have applied, and only reading the server again can say.
+    """
+    before: dict[Any, Any] = {}
+    for server in servers:
+        try:
+            before[server.id] = await read(server)
+        except Exception as exc:  # noqa: BLE001 — surface the error
+            logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
+            raise WindowsPushError(
+                f"{server.name}: {exc}. Nothing was written to any Windows DHCP server."
+            ) from exc
+
+    written: list[DHCPServer] = []
+    for server in servers:
+        written.append(server)
+        try:
+            await write(server)
+        except Exception as exc:  # noqa: BLE001 — undo, then surface
+            logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
+            note = await _undo(written, before, read, restore, log_event, log_fields)
+            if isinstance(exc, WindowsServingRefused):
+                raise WindowsServingRefused(
+                    f"{exc.detail}{note}", status_code=exc.status_code
+                ) from exc
+            raise WindowsPushError(f"{server.name}: {exc}{note}") from exc
+
+
+async def _undo(
+    written: Sequence[DHCPServer],
+    before: dict[Any, Any],
+    read: _StateRead,
+    restore: _StateRestore,
+    log_event: str,
+    log_fields: dict[str, Any],
+) -> str:
+    undone: list[str] = []
+    stuck: list[str] = []
+    for server in written:
+        try:
+            if await read(server) == before[server.id]:
+                continue
+            await restore(server, before[server.id])
+            # A restore that did not take must not be reported as one that did.
+            if await read(server) != before[server.id]:
+                raise RuntimeError("it still differs after being put back")
+            undone.append(server.name)
+        except Exception as exc:  # noqa: BLE001 — report, keep undoing the rest
+            logger.error(f"{log_event}_undo", server=str(server.id), error=str(exc), **log_fields)
+            stuck.append(f"{server.name} ({exc})")
+    note = f" The change was undone on {', '.join(undone)}." if undone else ""
+    if stuck:
+        return note + (
+            f" It could NOT be undone or checked on {'; '.join(stuck)}: that server may "
+            f"hold part of the change. Check it on Windows, then run Sync."
+        )
+    return note or " Nothing was changed on any Windows DHCP server."
+
+
 async def _apply_to_members(
     servers: Sequence[DHCPServer],
     net: ipaddress._BaseNetwork,
     what: str,
     write: Callable[[DHCPServer], Awaitable[bool | None]],
     *,
+    read: _StateRead,
+    restore: _StateRestore,
     log_event: str,
     log_fields: dict[str, Any],
 ) -> None:
     """Run a scope-guarded write on every Windows member; refuse when no
-    member holds the scope.
+    member holds the scope. A failure on one is undone on all
+    (:func:`_all_or_nothing`).
 
     The driver checks presence in the same script as the write and returns
     False on a member without the scope, so the write lands on exactly the
@@ -492,17 +576,22 @@ async def _apply_to_members(
     to a scope Windows does not have.
     """
     applied = False
-    for server in servers:
-        try:
-            # Only an explicit False means "this member does not hold the
-            # scope"; a driver without the presence guard returns None, and
-            # that is a write that happened.
-            applied = (await write(server)) is not False or applied
-        except WindowsPushError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — surface the error
-            logger.warning(log_event, server=str(server.id), error=str(exc), **log_fields)
-            raise WindowsPushError(str(exc)) from exc
+
+    async def _one(server: DHCPServer) -> None:
+        nonlocal applied
+        # Only an explicit False means "this member does not hold the scope";
+        # a driver without the presence guard returns None, and that is a
+        # write that happened.
+        applied = (await write(server)) is not False or applied
+
+    await _all_or_nothing(
+        servers,
+        _one,
+        read=read,
+        restore=restore,
+        log_event=log_event,
+        log_fields=log_fields,
+    )
     if not applied:
         raise WindowsServingRefused(
             f"Scope {net} does not exist on "
@@ -593,30 +682,24 @@ async def push_scope_upsert(
     plan = await _plan_scope_upsert(
         scope, net, win_servers, new_range=(start, end), placement=placement
     )
-    for server, create_if_missing in plan.targets:
-        driver = get_driver(server.driver)
-        try:
-            applied = await driver.apply_scope(  # type: ignore[attr-defined]
-                server,
-                scope_id=str(net.network_address),
-                subnet_mask=str(net.netmask),
-                start_range=start,
-                end_range=end,
-                name=scope.name or "",
-                description=scope.description or "",
-                lease_seconds=int(scope.lease_time or 86400),
-                is_active=bool(scope.is_active),
-                options=canonical_domain_options(scope.options),
-                create_if_missing=create_if_missing,
-            )
-        except Exception as exc:  # noqa: BLE001 — surface the error
-            logger.warning(
-                "windows_dhcp_push_scope_failed",
-                scope=str(scope.id),
-                server=str(server.id),
-                error=str(exc),
-            )
-            raise WindowsPushError(str(exc)) from exc
+    create = {server.id: missing for server, missing in plan.targets}
+    scope_id = str(net.network_address)
+    lease_seconds = int(scope.lease_time or 86400)
+
+    async def _write(server: DHCPServer) -> None:
+        applied = await get_driver(server.driver).apply_scope(  # type: ignore[attr-defined]
+            server,
+            scope_id=scope_id,
+            subnet_mask=str(net.netmask),
+            start_range=start,
+            end_range=end,
+            name=scope.name or "",
+            description=scope.description or "",
+            lease_seconds=lease_seconds,
+            is_active=bool(scope.is_active),
+            options=canonical_domain_options(scope.options),
+            create_if_missing=create[server.id],
+        )
         if applied is False:
             # The probe saw it on this member seconds ago. Re-creating it here
             # could be the exact write this plan exists to refuse, so stop.
@@ -626,6 +709,28 @@ async def push_scope_upsert(
                 f"try again.",
                 status_code=409,
             )
+
+    async def _read(server: DHCPServer) -> Any:
+        state = await get_driver(server.driver).read_scope_state(server, scope_id)  # type: ignore[attr-defined]
+        # A scope with no lease time (#6178) cannot be put back that way: it
+        # gets the stored one, so that is what "as before" means here.
+        if state.get("present") and not state.get("lease"):
+            state["lease"] = lease_seconds
+        return state
+
+    async def _restore(server: DHCPServer, state: Any) -> None:
+        await get_driver(server.driver).restore_scope_state(  # type: ignore[attr-defined]
+            server, scope_id=scope_id, state=state
+        )
+
+    await _all_or_nothing(
+        [server for server, _ in plan.targets],
+        _write,
+        read=_read,
+        restore=_restore,
+        log_event="windows_dhcp_push_scope_failed",
+        log_fields={"scope": str(scope.id)},
+    )
     if plan.add_to_relationship is not None:
         await _join_relationship(scope, net, *plan.add_to_relationship)
 
@@ -852,9 +957,15 @@ async def push_scope_restore(db: AsyncSession, scope: DHCPScope) -> None:
         .scalars()
         .all()
     )
+    from app.services.dhcp.static_ipam import settle_moved_reservation  # noqa: PLC0415
+
     for st in statics:
         try:
-            await push_static_change(db, st, action="create")
+            removed = await push_static_change(db, st, action="create")
+            for warning in await settle_moved_reservation(db, scope, st, removed, user=None):
+                logger.warning(
+                    "windows_dhcp_reservation_moved", scope=str(scope.id), detail=warning
+                )
         except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
             logger.warning(
                 "windows_dhcp_push_scope_restore_static_failed",
@@ -942,40 +1053,53 @@ async def push_pool_change(
                 "remove the exclusion" if action == "delete" else "move the exclusion",
             )
 
+    ranges = [(str(pool.start_ip), str(pool.end_ip))]
+    moved = bool(
+        action == "update" and prev_start and prev_end and (prev_start, prev_end) != ranges[0]
+    )
+    if moved:
+        ranges.append((str(prev_start), str(prev_end)))
+
+    async def _read(server: DHCPServer) -> Any:
+        return await get_driver(server.driver).read_exclusions(  # type: ignore[attr-defined]
+            server, scope_id=scope_id, ranges=ranges
+        )
+
+    async def _restore(server: DHCPServer, state: Any) -> None:
+        await get_driver(server.driver).restore_exclusions(  # type: ignore[attr-defined]
+            server, scope_id=scope_id, state=state
+        )
+
+    log_fields = {"pool": str(pool.id), "scope": str(scope.id), "action": action}
+
     if action == "delete":
         # Removal is tolerant on the driver side (``SilentlyContinue``): a
         # member that never had the exclusion, or never had the scope, is
         # already in the desired state.
-        for server in win_servers:
-            driver = get_driver(server.driver)
-            try:
-                await driver.remove_exclusion(  # type: ignore[attr-defined]
-                    server,
-                    scope_id=scope_id,
-                    start_ip=str(pool.start_ip),
-                    end_ip=str(pool.end_ip),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "windows_dhcp_push_pool_failed",
-                    pool=str(pool.id),
-                    scope=str(scope.id),
-                    action=action,
-                    error=str(exc),
-                )
-                raise WindowsPushError(str(exc)) from exc
+        async def _remove(server: DHCPServer) -> None:
+            await get_driver(server.driver).remove_exclusion(  # type: ignore[attr-defined]
+                server, scope_id=scope_id, start_ip=ranges[0][0], end_ip=ranges[0][1]
+            )
+
+        await _all_or_nothing(
+            win_servers,
+            _remove,
+            read=_read,
+            restore=_restore,
+            log_event="windows_dhcp_push_pool_failed",
+            log_fields=log_fields,
+        )
         return
 
     async def _write(server: DHCPServer) -> bool | None:
         driver = get_driver(server.driver)
-        if action == "update" and prev_start and prev_end:
-            if prev_start != str(pool.start_ip) or prev_end != str(pool.end_ip):
-                await driver.remove_exclusion(  # type: ignore[attr-defined]
-                    server,
-                    scope_id=scope_id,
-                    start_ip=prev_start,
-                    end_ip=prev_end,
-                )
+        if moved:
+            await driver.remove_exclusion(  # type: ignore[attr-defined]
+                server,
+                scope_id=scope_id,
+                start_ip=prev_start,
+                end_ip=prev_end,
+            )
         applied: bool | None = await driver.apply_exclusion(  # type: ignore[attr-defined]
             server,
             scope_id=scope_id,
@@ -989,8 +1113,10 @@ async def push_pool_change(
         net,
         "exclusion range",
         _write,
+        read=_read,
+        restore=_restore,
         log_event="windows_dhcp_push_pool_failed",
-        log_fields={"pool": str(pool.id), "scope": str(scope.id), "action": action},
+        log_fields=log_fields,
     )
 
 
@@ -1001,7 +1127,8 @@ async def push_static_change(
     action: str,
     prev_mac: str | None = None,
     prev_ip: str | None = None,
-) -> None:
+    hostname_changed: bool = True,
+) -> list[str]:
     """Push a static assignment change to the Windows members that hold the scope.
 
     #426: ``prev_ip`` lets an IP-only edit (MAC unchanged) work. Windows
@@ -1009,10 +1136,19 @@ async def push_static_change(
     -IPAddress`` cannot relocate a reservation's IP, so an IP change must
     be a remove-then-add — otherwise the DB advances while Windows keeps
     the old IP (silent drift).
+
+    Returns the addresses at which a reservation for this device was removed
+    that the change did not name (#6481): Windows keeps one reservation per
+    client in a scope, so one made there at another address is moved. A caller
+    reports them with ``settle_moved_reservation``.
+
+    #6168: an update with ``hostname_changed=False`` leaves the name Windows
+    holds alone. The stored host name is a cleaned form, so writing it back on
+    a tags or description edit renamed ``réception``.
     """
     scope = await db.get(DHCPScope, static.scope_id)
     if scope is None:
-        return
+        return []
     # Cloud/REST members (FortiGate) — a static change re-pushes the whole scope
     # object (reserved-address rebuilt from DB). On delete the row isn't removed
     # from the DB until after this call, so exclude it explicitly.
@@ -1023,39 +1159,57 @@ async def push_static_change(
     # Windows keys a reservation by ClientId (MAC). A DUID-only DHCPv6
     # reservation (#3900) has none to push, and Windows DHCP scopes here are v4.
     if static.mac_address is None:
-        return
+        return []
 
     win_servers = await _windows_servers_for_group(db, scope.group_id)
     if not win_servers:
-        return
+        return []
 
     net = await _scope_cidr(db, scope)
     scope_id = str(net.network_address)
+
+    macs = [str(static.mac_address)] + ([prev_mac] if prev_mac else [])
+    # What each member held for these MACs before the first write.
+    held: dict[Any, Any] = {}
+
+    async def _read(server: DHCPServer) -> Any:
+        state = await get_driver(server.driver).read_reservations(  # type: ignore[attr-defined]
+            server, scope_id=scope_id, mac_addresses=macs
+        )
+        held.setdefault(server.id, state)
+        return state
+
+    async def _restore(server: DHCPServer, state: Any) -> None:
+        await get_driver(server.driver).restore_reservations(  # type: ignore[attr-defined]
+            server, scope_id=scope_id, state=state
+        )
+
+    log_fields = {"static": str(static.id), "scope": str(scope.id), "action": action}
 
     if action == "delete":
         # Tolerant on the driver side (``SilentlyContinue``): removing a
         # reservation from a member that does not hold it — or does not hold
         # the scope — leaves that member exactly as it should be.
-        for server in win_servers:
-            driver = get_driver(server.driver)
-            try:
-                await driver.remove_reservation(  # type: ignore[attr-defined]
-                    server, scope_id=scope_id, mac_address=str(static.mac_address)
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "windows_dhcp_push_static_failed",
-                    static=str(static.id),
-                    scope=str(scope.id),
-                    server=str(server.id),
-                    action=action,
-                    error=str(exc),
-                )
-                raise WindowsPushError(str(exc)) from exc
-        return
+        async def _remove(server: DHCPServer) -> None:
+            await get_driver(server.driver).remove_reservation(  # type: ignore[attr-defined]
+                server, scope_id=scope_id, mac_address=str(static.mac_address)
+            )
+
+        await _all_or_nothing(
+            win_servers,
+            _remove,
+            read=_read,
+            restore=_restore,
+            log_event="windows_dhcp_push_static_failed",
+            log_fields=log_fields,
+        )
+        return []
 
     async def _write(server: DHCPServer) -> bool | None:
         driver = get_driver(server.driver)
+        hostname = static.hostname or ""
+        description = static.description or ""
+        keep_name = action == "update" and not hostname_changed
         if action == "update":
             # Compare canonicalised forms so a cosmetic MAC reformat
             # (case / ':' vs '-') doesn't trigger a needless
@@ -1066,6 +1220,18 @@ async def push_static_change(
             ip_changed = prev_ip is not None and _norm_ip(prev_ip) != _norm_ip(
                 str(static.ip_address)
             )
+            if (mac_changed or ip_changed) and (keep_name or "\ufffd" in description):
+                # The remove below loses Windows' own text: read it first.
+                before = await driver.read_reservations(  # type: ignore[attr-defined]
+                    server,
+                    scope_id=scope_id,
+                    mac_addresses=[prev_mac if mac_changed else str(static.mac_address)],
+                )
+                for row in before.get("rows", [])[:1]:
+                    if keep_name:
+                        hostname, keep_name = str(row.get("name") or ""), False
+                    if "\ufffd" in description:
+                        description = str(row.get("description") or "")
             if mac_changed:
                 # Old MAC's reservation must go; the new MAC gets a
                 # fresh add below.
@@ -1079,13 +1245,16 @@ async def push_static_change(
                 await driver.remove_reservation(  # type: ignore[attr-defined]
                     server, scope_id=scope_id, mac_address=str(static.mac_address)
                 )
+        # A reservation held for this MAC at another address is moved; ``held``
+        # is how the caller learns which address (#6481).
         applied: bool | None = await driver.apply_reservation(  # type: ignore[attr-defined]
             server,
             scope_id=scope_id,
             ip_address=str(static.ip_address),
             mac_address=str(static.mac_address),
-            hostname=static.hostname or "",
-            description=static.description or "",
+            hostname=hostname,
+            description=description,
+            **({"keep_name": True} if keep_name else {}),
         )
         return applied
 
@@ -1094,9 +1263,19 @@ async def push_static_change(
         net,
         "reservation",
         _write,
+        read=_read,
+        restore=_restore,
         log_event="windows_dhcp_push_static_failed",
-        log_fields={"static": str(static.id), "scope": str(scope.id), "action": action},
+        log_fields=log_fields,
     )
+    named = {_norm_ip(str(static.ip_address))} | ({_norm_ip(prev_ip)} if prev_ip else set())
+    removed = {
+        _norm_ip(str(row["ip"]))
+        for state in held.values()
+        if isinstance(state, dict)
+        for row in state.get("rows", [])
+    }
+    return sorted(ip for ip in removed - named if ip)
 
 
 async def push_statics_bulk_delete(
@@ -1138,11 +1317,9 @@ async def push_statics_bulk_delete(
             server_cache[server.id] = server
             grouped[(server.id, scope.id)].append(st)
 
+    batches: list[tuple[DHCPServer, str, list[RemoveReservationItem]]] = []
     for (server_id, scope_id), rows in grouped.items():
-        server = server_cache[server_id]
-        scope = scope_cache[scope_id]
-        net = await _scope_cidr(db, scope)
-        driver = get_driver(server.driver)
+        net = await _scope_cidr(db, scope_cache[scope_id])
         items = [
             RemoveReservationItem(
                 scope_id=str(net.network_address),
@@ -1151,24 +1328,48 @@ async def push_statics_bulk_delete(
             for st in rows
             if st.mac_address is not None  # DUID-only rows (#3900) are not on Windows
         ]
-        if not items:
-            continue
-        try:
-            results = await driver.remove_reservations(server, items=items)  # type: ignore[attr-defined]
-        except Exception as exc:  # noqa: BLE001 — whole-batch failure
-            logger.warning(
-                "windows_dhcp_bulk_delete_batch_failed",
-                server=str(server.id),
-                scope=str(scope.id),
-                count=len(items),
-                error=str(exc),
+        if items:
+            batches.append((server_cache[server_id], str(net.network_address), items))
+    if not batches:
+        return
+
+    async def _read(server: DHCPServer) -> Any:
+        return [
+            await get_driver(server.driver).read_reservations(  # type: ignore[attr-defined]
+                server, scope_id=sid, mac_addresses=[i.mac_address for i in items]
             )
-            raise WindowsPushError(str(exc)) from exc
-        errors = [r.error for r in results if not r.ok and r.error]
-        if errors:
-            first = errors[0]
-            more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
-            raise WindowsPushError(f"{first}{more}")
+            for srv, sid, items in batches
+            if srv.id == server.id
+        ]
+
+    async def _restore(server: DHCPServer, states: Any) -> None:
+        mine = [sid for srv, sid, _ in batches if srv.id == server.id]
+        for sid, state in zip(mine, states, strict=True):
+            await get_driver(server.driver).restore_reservations(  # type: ignore[attr-defined]
+                server, scope_id=sid, state=state
+            )
+
+    async def _remove(server: DHCPServer) -> None:
+        for srv, _sid, items in batches:
+            if srv.id != server.id:
+                continue
+            results = await get_driver(server.driver).remove_reservations(  # type: ignore[attr-defined]
+                server, items=items
+            )
+            errors = [r.error for r in results if not r.ok and r.error]
+            if errors:
+                more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
+                raise RuntimeError(f"{errors[0]}{more}")
+
+    servers = list({srv.id: srv for srv, _, _ in batches}.values())
+    await _all_or_nothing(
+        servers,
+        _remove,
+        read=_read,
+        restore=_restore,
+        log_event="windows_dhcp_bulk_delete_batch_failed",
+        log_fields={"count": sum(len(items) for _, _, items in batches)},
+    )
 
 
 __all__ = [

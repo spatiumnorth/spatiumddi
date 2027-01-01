@@ -1,0 +1,3 @@
+### Fixed
+
+- **An MX or SRV record saved with its numbers inside the value exports to a file that can be read again** ([#6797](https://github.com/spatiumnorth/spatiumddi/issues/6797)). `10 mail.example.com.` typed beside the priority was exported as `10 10 mail.example.com.`, which neither Import nor a DNS server accepts, and several providers were sent it that way. The numbers are now moved into their own fields when the record is saved. Where the value and a field disagree the number in the value is kept, as BIND9 serves it. Records saved earlier are exported and sent right without being edited.

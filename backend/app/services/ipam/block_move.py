@@ -37,6 +37,7 @@ from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.subnet_hold import SubnetHold
 from app.models.tenant import Tenant
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP, owning_integration
+from app.services.lock_order import lock_ipam_spaces
 
 # Advisory-lock namespace for block-move. Distinct from the resize
 # namespaces so a move and a resize on the *same* block don't
@@ -683,6 +684,8 @@ async def commit_move(
             "Another move is in progress for this block. Try again shortly.",
             status_code=423,
         )
+    # #6273 — creates in the target space wait until the move has committed.
+    await lock_ipam_spaces(db, [target_space_id])
 
     plan = await assemble_move_plan(db, moved_block, target_space_id, target_parent_id)
 

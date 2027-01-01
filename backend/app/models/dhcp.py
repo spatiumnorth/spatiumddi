@@ -64,7 +64,7 @@ class DHCPServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "dhcp_server_group"
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # mode: load-balancing | hot-standby (only rendered when the group has >= 2 Kea peers)
     mode: Mapped[str] = mapped_column(String(20), nullable=False, default="hot-standby")
@@ -245,9 +245,23 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Individual DHCP server (Kea instance or Windows DHCP) in a group."""
 
     __tablename__ = "dhcp_server"
+    # Unique among the servers that are not being removed (#6977). Partial, so that
+    # neither is a key of the table: a delete gives the name and the agent up while
+    # it holds the audit-chain lock, and an UPDATE of a key would wait there for
+    # every report of that agent that is under way.
     __table_args__ = (
-        UniqueConstraint("name", name="uq_dhcp_server_name"),
-        Index("ix_dhcp_server_agent_id", "agent_id", unique=True),
+        Index(
+            "uq_dhcp_server_name",
+            "name",
+            unique=True,
+            postgresql_where=sa_text("removing_at IS NULL"),
+        ),
+        Index(
+            "ix_dhcp_server_agent_id",
+            "agent_id",
+            unique=True,
+            postgresql_where=sa_text("removing_at IS NULL"),
+        ),
     )
 
     name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
@@ -378,7 +392,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # #1067 — the agent's own word about the Kea daemon, reported on every
     # heartbeat (``daemon: {status, reason}``; sync.py sets ``degraded`` when a
     # control socket is unreachable or a config was rejected, ``ok`` after a
-    # good reload). Same shape and semantics as ``DNSServer`` — see there.
+    # good reload; kea_down.py for a Kea that keeps exiting, #6295). Same shape
+    # and semantics as ``DNSServer`` — see there.
     daemon_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     daemon_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     daemon_status_since: Mapped[datetime | None] = mapped_column(
@@ -433,6 +448,17 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     maintenance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # #6977 - a delete was asked for, and a worker takes the leases and the log
+    # lines out (``app.services.dhcp.server_removal``). From that commit on the
+    # row is no server any more: it has no group, no agent and a name nobody else
+    # has, so whatever looks a server up by one of those does not find it, and an
+    # agent that still runs registers as a new server. ``removing_name`` and
+    # ``removing_group_id`` are the name and the group it had; no foreign key,
+    # the group may be deleted meanwhile. NULL = not being removed.
+    removing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removing_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    removing_group_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # #1111 — bumped in the transaction of every change that feeds this
@@ -680,6 +706,16 @@ class DHCPScope(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ),
         Index("ix_dhcp_scope_group", "group_id"),
         Index("ix_dhcp_scope_subnet", "subnet_id"),
+        # #6867 — Kea refuses a config with one subnet id twice. Live rows only:
+        # a trashed scope keeps its number for a scope recreated in its place.
+        Index(
+            "uq_dhcp_scope_group_kea_subnet_id",
+            "group_id",
+            "address_family",
+            "kea_subnet_id",
+            unique=True,
+            postgresql_where=sa_text("deleted_at IS NULL"),
+        ),
     )
 
     group_id: Mapped[uuid.UUID] = mapped_column(
@@ -703,6 +739,13 @@ class DHCPScope(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     address_family: Mapped[str] = mapped_column(
         String(4), nullable=False, default="ipv4", server_default="ipv4"
     )
+
+    # The id Kea knows this scope's subnet by (#6867). Kea files every lease
+    # under it, so it is chosen once and stays when the subnet's CIDR changes
+    # (resize, merge, split). Set on flush by ``app.models.kea_subnet_id``,
+    # sent to the agent in its config bundle. NULL (a row written by an older
+    # release) means the agent derives it from the CIDR, as it used to.
+    kea_subnet_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # ── DHCPv6 operating mode (issue #52) ───────────────────────────
     # Only meaningful for ``address_family == "ipv6"`` scopes; v4 ignores
@@ -1428,9 +1471,10 @@ class DHCPPXEArchMatch(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     runs and most-specific matches fire first when the operator
     orders them right.
 
-    ``match_kind`` is informational + drives the UI's preset boot-
-    filename hints; the renderer treats both kinds the same. Kea
-    sees a class either way.
+    ``match_kind`` decides who the rule answers and drives the UI's preset
+    boot-filename hints. ``first_stage`` is for the firmware; ``ipxe_chain``
+    answers iPXE only (user class, option 77), and a profile that has one
+    gives iPXE none of its first-stage boot fields (#6539).
     """
 
     __tablename__ = "dhcp_pxe_arch_match"
@@ -1446,9 +1490,9 @@ class DHCPPXEArchMatch(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # match_kind: first_stage | ipxe_chain
     match_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="first_stage")
     # Substring match on DHCP option 60 (vendor class identifier).
-    # ``PXEClient`` for first-stage TFTP boot, ``iPXE`` for the
-    # chained iPXE GET, ``HTTPClient`` for UEFI HTTP boot. Null =
-    # match anything (paired with arch_codes to filter).
+    # ``PXEClient`` for PXE firmware and the iPXE it loads,
+    # ``HTTPClient`` for UEFI HTTP boot. Null = match anything (paired
+    # with arch_codes to filter).
     vendor_class_match: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # List of DHCP option 93 (Client Architecture Type) values to
     # match — see issue #51 for the canonical lookup table. Null =
@@ -1773,6 +1817,10 @@ class DHCPAgentBundle(UUIDPrimaryKeyMixin, Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
+
+# #6867 — registers the flush hook that gives every scope its Kea subnet id.
+# Imported here so every process that can write a scope has it.
+from app.models import kea_subnet_id as _kea_subnet_id  # noqa: E402,F401
 
 __all__ = [
     "DHCPAgentBundle",

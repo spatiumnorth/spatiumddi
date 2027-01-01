@@ -24,7 +24,9 @@ from app.models.network import NetworkDevice
 from app.models.settings import PlatformSettings
 from app.models.wol_schedule import WolCalendar
 
-pytestmark = pytest.mark.asyncio
+# The step-up in front of host settings is covered by
+# test_host_settings_confirmation.py.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("host_change_confirmed")]
 
 
 async def _admin(db: AsyncSession) -> dict[str, str]:
@@ -260,7 +262,8 @@ async def test_guard_rule_cases() -> None:
 
     assert sent_server_credential(None, None) is None
     assert sent_server_credential({}, None) == ""
-    assert sent_server_credential({"password": "p"}, None) == "p"
+    assert sent_server_credential({"username": "u", "password": "p"}, None) == "p"
+    assert sent_server_credential({"password": "p"}, None) is None  # half a WinRM login
     assert sent_server_credential(None, {"vdom": "root"}) is None
 
 

@@ -27,7 +27,7 @@ from app.core.agent_wake import dns_group_channel, publish_wake
 from app.db import task_session
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPStaticAssignment
-from app.models.dns import DNSRecord, DNSZone
+from app.models.dns import DNSRecord, DNSServer, DNSZone
 from app.models.e911 import ERLBinding
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.network_service import NetworkService
@@ -119,9 +119,59 @@ async def _release_ipam_mirrors(db: Any, cutoff: datetime, touched_subnets: set[
 
 async def _held_for_an_orphan(db: Any) -> Any:
     """Records the retention purge must leave alone (#2604): the aliases an
-    address that is still an orphan withdrew, which its Restore brings back.
+    address that is still an orphan withdrew, which its Restore brings back,
+    and those waiting for an address at DNS Zone "None" (#6880).
     See :mod:`app.services.ipam.orphan_aliases`."""
-    return is_withdrawn_alias(await withdrawn_alias_owners(db))
+    return is_withdrawn_alias(await withdrawn_alias_owners(db, retention=True))
+
+
+# The types a name holds one value of. A live one has replaced whatever was
+# there before, and Azure DNS deletes a CNAME whatever its target is.
+_SINGLE_VALUE_TYPES = frozenset({"CNAME", "DNAME"})
+
+
+async def _zones_answered_from(db: Any, zone: DNSZone, primary: DNSServer) -> list[DNSZone]:
+    """The LIVE zones whose records ``primary``'s copy of ``zone`` answers for (#7271).
+
+    A provider holds one copy of a zone name. ``zone`` itself (when it is not in
+    the Trash) is one; so is a zone of the name made again in its group, the
+    name's zone in another view, and a zone in another group whose server
+    reaches the same provider account (the sharing #3812 keeps a copy for).
+    ``zone`` comes first when it is live, then the rest of its group.
+    """
+    from app.drivers.dns import get_driver  # noqa: PLC0415
+
+    live = (
+        (
+            await db.execute(
+                select(DNSZone).where(
+                    func.lower(func.rtrim(DNSZone.name, ".")) == zone.name.rstrip(".").lower()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    identity = get_driver(primary.driver).provider_identity(primary)
+    shared: list[DNSZone] = []
+    for other in live:
+        if other.group_id == zone.group_id:
+            shared.append(other)
+            continue
+        servers = await db.execute(
+            select(DNSServer).where(
+                DNSServer.group_id == other.group_id,
+                DNSServer.driver == primary.driver,
+                DNSServer.credentials_encrypted.isnot(None),
+            )
+        )
+        for server in servers.scalars():
+            theirs = get_driver(server.driver).provider_identity(server)
+            # An unreadable identity counts as shared, as in #3805.
+            if identity is None or theirs is None or identity == theirs:
+                shared.append(other)
+                break
+    return sorted(shared, key=lambda z: (z.id != zone.id, z.group_id != zone.group_id, str(z.id)))
 
 
 async def _retract_records_from_providers(
@@ -137,6 +187,12 @@ async def _retract_records_from_providers(
     DELETE at day 30 while the provider keeps resolving the name — with no DB
     trace left — a subdomain-takeover vector once the IP is reclaimed.
 
+    The record is a month old by now, and the same one may be live again: added
+    or published once more, or in a zone made again under a new row. So what is
+    live at the name is asked first (#7271, :func:`_zones_answered_from`). A
+    value that is live is left alone; one that is gone is deleted, and the op
+    carries the set that stays, for the drivers that write the whole set.
+
     Scoped to records whose zone's *primary* is agentless AND enabled: that
     mirrors ``enqueue_record_op``'s dispatch (agent-based BIND9 / PowerDNS records
     dropped from their bundle 30 days ago, and a disabled agentless primary, both
@@ -151,10 +207,18 @@ async def _retract_records_from_providers(
     ``include_deleted`` because these rows are soft-deleted by definition.
     """
     from app.drivers.dns import is_agentless  # noqa: PLC0415
+    from app.services.dns.agentless_reconcile import _address  # noqa: PLC0415
     from app.services.dns.record_ops import (  # noqa: PLC0415
         enqueue_record_op,
         record_op_payload,
         resolve_primary_server,
+    )
+    from app.services.dns.rrset import (  # noqa: PLC0415
+        _member,
+        _rrset_payload,
+        _same_rr,
+        resolve_rrsets,
+        rrset_key,
     )
 
     stmt = select(DNSRecord).where(
@@ -167,29 +231,73 @@ async def _retract_records_from_providers(
         # keep them out of both the load here and the DELETE in _sweep.
         stmt = stmt.where(DNSRecord.zone_id.notin_(purged_zone_ids))
     res = await db.execute(stmt.execution_options(include_deleted=True))
-    zone_cache: dict[Any, DNSZone | None] = {}
-    retracted = 0
+    by_zone: dict[Any, list[dict[str, Any]]] = {}
     for record in res.scalars().all():
-        if record.zone_id not in zone_cache:
-            zr = await db.execute(
-                select(DNSZone)
-                .where(DNSZone.id == record.zone_id)
-                .execution_options(include_deleted=True)
+        by_zone.setdefault(record.zone_id, []).append(record_op_payload(record))
+
+    retracted = 0
+    for zone_id, payloads in by_zone.items():
+        zone = (
+            await db.execute(
+                select(DNSZone).where(DNSZone.id == zone_id).execution_options(include_deleted=True)
             )
-            zone_cache[record.zone_id] = zr.scalar_one_or_none()
-        zone = zone_cache[record.zone_id]
+        ).scalar_one_or_none()
         if zone is None:
             continue
         primary = await resolve_primary_server(db, zone)
         if primary is None or not is_agentless(primary.driver) or not primary.is_enabled:
             continue
-        op = await enqueue_record_op(db, zone, "delete", record_op_payload(record))
-        # Count retractions that were queued — the provider is called after
-        # the sweep commits (#1539) and a refusing provider is retried from
-        # the op row, which carries the whole payload. A disabled primary
-        # returns None (handled above).
-        if op is not None and op.state in ("applied", "pending"):
-            retracted += 1
+        keys = {key for p in payloads if (key := rrset_key(p)) is not None}
+        live_zones = await _zones_answered_from(db, zone, primary)
+        members: dict[tuple[str, str], list[dict[str, Any]]] = {key: [] for key in keys}
+        for live in live_zones:
+            for key, found in (await resolve_rrsets(db, live, keys)).items():
+                members[key].extend(found)
+        if not live_zones and zone.deletion_batch_id is not None:
+            # No zone of the name is live: what went to the Trash with this one
+            # is still at the provider, and its restore does not send it again.
+            with_zone = await db.execute(
+                select(DNSRecord)
+                .where(
+                    DNSRecord.zone_id == zone.id,
+                    DNSRecord.deletion_batch_id == zone.deletion_batch_id,
+                )
+                .execution_options(include_deleted=True)
+            )
+            for row in with_zone.scalars():
+                key = ((row.name or "@").lower(), row.record_type.upper())
+                if key in members:
+                    members[key].append(_member(key[1], row.value, row.ttl, row))
+        # The change goes to the zone that is live, so what has to wait for the
+        # provider is read again from that one.
+        target = next((z for z in live_zones if z.group_id == zone.group_id), zone)
+
+        for payload in payloads:
+            key = rrset_key(payload)
+            if key is None:
+                continue
+            # One value once, whichever row or zone holds it.
+            stays: list[dict[str, Any]] = []
+            for member in members[key]:
+                if not any(_same_rr(member, kept) for kept in stays):
+                    stays.append(member)
+            if stays and key[1] in _SINGLE_VALUE_TYPES:
+                continue
+            own = _address(primary.driver, key[1], _member(key[1], payload["value"], None, payload))
+            if any(_address(primary.driver, key[1], m) == own for m in stays):
+                continue
+            op = await enqueue_record_op(
+                db,
+                target,
+                "delete",
+                {**payload, "rrset": _rrset_payload(stays, target.ttl)},
+            )
+            # Count retractions that were queued — the provider is called after
+            # the sweep commits (#1539) and a refusing provider is retried from
+            # the op row, which carries the whole payload. A disabled primary
+            # returns None (handled above).
+            if op is not None and op.state in ("applied", "pending"):
+                retracted += 1
     if retracted:
         await db.flush()
     return retracted

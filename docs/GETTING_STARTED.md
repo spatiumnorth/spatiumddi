@@ -25,7 +25,7 @@ Three kinds of readers land on this page. Start where you actually are:
 
 SpatiumDDI is **beta software** under active development. Core IPAM / DNS / DHCP / appliance surfaces have stabilised since the `2026.04.16-1` alpha cut, but expect occasional schema changes between releases and roadmap features still in flight. It is a good fit today for labs, homelabs, and pilots in front of non-critical client populations; production deploys in front of business-critical DHCP should pin to a tested release and snapshot Postgres before upgrading.
 
-**The lowest-risk way to try it: IPAM-only evaluation.** You do not have to hand SpatiumDDI control of anything on day one. Run it as the source of truth for your address plan — spaces, blocks, subnets, allocations — while your existing DNS and DHCP servers keep serving live traffic untouched. If you run Windows DHCP, register it read-only (Path A) so live [leases](#dhcp-lease) mirror into IPAM and you get real visibility with zero write path to production. That is the third of the [Common setup shapes](#common-setup-shapes) below. When you're ready, enable write paths one subnet or one zone at a time.
+**The lowest-risk way to try it: IPAM-only evaluation.** You do not have to hand SpatiumDDI control of anything on day one. Run it as the source of truth for your address plan — spaces, blocks, subnets, allocations — while your existing DNS and DHCP servers keep serving live traffic untouched. If you run Windows DHCP, register it with a service account that is only in the Windows `DHCP Users` group: live [leases](#dhcp-lease) mirror into IPAM and you get real visibility, and Windows refuses any write SpatiumDDI attempts. (With a `DHCP Administrators` account, scope, pool and reservation edits made in SpatiumDDI are written to the server.) That is the third of the [Common setup shapes](#common-setup-shapes) below. When you're ready, enable write paths one subnet or one zone at a time.
 
 **And you can put the subsystems you are not using away entirely.** DNS and DHCP are each a feature module (`core.dns` / `core.dhcp`) under **Features & Integrations**. Both ship on; turning one off removes its sidebar section, its dashboard tab, its REST surface, its scheduled jobs and its copilot tools — so an IPAM-only or DNS-only install stops carrying affordances that point at nothing. Two things it deliberately does *not* do: agent registration and config polling keep working, so a running fleet is never cut off; and disabling is refused while the subsystem still owns servers, zones or scopes, since hiding live state behind a 404 is worse than leaving the module on. Delete those first, or just leave it enabled.
 
@@ -70,7 +70,7 @@ Have these in hand before step 1:
 - **Your list of subnets and [VLANs](#vlan)**, even a rough one, in [CIDR](#cidr) notation (`10.20.21.0/24`). You will enter these in steps 6–8, and a written plan beats improvising in the create form.
 - **Whether you have existing Windows DNS or DHCP.** This decides your backend choice in steps 3 and 5. If yes, you will need [WinRM](#winrm) enabled and a service account on the Windows side — read [WINDOWS.md](deployment/WINDOWS.md) first, since those prerequisites need Windows-admin time. If no, the built-in [agent](#agent-and-agentless) containers cover everything.
 - **Whether you need SSO on day one.** If people other than you will log in from the start, decide the provider (LDAP / OIDC / SAML) now — OIDC and SAML need the External URL set correctly in step 1 before their redirect flows work. Local accounts work fine without any of this.
-- **For live DHCP service from the built-in Kea:** clients reach a DHCP server by broadcast, so the server must share a layer-2 segment with them or be reachable via an IP helper / DHCP relay on your router. Not needed for the read-only Windows mirroring shape.
+- **For live DHCP service from the built-in Kea:** clients reach a DHCP server by broadcast, so the server must share a layer-2 segment with them or be reachable via an IP helper / DHCP relay on your router. Not needed when Windows DHCP keeps serving.
 
 ---
 
@@ -147,7 +147,7 @@ Zones live under server groups, so this has to come before zones.
 
    **Choosing a backend — two questions.** If you'd rather read the full matrix, it follows below unchanged.
 
-   1. **Does your org already run DNS on Windows Server / Active Directory?** If yes, keep it — register the DC as a `windows_dns` server rather than migrating anything. Provide WinRM credentials if your Windows admins allow it (**Path B** — full experience: zone create/delete, server-side reads without [AXFR](#axfr)); without credentials you still get record-level writes via [RFC 2136](#rfc-2136) dynamic updates (**Path A**). If no, use a built-in container — question 2.
+   1. **Does your org already run DNS on Windows Server / Active Directory?** If yes, keep it — register the DC as a `windows_dns` server rather than migrating anything. Provide WinRM credentials if your Windows admins allow it (**Path B** — full experience: record writes over WinRM, secure-only zones included, primary zone create/delete, server-side reads without [AXFR](#axfr)); without credentials you still get record-level writes via [RFC 2136](#rfc-2136) dynamic updates (**Path A**). If no, use a built-in container — question 2.
    2. **Using the built-in stack: which of the three?** Take **PowerDNS** if you need ALIAS records (CNAME-at-apex) or LUA computed records — nothing else serves them. Take **Technitium** if you want to serve or forward encrypted DNS without a sidecar; it is the only backend that forwards over DoH and DoQ, not just DoT. Otherwise take **BIND9**, the default — it is the only one with split-horizon views and RPZ blocklists. All three do online DNSSEC, so that no longer picks for you. Catalog zones barely do: BIND9 and PowerDNS both publish one for secondaries outside the group (members of a group never need to consume it, #3764), and Technitium not at all until [#1766](https://github.com/spatiumnorth/spatiumddi/issues/1766) ([#1782](https://github.com/spatiumnorth/spatiumddi/issues/1782)).
 
    | Backend | Setup | When to choose |
@@ -156,7 +156,7 @@ Zones live under server groups, so this has to come before zones.
    | **Built-in PowerDNS** (`powerdns`, issue #127) | Run `docker compose --profile dns-powerdns up -d`. Same `DNS_AGENT_KEY` bootstrap; auto-registers under group `default-powerdns`. | You want ALIAS records (CNAME-at-apex), LUA computed records, or PowerDNS's REST-native operational model. |
    | **Built-in Technitium** (`technitium`, issue #746) | Run `docker compose --profile dns-technitium up -d`. Same `DNS_AGENT_KEY` bootstrap; auto-registers under group `default-technitium`. | You want DoT / DoH / **DoQ** served natively with no dnsdist-style sidecar, encrypted *upstream* forwarding over any of the three, or the smallest footprint — Technitium keeps zone state in its own store, so there is no config file and no external database. No views, no RPZ (it blocks natively from a per-domain set instead), no ALIAS / LUA. |
    | **Windows DNS — Path A** (`windows_dns`, no credentials) | Point at an existing Windows DC. Enable "Secure and Nonsecure" dynamic updates on each zone in Windows DNS Manager and allow AXFR to SpatiumDDI's host. | You have an AD-integrated DNS already and just want record-level writes from SpatiumDDI. |
-   | **Windows DNS — Path B** (`windows_dns` + credentials) | Same as above, but also provide WinRM credentials. Unlocks zone create/delete and lets SpatiumDDI list + pull zones without relying on AXFR. | You want the full experience without giving up Windows DNS Manager. Best for AD environments. |
+   | **Windows DNS — Path B** (`windows_dns` + credentials) | Same as above, but also provide WinRM credentials. Records are then written over WinRM, primary zones can be created and deleted, and SpatiumDDI lists and pulls zones without relying on AXFR. | You want the full experience without giving up Windows DNS Manager. Best for AD environments. |
 
    See [WINDOWS.md](deployment/WINDOWS.md) for the Windows-side prerequisites (WinRM, service accounts, firewall).
 
@@ -212,13 +212,13 @@ Same pattern as DNS. Do this before you start pinning subnets to DHCP servers.
 
    **Choosing a backend — two questions.** The matrix follows below unchanged.
 
-   1. **Do you have an existing Windows DHCP server that must keep serving leases?** If yes, register it read-only (**Path A**): SpatiumDDI polls its leases into IPAM for visibility, and you keep managing scopes in the Windows DHCP console. Nothing about the running service changes.
+   1. **Do you have an existing Windows DHCP server that must keep serving leases?** If yes, register it: SpatiumDDI reads its leases, scopes and reservations over [WinRM](#winrm). To leave the running service untouched, give SpatiumDDI an account that is only in `DHCP Users` and keep managing scopes in the Windows DHCP console; with `DHCP Administrators`, the edits you save in SpatiumDDI change the server.
    2. **Otherwise — greenfield, or ready to serve DHCP from SpatiumDDI?** Run the built-in **Kea** container and let SpatiumDDI own scopes, pools and [reservations](#dhcp-reservation) end to end.
 
    | Backend | Setup | When to choose |
    |---|---|---|
    | **Built-in Kea** (`kea`) | `docker compose --profile dhcp up -d`. Auto-registers via `DHCP_AGENT_KEY`. | New deployments; you want SpatiumDDI to own DHCP. |
-   | **Windows DHCP — Path A** (`windows_dhcp`, read-only) | Point at an existing Windows DHCP server with WinRM credentials. SpatiumDDI polls leases and mirrors them into IPAM as `dhcp` rows. All writes (`/sync`, scope push) are rejected. | You want lease visibility in IPAM without giving SpatiumDDI write control over the Windows DHCP server. |
+   | **Windows DHCP** (`windows_dhcp`, agentless) | Point at an existing Windows DHCP server with WinRM credentials. SpatiumDDI polls leases into IPAM as `dhcp` rows, reads scopes and reservations, and writes the scope, pool and reservation edits you save to the server. There is no config push (`/sync`). | You keep Windows DHCP serving. Read-only in practice only if the account is in `DHCP Users` and not `DHCP Administrators`. |
 
    See [WINDOWS.md](deployment/WINDOWS.md) for Windows DHCP Server prerequisites.
 
@@ -226,7 +226,7 @@ Same pattern as DNS. Do this before you start pinning subnets to DHCP servers.
 
 > **Worked example — Ridgeline College.** Ridgeline keeps the `default` DHCP group and runs `docker compose --profile dhcp up -d`. The Kea container auto-registers into it. No Windows DHCP exists, so lease sync stays off.
 
-> **How you know it worked:** the server appears in the DHCP group's server list, enabled and healthy. For a Windows Path A server, leases start appearing in IPAM (as `dhcp` rows) within a polling interval of enabling **DHCP Lease Sync**.
+> **How you know it worked:** the server appears in the DHCP group's server list, enabled and healthy. For a Windows DHCP server, leases start appearing in IPAM (as `dhcp` rows) within a polling interval of enabling **DHCP Lease Sync**.
 
 ---
 
@@ -317,12 +317,12 @@ When you save an IP with a hostname + DNS zone:
 
 1. SpatiumDDI creates an A/AAAA record in the forward zone.
 2. SpatiumDDI creates a PTR record in the reverse zone (if one is linked).
-3. For BIND9, the update goes over RFC 2136; for Windows, record writes go over RFC 2136 in both Path A and Path B (WinRM in Path B is used only for zone create/delete and server-side reads, not for hot record writes).
+3. For BIND9, the update goes over RFC 2136. For Windows it goes over WinRM (PowerShell cmdlets) when the server has credentials, and over RFC 2136 when it does not.
 
 <details markdown="1">
-<summary>Background: why updates ride RFC 2136 instead of rewriting zone files</summary>
+<summary>Background: why updates are single-record changes</summary>
 
-RFC 2136 dynamic update changes individual records on a live server — no zone-file editing, no service restart, no full-zone push. That is what makes a record write cheap enough to happen automatically on every allocation, and it is the same mechanism in both Windows paths, which is why the "allow nonsecure dynamic updates" zone setting matters in the troubleshooting list below.
+RFC 2136 dynamic update changes individual records on a live server — no zone-file editing, no service restart, no full-zone push. That is what makes a record write cheap enough to happen automatically on every allocation. A Windows server with WinRM credentials takes the same single-record changes as PowerShell cmdlets instead, which is why only Path A depends on the zone's "allow nonsecure dynamic updates" setting in the troubleshooting list below.
 
 </details>
 
@@ -356,10 +356,10 @@ Both are off by default and additive-only.
 3. Click **Sync with Servers** — zones auto-import.
 4. Build your subnets pinning the Windows DNS group + the Kea DHCP group.
 
-### Hybrid — Windows DNS + Windows DHCP (read-only mirroring)
+### Hybrid — Windows DNS + Windows DHCP (DHCP mirrored, not written)
 
 1. Don't enable the built-in compose profiles.
-2. Register Windows DC(s) as `windows_dns` (Path A or B) + `windows_dhcp` (Path A, read-only).
+2. Register Windows DC(s) as `windows_dns` (Path A or B) + `windows_dhcp` (with an account that is only in `DHCP Users`, so Windows refuses writes).
 3. Enable **DHCP Lease Sync** in Settings so leases mirror into IPAM as `status=dhcp`.
 4. Manage scopes in Windows DHCP MMC; SpatiumDDI auto-imports them on each lease poll.
 
@@ -378,7 +378,7 @@ Work through these in order — each is a likely cause, how to check it, and the
 3. **The group has no enabled server.** A group with zero `is_enabled=True` servers won't push anything — the write succeeds in the DB and goes nowhere. *Check:* the group's server list. *Fix:* enable a server, or add one (step 3).
 4. **The server is unhealthy or unreachable.** *Check:* hit **Sync with Servers** and watch the per-server status column. *Fix:* whatever the status reports — network path, service down, credentials.
 5. **(Windows Path A) The zone only accepts secure dynamic updates.** Secure-only zones reject SpatiumDDI's unsigned RFC 2136 updates, so record writes silently fail. *Check:* the zone's dynamic-updates setting in Windows DNS Manager. *Fix:* set it to "Nonsecure and secure".
-6. **(Windows Path B) Credentials aren't stored — and the same update setting applies.** *Check:* the server detail page shows whether WinRM credentials are configured. Credentials unlock zone create/delete and server-side reads; record writes ride RFC 2136 in both paths, so check that the zone allows nonsecure updates regardless. *Fix:* store the credentials, and apply the fix from item 5.
+6. **(Windows Path B) Credentials aren't stored.** *Check:* the server detail page shows whether WinRM credentials are configured. With them, records are written with PowerShell and the zone's dynamic-updates setting does not matter; without them the server is on Path A and item 5 applies. *Fix:* store the credentials.
 
 If a record is expected but missing, the subnet's **Sync DNS** drift report will tell you exactly what's missing and let you apply it with one click.
 
@@ -430,7 +430,7 @@ Full zone transfer — a standard mechanism for pulling a zone's complete conten
 
 #### RFC 2136
 
-The dynamic DNS update protocol: changes individual records on a live server without editing zone files or restarting anything. SpatiumDDI's record writes ride RFC 2136 on BIND9 and on both Windows paths.
+The dynamic DNS update protocol: changes individual records on a live server without editing zone files or restarting anything. SpatiumDDI's record writes ride RFC 2136 on BIND9 and on Windows without credentials; a Windows server with WinRM credentials is written with PowerShell instead.
 
 #### TSIG
 

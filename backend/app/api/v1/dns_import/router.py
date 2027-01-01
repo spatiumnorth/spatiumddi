@@ -14,6 +14,7 @@ two calls.
 from __future__ import annotations
 
 import uuid
+from dataclasses import asdict
 from typing import Literal
 
 import structlog
@@ -23,12 +24,14 @@ from sqlalchemy import select
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.v1.dns.router import _agentless_batch_warning
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.ssrf import assert_safe_target
 from app.models.dns import DNSServer, DNSServerGroup
 from app.services.api_token_scopes import read_only_post, token_write
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.powerdns_alias import group_can_resolve_alias
+from app.services.dns.record_ops import zone_provision_warnings
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns_import import (
     CLOUD_DRIVERS,
@@ -46,17 +49,19 @@ from app.services.dns_import import (
     test_powerdns_connection,
     test_technitium_connection,
 )
-from app.services.dns_import.apex_ns import annotate_apex_ns
+from app.services.dns_import.apex_ns import annotate_apex_ns, annotate_unaddressed_ns
 from app.services.dns_import.canonical import (
     ConflictAction,
     ImportedRecord,
     ImportedSOA,
     ImportedZone,
     ImportPreview,
+    ImportSource,
     ZoneConflict,
 )
 from app.services.dns_import.cname_check import annotate_cname_conflicts
-from app.services.dns_import.commit import commit_import, detect_conflicts
+from app.services.dns_import.commit import annotate_overwrites, commit_import, detect_conflicts
+from app.services.dns_import.overwrite import OverwriteSummary
 from app.services.dns_import.soa_mailbox import annotate_admin_email
 
 logger = structlog.get_logger(__name__)
@@ -125,28 +130,37 @@ class ImportedZoneOut(BaseModel):
     foreign_apex_ns: list[str] = Field(default_factory=list)
 
 
+class OverwriteOut(BaseModel):
+    """#6662: what Overwrite does (preview) or did (commit) to a zone that is
+    already here. Record counts are by type, ``kept`` by the owner that keeps
+    the records."""
+
+    refusal: str | None = None
+    added: dict[str, int] = Field(default_factory=dict)
+    changed: dict[str, int] = Field(default_factory=dict)
+    removed: dict[str, int] = Field(default_factory=dict)
+    unchanged: int = 0
+    kept: dict[str, int] = Field(default_factory=dict)
+    stays: list[str] = Field(default_factory=list)
+    settings: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
 class ZoneConflictOut(BaseModel):
     zone_name: str
     existing_zone_id: str
     existing_record_count: int
     action: Literal["skip", "overwrite", "rename"] = "skip"
     rename_to: str | None = None
+    # Set by the preview, never read back by the commit.
+    overwrite: OverwriteOut | None = None
 
 
 class PreviewOut(BaseModel):
     """Preview response shape — also the commit request payload's
     ``plan`` field, so the UI hands back the same shape it received."""
 
-    source: Literal[
-        "bind9",
-        "windows_dns",
-        "powerdns",
-        "technitium",
-        "cloudflare",
-        "route53",
-        "azure_dns",
-        "google_dns",
-    ]
+    source: ImportSource
     zones: list[ImportedZoneOut]
     conflicts: list[ZoneConflictOut]
     warnings: list[str]
@@ -208,8 +222,7 @@ class CloudDNSPreviewIn(BaseModel):
     """Body shape for ``POST /dns/import/cloud/preview``.
 
     Like Windows DNS, cloud DNS is a live pull — the operator picks a
-    pre-registered cloud DNS server row (driver in {cloudflare, route53,
-    azure_dns, google_dns}) and the control plane pulls hosted zones +
+    pre-registered cloud DNS server row (one of the cloud drivers) and the control plane pulls hosted zones +
     records via the provider API. This is also the engine behind the
     "Sync from provider" button on a cloud DNS server.
     """
@@ -325,7 +338,11 @@ class CommitZoneOut(BaseModel):
     zone_id: str | None = None
     records_created: int = 0
     records_deleted: int = 0
+    records_updated: int = 0
     error: str | None = None
+    overwrite: OverwriteOut | None = None
+    # #1538 — a change an agentless provider did not take.
+    provider_warning: str | None = None
 
 
 class CommitOut(BaseModel):
@@ -360,6 +377,10 @@ def _zone_to_pydantic(z: ImportedZone, tlds: frozenset[str] | None = None) -> Im
     )
 
 
+def _overwrite_out(summary: OverwriteSummary | None) -> OverwriteOut | None:
+    return None if summary is None else OverwriteOut(**asdict(summary))
+
+
 def _preview_to_pydantic(p: ImportPreview, tlds: frozenset[str] | None = None) -> PreviewOut:
     return PreviewOut(
         source=p.source,
@@ -371,6 +392,7 @@ def _preview_to_pydantic(p: ImportPreview, tlds: frozenset[str] | None = None) -
                 existing_record_count=c.existing_record_count,
                 action=c.action,
                 rename_to=c.rename_to,
+                overwrite=_overwrite_out(c.overwrite),
             )
             for c in p.conflicts
         ],
@@ -454,7 +476,10 @@ def _commit_result_to_pydantic(r: CommitResult) -> CommitOut:
                 zone_id=z.zone_id,
                 records_created=z.records_created,
                 records_deleted=z.records_deleted,
+                records_updated=z.records_updated,
                 error=z.error,
+                overwrite=_overwrite_out(z.overwrite),
+                provider_warning=_agentless_batch_warning(z.op_rows),
             )
             for z in r.zones
         ],
@@ -534,8 +559,10 @@ async def bind9_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, target_group_id)
+    await annotate_unaddressed_ns(db, preview, target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
+    await annotate_overwrites(db, preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -594,7 +621,9 @@ async def bind9_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
+    return out
 
 
 # ── Windows DNS endpoints (Phase 2) ──────────────────────────────────
@@ -699,8 +728,10 @@ async def windows_dns_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
+    await annotate_overwrites(db, preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -758,7 +789,9 @@ async def windows_dns_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
+    return out
 
 
 # ── PowerDNS endpoints (Phase 3) ─────────────────────────────────────
@@ -848,8 +881,10 @@ async def powerdns_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
+    await annotate_overwrites(db, preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -906,7 +941,9 @@ async def powerdns_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
+    return out
 
 
 # ── Technitium endpoints (issue #744) ────────────────────────────────
@@ -987,8 +1024,10 @@ async def technitium_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
+    await annotate_overwrites(db, preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -1044,7 +1083,9 @@ async def technitium_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
+    return out
 
 
 # ── Cloud DNS endpoints (issue #37, Part B) ──────────────────────────
@@ -1123,8 +1164,10 @@ async def cloud_dns_preview(
         user=current_user.display_name,
     )
     await annotate_apex_ns(db, preview, body.target_group_id)
+    await annotate_unaddressed_ns(db, preview, body.target_group_id)
     annotate_admin_email(preview)
     annotate_cname_conflicts(preview)
+    await annotate_overwrites(db, preview)
     return _preview_to_pydantic(preview, (await effective_registry(db)).tlds)
 
 
@@ -1185,4 +1228,6 @@ async def cloud_dns_commit(
         records_created=result.total_records_created,
         user=current_user.display_name,
     )
-    return _commit_result_to_pydantic(result)
+    out = _commit_result_to_pydantic(result)
+    out.warnings.extend(await zone_provision_warnings(db, current_user))
+    return out

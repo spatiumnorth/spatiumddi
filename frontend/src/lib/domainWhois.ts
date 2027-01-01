@@ -25,3 +25,12 @@ export function whoisNaText(domain: Domain): string | null {
       return null;
   }
 }
+
+/**
+ * False until a registry has answered for this domain (#6255). Until then no
+ * registration value on the row says anything, so show "Not checked". A later
+ * failed lookup keeps the earlier answer.
+ */
+export function registryAnswered(domain: Domain): boolean {
+  return domain.whois_data != null || domain.dnssec_status !== "unknown";
+}

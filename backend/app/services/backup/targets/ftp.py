@@ -223,6 +223,28 @@ class FtpDestination(BackupDestination):
             except Exception:  # noqa: BLE001
                 pass
 
+    @staticmethod
+    def _is_gone(client, config: dict[str, Any], name: str) -> bool:
+        """True only when the server shows that ``name`` is not there. A
+        server that will not let us look has not shown it."""
+        from ftplib import error_perm  # noqa: PLC0415
+
+        directory = config["remote_path"].rstrip("/")
+        try:
+            client.voidcmd("TYPE I")  # SIZE is refused in ASCII mode
+            try:
+                client.size(f"{directory}/{name}")
+                return False
+            except error_perm:
+                pass  # not there, not allowed, or no SIZE: read the listing
+            try:
+                entries = [entry for entry, _ in client.mlsd(directory or "/")]
+            except error_perm:
+                entries = client.nlst(directory or "/")
+        except Exception:  # noqa: BLE001
+            return False
+        return name not in {entry.rsplit("/", 1)[-1] for entry in entries}
+
     async def write(
         self,
         *,
@@ -369,9 +391,9 @@ class FtpDestination(BackupDestination):
             try:
                 client.delete(remote)
             except Exception as exc:  # noqa: BLE001
-                msg = str(exc)
-                # 550 = file not found ⇒ idempotent
-                if msg.startswith("550"):
+                # 550 is "file unavailable": not there (idempotent) or not
+                # allowed (#6597). Look, rather than trust the words.
+                if str(exc).startswith("550") and self._is_gone(client, config, safe):
                     return
                 raise BackupDestinationError(f"FTP delete failed: {describe_exc(exc)}") from exc
             finally:

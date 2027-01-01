@@ -36,6 +36,7 @@ from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace, Subnet
 from app.models.panos import FirewallObject, PANOSFirewall
+from app.services.firewall_mirror import readable_ranges
 from app.services.integration_ownership import release_integration_rows
 from app.services.panos.client import PANOSClient, PANOSClientError
 
@@ -246,6 +247,8 @@ class DriftReport(BaseModel):
     objects_unlinked: int  # firewall objects with a CIDR but no IPAM row
     subnets_uncovered: int  # in-space subnets with no matching firewall object
     subnets_uncovered_cidrs: list[str]
+    # True when some ranges are left out: the caller may not read the subnet.
+    subnet_ranges_withheld: bool = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -546,7 +549,7 @@ async def list_objects(
 
 
 @router.get("/firewalls/{firewall_id}/drift", response_model=DriftReport)
-async def drift_report(firewall_id: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport:
+async def drift_report(firewall_id: uuid.UUID, db: DB, current_user: CurrentUser) -> DriftReport:
     """Two-way drift between the firewall's address objects and IPAM:
     objects that resolve to a CIDR/IP but link no IPAM row, and in-space
     subnets that no firewall object covers."""
@@ -591,13 +594,15 @@ async def drift_report(firewall_id: uuid.UUID, db: DB, _: CurrentUser) -> DriftR
             select(Subnet.id, Subnet.network).where(Subnet.space_id == f.ipam_space_id)
         )
     ).all()
-    uncovered = [str(net) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    uncovered = [(sid, str(net)) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    ranges = readable_ranges(current_user, uncovered)
 
     return DriftReport(
         objects_total=int(total),
         objects_unlinked=int(unlinked),
         subnets_uncovered=len(uncovered),
-        subnets_uncovered_cidrs=uncovered[:200],
+        subnets_uncovered_cidrs=ranges[:200],
+        subnet_ranges_withheld=len(ranges) < len(uncovered),
     )
 
 

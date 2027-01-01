@@ -1,12 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { subnetHoldsApi, type SubnetHold } from "@/lib/api";
 import { cidrContains } from "@/lib/cidr";
 
 /** Every active hold of a space. The Holds panel and the block's free-space
- *  band and treemap share the one read. */
+ *  band and treemap share the one read. The hold routes refuse every tenant
+ *  user, so theirs is never sent (#6316). */
 export function useSpaceHolds(spaceId: string) {
+  const tenantUser = useTenantUser();
   return useQuery({
+    enabled: !tenantUser,
     queryKey: ["subnet-holds", spaceId],
     // The API answers one page; the overlap filters need every active hold
     // of the space, so page through (#5695).

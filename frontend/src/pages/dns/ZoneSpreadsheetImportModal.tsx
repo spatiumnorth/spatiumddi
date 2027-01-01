@@ -11,7 +11,9 @@ import {
   type DNSSheetRowIssue,
   type DNSZone,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { FormError } from "@/components/ui/form-error";
+import { ProviderWarning, ZoneWarning } from "./ZoneWarnings";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -112,41 +114,59 @@ export function ZoneSpreadsheetImportModal({
   const [file, setFile] = useState<File | null>(null);
   const [mode, setMode] = useState<DNSSheetImportMode>("merge");
   const [confirm, setConfirm] = useState("");
-  const [preview, setPreview] = useState<DNSSheetImportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [providerWarning, setProviderWarning] = useState<string | null>(null);
+  // #6242 — imported, but an apex NS has no address yet.
+  const [zoneWarning, setZoneWarning] = useState<string | null>(null);
+
+  // #6913 — the preview lasts only while the file and the mode stay as they
+  // were.
+  const settings = { file, mode };
+  const [previewed, beginPreview, dropPreview] = usePreviewResult<
+    typeof settings,
+    DNSSheetImportPreview
+  >(settings);
+  const preview = previewed?.value ?? null;
 
   const previewMut = useMutation({
-    mutationFn: () =>
-      dnsApi.importZoneSheetPreview(groupId, zone.id, file!, mode),
-    onSuccess: (data) => {
-      setPreview(data);
-      setError(null);
+    mutationFn: (req: PreviewRequest<typeof settings, DNSSheetImportPreview>) =>
+      dnsApi.importZoneSheetPreview(
+        groupId,
+        zone.id,
+        req.settings.file!,
+        req.settings.mode,
+      ),
+    onSuccess: (data, req) => {
+      if (req.accept(data)) setError(null);
     },
-    onError: (err) => {
-      setPreview(null);
-      setError(formatApiError(err, "Could not read the file"));
+    onError: (err, req) => {
+      if (req.current())
+        setError(formatApiError(err, "Could not read the file"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () =>
-      dnsApi.importZoneSheetCommit(
+    mutationFn: () => {
+      if (!previewed) throw new Error("Preview the file first");
+      const sent = previewed.settings;
+      return dnsApi.importZoneSheetCommit(
         groupId,
         zone.id,
-        file!,
-        mode,
-        mode === "replace" ? confirm : undefined,
-      ),
+        sent.file!,
+        sent.mode,
+        sent.mode === "replace" ? confirm : undefined,
+      );
+    },
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
       // #1538 / #1539 — on an agentless group the provider is called after
       // the commit; a change it refused is retried in the background, and
       // until then it is not served. Say so rather than close as if clean.
-      if (res.provider_warning) {
+      if (res.provider_warning || res.zone_warning) {
         setProviderWarning(res.provider_warning);
-        setPreview(null);
+        setZoneWarning(res.zone_warning ?? null);
+        dropPreview();
         return;
       }
       onClose();
@@ -191,7 +211,6 @@ export function ZoneSpreadsheetImportModal({
             accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             onChange={(e) => {
               setFile(e.target.files?.[0] ?? null);
-              setPreview(null);
               setError(null);
             }}
             className="text-xs"
@@ -210,7 +229,6 @@ export function ZoneSpreadsheetImportModal({
             value={mode}
             onChange={(e) => {
               setMode(e.target.value as DNSSheetImportMode);
-              setPreview(null);
             }}
           >
             <option value="merge">Merge — add and update; never delete</option>
@@ -234,14 +252,12 @@ export function ZoneSpreadsheetImportModal({
           </div>
         )}
 
+        {zoneWarning && <ZoneWarning text={zoneWarning} />}
         {providerWarning && (
-          <div
-            role="status"
-            className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 break-words dark:text-amber-400"
-          >
-            The records were saved, but the DNS provider has not taken every
-            change yet; it will be retried: {providerWarning}
-          </div>
+          <ProviderWarning
+            saved="The records were saved, but the DNS provider has not taken every change yet; it will be retried:"
+            text={providerWarning}
+          />
         )}
         {error && (
           <FormError className="rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive break-words">
@@ -297,10 +313,10 @@ export function ZoneSpreadsheetImportModal({
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent"
           >
-            {providerWarning ? "Close" : "Cancel"}
+            {providerWarning || zoneWarning ? "Close" : "Cancel"}
           </button>
           <button
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             disabled={!file || previewMut.isPending}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
@@ -311,6 +327,7 @@ export function ZoneSpreadsheetImportModal({
             disabled={
               !preview ||
               providerWarning != null ||
+              zoneWarning != null ||
               hasErrors ||
               nothingToDo ||
               !confirmed ||

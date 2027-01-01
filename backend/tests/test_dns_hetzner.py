@@ -133,6 +133,17 @@ def _change(op: str, rec: RecordData, rrset: RRsetData | None = None) -> RecordC
     return RecordChange(op=op, zone_name="example.com.", record=rec, target_serial=0, rrset=rrset)
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _absent(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(HetznerDNSDriver, "_zone_is_there", _absent)
+
+
 # ── Auth + base URL ─────────────────────────────────────────────────────
 def test_client_uses_cloud_api_and_bearer_token() -> None:
     client = HetznerDNSDriver()._client("secret-token")

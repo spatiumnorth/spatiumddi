@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    event,
     func,
 )
 from sqlalchemy import text as sa_text
@@ -207,7 +209,7 @@ class DNSServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "dns_server_group"
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # group_type values: internal | external | dmz | custom
     group_type: Mapped[str] = mapped_column(String(50), nullable=False, default="internal")
@@ -789,8 +791,8 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     zone_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     # The zone the op was queued for. ``zone_name`` alone is ambiguous where
     # two views of one group serve the same name, so the pending-ops list
-    # narrowed to a token's zones keys on this. The queued-op sweeps stay
-    # name-scoped on purpose (see ``record_ops.queued_zone_ops_where``). NULL
+    # narrowed to a token's zones keys on this, and so do the queued-op sweeps
+    # (#7274, see ``record_ops.queued_zone_ops_where``). NULL
     # on ops queued before the column existed, and after the zone row itself
     # is purged.
     zone_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -952,7 +954,6 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("dns_server_group.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
-        index=True,
     )
 
     # Forwarders
@@ -1472,6 +1473,10 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     agentless_create_due_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # #6157 — what the server answered to the last attempt at that create,
+    # prefixed with the server's name; NULL when none has failed. Shown on the
+    # zone, in Sync DNS and in the answer to the request that needed the zone.
+    agentless_create_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # #1771 — ids (as strings) of the agentless servers where SpatiumDDI itself
     # created this auto-generated zone (the provider create reported a change).
@@ -2081,7 +2086,6 @@ class DNSBlockListEntry(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "dns_blocklist_entry"
     __table_args__ = (
         UniqueConstraint("list_id", "domain", name="uq_dns_blocklist_entry_list_domain"),
-        Index("ix_dns_blocklist_entry_list_domain", "list_id", "domain"),
         Index("ix_dns_blocklist_entry_domain", "domain"),
     )
 
@@ -2116,7 +2120,6 @@ class DNSBlockListException(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "dns_blocklist_exception"
     __table_args__ = (
         UniqueConstraint("list_id", "domain", name="uq_dns_blocklist_exception_list_domain"),
-        Index("ix_dns_blocklist_exception_list_domain", "list_id", "domain"),
     )
 
     list_id: Mapped[uuid.UUID] = mapped_column(
@@ -2212,6 +2215,60 @@ DNSKEY_STATES: frozenset[str] = frozenset(
 )
 
 
+class DNSBlockListRevision(Base):
+    """A value that changes with every write to a block list entry or exception.
+
+    The DNS memory estimate keeps its entry counts under it (#7245), so a
+    minute in which no list changed reads no entry. Only the database writes
+    it, through the triggers below: an ORM flush, raw SQL, ``COPY``, a
+    cascade and a ``TRUNCATE`` all move it, so no writer can forget to. The
+    rows carry no meaning beyond the set of them being new after each commit.
+    """
+
+    __tablename__ = "dns_blocklist_revision"
+
+    revision: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=sa_text("gen_random_uuid()")
+    )
+
+
+# One row per writing transaction (the flag is local to it, and a rollback to a
+# savepoint takes it back with the row). Older rows are dropped unless another
+# transaction holds them, so concurrent writers never wait on each other.
+# ``public.`` because a restore's script runs with an empty ``search_path``.
+# The migration that installs these carries its own copy.
+BLOCKLIST_REVISION_FUNCTION = """
+CREATE OR REPLACE FUNCTION dns_blocklist_bump_revision() RETURNS trigger AS $$
+DECLARE
+    fresh uuid := gen_random_uuid();
+BEGIN
+    IF current_setting('spatium.blocklist_changed', true) = 'on' THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.dns_blocklist_revision (revision) VALUES (fresh);
+    DELETE FROM public.dns_blocklist_revision WHERE revision IN (
+        SELECT revision FROM public.dns_blocklist_revision
+        WHERE revision <> fresh FOR UPDATE SKIP LOCKED
+    );
+    PERFORM set_config('spatium.blocklist_changed', 'on', true);
+    RETURN NULL;
+END
+$$ LANGUAGE plpgsql
+"""
+
+for _table in (DNSBlockListEntry.__table__, DNSBlockListException.__table__):
+    event.listen(_table, "after_create", DDL(BLOCKLIST_REVISION_FUNCTION))
+    event.listen(
+        _table,
+        "after_create",
+        DDL(
+            f"CREATE TRIGGER {_table.name}_revision "
+            f"AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON {_table.name} "
+            "FOR EACH STATEMENT EXECUTE FUNCTION dns_blocklist_bump_revision()"
+        ),
+    )
+
+
 class DNSSECPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """A reusable BIND9 ``dnssec-policy`` definition (issue #49).
 
@@ -2224,7 +2281,7 @@ class DNSSECPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "dnssec_policy"
     __table_args__ = (UniqueConstraint("name", name="uq_dnssec_policy_name"),)
 
-    name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # Built-in seeds (e.g. "default") can't be deleted or renamed.
     is_builtin: Mapped[bool] = mapped_column(

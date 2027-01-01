@@ -11,8 +11,10 @@ import {
   type DNSZone,
   type ZoneTemplate,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { FormError } from "@/components/ui/form-error";
 import { Field } from "@/components/ui/field";
+import { ZoneWarning } from "./ZoneWarnings";
 
 const STATUS_LABEL: Record<ApplyTemplateStatus, string> = {
   add: "Add",
@@ -56,8 +58,8 @@ export function ApplyTemplateModal({
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [params, setParams] = useState<Record<string, string>>({});
-  const [preview, setPreview] = useState<ApplyTemplatePreview | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  const [zoneWarning, setZoneWarning] = useState("");
 
   const templates = useMemo(
     () => (catalog?.templates ?? []).filter((t) => t.record_count > 0),
@@ -66,38 +68,48 @@ export function ApplyTemplateModal({
   const selected: ZoneTemplate | null =
     templates.find((t) => t.id === selectedId) ?? null;
 
+  // #6913 — the preview lasts only while the template and its values stay as
+  // they were.
+  const settings = { template_id: selectedId ?? "", params };
+  const [previewed, beginPreview, dropPreview] = usePreviewResult<
+    typeof settings,
+    ApplyTemplatePreview
+  >(settings);
+  const preview = previewed?.value ?? null;
+
   function pick(t: ZoneTemplate) {
     setSelectedId(t.id);
     const seed: Record<string, string> = {};
     for (const p of t.parameters) if (p.default) seed[p.key] = p.default;
     setParams(seed);
-    setPreview(null);
+    dropPreview();
     setDone(null);
+    setZoneWarning("");
   }
 
   const previewMut = useMutation({
-    mutationFn: () =>
-      dnsApi.previewApplyTemplate(groupId, zone.id, {
-        template_id: selected!.id,
-        params,
-      }),
-    onSuccess: (p) => {
-      setPreview(p);
+    mutationFn: (req: PreviewRequest<typeof settings, ApplyTemplatePreview>) =>
+      dnsApi.previewApplyTemplate(groupId, zone.id, req.settings),
+    onSuccess: (p, req) => {
+      if (!req.accept(p)) return;
       setDone(null);
+      setZoneWarning("");
     },
   });
 
   const applyMut = useMutation({
-    mutationFn: (skip: boolean) =>
-      dnsApi.applyTemplate(groupId, zone.id, {
-        template_id: selected!.id,
-        params,
+    mutationFn: (skip: boolean) => {
+      if (!previewed) throw new Error("Preview the template first");
+      return dnsApi.applyTemplate(groupId, zone.id, {
+        ...previewed.settings,
         skip_conflicts: skip,
-      }),
+      });
+    },
     onSuccess: (r) => {
       qc.invalidateQueries({ queryKey: ["dns-records", zone.id] });
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });
-      setPreview(null);
+      dropPreview();
+      setZoneWarning(r.zone_warning ?? "");
       setDone(
         `Added ${r.created} record${r.created === 1 ? "" : "s"}` +
           (r.present ? `; ${r.present} already present` : "") +
@@ -177,7 +189,6 @@ export function ApplyTemplateModal({
                         ...prev,
                         [p.key]: e.target.value,
                       }));
-                      setPreview(null);
                     }}
                     placeholder={p.placeholder ?? ""}
                     className="w-full rounded border bg-background px-2 py-1 text-xs"
@@ -221,6 +232,7 @@ export function ApplyTemplateModal({
                 </div>
               )}
 
+              {zoneWarning && <ZoneWarning text={zoneWarning} />}
               {done && (
                 <p
                   role="status"
@@ -248,7 +260,7 @@ export function ApplyTemplateModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => previewMut.mutate()}
+                  onClick={() => previewMut.mutate(beginPreview())}
                   disabled={previewMut.isPending}
                   className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs hover:bg-muted/50 disabled:opacity-50"
                 >

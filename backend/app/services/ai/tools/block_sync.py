@@ -13,7 +13,7 @@ pushed vs errored?":
 Propose write (default-DISABLED per NN #13 — broad blast radius + an
 off-prem firewall/gateway write): the model surfaces a create as a
 propose→Apply card; the tool itself only persists a proposal. The real
-mutation lands only when a human clicks Apply, which routes through the
+mutation lands only when a human clicks Approve, which routes through the
 same ``create_network_block`` operation the REST endpoint uses (and its
 two-person approval gate when armed).
 """
@@ -186,7 +186,7 @@ async def count_network_blocks(
         "(pushed as an L2 quarantine on armed UniFi controllers). Pass "
         "kind ('ip'|'mac'), value, and optional reason / description / "
         "source. The proposal must be applied by a human operator clicking "
-        "Apply; the real write routes through the create_network_block "
+        "Approve; the real write routes through the create_network_block "
         "operation (including its two-person approval gate when a policy "
         "matches). Default-disabled: enabling it lets the copilot stage "
         "firewall/gateway blocks (broad blast radius + off-prem write). "

@@ -1,0 +1,3 @@
+### Fixed
+
+- **A lease file whose first line is damaged no longer keeps the DHCP server from starting.** A power cut can leave that, and Kea then refused to start, the container restarted for ever and the server still read healthy. The container now checks Kea's lease files before every start, keeps a damaged one aside and rewrites it from its whole rows, and writes what it did to the audit log. A Kea that keeps dying for any other reason now shows as not serving and raises the daemon alert, and its real exit code is logged instead of `0` ([#6295](https://github.com/spatiumnorth/spatiumddi/issues/6295)).

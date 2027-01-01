@@ -37,7 +37,9 @@ from app.models.settings import PlatformSettings
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
 from app.services.domain_refresh import (
+    DnssecStatus,
     build_refresh_audit_payload,
+    dnssec_status,
     refresh_one_domain,
     whois_na_reason,
 )
@@ -165,8 +167,22 @@ class DomainRead(BaseModel):
     last_renewed_at: datetime | None
     expected_nameservers: list[str]
     actual_nameservers: list[str]
+    # Both false until a registry has answered, which is not an answer:
+    # ``dnssec_status`` tells "unsigned" from "never looked up" (#6255).
     nameserver_drift: bool
-    dnssec_signed: bool
+    dnssec_signed: bool = Field(
+        description=(
+            "True when the registry answered that the delegation is signed. False also "
+            "covers a domain no registry has answered for: read dnssec_status."
+        )
+    )
+    dnssec_status: DnssecStatus = Field(
+        description=(
+            "signed, unsigned, or unknown. unknown means no registry has answered for "
+            "this domain yet (never looked up, the lookup has only failed, or there is "
+            "no registry to ask); do not report it as unsigned."
+        )
+    )
     whois_last_checked_at: datetime | None
     whois_state: str
     whois_data: dict[str, Any] | None
@@ -248,6 +264,7 @@ def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
         actual_nameservers=list(d.actual_nameservers or []),
         nameserver_drift=bool(d.nameserver_drift),
         dnssec_signed=bool(d.dnssec_signed),
+        dnssec_status=dnssec_status(d.dnssec_signed),
         whois_last_checked_at=d.whois_last_checked_at,
         whois_state=d.whois_state,
         whois_data=d.whois_data,

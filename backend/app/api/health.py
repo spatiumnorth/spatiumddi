@@ -9,6 +9,8 @@ from typing import Any, cast
 
 import structlog
 from fastapi import APIRouter
+from kombu.exceptions import OperationalError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import text
 from starlette import status
 from starlette.responses import JSONResponse
@@ -340,6 +342,8 @@ async def startup() -> JSONResponse:
 # joins it rather than starting another, and a finished result (or error)
 # answers every caller for ``WORKER_PING_CACHE_TTL_S``.
 WORKER_PING_TIMEOUT_S = 3.0
+# How long one ping collects replies.
+WORKER_PING_REPLY_WAIT_S = 2.0
 WORKER_PING_CACHE_TTL_S = 5.0
 
 _ping_task: asyncio.Future[dict[str, Any] | None] | None = None
@@ -350,7 +354,24 @@ _ping_cached: tuple[float, dict[str, Any] | None, BaseException | None] | None =
 def _inspect_ping() -> dict[str, Any] | None:
     from app.celery_app import celery_app  # noqa: PLC0415
 
-    return celery_app.control.inspect(timeout=2).ping()
+    def ping() -> dict[str, Any] | None:
+        return celery_app.control.inspect(timeout=WORKER_PING_REPLY_WAIT_S).ping()
+
+    started = monotonic()
+    try:
+        return ping()
+    except (RedisConnectionError, OperationalError):
+        # #6258 — a pooled connection that Redis closed (a restart, a
+        # failover) fails at once, at its first use, and the next use connects
+        # anew. So ping once more, unless the failure came so late (a Redis
+        # that is not there) that a second ping could not answer the callers.
+        if monotonic() - started > WORKER_PING_TIMEOUT_S - WORKER_PING_REPLY_WAIT_S:
+            raise
+        # A ping to a Redis that refuses retries its publish for seconds, so
+        # one connection attempt decides first; it raises when refused.
+        with celery_app.connection_for_write() as conn:
+            conn.ensure_connection(max_retries=1, interval_start=0, interval_step=0, timeout=1)
+        return ping()
 
 
 def invalidate_worker_ping_cache() -> None:

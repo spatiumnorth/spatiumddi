@@ -145,13 +145,29 @@ def _is_tenant_user(user: User) -> bool:
     return is_tenant_user(user)
 
 
+def _holds_scoped_grant(user: User, tool: Tool) -> bool:
+    """Whether a grant on the tool's type, scoped or not, for one of its
+    ``scoped_actions`` admits the caller, as
+    ``require_any_resource_permission(admit_scoped=True, also_on_get=...)``
+    does for the matching REST reads."""
+    if not tool.scoped_actions or not isinstance(tool.permission, tuple):
+        return False
+    from app.core.permissions import _token_covers_type, has_any_grant_for  # noqa: PLC0415
+
+    rtype = str(tool.permission[1])
+    return any(has_any_grant_for(user, a, rtype) for a in tool.scoped_actions) and (
+        _token_covers_type(user, tool.scoped_actions, rtype)
+    )
+
+
 def tool_callable_by(user: User, tool: Tool) -> bool:
     """Whether ``user`` may call ``tool`` — the one decision both
     ``tools/list`` and dispatch use.
 
     Two independent conditions:
 
-    * the tool's ``permission`` declaration allows the caller; and
+    * the tool's ``permission`` declaration allows the caller, or one of its
+      ``scoped_actions`` grants does; and
     * when the credential is an API token bound to specific zones / subnets,
       the tool must declare ``honours_token_binding=True``. The coarse
       permission check only knows the resource TYPE, so a token bound to one
@@ -161,7 +177,9 @@ def tool_callable_by(user: User, tool: Tool) -> bool:
       to have remembered — the same structural floor
       ``app.api.token_path_scope`` gives the REST routers.
     """
-    if tool.permission is None or not tool_permission_allows(user, tool.permission):
+    if tool.permission is None:
+        return False
+    if not tool_permission_allows(user, tool.permission) and not _holds_scoped_grant(user, tool):
         return False
     if not tool.honours_token_binding and _carries_token_binding(user):
         return False
@@ -225,6 +243,10 @@ class Tool:
     # Defaults to None only so the dataclass field order works; the
     # registry refuses to register a tool without a valid one.
     permission: ToolPermission | None = None
+    # Actions of which ANY grant on the permission's (single) type, scoped to
+    # rows or not, also admits the caller. Only for a tool that narrows every
+    # row it returns to what the caller may read.
+    scoped_actions: tuple[str, ...] = ()
     # Network-tool budget bucket (``"default"`` / ``"offprem"``, see
     # ``app.services.nettools.budgets``) for a tool that sends traffic
     # off the SpatiumDDI host — the same per-user budget the matching
@@ -450,6 +472,7 @@ def register_tool(
     default_enabled: bool = True,
     module: str | None = None,
     permission: ToolPermission,
+    scoped_actions: tuple[str, ...] = (),
     rate_limit: str | None = None,
     honours_token_binding: bool = False,
     tenant_aware: bool = False,
@@ -499,6 +522,7 @@ def register_tool(
                 default_enabled=default_enabled,
                 module=module,
                 permission=permission,
+                scoped_actions=scoped_actions,
                 rate_limit=rate_limit,
                 honours_token_binding=honours_token_binding,
                 tenant_aware=tenant_aware,

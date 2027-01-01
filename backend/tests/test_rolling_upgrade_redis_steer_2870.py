@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,6 +95,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> Fake:
         return None
 
     monkeypatch.setattr(redis_master, "_restore_leftover", _no_leftover)
+    monkeypatch.setattr(redis_master, "WriteHold", MagicMock())  # test_redis_hold_7033.py
     monkeypatch.setattr(redis_master, "redis_host_node", lambda h, _ns: NODES.get(h))
     monkeypatch.setattr(redis_master, "_POLL_INTERVAL_S", 0.0)
     return f

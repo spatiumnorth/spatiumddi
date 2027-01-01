@@ -14,6 +14,10 @@ Redis unreachable the budget is kept per process, at a quarter of the size.
 
 A sweep an operator asked for is booked first: while it waits, scheduled sweeps
 get nothing new, so **Discover now** does not stand behind a backlog.
+
+An nmap scan of a subnet draws on the same budget, a part at a time
+(``services.nmap.pacing``, #6130). It cannot say how long a part will take, so
+it renews the booking while nmap runs and settles it when nmap has ended.
 """
 
 from __future__ import annotations
@@ -99,13 +103,26 @@ local now = t[1] * 1000 + math.floor(t[2] / 1000)
 local booking = ARGV[1] .. ':' .. ARGV[2]
 local score = redis.call('ZSCORE', KEYS[1], booking)
 local answered = tonumber(ARGV[3])
-if score then
-  redis.call('ZREM', KEYS[1], booking)
-  local silent = tonumber(ARGV[2]) - answered
-  if silent > 0 then redis.call('ZADD', KEYS[1], score, ARGV[1] .. ':' .. silent) end
+if score then redis.call('ZREM', KEYS[1], booking) end
+local silent = tonumber(ARGV[2]) - answered
+local silent_ms = tonumber(ARGV[6])
+if silent > 0 then
+  if silent_ms >= 0 then score = now + silent_ms end
+  if score then redis.call('ZADD', KEYS[1], score, ARGV[1] .. ':' .. silent) end
 end
-redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[1] .. 'a:' .. answered)
+if answered > 0 then
+  redis.call('ZADD', KEYS[1], now + tonumber(ARGV[4]), ARGV[1] .. 'a:' .. answered)
+end
 redis.call('PEXPIRE', KEYS[1], ARGV[5])
+return 1
+"""
+
+# Push a booking's release time out, if it is still there.
+_RENEW_LUA = """
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+redis.call('ZADD', KEYS[1], 'XX', now + tonumber(ARGV[2]), ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
 return 1
 """
 
@@ -157,13 +174,32 @@ class LocalBudget:
             self._first_until = now + wait + _PRIORITY_GRACE_MS / 1000
         return None, wait
 
-    def settle(self, booking: Booking, answered: int) -> None:
-        if not answered:
+    def settle(
+        self,
+        booking: Booking,
+        answered: int,
+        silent_hold: float | None = None,
+        answered_hold: float | None = None,
+    ) -> None:
+        """``silent_hold`` restarts the silent part's hold from now; without it
+        that part keeps the release time it was booked with. ``answered_hold``
+        replaces ``ANSWERED_HOLD_S``."""
+        if not answered and silent_hold is None:
             return
         held = self._held.pop(booking.ident, None)
-        if held is not None and booking.count > answered:
-            self._held[booking.ident] = (held[0], booking.count - answered)
-        self._held[booking.ident + "a"] = (time.monotonic() + ANSWERED_HOLD_S, answered)
+        silent = booking.count - answered
+        if silent > 0:
+            if silent_hold is not None:
+                self._held[booking.ident] = (time.monotonic() + silent_hold, silent)
+            elif held is not None:
+                self._held[booking.ident] = (held[0], silent)
+        if answered:
+            release = time.monotonic() + (answered_hold or ANSWERED_HOLD_S)
+            self._held[booking.ident + "a"] = (release, answered)
+
+    def renew(self, booking: Booking, hold: float) -> None:
+        if booking.ident in self._held:
+            self._held[booking.ident] = (time.monotonic() + hold, booking.count)
 
     def close(self) -> None:
         pass  # nothing held open
@@ -216,8 +252,14 @@ class RedisBudget:
                 return None, int(wait_ms) / 1000
         return _local.take(want, hold, first, share=table_share() // _FALLBACK_DIVISOR)
 
-    def settle(self, booking: Booking, answered: int) -> None:
-        if not answered:
+    def settle(
+        self,
+        booking: Booking,
+        answered: int,
+        silent_hold: float | None = None,
+        answered_hold: float | None = None,
+    ) -> None:
+        if not answered and silent_hold is None:
             return
         if not self._broken:
             try:
@@ -227,13 +269,29 @@ class RedisBudget:
                     booking.ident,
                     booking.count,
                     answered,
-                    int(ANSWERED_HOLD_S * 1000),
-                    int(2 * ANSWERED_HOLD_S * 1000),
+                    int((answered_hold or ANSWERED_HOLD_S) * 1000),
+                    int(2 * (answered_hold or ANSWERED_HOLD_S) * 1000),
+                    -1 if silent_hold is None else int(silent_hold * 1000),
                 )
                 return
             except Exception as exc:  # noqa: BLE001 — any Redis failure
                 self._fail(exc)
-        _local.settle(booking, answered)
+        _local.settle(booking, answered, silent_hold, answered_hold)
+
+    def renew(self, booking: Booking, hold: float) -> None:
+        if not self._broken:
+            try:
+                self._eval(
+                    _RENEW_LUA,
+                    [self._key],
+                    f"{booking.ident}:{booking.count}",
+                    int(hold * 1000),
+                    int(2 * max(hold, ANSWERED_HOLD_S) * 1000),
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 — any Redis failure
+                self._fail(exc)
+        _local.renew(booking, hold)
 
     def close(self) -> None:
         if self._client is None:

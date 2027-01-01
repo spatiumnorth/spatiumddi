@@ -944,6 +944,22 @@ async def restore_batch(
     conflict rules are richer and the batches small.
     """
 
+    # #6273 — a restored subnet or block is an insert as far as the overlap
+    # rule goes: the spaces' write locks come before the checks and every row
+    # lock below.
+    from app.services.lock_order import lock_ipam_spaces  # noqa: PLC0415
+
+    space_ids: set[uuid.UUID] = set()
+    for ranged in (Subnet, IPBlock):
+        ids = await db.execute(
+            select(ranged.space_id)
+            .where(ranged.deletion_batch_id == batch_id)
+            .distinct()
+            .execution_options(include_deleted=True)
+        )
+        space_ids.update(ids.scalars().all())
+    await lock_ipam_spaces(db, space_ids)
+
     result = RestoreResult()
     record_conflicts: dict[uuid.UUID, tuple[str, str]] = {}
     record_parent_conflicts: dict[uuid.UUID, str] = {}
@@ -1200,12 +1216,14 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
     if isinstance(obj, IPSpace):
         existing = (
             await db.execute(
-                select(IPSpace).where(
+                select(IPSpace)
+                .where(
                     IPSpace.name == obj.name,
                     IPSpace.id != obj.id,
                     # Names are unique per tenant (#4263).
                     IPSpace.tenant_id.is_not_distinct_from(obj.tenant_id),
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1219,6 +1237,8 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                     IPBlock.network == obj.network,
                     IPBlock.id != obj.id,
                 )
+                # An install can already hold two (#6273).
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1259,6 +1279,8 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                     Subnet.network == obj.network,
                     Subnet.id != obj.id,
                 )
+                # An install can already hold two (#6273).
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1324,12 +1346,14 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
     elif isinstance(obj, DNSZone):
         existing = (
             await db.execute(
-                select(DNSZone).where(
+                select(DNSZone)
+                .where(
                     DNSZone.group_id == obj.group_id,
                     DNSZone.view_id == obj.view_id,
                     DNSZone.name == obj.name,
                     DNSZone.id != obj.id,
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1390,11 +1414,13 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
     elif isinstance(obj, DHCPScope):
         existing = (
             await db.execute(
-                select(DHCPScope).where(
+                select(DHCPScope)
+                .where(
                     DHCPScope.group_id == obj.group_id,
                     DHCPScope.subnet_id == obj.subnet_id,
                     DHCPScope.id != obj.id,
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:

@@ -6,7 +6,8 @@ The DNS and DHCP agents both carry a ``daemon`` object on the heartbeat:
 from the moment its daemon start is deferred (no bundle rendered yet,
 #1056 / #1061 — ``"start deferred, no bundle yet"``) until the first bundle
 lands, and after a failed apply; the DHCP agent says it when Kea's control
-socket is unreachable or a config was rejected. Until #1067 both request
+socket is unreachable, a config was rejected, or the container keeps
+restarting a Kea that exits (#6295, ``kea_crash_loop:``). Until #1067 both request
 models declared the field and both handlers ignored it, so a registered,
 heartbeating server whose daemon never started read exactly like a healthy
 one: ``status`` active, ``last_seen_at`` seconds old, ``config_apply_status``

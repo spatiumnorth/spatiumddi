@@ -9,20 +9,20 @@ container orchestrator restarts us.
 from __future__ import annotations
 
 import os
-import signal
 import sys
 import threading
 import time
 
 import structlog
 
+from . import lease_sync
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .dhcp_fingerprint import DhcpFingerprintShipper
 from .discover_watch import DiscoverWatchController
 from .rogue_probe import RogueProbeShipper
 from .ha_status import HAStatusPoller
-from .iface_watch import InterfaceAddressWatcher
+from .iface_watch import InterfaceAddressWatcher, SkippedSocketWatcher
 from .heartbeat import HeartbeatClient
 from .leases import LeaseWatcher
 from .log_shipper import LogShipper
@@ -32,6 +32,7 @@ from .oom_watch import OomWatch, cgroup_memory_limit_bytes
 from .peer_resolve import PeerResolveWatcher
 from .ra_sniffer import RASnifferShipper
 from .spool import SpoolManager
+from .stop_signal import StopSignal
 from .sync import SyncLoop, clear_ready_marker
 
 log = structlog.get_logger(__name__)
@@ -61,6 +62,10 @@ SPOOL_SHARES: dict[str, float] = {
 #: flood (the control plane reads only the last few minutes), so a spooled one
 #: is dropped rather than replayed.
 DISCOVER_RATES_MAX_AGE_SECONDS = 900.0
+
+#: The longest a stop waits for the threads' last step. The container ends with
+#: this process, and the node gives no lease until the next one has started.
+STOP_WAIT_SECONDS = 1.0
 
 
 def _log_max_age_seconds() -> float | None:
@@ -94,6 +99,10 @@ def run(cfg: AgentConfig) -> int:
     tls_warning = cfg.tls_warning()
     if tls_warning:
         log.warning("control_plane_tls", detail=tls_warning)
+
+    # #6347 — before the bootstrap, which can wait on the control plane while
+    # Kea is already writing leases.
+    lease_sync.start((cfg.kea_lease_file, cfg.kea_lease_file_v6))
 
     _agent_id, token = ensure_token(cfg)
     token_ref = [token]
@@ -150,6 +159,14 @@ def run(cfg: AgentConfig) -> int:
     # #4428 — Kea binds a socket per interface address at load time and never
     # again; re-open them when a served interface's address changes.
     iface_watch = InterfaceAddressWatcher(cfg.kea_config_path, syncer.reopen_sockets)
+    # #6154 — and the interfaces Kea skipped as down when it last loaded one.
+    skipped_watch = SkippedSocketWatcher(
+        {
+            "dhcp4": (cfg.kea_control_socket, cfg.kea_config_path),
+            "dhcp6": (cfg.kea_control_socket_v6, cfg.kea_config_path_v6),
+        },
+        syncer.add_interface,
+    )
     leases = LeaseWatcher(cfg, token_ref, heartbeat, spool=spools.get("lease_events"))
     heartbeat.pending_provider = leases.pending_status
     metrics = MetricsPoller(cfg, token_ref, spool=spools.get("metrics"))
@@ -212,6 +229,7 @@ def run(cfg: AgentConfig) -> int:
         threading.Thread(target=ha_poller.run, name="ha-status", daemon=True),
         threading.Thread(target=peer_watcher.run, name="peer-resolve", daemon=True),
         threading.Thread(target=iface_watch.run, name="iface-watch", daemon=True),
+        threading.Thread(target=skipped_watch.run, name="skipped-watch", daemon=True),
         threading.Thread(target=metrics.run, name="metrics", daemon=True),
         threading.Thread(target=log_shipper.run, name="log-shipper", daemon=True),
     ]
@@ -246,34 +264,12 @@ def run(cfg: AgentConfig) -> int:
     for t in threads:
         t.start()
 
-    stopping = threading.Event()
+    # #6687: the handler only leaves a note. Everything a stop needs is done
+    # below, once the loop has seen it.
+    stopping = StopSignal()
+    stopping.install()
 
-    def _sig(_signum, _frame):  # noqa: ANN001
-        log.info("dhcp_agent_signal_received")
-        stopping.set()
-        heartbeat.stop()
-        syncer.stop()
-        leases.stop()
-        ha_poller.stop()
-        peer_watcher.stop()
-        iface_watch.stop()
-        metrics.stop()
-        log_shipper.stop()
-        if fingerprint_shipper is not None:
-            fingerprint_shipper.stop()
-        if rogue_probe is not None:
-            rogue_probe.stop()
-        if mac_sighting_shipper is not None:
-            mac_sighting_shipper.stop()
-        if ra_sniffer_shipper is not None:
-            ra_sniffer_shipper.stop()
-        discover_watch.stop()
-
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
-
-    while not stopping.is_set():
-        time.sleep(1.0)
+    while not stopping.wait(1.0):
         # #2023 — Kea is not our child (the entrypoint supervises it), so the
         # cgroup's OOM counter is the only way to see it die to the limit.
         # Telemetry must never cost the supervisor loop.
@@ -292,6 +288,34 @@ def run(cfg: AgentConfig) -> int:
             clear_ready_marker(cfg.state_dir)
             return 2
 
+    log.info("dhcp_agent_signal_received")
+    heartbeat.stop()
+    syncer.stop()
+    leases.stop()
+    ha_poller.stop()
+    peer_watcher.stop()
+    iface_watch.stop()
+    skipped_watch.stop()
+    metrics.stop()
+    log_shipper.stop()
+    if fingerprint_shipper is not None:
+        fingerprint_shipper.stop()
+    if rogue_probe is not None:
+        rogue_probe.stop()
+    if mac_sighting_shipper is not None:
+        mac_sighting_shipper.stop()
+    if ra_sniffer_shipper is not None:
+        ra_sniffer_shipper.stop()
+    discover_watch.stop()
+    # A thread that holds lease events or log lines sends them, or spools them,
+    # as its last step. Not so the sync thread: it is in its long poll, and an
+    # apply that is cut short is done again when the agent starts.
+    until = time.monotonic() + STOP_WAIT_SECONDS
+    for t in threads:
+        if t.name != "sync":
+            t.join(max(0.0, until - time.monotonic()))
+    # The next agent on this node claims readiness for itself.
+    clear_ready_marker(cfg.state_dir)
     log.info("dhcp_agent_exiting")
     return 0
 

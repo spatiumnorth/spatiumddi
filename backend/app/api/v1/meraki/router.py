@@ -35,6 +35,7 @@ from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace, Subnet
 from app.models.meraki import MerakiOrg
 from app.models.panos import FirewallObject
+from app.services.firewall_mirror import readable_ranges
 from app.services.integration_ownership import release_integration_rows
 from app.services.meraki.client import MerakiClient, MerakiClientError
 
@@ -216,6 +217,8 @@ class DriftReport(BaseModel):
     objects_unlinked: int
     subnets_uncovered: int
     subnets_uncovered_cidrs: list[str]
+    # True when some ranges are left out: the caller may not read the subnet.
+    subnet_ranges_withheld: bool = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -491,7 +494,7 @@ async def list_objects(org_pk: uuid.UUID, db: DB, _: CurrentUser) -> list[Firewa
 
 
 @router.get("/orgs/{org_pk}/drift", response_model=DriftReport)
-async def drift_report(org_pk: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport:
+async def drift_report(org_pk: uuid.UUID, db: DB, current_user: CurrentUser) -> DriftReport:
     """Two-way drift between the org's policy objects and IPAM."""
     o = await db.get(MerakiOrg, org_pk)
     if o is None:
@@ -532,13 +535,15 @@ async def drift_report(org_pk: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport
             select(Subnet.id, Subnet.network).where(Subnet.space_id == o.ipam_space_id)
         )
     ).all()
-    uncovered = [str(net) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    uncovered = [(sid, str(net)) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    ranges = readable_ranges(current_user, uncovered)
 
     return DriftReport(
         objects_total=int(total),
         objects_unlinked=int(unlinked),
         subnets_uncovered=len(uncovered),
-        subnets_uncovered_cidrs=uncovered[:200],
+        subnets_uncovered_cidrs=ranges[:200],
+        subnet_ranges_withheld=len(ranges) < len(uncovered),
     )
 
 

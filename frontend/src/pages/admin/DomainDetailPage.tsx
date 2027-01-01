@@ -20,13 +20,14 @@ import {
   type Domain,
   type DomainWhoisState,
 } from "@/lib/api";
-import { whoisNaText } from "@/lib/domainWhois";
+import { registryAnswered, whoisNaText } from "@/lib/domainWhois";
 import { RdapPanel } from "@/components/network/rdap-panel";
 import { CertsCompactTable } from "@/pages/network/CertificatesPage";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
+import { RecordReadError } from "@/components/ui/list-read-error";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -168,8 +169,11 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
     domain.expected_nameservers.map((ns) => ns.toLowerCase()),
   );
   const actual = domain.actual_nameservers ?? [];
-  // #6189 — with no lookup there is nothing to compare, so neither verdict.
-  const unobservable = domain.whois_state === "n/a" && actual.length === 0;
+  // #6189, #6255 — with no lookup, or none answered yet, there is nothing to
+  // compare, so neither verdict.
+  const noService = domain.whois_state === "n/a";
+  const unobservable =
+    actual.length === 0 && (noService || !registryAnswered(domain));
 
   return (
     <div className="rounded-lg border bg-card p-5">
@@ -213,7 +217,7 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
           </p>
           {actual.length === 0 ? (
             <p className="text-xs text-muted-foreground/70">
-              {unobservable
+              {noService
                 ? "Not available — there is no RDAP lookup for this name."
                 : "Not yet observed — refresh WHOIS to populate."}
             </p>
@@ -499,6 +503,7 @@ export function DomainDetailPage() {
     data: domain,
     isLoading,
     isError,
+    error,
   } = useQuery({
     queryKey: ["domain", id],
     queryFn: () => domainsApi.get(id),
@@ -532,7 +537,13 @@ export function DomainDetailPage() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
         <AlertTriangle className="h-8 w-8" />
-        <p className="text-sm">Domain not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this domain"
+            notFound="Domain not found."
+          />
+        </p>
         <Link
           to="/admin/domains"
           className="text-sm text-primary hover:underline"
@@ -544,6 +555,8 @@ export function DomainDetailPage() {
   }
 
   const naText = whoisNaText(domain);
+  // #6255 — a dash would read as "the registry has none".
+  const noValue = registryAnswered(domain) ? "—" : "Not checked";
 
   return (
     <div className="h-full overflow-auto p-6">
@@ -595,17 +608,17 @@ export function DomainDetailPage() {
         <div className="rounded-lg border bg-card p-5">
           <h2 className="mb-4 text-sm font-semibold">Registration Details</h2>
           <dl className="grid gap-x-8 gap-y-3 sm:grid-cols-2">
-            <InfoRow label="Registrar" value={domain.registrar ?? "—"} />
+            <InfoRow label="Registrar" value={domain.registrar ?? noValue} />
             <InfoRow
               label="Registrant Org"
-              value={domain.registrant_org ?? "—"}
+              value={domain.registrant_org ?? noValue}
             />
             <InfoRow
               label="Registered"
               value={
                 domain.registered_at
                   ? new Date(domain.registered_at).toLocaleString()
-                  : "—"
+                  : noValue
               }
             />
             <InfoRow
@@ -613,19 +626,23 @@ export function DomainDetailPage() {
               value={
                 domain.expires_at
                   ? new Date(domain.expires_at).toLocaleString()
-                  : "—"
+                  : noValue
               }
             />
             <InfoRow
               label="DNSSEC"
               value={
-                domain.dnssec_signed ? (
+                domain.dnssec_status === "signed" ? (
                   <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     Signed
                   </span>
                 ) : (
-                  <span className="text-muted-foreground">Unsigned</span>
+                  <span className="text-muted-foreground">
+                    {domain.dnssec_status === "unsigned"
+                      ? "Unsigned"
+                      : "Not checked"}
+                  </span>
                 )
               }
             />

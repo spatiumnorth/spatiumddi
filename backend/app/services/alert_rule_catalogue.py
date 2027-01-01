@@ -779,7 +779,9 @@ _DESCRIPTIONS: dict[str, str] = {
     a.RULE_TYPE_DOMAIN_DNSSEC_CHANGED: (
         "Fires once when a domain's dnssec_signed flag flips at the parent "
         "zone (DS records appearing or disappearing). Auto-resolves after 7 "
-        "days; can be marked resolved manually."
+        "days; can be marked resolved manually. The first registry answer for "
+        "a domain is recorded as a baseline without paging; a domain no "
+        "registry has answered for is skipped."
     ),
     a.RULE_TYPE_CIRCUIT_STATUS_CHANGED: (
         "Fires once when a circuit transitions into suspended or decom. "

@@ -19,8 +19,9 @@ of the real, running service containers rather than a stale row.
 
 **What happened**
 
-Deleting a server from the GUI drops the `dns_server` or `dhcp_server`
-row from the control plane database. It does **not** touch the running
+Deleting a server from the GUI takes the `dns_server` or `dhcp_server`
+row out of the control plane database. A worker finishes that, and the
+server is listed as **Removing…** until then. It does **not** touch the running
 agent container. The agent still holds its cached JWT and agent-id on
 disk under `/var/lib/spatium-dns-agent/` or
 `/var/lib/spatium-dhcp-agent/` (cache layout is documented in
@@ -33,7 +34,9 @@ receives a request authenticated with a JWT that references a server row
 that no longer exists it responds with **404**; the agent treats 401 *or*
 404 as "bootstrap is invalid" and re-registers via its pre-shared key
 (`DNS_AGENT_KEY` / `DHCP_AGENT_KEY`). A fresh server row appears in the
-GUI within a heartbeat cycle (~30 s by default).
+GUI within a heartbeat cycle (~30 s by default). A DHCP server is back
+beside its old row; a DNS server once the old row is gone, which takes
+minutes when it has a large query log.
 
 **When the auto-recovery is enough** — just wait. No manual steps. This
 holds only while agent approval is off (the default); see the approval
@@ -45,7 +48,14 @@ bullet below.
   `DHCP_REQUIRE_AGENT_APPROVAL=true` on the control plane). The agent
   re-registers, but the new row comes back **pending approval** and
   the agent gets no config (its config poll answers
-  `pending_approval`) until an operator approves it. For DHCP use
+  `pending_approval`) until an operator approves it. Until then the
+  control plane also stores nothing it reports (leases, logs, zone
+  state); the agent keeps it and sends it after the approval. The DHCP
+  leases already listed stay, with their IPAM rows and DNS records, even
+  past their expiry, so a server that is never approved keeps them until
+  you approve or delete it ([DHCP, leases of a waiting
+  server](features/DHCP.md#leases-of-a-server-waiting-for-approval)).
+  For DHCP use
   **Approve** on the server in the DHCP page (or
   `POST /api/v1/dhcp/servers/{id}/approve`). The DNS console has no Approve
   button, so approve a DNS server through the API:
@@ -96,6 +106,9 @@ bullet below.
   Substitute `dhcp-kea` and `/var/lib/spatium-dhcp-agent/` for the DHCP
   side. You do **not** need to recreate the container — removing the two
   identity files is enough.
+  The agent then has a new identity: the control plane lets it register
+  once the old one has been silent for a minute, and the agent retries by
+  itself until then (a `409` in its log for up to about 90 seconds).
 
 - *You want to start over from scratch.* Destroy the container and its
   volumes. This also clears the local config cache, so the agent will
@@ -145,6 +158,15 @@ server:
   pool. Kea logs this and moves on; nothing goes on the wire.
 
 For a first-time setup, **(B) is by far the most common.**
+
+### No leases after a power cut or a late link
+
+Kea skips an interface that has no link when it loads its configuration. Its
+log says `the interface <name> is not running` (or `is down`). Releases before
+1.1.1 never open that socket later: once the link is up, restart the DHCP pod
+or container (on an appliance, `sudo k3s kubectl delete pod -n <ns> <kea-pod>`;
+with compose, `docker compose restart dhcp-kea`). From 1.1.1 the agent has Kea
+open it, about 10 seconds after the link is back.
 
 ### Split (A) from (B) in two minutes
 
@@ -288,6 +310,60 @@ shows the container is *not* on the host's interfaces, the container is
 on the wrong network.
 
 ---
+
+## The DHCP container keeps restarting over a damaged lease file
+
+A power cut can leave zero bytes in a file Kea was writing. Kea refuses to
+start when the first line of a lease file it reads is not the CSV header.
+
+**What the container does by itself.** Before every start of a daemon it
+checks `kea-leases4.csv` (or `6`; with `KEA_LEASE_FILE` set, that file and
+the DHCPv6 one beside it, such as `dhcp.csv` and `dhcp-v6.csv`) and the files Kea reads beside it (`.2`,
+`.1`, `.completed`, `.pid`). A lease file whose header Kea would refuse is
+kept as `<name>.damaged-<time>` (at most three per file) and rewritten from
+its whole rows. A file with a good header is not rewritten. The container log
+has `kea_lease_file_repaired` with the rows kept and dropped, and the audit log
+has `dhcp.agent.lease_file_repaired` for the server.
+
+A live file that does not end in a newline, which is how a power cut's zero
+bytes leave it, gets one (`kea_lease_file_line_ended`). Without it Kea wrote
+its next lease on the same line and discarded it at the following start. Kea
+keeps reporting the line of zeros as a discarded row until the next lease-file
+cleanup, which is expected.
+
+Kea itself never syncs these files. The DHCP agent does it (every 5 seconds,
+and at once after a lease-file cleanup), and keeps the last synced `.2` and
+live file under `<name>.kept`, so a power cut takes the last few seconds of
+leases rather than every lease. `kea_lease_file_restored` at a start means a
+cut took a cleanup's result and the kept files were put back. See
+[Lease files and power cuts](features/DHCP.md#4f-lease-files-and-power-cuts-6347).
+`kea_lease_file_sync_failed` in the container log means it cannot: check the
+disk under `/var/lib/kea`.
+
+**What can be lost.** Rows that stood in the damaged part are gone, unless an
+older copy (`.2`, `.1`) holds the lease. Clients keep their address and get it
+back when they renew, but until then Kea can offer it to another client. After
+a repair that kept few rows, or after `kea_lease_file_empty`, watch for address
+conflicts until the lease time has passed once. A static reservation is not
+affected: it comes from the configuration, not from the lease file.
+
+**If it still restarts.** The server shows as not serving (`kea_crash_loop` as
+the daemon reason, and the `agent_daemon_degraded` alert after five minutes).
+Read Kea's own error in the container log. To get a lease file out of the way
+by hand, stop the container and rename the file on its volume; the next start
+reads what is left:
+
+```bash
+# Docker Compose (the volume is <project>_dhcp_kea_leases)
+docker compose stop dhcp-kea
+docker run --rm -v <project>_dhcp_kea_leases:/l alpine mv /l/kea-leases4.csv /l/kea-leases4.csv.bad
+docker compose start dhcp-kea
+```
+
+On the appliance the directory is
+`/var/lib/spatiumddi/agents/dhcp-kea/leases` on the node. To bring rows back
+from a `.damaged-…` copy, stop the container first and append the rows (not
+the damaged lines) under the header of the live file.
 
 ## Resetting the admin password
 
@@ -575,18 +651,320 @@ lost`) and can never catch up by streaming. A former primary whose `pg_rewind`
 needs WAL that is gone loops the same way. CNPG retries both for ever, and the
 cluster-health database row reads `degraded` (`readyInstances` below `instances`).
 
-Rebuild that one instance from the primary. Never the primary itself:
+A copy can also be stuck while its slot reads `reserved` and its pod is Ready:
+after all nodes were down, two copies may each have been promoted to the same
+timeline number at different points (#7044). The cluster-health row then names
+the copy as `not streaming`, and its log repeats `invalid resource manager ID`
+or `invalid record length` at one position. To confirm it, compare the history
+file of the highest number in that copy's `pg_wal` with the primary's file of
+the same name; different switch points mean the copy can never follow. The same
+switch points do not prove that it can: two copies that were promoted from the
+very same position hold identical files. A copy that stays `not streaming` with
+such a loop is rebuilt by hand:
+
+```bash
+kubectl -n spatium exec <cluster>-<n> -c postgres -- ls /var/lib/postgresql/data/pgdata/pg_wal
+kubectl -n spatium exec <cluster>-<n> -c postgres -- cat /var/lib/postgresql/data/pgdata/pg_wal/<timeline>.history
+kubectl -n spatium get cluster <cluster> -o jsonpath='{.status.currentPrimary}'
+# then the same cat on that pod
+```
+
+On the appliance the seed supervisor re-clones such a copy by itself once it has
+looped for 10 minutes (see APPLIANCE.md, "WAL retention and stuck instances").
+If it has not, or elsewhere, rebuild that one instance from the primary. Only the
+copy that is named, never the primary:
 
 ```bash
 # k3s appliance; <n> is the stuck instance's number, not the primary's.
 kubectl -n spatium cnpg destroy <cluster> <n>
-# or, without the plugin: delete its PVC, then its pod
-kubectl -n spatium delete pvc <cluster>-<n>
+# or, without the plugin: delete its PVC, then its pod. --wait=false, because
+# the claim is only removed once the pod that uses it is gone.
+kubectl -n spatium delete pvc <cluster>-<n> --wait=false
 kubectl -n spatium delete pod <cluster>-<n>
 ```
 
 CNPG joins a fresh copy from the primary. Do one instance at a time and wait for it
 to be Ready.
+
+## The database does not come back on a node that reboots while another one is lost (CNPG)
+
+A control-plane node is gone and the other two work on. Then one of them reboots,
+as in an upgrade. It comes back without its copy of the database, and once the
+second one has rebooted too there is no database at all: the web UI loads and
+sign-in answers 502 or 503.
+
+No node has to be lost for it. A demote that failed after its reset (#6399) leaves
+the member's old Node in the cluster, `NotReady`, with a database pod on it. The
+seed then holds the only copy that runs, and one reboot of the seed is enough.
+
+CloudNativePG starts no copy while one of the database's pods is on its way out or
+waits for a node. The pod on a lost node is one of the two for as long as the node
+is away:
+
+```bash
+kubectl get nodes                             # one node NotReady
+kubectl -n spatium get pods -o wide -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+# Terminating on that node, or Pending without a node, and a live node has no pod
+kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
+  -o jsonpath='{.status.currentPrimary}{" / "}{.status.phase}{"\n"}'
+# Waiting for the instances to become active
+```
+
+On an appliance the supervisor sees to this by itself (#6562). Once the node has
+been `NotReady` for five minutes and a live node waits for its copy, it sets the
+lost copy aside (`supervisor.postgres.lost_copy_set_aside`), and the others start.
+No copy is deleted. When the node has been back for a minute, the copy starts again
+on its own volume (`supervisor.postgres.copy_taken_back`) and catches up. One that was
+still being made when its node was lost was never finished: its volume claim is deleted
+then, and the operator makes the copy anew (`supervisor.postgres.half_made_copy_deleted`).
+
+To do the same by hand, on an older release or on your own Kubernetes:
+
+```bash
+N=spatium-control-spatiumddi-postgresql-<n>   # the copy on the lost node
+kubectl -n spatium annotate pvc $N --overwrite \
+  cnpg.io/pvcStatus=detached spatiumddi.org/set-aside=ready
+kubectl -n spatium patch pod $N --type=merge -p '{"metadata":{"ownerReferences":null}}'
+# Only if that pod reads Pending, without a node: delete it instead.
+```
+
+And once the node is back and that pod is gone:
+
+```bash
+kubectl -n spatium annotate pvc $N --overwrite \
+  cnpg.io/pvcStatus=ready spatiumddi.org/set-aside-
+```
+
+If `cnpg.io/pvcStatus` on that claim read `initializing` at the start, the copy was still
+being made. Delete the Job `$N-join` as well then. Once the node is back and no pod uses
+the claim, delete the claim instead of marking it `ready`.
+
+- **Do not remove the pod by force and leave it at that.** The operator makes it
+  again, it waits for the lost node, and the copies with a higher number than its
+  own still do not start.
+- **Do not delete the volume claim.** The operator then makes a new copy, and
+  starts no other one until a node is free for it.
+- **Not while the lost copy is the primary** (the name in front of the phase
+  above). As long as another copy runs, the operator makes that one the primary by
+  itself, in about a minute and a half. If none runs, bring the lost node back: its
+  copy is the one with all the data. The supervisor leaves this to you and says so
+  (`supervisor.postgres.live_copy_waits`, with the reason in `error`; it logs the
+  same event once when the Kubernetes API does not answer).
+- **When the node does not come back**, use **Replace** in Fleet. The replacement gets
+  a copy of its own, and the lost copy's volume claim goes then. Until the replacement
+  is there, the console says that the copy is not made yet, and the other nodes can be
+  rebooted. **On a version before 1.1.2 reboot or upgrade none of them** before
+  the database row has all its copies (3 of 3 on three nodes): the new copy is then
+  made on the node that reboots (#6609). See the next section.
+
+### A node has two copies of the database
+
+The database row on **Cluster → Overview** reads 2/3, and below it stands for example:
+
+> spatium-control-spatiumddi-postgresql-3 (member-1) is kept aside: its node runs
+> spatium-control-spatiumddi-postgresql-2.
+
+The `postgres_instance_unhealthy` alert says the same.
+
+**How it comes to this (#6609).** After a **Replace** the operator makes a new copy of
+the database. Before 1.1.2 it did so on the next live node that rebooted, if the
+replacement had no copy by then. That node has a copy already, and runs only one of the
+two. The other one keeps the data of the moment when it last ran, or was made. After
+another reboot it could start in place of the first one, and if no copy ran elsewhere
+then, it became the primary: everything written since was gone.
+
+**What the supervisor does.** It keeps the copy that waits aside: that one is not started
+any more, so a node that reboots gets the copy back that ran there last. It deletes
+nothing, because only the data shows which of the two is newer. Until you have decided,
+no new copy is made, also when the replacement is there.
+
+**1. Look whether something is missing.** The audit log in the console has to go on
+without a hole from the **Replace** until now, with the promotion of the replacement in
+it if there was one.
+
+**2. Nothing is missing:** the copy that is kept aside is not needed. Delete its claim,
+once a node without a copy is there. Until then it does no harm: if a replacement is
+still to come, let it join first.
+
+```bash
+P=spatium-control-spatiumddi-postgresql
+kubectl -n spatium delete pvc $P-3   # the one that the console names
+```
+
+The operator makes a new copy on the node that has none.
+
+**3. Something is missing,** or Fleet shows the replacement as `left` while its node is
+in the cluster: the database runs on old data, and the copy that is kept aside has what
+is missing, up to the last reboot of its node. Do not delete it, and do not reboot, demote
+or replace that node. That copy can be made the primary again. What was written since the loss is not in
+it, and goes into a file first. The database, and with it sign-in, is away for about half
+a minute:
+
+```bash
+NEW=$P-3      # the one that is kept aside
+OLD=$P-2      # the one that runs on the same node
+THIRD=$P-1    # the one on the other node: it went back to the old data as well
+
+# What was written since the loss, into a file that only root can read: it is the
+# whole database, password hashes and stored credentials included.
+( umask 077; kubectl -n spatium exec $OLD -c postgres -- \
+    pg_dump -U postgres -Fc spatiumddi > /var/tmp/since-the-loss.dump )
+
+# The operator waits, NEW takes the place of the two others, the operator goes on.
+kubectl -n spatium annotate cluster.postgresql.cnpg.io $P --overwrite cnpg.io/reconciliationLoop=disabled
+kubectl -n spatium annotate pvc $OLD $THIRD --overwrite cnpg.io/pvcStatus=detached
+kubectl -n spatium annotate pvc $NEW --overwrite cnpg.io/pvcStatus=ready spatiumddi.org/stays-aside-
+kubectl -n spatium patch cluster.postgresql.cnpg.io $P --subresource=status --type=merge \
+  -p "{\"status\":{\"currentPrimary\":\"$NEW\",\"targetPrimary\":\"$NEW\"}}"
+kubectl -n spatium delete job $OLD-join --ignore-not-found
+kubectl -n spatium delete pod $OLD $THIRD
+kubectl -n spatium annotate cluster.postgresql.cnpg.io $P cnpg.io/reconciliationLoop-
+
+# Look, before anything is deleted: does it run, and is the newer data there?
+kubectl -n spatium get pod $NEW
+kubectl -n spatium exec $NEW -c postgres -- psql -U postgres -d spatiumddi -c 'select max(timestamp) from audit_log'
+
+# Only then: the other two are made anew from it, one after the other.
+kubectl -n spatium delete pvc $OLD $THIRD
+```
+
+Delete `/var/tmp/since-the-loss.dump` as soon as you have what you need from it.
+
+**On a version before 1.1.2** nothing is set aside: one of the two pods stays `Pending`,
+also once every node is Ready. Reboot no control-plane node then, **and do not upgrade
+yet**: an upgrade reboots every one of them, and the supervisor that keeps the copy aside
+only comes with the seed's reboot. We have seen the old data come back at just that one.
+Delete no volume, and do what the supervisor would do, before you go on with 1:
+
+```bash
+kubectl get pv -o custom-columns='COPY:.spec.claimRef.name,NODE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]' | grep postgresql
+# two copies on one node
+kubectl -n spatium get pods -o wide -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+
+N=spatium-control-spatiumddi-postgresql-<n>   # the one of those two that reads Pending
+kubectl -n spatium delete job $N-join --ignore-not-found
+kubectl -n spatium annotate pvc $N --overwrite cnpg.io/pvcStatus=detached
+kubectl -n spatium delete pod $N
+```
+
+---
+
+## The database stays down while a `join` Job is unfinished (CNPG)
+
+On a multi-node control plane the whole application can stop answering and not
+come back by itself. It was seen while nodes were being promoted on an
+overloaded host: a node read `NotReady` for a while, the primary's pod was
+evicted, and the operator never created it again.
+
+CloudNativePG creates no pod while any Job of the cluster is unfinished. A new
+replica is built by a `join` Job that copies from the primary, so when the
+primary's pod goes away before the Job is done, each waits for the other: the Job
+for something to copy from, the operator for the Job. It looks like this:
+
+```bash
+kubectl -n spatium get pods -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql -o wide
+# no primary pod (or one that reads Evicted), only a ...-join-... pod: Pending, CreateContainerError,
+# ImagePullBackOff, or Running and logging "DB not available, will retry"
+kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
+  -o jsonpath='{.status.currentPrimary}{" / "}{.status.phase}{"\n"}'
+kubectl -n spatium get jobs -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+# the ...-join Job shows Running (or Failed), 0/1
+```
+
+On an appliance the supervisor repairs this by itself, in two steps:
+
+1. Once the primary has had no pod for five minutes and the join cannot finish
+   without it, it deletes the Job, and logs
+   `supervisor.heartbeat.postgres_primary_blocked_repaired`. No volume is
+   touched. The operator then creates the primary on its own volume.
+2. The half-made volume claim of the joining instance stays. Once the primary
+   has been Ready for five more minutes with that claim still unfinished, the
+   supervisor deletes it
+   (`supervisor.heartbeat.postgres_half_made_claim_deleted`), and the operator
+   builds the replica again.
+
+To do the same by hand, or on your own Kubernetes, delete the Job first:
+
+```bash
+# <n> is the joining instance's number, the one in the Job's name.
+kubectl -n spatium delete job spatium-control-spatiumddi-postgresql-<n>-join
+```
+
+Wait until the primary is Running and Ready. Only then, if the replica is not
+rebuilt, remove its unfinished claim:
+
+```bash
+kubectl -n spatium get pvc -l cnpg.io/instanceName=spatium-control-spatiumddi-postgresql-<n> \
+  -o custom-columns=NAME:.metadata.name,STATUS:.metadata.annotations.cnpg\\.io/pvcStatus
+# only if it reads "initializing" (an unfinished copy), and never the primary's:
+kubectl -n spatium delete pvc spatium-control-spatiumddi-postgresql-<n>
+```
+
+A volume claim that reads `ready` holds data: leave it alone.
+
+---
+
+## The database stays short of a replica after a node left or was replaced (CNPG)
+
+A node can leave the cluster, or die and be replaced, while the database is still
+being copied to it: promoted a minute ago and demoted again, for example. Its
+volume claim is then removed with it. If the `join` Job that made the copy stays
+behind, the database gets no replica from then on, also after the nodes are back,
+and the application works on with fewer copies than there are control-plane nodes.
+The Cluster page reads `degraded` with `+1 job` beside the database, which looks
+like a copy on its way. There are two forms:
+
+- **The Job is not finished.** Its pod waits for that claim for good, and
+  CloudNativePG builds no other replica while a Job is unfinished.
+- **The Job is finished.** CloudNativePG removes finished Jobs only once every
+  replica is up. Until then it takes such a Job for the next copy of the same
+  replica, makes a new, empty volume and starts the replica on it. That replica
+  restarts over and over.
+
+```bash
+kubectl -n spatium get cluster spatium-control-spatiumddi-postgresql \
+  -o jsonpath='{.status.readyInstances}{" of "}{.spec.instances}{" / "}{.status.phase}{"\n"}'
+# 1 of 3 / Creating a new replica, for longer than the minutes a copy takes
+kubectl -n spatium get jobs,pvc,pods -l cnpg.io/cluster=spatium-control-spatiumddi-postgresql
+# not finished: a ...-<n>-join Job that is not Complete, and no volume claim named ...-<n>
+# finished: a ...-<n>-join Job that is Complete and OLDER than the claim ...-<n>, and the
+# pod ...-<n> in CrashLoopBackOff
+```
+
+On an appliance the supervisor removes a replica's Jobs together with its claim
+(`supervisor.heartbeat.postgres_storage_reclaimed_jobs`). It also looks for ones that
+an older version left behind. A finished one goes when it is seen
+(`supervisor.heartbeat.postgres_finished_job_deleted`), an unfinished one once its claim
+has been missing for two minutes while the primary is Ready
+(`supervisor.heartbeat.postgres_claimless_job_deleted`). When nodes are coming back at
+that moment, the one that takes this over waits its own two minutes first, so it can
+take about five. No volume is touched. The operator then builds the replicas that are
+missing, one after the other.
+
+To do the same by hand, or on your own Kubernetes, delete **every** `join` Job that has
+no claim, in this order: the finished ones first, then the unfinished one. Deleting only
+the unfinished one leads into the second form when a finished one is still there.
+
+```bash
+kubectl -n spatium get cluster   # the PRIMARY column: never touch that instance
+# <n> is the number in the Job's name. Only when `get pvc` shows no claim ...-<n>:
+# a Job that still has its claim may be copying.
+kubectl -n spatium delete job spatium-control-spatiumddi-postgresql-<n>-join
+```
+
+If a replica restarts on an empty volume already (its `join` Job is Complete and older
+than its claim), delete its Job, its claim and its pod together. This is for a replica
+that never held data, and never for the primary:
+
+```bash
+N=spatium-control-spatiumddi-postgresql-<n>
+kubectl -n spatium delete job/$N-join pvc/$N pod/$N --wait=false
+```
+
+The operator copies the database to a new volume. With a small database all three
+copies were there again a little over two minutes later.
+
+---
 
 ## `/health/platform` says `celery-beat` is unhealthy
 
@@ -659,6 +1037,261 @@ time — check NTP on both rather than looking at Celery.
 
 ---
 
+## An upgrade never leaves the old release: new pods stay `Pending`
+
+Appliance only (#6516). After an upgrade the api, the worker and the web UI go
+on running the old release, and each has one new pod that no node takes:
+
+```bash
+kubectl -n spatium get pods -o wide | grep -E 'api|worker|frontend'
+kubectl get nodes
+```
+
+The control plane asks for more copies than it has nodes: a member is lost for
+good, or the backup of a larger control plane was restored onto fewer nodes. No
+node takes two copies of a kind, so the copy without a node used up the one that
+may be missing while a rollout replaces the others.
+
+- **A member is lost.** Bring it back, or use **Replace** on its row in
+  **Appliance → Fleet** and let the replacement join. The waiting copy then has
+  a node, and the rollout goes on by itself.
+- **The backup of a larger control plane on one node.** Upgrade the node from its
+  own row in **Fleet** to a release with the fix. It counts the nodes when the
+  upgrade starts and does without the copies that have none, so the control plane
+  comes free by itself. The database may still ask for the missing copies; see
+  [an install already stuck this way](deployment/APPLIANCE.md#install-stuck-on-missing-nodes).
+
+A release with the fix finishes the rollout in both cases, without the lost
+member too, once its node has been `NotReady` for five minutes.
+
+With one node, Redis can stand in its own way too: after a reboot the second
+copy may take the node before the first, and the first one holds the data the
+others follow. The supervisor gives the first one its node back
+(`supervisor.redis.first_copy_gets_its_node` in its log). No volume is touched.
+
+---
+
+## Redis stays at two of three copies after a Replace
+
+Appliance only (#6719). Every node is `Ready` and the replacement has long joined, but
+the `redis` row on **Cluster → Overview** reads 2/3, and one copy waits for a node:
+
+```bash
+kubectl -n spatium get pods -o wide -l app.kubernetes.io/component=redis
+# one of the three is Pending, and one node has none
+```
+
+**How it comes to this.** A node runs one copy, and a copy's volume stays on the node
+where it was made. After a **Replace** the lost member's copy waits for a node without
+one. The other member is that for a few seconds when it reboots before the replacement
+is in. Then the volumes of two copies are on it. It runs one of them, and the other one
+can go to no other node.
+
+Redis works with two copies. But if the node with the master is lost then, the one copy
+that is left can not become the master, and no background job runs until that node is
+back.
+
+**What the supervisor does.** Once a node without a copy has been `Ready` for a minute, it
+asks the Sentinels of the copies that run which one is the master. When most of them name
+one of these copies, it deletes the volume claim of the copy that waits
+(`supervisor.redis.waiting_copy_gets_a_free_node` in its log). The copy gets a new one,
+starts on that node and fetches the data from the master. While no node is free it changes
+nothing.
+
+**When Redis has a password** (`redis.auth.enabled`), its Sentinels want it too. The
+supervisor takes it from the Secret that the copies take it from:
+`spatium-control-spatiumddi-redis`, or your own (`redis.auth.existingSecret`). When a Sentinel
+refuses to answer all the same, the volume stays, and the log has
+`supervisor.redis.sentinels_refuse` with what each Sentinel said. That says nothing about the
+master, Redis may well have one. The supervisor asks again every half minute and goes on by
+itself once this is mended:
+
+| The log says | What to do |
+|---|---|
+| `the supervisor may not read the Secret` | The right to read it comes with the control plane's chart (the role `spatium-control-spatiumddi-redis-supervisor`, from 1.1.2 on), and during an upgrade that can be some minutes behind the supervisor. If it stays away, that chart was refused: [HelmChart CRs](deployment/APPLIANCE.md#helmchart-crs) says how to see why |
+| `there is no Secret`, or `has no redis-password` | Put the Secret back, with the password under the key `redis-password`. Without it no copy can start again either |
+| `has another password` | It was changed while these copies ran. Put the old one back until all copies run |
+
+**When the copy that waits was the master itself,** the others first have to choose another
+one, which takes from some seconds to a few minutes. Until then its volume stays
+(`supervisor.redis.no_master_yet`): on a new one it would have nothing to give them, and
+would wait for a master as well. The supervisor asks again every half minute.
+
+After 10 minutes without a master it logs `supervisor.redis.no_master_chosen`. Do not wait
+longer then. See [the next section](#redis-has-no-master-or-a-copy-stays-in-init).
+
+**On a release before the fix,** do the same by hand, with the replacement `Ready`. First ask
+which copy is the master:
+
+```bash
+kubectl -n spatium exec spatium-control-spatiumddi-redis-0 -c sentinel -- \
+  redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+```
+
+With a password on Redis the answer is `NOAUTH`. Add `-a <password>` to `redis-cli` then. The
+Secret above has it:
+
+```bash
+kubectl -n spatium get secret spatium-control-spatiumddi-redis \
+  -o jsonpath='{.data.redis-password}' | base64 -d
+```
+
+If that names a copy that runs, give the one that is `Pending` a new volume. Never do this for
+`redis-0`:
+
+```bash
+N=spatium-control-spatiumddi-redis-2     # the one that is Pending
+kubectl -n spatium delete pvc data-$N --wait=false
+kubectl -n spatium delete pod $N
+```
+
+---
+
+## Redis has no master, or a copy stays in `Init`
+
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`). No background job runs, and `/health/ready` names `redis`.
+
+The names in the commands are the appliance's. With the manifest the namespace is `spatiumddi`, the
+copies are `redis-0` to `redis-2`, and Redis has a password.
+
+A copy that starts asks the Sentinels which one is the master. Three kinds of copies wait then, in
+`Init:0/1`:
+
+- One that the Sentinels name as the master, on an empty volume (#6861). It never starts as the
+  master while a copy with data answers, because the others would copy its nothing.
+- One that finds the master silent (#6858). With data it waits for a minute at most, and with an
+  empty volume as long as a copy with data answers.
+- One that the Sentinels name as the master, with its data, while they are about to choose another
+  one (#6935, #6941). That takes 30 seconds at most, and less than a minute when one of them stood
+  still just before (#7153). It would be a second master otherwise.
+
+Most of the time the Sentinels choose another master within seconds. When they do not, the copy
+that waits asks them to: the first kind after ten seconds, the second after 40. The third kind does
+not ask, and starts as the master when its time is up. After a power cut from which the node of
+`redis-0` does not come back, the other two have a master about two minutes after they started.
+
+**When a node is lost, it can take almost a minute (#6941).** Two Sentinels are left then, and both
+have to agree. Now and then they begin at the same moment, and each votes for itself. The log of
+their pods has `-failover-abort-not-elected`, and when they try again
+(`Next failover delay: I will not start a failover before ...`). That is 40 seconds after the first
+try, and there is nothing to do. Before 1.1.2 it was two minutes, or a multiple of that. You need
+not wait for it. Take one of the two copies that still run, not the one on the lost node. When you
+ask its Sentinel to, it makes another copy the master at once, and answers `OK`. With a Redis
+password, add `-a <password>`:
+
+```bash
+COPY=spatium-control-spatiumddi-redis-0     # one that still runs
+kubectl -n spatium logs $COPY -c sentinel --tail=20
+kubectl -n spatium exec $COPY -c sentinel -- redis-cli -p 26379 sentinel failover mymaster
+```
+
+The log of a copy that waits in `Init` says what for, and what the others have:
+
+```bash
+kubectl -n spatium logs spatium-control-spatiumddi-redis-2 -c render-config
+# ... waits: it would be the master (the sentinels name it), but its volume is empty.
+# The others: ...-redis-0 data, link down; ...-redis-1 data, link down
+```
+
+**When it lasts for more than three minutes,** the Sentinels that run can not choose. They know
+no other copy, because the master went in the few seconds between the start of their pods and
+their own, for instance when its node failed again while all of them were starting after a power
+cut. Or they were restarted alone, long after the master went, and leave out every copy that has
+been without one for much longer than they have. Take a copy that has data and whose pod runs.
+Tell its Sentinel of it, restart both containers, and ask for the failover:
+
+```bash
+COPY=spatium-control-spatiumddi-redis-1
+kubectl -n spatium exec $COPY -c sentinel -- sh -c '
+  name=$(awk "/announce-ip/ { print \$3 }" /data/sentinel.conf | tr -d \")
+  grep -q "known-replica mymaster $name " /data/sentinel.conf ||
+    echo "sentinel known-replica mymaster $name 6379" >> /data/sentinel.conf
+  kill 1'
+kubectl -n spatium exec $COPY -c redis -- sh -c 'kill 1'
+sleep 20
+kubectl -n spatium exec $COPY -c sentinel -- redis-cli -p 26379 sentinel failover mymaster
+```
+
+The containers start again within seconds, with the same data, and the last command answers `OK`.
+(`INPROG` is good too: a copy that waits in `Init` has asked before you.) With a Redis password,
+the last command needs `-a <password>`. The others follow this copy.
+
+Do not delete the pod or the volume of a copy that has data while another one waits in `Init` or
+is away: the StatefulSet makes a copy again only when all copies before it run.
+
+---
+
+## Redis has two masters
+
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`). Some background jobs never run, or run twice, and all Redis pods are
+`Running` and `Ready`.
+
+With the manifest of a release before 1.1.2 it is like that for ten seconds and more whenever
+`redis-0` comes back after a failover, because it starts as the master every time (#6981). Apply the
+one of your release over it, see
+[`k8s/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/k8s/README.md#redis-ha--sentinel-k8s).
+
+A restart of all Redis pods could end like that before #6935, a `kubectl rollout restart` for
+instance, and a rollback to a release before it still can. The Sentinels had chosen another master
+while the pod of the old one restarted, and were restarted themselves before the new ones had heard
+of it. Setting a password on a release before 1.1.2 could end like that as well (#7110). Ask each
+Sentinel which copy is the master (with a Redis password, add `-a <password>`):
+
+```bash
+for i in 0 1 2; do
+  kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c sentinel -- \
+    redis-cli -p 26379 sentinel get-master-addr-by-name mymaster
+done
+```
+
+When they do not all name the same copy, delete the pod of the one that stands alone, `redis-1` for
+instance:
+
+```bash
+kubectl -n spatium delete pod spatium-control-spatiumddi-redis-1
+```
+
+The new pod asks the two others which copy is the master, and follows that one. What was written to
+another master in the meantime is gone.
+
+---
+
+## A copy of Redis follows another copy
+
+With Redis on Sentinel (the appliance, the chart with `redis.kind: sentinel`, and the manifest
+`k8s/ha/redis-sentinel.yaml`), after a password was set, changed or taken away while it ran on a
+release before 1.1.2 (#7110, #7123). All Redis pods are `Running` and `Ready`, and all Sentinels
+name the same master. But the master has one copy instead of two, and the other one follows that
+copy. While the one in the middle is away, the master has no copy at all, and the Sentinels cannot
+make another one the master (`NOGOODSLAVE`).
+
+Ask each copy whom it follows (without `-a <password>` when Redis has none):
+
+```bash
+for i in 0 1 2; do
+  kubectl -n spatium exec spatium-control-spatiumddi-redis-$i -c redis -- \
+    redis-cli -a <password> info replication | grep -E '^(role|master_host|connected_slaves)'
+done
+```
+
+Delete the pod of the copy whose `master_host` is not the master, `redis-2` for instance, and only
+that one:
+
+```bash
+kubectl -n spatium delete pod spatium-control-spatiumddi-redis-2
+```
+
+The new pod asks the Sentinels which copy is the master, and follows that one. An upgrade mends it
+as well, because it restarts every copy.
+
+What was written to Redis during that restart can be lost too, also when all copies look right
+afterwards. If a job that was started in those minutes has not run, start it again. And after a
+password was set there could be [two masters](#redis-has-two-masters).
+
+---
+
 ## Restarting the appliance's firewall
 
 Appliance only. `systemctl reload nftables` reads `/etc/nftables.conf` and its drop-ins again, and
@@ -668,6 +1301,34 @@ place (#6210). `systemctl stop nftables` therefore leaves the node without its i
 the unit is started again, the node reboots, or a change to the appliance firewall loads
 `/etc/nftables.conf` again. Do not run `nft flush ruleset` on a node: that removes the Kubernetes
 rules too, and pods lose the network until kube-proxy and flannel write them again.
+
+---
+
+## A setting reaches the other nodes but not this one
+
+Appliance only. Tracked in [#6610](https://github.com/spatiumnorth/spatiumddi/issues/6610).
+
+**Symptom.** The timezone, NTP, SNMP, SSH or another host setting is changed. The other nodes take it, one node keeps the old value, and its row in Fleet reads `applying`. On that node a path unit has failed:
+
+```bash
+systemctl list-units --type=path --state=failed
+```
+
+**Cause.** systemd starts the host actions from files that it watches with `.path` units. A failed one sees no file until the next boot. It fails when an action ends and root has no inotify instance left: `journalctl -b` then has `Failed to allocate inotify fd: Too many open files`. Linux allows 128 of them, and a node of a three-node cluster can hold all of them at rest. `kubectl logs -f` on that node breaks off with `failed to create fsnotify watcher` for the same reason.
+
+Since [#6610](https://github.com/spatiumnorth/spatiumddi/issues/6610)'s fix a node allows 8192, and a failed path unit is started again, within a minute, when a change waits for it.
+
+**Recovery on a release without the fix.** As root on that node:
+
+```bash
+# 1. More instances, until the next reboot.
+sysctl -w fs.inotify.max_user_instances=8192
+
+# 2. Start each unit from the list above again.
+systemctl start <name>.path
+```
+
+The change that waits arrives within half a minute. On a release before 1.1.1, start `<name>.service` as well.
 
 ---
 
@@ -691,6 +1352,36 @@ k3s ctr -n k8s.io leases ls | awk '/containerd\.io\/gc\.expire=/ {print $1}' \
     | xargs -r -n1 k3s ctr -n k8s.io leases rm --sync
 
 df -h /var
+```
+
+---
+
+## Appliance `/var` fills with old copies of the database
+
+Appliance only. Tracked in [#6564](https://github.com/spatiumnorth/spatiumddi/issues/6564).
+
+**Symptom.** A control-plane node that was demoted and promoted again, or replaced and promoted again, has less room on `/var` each time, by about the size of the database.
+
+**Cause.** The node gets a new copy of the database in a new folder, and nothing deletes the old one: when the node left, the volume provisioner had no node to delete it on. Releases with #6564's fix keep the newest old folder, and delete an older one by themselves 14 days after they found a newer one. There, `spatiumddi-volume-prune --dry-run` names the folder that stays and the ones that go, with the days each has left, or says why it deletes nothing. The days are in `/var/lib/spatiumddi/volume-prune.json`.
+
+**If data is missing on your install**, look at the old folders before the 14 days are over: each one of the database is a whole copy of it, from the day the node left. To keep one for longer, give it another name (`mv <folder> <folder>.keep`). Only a folder with the name of a volume is ever deleted.
+
+**Recovery** on a release without the fix, or when you need the space before the 14 days are over. Run as root on that node, while it is a member, no join or leave is under way, and the Cluster page shows the database healthy with a copy on this node:
+
+```bash
+# 1. The folders on this node that no volume of the cluster names. It prints
+#    nothing when the cluster does not answer or lists no volumes.
+pvs=$(k3s kubectl get pv -o name) && [ -n "$pvs" ] &&
+    for d in /var/lib/rancher/k3s/storage/pvc-*_spatium_*; do
+        pv=${d##*/}; pv=${pv%%_*}
+        echo "$pvs" | grep -qx "persistentvolume/$pv" || du -sh --time "$d"
+    done
+
+# 2. Keep the newest of each kind (the dry run names it) and delete the older
+#    ones, one at a time and by their full names. A database folder of a few
+#    kilobytes is a copy that was never finished: it is not the one to keep,
+#    and neither is an empty folder of another kind.
+rm -rf /var/lib/rancher/k3s/storage/pvc-<uid>_spatium_<claim>
 ```
 
 ---
@@ -735,6 +1426,47 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 
 **When this does not apply.** Step 1's `ls` must list tarballs. A slot written by a slot upgrade carries its images in its own filesystem. A slot laid down by an installer from before [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169)'s fix does not: it mounted `/var` before it copied the live root, so the tarballs landed on `/var` and the slot's own `/var` directory is empty. Newer installers also place them on the slot's own filesystem. If the `ls` is empty, do not copy anything from the *other* slot's partition: those are the wrong version's images. Instead, get that release's slot image, boot the other slot, and apply the image to the inactive slot with `spatium-upgrade-slot`, which writes a root filesystem that does carry them, then switch back. The same recipe does not help a node whose pods are already pulling at the *current* slot's tag; this is only for images that belong to the slot that is running.
 
+## A node without a supervisor after an upgrade
+
+Appliance only. Tracked in [#6607](https://github.com/spatiumnorth/spatiumddi/issues/6607).
+
+**Symptom.** A control-plane member was switched off while the others were upgraded, or the seed was upgraded before it. The member runs and its Kubernetes node is Ready, but its row in Fleet keeps an old "last seen", and **Schedule OS upgrade** is accepted without anything happening. Its supervisor's pod is in `ErrImageNeverPull`:
+
+```bash
+k3s kubectl -n spatium get pods -l app.kubernetes.io/name=spatium-supervisor -o wide
+```
+
+**Cause.** All supervisors run one image, and the seed's boot into the new release changes it. The member is still on its old release, which does not have the new image, and the pod never pulls it (`imagePullPolicy: Never`). Without a supervisor nobody on the member carries out the upgrade that would bring the image.
+
+Since [#6607](https://github.com/spatiumnorth/spatiumddi/issues/6607)'s fix the supervisors of the other nodes put this right by themselves, within about two minutes, as soon as one of them runs a release with the fix. A member that still runs a release before [#6745](https://github.com/spatiumnorth/spatiumddi/issues/6745)'s fix and has more than 50 images may stay as it is, because it tells the cluster only the 50 biggest and its supervisor's image may not be one of them: use the recovery below.
+
+**Recovery on a release without the fix.** Give the one pod the image of the release that the member runs:
+
+```bash
+# 1. On the member: which supervisor image does it have?
+k3s crictl images | grep spatium-supervisor
+
+# 2. On any control-plane node: set it, with the name of the waiting pod.
+k3s kubectl -n spatium set image pod/<the waiting pod> \
+    spatium-supervisor=ghcr.io/spatiumnorth/spatium-supervisor:<the tag from step 1>
+```
+
+The pod starts within seconds, the member reports to Fleet, and an upgrade asked for on its row is carried out. When the member starts the new release it gets a new pod with the new image. If you reboot it before you upgrade it, the pod waits again: repeat step 2.
+
+---
+
+## Stored values that cannot be read {#stored-values-unreadable}
+
+**Symptom.** A superadmin sees a red bar across the console: *"N stored passwords, tokens or keys cannot be read with this install's key"*. The upgrade preflight has a **stored_secrets** row saying the same.
+
+**Cause.** Those values are stored encrypted, and this install's key is no longer the one they were written with (a restored or regenerated key Secret).
+
+**Fix.** *See details* names each one and what to do about it; most are entered again on the page where they were first set up. SpatiumDDI checks every 10 minutes and when the worker starts, and *Check again* checks at once. Do not put an earlier key back once anything has been saved since the change: those newer values would stop being readable.
+
+If the bar says the check *could not* run, look at the worker and Redis logs for `secrets_health_check_failed` or `secrets_health_read_failed`. At most 2,000 rows are checked per column, and the details say when a column had more. An old password history that cannot be read raises no warning.
+
+The same report is at `GET /api/v1/diagnostics/secrets-health` (superadmin), and `POST /api/v1/diagnostics/secrets-health/check` runs it now.
+
 ## Appliance CA key unreadable {#appliance-ca-key-unreadable}
 
 **Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
@@ -752,7 +1484,7 @@ async def m():
 asyncio.run(m())"
 ```
 
-**2. Try to restore the original key first (no data loss).** Print which Secret the api reads and a short hash of each key:
+**2. Try to restore the original key first (no data loss), but only if nothing has been saved since the key changed.** A password, token or key entered since then is under the current key and would become unreadable; in that case go to step 3. Print which Secret the api reads and a short hash of each key:
 
 ```sh
 sudo k3s kubectl -n spatium get deploy spatium-control-spatiumddi-api -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SECRET_KEY")]}{.valueFrom.secretKeyRef.name}{"\n"}{end}'
@@ -763,7 +1495,7 @@ for s in spatium-control-app-keys spatium-control-spatiumddi-app; do for k in se
 
 If the api reads `spatium-control-spatiumddi-app` and its `secret-key` hash differs from `spatium-control-app-keys`, the original key still exists. Point the api, worker and beat Deployments' `SECRET_KEY`, `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_KEY_SINCE` env refs back at `spatium-control-app-keys`, wait for the pods to roll, and re-run step 1 (every column should be gone from the list). A later `helm upgrade` can revert this until the root cause is fixed, so re-check after upgrades.
 
-**3. Only if no key opens the CA: regenerate the appliance CA.** Take a backup with secrets first. Then Fleet → *Regenerate appliance CA…* (superadmin; confirm), or:
+**3. Only if no key opens the CA: regenerate the appliance CA.** Take a backup with secrets first. Then Fleet → *Regenerate appliance CA…* (superadmin; confirm; also under *See details* in the console warning), or:
 
 ```sh
 curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \

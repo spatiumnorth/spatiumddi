@@ -20,10 +20,12 @@ from sqlalchemy import update
 from app.api.deps import DB, CurrentUser
 from app.config import settings
 from app.core.permissions import require_permission
+from app.core.safe_fetch import mask_url_credentials
 from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.services.appliance.cluster_guard import reject_if_clustered
 from app.services.appliance.slot import (
+    INCOMPLETE_SLOT_VERSION,
     SlotStatus,
     can_rollback,
     get_slot_status,
@@ -171,8 +173,12 @@ async def apply(
             action="apply_slot_upgrade",
             resource_type="appliance",
             resource_id="slot",
-            resource_display=body.image_url,
-            new_value={"image_url": body.image_url, "checksum_url": body.checksum_url},
+            # A signed or token URL: keep its credential out of the row.
+            resource_display=mask_url_credentials(body.image_url),
+            new_value={
+                "image_url": mask_url_credentials(body.image_url),
+                "checksum_url": mask_url_credentials(body.checksum_url or "") or None,
+            },
             result="success",
         )
     )
@@ -275,6 +281,13 @@ async def rollback(
     target_version: str | None = None
     if target is not None and target != slots.current_slot:
         target_version = slots.slot_a_version if target == "slot_a" else slots.slot_b_version
+        # #6071 — refuse here: the trigger would only fail on the host.
+        if target_version == INCOMPLETE_SLOT_VERSION:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"the last image write to {target} did not complete. Run an OS upgrade "
+                "to write it again",
+            )
         check = await check_release_can_run(
             db, slots.slot_a_version if target == "slot_a" else slots.slot_b_version
         )

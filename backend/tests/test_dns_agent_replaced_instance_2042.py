@@ -121,9 +121,11 @@ async def _shipped_to_old_agent(
 
 @pytest.mark.asyncio
 async def test_an_op_in_flight_to_a_replaced_agent_ships_on_the_new_agents_first_poll(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _server, _zone, headers, op, etag = await _shipped_to_old_agent(client, db_session)
+    # A hold far longer than a slow CI runner needs for one answer.
+    monkeypatch.setattr(agents_api, "LONGPOLL_TIMEOUT_SECONDS", 20)
 
     # The replacement's first poll — with the same cached ETag, so nothing
     # but the op could make it answer 200. Not five minutes later: now.
@@ -134,7 +136,7 @@ async def test_an_op_in_flight_to_a_replaced_agent_ships_on_the_new_agents_first
     elapsed = time.monotonic() - started
     assert new.status_code == 200, new.text
     assert [o["op_id"] for o in new.json()["pending_record_ops"]] == [str(op.id)]
-    assert elapsed < 0.9  # answered at once, not held to the poll's deadline
+    assert elapsed < 10  # answered at once, not held to the poll's deadline
 
     row = await _reload(db_session, op.id)
     assert row.state == "in_flight"

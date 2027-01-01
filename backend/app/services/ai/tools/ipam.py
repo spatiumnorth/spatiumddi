@@ -12,7 +12,6 @@ and avoids leaking secrets / large blobs.
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from typing import Any
 
@@ -39,15 +38,18 @@ from app.models.network import NetworkDevice
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.vrf import VRF
+from app.services.ai.address_args import normalise_ip
 from app.services.ai.operations_writes import PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
+from app.services.ai.uuid_args import UuidArg
 from app.services.icons import refresh_overrides, resolve_ip_icon
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.live_address import live_subnet_clause
 from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ipam.renewal_blind import mark_unknown_presence
+from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.tags import apply_tag_filter
 
@@ -470,7 +472,7 @@ async def find_subnet_forecasts(
 
 
 class SubnetSummaryArgs(BaseModel):
-    subnet_id: str = Field(description="Subnet UUID.")
+    subnet_id: UuidArg = Field(description="Subnet UUID.")
 
 
 @register_tool(
@@ -553,8 +555,11 @@ class SubnetReconciliationArgs(BaseModel):
         "'available' are actually active right now (status mismatch). Use "
         "when the operator asks 'what's stale in X?', 'what did discovery "
         "find in X?', or 'is anything using IPs we think are free?'. "
-        "Read-only — reflects the last sweep; trigger a fresh sweep from "
-        "the subnet's Reconciliation panel."
+        "Read-only — reflects the last sweep that finished "
+        "(last_discovery_at). When unfinished_sweep is set, the latest one "
+        "was stopped or is still running and wrote nothing: say so, and do "
+        "not report in_ipam_not_seen as confirmed absent. Trigger a fresh "
+        "sweep from the subnet's Reconciliation panel."
     ),
     args_model=SubnetReconciliationArgs,
     category="ipam",
@@ -765,11 +770,11 @@ class FindIPArgs(BaseModel):
 )
 async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, Any]:
     try:
-        ipaddress.ip_address(args.address.split("/", 1)[0])
+        address = normalise_ip(args.address)
     except ValueError:
         return {"error": f"invalid IP address: {args.address!r}"}
     stmt = select(IPAddress).where(
-        func.host(IPAddress.address) == func.host(cast(literal(args.address), INET)),
+        func.host(IPAddress.address) == func.host(cast(literal(address), INET)),
         live_subnet_clause(),  # #3537: not an address under a trashed subnet
     )
     rows = [
@@ -896,9 +901,10 @@ async def find_ip_addresses(
         readable = [s for s in cand if user_has_permission(user, "read", "subnet", s)]
 
     stmt = (
-        select(IPAddress, Subnet.network, Subnet.name, IPSpace.name)
-        .join(Subnet, Subnet.id == IPAddress.subnet_id)
-        .join(IPSpace, IPSpace.id == Subnet.space_id)
+        # ip_space is not joined, as in the search route (#6821).
+        select(IPAddress, Subnet.network, Subnet.name, Subnet.space_id).join(
+            Subnet, Subnet.id == IPAddress.subnet_id
+        )
     )
     for cond in structural:
         stmt = stmt.where(cond)
@@ -923,6 +929,8 @@ async def find_ip_addresses(
         stmt = stmt.where(Subnet.id.in_(readable))
     stmt = stmt.order_by(IPAddress.address).limit(args.limit)
 
+    if args.q or args.hostname or args.mac:
+        await plan_for_the_search_term(db)
     rows = (await db.execute(stmt)).all()
     await refresh_overrides(db)
     ip_objs = [r[0] for r in rows]
@@ -930,7 +938,8 @@ async def find_ip_addresses(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in ip_objs]
     )
     matches: list[dict[str, Any]] = []
-    for ip, net, sub_name, sp_name in rows:
+    space_names = await space_names_by_id(db, {r[3] for r in rows})
+    for ip, net, sub_name, sp_id in rows:
         mac_key = normalize_mac_key(str(ip.mac_address)) if ip.mac_address else None
         vendor = vendors.get(mac_key) if mac_key else None
         matches.append(
@@ -948,7 +957,7 @@ async def find_ip_addresses(
                 "subnet_id": str(ip.subnet_id),
                 "subnet_cidr": str(net),
                 "subnet_name": sub_name or None,
-                "space_name": sp_name or None,
+                "space_name": space_names.get(sp_id) or None,
                 "tags": ip.tags or {},
                 "icon": ip.icon,
                 "effective_icon": _effective_icon(ip),
@@ -1295,12 +1304,16 @@ class FindAddressSetsArgs(BaseModel):
 
 @register_tool(
     name="find_address_sets",
-    permission=("read", ("address_set", "subnet")),
+    # As the REST list: any grant on address sets admits, and each row is
+    # narrowed below.
+    permission=("read", "address_set"),
+    scoped_actions=("read", "write", "delete"),
     description=(
         "List address sets — named, RBAC-scoped slices of a subnet's "
         "address space (a contiguous range like .50–.99 or an explicit "
         "list of hosts) used to delegate edit of just that slice without "
-        "subnet-wide write. Filterable by subnet and name substring."
+        "subnet-wide write. Filterable by subnet and name substring. Lists "
+        "the sets the caller may read, as the address-set list does."
     ),
     args_model=FindAddressSetsArgs,
     category="ipam",
@@ -1309,9 +1322,11 @@ class FindAddressSetsArgs(BaseModel):
 async def find_address_sets(
     db: AsyncSession, user: User, args: FindAddressSetsArgs
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+    from app.services.ipam.address_set_visibility import (  # noqa: PLC0415 — avoid cycle
+        narrow_to_readable_sets,
+    )
 
-    stmt = select(AddressSet)
+    stmt = narrow_to_readable_sets(select(AddressSet), user)
     if args.subnet_id:
         try:
             stmt = stmt.where(AddressSet.subnet_id == uuid.UUID(args.subnet_id))
@@ -1321,10 +1336,6 @@ async def find_address_sets(
         stmt = stmt.where(AddressSet.name.ilike(f"%{args.search}%"))
     stmt = stmt.order_by(AddressSet.name).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
-    # Read-model (#103, finding #4): an MCP caller may see a set only if they can
-    # READ its parent subnet — otherwise any authenticated copilot user could
-    # enumerate the whole fleet's delegation slices. Superadmin / IPAM-reader
-    # pass for all; a zero-subnet-read caller gets nothing.
     return [
         {
             "id": str(s.id),
@@ -1338,7 +1349,6 @@ async def find_address_sets(
             "site_id": str(s.site_id) if s.site_id else None,
         }
         for s in rows
-        if user_has_permission(user, "read", "subnet", s.subnet_id)
     ]
 
 
@@ -1434,7 +1444,8 @@ class CountAddressSetsArgs(BaseModel):
 
 @register_tool(
     name="count_address_sets",
-    permission=("read", ("address_set", "subnet")),
+    permission=("read", "address_set"),
+    scoped_actions=("read", "write", "delete"),
     description=(
         "Total count of address sets plus a breakdown by range kind "
         "(contiguous vs explicit). Use to answer 'how many address sets "
@@ -1447,21 +1458,17 @@ class CountAddressSetsArgs(BaseModel):
 async def count_address_sets(
     db: AsyncSession, user: User, args: CountAddressSetsArgs
 ) -> dict[str, Any]:
-    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+    from app.services.ipam.address_set_visibility import (  # noqa: PLC0415 — avoid cycle
+        narrow_to_readable_sets,
+    )
 
-    # Count only sets whose parent subnet the caller can READ (#103, finding #4).
-    # The per-row subnet check is synchronous Python, so the SQL can't group it
-    # in-DB; pull just (subnet_id, range_kind) and aggregate the visible rows.
-    rows = (await db.execute(select(AddressSet.subnet_id, AddressSet.range_kind))).all()
-    total = 0
-    by_kind: dict[str, int] = {}
-    for subnet_id, range_kind in rows:
-        if not user_has_permission(user, "read", "subnet", subnet_id):
-            continue
-        total += 1
-        by_kind[range_kind] = by_kind.get(range_kind, 0) + 1
+    # Only the sets the caller may read are counted (#103).
+    stmt = narrow_to_readable_sets(
+        select(AddressSet.range_kind, func.count(AddressSet.id)), user
+    ).group_by(AddressSet.range_kind)
+    by_kind = {kind: int(n) for kind, n in (await db.execute(stmt)).all()}
     return {
-        "address_sets": total,
+        "address_sets": sum(by_kind.values()),
         "by_range_kind": by_kind,
     }
 

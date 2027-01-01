@@ -134,6 +134,9 @@ def slot_cli(tmp_path, monkeypatch):
     # (mounts the slot under /run, copies ~1 GB). These tests are about the
     # ESP commit, not that copy (test_upgrade_slot_image_copy.py covers it).
     monkeypatch.setattr(module, "_recopy_slot_images_for_switch", lambda target: None)
+    # #6071: the incomplete-write record has its own tests.
+    monkeypatch.setattr(module, "_slot_write_incomplete", lambda slot: False)
+    monkeypatch.setattr(module, "_set_slot_incomplete", lambda part, incomplete: True)
     return module
 
 

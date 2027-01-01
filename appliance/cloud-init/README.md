@@ -37,6 +37,16 @@ the preseed only replaces the wizard's question-and-answer step, then
 hands the same values to the same `do_install`. A fully-preseeded box
 presents no setup wizard afterwards (console or web).
 
+## Boot order
+
+Put the disk before the DVD / USB stick in the boot order, or remove the
+media after the install. The answer file is still there on the next boot,
+so a machine that starts the installer again finds the install it has just
+made. It stops there and writes nothing, unless the file says
+`replace_existing: true`, in which case it reinstalls every time it boots
+the media. The installer's `eject` does not stop a QEMU / Proxmox virtual
+drive (or a USB stick) from being booted again.
+
 ## Answer-file schema
 
 See the annotated examples:
@@ -53,6 +63,7 @@ Summary:
 |---|---|
 | `role` | `control-plane` (aka `first-node`) or `appliance` (aka `add-node` / `application`) |
 | `confirm_wipe` | **Must be `true`** to auto-wipe a disk unattended |
+| `replace_existing` | default `false`. **Also** needs to be `true` when a disk the file names already holds SpatiumDDI; otherwise an unattended run stops and writes nothing. Take it out after the reinstall: see [Boot order](#boot-order) |
 | `target_disk` | Prefer `/dev/disk/by-id/…` or `by-path/…` (stable). Absent / unresolvable ⇒ interactive picker |
 | `hostname` | RFC 1123 (alnum + hyphen, ≤ 63) |
 | `admin_user` | default `admin`. Must match `[a-z_][a-z0-9_-]*$?`, ≤ 32 chars, and not be an existing system account (`root`, `www-data`, …) |

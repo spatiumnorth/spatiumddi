@@ -13,7 +13,8 @@
  *
  * A third, `queue_evicted` (#2889), is loss like `socket_drop` one stage
  * later: DHCPv4 requests Kea read and then evicted from its full packet
- * queue during a burst. No Kea counter records it; the agent derives it.
+ * queue during a burst. The agent reads Kea's count of it, or derives it on a
+ * Kea that keeps none.
  *
  * So everything user-facing reads `socket_drop` + `queue_evicted`, never
  * `receive_drop`. Extracted from the

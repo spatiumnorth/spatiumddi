@@ -25,6 +25,9 @@ tree may have changed between preview and commit):
 6. **Block resize: children must still fit.** Mathematically redundant
    (old ⊂ new ⇒ children ⊂ new) but re-checked as a belt-and-braces.
 7. **Space immutable.** ``space_id`` never changes during a resize.
+8. **No DHCP overlap in a server group** (subnets). The new CIDR may not
+   overlap another active scope of a group an active scope of this subnet is
+   in, in any IP space (#844, #7270).
 
 Side-effects committed atomically with the CIDR change:
 
@@ -43,8 +46,8 @@ Side-effects committed atomically with the CIDR change:
   coverage is backfilled — this is idempotent if the zone already exists.
 * Wake every agent-based DHCP server that serves a scope on this subnet so
   its long-poll picks up the shifted bundle ETag (no ``apply_config`` op:
-  #5627). Agentless (Windows DHCP read-only) drivers are skipped — they have
-  no write path.
+  #5627). Agentless (Windows DHCP) drivers are skipped — they poll for no
+  bundle.
 * Update block utilization rollups.
 
 Concurrency:
@@ -92,6 +95,7 @@ from app.models.dhcp import (
 )
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress, IPBlock, Subnet
+from app.services.dhcp.scope_overlap import resize_overlap_refusals
 from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
@@ -105,6 +109,7 @@ from app.services.ipam.subnet_placeholders import (
     gateway_target_problem,
     registry_referenced_ip_ids,
 )
+from app.services.lock_order import lock_ipam_spaces
 
 logger = structlog.get_logger(__name__)
 
@@ -669,6 +674,7 @@ async def preview_subnet_resize(
     new_cidr: str,
     *,
     move_gateway_to_first_usable: bool = False,
+    current_user: Any | None = None,
 ) -> SubnetResizePreview:
     """Compute the blast radius of resizing ``subnet`` to ``new_cidr``.
 
@@ -765,6 +771,12 @@ async def preview_subnet_resize(
         )
         conflicts.extend(await _parent_containment_conflicts_subnet(db, subnet, new_net))
         conflicts.extend(
+            ResizeConflict(type="dhcp_scope_overlap", detail=d)
+            for d in await resize_overlap_refusals(
+                db, [subnet.id], canonical_new, user=current_user
+            )
+        )
+        conflicts.extend(
             ResizeConflict(
                 type="host_on_new_boundary", detail=d.replace(" first.", " before resizing.")
             )
@@ -843,11 +855,10 @@ async def preview_subnet_resize(
 
     active_leases = 0
     if scope_ids:
+        # An HA pair reports each lease once per member (#6889).
         active_leases = (
             await db.scalar(
-                select(func.count())
-                .select_from(DHCPLease)
-                .where(
+                select(func.count(func.distinct(DHCPLease.ip_address))).where(
                     DHCPLease.scope_id.in_(scope_ids),
                     DHCPLease.state == "active",
                 )
@@ -1155,7 +1166,7 @@ async def commit_subnet_resize(
     5. Re-create default-named placeholder rows at the new boundaries.
     6. ``ensure_reverse_zones_for_subnet`` — idempotent backfill.
     7. Bump DHCP config bundles on any agent-based server serving a scope
-       on this subnet. Skip agentless (Windows DHCP read-only) drivers.
+       on this subnet. Skip agentless (Windows DHCP) drivers.
     8. Update block utilization rollup.
     """
     # Lazy import to avoid the router → service → router cycle.
@@ -1170,6 +1181,8 @@ async def commit_subnet_resize(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [subnet.space_id])
 
     old_net = _parse_cidr(str(subnet.network), label="subnet")
     new_net = _parse_cidr(new_cidr, label="new CIDR")
@@ -1236,6 +1249,9 @@ async def commit_subnet_resize(
     parent_conflicts = await _parent_containment_conflicts_subnet(db, subnet, new_net)
     if parent_conflicts:
         raise ResizeError(parent_conflicts[0].detail, status_code=422)
+    unserved = await resize_overlap_refusals(db, [subnet.id], canonical_new, user=current_user)
+    if unserved:
+        raise ResizeError(" ".join(unserved), status_code=409)
     # Only a boundary the resize moves onto a host is refused: a host already
     # on the old network address (skip_auto_addresses, or an IPv6 subnet from
     # before #506) stays where it was when the network address does not move.
@@ -1447,7 +1463,7 @@ async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) 
     for server in servers:
         if server is None or server.id in seen:
             continue
-        # Agentless (Windows DHCP read-only) has no write path — skip.
+        # Agentless (Windows DHCP) servers poll for no bundle — skip.
         if is_agentless(server.driver):
             continue
         collect_wake(dhcp_server_channel(server.id))
@@ -1482,6 +1498,8 @@ async def commit_block_resize(
             "Another operation is already in progress for this block. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [block.space_id])
 
     old_net = _parse_cidr(str(block.network), label="block")
     new_net = _parse_cidr(new_cidr, label="new CIDR")

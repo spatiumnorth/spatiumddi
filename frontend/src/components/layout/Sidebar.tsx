@@ -354,7 +354,7 @@ export function Sidebar({
   const pendingChangeCount = useQuery({
     queryKey: ["change-requests", "pending-count"],
     queryFn: changeRequestsApi.countPending,
-    enabled: approvalsOn && canApproveRequests,
+    enabled: approvalsOn && canApproveRequests && !tenantUser,
     refetchInterval: pollUnlessRefused(30000),
   }).data;
 

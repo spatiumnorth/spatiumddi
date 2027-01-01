@@ -154,11 +154,12 @@ async def _records(db: AsyncSession, row_id: uuid.UUID) -> set[tuple[str, str]]:
 
 async def _new_static(db: AsyncSession, ids: dict) -> DHCPStaticAssignment:
     res = await db.execute(
-        select(DHCPStaticAssignment)
-        .join(DHCPScope)
-        .where(DHCPScope.group_id == ids["group_id"], DHCPScope.id != ids["scope_id"])
+        select(DHCPStaticAssignment).join(DHCPScope).where(DHCPScope.group_id == ids["group_id"])
     )
-    return res.scalars().one()
+    st = res.scalars().one()
+    # The scope row stays (#6677); the reservation is the file's new one.
+    assert st.scope_id == ids["scope_id"]
+    return st
 
 
 @pytest.mark.asyncio

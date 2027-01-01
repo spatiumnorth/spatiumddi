@@ -1,10 +1,9 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import { Field } from "@/components/ui/field";
 import { countNoun } from "@/lib/count-noun";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { ListEmpty } from "@/components/ui/list-read-error";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -15,6 +14,8 @@ import {
   type DomainWhoisState,
   formatApiError,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { whoisNaText } from "@/lib/domainWhois";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
@@ -259,22 +260,16 @@ function DomainEditorModal({
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {own.customer && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">
-                Customer
-              </label>
+            <Field label="Customer">
               <CustomerPicker
                 className={inputCls}
                 value={customerId}
                 onChange={setCustomerId}
               />
-            </div>
+            </Field>
           )}
           {own.provider && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">
-                Registrar (Provider)
-              </label>
+            <Field label="Registrar (Provider)">
               <ProviderPicker
                 className={inputCls}
                 value={registrarProviderId}
@@ -285,7 +280,7 @@ function DomainEditorModal({
                 FK successor to the freeform registrar text. Pick a Provider of
                 kind "registrar".
               </p>
-            </div>
+            </Field>
           )}
         </div>
         <div className="space-y-1">
@@ -411,6 +406,12 @@ export function DomainsPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
+  const confirmBulk = useConfirmAction<string[]>();
+  // The selection bar, and the button that asked, go when a bulk delete
+  // succeeds: focus then lands on the select-all box (#5121, #5208).
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const focusSelectAll = useRef(false);
   const del = useMutation({
     mutationFn: (id: string) => domainsApi.delete(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
@@ -454,11 +455,16 @@ export function DomainsPage() {
     onSettled: () => qc.invalidateQueries({ queryKey: ["domains"] }),
   });
 
+  useEffect(() => {
+    if (confirmBulk.open || !focusSelectAll.current) return;
+    focusSelectAll.current = false;
+    selectAllRef.current?.focus();
+  }, [confirmBulk.open]);
+
   // A bulk action's message is about the selection it ran on; changing the
   // selection clears it (#5274). Only a settled error is cleared, so an
   // in-flight request keeps its pending state.
   function clearBulkErrors() {
-    if (bulkDel.isError) bulkDel.reset();
     if (bulkRefresh.isError) bulkRefresh.reset();
   }
 
@@ -580,25 +586,8 @@ export function DomainsPage() {
                 {bulkRefresh.isPending ? "Refreshing…" : "Bulk refresh WHOIS"}
               </button>
               <button
-                onClick={(e) => {
-                  // aria-disabled, not disabled: the button keeps focus
-                  // until the bar goes and the hand-off moves it (#5208).
-                  if (bulkDel.isPending) return;
-                  if (
-                    confirm(
-                      `Delete ${selected.size} selected domain(s)? This cannot be undone.`,
-                    )
-                  ) {
-                    // The bar goes when the selection clears (#5121), once
-                    // the request answers, however long that takes (#5208).
-                    const settled = bulkDel
-                      .mutateAsync(Array.from(selected))
-                      .catch(() => {});
-                    handOffFocusOnRemove(e.currentTarget, undefined, settled);
-                  }
-                }}
-                aria-disabled={bulkDel.isPending}
-                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 dark:hover:bg-red-950/30"
+                onClick={() => confirmBulk.ask(Array.from(selected))}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-red-950/30"
                 {...deleteGate}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -607,14 +596,9 @@ export function DomainsPage() {
             </div>
           </div>
         )}
-        {/* A refused or failed bulk action says why (#5274). Each message
-            clears when its button is pressed again, on success, or when the
-            selection changes. */}
-        <FormError>
-          {bulkDel.error != null
-            ? formatApiError(bulkDel.error, "Bulk delete failed")
-            : null}
-        </FormError>
+        {/* A refused or failed bulk refresh says why (#5274); the message
+            clears when the button is pressed again, on success, or when the
+            selection changes. A bulk delete says it in its dialog. */}
         <FormError>
           {bulkRefresh.error != null
             ? formatApiError(bulkRefresh.error, "Bulk refresh WHOIS failed")
@@ -629,6 +613,7 @@ export function DomainsPage() {
                 <th className="px-3 py-2 text-left">
                   <input
                     type="checkbox"
+                    ref={selectAllRef}
                     aria-label="Select all"
                     checked={items.length > 0 && selected.size === items.length}
                     onChange={toggleSelectAll}
@@ -690,14 +675,7 @@ export function DomainsPage() {
                   onToggleSelect={() => toggleSelect(d.id)}
                   onEdit={() => setEditing(d)}
                   onDelete={() => {
-                    if (
-                      confirm(
-                        `Delete domain "${d.name}"? This cannot be undone.`,
-                      )
-                    ) {
-                      armRemovalFocus();
-                      del.mutate(d.id);
-                    }
+                    confirmDelete.ask(d);
                   }}
                   onRefresh={() => refresh.mutate(d.id)}
                   refreshing={refreshingId === d.id && refresh.isPending}
@@ -729,6 +707,43 @@ export function DomainsPage() {
           )}
         </FreshEdit>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete domain"
+        message={`Delete domain "${confirmDelete.target?.name}"? This cannot be undone.`}
+        confirmLabel={"Delete domain"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() => confirmDelete.run((d) => del.mutateAsync(d.id))}
+        onClose={confirmDelete.close}
+      />
+      <ConfirmModal
+        open={confirmBulk.open}
+        title="Delete selected domains"
+        message={`Delete ${confirmBulk.target?.length} selected domain(s)? This cannot be undone.`}
+        confirmLabel={`Delete ${countNoun(confirmBulk.target?.length ?? 0, "domain")}`}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmBulk.loading}
+        error={
+          confirmBulk.error
+            ? formatApiError(confirmBulk.error, "Bulk delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmBulk.run(async (ids) => {
+            await bulkDel.mutateAsync(ids);
+            focusSelectAll.current = true;
+          })
+        }
+        onClose={confirmBulk.close}
+      />
     </div>
   );
 }
@@ -804,10 +819,15 @@ function DomainRow({
         )}
       </td>
       <td className="px-3 py-2">
-        {domain.dnssec_signed ? (
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        {domain.dnssec_status === "signed" ? (
+          <CheckCircle2
+            aria-label="Signed"
+            className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+          />
         ) : (
-          <span className="text-xs text-muted-foreground">—</span>
+          <span className="whitespace-nowrap text-xs text-muted-foreground">
+            {domain.dnssec_status === "unsigned" ? "Unsigned" : "Not checked"}
+          </span>
         )}
       </td>
       <td className="px-3 py-2 text-xs text-muted-foreground tabular-nums whitespace-nowrap">

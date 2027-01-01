@@ -1150,6 +1150,27 @@ without one it holds the api at `minReplicas`. Install
 workload defines an HPA — `frontend` / `worker` are fixed-replica Deployments
 (scale by editing `*.replicas`) and `beat` is a hard singleton.
 
+### Worker liveness probe and restarts
+
+The worker has no HTTP listener. Its liveness probe runs
+`python -m app.worker_liveness`, which pings that one worker through Redis,
+every 60 s with 60 s to answer, and restarts the container after three
+failures in a row. The same probe is in the Helm chart (and so on the
+appliance) and in `k8s/base/`.
+
+| What happens | When the container is restarted |
+|---|---|
+| The worker's main process hangs, or it stops taking messages | 2.5 to 3.5 minutes later, plus up to 90 s (`terminationGracePeriodSeconds`) if it does not act on the stop |
+| Redis cannot be reached | not for 300 s; then after three more failures, about 7 to 9 minutes into the outage |
+| The node or the container is short of CPU | not, as long as one probe in three answers: it has 50 s, of which the worker's answer may take 20 s |
+| All pool children are stuck, the main process is fine | not: the ping is answered by the main process |
+
+A restart from the probe can look like an ordinary stop: exit code 0, reason
+`Completed`, `Warm shutdown` in the log. A main process that is really hung
+cannot act on the stop and is killed after the 90 s: exit code 137, reason
+`Error`. Either way the pod's events say `failed liveness probe`. A task that
+is running gets those 90 s to finish.
+
 ### Worker `NET_RAW`
 
 `nmap`'s SYN scans and `-O` OS detection (the device-profiling auto-nmap path)
@@ -1333,8 +1354,21 @@ Set `redis.kind: sentinel` to render a StatefulSet where each pod runs a
 sentinels which pod is the master and replicates from it (or starts as master
 when they name the pod itself); only when no sentinel answers, the whole set
 starting cold, does pod-0 start as master with the rest replicating from it.
+A pod on a new, empty volume does not become the master while another copy has
+data. It stays in `Init` until one of those is the master (#6861). While the
+sentinels name a master that does not answer, a pod waits too: for a minute, and
+with an empty volume as long as another copy has data. Once that master has been
+gone for 30 seconds and twice `redis.sentinel.downAfterMs` (40 s together), the
+pod asks the sentinels for another one (#6858). When all pods start at once, as
+after a power cut, `redis-0` is the master. If it does not come, the others
+choose another one, about two minutes after they started. If a pod stays in
+`Init` for longer than that, see
+[Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
 The sentinels elect a new master and fail over automatically. The api / worker / beat pick up a `sentinel://` URL and resolve
-the live master through the sentinels — no static master Service needed.
+the live master through the sentinels — no static master Service needed. Their
+settings name every sentinel, so when one does not answer the next one is asked
+(#7103). `REDIS_URL` has them in one URL, with commas. `CELERY_BROKER_URL` and
+`CELERY_RESULT_BACKEND` have a whole URL for each, joined with `;`.
 
 ```yaml
 redis:
@@ -1344,8 +1378,49 @@ redis:
     replicas: 3         # quorum = floor(replicas/2)+1 = 2 at 3 replicas
     masterName: mymaster
     downAfterMs: 5000
-    failoverTimeoutMs: 60000
+    failoverTimeoutMs: 20000  # a failover that failed is tried again after twice this
+    minReadySeconds: 30  # a rolling restart waits this long after each pod
 ```
+
+**A rolling restart (#6935).** `kubectl rollout restart`, or an upgrade that
+changes these pods, restarts them one by one, the last one first, and waits 30
+seconds after each. With three pods that takes about a minute and a half. In the
+30 seconds the new sentinel hears which pod is the master, and the others find
+the new pod by its name. When the pod of the master restarts, the sentinels promote another
+one, which takes 7 to 8 seconds. The pod waits for that in `Init`, for 15 seconds
+at the most, and then follows the new master. It would be a second one otherwise,
+until the sentinels tell it to follow, and what was written to it would be lost.
+
+**A split vote (#6941).** When the node of the master is lost, two sentinels are
+left, and it takes both votes to make another pod the master. Redis has one after
+6 to 8 seconds as a rule. Now and then both begin at the same moment, each votes
+for itself, and nobody has a majority. They try again after twice their
+`failover-timeout`, so Redis has a master about 50 seconds after the loss then.
+That timeout is `redis.sentinel.failoverTimeoutMs`, and each pod adds a second
+more than the one before it, so that the next vote is not split as well.
+
+Before 1.1.2 it was 60000, and Redis had no master for two minutes or longer. An
+upgrade with `--reuse-values` keeps that number: add
+`--set redis.sentinel.failoverTimeoutMs=20000`, or use `--reset-then-reuse-values`.
+A number of your own is kept too, and the pods add their second to it. Do not go
+below 10000: a sentinel that gave its vote away begins a failover of its own after
+twice that time, and the one it voted for can need 15 seconds. The pods read the
+number when they start. The upgrade to 1.1.2 restarts them, but a change of this value
+alone does not: do a rolling restart after it.
+
+When only the pod of the master restarted, and the vote was split, it does not wait
+for the next one: it starts as the master again 15 seconds after the loss, or at once
+when it is back later than that. Only a pod that is back 25 to 55 seconds after the
+loss, so shortly before the next vote, waits for that in `Init`, for 30 seconds at
+the most, and follows the new master.
+
+**A sentinel that stood still (#7153).** When a sentinel stands still for more than
+two seconds, on a busy machine for instance, it only watches for the next 30, and the
+others cannot choose without it. When the 30 seconds are over, they do, if they have
+not found the pod of the old master again by then. That can take them 20 seconds after
+its start. So a pod that would start as the master with less time left than that waits
+in `Init` until 5 seconds after the end, for 25 seconds at the most, and follows the
+new master.
 
 **Hard-power-loss hardening (#590).** Redis here is cache + Celery
 broker; Postgres is the store of record. Three changes make a single
@@ -1405,7 +1480,10 @@ worker outage on each rollout, as its frontend already does with
 > **The raw HA prototypes in `k8s/ha/`** (`postgres-cluster.yaml`,
 > `redis-sentinel.yaml`) are non-Helm references — useful if you're
 > assembling manifests by hand rather than using the chart. The chart's
-> `kind`-gated templates supersede them for Helm installs. The third file
+> `kind`-gated templates supersede them for Helm installs.
+> `redis-sentinel.yaml` starts its pods with the chart's script, so what
+> [Redis — Sentinel](#redis--sentinel) says of starts, restarts and votes is
+> true of it as well (#6981). The third file
 > there, `postgres-docker-compose.yaml`, is a Docker Compose overlay, not a
 > Kubernetes manifest, and does not work: Compose HA is unsupported in 1.0
 > (#1236).

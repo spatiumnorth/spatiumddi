@@ -73,6 +73,8 @@ from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
 from app.services.tenancy import find_space_by_name, session_scope
 
@@ -1238,6 +1240,10 @@ async def _commit_block(
         )
 
     existing = await _find_block(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_block(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1412,6 +1418,10 @@ async def _commit_subnet(
         )
 
     existing = await _find_subnet(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_subnet(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1427,6 +1437,7 @@ async def _commit_subnet(
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
         if vlan_id is not None and existing.vlan_ref_id is None:
             existing.vlan_ref_id = vlan_id
+            existing.vlan_id = imported.vlan_vid  # the tag goes with the row (#6533)
         _audit(
             db,
             actor=actor,
@@ -1468,6 +1479,7 @@ async def _commit_subnet(
         space_id=space_id,
         block_id=block_id,
         vlan_ref_id=vlan_id,
+        vlan_id=imported.vlan_vid if vlan_id is not None else None,
         network=cidr,
         name=imported.name or "",
         description=imported.description or "",
@@ -1559,6 +1571,7 @@ async def _commit_address(
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
             )
+        before_edit = edit_snapshot(existing)
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role
         # Fold a NetBox device/dns name to a valid LDH host name (#597) — a
@@ -1577,6 +1590,7 @@ async def _commit_address(
             existing.mac_address = _clean_mac(imported.mac_address)
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
+        stamp_operator_edit(existing, before_edit)  # #6870
         existing.import_source = _src()
         existing.imported_at = now
         _audit(

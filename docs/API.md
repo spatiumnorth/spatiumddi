@@ -450,6 +450,8 @@ Two narrowing mechanisms apply, both enforced in `deps.py`
   `{action, resource_type, resource_id}` triple (issue #374). At
   mint time the issuer must already hold the grant ("a token cannot
   grant more than its creator"), and the bound resource must exist.
+  Each grant's action holds on its own row, and a write must be to a bound row:
+  a bound token creates no zone or subnet.
   Over the Operator Copilot and MCP endpoint, a bound token reaches only
   the tools that narrow their answers to the bound zones / subnets
   (`honours_token_binding` in `app/services/ai/tools/base.py`); the rest
@@ -485,6 +487,32 @@ annotate a handler, then re-record with
 
 See [`features/AUTH.md`](features/AUTH.md) for the full auth provider,
 MFA, and session model.
+
+### Calls that ask for the password again
+
+Some calls hand out something that outlives the session, or load it, so the
+bearer token alone is not enough: the request body also carries
+`stepup_password` (an account with a local password) or `stepup_totp_code` (an
+account without one). This applies to API tokens as to sessions, and it is the
+token owner's password or code. An account that signs in through a directory or
+SSO must set up an authenticator first. Without it the answer is `403` with
+`X-Stepup-Required: true`; a wrong one is `403` without the header, and five
+wrong ones in 15 minutes are answered `429`. The backup calls that need it are
+listed in [`features/SYSTEM_ADMIN.md`](features/SYSTEM_ADMIN.md#what-asks-you-to-confirm-again).
+
+Two more sets of calls need it:
+
+| Call | When |
+|---|---|
+| `POST /appliance/appliances/{id}/approve` and `…/reauthorize` | Always, for an appliance not already approved. The body is new: these calls took none before |
+| `PUT /settings` | Only when the request adds a key to `ssh_authorized_keys`, loosens SSH access, or changes an `apt_*` setting other than the unattended-upgrade switches, blocklist and reboot time. Sending stored values back unchanged does not count, except a credential written out in the request (an `apt_auth` password, or one inside a proxy or source URL), which always asks |
+
+```bash
+# The password is read from a file only the script's user can read.
+jq -n --rawfile pw /etc/spatium/password '{stepup_password: ($pw | rtrimstr("\n"))}' |
+  curl -fsS -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -d @- "$BASE/api/v1/appliance/appliances/$APPLIANCE_ID/approve"
+```
 
 ---
 
@@ -738,7 +766,12 @@ prefix), and changes only when a v1 client can no longer talk to the
 server. The appliance installer uses `product` to check that the URL it was
 given is a control plane before it wipes a disk.
 
-A signed-in caller (a session or an API token) gets the full answer:
+A signed-in tenant user (a user of a group bound to a tenant, or a token
+pinned to one) gets `version` and nothing more: `restricted` is `false`, the
+release-check fields are null or `false` and the appliance fields are
+withheld, as in the anonymous answer (#6317).
+
+Any other signed-in caller (a session or an API token) gets the full answer:
 
 ```json
 {
@@ -835,6 +868,16 @@ with a `detail` field and the appropriate HTTP status code.
 structured object — e.g. a password-policy failure returns
 `{"detail": {"reason": "password_policy", "errors": [...]}}`, and an IP
 collision returns `{"detail": {"warnings": [...], "requires_confirmation": true}}`.
+
+Two `409`s on an appliance's own calls ask instead of refusing. `detail.code`
+says which, `detail.message` what it means, and the same request with the
+field below set to `true` goes on. Both are explained in
+[`deployment/APPLIANCE.md`](deployment/APPLIANCE.md).
+
+| `detail.code` | On | Goes on with |
+|---|---|---|
+| `schema_rollback_unsafe` | `POST /appliance/appliances/{id}/upgrade`, `…/set-next-boot`, `…/set-default-slot`, and `POST /appliance/slot-upgrade/rollback` | `acknowledge_schema_rollback` |
+| `control_plane_outage` | `POST /appliance/appliances/{id}/reboot` and `…/upgrade`, when the reboot takes the control plane away because another of its nodes is not Ready ([#6608](https://github.com/spatiumnorth/spatiumddi/issues/6608)) | `acknowledge_control_plane_outage` |
 
 Common status codes across the surface:
 

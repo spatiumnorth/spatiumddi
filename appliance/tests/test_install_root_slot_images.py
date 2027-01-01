@@ -155,6 +155,8 @@ def test_a_freshly_installed_slot_a_is_what_a_rollback_recopies(tmp_path, monkey
     shutil.rmtree(rig.mnt)
     shutil.copytree(root_a, rig.mnt, symlinks=True)  # mount of root_A as the rollback sees it
     monkeypatch.setattr(rig.mod.os, "geteuid", lambda: 0)
+    # #6071: the incomplete-write record has its own tests.
+    monkeypatch.setattr(rig.mod, "_slot_write_incomplete", lambda slot: False)
     monkeypatch.setattr(rig.mod, "detect_active_inactive", lambda: (dict(t.ACTIVE), dict(t.INACTIVE)))
     monkeypatch.setattr(rig.mod, "_sync_mirror_esp", lambda: None)
     monkeypatch.setattr(rig.mod, "_read_grubenv_default", lambda: "slot_a")

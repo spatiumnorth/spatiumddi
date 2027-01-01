@@ -1642,13 +1642,14 @@ async def test_cluster_verify_fails_when_no_deployment_matches(
     assert len(seen) == 1  # failed at once, did not poll to the timeout
 
 
-@pytest.mark.parametrize("code", [401, 403, 404])
+@pytest.mark.parametrize(("code", "polls"), [(401, 1), (403, 3), (404, 1)])
 @pytest.mark.asyncio
 async def test_cluster_verify_fails_fast_on_refused_list(
-    monkeypatch: pytest.MonkeyPatch, code: int
+    monkeypatch: pytest.MonkeyPatch, code: int, polls: int
 ) -> None:
     """Missing RBAC (or a wrong namespace) is not polled for ten minutes
-    and is not reported as skipped."""
+    and is not reported as skipped. #7249 — a 403 is polled twice more: an API
+    server that has just started gives one for a moment."""
     calls: list[str] = []
 
     def _list(selector: str, namespace: str | None = None) -> tuple[int, list[dict[str, Any]]]:
@@ -1663,7 +1664,7 @@ async def test_cluster_verify_fails_fast_on_refused_list(
     )
     assert step.ok is False
     assert str(code) in step.error and "RBAC" in step.error
-    assert len(calls) == 1
+    assert len(calls) == polls
 
 
 @pytest.mark.asyncio

@@ -34,7 +34,8 @@ async def resolve_binding_labels(
     ``label`` is None for kinds whose raw value already reads well (MAC,
     BSSID) and when the referenced row is gone; ``target_missing`` is True
     only in the latter case, so a caller can say "deleted" instead of
-    guessing.
+    guessing. A subnet in the Trash is not gone (its bindings come back with
+    a Restore), so it and its addresses keep their label, marked as such.
     """
     rows = list(rows)
     out: dict[uuid.UUID, tuple[str | None, bool]] = {}
@@ -46,16 +47,17 @@ async def resolve_binding_labels(
 
     ip_ids = {r.ip_address_id for r in rows if r.ip_address_id}
     ips = await _fetch(
-        select(IPAddress.id, IPAddress.address, Subnet.network)
+        select(IPAddress.id, IPAddress.address, Subnet.network, Subnet.deleted_at)
         .join(Subnet, Subnet.id == IPAddress.subnet_id)
-        .where(IPAddress.id.in_(ip_ids)),
+        .where(IPAddress.id.in_(ip_ids))
+        .execution_options(include_deleted=True),
         ip_ids,
     )
     sub_ids = {r.subnet_id for r in rows if r.subnet_id}
     subs = await _fetch(
-        select(Subnet.id, Subnet.network, Subnet.name).where(
-            Subnet.id.in_(sub_ids), Subnet.deleted_at.is_(None)
-        ),
+        select(Subnet.id, Subnet.network, Subnet.name, Subnet.deleted_at)
+        .where(Subnet.id.in_(sub_ids))
+        .execution_options(include_deleted=True),
         sub_ids,
     )
     vlan_ids = {r.vlan_ref_id for r in rows if r.vlan_ref_id}
@@ -81,13 +83,16 @@ async def resolve_binding_labels(
         if b.ip_address_id:
             hit = ips.get(b.ip_address_id)
             if hit:
-                label = f"{hit[0]} (subnet {hit[1]})"
+                trashed = ", in the Trash" if hit[2] else ""
+                label = f"{hit[0]} (subnet {hit[1]}{trashed})"
             else:
                 missing = True
         elif b.subnet_id:
             sub = subs.get(b.subnet_id)
             if sub:
                 label = _subnet_label(sub[0], sub[1])
+                if sub[2]:
+                    label += ", in the Trash"
             else:
                 missing = True
         elif b.vlan_ref_id:

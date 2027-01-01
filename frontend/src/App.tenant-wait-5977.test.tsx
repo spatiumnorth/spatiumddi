@@ -8,21 +8,32 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Outlet } from "react-router-dom";
 
 let ready = false;
+let tenantUser = false;
 vi.mock("@/hooks/useAuth", () => ({
   useAuth: () => ({ isAuthenticated: true, bootstrapping: false }),
 }));
 vi.mock("@/hooks/useTenantUser", () => ({
-  useTenantUserState: () => ({ tenantUser: false, ready }),
+  useTenantUserState: () => ({ tenantUser, ready }),
+}));
+vi.mock("@/pages/DashboardPage", () => ({
+  DashboardPage: () => <div data-testid="dashboard" />,
+}));
+vi.mock("@/pages/ipam/IPAMPage", () => ({
+  IPAMPage: () => <div data-testid="ipam" />,
 }));
 vi.mock("@/hooks/usePublicSettings", async () => ({
   ...(await vi.importActual<object>("@/hooks/usePublicSettings")),
   useBrandDocumentTitle: () => undefined,
 }));
 vi.mock("@/components/layout/AppLayout", () => ({
-  AppLayout: () => <div data-testid="app-chrome" />,
+  AppLayout: () => (
+    <div data-testid="app-chrome">
+      <Outlet />
+    </div>
+  ),
 }));
 
 const { default: App } = await import("./App");
@@ -30,6 +41,7 @@ const { default: App } = await import("./App");
 afterEach(() => {
   cleanup();
   ready = false;
+  tenantUser = false;
 });
 
 const renderIpam = () =>
@@ -49,5 +61,30 @@ describe("ProtectedRoute waits for the tenant answer (#5977)", () => {
     ready = true;
     renderIpam();
     expect(screen.getByTestId("app-chrome")).toBeTruthy();
+  });
+});
+
+// A sign-in lands on /dashboard, whose panels read what the API refuses a
+// tenant user, each refusal a `denied` audit row (#6316).
+describe("the dashboard route (#6316)", () => {
+  const renderDashboard = () =>
+    render(
+      <MemoryRouter initialEntries={["/dashboard"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+  it("sends a tenant user to IPAM without drawing the dashboard", async () => {
+    ready = true;
+    tenantUser = true;
+    renderDashboard();
+    expect(await screen.findByTestId("ipam")).toBeTruthy();
+    expect(screen.queryByTestId("dashboard")).toBeNull();
+  });
+
+  it("draws it for anyone else", async () => {
+    ready = true;
+    renderDashboard();
+    expect(await screen.findByTestId("dashboard")).toBeTruthy();
   });
 });
