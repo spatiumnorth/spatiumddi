@@ -14999,8 +14999,15 @@ function buildBlockTree(
   subnets: Subnet[],
   parentId: string | null,
 ): BlockNode[] {
+  // At the top, also a block whose parent is not in the list: a person who may
+  // read single blocks gets those and no others (#3039, #7324).
+  const listed = parentId === null && new Set(blocks.map((b) => b.id));
   return blocks
-    .filter((b) => b.parent_block_id === parentId)
+    .filter((b) =>
+      listed
+        ? b.parent_block_id === null || !listed.has(b.parent_block_id)
+        : b.parent_block_id === parentId,
+    )
     .map((b) => ({
       block: b,
       children: buildBlockTree(blocks, subnets, b.id),

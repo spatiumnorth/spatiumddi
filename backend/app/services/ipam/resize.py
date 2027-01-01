@@ -434,14 +434,24 @@ async def _overlap_conflicts_space_blocks_for_subnet(
     it; those are supplied in ``exclude_block_ids`` and filtered out.
     Anything else (cousins, nested children of ancestors) is a true conflict
     — the subnet would claim address space already attributed to a block.
+
+    Except a block around the subnet's own one that is not its ancestor: an
+    integration used to leave its private block beside the blocks inside it
+    (#7324). It held the subnet's whole range before, and holds it after.
     """
     q = (
-        "SELECT id, network FROM ip_block "
-        "WHERE space_id = CAST(:space_id AS uuid) "
-        "AND network && CAST(:network AS cidr) "
-        "AND deleted_at IS NULL"  # raw SQL skips the ORM soft-delete filter (#490)
+        "SELECT b.id, b.network FROM ip_block b "
+        "WHERE b.space_id = CAST(:space_id AS uuid) "
+        "AND b.network && CAST(:network AS cidr) "
+        "AND b.deleted_at IS NULL "  # raw SQL skips the ORM soft-delete filter (#490)
+        "AND NOT EXISTS (SELECT 1 FROM ip_block own "
+        "WHERE own.id = ANY(CAST(:own AS uuid[])) AND own.network <<= b.network)"
     )
-    params: dict[str, Any] = {"space_id": str(space_id), "network": new_cidr}
+    params: dict[str, Any] = {
+        "space_id": str(space_id),
+        "network": new_cidr,
+        "own": [str(block_id) for block_id in exclude_block_ids],
+    }
     rows = (await db.execute(text(q), params)).fetchall()
     conflicts: list[ResizeConflict] = []
     for row in rows:
@@ -484,11 +494,15 @@ async def _overlap_conflicts_space_blocks(
     refused every nested block's growth with its own parent named as the
     obstacle. Whether the new CIDR still fits inside the parent is
     ``_parent_containment_conflicts_block``'s question, asked on its own.
+
+    So is any other block around the whole new CIDR: it stood around the
+    block before as well (#7324, see the check for a subnet above).
     """
     q = (
         "SELECT id, network FROM ip_block "
         "WHERE space_id = CAST(:space_id AS uuid) "
         "AND network && CAST(:network AS cidr) "
+        "AND NOT network >> CAST(:network AS cidr) "
         "AND deleted_at IS NULL"  # raw SQL skips the ORM soft-delete filter (#490)
     )
     params: dict[str, Any] = {"space_id": str(space_id), "network": new_cidr}
