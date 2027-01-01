@@ -3079,6 +3079,17 @@ def _static_audit_value(
     }
 
 
+def removed_static_value(st: DHCPStaticAssignment) -> dict[str, Any]:
+    """The ``old_value`` of a removed reservation's audit row."""
+    return {
+        "scope_id": str(st.scope_id),
+        "ip_address": str(st.ip_address),
+        "mac_address": str(st.mac_address) if st.mac_address else None,
+        "duid": st.duid,
+        "hostname": st.hostname or "",
+    }
+
+
 def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssignment) -> None:
     """Audit a reservation removed as a side effect of an IPAM delete
     (GHSA-hxpx-gjqf-6p4f): the same ``dhcp_static_assignment`` row the
@@ -3090,13 +3101,7 @@ def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssi
         static_id=st.id,
         mac=_identity_label(st),
         ip=str(st.ip_address),
-        old_value={
-            "scope_id": str(st.scope_id),
-            "ip_address": str(st.ip_address),
-            "mac_address": str(st.mac_address) if st.mac_address else None,
-            "duid": st.duid,
-            "hostname": st.hostname or "",
-        },
+        old_value=removed_static_value(st),
     )
 
 

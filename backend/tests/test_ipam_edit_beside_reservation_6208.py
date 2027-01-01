@@ -117,3 +117,22 @@ async def test_a_rename_beside_a_delete_of_the_reservation_does_not_bring_it_bac
         assert getattr(renamed, "status_code", None) == 404, repr(renamed)
     else:
         assert left.status != "static_dhcp"
+
+
+async def test_a_reservation_is_taken_off_the_server_under_the_lock_of_its_address(
+    client: AsyncClient, db_session: AsyncSession, engine: AsyncEngine, race: Race
+) -> None:
+    """Pushed before the lock, a rename still saw the reservation and put it on
+    the Windows server again after the delete had taken it off."""
+    net = await make_net(client, db_session, 113)
+    static_id, address_id = await _reservation(db_session, engine, net)
+
+    async def _delete(db: AsyncSession, user: User) -> Any:
+        return await statics.delete_static(static_id, db, user)
+
+    # Held before the removal is sent to the server: the rename has to wait.
+    race.hold(statics, "push_static_change")
+    deleted, _renamed = await race.run(net.user_id, _delete, rename(address_id))
+
+    assert not isinstance(deleted, BaseException), repr(deleted)
+    assert race.parked is True
