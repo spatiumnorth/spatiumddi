@@ -704,6 +704,22 @@ class FortiGateDHCPDriver(AgentlessDHCPDriverBase):
             if resp.status_code != 404:
                 self._unwrap(resp)
 
+    async def _scope_state(
+        self, server: Any, creds: dict[str, Any], subnet_cidr: str
+    ) -> tuple[bool, bool]:
+        net = ipaddress.ip_network(subnet_cidr, strict=False)
+        async with self._client(server, creds) as client:
+            names = {
+                iface["name"]
+                for iface in await self._list_interface_cidrs(client)
+                if ipaddress.ip_network(iface["cidr"], strict=False) == net
+            }
+            if not names:
+                return False, False
+            body = self._unwrap(await client.get("/cmdb/system.dhcp/server"))
+        ours = [s for s in body.get("results") or [] if s.get("interface") in names]
+        return bool(ours), any(s.get("status") != "disable" for s in ours)
+
     async def _get_leases(self, server: Any, creds: dict[str, Any]) -> list[dict[str, Any]]:
         async with self._client(server, creds) as client:
             resp = await client.get("/monitor/system/dhcp")

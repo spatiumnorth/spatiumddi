@@ -268,7 +268,7 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     return or_(*torn)
 
 
-async def _push_agentless_scope_deletes(db: AsyncSession, batch: Any) -> set[UUID]:
+async def _push_agentless_scope_deletes(db: AsyncSession, batch: Any, user: User) -> set[UUID]:
     """Remove every DHCP scope in a soft-delete batch from its agentless members.
 
     Soft-delete means "stop serving", and that has to hold on every backend.
@@ -291,13 +291,11 @@ async def _push_agentless_scope_deletes(db: AsyncSession, batch: Any) -> set[UUI
     Returns the group ids whose agents should be woken after the commit.
     """
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
-    from app.services.dhcp.windows_writethrough import push_scope_delete  # noqa: PLC0415
+    from app.services.dhcp.scope_removal import remove_scopes  # noqa: PLC0415
 
-    group_ids: set[UUID] = set()
-    for row in batch.rows:
-        if isinstance(row.obj, DHCPScope):
-            await push_scope_delete(db, row.obj)
-            group_ids.add(row.obj.group_id)
+    scopes = [row.obj for row in batch.rows if isinstance(row.obj, DHCPScope)]
+    group_ids = {scope.group_id for scope in scopes}
+    await remove_scopes(db, scopes, user=user)
     return group_ids
 
 
@@ -556,7 +554,7 @@ async def _apply_delete_subnet(
     from app.models.dhcp import DHCPScope, DHCPServer
     from app.models.ipam import Subnet
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope
-    from app.services.dhcp.windows_writethrough import push_scope_delete
+    from app.services.dhcp.scope_removal import remove_scopes  # noqa: PLC0415
     from app.services.dns.record_ops import retract_trashed_subnet_records
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
@@ -596,7 +594,7 @@ async def _apply_delete_subnet(
         _retired, _relinked, dns_wake_group_ids = await retire_auto_reverse_zones(
             db, subnet, batch=batch
         )
-        wake_group_ids = await _push_agentless_scope_deletes(db, batch)
+        wake_group_ids = await _push_agentless_scope_deletes(db, batch, user)
         touched: set[UUID] = set()  # recounted last, before commit (#3354)
         await _purge_leases_for_scope_batch(db, batch, touched, user)
         scope_ids = _batch_scope_ids(batch)
@@ -736,8 +734,10 @@ async def _apply_delete_subnet(
                 },
             )
         )
+    # All of them before any teardown, so that a refusal can put back what was
+    # removed (#7575).
+    await remove_scopes(db, scope_rows, user=user)
     for scope in scope_rows:
-        await push_scope_delete(db, scope)
         # Leases have a nullable ON DELETE SET NULL backlink to the scope, so the
         # subnet cascade would leave them scopeless survivors — purge them (and
         # their mirrors + DDNS) here, before db.delete(subnet). Static mirrors go
@@ -951,7 +951,7 @@ async def _apply_delete_block(
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
-    wake_group_ids = await _push_agentless_scope_deletes(db, batch)
+    wake_group_ids = await _push_agentless_scope_deletes(db, batch, user)
     touched: set[UUID] = set()  # recounted last, before commit (#3354)
     await _purge_leases_for_scope_batch(db, batch, touched, user)
     scope_ids = _batch_scope_ids(batch)
@@ -1188,7 +1188,7 @@ async def _apply_delete_space(
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
-    wake_group_ids = await _push_agentless_scope_deletes(db, batch)
+    wake_group_ids = await _push_agentless_scope_deletes(db, batch, user)
     touched: set[UUID] = set()  # recounted last, before commit (#3354)
     await _purge_leases_for_scope_batch(db, batch, touched, user)
     scope_ids = _batch_scope_ids(batch)
@@ -1716,8 +1716,8 @@ async def _apply_delete_scope(
     from app.core.agent_wake import collect_wake, dhcp_group_channel, publish_wake
     from app.models.dhcp import DHCPScope
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope, scope_lease_counts
+    from app.services.dhcp.scope_removal import remove_scopes  # noqa: PLC0415
     from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics
-    from app.services.dhcp.windows_writethrough import push_scope_delete
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
     # Parity with the route (#8): soft-delete on ``delete`` on ``dhcp_scope``
@@ -1775,7 +1775,7 @@ async def _apply_delete_scope(
     # box forever: not removed by the trash permanent-delete (which skips the
     # write-through hooks) nor by the purge sweep (a Core DELETE that runs no
     # Python). Fire it on both paths.
-    await push_scope_delete(db, scope)
+    await remove_scopes(db, [scope], user=user)
 
     # Tear down the scope's DHCP-derived rows that the soft-delete batch / FK
     # CASCADE do NOT cover: dynamic leases (only a nullable ON DELETE SET NULL

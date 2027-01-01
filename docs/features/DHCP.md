@@ -956,6 +956,26 @@ type added to `_collect_descendants` cannot silently skip it. Order is
 load-bearing: the push runs *before* `apply_soft_delete` stamps the batch, or the
 global filter would hide the subnet the push needs to resolve the scope's CIDR.
 
+**A delete that a server refuses half way is put back** (#7575). A Delete of a
+block, space or subnet, and of a single scope with more than one agentless
+server, first reads every scope on every Windows DHCP server and FortiGate and
+refuses, with nothing changed, one it can see will not go (a failover
+relationship it cannot take the scope out of, a server that does not answer).
+When a removal is refused later, what this Delete had already removed is written
+again from SpatiumDDI's rows, to the servers that held it, switched on or off as
+it was there. A scope that cannot be written again, or for which there is no
+time left (about 50 s after the start, and at least 15 s), is named in the
+answer, with the server that lacks it and an audit row. It is **stored switched
+off** only when no member of the group is left that serves it; while a Kea
+member, another Windows server or a FortiGate still does, or a member without an
+agent cannot be read, it stays on. A save in Edit Scope with a change (a word in
+the description is enough) sends it again with its reservations and exclusions,
+except to one of several Windows servers of a group: add it there to a failover
+relationship in the group's Windows failover panel, or create it in Windows. A
+write that timed out may still arrive on the server. A Delete of several
+addresses refused by a FortiGate sends the reservations again, and follows the
+same rule when that fails.
+
 **Restore pushes the inverse** — `push_scope_restore` re-creates the scope, its
 exclusions, and its reservations on every Windows member. It is
 best-effort by design (failures are logged, not raised): a `502` from an
@@ -2670,7 +2690,7 @@ There is no config push: Windows DHCP has no whole-config entry point. Scopes (w
 
 Everything above treats Windows as a supported *backend*. When the goal is to stop using it, the guided **Windows cutover** surface (feature module `migration.cutover`, ships **disabled**, `/api/v1/migration/cutover`, superadmin) drives the switch per scope: parity against the live server (lease time, pools, reservations, options), the lease handover, the switch itself, and a decommission checklist.
 
-Two things matter here. The **lease handover** exists because the DHCP importer (§8) deliberately skips live leases — so a naive switch hands clients to a Kea with an empty lease database, and the first renewal offers a fresh pool address to a client still using the one Windows gave it. The handover promotes each live Windows lease to a reservation (stamped `import_source="windows_cutover"`) so a renewing client keeps the address it already holds. And the **switch is ordered**: the Windows scope is deactivated *before* the managed scope is activated, so the two never answer the same subnet at once; if the managed side then fails to come up, the Windows scope is re-activated. Rollback reverses it, with the recovery-time expectation stated as the scope's lease time. See [MIGRATION.md](MIGRATION.md#windows--spatiumddi-cutover-756).
+Two things matter here. The **lease handover** exists because the DHCP importer (§8) deliberately skips live leases — so a naive switch hands clients to a Kea with an empty lease database, and the first renewal offers a fresh pool address to a client still using the one Windows gave it. The handover promotes each live Windows lease to a reservation (stamped `import_source="windows_cutover"`) so a renewing client keeps the address it already holds. And the **switch is ordered**: the Windows scope is deactivated *before* the managed scope is activated, so the two never answer the same subnet at once; if the managed side then fails to come up, the Windows scope is re-activated. A Windows DHCP server or a FortiGate as the managed side has no agent: the handover, the switch and the way back write the scope to it, and the old server is activated again only once that one reads switched off. Rollback reverses it, with the recovery-time expectation stated as the scope's lease time. See [MIGRATION.md](MIGRATION.md#windows--spatiumddi-cutover-756).
 
 ### 15.8 Two or more Windows servers in one group (issue #1110)
 
