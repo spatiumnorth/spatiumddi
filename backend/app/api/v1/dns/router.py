@@ -337,6 +337,7 @@ from app.services.dns.tsig import (
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
 from app.services.dns.zone_apex import apex_name_length_error, served_apex_for_zones
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
 from app.services.dns.zone_guards import soa_field_error, zone_name_taken
 from app.services.dns.zone_move import (
@@ -375,6 +376,7 @@ from app.services.ipam.zone_binding import prune_group_ids, prune_zone_ids
 from app.services.lock_order import (
     address_ids_of_records,
     lock_addresses_before,
+    lock_dns_group_names,
     lock_zone_rows,
 )
 from app.services.log_stream_forward import prune_filter_ids
@@ -5702,6 +5704,9 @@ async def _stage_options_update(
     changes applied and the values they replaced.
     """
     await _require_group(group_id, db)
+    # #7485 — before the row and the names are read.
+    if body.model_fields_set & {*ADDRESS_MATCH_LIST_OPTIONS, "also_notify"}:
+        await lock_dns_group_names(db, [group_id], exclusive=False)
     opts = await _load_options(group_id, db)
     stored_opts = opts
     if not opts:
@@ -6204,6 +6209,7 @@ async def create_acl(
     group_id: uuid.UUID, body: AclCreate, db: DB, current_user: CurrentUser
 ) -> DNSAcl:
     await _require_group(group_id, db)
+    await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
 
     acl_names, key_names = await _group_symbol_names(group_id, db)
     try:
@@ -6265,6 +6271,8 @@ async def update_acl(
     db: DB,
     current_user: CurrentUser,
 ) -> DNSAcl:
+    # #7485 — before the ACL is read: its name and entries are judged below.
+    await lock_dns_group_names(db, [group_id], exclusive=True)
     acl = await _require_acl(group_id, acl_id, db)
     # Exclude this ACL from the citable set: an entry naming its own ACL is
     # a self-reference, and reporting it as an undefined name points at the
@@ -6332,6 +6340,7 @@ async def update_acl(
 async def delete_acl(
     group_id: uuid.UUID, acl_id: uuid.UUID, db: DB, current_user: CurrentUser
 ) -> None:
+    await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
     acl = await _require_acl(group_id, acl_id, db)
     await _assert_acl_is_unreferenced(group_id, acl, db, action="delete")
     db.add(
@@ -6698,6 +6707,8 @@ async def update_tsig_key(
     """Update metadata (name / algorithm / purpose / notes). Does not rotate the
     secret — use /rotate for that, since rotating returns the new secret in
     the response body."""
+    if body.name is not None:
+        await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
     key = await db.get(DNSTSIGKey, key_id)
     if key is None or key.group_id != group_id:
         raise HTTPException(status_code=404, detail="TSIG key not found")
@@ -6776,6 +6787,7 @@ async def rotate_tsig_key(
 async def delete_tsig_key(
     group_id: uuid.UUID, key_id: uuid.UUID, response: Response, db: DB, current_user: SuperAdmin
 ) -> None:
+    await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
     key = await db.get(DNSTSIGKey, key_id)
     if key is None or key.group_id != group_id:
         raise HTTPException(status_code=404, detail="TSIG key not found")
@@ -6849,6 +6861,8 @@ async def _validated_view_fields(
     alone. Raises 422 naming the exact offending element.
     """
     changes: dict[str, Any] = {}
+    # #7485 — held from before the names are read until the view is committed.
+    await lock_dns_group_names(db, [group_id], exclusive=False)
     # Group-scoped ACLs only. Both bundle builders
     # (``services/dns/{agent_config,config_bundle}.py``) select ACLs with
     # ``group_id == server.group_id``, so a global (NULL-group) row is never
@@ -7389,6 +7403,9 @@ async def create_zone(
     # before the gates so they judge the value the zone will actually carry.
     zone_fields = body.model_dump()
     zone_fields["master_options"] = _master_options_dump(body.master_options)
+    # #7485 — before the ACL / TSIG key names the zone cites are read.
+    if any(zone_fields.get(f) for f in (*ZONE_CITING_FIELDS, "master_options")):
+        await lock_dns_group_names(db, [group_id], exclusive=False)
     await _check_zone_master_options(
         db, group_id, body.zone_type, list(body.masters), zone_fields["master_options"]
     )
@@ -8335,6 +8352,10 @@ async def update_zone(
     # other edit takes the FOR NO KEY UPDATE its serial bump takes. Read
     # plainly, an edit caught by a permanent delete died with StaleDataError
     # (a bare 500), and one caught by a soft delete wrote into the trashed zone.
+    # #7485: an edit that cites ACL / TSIG key names takes the group's names
+    # lock before the zone row.
+    if any(getattr(body, f) for f in (*ZONE_CITING_FIELDS, "master_options")):
+        await lock_dns_group_names(db, [group_id], exclusive=False)
     zone = await _require_zone(
         group_id,
         zone_id,
@@ -10139,6 +10160,9 @@ async def move_zone_commit(
     # sweep of the zone's queued ops and every other write, so a record write
     # that held the row first has committed its op by the time the sweep runs
     # and a zone delete meets the move in the same order it takes everything.
+    # #7485: the target group's names lock comes before that row lock: the move
+    # checks that the target defines what the zone cites, and stores it there.
+    await lock_dns_group_names(db, [body.target_group_id], exclusive=False)
     zone = await _require_zone(group_id, zone_id, db, current_user, lock="delete")
     # A reconciler-owned zone is not the operator's to re-home — the next
     # sync would recreate it in the group the integration is bound to.

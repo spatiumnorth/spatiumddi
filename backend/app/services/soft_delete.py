@@ -947,7 +947,10 @@ async def restore_batch(
     # #6273 — a restored subnet or block is an insert as far as the overlap
     # rule goes: the spaces' write locks come before the checks and every row
     # lock below.
-    from app.services.lock_order import lock_ipam_spaces  # noqa: PLC0415
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_dns_group_names,
+        lock_ipam_spaces,
+    )
 
     space_ids: set[uuid.UUID] = set()
     for ranged in (Subnet, IPBlock):
@@ -959,6 +962,15 @@ async def restore_batch(
         )
         space_ids.update(ids.scalars().all())
     await lock_ipam_spaces(db, space_ids)
+    # #7485 — a restored zone brings its ACL / TSIG key citations back, so they
+    # are checked (``default_conflict_check``) under the group's names lock.
+    zone_groups = await db.execute(
+        select(DNSZone.group_id)
+        .where(DNSZone.deletion_batch_id == batch_id)
+        .distinct()
+        .execution_options(include_deleted=True)
+    )
+    await lock_dns_group_names(db, zone_groups.scalars().all(), exclusive=False)
 
     result = RestoreResult()
     record_conflicts: dict[uuid.UUID, tuple[str, str]] = {}
