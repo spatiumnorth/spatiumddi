@@ -35,7 +35,9 @@ Per-driver credential dict shapes (decrypted from
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -504,6 +506,22 @@ class CloudDNSDriverBase(DNSDriver):
         except Exception:  # noqa: BLE001 — unknown identity, caller fails safe
             return None
         return f"{self.name}:{account}" if account else None
+
+    def unnamed_destination(self, server: Any) -> str | None:
+        """The credentials themselves: another token may be another account."""
+        try:
+            creds = self._load_credentials(server)
+        except CloudDNSError:
+            return None
+        # Only ever compared; a key-derivation function as the input is secret.
+        return hashlib.scrypt(
+            json.dumps(creds, sort_keys=True, default=str).encode(),
+            salt=b"spatiumddi-zone-delete",
+            n=2**14,
+            r=8,
+            p=1,
+            dklen=16,
+        ).hex()
 
     # ── TXT (#7076) ─────────────────────────────────────────────────────
     #: The base of a ``\\nnn`` escape in the provider's TXT rdata.

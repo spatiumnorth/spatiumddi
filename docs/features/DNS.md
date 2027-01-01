@@ -2584,6 +2584,22 @@ Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes
 
 Two servers of one group can use the same provider account. When one of them has the zone already, the other is checked against it before anything is created or deleted there: at Cloudflare, Linode, Hetzner and Route 53 by the zone's id, at DigitalOcean by the ids of its records, at Vultr by those and the date the zone was made, elsewhere by the account, domain or address of the server. The same copy is accepted as it is, and a delete still waiting for an earlier zone of the name is dropped. That also holds when the server that has the zone was removed from the group in the meantime, and for a zone moved from another group: the ids are kept with what is waiting. A copy in another account is a zone of its own: the waiting delete is sent and the zone is created there. Where nothing tells the two apart, the delete is dropped, so an old zone can stay behind at that server.
 
+**Replaced credentials (#7155).** A waiting zone delete goes by name, so it is sent only to the account it was queued for. When the server's credentials are saved while a delete waits, SpatiumDDI reads the zone with the old and with the new ones: the same copy, and the delete stays. Otherwise it is not sent, and the server's **Sync** tab shows the `zone_delete` as `superseded` with the reason. If the zone is still at the provider and is yours, delete it there. How each provider is judged:
+
+| Provider | A replaced secret of the same account still deletes |
+|---|---|
+| Azure DNS | always, while subscription and resource group are the same |
+| Google Cloud DNS | always, while the project is the same |
+| Technitium (API) | always, while the API URL is the same |
+| Cloudflare with an account id | always, while the account id is the same. A token that cannot see that account finds no zone, and the delete reads as `applied` |
+| Cloudflare without one, Hetzner, Linode | while the old token still works: both must see the zone's id, and no other zone of the name. So with a Cloudflare token that sees another account with a zone of the name, nothing is deleted |
+| DigitalOcean, Vultr | while the old token still works: both must see the same records (at Vultr or the same creation date) |
+| Route 53 | while the old access key still works: both must see the hosted zone's id |
+
+So to replace a token at the last three rows, save the new one before the old one is revoked. Revoked first, or with the credentials cleared in one save and entered in the next, nothing can be compared and the zone stays at the provider. Record changes that wait are not held back: like any change made afterwards, they go to whatever account the server now reaches, so a server should keep to one account. A zone deleted while the server is on is also deleted with the credentials it has at that moment.
+
+**A zone that was never made (#7237).** A zone of a name in the Trash, or in another view, that no server has had and that still waits to be made uses no copy at the provider. It does not keep the copy of another zone of the name from being deleted; restoring it makes it.
+
 ---
 
 ## 13. Windows DNS — Path A & B

@@ -293,7 +293,9 @@ wildcard flow works at all (the `_acme-challenge.example.com` label
 holds both validation tokens during a wildcard+base request).
 
 **Idempotent retries:** posting the exact same `(subdomain, txt)`
-pair a second time is a no-op and returns 200 immediately.
+pair a second time adds nothing and evicts nothing. It answers 200 once
+the value has reached the server, and counts as the newest of the two
+from then on.
 
 ### `DELETE /update`
 

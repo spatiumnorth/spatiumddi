@@ -42,6 +42,7 @@ from app.services.dns.new_object_defaults import load_dns_defaults
 from app.services.dns.powerdns_alias import group_can_resolve_alias
 from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
+    note_zones_seen_at_provider,
     provision_zone_at_agentless_servers,
     record_op_payload,
     resolve_primary_server,
@@ -672,6 +673,16 @@ async def _overwrite_zone_at(
     created = sum(summary.added.values())
     updated = sum(summary.changed.values())
     deleted = sum(summary.removed.values())
+    source_server = await db.get(DNSServer, source_server_id) if source_server_id else None
+    if (
+        source_server is not None
+        and source_server.group_id == zone.group_id
+        and is_agentless(source_server.driver)
+    ):
+        # The zone was read from that server, so it uses the copy there. Left
+        # waiting for its create, it read as a zone without one, and deleting
+        # another zone of the name took the copy (#7237).
+        await note_zones_seen_at_provider(db, source_server, [(zone, None, False)])
     # The zone row before the audit row, as every record writer takes them.
     await db.flush()
     db.add(
