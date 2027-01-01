@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { ListInput } from "@/components/ui/list-input";
 import { putBack } from "@/lib/putBack";
 import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
@@ -667,9 +668,11 @@ function OidcConfigFields({
   const input =
     "mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm";
 
-  const scopesText = Array.isArray(cfg.scopes)
-    ? cfg.scopes.join(" ")
-    : String(cfg.scopes ?? "");
+  const scopes: string[] = Array.isArray(cfg.scopes)
+    ? cfg.scopes
+    : String(cfg.scopes ?? "")
+        .split(/\s+/)
+        .filter(Boolean);
 
   return (
     <div className="space-y-3">
@@ -710,17 +713,12 @@ function OidcConfigFields({
         >
           Scopes (space-separated)
         </label>
-        <input
+        <ListInput
           id="auth-providers-scopes-space-separated"
-          value={scopesText}
-          onChange={(e) =>
-            setCfg({
-              scopes: e.target.value
-                .split(/\s+/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-            })
-          }
+          value={scopes}
+          separator={/\s+/}
+          joinWith=" "
+          onChange={(list) => setCfg({ scopes: list })}
           placeholder="openid profile email groups"
           className={cn(input, "font-mono text-xs")}
         />
