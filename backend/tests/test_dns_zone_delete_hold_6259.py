@@ -12,11 +12,13 @@ import uuid
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.api.v1.dhcp.agents import _auth_agent
 from app.api.v1.ipam import router
+from app.main import app
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress
@@ -130,3 +132,25 @@ async def test_a_write_waiting_on_another_lock_keeps_the_old_answer(
 
     assert blocked.status_code == 503, blocked.text
     assert "large delete" not in blocked.json()["detail"]
+
+
+async def test_an_agent_is_answered_503_so_it_sends_the_report_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The agents' spools drop a batch on any 4xx they do not know."""
+
+    async def _held(_exc: BaseException) -> str:
+        return zone_delete_hold.DETAIL
+
+    def _timed_out() -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(zone_delete_hold, "zone_delete_hold_detail", _held)
+    monkeypatch.setitem(app.dependency_overrides, _auth_agent, _timed_out)
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        r = await ac.post("/api/v1/dhcp/agents/lease-events", json={"leases": []})
+
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"] == zone_delete_hold.DETAIL
+    assert r.headers["Retry-After"] == zone_delete_hold.RETRY_AFTER_S

@@ -1509,8 +1509,13 @@ def create_app() -> FastAPI:
             if detail := await zone_delete_hold.zone_delete_hold_detail(leaf):
                 from fastapi.responses import JSONResponse  # noqa: PLC0415
 
+                # An agent sends a report again after a 503. Any 4xx it does not
+                # know is a verdict on the report, and it drops the whole batch.
+                from_agent = request.url.path.startswith(
+                    ("/api/v1/dhcp/agents", "/api/v1/dns/agents", "/api/v1/appliance/supervisor")
+                )
                 return JSONResponse(
-                    status_code=423,
+                    status_code=503 if from_agent else 423,
                     content={"detail": detail},
                     headers={"Retry-After": zone_delete_hold.RETRY_AFTER_S},
                 )
