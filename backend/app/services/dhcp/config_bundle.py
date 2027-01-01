@@ -61,6 +61,15 @@ from app.services.dhcp.device_policy import (
 )
 from app.services.dhcp.ha_members import kea_ha_members, kea_peer_names
 from app.services.dhcp.ha_peer_auth import current_peer_credential
+from app.services.dhcp.kea_limits import (
+    BOOT_FILE_KEA_REFUSES_ABOVE,
+    is_ipv4,
+    is_member_builtin,
+    loadable_pools,
+    member_refs,
+    order_client_classes,
+    test_structure_problem,
+)
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
     option_key_code,
@@ -87,6 +96,24 @@ log = structlog.get_logger(__name__)
 # #844 — log-dedupe for the duplicate-prefix drop below (see comment at the
 # call site). Log suppression only — never consulted for logic.
 _dup_prefix_logged: set[tuple[str, str]] = set()
+
+# Items left out because Kea would refuse the whole configuration for them
+# (#6542, #6543, #6544). Said once per process; log suppression only.
+_left_out_logged: set[tuple[str, str, str]] = set()
+
+
+def _log_left_out(kind: str, item: str, why: str) -> None:
+    if (kind, item, why) in _left_out_logged:
+        return
+    _left_out_logged.add((kind, item, why))
+    log.warning("dhcp_bundle_value_left_out", kind=kind, item=item, reason=why)
+
+
+def _loadable_threshold(value: float | None, kind: str, item: str) -> float | None:
+    if value is not None and value >= 1.0:
+        _log_left_out(kind, item, f"lease_cache_threshold {value} is not below 1")
+        return None
+    return value
 
 
 async def _resolve_failover(
@@ -356,6 +383,9 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         if subnet is None:
             continue
         subnet_cidr = str(subnet.network) if subnet.network else ""
+        kept_pools, bad_pools = loadable_pools(sc.pools)
+        for p, why in bad_pools:
+            _log_left_out("pd_pool", f"{p.pd_prefix} (pool {p.id})", why)
         stored_pools = tuple(
             PoolDef(
                 start_ip=str(p.start_ip),
@@ -369,7 +399,7 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 delegated_length=getattr(p, "delegated_length", None),
                 excluded_prefix=getattr(p, "excluded_prefix", None),
             )
-            for p in sc.pools
+            for p in kept_pools
         )
         # #6198 — cut here and not only in the renderers, so an agent older
         # than the control plane (and an HA partner of a newer one) does not

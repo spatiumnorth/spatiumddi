@@ -1982,7 +1982,12 @@ async def _added_meanwhile(
     )
     for pool in added_pools:
         if pool.pool_type != "pd" and await _check_pool_overlap(
-            db, scope.id, str(pool.start_ip), str(pool.end_ip), exclude_id=pool.id
+            db,
+            scope.id,
+            str(pool.start_ip),
+            str(pool.end_ip),
+            exclude_id=pool.id,
+            pool_type=pool.pool_type,
         ):
             raise ValueError(
                 f"the pool {pool.start_ip}-{pool.end_ip} was added to this scope while this "

@@ -415,6 +415,10 @@ DHCPPool
 
 **Range validation (#2500).** `start_ip` / `end_ip` must be valid IPs of the subnet's address family, `start_ip <= end_ip`, and both must lie inside the scope's subnet, for every range type (`dynamic`, `reserved`, `excluded`); otherwise the API answers 422 naming the subnet. Kea rejects a pool outside its subnet's prefix and the whole group stops converging. On update the merged range (stored row under the patch) is checked, but only when `start_ip` / `end_ip` is edited, so pools stored by the importers or the Windows topology pull (which write rows directly, not through this endpoint) stay editable for other fields.
 
+**Prefix delegation pools (#6542).** Kea refuses the whole configuration for two delegation pools that share any part of a prefix, for a delegation pool over a dynamic address range, and for an excluded prefix that is not inside the first delegated prefix and longer than it. The API refuses each at save (409 for an overlap, 422 for the excluded prefix). The excluded prefix is the part of the first delegated prefix kept for the link to the customer (RFC 6603); it does not keep a range back from the pool. A stored pool that breaks one of these is left out of what Kea gets, with a `dhcp_bundle_value_left_out` warning, and the rest of the scope works.
+
+**The first pool of a new scope (#6758).** `POST …/dhcp-scopes` takes an optional `initial_pool` (`name`, `start_ip`, `end_ip`). The scope and the pool are stored in one transaction: a refused range stores neither. It needs `write` on `dhcp_pool` as well, and the answer lists the IPAM addresses already inside the range as `initial_pool_existing_ips`.
+
 ### Pool occupancy over REST (issue #913)
 
 ```

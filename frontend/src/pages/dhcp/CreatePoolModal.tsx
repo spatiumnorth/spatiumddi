@@ -222,7 +222,10 @@ function PoolModalForm({
                   required={isPd}
                 />
               </Field>
-              <Field label="Excluded prefix (optional CIDR)">
+              <Field
+                label="Excluded prefix (optional CIDR)"
+                hint="A part of the first delegated prefix, for the link to the customer (RFC 6603). It is not a range kept back from the pool."
+              >
                 <input
                   className={inputCls}
                   value={excludedPrefix}
