@@ -39,6 +39,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.db import task_connect_args
 from app.models.dhcp import DHCPWindowsWriteMark
 
 # The first key of the two-int advisory lock; the second is hashtext(server id).
@@ -64,7 +65,7 @@ def _own_engine(db: AsyncSession) -> AsyncEngine:
     engine = _ENGINES.get(key)
     if engine is None:
         engine = _ENGINES[key] = create_async_engine(
-            url, poolclass=NullPool, connect_args={"timeout": 5, "command_timeout": 30}
+            url, poolclass=NullPool, connect_args=task_connect_args()
         )
     return engine
 
