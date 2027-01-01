@@ -23,6 +23,17 @@ Include in your report:
 
 We aim to acknowledge reports within **two business days** and provide an initial assessment within **five business days**. If the issue is confirmed, we will work toward a fix and coordinated disclosure.
 
+Once a report is confirmed, we aim to release a fix within:
+
+| Severity | Target |
+|---|---|
+| Critical | 7 days |
+| High | 30 days |
+| Medium | 90 days |
+| Low | the next regular release |
+
+These are targets, not guarantees. If we expect to miss one, we tell you why and when to expect the fix.
+
 ## Disclosure
 
 Every confirmed vulnerability is fixed privately and disclosed once the fix ships in a release. Disclosure is a published [GitHub Security Advisory](https://github.com/spatiumnorth/spatiumddi/security/advisories) naming the affected versions and the first fixed version, so Dependabot and scanners that read the GitHub Advisory Database flag affected installs.
