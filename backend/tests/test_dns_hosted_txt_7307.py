@@ -6,6 +6,7 @@ zone serves unless a record is changed, and a record is never served twice.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,8 +15,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dns.router import SyncFromServerResponse, ZoneSyncItem
+from app.drivers.dns import get_driver
 from app.models.audit import AuditLog
+from app.models.dns import DNSRecordOp, DNSServer
 from app.models.settings import PlatformSettings
+from app.services.dns.agentless_reconcile import _changes
 from app.services.dns.drift import compute_zone_drift
 from app.services.dns.pull_from_server import sync_zone_with_server
 from app.tasks import dns_pull
@@ -23,7 +27,15 @@ from app.tasks.dns_sync_job import _had_errors, _server_summary
 from tests import dns_hosted_stand_ins as hosted
 from tests.dns_hosted_txt_stand_ins import install
 from tests.test_dns_hosted_existing_zone_7080 import _headers
-from tests.test_dns_hosted_txt_7076 import CREDS, ZONE, _apply, _set, _values, _zone
+from tests.test_dns_hosted_txt_7076 import (
+    CREDS,
+    ZONE,
+    _apply,
+    _server,
+    _set,
+    _values,
+    _zone,
+)
 
 SPLIT = '"key=one" "key=two"'
 JOINED = "key=onekey=two"
@@ -330,6 +342,57 @@ async def test_route53_codes_an_older_release_kept_are_not_rewritten(
     assert (second.push.pushed, second.pull.repaired_records) == (0, [])
 
 
+async def test_route53_codes_are_not_sent_while_a_change_of_the_name_waits(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = install(monkeypatch, "route53")
+    stored = r'"\251 2026"'
+    world.put("@", stored)
+    zone = await _zone(db_session, "route53", stored)
+    server = (
+        await db_session.execute(select(DNSServer).where(DNSServer.group_id == zone.group_id))
+    ).scalar_one()
+    op = DNSRecordOp(
+        server_id=server.id,
+        zone_id=zone.id,
+        zone_name=zone.name,
+        op="create",
+        record={"name": "@", "type": "TXT", "value": OTHER, "ttl": 300},
+        state="pending",
+    )
+    db_session.add(op)
+    await db_session.flush()
+
+    waiting = await sync_zone_with_server(db_session, zone)
+
+    assert (waiting.push.pushed, world.writes) == (0, 0)
+    assert "still queued" in str(waiting.push.push_errors)
+    assert world.served() == [(b"\xa9 2026",)]
+
+    await db_session.delete(op)
+    await db_session.flush()
+    later = await sync_zone_with_server(db_session, zone)
+    assert [r["action"] for r in later.pull.repaired_records] == ["repaired"]
+    assert world.served() == [(b"\xa9 2026",)]
+
+
+async def test_route53_codes_that_read_as_another_record_are_not_sent(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older release's Sync brought the served value in beside the typed one."""
+    world = install(monkeypatch, "route53")
+    stored = r'"\101bc"'
+    world.put("@", stored)
+    zone = await _zone(db_session, "route53", stored, '"Abc"')
+
+    result = await sync_zone_with_server(db_session, zone)
+
+    assert (result.push.pushed, world.writes) == (0, 0)
+    assert "correct or delete it" in str(result.push.push_errors)
+    assert world.served() == [(b"Abc",)]
+    assert await _values(db_session, zone) == ['"Abc"', stored]
+
+
 async def test_route53_codes_served_as_saved_are_left(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -340,3 +403,49 @@ async def test_route53_codes_served_as_saved_are_left(
     result = await sync_zone_with_server(db_session, zone)
     assert (result.pull.repaired_records, world.writes) == ([], 0)
     assert await _values(db_session, zone) == [stored]
+
+
+@pytest.mark.parametrize("whole", [True, False], ids=["sets", "values"])
+@pytest.mark.parametrize(
+    ("driver", "held", "stays", "goes"),
+    [
+        ("hetzner", [STRINGS, AS_ONE], SPLIT, JOINED),
+        ("hetzner", [STRINGS, AS_ONE], JOINED, SPLIT),
+        ("azure_dns", [STRINGS, AS_ONE], SPLIT, JOINED),
+        ("azure_dns", [STRINGS, AS_ONE], JOINED, SPLIT),
+        # Cloud DNS was left the unquoted text cut at its blank.
+        ("google_dns", [(b"key=one key=two",), STRINGS], SPLIT, "key=one key=two"),
+    ],
+)
+async def test_a_waiting_removal_leaves_the_record_of_the_same_text(
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+    held: list[tuple[bytes, ...]],
+    stays: str,
+    goes: str,
+    whole: bool,
+) -> None:
+    """One of a pair was deleted while the provider did not answer, and another
+    TXT was added at the name: both saved records are served afterwards."""
+    world = install(monkeypatch, driver)
+    _hold(world, driver, *[tuple(s.decode() for s in strings) for strings in held])
+    server = _server(driver)
+    server.driver = driver
+    newest = SimpleNamespace(
+        zone_name=ZONE, target_serial=1, record={"name": "@", "type": "TXT", "value": OTHER}
+    )
+    member = {"priority": None, "weight": None, "port": None}
+    payload = {"ttl": 300, "members": [{"value": v, **member} for v in (stays, OTHER)]}
+
+    for change in _changes(
+        server,
+        newest,  # type: ignore[arg-type]
+        payload,
+        [{"value": goes, **member}],
+        whole=whole,
+        replace=False,
+    ):
+        await get_driver(driver).apply_record_change(server, change)
+
+    kept = STRINGS if stays == SPLIT else AS_ONE
+    assert sorted(world.served()) == sorted([kept, (OTHER.encode(),)])

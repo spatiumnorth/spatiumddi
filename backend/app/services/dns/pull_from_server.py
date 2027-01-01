@@ -972,7 +972,8 @@ def _octal_rows(
     A release before #7076 sent and stored such a value as Route 53 writes it.
     The codes are read as decimal now, so pushing the row would change what is
     served. Where the zone holds the octal reading and not the decimal one, the
-    row takes the served value.
+    row takes the served value. It is held back instead while a change to the
+    name waits, or when that reading is another record's.
     """
     driver = get_driver("route53")
     assert isinstance(driver, CloudDNSDriverBase)
@@ -989,9 +990,19 @@ def _octal_rows(
             continue
         for strings in driver.legacy_txt_strings(row.value):
             spot = (name, tuple(strings))
-            if spot not in wire or spot in claimed:
+            if spot not in wire:
                 continue
-            if in_flight is None or not in_flight(row.name, "TXT"):
+            if spot in claimed:
+                plan.held[row.id] = (
+                    f"{row.name} TXT: its codes read as another record at the name, which the "
+                    "server holds, so it was left as it is and not sent: correct or delete it"
+                )
+            elif in_flight is not None and in_flight(row.name, "TXT"):
+                plan.held[row.id] = (
+                    f"{row.name} TXT: its codes are served in another reading, and a change to "
+                    "this name is still queued, so it was not sent: sync again later"
+                )
+            else:
                 plan.repairs.append((row, replace(wire[spot], name=row.name)))
                 claimed.add(spot)
 
