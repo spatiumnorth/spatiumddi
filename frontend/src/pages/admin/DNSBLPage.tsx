@@ -161,7 +161,7 @@ export function DNSBLPage() {
                 Sweep interval (hours)
               </label>
               <div className="text-xs text-muted-foreground">
-                Beat fires daily; this bounds re-check cadence (6–168).
+                How long after a sweep the lists are asked again (6–168).
               </div>
             </div>
             <input

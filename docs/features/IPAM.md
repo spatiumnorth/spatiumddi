@@ -1799,8 +1799,9 @@ pinned > nat_egress > internet_facing > ipam):
 - NAT / hide-NAT / PAT external (egress) addresses (`nat_mapping.external_ip`);
 - operator-pinned IPs (`dnsbl_pinned_ip`).
 
-**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat daily at 04:30).
-Gated inside the task on the `security.dnsbl` module + the
+**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat hourly). It runs when
+the **Sweep interval** (6–168 hours, default 24) has passed since the last
+sweep began; a run that was missed is made up at the next hour. Gated inside the task on the `security.dnsbl` module + the
 `PlatformSettings.dnsbl_monitoring_enabled` master switch. For each
 candidate × enabled list it issues a reversed-octet lookup
 (`4.3.2.1.zen.spamhaus.org`, A + TXT) via dnspython's async resolver,
