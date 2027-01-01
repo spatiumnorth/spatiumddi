@@ -514,18 +514,32 @@ kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-f
 NEW_TAG=<NEW_RELEASE>
 API=ghcr.io/spatiumnorth/spatiumddi-api:$NEW_TAG
 
-# Migrate with the new release's image. Safe to re-run.
+# Migrate with the new release's image, then switch the images. Safe to re-run.
+# The && stop everything when the migration did not finish.
+# api, worker and beat run the same image.
 kubectl delete job/spatiumddi-migrate -n spatiumddi --ignore-not-found
-sed "s#image: ghcr.io/spatiumnorth/spatiumddi-api:latest#image: $API#" base/migrate-job.yaml \
-  | kubectl apply -n spatiumddi -f -
-kubectl wait --for=condition=complete job/spatiumddi-migrate -n spatiumddi --timeout=10m
-
-# api, worker and beat run the same image
-kubectl set image deployment/api api=$API -n spatiumddi
-kubectl set image deployment/worker worker=$API -n spatiumddi
-kubectl set image deployment/beat beat=$API -n spatiumddi
+sed "s#image: ghcr.io/spatiumnorth/spatiumddi-api:latest#image: $API#" k8s/base/migrate-job.yaml \
+  | kubectl apply -n spatiumddi -f - &&
+kubectl wait --for=condition=complete job/spatiumddi-migrate -n spatiumddi --timeout=10m &&
+kubectl set image deployment/api api=$API -n spatiumddi &&
+kubectl set image deployment/worker worker=$API -n spatiumddi &&
+kubectl set image deployment/beat beat=$API -n spatiumddi &&
 kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-frontend:$NEW_TAG -n spatiumddi
 ```
+
+Run it from the root of a checkout of the new release.
+
+**The block changes the images only.** What a release changed in the manifests themselves has to go into your copies of them. `git diff 1.1.0 1.1.1 -- k8s/base` (your old release, then the new one) lists it. Coming from 1.1.0 or older, two things matter:
+
+- The console stays on "SpatiumDDI is initialising" until the frontend knows the full name of the API ([#6664](https://github.com/spatiumnorth/spatiumddi/issues/6664)):
+
+  ```bash
+  kubectl -n spatiumddi set env deployment/frontend API_UPSTREAM_HOST=api.spatiumddi.svc.cluster.local
+  ```
+
+- The health checks that no longer restart a busy API and worker (#6289, #6263) are in `api.yaml` and `worker.yaml`.
+
+Applying a file of `k8s/base/` as it is sets its images back to `:latest` and can undo your own changes, such as the host in the Ingress.
 
 **Helm chart users: the block above is not for you.** Upgrade with the published chart and the values of your release, as ["Upgrading" in KUBERNETES.md](../docs/deployment/KUBERNETES.md#8-upgrading) prints it. A `helm upgrade` that only sets `image.tag` drops all your other values: your DNS and DHCP servers and the Ingress are removed, and an install with an external PostgreSQL starts on a new, empty database.
 

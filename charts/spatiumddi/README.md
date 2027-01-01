@@ -548,7 +548,8 @@ of three ways:
   Dropping it from the chart sets it to 1 for a moment: one api pod stops,
   and the HPA restores `minReplicas` at its next sync (15 s by default). To
   avoid that, first hand the count to another field manager at its current
-  value (the Deployment is `<release>-spatiumddi-api`):
+  value (the Deployment is `<release>-spatiumddi-api`, or `<release>-api` when the
+  release name already contains `spatiumddi`):
 
   ```bash
   kubectl -n spatiumddi apply --server-side --field-manager=handover-to-hpa \
@@ -687,7 +688,8 @@ kubectl -n spatiumddi delete pvc -l app.kubernetes.io/instance=ddi
   `helm upgrade` against the same release name, or pre-create the
   secret and set `auth.existingSecret`.
 - **DNS agent can't reach control plane:** the chart sets
-  `CONTROL_PLANE_URL` to `http://<release>-spatiumddi-api.<ns>.svc.cluster.local:8000`.
+  `CONTROL_PLANE_URL` to `http://<release>-spatiumddi-api.<ns>.svc.cluster.local:8000`
+  (`<release>-api` when the release name already contains `spatiumddi`).
   Agents running outside the cluster need a different URL via a custom
   `values.yaml` override (not currently exposed — raise an issue).
 

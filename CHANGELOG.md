@@ -144,6 +144,7 @@ Docker Compose and Helm:
   replaced, its DHCP server waits for an approval** and hands out no
   address, although approval is switched off. Open the server under
   DHCP and press Approve. The appliance is not affected (#7184).
+- **While one server of a DHCP failover pair is off, the next saved DHCP change or a restart stops the other one too,** and nobody gets an address. This happens when the HA Peer URLs hold names, as on Docker Compose and Kubernetes; the addresses an appliance fills in are not affected. Do not change or restart anything in DHCP while a partner is off. If it has happened, set the absent partner's HA Peer URL to an address nobody uses, such as `http://192.0.2.1:8000/`: the other server answers again after about a minute. On Docker Compose, if that server was restarted too, also run `docker compose up -d --force-recreate dhcp-kea` (the service of the server that is left). Put the name back once the partner's container runs, not before. 1.1.0 has the same fault (#7209).
 - **`helm rollback` to 1.1.0 does not work:** it reports success, but
   the 1.1.0 pods wait for a database they cannot use, and no
   scheduled task runs. Go forward again with `helm rollback` to the
@@ -156,6 +157,19 @@ Addresses and subnets:
   are refused and get another address, or none when the pool is more
   than half full, until the old leases end. Do it out of hours, or
   shorten the lease time a day before (#6867).
+- **While one server of a hot-standby DHCP pair is off, do not add a
+  subnet or make one larger.** A new subnet does not reach the server
+  that still runs when that one is the primary, so nobody in it gets an
+  address. A subnet that is made larger (Tools, Resize) goes missing on
+  that server altogether: its clients are refused until the other
+  server is back. The console shows nothing of either. Bring the other
+  server back first. If that takes long and the HA Peer URLs hold
+  addresses, as on an appliance, set the group to Load Balancing: after
+  about a minute without DHCP the new subnet is served too. Every
+  further DHCP change costs that minute again while the server is off.
+  Go back to Hot Standby once both have run for a minute. With names in
+  the URLs do not do this, see the DHCP failover entry above. 1.1.0 has
+  the same fault (#7221).
 - **Deleting a subnet whose addresses a firewall integration mirrors
   from DHCP leases** (FortiGate, PAN-OS, Meraki, OPNsense) also
   deletes the E911 bindings, OT and BACnet devices and multicast

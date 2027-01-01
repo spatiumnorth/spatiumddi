@@ -300,25 +300,116 @@ on the wrong network.
 
 ## Resetting the admin password
 
-Documented inline in `CLAUDE.md` under *Development Commands → Reset
-admin password*. Reproduced here so operators don't need to open
-`CLAUDE.md`:
+Use this when no superadmin can sign in: a forgotten password, a lost
+authenticator, or a lock-out. If another superadmin can sign in, use the Users
+page instead: **Reset password**, **Clear lockout** and, from 1.1.2,
+**Reset second factor**.
+
+The script below sets a temporary password for one **local** account, removes
+its second factor, clears its lock-out, ends its sessions and records that in
+the audit log. It prints the temporary password; you choose a new one at the
+next sign-in.
+
+**Step 1.** On the host, write the script to a file. This is the same for every
+kind of install. Paste the whole block:
 
 ```bash
-docker compose exec -T api python - <<'EOF'
+cat > ~/reset-login.py <<'EOF'
 import asyncio
-from sqlalchemy import update
+import secrets
+import sys
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+
 from app.core.security import hash_password
+from app.core.session_rotation import revoke_live_sessions
 from app.db import AsyncSessionLocal
-from app.models.auth import User
-async def reset():
+from app.models.audit import AuditLog
+from app.models.auth import User, UserSession
+
+
+async def reset(username: str) -> None:
     async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
+        user = (
+            await db.execute(select(User).where(User.username == username))
+        ).scalar_one_or_none()
+        if user is None:
+            sys.exit(f"No account named {username!r}. Nothing changed.")
+        if user.auth_source != "local":
+            sys.exit(f"{username!r} signs in through {user.auth_source}. Nothing changed.")
+        password = secrets.token_urlsafe(18)
+        user.hashed_password = hash_password(password)
+        user.force_password_change = True
+        user.password_changed_at = datetime.now(UTC)
+        user.totp_enabled = False
+        user.totp_secret_encrypted = None
+        user.recovery_codes_encrypted = None
+        user.mfa_failed_count = 0
+        user.mfa_last_failed_at = None
+        user.failed_login_count = 0
+        user.failed_login_locked_until = None
+        user.last_failed_login_at = None
+        await revoke_live_sessions(db, UserSession.user_id == user.id)
+        db.add(
+            AuditLog(
+                user_display_name="host console",
+                auth_source="local",
+                action="user.host_recovery",
+                resource_type="user",
+                resource_id=str(user.id),
+                resource_display=user.username,
+                result="success",
+            )
+        )
         await db.commit()
-asyncio.run(reset())
+        print(f"Temporary password for {username}: {password}")
+        if not user.is_active:
+            print("Note: this account is disabled and still cannot sign in.")
+
+
+asyncio.run(reset(sys.argv[1]))
 EOF
 ```
+
+**Step 2.** Run it in the API container, with the form for your install.
+Replace `admin` if your account has another name.
+
+Docker Compose, from the directory with `docker-compose.yml`:
+
+```bash
+docker compose exec -T api python - admin < ~/reset-login.py
+```
+
+Kubernetes. The deployment's name depends on the release name, so look it up
+first (`helm list -A` shows the release and its namespace):
+
+```bash
+kubectl -n <namespace> get deploy -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api
+```
+
+Then use the name it prints:
+
+```bash
+kubectl -n <namespace> exec -i deploy/<api deployment> -c api -- python - admin < ~/reset-login.py
+```
+
+Appliance, in a shell on a control-plane node. Run `sudo -v` on its own first,
+so that a password prompt does not take the next line:
+
+```bash
+sudo -v
+```
+
+```bash
+sudo k3s kubectl -n spatium exec -i deploy/spatium-control-spatiumddi-api -c api -- python - admin < ~/reset-login.py
+```
+
+**Step 3.** Remove the file (`rm ~/reset-login.py`), sign in with the temporary
+password, choose a new one, and set up the authenticator again under **Account**.
+
+If sign-in still answers "too many attempts", the sign-in throttle is counting
+earlier wrong passwords; it ends by itself within 15 minutes.
 
 ---
 
@@ -710,7 +801,7 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 
 ## Appliance CA key unreadable {#appliance-ca-key-unreadable}
 
-**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
+**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances usually keep heartbeating, but their 90-day certificates cannot be renewed. **From 1.1.0**, a control-plane node whose supervisor has not pinned the current Web UI certificate stops heartbeating instead, and regenerating the CA does not bring it back: see step 4 ([#7255](https://github.com/spatiumnorth/spatiumddi/issues/7255)).
 
 **Cause.** The CA private key is stored encrypted. It was written under a credential key (or `SECRET_KEY`) that this install no longer holds, typically because the pods read a different key Secret than the one the CA was written with, or a restore changed the keys.
 
@@ -746,5 +837,24 @@ curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
 
 The request is refused (409, `appliance_ca_key_readable`) while the current CA key still decrypts, because replacing a working CA gains nothing and risks re-pairing every appliance that misses the swap. Add `"force": true` only if you mean to replace a working CA.
+
+**4. If the heartbeat does not come back after regenerating.** Since 1.1.0 the heartbeat uses TLS, and the supervisor accepts a new Web UI certificate only if its CA vouches for it. A supervisor that was already locked out still holds the old CA, and the new one only arrives in a heartbeat answer. Fleet then shows a valid certificate and a missing heartbeat. On the appliance:
+
+```sh
+sudo k3s kubectl -n spatium logs -l app.kubernetes.io/name=spatium-supervisor --tail=300 | grep repin_refused | tail -2
+```
+
+If the reason is *"the signature does not verify against the appliance CA"*, copy the new CA and certificate to the supervisor by hand. These steps are for a **single appliance** (one approved row in Fleet); they were tested on a one-node 1.1.0 appliance. No private key is copied, and the old files stay in `tls.bak`:
+
+```sh
+D=/var/persist/spatium-supervisor/tls
+P=$(sudo k3s kubectl -n spatium get pod -l cnpg.io/instanceRole=primary -o name)
+q() { sudo k3s kubectl -n spatium exec $P -c postgres -- psql -d spatiumddi -At -c "$1"; }
+q "select cert_pem from appliance_ca where id=1" > new-ca.pem
+q "select cert_pem from appliance where state='approved'" > new-cert.pem
+openssl verify -CAfile new-ca.pem new-cert.pem && sudo cp -a $D $D.bak && sudo tee $D/ca-chain.pem < new-ca.pem > /dev/null && sudo tee $D/cert.pem < new-cert.pem > /dev/null && sudo k3s kubectl -n spatium rollout restart ds/spatium-supervisor
+```
+
+It prints `new-cert.pem: OK` and then `restarted`; if the check fails, nothing is changed. The heartbeat is back within a minute, and the same log then holds `supervisor.tls.pin_vouched`.
 
 **What stays broken.** Regenerating fixes the CA only. Other unreadable values listed in step 1 (the Web UI certificate key, pairing codes, password history) stay unreadable until re-entered: re-upload the Web UI certificate and mint new pairing codes.

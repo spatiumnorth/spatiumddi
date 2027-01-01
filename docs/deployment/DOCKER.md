@@ -140,32 +140,16 @@ python3 scripts/seed_demo.py http://localhost:8000 admin <your-password>
 
 ## 4. Resetting the Admin Password (CLI)
 
-If the admin password is lost, reset it directly against the database inside the API container:
+If no superadmin can sign in (forgotten password, lost authenticator or a
+lock-out), follow
+[Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
+It writes a small script, `~/reset-login.py`, and runs it in the API container:
 
 ```bash
-docker compose exec -T api python - <<'EOF'
-from app.core.security import hash_password
-import asyncio
-from sqlalchemy import update
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(
-            update(User)
-            .where(User.username == "admin")
-            .values(
-                hashed_password=hash_password("NewPassword123!"),
-                force_password_change=True,
-            )
-        )
-        await db.commit()
-        print("Password reset OK")
-
-asyncio.run(reset())
-EOF
+docker compose exec -T api python - admin < ~/reset-login.py
 ```
+
+It sets a temporary password, removes the second factor and clears the lock-out.
 
 ---
 
@@ -352,6 +336,7 @@ This puts back the database as it was before the upgrade, on the same host with 
 ```bash
 # 1. The snapshot that the migrate step wrote before the upgrade. Or use the
 #    archive you downloaded; it holds the same file, database.dump.
+#    Step 3 needs unzip on this host: check that now (unzip -v).
 docker compose cp api:/var/lib/spatiumddi/backups/pre-upgrade ./pre-upgrade
 ls -l ./pre-upgrade            # stop here if the archive you need is not listed
 
@@ -370,7 +355,13 @@ unzip -p ./pre-upgrade/<ARCHIVE>.zip database.dump \
 
 # 4. Start the old release. Add your --profile flags if you use them.
 docker compose up -d
+
+# 5. When you can sign in to the console again, wait a minute, then restart the
+#    DNS servers you run here (dns-bind9, dns-powerdns, dns-technitium).
+docker compose restart dns-bind9
 ```
+
+Do not leave out step 5. A DNS server keeps its last records in a volume of its own, so until that restart it answers the records from after the upgrade, although the console shows the zone as synced. Restarted too early it starts from those records again, which is why the minute matters. DNS servers on other hosts need the same restart there.
 
 If you have only set the version back and everything is down, nothing is lost: name the newer release in `.env` again and run `docker compose up -d`.
 
@@ -488,7 +479,14 @@ docker compose exec -T postgres psql -U spatiumddi -d postgres -v ON_ERROR_STOP=
 gunzip -c postgres-only-YYYYMMDD.sql.gz \
   | docker compose exec -T postgres psql -q -U spatiumddi -v ON_ERROR_STOP=1 spatiumddi
 docker compose up -d       # add your --profile flags if you use them
+
+# When you can sign in to the console again, wait a minute, then restart the
+# DNS servers you run here (dns-bind9, dns-powerdns, dns-technitium). Until
+# then they answer the records from after the dump.
+docker compose restart dns-bind9
 ```
+
+DNS servers on other hosts need the same restart there.
 
 ### Redis backup
 

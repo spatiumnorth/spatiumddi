@@ -625,5 +625,7 @@ EOF
 
 Frontend theme: dark/light/system toggle; CSS vars in `frontend/src/index.css`; toggle in Header component.
 
+Frontend dialogs: never the browser's own `confirm()` / `alert()` / `prompt()`. Use `ConfirmModal` or `Modal` from `frontend/src/components/ui/`, and an inline error for a failure (`docs/DEVELOPMENT.md` §3).
+
 ---
 *See individual docs for full specifications.*
