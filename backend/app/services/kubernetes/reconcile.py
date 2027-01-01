@@ -41,6 +41,7 @@ Design notes:
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -776,15 +777,10 @@ async def _apply_records(
     desired: list[_DesiredRecord],
     summary: ReconcileSummary,
 ) -> None:
+    # Read again: the group may have been changed while the cluster was being
+    # read, and its update handler has then taken the old group's names out.
+    await db.refresh(cluster, ["dns_group_id"])
     if cluster.dns_group_id is None:
-        # No DNS group any more: the names this cluster made go (#7611).
-        changes = MirrorRecordChanges()
-        own = select(DNSRecord).where(DNSRecord.kubernetes_cluster_id == cluster.id)
-        for row in (await db.execute(own)).scalars().all():
-            changes.delete(row)
-            await db.delete(row)
-            summary.records_deleted += 1
-        await queue_mirror_record_changes(db, changes)
         return
 
     zone_rows = (
@@ -815,12 +811,6 @@ async def _apply_records(
         zone = _find_zone_for_fqdn(zones, d.fqdn)
         if zone is None:
             summary.skipped_no_zone += 1
-            # A name left in a zone of the group the cluster had before (#7611).
-            row = current.get(key)
-            if row is not None and row.zone_id not in {z.id for z in zones}:
-                changes.delete(row)
-                await db.delete(row)
-                summary.records_deleted += 1
             continue
         label = _relative_label(d.fqdn, zone)
         full_fqdn = d.fqdn.rstrip(".").lower() + "."
@@ -893,6 +883,38 @@ async def _apply_records(
             summary.records_created += 1
 
     await queue_mirror_record_changes(db, changes)
+
+
+async def remove_names_left_in_group(
+    db: AsyncSession,
+    cluster: KubernetesCluster,
+    *,
+    old_group_id: uuid.UUID,
+    new_group_id: uuid.UUID | None,
+) -> int:
+    """Take the cluster's names out of the DNS group it is leaving (#7611).
+
+    A name with a zone in the new group stays: the next sync moves it there.
+    Only the change of the group says which one is being left. A sync cannot: a
+    zone that Move zone took elsewhere looks the same to it, and keeps its
+    names. Returns how many were removed.
+    """
+    zones = []
+    if new_group_id is not None:
+        rows = await db.execute(select(DNSZone).where(DNSZone.group_id == new_group_id))
+        zones = list(rows.scalars().all())
+    own = (
+        select(DNSRecord)
+        .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+        .where(DNSRecord.kubernetes_cluster_id == cluster.id, DNSZone.group_id == old_group_id)
+    )
+    changes = MirrorRecordChanges()
+    for row in (await db.execute(own)).scalars().all():
+        if _find_zone_for_fqdn(zones, row.fqdn) is None:
+            changes.delete(row)
+            await db.delete(row)
+    await queue_mirror_record_changes(db, changes)
+    return len(changes.deletes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────
