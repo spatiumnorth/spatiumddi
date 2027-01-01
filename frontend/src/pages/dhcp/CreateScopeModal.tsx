@@ -1280,8 +1280,26 @@ function ScopeModalForm({
           groupId={groupId}
           value={pxeProfileId}
           onChange={setPxeProfileId}
+          scopeBootFile={
+            isV6 ? "" : String(options.find((o) => o.code === 67)?.value ?? "")
+          }
         />
 
+        {unread.length > 0 && (
+          <div
+            role="alert"
+            className="rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {unread.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+          </div>
+        )}
+        {prefillPending && (
+          <p className="text-xs text-muted-foreground">
+            Reading the subnet and the defaults from Settings…
+          </p>
+        )}
         {error && <FormError>{error}</FormError>}
         {adoptConflict && (
           <div
@@ -1358,10 +1376,13 @@ export function PXEProfileSection({
   groupId,
   value,
   onChange,
+  scopeBootFile = "",
 }: {
   groupId: string;
   value: string;
   onChange: (v: string) => void;
+  /** The scope's own Bootfile Name (option 67), "" when it has none. */
+  scopeBootFile?: string;
 }) {
   const { data: profiles = [] } = useQuery({
     queryKey: ["dhcp-pxe-profiles", groupId],
@@ -1445,6 +1466,22 @@ export function PXEProfileSection({
           </ul>
         </div>
       )}
+      {/* #6547 — Kea sends the scope's option 67 beside the profile's boot
+          file field, and UEFI firmware reads the option first. */}
+      {selected?.enabled &&
+        selected.matches.length > 0 &&
+        scopeBootFile.trim() !== "" && (
+          <p
+            role="alert"
+            className="rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+          >
+            This scope also has a Bootfile Name (option 67),{" "}
+            <code className="font-mono">{scopeBootFile}</code>. Clients that ask
+            for option 67, UEFI firmware among them, load that file and not the
+            profile&apos;s. Clear the scope&apos;s Bootfile Name to let the
+            profile decide.
+          </p>
+        )}
     </div>
   );
 }
