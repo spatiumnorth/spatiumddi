@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -492,7 +492,8 @@ async def test_two_moves_cannot_change_the_order_between_them(
             assert caller is not None
             try:
                 body = providers.ProviderUpdate(priority=priority)
-                await providers.update_provider(prov.id, body, db, caller)
+                request = Request({"type": "http", "headers": []})
+                await providers.update_provider(prov.id, body, request, db, caller)
             except HTTPException as exc:
                 return exc.status_code
             return 200

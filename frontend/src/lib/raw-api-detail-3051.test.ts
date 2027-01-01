@@ -65,6 +65,10 @@ const ALLOWED: Record<string, Entry> = {
     reads: 1,
   },
   "/src/lib/upgrade-cancel.ts": structured(),
+  "/src/lib/stepup.ts": structured(
+    1,
+    " (#7375 sign_in_risk 409; null for anything else)",
+  ),
   "/src/components/TakeoverWarnings.tsx": structured(
     1,
     " (409 takeover warnings; only string messages are kept)",
@@ -88,7 +92,10 @@ const ALLOWED: Record<string, Entry> = {
     why: "string-checked before use; falls back to fixed copy",
     reads: 1,
   },
-  "/src/pages/ipam/IPAMPage.tsx": structured(1, " (409 collision warnings)"),
+  "/src/components/CollisionWarnings.tsx": structured(
+    1,
+    " (409 collision warnings)",
+  ),
   "/src/pages/ipam/SubnetPlannerEditorPage.tsx": structured(),
   "/src/pages/admin/TrashPage.tsx": structured(),
   "/src/pages/admin/CutoverPage.tsx": structured(),

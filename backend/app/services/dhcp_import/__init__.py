@@ -39,6 +39,7 @@ from .commit import (
     drop_unservable_hostnames,
     fix_lease_times,
     leave_out_server_options,
+    windows_group_keeps_state,
 )
 from .isc_dhcp_parser import IscImportError, parse_isc_config
 from .kea_parser import KeaImportError, parse_kea_config
@@ -77,4 +78,5 @@ __all__ = [
     "parse_isc_config",
     "parse_kea_config",
     "parse_windows_dhcp_server",
+    "windows_group_keeps_state",
 ]

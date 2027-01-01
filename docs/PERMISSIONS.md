@@ -387,7 +387,9 @@ A route whose answer carries several types needs each of them:
 | A server's pending record ops | `dns_group` and `dns_record` |
 
 The import previews and commits and sync-with-server, which answer with the
-zone's existing records, also need `read` on `dns_record`.
+zone's existing records, also need `read` on `dns_record`. Where sync-with-server
+would take over a zone that is live at a hosted provider, it also needs `write`
+on `dns_group`.
 
 An API token bound to DNS zones (#374) is checked against its owner's grants
 this way, and narrowed to its zones: its `dns_zone` grant lets it through on

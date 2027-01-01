@@ -54,6 +54,8 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> _RecordingDriver:
     monkeypatch.setattr(cloud_import, "get_driver", lambda _name: _FakeCloudDriver())
     rec = _RecordingDriver()
     monkeypatch.setattr("app.services.dns.record_ops.get_driver", lambda _name: rec)
+    # #7266 — not a hosted driver, so the live-zone check asks no provider.
+    monkeypatch.setattr("app.services.dns.live_zone_check.get_driver", lambda _name: rec)
     return rec
 
 

@@ -297,6 +297,14 @@ function ScopeModalForm({
     refetchOnMount: "always",
   });
 
+  // The subnet's domain name, which a scope with none of its own hands out
+  // (#7218). Same key as the pre-fill's read, and asked for on edit too.
+  const { data: clientSubnet } = useQuery({
+    queryKey: ["subnet", subnetId],
+    queryFn: () => ipamApi.getSubnet(subnetId),
+    enabled: !!subnetId,
+  });
+
   // Is this an IPv6 scope? On edit we trust the stored family; on create
   // we sniff the selected subnet's CIDR (": " ⇒ v6). Drives the DHCPv6
   // mode section + whether the initial-pool block applies.
@@ -339,6 +347,7 @@ function ScopeModalForm({
     failover?.scopes.find((s) => s.scope_id === scope?.id)?.verdict ===
       "not_on_windows";
   const needsPlacement = !isV6 && windowsMembers.length >= 2 && heldNowhere;
+  const writesToWindows = !isV6 && windowsMembers.length > 0;
 
   // Pre-fill for a NEW scope (#1154), from two sources, each applied when
   // ITS query answers:
@@ -681,7 +690,9 @@ function ScopeModalForm({
             else diff.relay_addresses = merged;
           }
         }
-        if (Object.keys(diff).length === 0) return scope!;
+        // On a Windows group a Save with nothing changed still goes: it is
+        // what creates the scope on a server that does not have it (#7386).
+        if (Object.keys(diff).length === 0 && !writesToWindows) return scope!;
         return dhcpApi.updateScope(
           scope!.id,
           diff as Partial<DHCPScope>,
@@ -1166,6 +1177,8 @@ function ScopeModalForm({
               <span className="text-xs text-muted-foreground">
                 Address range DHCP will hand out. Leave blank to add pools later
                 from the Pools tab.
+                {writesToWindows &&
+                  " Until then Windows hands out no address, except to devices with a reservation."}
               </span>
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -1259,6 +1272,11 @@ function ScopeModalForm({
             key={prefillGeneration}
             value={options}
             onChange={setOptions}
+            subnetDomain={
+              clientSubnet?.domain_name && !(isV6 && v6Mode === "slaac")
+                ? { name: clientSubnet.domain_name, v6: isV6 }
+                : undefined
+            }
           />
         </div>
 

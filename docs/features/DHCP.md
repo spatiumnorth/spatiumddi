@@ -252,6 +252,23 @@ so a scope saved before this check stays editable. Applying an option
 template checks the merged result against the scope's address family.
 The value rules were measured against `kea-dhcp4 -t` (Kea 3.0.3).
 
+**Who a phone profile reaches.** With a vendor-class match (option 60, matched
+against the start of the string) the profile answers the matching clients of
+every scope on the group's servers. Without a match it answers every client of
+the scopes it is attached to, and no other (#6420). Where several sources give
+the same option code to one client, the scope's own options win over both kinds
+of profile, and a profile with a match, a client class with a test and a device
+policy win over a profile without one. For a device policy beside a profile
+with a match, see "Which value wins" under device policies. Kea never assigns
+a class that has no test, so a profile without a match is rendered as two
+classes: `voip-…`, testing `member('ALL')` and carrying no option (a pool can
+be restricted to it), and `voip-…-options`, which only the attached scopes list
+in `evaluate-additional-classes`. Both names are reserved for client classes.
+"Every client" includes network-boot (PXE) clients of those scopes: an option
+66 or 67 in such a profile is sent to them beside a PXE rule's next-server and
+boot file, and boot firmware may follow the option. Give the profile a match
+on a scope that also netboots.
+
 **VoIP phone profiles (#1294)** follow the same rules, with one difference.
 A phone option names its **code**, and the code decides what is delivered.
 The name beside it is only a label. A code SpatiumDDI has a canonical name
@@ -383,7 +400,9 @@ subnet's `domain_name`. The two can no longer disagree. A scope's own
 **Domain name (option 15, #5895).** An IPv4 scope that sets no `domain-name`
 is sent its subnet's `domain_name` as option 15 (the v4 counterpart of the
 rule above; a value that fails the FQDN check is not sent). A scope's own
-`domain-name` always wins. This applies to Kea (the config bundle). The
+`domain-name` always wins. The field is set and shown as "Domain name" on the
+DHCP tab of New Subnet and Edit Subnet, and a scope's dialog names it in the
+empty "Domain Name (option 15)" field (#7218). This applies to Kea (the config bundle). The
 agentless write-through (Windows DHCP, FortiGate) pushes only the scope's own
 options, so on those members set `domain-name` on the scope itself.
 
@@ -589,6 +608,8 @@ re-create it under the target scope.
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
 
+**A taken name is confirmed first** ([#6229](https://github.com/spatiumnorth/spatiumddi/issues/6229)). Creating a reservation, or changing its hostname or address, answers 409 with `detail = {warnings, requires_confirmation: true}` when another address of the same family already has that name in the zone; send `force: true` to reserve it anyway. Automation that reserves one name for several addresses on purpose must send it. See [IPAM §15.11](IPAM.md#-1511-ip-assignment-collision-warnings).
+
 On upgrade, migration `f3a7c1d94e52` rewrites a DUID stored before validation in the canonical form when it parses, clears a blank one, and, where two live reservations of one scope share a DUID, keeps it on the oldest and leaves the others keyed on their MAC. An IPAM address linked to a reservation that carries a DUID gets that DUID too.
 
 ### Static Assignment UI Workflow
@@ -632,7 +653,12 @@ reservation requires `write` / `delete` on `dhcp_static` (the built-in DHCP Edit
 The same sync runs on **Edit**, on **bulk-edit**, and in the **address
 importer**: flipping a row into `static_dhcp` creates its reservation,
 changing its MAC / hostname updates the reservation in place, and flipping
-it away (or clearing the reservation state) removes the reservation. A save
+it away (or clearing the reservation state) removes the reservation, with its
+options, client ID and description; it does not go to the Trash. The console
+says so before it saves (the status badge asks, Edit and Bulk edit show a
+notice, the import preview marks the row), and the answer of the save names each
+reservation that went (`dhcp_static_warning`, bulk edit's `warnings`, the
+import's `dhcp_warnings`). A save
 never overwrites a reservation's description with the IPAM row's empty one.
 
 **A status change that gets no reservation says so (#6492).** Setting
@@ -952,7 +978,7 @@ load-bearing: the push runs *before* `apply_soft_delete` stamps the batch, or th
 global filter would hide the subnet the push needs to resolve the scope's CIDR.
 
 **Restore pushes the inverse** — `push_scope_restore` re-creates the scope, its
-non-dynamic pools, and its reservations on every Windows member. It is
+exclusions, and its reservations on every Windows member. It is
 best-effort by design (failures are logged, not raised): a `502` from an
 unreachable Windows box would roll the DB restore back and make the row
 *unrestorable*, which is the opposite of what a recovery action should do.
@@ -1196,6 +1222,12 @@ option, so Kea renders it as class-scoped `option-data` with the `binary`
 definition for code 43. Phone profiles, and so these presets, are for Kea
 server groups only: the console shows the **Phone Profiles** tab on a Kea group,
 and no profile is written to a Windows DHCP or FortiGate server.
+
+The option 60 match follows the preset: a match that an earlier preset or the
+curated vendor filled, and that nobody edited, is replaced by the new preset's,
+or cleared when that vendor documents none. A match you typed stays, and the
+dialog says so. Enter in a controller address box does what **Use this value**
+does, and does not save the profile.
 
 | Preset | Bytes | Option 60 | Source |
 |---|---|---|---|
@@ -1775,7 +1807,7 @@ How the kill is seen depends on the deployment:
   reports it on every heartbeat, over the sync loop's own `ok`. The
   record clears when the counter has been still for 10 minutes. The
   counter says a process in the container was OOM-killed, not which one,
-  and Kea is not the only candidate: the agent's own `kea-dhcpX -t`
+  and Kea is not the only candidate: the agent's own `kea-dhcpX -T`
   config preflight loads the whole config, and radvd runs there too. So
   a move is recorded only when Kea did not survive it, read from Kea's
   pid files (`/run/kea/kea-dhcp{4,6}.kea-dhcp{4,6}.pid`): a pid gone, or
@@ -2131,8 +2163,11 @@ no token is issued, and the same chip and alert follow. A replaced machine, a
 lost state directory or a re-made container has a new identity too, and is let
 in by itself once the old agent has been silent for a minute (its next retry,
 so up to about 90 seconds). With `DHCP_REQUIRE_AGENT_APPROVAL=true` a new
-identity waits for approval instead, as before. Give every machine its own
-server name (`DHCP_HOSTNAME` in `docker-compose.agent-dhcp.yml`).
+identity waits for approval instead, as before. Being let in also clears the
+duplicate episode. Give every machine its own server name (`DHCP_HOSTNAME` in
+`docker-compose.agent-dhcp.yml`). A machine that has already run as that
+server keeps its `agent_id` in the agent state directory and is refused under
+a new name too: clear the state directory (or volume) when renaming it.
 
 Kea HA pairs are not affected: each peer has its own `agent_id` and its own
 server name. An agent
@@ -2175,7 +2210,7 @@ whichever bundle came before this one — that rotation destroyed the fallback
 after two poll cycles), and `quarantine.json` records an etag whose apply
 failed so it is not re-rendered on every poll.
 
-The preflight (`kea-dhcp4 -t` / `kea-dhcp6 -t` on the written file, in a
+The preflight (`kea-dhcp4 -T` / `kea-dhcp6 -T` on the written file, in a
 separate process) is what makes the distinction usable: a rejection is a
 verdict about the config, whereas an unreachable control socket says nothing
 about it — Kea may simply be restarting. A rejection reverts; reverting on an
@@ -2188,7 +2223,7 @@ quarantined and retried on the backoff. The agent does not use Kea's
 start the HA listener (#1447).
 
 The revert rewrites the on-disk `kea-dhcp4.conf` / `kea-dhcp6.conf`, not just
-the agent's bookkeeping. The `-t` check rejects *without* disturbing the
+the agent's bookkeeping. The `-T` check rejects *without* disturbing the
 running daemon, so Kea itself is fine either way — but the refused document
 has already been written to those paths, and that file is what Kea reads on
 its next start. Leaving it turns a rejected apply into a crash loop the next
@@ -2212,7 +2247,7 @@ unreachable or a config was rejected — lands on `dhcp_server.daemon_status`
 read by nothing before), is exposed on the server row, drives a chip and a
 detail banner, and feeds the `agent_daemon_degraded` alert rule once a
 daemon that is not serving has stayed that way past a five-minute grace. A
-rejected config is not that: the `-t` check refuses without disturbing the
+rejected config is not that: the `-T` check refuses without disturbing the
 running Kea, so a `degraded` whose reason is `config_apply_reverted: …` or
 Kea's own `dhcp4_config_rejected: …` / `dhcp6_…` is the verdict above,
 reported by `agent_config_rejected`. The server response's
@@ -2444,7 +2479,7 @@ When two DHCP server containers serve the same pool, they must not hand the same
 - **`heartbeat_delay_ms` defaults to 2000** (it was 10000, #3779). Every Kea `config-reload` restarts the HA hook's state machine, and each transition is paced by the heartbeat: measured on a live Kea 3.0.3 pair, a joint reload takes about 4 s out of hot-standby at 2 s and about 21 s at 10 s. The cost is a little more traffic between the members (one small HTTPS request every 2 s, answered by the HA hook's dedicated listener threads rather than the packet workers). Failover does not get more eager: Kea declares communication interrupted only after `max_response_delay_ms` (60000) without any successful exchange with the partner, so a busy member missing a heartbeat or two does not leave hot-standby. Keep `max_response_delay_ms` several times larger than the heartbeat if you tune either. On upgrade, migration `ede3bcd2aff4` moves groups still at exactly 10000 to 2000 (a deliberate 10000 cannot be told apart from the old default); any other value is kept. The agent also reloads only the daemon (dhcp4 / dhcp6) whose document changed, so a v6-only scope change no longer resets v4 HA.
 - Each `DHCPServer` has its own `ha_peer_url` — the listener endpoint the partner calls for heartbeats + lease updates. Empty string for standalone servers.
 - A server's name is its peer name in Kea, except where Kea cannot take it (#6272): a space, tab or newline at either end, a character outside Latin-1 (Chinese, Cyrillic, emoji, a combining accent, a zero-width space) or a newline. The pair then runs under a name derived from it (ends trimmed, those characters left out, part of the server id appended where needed, e.g. `server-1a2b3c4d`), which is what Kea's own logs show. Nothing needs renaming; SpatiumDDI keeps showing the name you typed. The API trims the ends of a name on create and rename and refuses a blank one.
-- A group with **one Kea member** is standalone; HA fields are ignored. A group whose `mode` is `hot-standby` or `load-balancing` with **two Kea members + non-empty `ha_peer_url` on both** renders HA into their configs. A `standalone` group never does, whatever URLs its members carry (#2969): Kea refuses `"mode": "standalone"` and would reject the whole config. The HA listener firewall rule and the `kea_ha_version_skew` pre-flight follow the same rule. A standalone group with two or more Kea members and an active scope has every member serving that scope uncoordinated, and raises the `dhcp_scope_uncoordinated` alert naming the group. A third or later Kea member renders as a `backup` peer (#332): it takes no part in the heartbeat but receives lease updates. **Only members with a URL take part (#3151):** HA renders between the Kea members that have a non-empty `ha_peer_url`, once there are at least two of them. A Kea member without one, in a group where two or more others have one, is **sidelined**: it gets no HA hook and serves none of the group's scopes (no pools, reservations or router advertisements), because serving the group's pools beside a running pair with no lease sync would hand one address to two clients. So assigning a third node to a working pair's group leaves the pair as it was, and the third node serves nothing until you give it a URL (it then joins as a `backup`, or by server order as a partner — see the autofill note below) or move it out. The group API lists it in `ha_sidelined_members` and the group page says "More than two Kea members", naming it. With fewer than two URLs, HA does not render and every member serves the scopes, as before; so if a pair member later leaves a group whose third member has no URL, the remaining two serve uncoordinated until the URL is set (the page then shows "HA is not running").
+- A group with **one Kea member** is standalone; HA fields are ignored. A group whose `mode` is `hot-standby` or `load-balancing` with **two Kea members + non-empty `ha_peer_url` on both** renders HA into their configs. A `standalone` group never does, whatever URLs its members carry (#2969): Kea refuses `"mode": "standalone"` and would reject the whole config. The HA listener firewall rule and the `kea_ha_version_skew` pre-flight follow the same rule. A standalone group with two or more Kea members and an active scope has every member serving that scope uncoordinated, and raises the `dhcp_scope_uncoordinated` alert naming the group; so does a `hot-standby` / `load-balancing` group whose two servers do not work as a pair (#7219, see §15.8). A third or later Kea member renders as a `backup` peer (#332): it takes no part in the heartbeat but receives lease updates. **Only members with a URL take part (#3151):** HA renders between the Kea members that have a non-empty `ha_peer_url`, once there are at least two of them. A Kea member without one, in a group where two or more others have one, is **sidelined**: it gets no HA hook and serves none of the group's scopes (no pools, reservations or router advertisements), because serving the group's pools beside a running pair with no lease sync would hand one address to two clients. So assigning a third node to a working pair's group leaves the pair as it was, and the third node serves nothing until you give it a URL (it then joins as a `backup`, or by server order as a partner — see the autofill note below) or move it out. The group API lists it in `ha_sidelined_members` and the group page says "More than two Kea members", naming it. With fewer than two URLs, HA does not render and every member serves the scopes, as before; so if a pair member later leaves a group whose third member has no URL, the remaining two serve uncoordinated until the URL is set (the page then shows "HA is not running").
 - Mixed groups (Kea + Windows DHCP) are **refused** (#1110): creating or moving a server into a group that already has the other kind is a `422`. Kea serves every active scope of its group and cannot coordinate with Windows failover, so a scope both serve would be two uncoordinated DHCP servers. A mixed group that predates the refusal is flagged on the group's Windows failover panel, and each shared scope is reported uncoordinated. Two or more *Windows* members are handled by §15.8.
 
 ### Modes
@@ -2516,13 +2551,19 @@ The `libdhcp_lease_cmds.so` hook is a hard prerequisite for HA and is loaded unc
 
 ### Live state reporting
 
-A fourth thread in the agent (`HAStatusPoller`, `agent/dhcp/spatium_dhcp_agent/ha_status.py`) calls `status-get` against the local Kea control socket every ~15 s with small jitter and POSTs the result to `POST /api/v1/dhcp/agents/ha-status`. Kea 2.6 folded HA state into the generic `status-get` response under `arguments.high-availability[0].ha-servers.local.state`; the extractor also accepts pre-2.6 `ha-status-get` shapes for forward-compat. The control plane stores the state on `DHCPServer.ha_state` + `ha_last_heartbeat_at`. The poller self-disables when the most recent bundle carried no `failover` block, so standalone servers don't spam Kea with commands that return an error.
+A fourth thread in the agent (`HAStatusPoller`, `agent/dhcp/spatium_dhcp_agent/ha_status.py`) calls `status-get` against the local Kea control socket every ~15 s with small jitter and POSTs the result to `POST /api/v1/dhcp/agents/ha-status`. Kea 2.6 folded HA state into the generic `status-get` response under `arguments.high-availability[0].ha-servers.local.state`; the extractor also accepts pre-2.6 `ha-status-get` shapes for forward-compat. The control plane stores the state on `DHCPServer.ha_state` + `ha_last_heartbeat_at`. Kea keeps reporting `hot-standby` / `load-balancing` after it has lost its partner and says so only in the partner's `communication-interrupted` field, so such a report is stored as `communications-interrupted` (#7219). The poller self-disables when the most recent bundle carried no `failover` block, so standalone servers don't spam Kea with commands that return an error.
 
-Kea state names pass through verbatim (`normal` / `hot-standby` / `load-balancing` / `ready` / `waiting` / `syncing` / `communications-interrupted` / `partner-down` / `backup` / `passive-backup` / `terminated`). The DHCP server detail header renders a colored `HA v4: <state>` pill; the `v4` is there because this is the DHCPv4 daemon's state and says nothing about DHCPv6. The dashboard's DHCP column lists one row per HA-paired group with a state dot per peer. The group detail view shows the same pill inline per-server so you can see HA state without drilling into each server page; use the Refresh button there after changing HA mode to repaint without waiting for the 30 s React Query poll.
+Kea state names otherwise pass through verbatim (`normal` / `hot-standby` / `load-balancing` / `ready` / `waiting` / `syncing` / `communications-interrupted` / `partner-down` / `backup` / `passive-backup` / `terminated`). The DHCP server detail header renders a colored `HA v4: <state>` pill; the `v4` is there because this is the DHCPv4 daemon's state and says nothing about DHCPv6. The dashboard's DHCP column lists one row per HA-paired group with a state dot per peer. The group detail view shows the same pill inline per-server so you can see HA state without drilling into each server page; use the Refresh button there after changing HA mode to repaint without waiting for the 30 s React Query poll.
 
 ### Peer IP drift self-healing
 
-Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals — hostnames aren't looked up by Kea itself. The agent resolves hostnames at render time via `_resolve_peer_url`, but the IP can change afterwards (compose `--force-recreate`, k8s pod restart, bridge-IP reshuffle), leaving Kea pointing at a stale peer. A fifth thread (`PeerResolveWatcher`, `agent/dhcp/spatium_dhcp_agent/peer_resolve.py`) re-resolves peer hostnames every 30 s and, if any have drifted, triggers a render + config-reload with the fresh URL. Resolution failures are treated as transient (keep the cached IP, try again next tick), so a brief DNS outage doesn't thrash reloads.
+Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals — hostnames aren't looked up by Kea itself. The agent resolves hostnames at render time (`agent/dhcp/spatium_dhcp_agent/ha_peers.py`), but the IP can change afterwards (compose `--force-recreate`, k8s pod restart, bridge-IP reshuffle), leaving Kea pointing at a stale peer. A fifth thread (`PeerResolveWatcher`, `agent/dhcp/spatium_dhcp_agent/peer_resolve.py`) re-resolves peer hostnames every 30 s and, when an address differs from the one in Kea's file, triggers a render + config-reload with the fresh URL. A name never reaches Kea's file, because Kea then refuses the whole configuration, scopes included (#7209):
+
+- A **partner** whose name does not resolve is treated as away. It keeps the last address its name had (remembered in `ha-peers.json` in the agent's state directory), or gets `192.0.2.1`, an address that never answers, when there is none or when that address is now this server's own. Kea starts, finds the partner silent and after `max-response-delay` serves alone (`partner-down`). The agent's log names the unresolved host (`ha_peer_unresolved`); check it for a typing error if the pair never forms.
+- **This server's own** listener takes the address of its own interface. It does not need DNS for it, and never takes a loopback address.
+- When a name resolves again, or for the first time, the address is written within 30 s, and a configuration Kea had refused is tried again then.
+
+A brief DNS outage changes nothing: the last address stands.
 
 ### Not yet shipped (follow-up)
 
@@ -2620,7 +2661,7 @@ Per poll:
 
 6. The existing time-based `dhcp_lease_cleanup` sweep still handles leases that drift past `expires_at` between polls (e.g. when lease pull is disabled). The two mechanisms overlap harmlessly.
 
-**Scope absence** — not yet deleted. If an operator removes a scope on the Windows server, the `DHCPScope` row stays in SpatiumDDI's DB until deleted via the UI. Scope-absence cleanup is tracked separately.
+**Scope absence** — not yet deleted. If an operator removes a scope on the Windows server, the `DHCPScope` row stays in SpatiumDDI's DB until deleted via the UI. Scope-absence cleanup is tracked separately. The next save of the scope (with or without a change) creates it on the server again, with its exclusions and reservations.
 
 ### 15.4 Manual "Sync Leases" button
 
@@ -2635,6 +2676,14 @@ While the scheduled pull (or another Sync) is reconciling the same server, `sync
 A lease pull against a Windows DHCP server also reads its scopes — a scope found on the server whose CIDR matches an IPAM subnet is created (or updated) with its options, exclusions, and reservations. This mirrors the auto-import pattern from the DNS "Sync with Servers" flow.
 
 **The same network in several IP spaces (#6200).** A Windows scope names only its network. The sync keeps the subnet the group's scope is already on, else takes the one assigned to the server's group (on the subnet, its block or its space). If neither names exactly one, the network's scope, reservations and IPAM addresses are not imported or updated, and the sync warns. The leases are still listed, and one that ends is removed as usual. The one-shot importer follows the same rule when no IP space is picked. A duplicate scope an earlier release made is no longer refreshed once the right subnet is assigned to the group; note that deleting it in SpatiumDDI also deletes the scope on the Windows server.
+
+### 15.5-1 A scope without a dynamic pool
+
+A Windows scope always has one range and hands out all of it that is not excluded. SpatiumDDI writes the dynamic pool as that range. A scope with **no dynamic pool** gets the whole subnet as its range and one exclusion over all of it (#7385), so that the server gives no address to anyone but a device with a reservation. This covers a scope made without a pool, one whose last dynamic pool was deleted and one whose pool was changed to **excluded**. The excluded pools listed in SpatiumDDI are inside that one exclusion; they are written on their own again once the scope gets a dynamic pool, where they lie inside it. The sync reads such a scope as having no pool and leaves its pool rows alone. While exclusion ranges change, the scope is switched off for the moment in between.
+
+A scope that an earlier release wrote without a pool keeps handing out the whole subnet until it is saved again. If a sync has stored that range as a dynamic pool, delete the pool.
+
+**A server that does not have the scope** (a replaced server, one that joined the group later, or a scope deleted on Windows) gets it from the next save together with its exclusions and reservations, all or nothing, and it is switched on only once they are there (#7386).
 
 ### 15.5a When a write fails
 
@@ -2661,7 +2710,7 @@ Two Windows DHCP servers only share a scope safely inside a **failover relations
 - **Relationships are managed from the group's panel** — create, edit, delete, add or remove scopes, replicate one partner's configuration over the other's — over the CredSSP WinRM transport, which is the only one that can reach the partner from the server a cmdlet runs on.
 - The lease-sync poll records each server's relationships and the scopes it holds; one member imports each shared scope and the others are compared against it for drift.
 - A lease's shared IPAM mirror and DDNS records are not torn down while another server in the group still holds the lease.
-- The default-on **DHCP scope served uncoordinated** alert rule (`dhcp_scope_uncoordinated`, critical) fires per scope two servers serve without coordinating, and per `standalone` group with two or more Kea members (#2969).
+- The default-on **DHCP scope served uncoordinated** alert rule (`dhcp_scope_uncoordinated`, critical) fires per scope two servers serve without coordinating, and per `standalone` group with two or more Kea members (#2969). It also fires per `hot-standby` / `load-balancing` group with an active scope whose Kea servers serve on their own (#7219): no failover because fewer than two have an HA Peer URL, or both partners are `partner-down`, or have refused the configuration and report no HA state (a mix of the two counts). That must hold for 5 minutes, so a restart or a pair being set up is quiet; one server in `partner-down` whose partner is switched off is a plain failover and does not fire, and a paused server (#182) is not counted.
 
 The group page shows it all under **Windows DHCP failover**; the scopes table and the IPAM subnet's scope card carry a **Windows** badge. REST: `GET /dhcp/server-groups/{id}/failover`, `GET /dhcp/scopes/{id}/failover`, and the management routes under `/dhcp/server-groups/{id}/failover/relationships` (superadmin, audited — never the shared secret); MCP: `find_dhcp_failover_relationships` (read-only — deliberately no `propose_*` for relationship changes). Setup and every refusal: [WINDOWS.md](../deployment/WINDOWS.md#more-than-one-windows-dhcp-server-in-a-group). Internals: [DHCP_DRIVERS.md](../drivers/DHCP_DRIVERS.md#failover-relationships-and-multi-member-groups-1110).
 
@@ -3030,7 +3079,7 @@ but Kea rejects a malformed config **whole**, so an unbalanced paren
 would stop every other class, scope and reservation in the group
 converging, not just this policy. Same blast radius `named.conf`
 validation exists for in #876 / #899. The agent still runs Kea's own
-`kea-dhcp4 -t` check before applying, and #882's quarantine means a rejected
+`kea-dhcp4 -T` check before applying, and #882's quarantine means a rejected
 bundle is reverted rather than re-applied in a loop.
 
 ### Rendering
@@ -3050,8 +3099,9 @@ every pool restricted to a class that no longer exists — which Kea
 accepts, and which silently stops the pool serving anyone.
 
 A policy that compiles to nothing is **dropped**, never rendered with
-an empty `test`: a Kea client class with no test matches every packet,
-which would hand a quarantine's option set and lease time to the whole
+an empty `test`. Kea assigns a class with no test to no packet, so it
+would do nothing, and standing `member('ALL')` in for the empty test
+would hand a quarantine's option set and lease time to the whole
 network. The agent renderer fails closed the same way.
 
 **Which value wins (#6540).** A device a policy matches gets the policy's

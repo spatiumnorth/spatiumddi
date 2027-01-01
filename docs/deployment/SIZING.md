@@ -4,8 +4,8 @@ How much memory, CPU and disk SpatiumDDI needs, measured on running
 appliances and on Docker Compose and Kubernetes (amd64; Compose and
 Kubernetes on arm64 too): the numbers
 per deployment shape and load, the Minimum and Recommended they give, what is
-not measured yet, and how to measure your own install. The README carries the short table
-([Requirements, Memory / CPU](https://github.com/spatiumnorth/spatiumddi#memory--cpu)).
+not measured yet, and how to measure your own install. The README gives the one-paragraph
+version of the sizing guidance and links here.
 
 ## Minimum and Recommended
 

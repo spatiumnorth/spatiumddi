@@ -19,7 +19,7 @@ SpatiumDDI manages DNS servers as first-class resources. It acts as the **author
 
 ## 0. Driver choice — BIND9, PowerDNS, Technitium, or Windows DNS
 
-SpatiumDDI ships five authoritative DNS drivers (Technitium in two shapes — see below), plus the eight cloud providers in §0a. Pick **per server group** — every server inside a group runs the same driver, but mixed installs (one group on BIND, another on PowerDNS, a third on Technitium, a fourth on Windows) are first-class. The driver registry is in [`drivers/dns/__init__.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/__init__.py); the per-driver internals are in [`docs/drivers/DNS_DRIVERS.md`](../drivers/DNS_DRIVERS.md).
+SpatiumDDI ships five DNS drivers (Technitium in two shapes — see below). All five serve authoritative zones; a BIND9 or Technitium group can also be a caching resolver whose recursion SpatiumDDI manages ([§3.2](#32-recursion)). Eight cloud providers are in §0a. Pick **per server group** — every server inside a group runs the same driver, but mixed installs (one group on BIND, another on PowerDNS, a third on Technitium, a fourth on Windows) are first-class. The driver registry is in [`drivers/dns/__init__.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/__init__.py); the per-driver internals are in [`docs/drivers/DNS_DRIVERS.md`](../drivers/DNS_DRIVERS.md).
 
 | Capability | BIND9 | PowerDNS | Technitium | Windows DNS |
 |---|:---:|:---:|:---:|:---:|
@@ -61,13 +61,24 @@ Driver-gated features are enforced server-side by the API's `_DRIVER_GATED_RECOR
 | `dnssec_unsign` | `bind9`, `powerdns`, `technitium` |
 | `dnssec_rollover` (manual key rollover) | `bind9`, `technitium` |
 
-Manual rollover is BIND9 and Technitium only. PowerDNS does not roll keys at all: pdns-auth has no scheduled rollover and the agent starts none, so a PowerDNS zone keeps the keys it was signed with until it is unsigned and signed again (which changes the DS the parent holds). Technitium's ZSK rolls automatically (`zskRolloverDays`, from the policy's ZSK lifetime) but its KSK `rolloverDays` defaults to 0 (never), so a KSK rolls only through the manual rollover (`rolloverDnsKey`, #1767).
+Manual rollover is BIND9 and Technitium only. PowerDNS does not roll keys at all: pdns-auth has no scheduled rollover and the agent starts none, so a PowerDNS zone keeps the keys it was signed with until it is unsigned and signed again (which changes the DS the parent holds; see [Unsigning a zone](#unsigning-a-zone) for the order). Technitium's ZSK rolls automatically (`zskRolloverDays`, from the policy's ZSK lifetime) but its KSK `rolloverDays` defaults to 0 (never), so a KSK rolls only through the manual rollover (`rolloverDnsKey`, #1767).
 
 The Operator Copilot's `propose_create_dns_zone` tool accepts an explicit `driver_hint` argument (`bind9` / `powerdns` / `technitium` / `windows_dns`) so the LLM can route a zone to a matching group without operators having to specify the group UUID by hand. See `app.services.ai.operations.CreateDNSZoneArgs`.
 
 Its `dnssec_enabled=true` path reads the same `dnssec_sign` row of the table above rather than restating it, with the same subset rule — *every* server in the group must run a signing driver, and an empty group passes — so the tool accepts exactly the groups the REST API accepts (issue #798; a test asserts the two agree for every driver, because they had drifted once).
 
 Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](https://github.com/spatiumnorth/spatiumddi/issues/811)): both `POST /api/v1/dns/groups/{id}/zones` and the Copilot tool enqueue the same `dnssec_sign` op the zone's **Sign** action does. BIND9 ignores the op and converges from the rendered config alone (inline-signing). PowerDNS signs in response to it and also structurally (#4566): on every apply the agent signs a primary zone the bundle flags signed when PowerDNS holds no active key for it (a re-created zone, a lost LMDB volume, a replaced node), and reports the new DS; the zone's DNSSEC card then shows a "DS records changed" warning to re-publish the DS at the parent. Technitium signs structurally too (#1767): the agent compares each signed-flagged zone with the daemon on every apply and signs it if unsigned (a new server, a re-created zone or a lost volume), maps the zone's policy onto Technitium's sign parameters, and reports key state back on every apply and periodic refresh. The agentless `technitium_api` driver is refused (422); a zone already signed there keeps serving, shows a "DNSSEC not managed" warning, and can still be unsigned. Flipping `dnssec_enabled` through the generic zone-update endpoint behaves identically. The one caveat is a group with no servers yet: the create succeeds (nobody to disagree) but there is no agent to queue against, so signing starts from a manual **Sign** once servers join. Turning the flag **off** is allowed on any group — a zone flagged on a group that could never have signed has nothing to unsign, and clearing the stale flag must stay possible.
+
+#### Unsigning a zone
+
+While the parent zone holds a DS record for a signed zone, validating resolvers expect signatures. Unsign the zone under that DS and they answer SERVFAIL for every name in it, while resolvers that do not validate keep answering. The order is:
+
+1. Note the DS records on the zone's DNSSEC card.
+2. Remove the DS record at the parent (the registrar, or the parent zone).
+3. Wait for the DS record's TTL to run out of the caches.
+4. Unsign.
+
+SpatiumDDI does not query the parent, so it cannot tell whether a DS is there and nothing is refused on it: the console's **Unsign** asks for a tick first, and `POST …/dnssec/unsign` (and `dnssec_enabled: false` on a zone update) act at once. The DS set the zone had is kept on the audit row and in `GET …/dnssec/info` (`unsigned_ds_records`), and the card shows it on the unsigned zone ([#7391](https://github.com/spatiumnorth/spatiumddi/issues/7391)).
 
 **One signing server per group ([#1762](https://github.com/spatiumnorth/spatiumddi/issues/1762)).** Every agent engine signs per server with keys that server generated (BIND9 inline-signing, PowerDNS LMDB cryptokeys, Technitium), and there is no shared key custody, so a signed zone on a group with two agent servers is served with two different DNSKEY sets against one published DS (SERVFAIL on whichever server the DS does not match). **Disabled servers count:** `is_enabled` only pauses record-op delivery — a disabled agent still receives the bundle, so a disabled BIND9 server still renders `inline-signing` with its own keys, and a disabled PowerDNS / Technitium server still signs a flagged zone it holds no key for, with its own keys. Agentless drivers are outside the rule (cloud providers hold one key set per zone; the others cannot sign). Therefore `dnssec_sign`, `dnssec_enabled` on zone create/update, and both Copilot paths (`create_dns_zone`, `sign_zone_dnssec`) 422 when the group has more than one agent server; adding or moving a server into a group that holds signed zones — server create, move, a Fleet group change, the Copilot `assign_appliance_role` — is a 422, as is moving a signed zone into a multi-server group. These checks lock the group row, so two concurrent requests cannot both pass. An agent that auto-registers into a signed group (`AGENT_GROUP`) is **not** refused — that would leave it re-bootstrapping forever, and there is no safe "don't sign" mode (unsigned under a DS is equally bogus) — but it is logged, audited (`dns.agent.register.dnssec_multi_signer`) and surfaced. Zones already signed on a multi-server group are not touched; they are flagged `dnssec_multi_signer: true` on the zone and on `GET …/dnssec/info` (with `signing_servers`), shown as a red **DNSSEC: multiple signers** badge on the zone header and a warning on the DNSSEC card, and raise the default-on, critical `dnssec_multi_signer` alert. Re-signing them is refused until the group is back to one server. The agent's DS/key report is matched within the reporting server's group (a same-named zone in another group is never touched), and on a multi-server group only one server's report is stored — the primary's, or the oldest signer's when no signer is primary — so the DS no longer flaps. After the group drops to one server, PowerDNS and BIND9 re-report after their next apply; re-publish the DS if it changed. Technitium servers count towards the rule like BIND9 and PowerDNS: each holds its own keys. Shared keys are future work.
 
@@ -76,6 +87,8 @@ Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](
 **Add DNS server** also offers four cloud-hosted authoritative-DNS providers as driver choices: **Cloudflare**, **Amazon Route 53**, **Azure DNS**, and **Google Cloud DNS**. Once added, their zones and records are managed exactly like a local BIND9 / PowerDNS / Technitium zone — same Zones / Records / group surfaces, same CRUD — but the control plane drives the provider's REST/SDK API directly instead of an agent (an *agentless* driver, the same shape as Windows DNS Path B). A cloud DNS server lives in a normal `DNSServerGroup`; credentials are a provider-specific dict (Cloudflare API token, Route 53 access keys, an Azure service-principal triple + subscription / resource group, or a GCP service-account JSON + project id) entered in the Add DNS server modal and Fernet-encrypted in `DNSServer.credentials_encrypted`.
 
 **A zone that is at the provider already.** Use **Import**  to bring it in. **Add Zone** refuses a zone that holds records ([#7080](https://github.com/spatiumnorth/spatiumddi/issues/7080)), and takes only an empty one. A zone is never deleted at the provider while it holds a record SpatiumDDI does not have: *Delete permanently* and the nightly purge fail and keep it in the Trash, naming the records. Remove them at the provider (or bring them in with **Sync with Servers** before deleting). At Google Cloud DNS a private or forwarding zone of the same name is left alone: SpatiumDDI works on the public one.
+
+The same holds for zones made in the background ([#7266](https://github.com/spatiumnorth/spatiumddi/issues/7266)). A DNS file import says in its preview which zones are live at a hosted provider of the target group, or could not be checked, and its commit does not create them. An automatic reverse zone, or the zone a Tailscale or NetBird integration makes, is not written into a live zone: the zone stays in SpatiumDDI and shows the refusal, the address save answers with it, and no record is sent. **Sync with Servers** takes the zone over, and the waiting records are then sent.
 
 **Aliases and routing policies.** A Route 53 or Azure DNS alias, and a Route 53 weighted, latency, failover, geolocation or multivalue record, is read-only here. Adding a record at the name of an alias keeps the alias and reports that the record was not published. Deleting or editing a Route 53 alias or routing-policy record is refused and the record stays listed; change it at the provider. Azure aliases are not listed.
 
@@ -238,7 +251,7 @@ Views are therefore remapped **by name** wherever the target has a match
 the two mean the same thing), and where it does not, the move refuses until
 the operator acknowledges the widening explicitly.
 
-Three acknowledgements exist, each its own checkbox rather than one blanket
+Four acknowledgements exist, each its own checkbox rather than one blanket
 "I understand", so the DNSSEC warning cannot be accepted by someone who only
 read the view one:
 
@@ -247,15 +260,34 @@ read the view one:
 | `view_widening` | a view reference cannot be resolved in the target, which renders views | the zone or record goes from answering in one view to answering in all of them |
 | `dnssec_rollover` | the zone is signed | the private keys live on the **current** group's servers and do not move; the target signs from scratch, so the DS at the registrar is wrong until republished and validation fails in the interval |
 | `lost_update_grants` | a dynamic-update grant names a TSIG key absent from the target | the row cannot be kept (`num_nonnulls(tsig_key_id, ip_cidr) = 1` forbids clearing the key) so it is deleted, and the clients using it lose the ability to update the zone |
+| `tsig_key_differs` | a key the zone uses exists in the target under the same name with another secret or algorithm (#7392) | the target's servers accept only their own key, so whatever holds the current one is refused (BADSIG) |
+
+**TSIG keys can travel with the zone** (#7392). A key of the same name is the
+same key only with the same secret and algorithm. The preview lists, by name
+and never with key material, `keys_differ` (needs `tsig_key_differs`) and
+`keys_copyable` (the zone uses them, the target lacks them). With
+`copy_tsig_keys: true` on preview and commit the move creates those in the
+target group with the same secret and algorithm, which needs read on the source
+`dns_group` and write on the target, and writes an audit row per key. It never
+overwrites a key of the target group, and the group's generated `spatium-` key
+cannot be copied.
 
 The commit also requires the zone name typed back, the way the IPAM block move
 requires a typed CIDR.
 
+**BIND9 targets and host names (#7387).** BIND9 does not load a primary zone
+in which an A, AAAA or MX record has a name that is not a host name, such as
+`print_server`, or an MX, NS or SRV record points at one (`check-names`).
+Windows DNS and the hosted providers take such names. The move preview and
+commit refuse, naming the records, and so does putting a first BIND9 server
+into a group that holds them. Rename or delete them first.
+
 What the move does besides reassigning the row:
 
 * **Views and TSIG keys remap by name**, per the above. Dynamic-update grants
-  matched to a same-named key in the target keep working with no operator
-  action.
+  matched to a same-named key in the target stay on that key; clients keep
+  working with no action only if its secret and algorithm are the same as here
+  (see `tsig_key_differs` above).
 * **Pools follow the zone.** They are attached by `zone_id` and their health
   checks run from the control plane rather than the group's agents, so nothing
   about them is bound to the old group.
@@ -286,7 +318,8 @@ the operator could not inspect and fix afterwards:
   just this zone;
 * a **TSIG key** cited as `key <name>` in those same lists that the target
   group does not define (422, #1316). Keys are per-group too, so it is the same
-  undefined symbol and the same whole-group failure;
+  undefined symbol and the same whole-group failure (`copy_tsig_keys` takes
+  the key along);
 * a **forwarders-less forward zone onto a Technitium group** (422), the same
   #743 guard every create and update runs.
 
@@ -2253,6 +2286,16 @@ element:
 - Export / import records as CSV or XLSX for bulk editing (see below)
 - Record diff view before pushing changes to server
 
+**Records outside the zone are not imported, and are named (#7404).** A record
+whose name is not below the zone (a full name elsewhere, or any name under
+another `$ORIGIN`) is left out. The preview and the result list one line with
+the full count and the first 20 names; a BIND9 configuration import does the
+same in its warnings. So a file exported from `old.example.com` imports nothing
+into `new.example.com`, and with **Replace** would still delete what is there:
+move records between zones with the CSV / XLSX export, which holds relative names,
+and empty its `id` column first, or every row is refused as a record of the other
+zone.
+
 **TTLs on import are compared as effective TTLs (#1727).** A record with no
 TTL of its own inherits the zone default, and the export writes it without a
 TTL column, so the file hands back the zone's `$TTL`. A zone file cannot say
@@ -2541,9 +2584,25 @@ A hosted provider, Windows DNS or Technitium API server has no agent that catche
 
 A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
 
-Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. Where only deletes waited for a name, just those values are removed and nothing is written, so a value made at the provider stays (#7474). A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
 
 Two servers of one group can use the same provider account. When one of them has the zone already, the other is checked against it before anything is created or deleted there: at Cloudflare, Linode, Hetzner and Route 53 by the zone's id, at DigitalOcean by the ids of its records, at Vultr by those and the date the zone was made, elsewhere by the account, domain or address of the server. The same copy is accepted as it is, and a delete still waiting for an earlier zone of the name is dropped. That also holds when the server that has the zone was removed from the group in the meantime, and for a zone moved from another group: the ids are kept with what is waiting. A copy in another account is a zone of its own: the waiting delete is sent and the zone is created there. Where nothing tells the two apart, the delete is dropped, so an old zone can stay behind at that server.
+
+**Replaced credentials (#7155).** A waiting zone delete goes by name, so it is sent only to the account it was queued for. When the server's credentials are saved while a delete waits, SpatiumDDI reads the zone with the old and with the new ones: the same copy, and the delete stays. Otherwise it is not sent, and the server's **Sync** tab shows the `zone_delete` as `superseded` with the reason. If the zone is still at the provider and is yours, delete it there. How each provider is judged:
+
+| Provider | A replaced secret of the same account still deletes |
+|---|---|
+| Azure DNS | always, while subscription and resource group are the same |
+| Google Cloud DNS | always, while the project is the same |
+| Technitium (API) | always, while the API URL is the same |
+| Cloudflare with an account id | always, while the account id is the same. A token that cannot see that account finds no zone, and the delete reads as `applied` |
+| Cloudflare without one, Hetzner, Linode | while the old token still works: both must see the zone's id, and no other zone of the name. So with a Cloudflare token that sees another account with a zone of the name, nothing is deleted |
+| DigitalOcean, Vultr | while the old token still works: both must see the same records (at Vultr or the same creation date) |
+| Route 53 | while the old access key still works: both must see the hosted zone's id |
+
+So to replace a token at the last three rows, save the new one before the old one is revoked. Revoked first, or with the credentials cleared in one save and entered in the next, nothing can be compared and the zone stays at the provider. Record changes that wait are not held back: like any change made afterwards, they go to whatever account the server now reaches, so a server should keep to one account. A zone deleted while the server is on is also deleted with the credentials it has at that moment.
+
+**A zone that was never made (#7237).** A zone of a name in the Trash, or in another view, that no server has had and that still waits to be made uses no copy at the provider. It does not keep the copy of another zone of the name from being deleted; restoring it makes it.
 
 ---
 
@@ -2663,7 +2722,7 @@ Implementation: `app.tasks.ipam_dns_sync.auto_sync_ipam_dns` (Celery beat fires 
 
 ### 14.2 Zone ↔ Server Reconciliation
 
-Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. Identical to pressing "Sync with Servers" on every group, on a timer. AXFR imports out-of-band edits, then any DB-only records are pushed back the way the server takes writes (RFC 2136, or WinRM for a Windows server with credentials). Additive only.
+Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. Like pressing "Sync with Servers" on every group, on a timer, with one exception: a zone that is still to be created at its hosted provider, or was refused there because a live zone has its name, is left out, so nobody's zone is taken over unasked ([#7266](https://github.com/spatiumnorth/spatiumddi/issues/7266)). The zone's own **Sync with server** does take it over: it is managed from here from then on, and deleting it here then deletes it at the provider. It needs `write` on `dns_group`, as the group's button does. A refused zone that was not taken over is only deleted here. AXFR imports out-of-band edits, then any DB-only records are pushed back the way the server takes writes (RFC 2136, or WinRM for a Windows server with credentials). Additive only.
 
 | Setting | Default | Description |
 |---|---|---|
@@ -3207,7 +3266,10 @@ so control-plane record ops keep flowing.
 
 - `DNSZone.dynamic_update_enabled` (bool, default false) — the master
   gate. Off ⇒ only the internal loopback writer is authorized (today's
-  behaviour).
+  behaviour). That is BIND9 and PowerDNS: a Windows DNS zone keeps its own
+  setting, which the domain's computers use, until it is told to refuse every
+  update (`windows_updates: "refuse_all"`, the dialog's box unticked). The
+  dialog shows the server's setting (§19.2, #7389).
 - `dns_zone_update_acl` — one row per authorized writer, ordered by `seq`
   (first-match). Each row identifies a writer by *either* `tsig_key_id`
   (FK → `dns_tsig_key`) *or* `ip_cidr`; a `CHECK (num_nonnulls(...) = 1)`
@@ -3246,7 +3308,8 @@ entry is UDP-spoofable → recommend TSIG).
   `dynamic_update_enabled` + resolved `tsig_key_name`s + standing warnings +
   an opaque `version` (hash of the stored flag and ordered entries).
 - `PUT /dns/groups/{gid}/zones/{zid}/update-acl` — full ordered replace
-  (optionally flips `dynamic_update_enabled` in the same call). Superadmin;
+  (optionally flips `dynamic_update_enabled` in the same call, and for Windows
+  DNS takes `windows_updates`: `allow` or `refuse_all`). Superadmin;
   every mutation is audited; validation runs the driver capability gate.
   Send the `version` you read as `expected_version`: if the stored ACL has
   changed since, the call answers 409 (`ACL_VERSION_CONFLICT`) and changes
@@ -4350,3 +4413,37 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. Query-log detections — DNS threat analytics (#699)
+
+Four independent detections run over the query log SpatiumDDI already
+collects (§21 and [OBSERVABILITY.md](../OBSERVABILITY.md), the agent log viewer).
+There is no extra capture and no response inspection: the BIND9 query log
+records the question, never the answer. The module is
+`security.dns_threat`; its REST surface lives under `/api/v1/dns-threat/`.
+
+| Detection | What it looks for |
+|---|---|
+| **Tunneling** (iodine / dnscat2 / dnsteal) | Long, high-entropy labels, many unique subdomains under one parent domain, and an elevated TXT / NULL / CNAME ratio. |
+| **DGA** | A *crop* of implausible registrable names. Structurally the inverse of tunneling (many different parents, not many children under one), so it scores separately. |
+| **C2 beaconing** | Inter-arrival regularity. A callback on a timer barely varies, which almost nothing human-driven does. It catches a beacon using one short, ordinary name that scores zero on content. |
+| **RPZ hit attribution** | A single blocked lookup is not a problem, but a host generating thousands of them is an infected machine announcing itself. Per-hit rows are in §21.4. |
+
+Surfaces:
+
+- A **Threat** tab on the Logs page, and a card on the Security dashboard,
+  both deep-linked to the client IP.
+- An alert rule that fires from the detections (see
+  [OBSERVABILITY.md §9.1](../OBSERVABILITY.md#91-in-app-alerts-framework-native)).
+
+Two things to know before turning it on:
+
+- **It is default-off, because it reads the names clients look up.** The
+  module is enabled per install under Features & Integrations (`/admin/features`), in line with
+  the [privacy statement](../PRIVACY.md).
+- **It needs query logging on at least one DNS group.** With no query log
+  there is nothing to score.
+
+Reading the detections needs the `read` action on `server` (see
+[PERMISSIONS.md](../PERMISSIONS.md)); the delegated DNS Editor role does
+not hold it.

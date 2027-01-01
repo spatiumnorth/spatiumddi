@@ -56,8 +56,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for instance_id in instance_ids:
-                instance = await db.get(NetbirdInstance, instance_id)
-                if instance is None:
+                # Read again (#7395): the ones before it may have taken a while,
+                # and a changed DNS group decides which zone is released.
+                instance = await db.get(NetbirdInstance, instance_id, populate_existing=True)
+                if instance is None or not instance.enabled:
                     continue
                 if instance.last_synced_at is not None:
                     elapsed = now - instance.last_synced_at

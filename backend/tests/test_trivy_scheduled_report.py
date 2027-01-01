@@ -23,8 +23,11 @@ than running Trivy, which needs Docker and a vulnerability database.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
+import subprocess
+import textwrap
 
 import pytest
 
@@ -127,3 +130,80 @@ def test_the_tracking_issue_opens_on_either_and_closes_only_when_both_are_clean(
     # Fail safe, as for has_findings: no definitive advisory result means the
     # issue is left alone, not closed.
     assert "[raw, rawAdv].every(v => v === '0' || v === '1')" in workflow
+
+
+# ── the version-pin drift report (#1811) ──────────────────────────────────────
+
+
+def _drift_step() -> str:
+    """The shell of the "Resolve every declared upstream" step, dedented."""
+    text = _WORKFLOW.read_text()
+    start = text.index("- name: Resolve every declared upstream")
+    start = text.index("run: |\n", start) + len("run: |\n")
+    end = text.index("- name: Open, update or close the drift tracking issue", start)
+    return textwrap.dedent(text[start:end].rstrip() + "\n")
+
+
+def _run_drift_step(tmp_path: pathlib.Path, report: str) -> tuple[dict[str, str], str]:
+    """Run the shipped step as Actions does (``bash -e``) over a canned report."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (tmp_path / "canned.md").write_text(report)
+    python = fake / "python3"
+    python.write_text(f'#!/bin/sh\ncat "{tmp_path / "canned.md"}"\n')
+    python.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    done = subprocess.run(
+        ["bash", "-e", "-c", _drift_step()],
+        env={
+            "PATH": f"{fake}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    return outputs, done.stdout
+
+
+_FAILED_ROW = "| `redoc` | `2.5.4` | `—` | ⚠️ check failed — HTTPError: 502 |"
+
+
+@pytest.mark.parametrize(
+    ("behind", "failed", "status"),
+    [
+        (3, 0, "behind"),
+        (3, 1, "behind"),
+        (0, 1, "error"),
+        (0, 0, "current"),
+    ],
+)
+def test_one_failed_lookup_does_not_hide_the_pins_that_are_behind(
+    tmp_path: pathlib.Path, behind: int, failed: int, status: str
+) -> None:
+    """One lookup failing every week suppressed the whole report from
+    November on, so the issue never named pins that had fallen behind. A
+    failed lookup must still never read as "current", which closes the issue."""
+    report = (
+        "| Component | Pinned | Latest upstream | Status |\n|---|---|---|---|\n"
+        + (f"{_FAILED_ROW}\n" * failed)
+        + f"\nRESULT behind={behind} held=0 failed={failed} total=9 network_behind=0\n"
+    )
+    outputs, log = _run_drift_step(tmp_path, report)
+    assert outputs == {"status": status, "failed": str(failed)}
+    assert (f"::warning::{_FAILED_ROW}" in log) is (failed > 0)
+
+
+def test_a_report_without_a_result_line_is_an_error(tmp_path: pathlib.Path) -> None:
+    outputs, _ = _run_drift_step(tmp_path, "nothing useful\n")
+    assert outputs == {"status": "error"}
+
+
+def test_the_drift_issue_says_when_the_run_was_incomplete(workflow: str) -> None:
+    assert "DRIFT_FAILED: ${{ steps.drift.outputs.failed }}" in workflow
+    assert "component(s) could not be checked in this run" in workflow
