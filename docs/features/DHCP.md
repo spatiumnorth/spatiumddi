@@ -250,6 +250,23 @@ so a scope saved before this check stays editable. Applying an option
 template checks the merged result against the scope's address family.
 The value rules were measured against `kea-dhcp4 -t` (Kea 3.0.3).
 
+**Who a phone profile reaches.** With a vendor-class match (option 60, matched
+against the start of the string) the profile answers the matching clients of
+every scope on the group's servers. Without a match it answers every client of
+the scopes it is attached to, and no other (#6420). Where several sources give
+the same option code to one client, the scope's own options win over both kinds
+of profile, and a profile with a match, a client class with a test and a device
+policy win over a profile without one. For a device policy beside a profile
+with a match, see "Which value wins" under device policies. Kea never assigns
+a class that has no test, so a profile without a match is rendered as two
+classes: `voip-…`, testing `member('ALL')` and carrying no option (a pool can
+be restricted to it), and `voip-…-options`, which only the attached scopes list
+in `evaluate-additional-classes`. Both names are reserved for client classes.
+"Every client" includes network-boot (PXE) clients of those scopes: an option
+66 or 67 in such a profile is sent to them beside a PXE rule's next-server and
+boot file, and boot firmware may follow the option. Give the profile a match
+on a scope that also netboots.
+
 **VoIP phone profiles (#1294)** follow the same rules, with one difference.
 A phone option names its **code**, and the code decides what is delivered.
 The name beside it is only a label. A code SpatiumDDI has a canonical name
@@ -1203,6 +1220,12 @@ option, so Kea renders it as class-scoped `option-data` with the `binary`
 definition for code 43. Phone profiles, and so these presets, are for Kea
 server groups only: the console shows the **Phone Profiles** tab on a Kea group,
 and no profile is written to a Windows DHCP or FortiGate server.
+
+The option 60 match follows the preset: a match that an earlier preset or the
+curated vendor filled, and that nobody edited, is replaced by the new preset's,
+or cleared when that vendor documents none. A match you typed stays, and the
+dialog says so. Enter in a controller address box does what **Use this value**
+does, and does not save the profile.
 
 | Preset | Bytes | Option 60 | Source |
 |---|---|---|---|
@@ -3074,8 +3097,9 @@ every pool restricted to a class that no longer exists — which Kea
 accepts, and which silently stops the pool serving anyone.
 
 A policy that compiles to nothing is **dropped**, never rendered with
-an empty `test`: a Kea client class with no test matches every packet,
-which would hand a quarantine's option set and lease time to the whole
+an empty `test`. Kea assigns a class with no test to no packet, so it
+would do nothing, and standing `member('ALL')` in for the empty test
+would hand a quarantine's option set and lease time to the whole
 network. The agent renderer fails closed the same way.
 
 **Which value wins (#6540).** A device a policy matches gets the policy's

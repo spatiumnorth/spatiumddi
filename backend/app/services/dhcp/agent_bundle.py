@@ -80,7 +80,8 @@ RENDERED_BY_API = "api"
 # adds ``excludes_ipxe`` (1.1.1's revision 2).
 # 6: #6867 sends each scope's ``kea_subnet_id``. A body without it, served
 # after a resize, would have the agent make a new id from the new CIDR.
-RENDERER_REVISION = 6
+# 7: #6420 adds each scope's phone profiles without a match.
+RENDERER_REVISION = 7
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -154,6 +155,9 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
                 # whole server, one scope's profile booted the
                 # PXE clients of every scope on it.
                 "pxe_class_names": list(s.pxe_class_names),
+                # #6420 — the scope's phone profiles without a match. Sent even
+                # when empty: its presence tells the agent to scope them.
+                "phone_class_names": list(s.phone_class_names),
                 "pools": [
                     {
                         "start_ip": p.start_ip,

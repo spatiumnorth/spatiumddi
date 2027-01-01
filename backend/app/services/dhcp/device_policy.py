@@ -241,7 +241,8 @@ def build_expression(signatures: list[Signature]) -> str:
 
     An empty string is meaningful downstream and is *not* the same as an
     always-match: the renderers omit the ``test`` key entirely for a
-    falsy expression, and a Kea class with no test matches everything.
+    falsy expression, and Kea assigns a class with no test to no packet
+    (#3404).
     Callers must therefore skip rendering the class altogether rather than
     emitting it testless — see ``assemble_device_policy_classes``.
     """
