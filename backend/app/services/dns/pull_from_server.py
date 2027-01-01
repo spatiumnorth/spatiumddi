@@ -135,6 +135,8 @@ class SyncResult:
 
     pull: PullResult
     push: PushResult
+    # #7309 — things to look at, which are not failures of this sync.
+    notes: list[str] = field(default_factory=list)
 
 
 # Record types we import — matches the IP/host model. Excludes zone-level
@@ -911,6 +913,8 @@ def _same_text_pairs(driver: Any, db_rows: Sequence[DNSRecord]) -> list[str]:
                     f"{a.name} TXT: two saved records may be one that an older release "
                     f"stored twice, {shown}. Delete the one you do not want."
                 )
+    if len(out) > 10:
+        out[10:] = [f"{len(out) - 10} more such pairs in this zone are not listed."]
     return out
 
 
@@ -1904,8 +1908,6 @@ async def sync_zone_with_server(
         held=damage.held,
     )
 
-    push_result.push_errors += _same_text_pairs(driver, push_rows)[:10]
-
     logger.info(
         "dns.sync_with_server",
         zone=zone.name,
@@ -1917,4 +1919,4 @@ async def sync_zone_with_server(
         push_errors=len(push_result.push_errors),
         mode="apply" if apply else "preview",
     )
-    return SyncResult(pull=pull_result, push=push_result)
+    return SyncResult(pull=pull_result, push=push_result, notes=_same_text_pairs(driver, push_rows))

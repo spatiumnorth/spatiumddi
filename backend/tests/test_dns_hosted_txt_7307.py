@@ -9,12 +9,20 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.dns.router import SyncFromServerResponse, ZoneSyncItem
+from app.models.audit import AuditLog
+from app.models.settings import PlatformSettings
 from app.services.dns.drift import compute_zone_drift
 from app.services.dns.pull_from_server import sync_zone_with_server
+from app.tasks import dns_pull
+from app.tasks.dns_sync_job import _had_errors, _server_summary
 from tests import dns_hosted_stand_ins as hosted
 from tests.dns_hosted_txt_stand_ins import install
+from tests.test_dns_hosted_existing_zone_7080 import _headers
 from tests.test_dns_hosted_txt_7076 import CREDS, ZONE, _apply, _set, _values, _zone
 
 SPLIT = '"key=one" "key=two"'
@@ -128,7 +136,8 @@ async def test_the_pair_an_older_release_left_is_named_and_not_published_twice(
     result = await sync_zone_with_server(db_session, zone)
 
     assert (result.pull.imported, result.push.pushed, world.writes) == (0, 0, 0)
-    [message] = result.push.push_errors
+    assert result.push.push_errors == []
+    [message] = result.notes
     assert "two saved records" in message and JOINED in message
     assert await _values(db_session, zone) == sorted([SPLIT, JOINED])
     assert await _drift(db_session, zone) == (0, 0)
@@ -198,10 +207,105 @@ async def test_a_value_google_was_left_cut_is_named_and_kept(
 
     result = await sync_zone_with_server(db_session, zone)
 
-    [message] = result.push.push_errors
+    assert result.push.push_errors == []
+    [message] = result.notes
     assert "v=DMARC1; p=reject" in message
     assert await _values(db_session, zone) == sorted([right, cut])
     assert (b"v=DMARC1;", b"p=reject") in world.served()
+
+
+RIGHT, CUT = "v=DMARC1; p=reject", '"v=DMARC1;" "p=reject"'
+
+
+async def test_a_preview_names_the_pair(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = install(monkeypatch, "google_dns")
+    zone = await _zone(db_session, "google_dns", RIGHT, CUT)
+    result = await sync_zone_with_server(db_session, zone, apply=False)
+    assert len(result.notes) == 1
+    assert (result.push.push_errors, world.writes) == ([], 0)
+
+
+async def test_many_pairs_are_capped_and_counted(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(monkeypatch, "google_dns")
+    values = [v for n in range(13) for v in (f"a b{n}", f'"a" "b{n}"')]
+    zone = await _zone(db_session, "google_dns", *values)
+    result = await sync_zone_with_server(db_session, zone, apply=False)
+    assert len(result.notes) == 11
+    assert result.notes[-1].startswith("3 more such pairs")
+
+
+async def test_the_zone_sync_answers_the_note(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(monkeypatch, "google_dns")
+    zone = await _zone(db_session, "google_dns", RIGHT, CUT)
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}/sync-with-server",
+        json={"apply": True},
+        headers=await _headers(db_session),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["push_errors"] == []
+    assert len(resp.json()["notes"]) == 1
+
+
+def test_a_sync_job_keeps_the_notes_and_does_not_read_failed() -> None:
+    item = ZoneSyncItem(
+        zone="example.com",
+        imported=0,
+        pushed=0,
+        server_records=2,
+        push_errors=[],
+        notes=["look"],
+    )
+    result = SyncFromServerResponse(
+        zones_attempted=1,
+        zones_succeeded=1,
+        zones_failed=0,
+        total_imported=0,
+        total_pushed=0,
+        total_push_errors=0,
+        zones_on_server=[],
+        new_zones_on_server=[],
+        zones_imported=[],
+        zones_skipped_system=[],
+        items=[item],
+    )
+    summary = _server_summary(result)
+    assert (summary["notes"], summary["notes_total"]) == (["example.com: look"], 1)
+    assert summary["failed_items"] == []
+    assert not _had_errors(result)
+
+
+async def test_the_scheduled_sync_reads_success(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = install(monkeypatch, "google_dns")
+    world.put("@", CUT)
+    await _zone(db_session, "google_dns", RIGHT, CUT)
+    db_session.add(
+        PlatformSettings(
+            id=1,
+            dns_pull_from_server_enabled=True,
+            dns_pull_from_server_interval_minutes=1,
+        )
+    )
+    await db_session.commit()
+
+    out = await dns_pull._run_sync()
+
+    assert (out["pushed"], out["push_errors"]) == (1, 0)
+    [row] = (
+        (await db_session.execute(select(AuditLog).where(AuditLog.action == "dns-server-sync")))
+        .scalars()
+        .all()
+    )
+    assert row.result == "success"
 
 
 @pytest.mark.parametrize(

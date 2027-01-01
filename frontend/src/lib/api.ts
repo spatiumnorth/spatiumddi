@@ -5995,6 +5995,8 @@ export interface DNSZoneSyncItem {
   pushed: number;
   server_records: number;
   push_errors: string[];
+  /** Things to look at, which are not failures (#7309). */
+  notes?: string[];
   /** The pushed records are queued for background delivery (#3817). */
   queued_for_agent?: boolean;
   error: string | null;
@@ -6027,6 +6029,9 @@ export interface DNSServerSyncResult {
   zones_pushed_to_server: string[];
   /** Per-zone error strings when the DB→server zone push failed. */
   zones_push_to_server_errors: string[];
+  /** A sync job's notes as "zone: note" (#7309), capped; `notes_total` counts all. */
+  notes?: string[];
+  notes_total?: number;
   items: DNSZoneSyncItem[];
 }
 
@@ -8213,6 +8218,7 @@ export const dnsApi = {
           ttl: number | null;
         }[];
         push_errors: string[];
+        notes?: string[];
         queued_for_agent?: boolean;
       }>(`/dns/groups/${groupId}/zones/${zoneId}/sync-with-server`, { apply })
       .then((r) => r.data),

@@ -7,6 +7,6 @@
   Sync with Servers no longer changes the bytes served for a value with codes
   such as `\251` that an older release stored. Upgrade note: look for two TXT
   records with the same text at one name, which Drift does not show. Sync with
-  Servers now names the ones it can tell among its errors, for instance a cut
-  `"v=DMARC1;" "p=reject"` beside `v=DMARC1; p=reject` at Google Cloud DNS.
-  Nothing is removed for you: delete the one you do not want.
+  Servers now names the ones it can tell in a note on its result, for instance
+  a cut `"v=DMARC1;" "p=reject"` beside `v=DMARC1; p=reject` at Google Cloud
+  DNS. Nothing is removed for you: delete the one you do not want.

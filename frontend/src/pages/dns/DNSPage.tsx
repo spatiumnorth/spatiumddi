@@ -6915,9 +6915,29 @@ type SyncResultPayload =
       pushed: number;
       pushed_records: SyncRecord[];
       push_errors: string[];
+      notes?: string[];
       queued_for_agent?: boolean;
     }
   | { ok: false; error: string };
+
+/** Things a sync found that are worth a look and are not errors (#7309). */
+function SyncNotes({ notes, total }: { notes: string[]; total?: number }) {
+  return (
+    <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+      <div className="mb-1 font-medium">Notes ({total ?? notes.length})</div>
+      <ul className="list-disc space-y-0.5 pl-4">
+        {notes.map((n, i) => (
+          <li key={i} className="font-mono break-all">
+            {n}
+          </li>
+        ))}
+      </ul>
+      {total !== undefined && total > notes.length && (
+        <p className="mt-1">{total - notes.length} more are not listed.</p>
+      )}
+    </div>
+  );
+}
 
 export function SyncResultModal({
   zoneName,
@@ -6970,6 +6990,7 @@ export function SyncResultModal({
     pushed,
     pushed_records,
     push_errors,
+    notes = [],
     queued_for_agent,
   } = result;
   const somethingHappened =
@@ -7079,6 +7100,7 @@ export function SyncResultModal({
               </ul>
             </div>
           )}
+          {notes.length > 0 && <SyncNotes notes={notes} />}
         </div>
 
         {!somethingHappened && (
@@ -15386,6 +15408,7 @@ export function SyncWithServersResultModal({
                   (srv.result?.zones_pushed_to_server?.length ?? 0) > 0 ||
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
                   (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0 ||
+                  (srv.result?.notes?.length ?? 0) > 0 ||
                   (srv.result?.items ?? []).some(
                     (it) => (it.push_errors?.length ?? 0) > 0 || !!it.error,
                   )
@@ -15499,6 +15522,12 @@ export function SyncWithServersResultModal({
                             )}
                           </ul>
                         </div>
+                      )}
+                      {(srv.result.notes?.length ?? 0) > 0 && (
+                        <SyncNotes
+                          notes={srv.result.notes ?? []}
+                          total={srv.result.notes_total}
+                        />
                       )}
                       {srv.result.zones_skipped_system.length > 0 && (
                         <div className="text-[11px] text-muted-foreground">
