@@ -59,6 +59,7 @@ from app.drivers.dns._caa import caa_key, caa_presentation
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
+    CloudDNSTTLNotSetError,
     CloudDNSZone,
     normalize_fqdn,
 )
@@ -477,9 +478,12 @@ class HetznerDNSDriver(CloudDNSDriverBase):
     ) -> None:
         if ttl is None or current.get("ttl") == ttl:
             return
-        await self._post_action(
-            client, f"{self._rrset_path(zone_fqdn, name, rtype)}/actions/change_ttl", {"ttl": ttl}
-        )
+        path = f"{self._rrset_path(zone_fqdn, name, rtype)}/actions/change_ttl"
+        try:
+            await self._post_action(client, path, {"ttl": ttl})
+        except Exception as exc:
+            # Every caller has written the values by now (#7300).
+            raise CloudDNSTTLNotSetError(exc) from exc
 
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)

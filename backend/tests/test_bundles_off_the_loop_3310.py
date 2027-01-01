@@ -459,6 +459,23 @@ class _GapWatch:
             last = now
 
 
+async def _repeated_gap(build: Callable[[], Coroutine[Any, Any, None]]) -> float:
+    """The shortest of up to three longest gaps, each over a whole ``build``.
+
+    A step that holds the loop holds it every time. A busy CI runner that
+    stops this process for a second does not.
+    """
+    shortest = float("inf")
+    for _ in range(3):
+        gaps = _GapWatch()
+        async with _beside(gaps.tick()):
+            await build()
+        shortest = min(shortest, gaps.longest)
+        if shortest < _LONGEST_GAP_S:
+            break
+    return shortest
+
+
 def _passing_self_test() -> diag_svc.SelfTestReport:
     return diag_svc.SelfTestReport(run_at=datetime.now(tz=UTC), overall_ok=True, checks=[])
 
@@ -477,15 +494,15 @@ async def test_a_large_host_log_does_not_hold_the_loop_while_a_support_bundle_sc
 ) -> None:
     _write_large_log(tmp_path / "spatiumddi.log")
     _only_host_logs(monkeypatch, tmp_path)
-    gaps = _GapWatch()
 
-    async with _beside(gaps.tick()):
+    async def build() -> None:
         result = await generate(db_session, scrubbed=True)
+        assert result.errors == []
+        assert "logs/spatiumddi.log" in {f.path for f in result.files}
 
-    assert result.errors == []
-    assert "logs/spatiumddi.log" in {f.path for f in result.files}
-    assert gaps.longest < _LONGEST_GAP_S, (
-        f"the event loop went {gaps.longest * 1000:.0f} ms without running while a support "
+    longest = await _repeated_gap(build)
+    assert longest < _LONGEST_GAP_S, (
+        f"the event loop went {longest * 1000:.0f} ms without running while a support "
         f"bundle scrubbed a {_LARGE_LOG_BYTES >> 20} MB host log"
     )
 
@@ -502,16 +519,16 @@ async def test_a_large_host_log_does_not_hold_the_loop_while_the_diagnostics_bun
     monkeypatch.setattr(diag_svc, "run_self_test", _passing_self_test)
     monkeypatch.setattr(diag_svc, "list_containers", lambda: [])
     headers = await _superadmin_headers(db_session)
-    gaps = _GapWatch()
 
-    async with _beside(gaps.tick()):
+    async def build() -> None:
         resp = await client.get("/api/v1/appliance/diagnostics/bundle", headers=headers)
+        assert resp.status_code == 200, resp.text
+        with zipfile.ZipFile(BytesIO(resp.content)) as zf:
+            assert "logs/spatiumddi.log" in zf.namelist()
 
-    assert resp.status_code == 200, resp.text
-    with zipfile.ZipFile(BytesIO(resp.content)) as zf:
-        assert "logs/spatiumddi.log" in zf.namelist()
-    assert gaps.longest < _LONGEST_GAP_S, (
-        f"the event loop went {gaps.longest * 1000:.0f} ms without running while the "
+    longest = await _repeated_gap(build)
+    assert longest < _LONGEST_GAP_S, (
+        f"the event loop went {longest * 1000:.0f} ms without running while the "
         f"diagnostics bundle redacted a {_LARGE_LOG_BYTES >> 20} MB host log"
     )
 

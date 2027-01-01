@@ -255,7 +255,8 @@ async def test_list_zone_records_expands_multiple_types(
         RecordData(name="www", record_type="A", value="10.0.0.1", ttl=300),
         RecordData(name="www", record_type="A", value="10.0.0.2", ttl=300),
         RecordData(name="@", record_type="MX", value="mail.example.com", ttl=3600, priority=10),
-        RecordData(name="@", record_type="TXT", value="v=spf1 -all", ttl=3600),
+        # Strings cut elsewhere than at 255 bytes are kept as they are (#7076).
+        RecordData(name="@", record_type="TXT", value='"v=spf1 " "-all"', ttl=3600),
     ]
 
 

@@ -587,6 +587,8 @@ re-create it under the target scope.
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
 
+**A taken name is confirmed first** ([#6229](https://github.com/spatiumnorth/spatiumddi/issues/6229)). Creating a reservation, or changing its hostname or address, answers 409 with `detail = {warnings, requires_confirmation: true}` when another address of the same family already has that name in the zone; send `force: true` to reserve it anyway. Automation that reserves one name for several addresses on purpose must send it. See [IPAM §15.11](IPAM.md#-1511-ip-assignment-collision-warnings).
+
 On upgrade, migration `f3a7c1d94e52` rewrites a DUID stored before validation in the canonical form when it parses, clears a blank one, and, where two live reservations of one scope share a DUID, keeps it on the oldest and leaves the others keyed on their MAC. An IPAM address linked to a reservation that carries a DUID gets that DUID too.
 
 ### Static Assignment UI Workflow
@@ -2129,8 +2131,11 @@ no token is issued, and the same chip and alert follow. A replaced machine, a
 lost state directory or a re-made container has a new identity too, and is let
 in by itself once the old agent has been silent for a minute (its next retry,
 so up to about 90 seconds). With `DHCP_REQUIRE_AGENT_APPROVAL=true` a new
-identity waits for approval instead, as before. Give every machine its own
-server name (`DHCP_HOSTNAME` in `docker-compose.agent-dhcp.yml`).
+identity waits for approval instead, as before. Being let in also clears the
+duplicate episode. Give every machine its own server name (`DHCP_HOSTNAME` in
+`docker-compose.agent-dhcp.yml`). A machine that has already run as that
+server keeps its `agent_id` in the agent state directory and is refused under
+a new name too: clear the state directory (or volume) when renaming it.
 
 Kea HA pairs are not affected: each peer has its own `agent_id` and its own
 server name. An agent
