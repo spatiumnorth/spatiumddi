@@ -570,6 +570,15 @@ In order, a login through provider P as subject S with username U:
    any letter case;
 5. else provisions a new account under P (if `auto_create_users`).
 
+**Values an account cannot hold.** A subject or DN over 255 characters, a
+user name over 150 or a display name over 255 is refused (`unusable_value`),
+never cut: two people could then become one account. The user name is checked
+only when an account is created, and the display name only when it would be
+written. An email that does not fit is left empty. At the OpenID Connect
+callback a user name, subject or display name claim that is not text or a
+whole number, or a groups claim that is not a string, list or object, ends on
+the sign-in page with `oidc_exchange_failed`.
+
 **RADIUS and TACACS+ names and letter case.** These two protocols return no
 identifier for a person, so the name typed at the sign-in form is the key,
 and a directory such as Active Directory takes it in any letter case. **Two
