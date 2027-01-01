@@ -8952,6 +8952,9 @@ export interface DHCPImportPreview {
   mac_blocks?: DHCPImportedMACBlock[];
   /** What commit does to the scopes' enabled state unless told (#6197). */
   activation_note?: string | null;
+  source_server_id?: string | null;
+  /** The target group holds the Windows server: scopes keep its state. */
+  keeps_source_state?: boolean;
 }
 
 export interface DHCPImportConflictDecision {
