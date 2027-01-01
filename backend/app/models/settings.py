@@ -574,9 +574,9 @@ class PlatformSettings(Base):
     # sweep gate — default OFF so the module ships discoverable (the
     # catalog + settings UI show) but makes NO off-prem DNS queries until
     # the operator opts in and enables at least one list. The
-    # ``interval_hours`` is the daily-ish sweep cadence, read every run so
-    # UI changes take effect without restarting beat; clamped 6..168 in
-    # the task.
+    # ``interval_hours`` is the sweep cadence, read every hourly run so UI
+    # changes take effect without restarting beat; clamped 6..168 in the
+    # task.
     dnsbl_monitoring_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )

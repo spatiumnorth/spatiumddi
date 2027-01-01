@@ -543,7 +543,7 @@ renewal never changes which certificate is active. Secret material — the accou
 | `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). Changing the directory URL also drops the stored EAB HMAC and the old key ID (both belong to the old CA) unless a new HMAC is sent, and the audit row carries `eab_hmac_cleared` / `eab_kid_cleared`. Host case, an explicit `:443` and a trailing slash do not count as a change. |
 | `DELETE` | `/account` | delete | 204. Orders cascade (`ON DELETE CASCADE`). Also needs `admin` on `appliance` while the account renews an active Let's Encrypt Web UI certificate. |
 | `POST` | `/preview` | read | Body `domains[]`. Returns one `ACMEDomainResolution` per domain — whether the name is auto-solvable, and how (`managed` boolean + `zone_name` / `record_name` / `driver`). No mutation; safe to call before `/issue`. |
-| `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. 503 when the task cannot be sent; the order is then `invalid`. Requires an account to exist first. |
+| `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `account` (the `PUT /account` body, see *Phase 2*) + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. 503 when the task cannot be sent; the order is then `invalid`. Requires an account to exist, or `account` in the body. |
 | `GET` | `/orders` | read | All orders, newest first. |
 | `GET` | `/orders/{id}` | read | One order — poll while `status` ∈ {`pending`, `processing`}. `manual_challenges[]` carries the TXT pairs to add when `allow_manual` left a domain unsolvable automatically. |
 | `POST` | `/orders/{id}/cancel` | write | Local bookkeeping cancel (marks `invalid`); RFC 8555 has no client-driven order recall. Only `pending` / `processing` orders. |
@@ -573,6 +573,16 @@ Web UI cert, or one a DNS group's DoT / DoH listener serves — that falls
 within **30 days of its `valid_to`**. The re-issue reuses the exact
 `POST /issue` machinery (same orchestrator, same self-solve), so a
 renewal is just a normal order against the stored account.
+
+**A try at another CA moves nothing until it succeeds** (#7582). `POST
+/issue` takes the account settings as `account`, and the console sends them
+that way: a refused request writes nothing. At another CA they are stored as
+an account on trial beside the current one; it becomes the current account
+only when an order through it is issued. A certificate renews at the CA that
+issued it for as long as that CA's account is stored. `PUT /account` is the
+deliberate move: it re-points the current account, and renewals of
+certificates whose CA then has no account go to it. Deleting the account
+removes the trial ones too.
 
 **A renewal rewrites the cert in place** (#3061). The renewal order names
 the row it renews, so the new chain lands in that same row: a DNS group's

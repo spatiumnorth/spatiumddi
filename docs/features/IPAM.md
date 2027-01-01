@@ -1748,6 +1748,10 @@ A poll stores each table (interfaces, ARP, FDB, LLDP neighbours) on its own. Whe
 
 ### VRF-Aware ARP Polling
 
+Built today: one SNMPv3 **Context name** per device, sent with Test Connection
+and every poll (#7580); over SNMPv2c the community is sent as typed. The loop
+over VRFs described below is not built.
+
 When a router has multiple VRFs, the standard ARP table (`ipNetToMediaTable`, OID `1.3.6.1.2.1.4.22`) only returns the global routing table. To get ARP entries from named VRFs, the poller must query per-VRF using SNMP **community string indexing** (SNMPv2c) or **context names** (SNMPv3):
 
 | SNMP Version | VRF Method |
@@ -1815,8 +1819,9 @@ pinned > nat_egress > internet_facing > ipam):
 - NAT / hide-NAT / PAT external (egress) addresses (`nat_mapping.external_ip`);
 - operator-pinned IPs (`dnsbl_pinned_ip`).
 
-**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat daily at 04:30).
-Gated inside the task on the `security.dnsbl` module + the
+**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat hourly). It runs when
+the **Sweep interval** (6–168 hours, default 24) has passed since the last
+sweep began; a run that was missed is made up at the next hour. Gated inside the task on the `security.dnsbl` module + the
 `PlatformSettings.dnsbl_monitoring_enabled` master switch. For each
 candidate × enabled list it issues a reversed-octet lookup
 (`4.3.2.1.zen.spamhaus.org`, A + TXT) via dnspython's async resolver,

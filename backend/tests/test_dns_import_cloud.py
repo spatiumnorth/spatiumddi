@@ -107,6 +107,12 @@ class _FakeCloudDriver:
         key = zone_name if zone_name.endswith(".") else zone_name + "."
         return list(_FAKE_RECORDS.get(key, []))
 
+    async def pull_zone_for_import(self, server, zone_name):
+        return await self.pull_zone_records(server, zone_name), []
+
+    async def zones_left_out(self, server):  # noqa: ARG002
+        return []
+
 
 @pytest.fixture
 def patched_driver(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -233,7 +239,7 @@ async def test_preview_empty_account_warns(
         async def pull_zones_from_server(self, server):  # noqa: ARG002
             return []
 
-        async def pull_zone_records(self, server, zone_name):  # noqa: ARG002
+        async def zones_left_out(self, server):  # noqa: ARG002
             return []
 
     monkeypatch.setattr(cloud_import, "get_driver", lambda _name: _EmptyDriver())

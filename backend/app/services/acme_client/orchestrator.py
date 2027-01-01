@@ -31,7 +31,7 @@ import httpx
 import structlog
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509 import load_pem_x509_csr
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import APPLIANCE_CERT_DEPLOY, publish_wake
@@ -318,6 +318,14 @@ async def run_order(
             return ACME_ORDER_INVALID
 
         cert_row = await _store_certificate(db, order, chain_pem, cert_key_pem)
+        if order.certificate_id is None:
+            # #7582 — a request (not a renewal) succeeded through this
+            # account, so from now on it is the current one.
+            await db.execute(
+                update(ACMEClientAccount)
+                .where(ACMEClientAccount.id == order.account_id)
+                .values(created_at=func.now())
+            )
         order.status = ACME_ORDER_VALID
         order.certificate_id = cert_row.id
         order.last_error = None

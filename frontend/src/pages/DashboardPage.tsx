@@ -2739,7 +2739,7 @@ export function DashboardPage() {
 
         {/* ── Overview: Top subnets (compact) + Live activity ─────────── */}
         {tab === "overview" && (
-          <div className="grid gap-5 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             {/* Top Subnets */}
             <div className="rounded-lg border bg-card">
               <div className="flex items-center justify-between border-b px-4 py-2.5">
@@ -4761,7 +4761,7 @@ function CompliancePanel({
         <CertsExpiringKpi />
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Rule coverage card */}
         <div className="rounded-lg border bg-card">
           <div className="flex items-center justify-between border-b px-4 py-2.5">
@@ -5487,7 +5487,7 @@ function NetworkPanel() {
         />
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <DashboardListCard
           title="ASN holder drift"
           withheld={w.asn}
@@ -6358,7 +6358,7 @@ function SecurityPanel() {
         </Link>
       </div>
 
-      <div className="grid gap-5 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <DashboardListCard
           title={
             withheld

@@ -351,6 +351,33 @@ class AzureDNSDriver(CloudDNSDriverBase):
         )
         return ResourceManagementClient(credential, creds["subscription_id"])
 
+    async def pull_zone_for_import(
+        self, server: Any, zone_name: str
+    ) -> tuple[list[RecordData], list[tuple[str, str]]]:
+        """An alias set has a target and no records, and a type that is not
+        mapped is not read: both are named, not dropped (#7577)."""
+        creds = self._load_credentials(server)
+        client = self._client(creds)
+        rg = self._resource_group(creds)
+
+        def _list() -> list[Any]:
+            return list(client.record_sets.list_by_dns_zone(rg, _zone_label(zone_name)))
+
+        try:
+            record_sets = await asyncio.to_thread(_list)
+        except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
+            raise self._wrap_errors(exc) from exc
+        records: list[RecordData] = []
+        left_out: list[tuple[str, str]] = []
+        for rs in record_sets:
+            kind = str(getattr(rs, "type", "") or "").rsplit("/", 1)[-1].upper()
+            expanded = self._expand_record_set(rs)
+            records.extend(expanded)
+            unread = getattr(rs, "type", "") not in _AZURE_TYPE_TO_RECORD_TYPE
+            if not expanded and kind != "SOA" and (unread or _alias_target(rs)):
+                left_out.append((_relative_name(getattr(rs, "name", "@")), kind))
+        return records, left_out
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:

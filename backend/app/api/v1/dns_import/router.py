@@ -122,6 +122,8 @@ class ImportedZoneOut(BaseModel):
     masters: list[str] = Field(default_factory=list)
     skipped_record_types: dict[str, int] = Field(default_factory=dict)
     parse_warnings: list[str] = Field(default_factory=list)
+    # #7577 — ``[name, type]`` of record sets that cannot be imported.
+    left_out: list[list[str]] = Field(default_factory=list)
     # #986 — TLD scope of the incoming zone name, so a bulk import is where
     # an estate full of ``.lan`` zones is visible *before* it is committed.
     # Derived, never round-tripped: ``_zone_from_pydantic`` ignores it, and
@@ -381,6 +383,7 @@ def _zone_to_pydantic(z: ImportedZone, tlds: frozenset[str] | None = None) -> Im
         masters=list(z.masters),
         skipped_record_types=dict(z.skipped_record_types),
         parse_warnings=list(z.parse_warnings),
+        left_out=[list(x) for x in z.left_out],
         foreign_apex_ns=list(z.foreign_apex_ns),
     )
 
@@ -424,6 +427,7 @@ def _zone_from_pydantic(o: ImportedZoneOut) -> ImportedZone:
         masters=list(o.masters),
         skipped_record_types=dict(o.skipped_record_types),
         parse_warnings=list(o.parse_warnings),
+        left_out=[list(x) for x in o.left_out],
     )
 
 

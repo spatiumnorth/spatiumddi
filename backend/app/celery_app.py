@@ -829,14 +829,16 @@ celery_app.conf.update(
             "task": "app.tasks.acme.sweep_stale_acme_txt_records",
             "schedule": schedule(run_every=3600.0),
         },
-        # Daily DNSBL / RBL reputation sweep of every public-facing
+        # DNSBL / RBL reputation sweep of every public-facing
         # candidate IP against the enabled blocklists (issue #528). Gated
         # inside the task on the ``security.dnsbl`` module + the
         # ``dnsbl_monitoring_enabled`` master switch — no DNS queries fire
-        # until the operator opts in and enables at least one list.
-        "dnsbl-daily-sweep": {
+        # until the operator opts in and enables at least one list. Fired
+        # hourly; the task runs when ``dnsbl_check_interval_hours`` has
+        # passed since the last sweep (#7584), so a missed run catches up.
+        "dnsbl-sweep": {
             "task": "app.tasks.dnsbl_sweep.sweep_dnsbl",
-            "schedule": crontab(hour=4, minute=30),
+            "schedule": crontab(minute=30),
         },
         # Daily at 05:00 UTC (also once at beat start), check GitHub for the latest release tag. Gated
         # on ``PlatformSettings.github_release_check_enabled`` — so

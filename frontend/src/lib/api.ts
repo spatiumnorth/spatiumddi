@@ -8695,6 +8695,8 @@ export interface DNSImportedZone {
   forwarders: string[];
   skipped_record_types: Record<string, number>;
   parse_warnings: string[];
+  /** #7577 — `[name, type]` of record sets not imported; sent back on commit. */
+  left_out?: string[][];
   /**
    * #986 — TLD scope of the incoming name. Optional because this same
    * shape is posted back on commit, where it is ignored server-side.
@@ -14612,6 +14614,9 @@ export interface AcmeIssueRequest {
   // #3067 — make the issued cert the Web UI certificate (the API default).
   // Needs admin on appliance; a certificate-store-only caller sends false.
   activate?: boolean;
+  // #7582 — the CA settings to order with, written with the order or not at
+  // all. Another CA becomes the account's only when the order succeeds.
+  account?: AcmeAccountUpsert;
 }
 
 // Well-known Let's Encrypt directory endpoints surfaced as form

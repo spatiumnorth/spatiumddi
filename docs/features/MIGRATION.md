@@ -143,6 +143,12 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   the preview says once which zones it could not tell for. DigitalOcean,
   Hetzner and Linode do not sign zones. Windows DNS, PowerDNS and
   Technitium report signing too.
+  **What is not imported** is named in the preview and in the result,
+  with name and type: an Azure DNS alias record set, or a type the Azure
+  driver does not read; a Route 53 alias of any type but CNAME (a CNAME
+  alias comes in as a CNAME to its target); and a Hetzner secondary zone.
+  Make those by hand before you change name servers. **Overwrite** keeps
+  what SpatiumDDI already has at a named record set.
 
 Endpoints: `GET /dns/import/cloud/servers` (the credentialled
 server picker), `POST /dns/import/cloud/preview`, and

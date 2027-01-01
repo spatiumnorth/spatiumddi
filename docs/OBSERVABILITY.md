@@ -636,6 +636,10 @@ sentence **Test** shows, with secrets removed). The API returns them with a
 | `not_tried` | Nothing has been sent since the target was added or its connection settings changed. |
 | `unconfirmed` | UDP syslog. UDP cannot confirm arrival, so it is never reported as working. A send that fails locally (the name does not resolve, no route) still shows `failing`. |
 
+- **A mail refused for some recipients** counts as a failure (#7579):
+  **Test** and `last_error` name each refused address with the server's words.
+  The others have the mail, so it is not sent again; an alert event still
+  reads as sent by email.
 - **Console notice.** A superadmin (the only user who can read the targets)
   sees a notice on every page while an **enabled** target has been failing for
   a minute or more with no success, so one lost delivery that another makes

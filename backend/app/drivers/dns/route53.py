@@ -203,21 +203,23 @@ class Route53DNSDriver(CloudDNSDriverBase):
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:
-        client = self._client(creds)
         apex = normalize_fqdn(zone_name)
-        zone_id = await self._resolve_zone_id(client, apex)
-
         records: list[RecordData] = []
+        for rrset in await self._zone_rrsets(creds, zone_name):
+            records.extend(self._expand_rrset(rrset, apex))
+        return records
+
+    async def _zone_rrsets(self, creds: dict[str, Any], zone_name: str) -> list[dict[str, Any]]:
+        client = self._client(creds)
+        zone_id = await self._resolve_zone_id(client, normalize_fqdn(zone_name))
         try:
-            for rrset in await self._all_rrsets(client, zone_id):
-                records.extend(self._expand_rrset(rrset, apex))
+            return await self._all_rrsets(client, zone_id)
         except CloudDNSError:
             raise
         except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
             raise CloudDNSError(
                 f"route53 list_resource_record_sets failed for {zone_name!r}: {exc}"
             ) from exc
-        return records
 
     async def _all_rrsets(self, client: Any, zone_id: str) -> list[dict[str, Any]]:
         """Every record set of the hosted zone, all pages. SDK errors propagate."""
@@ -236,6 +238,25 @@ class Route53DNSDriver(CloudDNSDriverBase):
             start = _next_page(resp)
             if not start:
                 return rrsets
+
+    async def pull_zone_for_import(
+        self, server: Any, zone_name: str
+    ) -> tuple[list[RecordData], list[tuple[str, str]]]:
+        """An alias holds a target name, not records. As a CNAME that name is
+        right; as any other type it is not, so it is named instead (#7577)."""
+        creds = self._load_credentials(server)
+        apex = normalize_fqdn(zone_name)
+        records: list[RecordData] = []
+        left_out: list[tuple[str, str]] = []
+        for rrset in await self._zone_rrsets(creds, zone_name):
+            rtype = str(rrset.get("Type", "")).upper()
+            if rtype == "SOA":
+                continue
+            if rrset.get("AliasTarget") and rtype != "CNAME":
+                left_out.append((self._relativize(_fqdn(rrset.get("Name", "")), apex), rtype))
+                continue
+            records.extend(self._expand_rrset(rrset, apex))
+        return records, sorted(set(left_out))
 
     def _expand_rrset(self, rrset: dict[str, Any], apex: str) -> list[RecordData]:
         """Expand one Route 53 ResourceRecordSet into ``RecordData`` rows.

@@ -99,6 +99,9 @@ class ImportedZone:
     masters: list[str] = field(default_factory=list)
     skipped_record_types: dict[str, int] = field(default_factory=dict)
     parse_warnings: list[str] = field(default_factory=list)
+    # #7577: ``[name, type]`` of record sets the source holds and the import
+    # cannot carry (a hosted provider's alias). Overwrite keeps what is there.
+    left_out: list[list[str]] = field(default_factory=list)
     # #1892: set by the commit when ``apex_ns_policy="replace"`` rewrote the
     # apex NS set; recorded in the zone's audit row. Never round-tripped.
     apex_ns_replaced: dict[str, Any] | None = None
