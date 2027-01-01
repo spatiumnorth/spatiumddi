@@ -231,7 +231,8 @@ session alone doesn't prove and an SSO account has no local password.
   | Local | The local password |
   | LDAP / RADIUS / TACACS+ | The password, re-verified against **that account's own provider** (`user.auth_provider_id`). The provider's own authenticate function runs, so its backup servers and fail-over apply; the answer must resolve to the same external id the account is linked on, so the same password for a different directory account proves nothing. A wrong password spends the step-up budget below. A directory that does not answer is `503` and spends nothing |
   | OIDC / SAML | A **forced re-authentication at its own IdP**: `POST /auth/mfa/enroll/reauth` returns the IdP URL (`prompt=login` + `max_age=0` for OIDC, `ForceAuthn="true"` for SAML) and the Account page navigates there. The callback is the provider's ordinary callback URL, so nothing changes at the IdP, and tells itself apart by a `purpose` in the signed flow token. The OIDC ID token must carry an `auth_time` no earlier than the flow's start (30 s of skew allowed) and not in the future, and a token with no `auth_time` is refused; the SAML Assertion's `AuthnInstant` gets the same test and is spent once like a login's, and must not name an automatic sign-in (below). The IdP's subject must be the account's own. The result is a **single-use proof** in Redis (5 minutes, `GETDEL`) bound to the user and the sign-in, and `enroll/begin` takes it. A callback signs nobody in |
-  | An external account whose provider is deleted, disabled, or of a type that can do neither | A sign-in within the last 10 minutes (`MFA_ENROL_SIGN_IN_WINDOW`): the session's `created_at`, which a token refresh carries forward rather than restamps, so a stolen session cannot refresh its way into looking recent; a request with no session (an API token) fails closed. This is the only place the window survives, because such an account cannot sign in again either |
+  | An external account whose provider is turned off | Nothing is enough. `enroll/begin`, `enroll/reauth` and `enroll/verify` answer `403` until the provider is on again, and a re-authentication that comes back after it was turned off proves nothing. An enrolment already started stays pending and can be finished if the provider is back before it expires. An authenticator set up earlier is not touched |
+  | An external account whose provider is deleted, or of a type that can do neither | A sign-in within the last 10 minutes (`MFA_ENROL_SIGN_IN_WINDOW`): the session's `created_at`, which a token refresh carries forward rather than restamps, so a stolen session cannot refresh its way into looking recent; a request with no session (an API token) fails closed. This is the only place the window survives, because such an account cannot sign in again either |
 
   **A SAML re-authentication must be one the user took part in.** The step-up
   refuses a Response whose authentication context class (in the signed
@@ -302,6 +303,7 @@ session alone doesn't prove and an SSO account has no local password.
   | Approval-control break-glass | `403` | the break-glass row |
   | MFA enrolment begin, disable, recovery-code regeneration | `403` | `mfa.enrol_begin`, `mfa.disable`, `mfa.recovery_regenerate` |
   | MFA enrolment verify (the first code) | `403` | none |
+  | A provider test with a user name and password (LDAP), saved or unsaved | `200` with `ok: false` | `test` on `auth_provider` |
 
   Once the budget is spent each of them answers `429` with `Retry-After`,
   without checking anything. An attempt is claimed before the answer is
@@ -892,13 +894,32 @@ exhaust=True)`:
 Every provider type exposes a probe under `backend/app/core/auth/` that
 returns `{ok, message, details}` without raising — `test_connection` for
 LDAP / RADIUS / TACACS+, `probe_discovery` for OIDC, and `probe_metadata`
-for SAML. The admin UI's "Test" button hits
-`POST /api/v1/auth-providers/{id}/test` to run the
-probe. For LDAP + OIDC + SAML the probe does a real service bind /
+for SAML. The admin UI's "Test" button tests what the dialog shows: it sends the
+form to `POST /api/v1/auth-providers/test`, with `provider_id` for a saved
+provider. A secret field left blank then means the stored secret, under the
+rule an edit follows (`422` when the host, port, discovery URL or TLS checking
+changed and the secret was not entered again). `POST
+/api/v1/auth-providers/{id}/test` tests the stored settings. For LDAP + OIDC + SAML the probe does a real service bind /
 discovery fetch / metadata fetch; for RADIUS + TACACS+ it sends a stub
 Access-Request — a `Reject` for the bogus credentials still proves the
 server is reachable and the shared secret is correct (the MAC would not
 validate otherwise).
+
+**Limit on the LDAP user test.** A test with a user name and a password says
+whether the password is right, so it spends the calling administrator's
+password-check budget above: after 5 wrong answers in 15 minutes it answers
+`429`. Only a password the directory refused counts; a right one, a user that
+is not found and a server that cannot be reached do not. A test without a
+password is not limited. The count is per administrator, not per tested user
+or provider, so one administrator cannot block another. Several accounts
+therefore get several budgets; what each of them tried is in the audit log.
+
+**Audit.** Every test, saved or unsaved, writes one row (`action="test"`,
+`resource_type="auth_provider"`; `resource_id` is `unsaved` for a provider not
+saved yet): the administrator, the provider, the address tested (host, ports,
+URLs without user info or query, and the LDAP bind DN), the tested user name,
+the DN it matched and the result. A refusal by the limit is a `denied` row. No password or
+secret is recorded, and an unsaved test records no server message.
 
 A SAML provider with no IdP metadata URL is checked from the fields, and the
 answer names the ACS URL and entity ID that sign-in will use: built on the

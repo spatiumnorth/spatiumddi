@@ -2868,13 +2868,16 @@ export interface MfaStatusResponse {
   /** What starting an enrolment asks for (#1241, #1354): the local
    *  password; the password at the account's own LDAP / RADIUS / TACACS+
    *  provider; a forced re-login at its OIDC / SAML IdP; or, only when the
-   *  provider is gone or off, a recent sign-in. */
+   *  provider is gone, a recent sign-in. `provider_disabled` means the
+   *  provider is turned off and no enrolment can be started. */
   enrol_requires:
     | "password"
     | "provider_password"
     | "provider_reauth"
-    | "recent_sign_in";
-  /** The provider named by `provider_password` / `provider_reauth`. */
+    | "recent_sign_in"
+    | "provider_disabled";
+  /** The provider named by `provider_password` / `provider_reauth` /
+   *  `provider_disabled`. */
   enrol_provider_name: string | null;
   /** For `recent_sign_in`: false means sign out and back in first. */
   enrol_sign_in_recent: boolean;
@@ -5317,12 +5320,16 @@ export const authProvidersApi = {
     api
       .post<AuthProviderTestResult>(`/auth-providers/${id}/test`, body)
       .then((r) => r.data),
-  // Dry-run test against an unsaved provider config. Nothing is persisted —
-  // lets admins iterate on config + secrets before committing a row.
+  // Dry-run test against unsaved provider settings. Nothing is persisted —
+  // lets admins iterate on config + secrets before saving. With `provider_id`,
+  // empty `secrets` means that provider's stored ones, which the server only
+  // uses at the address they were entered for; `clear_secrets` means none.
   testUnsaved: (body: {
     type: AuthProviderType;
     config: Record<string, unknown>;
     secrets: Record<string, unknown>;
+    provider_id?: string;
+    clear_secrets?: boolean;
     username?: string;
     password?: string;
   }) =>

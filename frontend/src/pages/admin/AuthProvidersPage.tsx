@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTestResult } from "@/lib/testResult";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { destinationText } from "@/lib/secretDestination";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -364,8 +365,8 @@ const SECRET_FIELD = {
 
 // Build the payload for the dry-run `/auth-providers/test` endpoint from
 // the live form state. Only the secret for the selected provider type is
-// included; empty secrets are sent as an empty dict so the backend's probe
-// fails fast with "missing secret" rather than bouncing off a Fernet error.
+// included. An empty dict means "the stored one" where `provider_id` goes
+// along, and otherwise makes the probe answer that the secret is missing.
 function buildDryRunPayload(form: ProviderForm): {
   type: AuthProviderType;
   config: Record<string, unknown>;
@@ -390,6 +391,15 @@ function buildDryRunPayload(form: ProviderForm): {
     secrets.secret = form.tacacs_secret;
   }
   return { type: form.type, config, secrets };
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text || "{}");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ── LDAP structured form ──────────────────────────────────────────────────────
@@ -1300,49 +1310,47 @@ function TacacsConfigFields({
 
 // ── Test connection panel (works in both create and edit mode) ──────────────
 //
-// In edit mode we call `POST /auth-providers/{id}/test` with the stored,
-// already-encrypted secrets. In create mode (or when the form has dirty
-// secrets that haven't been saved yet) we call the dry-run endpoint
-// `POST /auth-providers/test` with the current form's plaintext config +
-// secrets — nothing is persisted.
-//
-// The dry-run version is what lets admins iterate on LDAP TLS settings,
-// bind DN, backup hosts, etc. without polluting the database with broken
-// provider rows.
+// The test is about what the dialog shows (#6414): the form's config and
+// secret go to `POST /auth-providers/test`, and nothing is persisted. In edit
+// mode `provider_id` goes along, so that a secret field left blank means the
+// stored secret, which the server uses only at the address it was entered for,
+// and so that the answer and the audit row are about that provider.
 
 type DryRunTestPayload = {
   type: AuthProviderType;
   config: Record<string, unknown>;
   secrets: Record<string, unknown>;
+  provider_id?: string;
+  clear_secrets?: boolean;
 };
 
 function TestConnectionPanel({
-  providerId,
   providerType,
-  dryRunPayload,
+  payload,
+  configError,
 }: {
-  providerId?: string;
   providerType: AuthProviderType;
-  /** If provided, the panel always uses the dry-run endpoint with this
-   * snapshot of the form (overrides `providerId`). Pass this from create
-   * mode, or from edit mode when secrets are dirty. */
-  dryRunPayload?: () => DryRunTestPayload;
+  /** The settings as the form holds them now. */
+  payload: DryRunTestPayload;
+  /** Why the form cannot be tested, if it cannot. */
+  configError?: string;
 }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [result, setResult] = useState<AuthProviderTestResult | null>(null);
+  // The answer goes away when anything it was about changes (#6390).
+  const [result, setResult, startTest] = useTestResult<AuthProviderTestResult>({
+    ...payload,
+    configError,
+    username,
+    password,
+  });
   const [showUser, setShowUser] = useState(false);
   const mut = useMutation({
-    mutationFn: (body: { username?: string; password?: string }) => {
-      if (dryRunPayload) {
-        const snapshot = dryRunPayload();
-        return authProvidersApi.testUnsaved({ ...snapshot, ...body });
-      }
-      if (providerId) {
-        return authProvidersApi.test(providerId, body);
-      }
-      throw new Error("no providerId and no dryRunPayload — cannot test");
+    mutationFn: async (body: { username?: string; password?: string }) => {
+      if (configError) throw new Error(configError);
+      return authProvidersApi.testUnsaved({ ...payload, ...body });
     },
+    onMutate: startTest,
     onSuccess: (r) => setResult(r),
     onError: (err: Error & { response?: { data?: { detail?: string } } }) =>
       setResult({
@@ -1353,11 +1361,9 @@ function TestConnectionPanel({
   });
 
   function testService() {
-    setResult(null);
     mut.mutate({});
   }
   function testUser() {
-    setResult(null);
     mut.mutate({ username, password });
   }
 
@@ -1969,13 +1975,6 @@ function ProviderModal({
   const mustEnterSecret =
     askSecret && !form.clear_secrets && !enteredSecret.trim();
   const hasStoredSecret = mode === "edit" && !!initialProvider?.has_secrets;
-  // Save would keep the stored secret, so Test uses it too: the saved provider
-  // is probed, not the form with no secret.
-  const keepsStoredSecret =
-    hasStoredSecret &&
-    !askSecret &&
-    !form.clear_secrets &&
-    !enteredSecret.trim();
   const storedPlaceholder =
     hasStoredSecret && !askSecret ? "(stored — leave blank to keep)" : null;
 
@@ -2359,20 +2358,25 @@ function ProviderModal({
             )}
           </div>
 
-          {/* Test connection — all provider types, both create and edit.
-              In create mode (or edit mode when Save would change the secret)
-              we pass a dryRunPayload so the backend uses the unsaved form
-              state. */}
+          {/* Test connection — all provider types, both create and edit, and
+              always about the form as it is now. "Clear stored secret" tests
+              without one, as saving would leave it. */}
           <div className="border-t pt-4">
             <TestConnectionPanel
-              providerId={mode === "edit" ? initialProvider?.id : undefined}
               providerType={form.type}
-              dryRunPayload={
-                mode === "create" ||
-                form.clear_secrets ||
-                (form.secrets_dirty && !keepsStoredSecret)
-                  ? () => buildDryRunPayload(form)
-                  : undefined
+              payload={{
+                ...buildDryRunPayload(form),
+                ...(mode === "edit" && initialProvider
+                  ? {
+                      provider_id: initialProvider.id,
+                      clear_secrets: form.clear_secrets,
+                    }
+                  : {}),
+              }}
+              configError={
+                isJson(form.config_json)
+                  ? undefined
+                  : "Connection config is not valid JSON."
               }
             />
           </div>
