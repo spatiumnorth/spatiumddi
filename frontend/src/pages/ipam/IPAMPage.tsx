@@ -1,4 +1,5 @@
 import { poolCovering } from "@/lib/dhcpPools";
+import { putBack } from "@/lib/putBack";
 import { useSinglePress } from "@/hooks/useSinglePress";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
@@ -11166,14 +11167,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   // #6880 — an alias added while the address is out of DNS waits for a zone.
   const [waitingAlias, setWaitingAlias] = useState<string | null>(null);
   const addAliasMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (name: string) =>
       ipamApi.addAlias(address.id, {
-        name: newAliasName.trim(),
+        name: name.trim(),
         record_type: newAliasType,
       }),
+    // #6914: emptied at the press, so a name typed meanwhile stays whole.
+    onMutate: () => {
+      setError(null);
+      setNewAliasName("");
+    },
     onSuccess: (alias) => {
       setWaitingAlias(alias?.waiting ? alias.fqdn : null);
-      setNewAliasName("");
       qc.invalidateQueries({ queryKey: ["ip-aliases", address.id] });
       qc.invalidateQueries({ queryKey: ["addresses", address.subnet_id] });
       qc.invalidateQueries({ queryKey: ["dns-records"] });
@@ -11181,8 +11186,9 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       qc.invalidateQueries({ queryKey: ["dns-zones"] });
       qc.invalidateQueries({ queryKey: ["subnet-aliases", address.subnet_id] });
     },
-    onError: (e: unknown) => {
+    onError: (e: unknown, name) => {
       setError(formatApiError(e, "Failed to add alias"));
+      setNewAliasName(putBack(name));
     },
   });
   const delAliasMut = useMutation({
@@ -11891,16 +11897,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && newAliasName.trim()) {
                       e.preventDefault();
-                      addAliasMut.mutate();
+                      addAliasMut.mutate(newAliasName);
                     }
                   }}
                 />
                 <button
                   type="button"
-                  onClick={() => addAliasMut.mutate()}
+                  onClick={() => addAliasMut.mutate(newAliasName)}
                   disabled={
                     !newAliasName.trim() ||
-                    addAliasMut.isPending ||
                     !(address.forward_zone_id || effectiveDns?.dns_zone_id)
                   }
                   className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-40"
@@ -15064,7 +15069,8 @@ export function CreateBlockModal({
         customer_id: customerId,
         site_id: siteId,
         ...(templateId ? { template_id: templateId } : {}),
-      }),
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["blocks", spaceId] });
       qc.invalidateQueries({ queryKey: ["blocks"] });

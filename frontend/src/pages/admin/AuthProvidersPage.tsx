@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { putBack } from "@/lib/putBack";
 import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -1522,17 +1523,24 @@ function MappingsSection({ providerId }: { providerId: string }) {
   const createMut = useMutation({
     mutationFn: (body: AuthGroupMappingCreate) =>
       authProvidersApi.createMapping(providerId, body),
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setDraftExternal("");
+      setDraftGroupId("");
+    },
     onSuccess: () => {
       qc.invalidateQueries({
         queryKey: ["auth-providers", providerId, "mappings"],
       });
       qc.invalidateQueries({ queryKey: ["auth-providers"] });
-      setDraftExternal("");
-      setDraftGroupId("");
       setError(null);
       clearStepUp();
     },
-    onError: (err, body) => failed(err, { kind: "create", body }),
+    onError: (err, body) => {
+      setDraftExternal(putBack(body.external_group));
+      setDraftGroupId(putBack(body.internal_group_id));
+      failed(err, { kind: "create", body });
+    },
   });
   const updateMut = useMutation({
     mutationFn: ({

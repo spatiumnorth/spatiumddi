@@ -1,4 +1,5 @@
 import { recordTypeServable } from "@/lib/recordTypeGates";
+import { putBack } from "@/lib/putBack";
 import { useSinglePress } from "@/hooks/useSinglePress";
 import {
   armRemovalFocus,
@@ -9568,10 +9569,15 @@ function TrustAnchorEditor({
   const addMut = useMutation({
     mutationFn: (d: Omit<DNSTrustAnchor, "id" | "added_at">) =>
       dnsApi.addTrustAnchor(groupId, d),
-    onSuccess: () => {
-      refresh();
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
       setKeyTag("");
       setPublicKey("");
+    },
+    onSuccess: refresh,
+    onError: (_e, sent) => {
+      setKeyTag(putBack(String(sent.key_tag)));
+      setPublicKey(putBack(sent.public_key));
     },
   });
   const delMut = useMutation({
@@ -10285,7 +10291,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   }
 
   return (
-    <div className="space-y-5 max-w-xl">
+    // #6914: off while its own Save runs, whose answer fills every box again.
+    <fieldset
+      disabled={saveMut.isPending || checking}
+      className="min-w-0 space-y-5 max-w-xl"
+    >
       <div className="flex items-center justify-between">
         <p className="text-xs text-muted-foreground">
           Zone/view overrides take precedence over server defaults.
@@ -11569,7 +11579,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           </>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -14301,19 +14311,30 @@ export function BlocklistDetail({
   });
   const exceptions = exceptionsData ?? [];
 
+  // #6914: the add boxes are emptied at the press (putBack), and what a
+  // refusal says is kept here, as a later add resets the mutation's error.
+  const [addRefused, setAddRefused] = useState<string | null>(null);
+  const [excRefused, setExcRefused] = useState<string | null>(null);
   const addEntry = useMutation({
-    onMutate: () => setBulkResult(null),
-    // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
-    // per-entry via the Subdomains column after adding.
-    mutationFn: () =>
-      dnsBlocklistApi.addEntry(list.id, {
-        domain: newDomain,
-        reason: newReason || undefined,
-      }),
-    onSuccess: () => {
+    onMutate: () => {
+      setBulkResult(null);
+      setAddRefused(null);
       setNewDomain("");
       setNewReason("");
-      qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] });
+    },
+    // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
+    // per-entry via the Subdomains column after adding.
+    mutationFn: (sent: { domain: string; reason: string }) =>
+      dnsBlocklistApi.addEntry(list.id, {
+        domain: sent.domain,
+        reason: sent.reason || undefined,
+      }),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
+    onError: (e: unknown, sent) => {
+      setAddRefused(`Add: ${formatApiError(e, "Could not add the domain")}`);
+      setNewDomain(putBack(sent.domain));
+      setNewReason(putBack(sent.reason));
     },
   });
   const bulkAdd = useMutation({
@@ -14355,15 +14376,21 @@ export function BlocklistDetail({
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
   });
   const addException = useMutation({
-    mutationFn: () =>
-      dnsBlocklistApi.addException(list.id, {
-        domain: excDomain,
-        reason: excReason,
-      }),
-    onSuccess: () => {
+    mutationFn: (sent: { domain: string; reason: string }) =>
+      dnsBlocklistApi.addException(list.id, sent),
+    onMutate: () => {
+      setExcRefused(null);
       setExcDomain("");
       setExcReason("");
-      qc.invalidateQueries({ queryKey: ["dns-blocklist-exceptions", list.id] });
+    },
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["dns-blocklist-exceptions", list.id] }),
+    onError: (e: unknown, sent) => {
+      setExcRefused(
+        `Add exception: ${formatApiError(e, "Could not add the exception")}`,
+      );
+      setExcDomain(putBack(sent.domain));
+      setExcReason(putBack(sent.reason));
     },
   });
   const deleteException = useMutation({
@@ -14506,7 +14533,7 @@ export function BlocklistDetail({
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
                   if (can("write", "dns_blocklist") && !newTooLong)
-                    addEntry.mutate();
+                    addEntry.mutate({ domain: newDomain, reason: newReason });
                 }
               }}
             />
@@ -14520,13 +14547,16 @@ export function BlocklistDetail({
                   e.preventDefault();
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
-                  if (can("write", "dns_blocklist")) addEntry.mutate();
+                  if (can("write", "dns_blocklist"))
+                    addEntry.mutate({ domain: newDomain, reason: newReason });
                 }
               }}
             />
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-              onClick={() => addEntry.mutate()}
+              onClick={() =>
+                addEntry.mutate({ domain: newDomain, reason: newReason })
+              }
               disabled={!newDomain || newTooLong}
               {...permissionGate(
                 can("write", "dns_blocklist"),
@@ -14552,7 +14582,7 @@ export function BlocklistDetail({
           <FormError>
             {newTooLong
               ? `Add: the name is too long (over the ${BLOCKLIST_DOMAIN_MAX}-character limit)`
-              : refusal(addEntry, "Add", "Could not add the domain")}
+              : addRefused}
           </FormError>
           {bulkResult && (
             <p role="status" className="text-xs text-muted-foreground">
@@ -14747,7 +14777,9 @@ export function BlocklistDetail({
           />
           <button
             className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-            onClick={() => addException.mutate()}
+            onClick={() =>
+              addException.mutate({ domain: excDomain, reason: excReason })
+            }
             disabled={!excDomain}
             {...permissionGate(
               can("write", "dns_blocklist"),
@@ -14757,13 +14789,7 @@ export function BlocklistDetail({
             Add
           </button>
         </div>
-        <FormError className="px-2 pt-2">
-          {refusal(
-            addException,
-            "Add exception",
-            "Could not add the exception",
-          )}
-        </FormError>
+        <FormError className="px-2 pt-2">{excRefused}</FormError>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] text-sm">
             <thead>

@@ -1783,6 +1783,7 @@ export function SettingsPage() {
                 <button
                   onClick={handleReset}
                   disabled={
+                    mutation.isPending ||
                     !defaults ||
                     sectionIsDefault() ||
                     !SECTION_FIELDS[activeId].every((k) => canEdit(k))
@@ -1821,7 +1822,11 @@ export function SettingsPage() {
             </FormError>
           )}
 
-          <div className="rounded-lg border bg-card divide-y px-4 md:px-5">
+          {/* #6914: off while a Save runs, which then empties the form. */}
+          <fieldset
+            disabled={mutation.isPending}
+            className="min-w-0 rounded-lg border bg-card divide-y px-4 md:px-5"
+          >
             {activeId === "branding" && (
               <>
                 <Field
@@ -3150,7 +3155,7 @@ export function SettingsPage() {
                 </Field>
               </>
             )}
-          </div>
+          </fieldset>
         </div>
       </main>
     </div>
