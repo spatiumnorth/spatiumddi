@@ -31,7 +31,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, text
+from sqlalchemy import any_, func, literal, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -142,37 +144,61 @@ async def _purge_may_delete(db: AsyncSession, batch_id: uuid.UUID) -> bool:
     return False
 
 
-async def _batch_size(db: AsyncSession, batch_id: uuid.UUID) -> int:
-    total = 0
+async def _batch_rows(db: AsyncSession, batch_id: uuid.UUID) -> dict[Any, set[uuid.UUID]]:
+    """The ids of ``batch_id``'s rows in the Trash, per model."""
+    out: dict[Any, set[uuid.UUID]] = {}
     for model in TYPE_TO_MODEL.values():
-        counted = await db.execute(
-            select(func.count())
-            .select_from(model)
+        found = await db.execute(
+            select(model.id)  # type: ignore[attr-defined]
             .where(model.deletion_batch_id == batch_id)  # type: ignore[attr-defined]
             .execution_options(include_deleted=True)
         )
-        total += counted.scalar_one()
-    return total
+        if ids := set(found.scalars().all()):
+            out[model] = ids
+    return out
+
+
+async def _gone(db: AsyncSession, left: dict[Any, set[uuid.UUID]]) -> int:
+    """How many of the rows ``left`` no longer exist at all. One that only left
+    its batch was restored, by another request."""
+    gone = 0
+    for model, ids in left.items():
+        wanted = literal(list(ids), ARRAY(PG_UUID(as_uuid=True)))
+        there = await db.scalar(
+            select(func.count())
+            .select_from(model)
+            .where(model.id == any_(wanted))
+            .execution_options(include_deleted=True)
+        )
+        gone += len(ids) - int(there or 0)
+    return gone
 
 
 async def claim_for_restore(db: AsyncSession, batch_id: uuid.UUID) -> None:
     """Claim ``batch_id`` for a Restore, first thing in its transaction.
 
-    A permanent delete of one member leaves the rest restorable. The Restore
-    that had to wait for it is refused rather than answering 200 for less than
-    was asked for. The caller reads its row again afterwards: 404 when the
-    delete took it.
+    A permanent delete of one member, or a nightly purge that keeps another,
+    leaves the rest restorable. The Restore that had to wait for it is refused
+    rather than answering 200 for less than was asked for. The caller reads its
+    row again afterwards: 404 when the delete took it.
     """
+    before: dict[Any, set[uuid.UUID]] | None = None
     if await _purge_may_delete(db, batch_id):
-        await _wait(db, "SELECT pg_advisory_xact_lock_shared(:ns, 0)", {"ns": TRASH_PURGE_NS})
-    if await try_claim_batch(db, batch_id):
+        params = {"ns": TRASH_PURGE_NS}
+        if not await db.scalar(text("SELECT pg_try_advisory_xact_lock_shared(:ns, 0)"), params):
+            # Read before each wait, while the other side's commit does not show.
+            before = await _batch_rows(db, batch_id)
+            await _wait(db, "SELECT pg_advisory_xact_lock_shared(:ns, 0)", params)
+    if not await try_claim_batch(db, batch_id):
+        if before is None:
+            before = await _batch_rows(db, batch_id)
+        await claim_batches(db, [batch_id], wait=True)
+    if before is None:
         return
-    # Someone is at it. Counted now, before their commit shows.
-    before = await _batch_size(db, batch_id)
-    await claim_batches(db, [batch_id], wait=True)
-    after = await _batch_size(db, batch_id)
-    if 0 < after < before:
-        gone = before - after
+    after = await _batch_rows(db, batch_id)
+    left = {m: ids - after.get(m, set()) for m, ids in before.items()}
+    gone = await _gone(db, {m: ids for m, ids in left.items() if ids})
+    if gone and after:
         raise HTTPException(
             status_code=409,
             detail=(

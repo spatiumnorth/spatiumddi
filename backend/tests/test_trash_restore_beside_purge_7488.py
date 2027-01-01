@@ -139,9 +139,11 @@ def race(engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch) -> Race:
     return Race(engine, monkeypatch)
 
 
-def restore(kind: str, row_id: uuid.UUID) -> Callable[[AsyncSession, User], Awaitable[Any]]:
+def restore(
+    kind: str, row_id: uuid.UUID, others: bool = False
+) -> Callable[[AsyncSession, User], Awaitable[Any]]:
     async def _go(db: AsyncSession, user: User) -> Any:
-        return await trash.restore_row(kind, row_id, db, user)
+        return await trash.restore_row(kind, row_id, db, user, others)
 
     return _go
 
@@ -460,13 +462,11 @@ async def test_restore_between_the_lease_teardown_and_the_purge_wins(
     assert await _state(engine, DHCPScope, scope_id) == "live"
 
 
-async def test_restore_of_a_batch_beside_the_purge_of_one_member_says_so(
-    db_session: AsyncSession, engine: AsyncEngine, race: Race
-) -> None:
-    user = await _user(db_session)
+async def _records(db: AsyncSession) -> list[DNSRecord]:
+    """Three records of a live zone, deleted together yesterday."""
     group = DNSServerGroup(name=f"g{uuid.uuid4().hex[:8]}")
-    db_session.add(group)
-    await db_session.flush()
+    db.add(group)
+    await db.flush()
     zone = DNSZone(
         group_id=group.id,
         name="batch7488.example.",
@@ -475,8 +475,8 @@ async def test_restore_of_a_batch_beside_the_purge_of_one_member_says_so(
         primary_ns="ns1.example.",
         admin_email="admin.example.",
     )
-    db_session.add(zone)
-    await db_session.flush()
+    db.add(zone)
+    await db.flush()
     batch = uuid.uuid4()
     records = [
         _trash(
@@ -492,8 +492,16 @@ async def test_restore_of_a_batch_beside_the_purge_of_one_member_says_so(
         )
         for i in (1, 2, 3)
     ]
-    db_session.add_all(records)
-    await db_session.commit()
+    db.add_all(records)
+    await db.commit()
+    return records
+
+
+async def test_restore_of_a_batch_beside_the_purge_of_one_member_says_so(
+    db_session: AsyncSession, engine: AsyncEngine, race: Race
+) -> None:
+    user = await _user(db_session)
+    records = await _records(db_session)
     gone, kept = records[0].id, records[1].id
     # Held before its delete, with the other two still to be restored.
     race.hold(trash, "recount_subnets_and_blocks")
@@ -504,6 +512,58 @@ async def test_restore_of_a_batch_beside_the_purge_of_one_member_says_so(
     refused(second, 409)
     assert await _state(engine, DNSRecord, gone) == "gone"
     assert await _state(engine, DNSRecord, kept) == "trashed"
+
+
+async def test_restore_the_others_twice_does_not_call_them_deleted(
+    db_session: AsyncSession, engine: AsyncEngine, race: Race
+) -> None:
+    """The first press leaves one row behind and takes the rest out of the batch."""
+    user = await _user(db_session)
+    records = await _records(db_session)
+    ids = [r.id for r in records]
+    again = records[0]
+    db_session.add(
+        DNSRecord(
+            zone_id=again.zone_id,
+            name=again.name,
+            fqdn=again.fqdn,
+            record_type=again.record_type,
+            value=again.value,
+        )
+    )
+    await db_session.commit()
+    race.hold(trash, "_restored_name_warnings")
+
+    first, second = await race.run(
+        user, restore("dns_record", ids[1], True), restore("dns_record", ids[1], True)
+    )
+
+    succeeded(first)
+    refused(second, 404)
+    assert [await _state(engine, DNSRecord, i) for i in ids] == ["trashed", "live", "live"]
+
+
+async def test_restore_during_a_nightly_purge_of_a_part_says_so(
+    db_session: AsyncSession, engine: AsyncEngine, race: Race
+) -> None:
+    """The run takes the scope and its pool and keeps the subnet."""
+    user = await _user(db_session)
+    scope = await _scope(db_session)
+    scope_id, batch = scope.id, scope.deletion_batch_id
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    assert subnet is not None and batch is not None
+    _trash(subnet, batch, age_days=1)
+    subnet_id = subnet.id
+    await db_session.commit()
+    race.hold(trash_purge, "_purge_dns_zones")  # after the deletes, before the commit
+
+    first, second = await race.run(user, None, restore("subnet", subnet_id))
+
+    succeeded(first)
+    refused(second, 409)
+    assert second.detail.startswith("2 rows deleted with this one were permanently deleted")
+    assert await _state(engine, DHCPScope, scope_id) == "gone"
+    assert await _state(engine, Subnet, subnet_id) == "trashed"
 
 
 async def test_restore_of_a_reverse_zone_during_its_subnets_purge_is_404(
