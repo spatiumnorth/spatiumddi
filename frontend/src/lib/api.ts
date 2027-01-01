@@ -9842,13 +9842,13 @@ export const dnsBlocklistApi = {
     api
       .post<DNSBlockListEntry>(`/dns/blocklists/${id}/entries`, data)
       .then((r) => r.data),
-  bulkAddEntries: (id: string, domains: string[]) =>
+  bulkAddEntries: (id: string, domains: string[], is_wildcard: boolean) =>
     api
       .post<{
         added: number;
         skipped: number;
         total: number;
-      }>(`/dns/blocklists/${id}/entries/bulk`, { domains })
+      }>(`/dns/blocklists/${id}/entries/bulk`, { domains, is_wildcard })
       .then((r) => r.data),
   updateEntry: (
     id: string,

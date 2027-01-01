@@ -14259,6 +14259,8 @@ export function BlocklistDetail({
   const [newReason, setNewReason] = useState("");
   const [bulkText, setBulkText] = useState("");
   const [showBulk, setShowBulk] = useState(false);
+  // #6753: as the single Add, which covers what is under the name.
+  const [bulkSubdomains, setBulkSubdomains] = useState(true);
   // A refused Add Domains is said inside the dialog (#5211).
   const [bulkErr, setBulkErr] = useState<string | null>(null);
   // What the last Bulk Add Domains did; it stays beside the Bulk add control
@@ -14319,6 +14321,7 @@ export function BlocklistDetail({
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter(Boolean),
+        bulkSubdomains,
       ),
     // A retry drops the last refusal while it runs.
     onMutate: () => {
@@ -14875,6 +14878,14 @@ export function BlocklistDetail({
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
             />
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={bulkSubdomains}
+                onChange={(e) => setBulkSubdomains(e.target.checked)}
+              />
+              Also block every subdomain of each domain
+            </label>
             <FormError>{bulkErr}</FormError>
             <Btns
               onClose={() => setShowBulk(false)}
