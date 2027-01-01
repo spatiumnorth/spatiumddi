@@ -1,4 +1,5 @@
-"""Route 53, Google Cloud DNS and Azure DNS stand-ins for TXT (#7076).
+"""Route 53, Google Cloud DNS, Azure DNS and Hetzner stand-ins for TXT (#7076,
+#7307).
 
 Each takes a TXT write as the provider's documents say, and :meth:`served`
 gives what a resolver would get: the character-strings of each record. They
@@ -12,10 +13,12 @@ read presentation form with a reader of their own, not the product's.
 
 from __future__ import annotations
 
+import json
 import re
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from app.drivers.dns import get_driver
@@ -241,10 +244,70 @@ class Azure:
         return SimpleNamespace(result=lambda: None)
 
 
-STAND_INS = {"route53": Route53, "google_dns": Google, "azure_dns": Azure}
+# ── Hetzner ─────────────────────────────────────────────────────────────
+
+
+class Hetzner:
+    """One zone of the Cloud API: record sets of presentation-format values,
+    each held exactly as it was sent."""
+
+    def __init__(self, zone: str) -> None:
+        self.zone = zone.rstrip(".")
+        #: (name, type) -> values
+        self.rrsets: dict[tuple[str, str], list[str]] = {}
+        self.writes = 0
+
+    def put(self, name: str, *values: str, rtype: str = "TXT") -> None:
+        self.rrsets[(name, rtype)] = list(values)
+
+    def served(self, name: str = "@") -> list[tuple[bytes, ...]]:
+        return sorted(zone_file_strings(v) for v in self.rrsets.get((name, "TXT"), []))
+
+    def _rrset(self, key: tuple[str, str]) -> dict[str, Any]:
+        records = [{"value": v} for v in self.rrsets[key]]
+        return {"name": key[0], "type": key[1], "ttl": 300, "records": records}
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.removeprefix("/v1").strip("/").split("/")
+        body = json.loads(request.content) if request.content else {}
+        done = httpx.Response(201, json={"action": {"id": 1, "status": "success"}})
+        if request.method == "GET" and len(parts) == 3:
+            rrsets = [self._rrset(k) for k in self.rrsets]
+            return httpx.Response(200, json={"rrsets": rrsets, "meta": {}})
+        if len(parts) == 3:  # a new record set
+            self.rrsets[(body["name"], body["type"])] = [r["value"] for r in body["records"]]
+            self.writes += 1
+            return done
+        key = (parts[3], parts[4])
+        if request.method == "GET":
+            if key not in self.rrsets:
+                return httpx.Response(404, json={"error": {"code": "not_found"}})
+            return httpx.Response(200, json={"rrset": self._rrset(key)})
+        self.writes += 1
+        if request.method == "DELETE":
+            del self.rrsets[key]
+            return done
+        values = [r["value"] for r in body.get("records", [])]
+        action = parts[-1]
+        if action == "set_records":
+            self.rrsets[key] = values
+        elif action == "add_records":
+            self.rrsets[key] += values
+        elif action == "remove_records":
+            self.rrsets[key] = [v for v in self.rrsets[key] if v not in values]
+        return done
+
+
+STAND_INS = {"route53": Route53, "google_dns": Google, "azure_dns": Azure, "hetzner": Hetzner}
 
 
 def install(monkeypatch: pytest.MonkeyPatch, driver: str, zone: str = "example.com.") -> Any:
     world = STAND_INS[driver](zone)
-    monkeypatch.setattr(type(get_driver(driver)), "_client", lambda self, creds: world)
+    if isinstance(world, Hetzner):
+        client = lambda self, token: httpx.AsyncClient(  # noqa: E731
+            base_url="https://provider.invalid/v1", transport=httpx.MockTransport(world.handle)
+        )
+    else:
+        client = lambda self, creds: world  # noqa: E731
+    monkeypatch.setattr(type(get_driver(driver)), "_client", client)
     return world

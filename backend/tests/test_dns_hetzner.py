@@ -214,8 +214,8 @@ async def test_list_zone_records_expands_rrsets_and_unquotes_txt(
     assert RecordData("@", "MX", "10 mail.example.com.", None) in recs
     assert [r.value for r in recs if r.record_type == "A"] == ["192.0.2.1", "192.0.2.2"]
     assert all(r.name == "www" and r.ttl == 300 for r in recs if r.record_type == "A")
-    # Multi-string TXT is joined; escaped quotes are unescaped.
-    assert {r.value for r in recs if r.record_type == "TXT"} == {"v=spf1 -all", 'say "hi"'}
+    # Multi-string TXT keeps its strings (#7307); escaped quotes are unescaped.
+    assert {r.value for r in recs if r.record_type == "TXT"} == {'"v=spf1 " "-all"', 'say "hi"'}
 
 
 # ── Value rendering ─────────────────────────────────────────────────────

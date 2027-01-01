@@ -40,14 +40,14 @@ import ipaddress
 import json
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
 
 from app.core.crypto import decrypt_dict
 from app.drivers.dns._caa import caa_key, caa_presentation, caa_text, parse_caa
-from app.drivers.dns._txt import quote_strings, quote_txt, txt_strings
+from app.drivers.dns._txt import _chunk_octets, quote_strings, quote_txt, txt_strings
 from app.drivers.dns.base import (
     ConfigBundle,
     DNSDriver,
@@ -148,6 +148,12 @@ def render_txt_rdata(strings: list[bytes], base: int = 10) -> str:
         return chr(c) if 0x20 <= c < 0x7F else "\\" + format(c, width)
 
     return " ".join('"' + "".join(map(_octet, s)) + '"' for s in strings)
+
+
+def joined_form(strings: list[bytes]) -> bool:
+    """Whether ``strings`` are one text, cut only where 255 bytes force it: what
+    a release that joined the strings on read stored."""
+    return strings == _chunk_octets(b"".join(strings))
 
 
 def managed_value_index(
@@ -526,13 +532,45 @@ class CloudDNSDriverBase(DNSDriver):
     # ── TXT (#7076) ─────────────────────────────────────────────────────
     #: The base of a ``\\nnn`` escape in the provider's TXT rdata.
     txt_escape_base: int = 10
-    #: True where releases before #7076 read a TXT of several strings as one.
+    #: True where an older release read a TXT of several strings as one: Azure
+    #: before #7076, Hetzner before #7307.
     joined_txt_on_read: bool = False
 
     def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
         """The strings a release before #7076 left at the provider for a
         stored TXT ``value``. Empty when it could not write one wrong."""
         return []
+
+    def _as_held(
+        self,
+        changed: RecordData,
+        members: list[RecordData],
+        held: list[list[bytes]],
+        *,
+        deleting: bool,
+    ) -> list[RecordData]:
+        """``members`` for a write of the whole set, where a joined value stored
+        by an older release goes in the strings the provider holds (``held``),
+        so the write neither recuts it nor adds a second copy (#7307). The
+        record being written keeps its own strings, and one being deleted does
+        not come back."""
+        if changed.record_type.upper() != "TXT":
+            return members
+        mine = txt_strings(changed.value)
+        by_text = {b"".join(s): s for s in held if not (deleting and s == mine)}
+        out: list[RecordData] = []
+        for member in members:
+            strings = txt_strings(member.value)
+            other = by_text.get(b"".join(strings))
+            if (
+                other is not None
+                and strings not in held
+                and joined_form(strings)
+                and (deleting or strings != mine)
+            ):
+                member = replace(member, value=quote_strings(other))
+            out.append(member)
+        return out
 
     def _live_key(self, rtype: str, rdata: str, zone_fqdn: str) -> tuple[Any, ...]:
         """A live rdata in the form :func:`record_key` gives ours (#7328)."""
@@ -924,6 +962,7 @@ __all__ = [
     "CloudDNSProbe",
     "CloudDNSZone",
     "compose_structured_rdata",
+    "joined_form",
     "records_in_zone",
     "unmanaged_records",
     "managed_value_index",

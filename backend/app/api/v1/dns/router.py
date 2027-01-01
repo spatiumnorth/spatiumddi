@@ -4350,6 +4350,8 @@ class ZoneSyncItem(BaseModel):
     pushed: int
     server_records: int
     push_errors: list[str]
+    # #7309 — things to look at; not failures.
+    notes: list[str] = []
     queued_for_agent: bool = False
     error: str | None = None
     # #6168 — rows stored damaged that were repaired or removed.
@@ -4748,6 +4750,7 @@ async def _sync_single_server(
                     pushed=result.push.pushed,
                     server_records=result.pull.server_records,
                     push_errors=result.push.push_errors,
+                    notes=result.notes,
                     queued_for_agent=result.push.queued_for_agent,
                 )
             )
@@ -14712,6 +14715,8 @@ class SyncWithServerResponse(BaseModel):
     pushed: int
     pushed_records: list[dict]
     push_errors: list[str]
+    # #7309 — things to look at; not failures.
+    notes: list[str] = []
     # #2667 — agent-managed server: pushed rows were queued for the agent.
     queued_for_agent: bool = False
 
@@ -14826,6 +14831,7 @@ async def sync_zone_with_server_endpoint(
         pushed=result.push.pushed,
         pushed_records=result.push.pushed_records,
         push_errors=result.push.push_errors,
+        notes=result.notes,
         queued_for_agent=result.push.queued_for_agent,
     )
 
