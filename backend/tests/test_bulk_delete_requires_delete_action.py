@@ -70,6 +70,9 @@ _REVIEWED_NOT_MULTI_ROW_DELETE: dict[str, str] = {
     "/backup/targets/{target_id}/archives/delete-unmarked": (
         "deletes the named files at a backup destination, no rows; superadmin only"
     ),
+    "/dns/groups/{group_id}/zones/{zone_id}/dnssec/ds-removed": (
+        "records in the audit log what the operator did at the parent zone, no rows; superadmin only"
+    ),
     "/ipam/aggregation-snoozes/clear": (
         "removes one key from a UI suggestion snooze map, not a resource row"
     ),
