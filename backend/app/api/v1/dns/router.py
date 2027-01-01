@@ -14391,6 +14391,14 @@ async def sync_zone_with_server_endpoint(
             ),
         ) from exc
 
+    if body.apply and zone.agentless_create_due_at is not None:
+        # #7266 — its records were read, so the zone is there, and the operator
+        # has asked for it: taken over, as by the group's Sync with Servers.
+        primary = await resolve_primary_server(db, zone)
+        if primary is not None and is_agentless(primary.driver):
+            await note_zones_seen_at_provider(db, primary, [(zone, None, False)])
+            await db.commit()
+
     if body.apply and (
         result.pull.imported
         or result.pull.repaired

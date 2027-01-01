@@ -1949,7 +1949,11 @@ async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid
 
 
 async def provision_zone_at_agentless_servers(
-    db: AsyncSession, zone: DNSZone, *, read_from: uuid.UUID | None = None
+    db: AsyncSession,
+    zone: DNSZone,
+    *,
+    read_from: uuid.UUID | None = None,
+    imported: bool = False,
 ) -> bool:
     """Have a zone this transaction auto-created reach its group's agentless
     servers (#1932). Returns whether a provider create was queued.
@@ -1967,7 +1971,12 @@ async def provision_zone_at_agentless_servers(
 
     ``read_from`` (an import): the server the zone was just read from. It has
     the zone, so nothing is created there (#7114).
+
+    ``imported``: a hosted server that is off or paused is owed the create, as
+    after Add Zone, so a live zone it turns out to hold is refused (#7266).
     """
+    from app.drivers.dns._cloud_base import CloudDNSDriverBase  # noqa: PLC0415
+
     targets = await _agentless_zone_targets(db, zone.group_id)
     if not targets:
         return False
@@ -1986,7 +1995,18 @@ async def provision_zone_at_agentless_servers(
     # its record ops; the sweep picks the zone up if that process dies.
     zone.agentless_create_due_at = datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE
     await db.flush()
-    await agentless_held.note_in_place(db, zone, have_it)
+    held = [
+        t
+        for t in targets
+        if imported
+        and t.id not in have_it
+        and agentless_held.held_reason(t) is not None
+        and isinstance(get_driver(t.driver), CloudDNSDriverBase)
+    ]
+    if held:
+        await agentless_held.queue_zone_create(db, zone, held, in_place_on=have_it)
+    else:
+        await agentless_held.note_in_place(db, zone, have_it)
     note_zone_provision(db, zone.id)
     _defer_unit(db, _AgentlessUnit(server_id=None, op_rows=[], batched=False, zone_id=zone.id))
     return True

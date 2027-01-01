@@ -17,6 +17,9 @@ zone we run the full bi-directional sync via
 
 Never deletes on either side. Idempotent: re-running is a no-op whenever
 the two sides already agree.
+
+A zone still waiting to be created at its hosted server is left out (#7266):
+one of that name there is somebody's live zone until an operator takes it over.
 """
 
 from __future__ import annotations
@@ -51,6 +54,10 @@ _AUDIT_DETAIL_CAP = 20
 _AUDIT_DETAIL_LEN = 300
 
 
+class _WaitsForCreate(Exception):
+    """The zone is still to be created at its hosted primary (#7266)."""
+
+
 def _primary_signature(primary: DNSServer) -> tuple[Any, ...]:
     """What a transfer from ``primary`` depends on; a change while the transfer
     ran voids its result."""
@@ -74,11 +81,16 @@ async def _sync_one_zone(
 
     Returns ``(SyncResult, primary)``, or ``None`` when the zone is skipped.
     """
+    from app.services.dns.agentless_held import waits_for_create  # noqa: PLC0415
+
     sync_zone_with_server, prepare_wire_read, fetch_wire, resolve_primary_server = deps
     async with session_factory() as db:
         zone = await db.get(DNSZone, zone_id)
         if zone is None:
             return None
+        target = await resolve_primary_server(db, zone)
+        if target is not None and await waits_for_create(db, zone, target):
+            raise _WaitsForCreate
         wire = await prepare_wire_read(db, zone)
         signature = _primary_signature(wire.primary)
         zone_group = zone.group_id
@@ -172,6 +184,7 @@ async def _run_sync() -> dict[str, Any]:
 
         zones_scanned = 0
         zones_touched = 0
+        zones_waiting = 0
         total_imported = 0
         total_pushed = 0
         total_push_errors = 0
@@ -184,6 +197,9 @@ async def _run_sync() -> dict[str, Any]:
             zones_scanned += 1
             try:
                 outcome = await _sync_one_zone(session_factory, zone_id, deps=deps)
+            except _WaitsForCreate:
+                zones_waiting += 1
+                continue
             except Exception as exc:  # noqa: BLE001 — don't let one zone poison the run
                 errors.append(f"{zone_name}: {exc}")
                 logger.warning(
@@ -233,6 +249,7 @@ async def _run_sync() -> dict[str, Any]:
                             "push_errors": total_push_errors,
                             "zones_touched": zones_touched,
                             "zones_scanned": zones_scanned,
+                            "zones_waiting_for_create": zones_waiting,
                             "server_records": total_server_records,
                             "errors": errors[:20],
                             # Zone, server, record, type and the server's own
@@ -253,6 +270,7 @@ async def _run_sync() -> dict[str, Any]:
             push_errors=total_push_errors,
             zones_touched=zones_touched,
             zones_scanned=zones_scanned,
+            zones_waiting_for_create=zones_waiting,
             server_records=total_server_records,
             error_count=len(errors),
         )
@@ -263,6 +281,7 @@ async def _run_sync() -> dict[str, Any]:
             "push_errors": total_push_errors,
             "zones_touched": zones_touched,
             "zones_scanned": zones_scanned,
+            "zones_waiting_for_create": zones_waiting,
             "server_records": total_server_records,
             "errors": len(errors),
         }

@@ -504,6 +504,7 @@ async def _create_zone_at(
     await provision_zone_at_agentless_servers(
         db,
         zone,
+        imported=True,
         read_from=(
             source_server_id if target_name == _normalize_fqdn(parsed.name).lower() else None
         ),

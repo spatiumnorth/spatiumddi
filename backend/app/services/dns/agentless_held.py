@@ -29,7 +29,7 @@ from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers._winrm import ps_error_text
-from app.drivers.dns import get_driver
+from app.drivers.dns import get_driver, is_agentless
 from app.drivers.dns.base import RecordData
 from app.models.dns import DNSRecordOp, DNSServer, DNSZone
 from app.services.dns import record_ops
@@ -292,10 +292,19 @@ async def reaches_the_copy_of(
 
 
 async def never_created_on(db: AsyncSession, zone: DNSZone) -> set[uuid.UUID]:
-    """Servers whose create of ``zone`` was held back and never succeeded. A
-    zone of this name there is not SpatiumDDI's, so a delete leaves it."""
+    """Servers whose create of ``zone`` was held back and never succeeded, and
+    hosted ones its create after the commit has not made it on (#7266). A zone
+    of this name there is not SpatiumDDI's, so a delete leaves it."""
     created = set(zone.agentless_created_server_ids or [])
-    return {sid for sid in await creates_owed(db, zone.id) if str(sid) not in created}
+    never = {sid for sid in await creates_owed(db, zone.id) if str(sid) not in created}
+    if zone.agentless_create_due_at is not None:
+        servers = await db.scalars(select(DNSServer).where(DNSServer.group_id == zone.group_id))
+        never |= {
+            server.id
+            for server in servers.all()
+            if is_agentless(server.driver) and await waits_for_create(db, zone, server)
+        }
+    return never
 
 
 async def forget_zone_creates(
@@ -399,6 +408,22 @@ async def known_copies(
         elif state in _UNSENT and record.get("moved_copy"):
             moved.add(server_id)
     return moved, in_place
+
+
+async def waits_for_create(s: AsyncSession, zone: DNSZone, server: DNSServer) -> bool:
+    """Whether ``zone`` is still to be created on ``server``, a hosted one, as far
+    as SpatiumDDI knows. What is there under its name, if anything, is then not
+    the zone's own copy (#7266)."""
+    from app.drivers.dns._cloud_base import CloudDNSDriverBase  # noqa: PLC0415
+
+    if zone.agentless_create_due_at is None:
+        return False
+    if not isinstance(get_driver(server.driver), CloudDNSDriverBase):
+        return False
+    owed = await creates_owed(s, zone.id)
+    moved, noted = await known_copies(s, zone.id)
+    created_on = {uuid.UUID(x) for x in (zone.agentless_created_server_ids or [])}
+    return server.id not in ((created_on | noted) - owed) | (owed & moved)
 
 
 async def _copies_near(
