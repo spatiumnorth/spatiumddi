@@ -211,6 +211,23 @@ def _subnet_status_domain(row: dict[str, Any]) -> tuple[str | None, str | None, 
     return status_val, domain or None, None
 
 
+def _subnet_dns_servers(row: dict[str, Any]) -> tuple[list[str] | None, str | None]:
+    """A subnet row's ``(dns_servers, error)``: a list (JSON) or comma-separated
+    text (CSV / XLSX). A blank or missing cell is ``None`` (keep the current
+    value). Held to what the API holds them to, no more, so that whatever a
+    subnet stores comes back from its export (#7218)."""
+    raw = row.get("dns_servers")
+    if raw in (None, "", []):
+        return None, None
+    items = raw if isinstance(raw, list) else re.split(r"[,;\s]+", str(raw))
+    servers = [text for item in items if (text := str(item).strip())]
+    for text in servers:
+        # These reach router advertisements as written.
+        if "%" in text:
+            return None, f"dns_servers: {text!r}: a zone index (%...) is not accepted here"
+    return servers or None, None
+
+
 def _canon_network(value: str) -> str:
     return str(ipaddress.ip_network(value, strict=False))
 
@@ -509,6 +526,7 @@ async def preview_import(
             continue
 
         _status, _domain, sd_error = _subnet_status_domain(row)
+        sd_error = sd_error or _subnet_dns_servers(row)[1]
         if sd_error is not None:
             preview.errors.append(
                 DiffRow(
@@ -587,6 +605,7 @@ async def preview_import(
             "gateway": str(existing.gateway) if existing.gateway else None,
             "status": existing.status,
             "domain_name": existing.domain_name,
+            "dns_servers": [str(a) for a in existing.dns_servers or []],
         }
         diff_details = {"old": old_snapshot, "new": {**row, "network": canonical}}
         if strategy == "overwrite":
@@ -680,6 +699,7 @@ class _Overwrite:
     gateway: str | None
     status: str | None
     domain_name: str | None
+    dns_servers: list[str] | None
     custom_fields: dict[str, Any]
     tags: dict[str, Any]
 
@@ -899,6 +919,8 @@ async def _commit_import(
             continue
 
         subnet_status, domain_name, sd_error = _subnet_status_domain(row)
+        dns_servers, dns_error = _subnet_dns_servers(row)
+        sd_error = sd_error or dns_error
         if sd_error is not None:
             row_errors[index] = f"{raw_network}: {sd_error}"
             continue
@@ -919,6 +941,7 @@ async def _commit_import(
                     gateway=gateway,
                     status=subnet_status,
                     domain_name=domain_name,
+                    dns_servers=dns_servers,
                     custom_fields=custom_fields,
                     tags=tags,
                 )
@@ -995,6 +1018,7 @@ async def _commit_import(
             gateway=gateway,
             status=subnet_status or "active",
             domain_name=domain_name,
+            dns_servers=dns_servers,
             kind=subnet_kind,
             total_ips=total,
             allocated_ips=0,
@@ -1033,6 +1057,7 @@ async def _commit_import(
                     "gateway": gateway,
                     "status": subnet.status,
                     "domain_name": domain_name,
+                    "dns_servers": dns_servers,
                     "import": True,
                 },
             )
@@ -1078,6 +1103,7 @@ async def _commit_import(
             "gateway": str(existing.gateway) if existing.gateway else None,
             "status": existing.status,
             "domain_name": existing.domain_name,
+            "dns_servers": [str(a) for a in existing.dns_servers or []],
         }
         existing.name = item.name or existing.name
         if item.status is not None:
@@ -1088,6 +1114,11 @@ async def _commit_import(
                 # Edit Subnet wakes the serving groups, so the import does.
                 collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
             existing.domain_name = item.domain_name
+        if item.dns_servers is not None:
+            if item.dns_servers != [str(a) for a in existing.dns_servers or []]:
+                # Router advertisements carry the IPv6 ones (RDNSS).
+                collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
+            existing.dns_servers = item.dns_servers
         existing.description = item.description or existing.description
         if item.vlan_id is not None:
             existing.vlan_id = item.vlan_id
@@ -1134,6 +1165,7 @@ async def _commit_import(
                     "gateway": gateway,
                     "status": existing.status,
                     "domain_name": existing.domain_name,
+                    "dns_servers": [str(a) for a in existing.dns_servers or []],
                     "import": True,
                 },
                 result="success",
