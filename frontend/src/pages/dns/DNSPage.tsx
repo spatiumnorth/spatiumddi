@@ -2916,6 +2916,15 @@ function DnssecCard({
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Acknowledge failed")),
   });
+  const removedDsMut = useMutation({
+    mutationFn: (records: string[]) =>
+      dnsApi.ackZoneDnssecDsRemoved(groupId, zoneId, records),
+    onSuccess: () => {
+      setError(null);
+      invalidate();
+    },
+    onError: (e: ApiError) => setError(formatApiError(e, "Acknowledge failed")),
+  });
   const rolloverMut = useMutation({
     mutationFn: (keyTag: number) =>
       dnsApi.rolloverZoneDnssecKey(groupId, zoneId, keyTag),
@@ -2929,6 +2938,7 @@ function DnssecCard({
   const enabled = info.data?.dnssec_enabled ?? initiallyEnabled;
   const dsRecords = info.data?.dnssec_ds_records ?? [];
   const unsignedDs = info.data?.unsigned_ds_records ?? [];
+  const earlierDs = info.data?.earlier_ds_records ?? [];
   const syncedAt = info.data?.dnssec_synced_at ?? null;
   const dsChangedAt = info.data?.dnssec_ds_changed_at ?? null;
   const keys = info.data?.keys ?? [];
@@ -3140,11 +3150,12 @@ function DnssecCard({
         }
       />
 
-      {!enabled && unsignedDs.length > 0 && (
+      {unsignedDs.length > 0 && (
         <div>
           <div className="mb-1 text-xs text-muted-foreground">
-            DS records the zone had when it was unsigned. None of them may stay
-            at the parent: remove any that is still there.
+            {enabled
+              ? "DS records of an earlier signing, of keys the zone no longer uses. Remove any that is still at the parent."
+              : "DS records the zone had when it was unsigned. None of them may stay at the parent: remove any that is still there."}
           </div>
           <ul className="space-y-1">
             {unsignedDs.map((ds, idx) => (
@@ -3154,17 +3165,35 @@ function DnssecCard({
               >
                 <code className="flex-1 break-all font-mono text-[11px]">
                   {ds}
+                  {!enabled && earlierDs.includes(ds) && (
+                    <span className="block font-sans text-muted-foreground">
+                      from an earlier signing
+                    </span>
+                  )}
                 </code>
                 <button
                   type="button"
-                  onClick={() => copyDs(idx, ds)}
+                  // Its own numbers: the signed zone's list below counts
+                  // from 0 too.
+                  onClick={() => copyDs(-1 - idx, ds)}
                   className="shrink-0 rounded border px-2 py-0.5 text-[10px] hover:bg-accent"
                 >
-                  {copiedIdx === idx ? "Copied" : "Copy"}
+                  {copiedIdx === -1 - idx ? "Copied" : "Copy"}
                 </button>
               </li>
             ))}
           </ul>
+          <button
+            type="button"
+            className="mt-1 text-xs underline disabled:opacity-50"
+            disabled={removedDsMut.isPending}
+            onClick={() => removedDsMut.mutate(unsignedDs)}
+            {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
+          >
+            {unsignedDs.length === 1
+              ? "It is gone from the parent"
+              : "All of these are gone from the parent"}
+          </button>
         </div>
       )}
 

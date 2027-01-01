@@ -46,7 +46,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import datetime
 
-from sqlalchemy import cast, func, select
+from sqlalchemy import and_, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +92,10 @@ DS_CHANGED_WARNING = (
 #: parent (#4566); it carries that set, so a later change shows the warning
 #: again.
 DS_ACK_AUDIT_ACTION = "dns.zone.dnssec_ds_acknowledged"
+
+#: Written when the operator says DS records of an earlier signing are gone from
+#: the parent (#7605); it carries the records.
+DS_REMOVED_AUDIT_ACTION = "dns.zone.dnssec_ds_removed"
 
 WORKAROUND = (
     "Keep a single DNS server in the group (delete it or move the others to "
@@ -294,29 +298,67 @@ UNSIGN_ORDER = (
 UNSIGNED_DS_AUDIT_KEY = "dnssec_ds_records"
 
 
-async def unsigned_ds_records(db: AsyncSession, zone: DNSZone) -> list[str]:
-    """The DS set the zone had when it was last unsigned; empty while signed.
+def _ds_key(ds: str) -> tuple[str, str]:
+    """(key tag, algorithm) of a DS line, with or without ``<owner> IN DS``."""
+    words = ds.split()
+    upper = [w.upper() for w in words]
+    at = upper.index("DS") + 1 if "DS" in upper else 0
+    tag, algorithm = (words[at : at + 2] + ["", ""])[:2]
+    return tag, algorithm
 
-    Read from the newest audit row of an unsign that held a DS, so the person
-    can still find the record to remove at the registrar after the act (#7391).
-    An unsign with nothing to clear (sent twice, or signed again and unsigned
-    before the agent reported a DS) does not hide the earlier set.
+
+async def unsigned_ds_records(db: AsyncSession, zone: DNSZone) -> tuple[list[str], list[str]]:
+    """The DS records unsigns of this zone may have left at the parent.
+
+    Returns ``(records, earlier)``: every record once, newest unsign first, and
+    the ones among them that are not of the last unsign (#7605). All are read
+    from the zone's unsign audit rows, so the person can still find what to
+    remove at the registrar after the act (#7391). An unsign with nothing to
+    clear (sent twice, or signed again and unsigned before the agent reported a
+    DS) adds nothing. A record the operator said is gone
+    (:data:`DS_REMOVED_AUDIT_ACTION`) is left out unless a later unsign held it
+    again.
+
+    While the zone is signed, only records of a key that is not in use again,
+    and nothing until the server has reported the current DS set to compare
+    with.
     """
-    if zone.dnssec_enabled:
-        return []
-    old = await db.scalar(
-        select(AuditLog.old_value)
-        .where(
-            AuditLog.resource_type == "dns_zone",
-            AuditLog.resource_id == str(zone.id),
-            AuditLog.action.in_(("dnssec_unsign", "update")),
-            AuditLog.old_value.has_key(UNSIGNED_DS_AUDIT_KEY),
-            AuditLog.old_value[UNSIGNED_DS_AUDIT_KEY] != cast([], JSONB),
+    current = {_ds_key(str(d)) for d in zone.dnssec_ds_records or []}
+    if zone.dnssec_enabled and not current:
+        return [], []
+    rows = (
+        await db.execute(
+            select(AuditLog.action, AuditLog.old_value, AuditLog.new_value)
+            .where(
+                AuditLog.resource_type == "dns_zone",
+                AuditLog.resource_id == str(zone.id),
+                or_(
+                    AuditLog.action == DS_REMOVED_AUDIT_ACTION,
+                    and_(
+                        AuditLog.action.in_(("dnssec_unsign", "update")),
+                        AuditLog.old_value.has_key(UNSIGNED_DS_AUDIT_KEY),
+                        AuditLog.old_value[UNSIGNED_DS_AUDIT_KEY] != cast([], JSONB),
+                    ),
+                ),
+            )
+            .order_by(AuditLog.timestamp.desc())
         )
-        .order_by(AuditLog.timestamp.desc())
-        .limit(1)
-    )
-    return [str(d) for d in (old or {}).get(UNSIGNED_DS_AUDIT_KEY) or []]
+    ).all()
+    gone: set[str] = set()
+    last: set[str] | None = None
+    records: list[str] = []
+    for row in rows:
+        if row.action == DS_REMOVED_AUDIT_ACTION:
+            gone |= {str(d) for d in (row.new_value or {}).get("ds_records") or []}
+            continue
+        held = [str(d) for d in (row.old_value or {}).get(UNSIGNED_DS_AUDIT_KEY) or []]
+        if last is None:
+            last = set(held)
+        records += [d for d in held if d not in gone and d not in records]
+    if zone.dnssec_enabled:
+        records = [d for d in records if _ds_key(d) not in current]
+        return records, records
+    return records, [d for d in records if d not in (last or set())]
 
 
 def add_server_refusal_message(group_name: str, signed: int) -> str:

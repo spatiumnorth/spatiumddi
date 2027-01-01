@@ -56,6 +56,7 @@ vi.mock("@/hooks/useFeatureModules", async () => {
 });
 
 const { ZoneModal } = await import("./DNSPage");
+const { dnsApi } = await import("@/lib/api");
 
 const ZONE = {
   id: "zone-1",
@@ -147,6 +148,45 @@ describe("Unsign on the DNSSEC card (#7391)", () => {
     await screen.findByText(DS);
     expect(document.body.textContent).toMatch(
       /DS records the zone had when it was unsigned/,
+    );
+  });
+
+  it("names an earlier signing's record, and lets it be said gone (#7605)", async () => {
+    const older = "2002 13 2 " + "cd".repeat(32);
+    const removed = vi
+      .spyOn(dnsApi, "ackZoneDnssecDsRemoved")
+      .mockResolvedValue(INFO);
+    open({
+      ...INFO,
+      dnssec_enabled: false,
+      dnssec_ds_records: [],
+      unsigned_ds_records: [DS, older],
+      earlier_ds_records: [older],
+    });
+
+    await screen.findByText(DS);
+    expect(screen.getAllByText("from an earlier signing")).toHaveLength(1);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "All of these are gone from the parent",
+      }),
+    );
+    await waitFor(() =>
+      expect(removed).toHaveBeenCalledWith("grp-1", "zone-1", [DS, older]),
+    );
+  });
+
+  it("keeps an unused key's record on the signed zone (#7605)", async () => {
+    const older = "2002 13 2 " + "cd".repeat(32);
+    open({
+      ...INFO,
+      unsigned_ds_records: [older],
+      earlier_ds_records: [older],
+    });
+
+    await screen.findByText(older);
+    expect(document.body.textContent).toMatch(
+      /DS records of an earlier signing, of keys the zone no longer uses/,
     );
   });
 });

@@ -478,6 +478,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/unsign": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/rollover": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/ack-ds-change": _Z,
+    "POST /groups/{group_id}/zones/{zone_id}/dnssec/ds-removed": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/preview": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/commit": _Z,
     "GET /zone-templates": _Z,
@@ -9718,9 +9719,12 @@ class ZoneDNSSECInfo(BaseModel):
     # regenerated or rolled its keys), so it has to be published at the
     # parent again. None for the first DS after signing.
     dnssec_ds_changed_at: datetime | None = None
-    # #7391 — for an unsigned zone, the DS set it had when last unsigned: what
-    # to look for, and remove, at the parent.
+    # #7391 — the DS records unsigns of the zone cleared: what to look for, and
+    # remove, at the parent. While the zone is signed, only those of a key
+    # that is not in use again (#7605).
     unsigned_ds_records: list[str] = []
+    # #7605 — the ones among them that are not of the last unsign.
+    earlier_ds_records: list[str] = []
     keys: list[DNSSECKeyState] = []
     # #1762 — the zone is signed and its group has more than one DNS server,
     # each signing with its own keys; ``signing_servers`` is that count.
@@ -9830,10 +9834,12 @@ async def get_zone_dnssec_info(
     )
     signers = await dnssec_signers.signing_server_count(db, zone.group_id)
     unmanaged = bool(await dnssec_signers.unmanaged_signing_group_ids(db, {zone.group_id}))
+    left_ds, earlier_ds = await dnssec_signers.unsigned_ds_records(db, zone)
     return ZoneDNSSECInfo.model_validate(
         {
             "dnssec_ds_changed_at": await dnssec_signers.ds_changed_at(db, zone),
-            "unsigned_ds_records": await dnssec_signers.unsigned_ds_records(db, zone),
+            "unsigned_ds_records": left_ds,
+            "earlier_ds_records": earlier_ds,
             "dnssec_multi_signer": bool(zone.dnssec_enabled) and signers > 1,
             "signing_servers": signers,
             "signing_unmanaged": unmanaged,
@@ -9896,6 +9902,51 @@ async def acknowledge_zone_dnssec_ds_change(
         )
     )
     await db.commit()
+    return await get_zone_dnssec_info(group_id, zone_id, db, current_user)
+
+
+class DNSSECRemovedDSRequest(BaseModel):
+    #: The records the operator was shown, so one that an unsign adds
+    #: meanwhile is not dropped with them.
+    ds_records: list[str]
+
+
+@router.post(
+    "/groups/{group_id}/zones/{zone_id}/dnssec/ds-removed",
+    response_model=ZoneDNSSECInfo,
+)
+@token_write("Records the operator's DS-removed-at-parent statement as an audit row")
+async def acknowledge_zone_dnssec_ds_removed(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    body: DNSSECRemovedDSRequest,
+    db: DB,
+    current_user: SuperAdmin,
+) -> ZoneDNSSECInfo:
+    """The operator removed these DS records of an unsign at the parent (#7605).
+
+    They leave the DNSSEC card. SpatiumDDI cannot see the parent zone, so this
+    is the operator's word, recorded in the audit log; a later unsign that
+    clears one of them names it again.
+    """
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    left, _ = await dnssec_signers.unsigned_ds_records(db, zone)
+    removed = [d for d in left if d in set(body.ds_records)]
+    if removed:
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                action=dnssec_signers.DS_REMOVED_AUDIT_ACTION,
+                resource_type="dns_zone",
+                resource_id=str(zone.id),
+                resource_display=zone.name,
+                new_value={"ds_records": removed},
+                result="success",
+            )
+        )
+        await db.commit()
     return await get_zone_dnssec_info(group_id, zone_id, db, current_user)
 
 

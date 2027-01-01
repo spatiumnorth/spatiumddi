@@ -7431,6 +7431,7 @@ export interface ZoneDnssecInfo {
   dnssec_synced_at: string | null;
   /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
   unsigned_ds_records?: string[];
+  earlier_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;
@@ -7893,6 +7894,17 @@ export const dnsApi = {
     api
       .post<ZoneDnssecInfo>(
         `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ack-ds-change`,
+      )
+      .then((r) => r.data),
+  ackZoneDnssecDsRemoved: (
+    groupId: string,
+    zoneId: string,
+    dsRecords: string[],
+  ) =>
+    api
+      .post<ZoneDnssecInfo>(
+        `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ds-removed`,
+        { ds_records: dsRecords },
       )
       .then((r) => r.data),
   rolloverZoneDnssecKey: (groupId: string, zoneId: string, keyTag: number) =>
