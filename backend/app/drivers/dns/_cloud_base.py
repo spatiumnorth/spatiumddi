@@ -70,6 +70,18 @@ class CloudDNSError(Exception):
     """
 
 
+#: How ``last_error`` begins when a provider took the records and refused only
+#: their TTL (#7300): the values are served, so nothing reads as unpublished.
+TTL_NOT_SET = "The records were written, but not their TTL: "
+
+
+class CloudDNSTTLNotSetError(CloudDNSError):
+    """Raised by a driver whose TTL is a call of its own, after the write."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(f"{TTL_NOT_SET}{str(cause) or cause.__class__.__name__}")
+
+
 class CloudDNSConflictError(CloudDNSError):
     """The provider already holds a resource SpatiumDDI must not take over.
 

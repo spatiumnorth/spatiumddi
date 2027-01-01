@@ -846,22 +846,10 @@ Every UI action is a REST call, so anything you do in the UI you can do via `cur
 ### Reset the admin password
 
 ```bash
-docker compose exec api python - <<'EOF'
-import asyncio
-from sqlalchemy import update
-from app.core.security import hash_password
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
-        await db.commit()
-
-asyncio.run(reset())
-EOF
+docker compose exec api python -m app.core.recover_admin --username admin
 ```
+
+It asks for a new password. Without a terminal, on Kubernetes or on the appliance, see [Resetting the admin password](docs/TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ### Requirements
 

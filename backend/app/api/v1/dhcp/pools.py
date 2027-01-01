@@ -511,6 +511,7 @@ async def update_pool(
     # exclusion from Windows if it shifted.
     prev_start = str(pool.start_ip)
     prev_end = str(pool.end_ip)
+    prev_type = pool.pool_type
     new_start = body.start_ip or prev_start
     new_end = body.end_ip or prev_end
     effective_type = body.pool_type if body.pool_type is not None else pool.pool_type
@@ -573,7 +574,9 @@ async def update_pool(
     for k, v in changes.items():
         setattr(pool, k, v)
     await db.flush()
-    await push_pool_change(db, pool, action="update", prev_start=prev_start, prev_end=prev_end)
+    await push_pool_change(
+        db, pool, action="update", prev_start=prev_start, prev_end=prev_end, prev_type=prev_type
+    )
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
     write_audit(

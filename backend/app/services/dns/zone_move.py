@@ -75,6 +75,7 @@ from app.services.dns.record_ops import (
 from app.services.dns.reverse_zone import compute_reverse_zone_names
 from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.server_move import (
+    bind_names_refusal,
     classless_zone_refusal,
     powerdns_zone_type_refusal,
     record_type_refusal,
@@ -1021,6 +1022,12 @@ async def assemble_move_plan(
     msg = record_type_refusal(plan.target_drivers, await zone_record_types(db, zone.id))
     if msg:
         plan.record_type_refusal = f"Group {target_group.name!r}: {msg}"
+
+    # ── Names a BIND9 target would refuse the whole zone over (#7387) ──
+    msg = await bind_names_refusal(db, plan.target_drivers, DNSZone.id == zone.id)
+    if msg:
+        msg = f"Group {target_group.name!r}: {msg}"
+        plan.record_type_refusal = " ".join(p for p in (plan.record_type_refusal, msg) if p)
 
     # ── Subnets bound to the zone (#5427, a refusal) ──
     bound = await _bound_subnets(db, zone)

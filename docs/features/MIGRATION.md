@@ -587,9 +587,17 @@ servers. A scope that is disabled on Windows stays disabled either way. A Kea
 or ISC file import keeps each new scope's state from the file, as before;
 unticking the box (`enable_scopes: false`) imports them disabled.
 
-**Overwrite** keeps the scope's enabled or disabled state. The one exception
-is a Windows import with enabling asked for, where the scope takes the state
-it has on Windows: a `dhcpd.conf` or Kea file has no such state.
+**Into the group the Windows server is in**, each scope keeps the state it has on
+Windows and the box is not offered: a scope stored as disabled there would be
+switched off on Windows by its next save. `enable_scopes: false` is not used
+there, and the result says why. Into the group of another Windows server, the
+scopes arrive disabled as described above, since the next save of a scope
+creates it on that server too.
+
+**Overwrite** keeps the scope's enabled or disabled state. The exceptions are a
+Windows import with enabling asked for, or one into the Windows server's own
+group, where the scope takes the state it has on Windows: a `dhcpd.conf` or Kea
+file has no such state.
 
 ### Not imported
 

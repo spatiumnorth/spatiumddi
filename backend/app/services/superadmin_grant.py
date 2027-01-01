@@ -254,8 +254,8 @@ async def leaves_no_active_superadmin(
     """Whether ``change`` would take the install from at least one active,
     durable superadmin (the flag, or a ``*`` / ``*`` role) to none.
 
-    With none left, only the CLI password-reset recipe can administer the
-    install again. Like :func:`newly_superadmin`, ``change`` mutates an
+    With none left, only the host command ``app.core.recover_admin`` can bring
+    the install back under administration. Like :func:`newly_superadmin`, ``change`` mutates an
     in-memory copy, so call this before writing anything. An install that
     already has none is not made worse by the change, so it is not refused
     here.

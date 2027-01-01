@@ -34,6 +34,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import get_driver
 from app.drivers.dns.base import RecordData
+from app.drivers.dns.windows import ZoneLeft
+from app.models.audit import AuditLog
 from app.models.dns import DNSRecordOp, DNSServer, DNSZone
 from app.services.dns import record_ops
 
@@ -440,6 +442,7 @@ async def queue_zone_delete(
                 zone_id=None,
                 group_id=str(group_id),
                 destination=_destination(server),
+                zone_type=zone.zone_type,
                 managed=[{f: getattr(r, f) for f in _RECORD_FIELDS} for r in managed_records],
             )
         )
@@ -597,7 +600,14 @@ async def send_zone_delete(
             if z.deleted_at is not None and z.agentless_create_due_at is not None
         ]
         others_here = [z for z in same_name if z not in trashed]
-        probe = DNSZone(id=replaced_by or uuid.uuid4(), group_id=group_id, name=row.zone_name)
+        # #7388 — the row is gone by now, so its kind travels on the op: a
+        # Windows server keeps a primary zone with records for any other kind.
+        probe = DNSZone(
+            id=replaced_by or uuid.uuid4(),
+            group_id=group_id,
+            name=row.zone_name,
+            zone_type=record.get("zone_type") or "primary",
+        )
         if server is None or server.group_id != group_id:
             skip = "the server left the zone's group"
         elif record.get("destination") and _destination(server) not in (
@@ -623,6 +633,7 @@ async def send_zone_delete(
                 in_trash = [(z, *await _copies_near(s, z, server)) for z in trashed]
 
     error: str | None = None
+    left: str | None = None
     if skip is None and not wait and server is not None:
         try:
             for zone, others, remembered, here in in_trash:
@@ -637,7 +648,9 @@ async def send_zone_delete(
             kwargs: dict[str, Any] = {}
             if _takes_managed_records(driver):
                 kwargs["managed_records"] = [RecordData(**m) for m in record.get("managed") or []]
-            await driver.apply_zone_change(server, probe, "delete", **kwargs)
+            result = await driver.apply_zone_change(server, probe, "delete", **kwargs)
+            if isinstance(result, ZoneLeft):
+                left = f"{server.name}: {result}"
         except Exception as exc:  # noqa: BLE001 — recorded on the op, retried
             error = ps_error_text(str(exc), 500) or exc.__class__.__name__
             logger.warning(
@@ -670,6 +683,21 @@ async def send_zone_delete(
             await record_ops.fail_attempts(s, [(row, error)], now=now)
         else:
             await record_ops.mark_ops_applied(s, [row.id], now)
+            if left is not None:
+                # #7388 — nobody is waiting for an answer: the audit log says
+                # what was left, and where.
+                s.add(
+                    AuditLog(
+                        user_display_name="system",
+                        auth_source="system",
+                        action="permanent_delete",
+                        resource_type="dns_zone",
+                        resource_id=str(row.id),
+                        resource_display=row.zone_name,
+                        new_value={"provider_copies_kept": [left]},
+                        result="success",
+                    )
+                )
         await s.commit()
     return error
 

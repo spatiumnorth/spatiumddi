@@ -145,6 +145,21 @@ describe("Edit role", () => {
     return { dialog, update };
   }
 
+  it("fades a built-in role's rows once, by the list around them (#7299)", async () => {
+    answers.rolesApi = {
+      list: async () => [{ ...ROLE, is_builtin: true }],
+    };
+    show(<RolesPage />);
+    await screen.findByRole("cell", { name: ROLE.name });
+    fireEvent.click(screen.getByTitle("View", { exact: true }));
+    const dialog = await screen.findByRole("dialog");
+    for (const button of [
+      within(dialog).getByRole("button", { name: /Add row/ }),
+      ...within(dialog).getAllByTitle("Remove row"),
+    ])
+      expect(button.classList.contains("disabled:opacity-100")).toBe(true);
+  });
+
   it("a description Save does not send the permissions back", async () => {
     const { dialog, update } = await open();
     fireEvent.change(within(dialog).getByDisplayValue("old"), {

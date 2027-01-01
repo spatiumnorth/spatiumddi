@@ -72,6 +72,27 @@ describe("DHCP import, enabling scopes (#6197)", () => {
     expect(setEnableScopes).toHaveBeenCalledWith(true);
   });
 
+  it("offers no choice when the target group holds the Windows server", () => {
+    render(
+      <PreviewPanel
+        preview={{ ...preview, keeps_source_state: true }}
+        decisions={{}}
+        setDecisions={vi.fn()}
+        conflictByCidr={new Map()}
+        canCreateSubnets
+        onCommit={vi.fn()}
+        committing={false}
+        onReset={vi.fn()}
+        enableScopes={false}
+        setEnableScopes={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(
+      screen.getByText(/enabled or disabled as Windows has it/),
+    ).toBeTruthy();
+  });
+
   it("marks a scope that was left disabled", () => {
     const result: DHCPImportCommitResult = {
       target_group_id: "g1",

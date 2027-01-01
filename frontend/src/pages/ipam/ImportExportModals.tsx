@@ -18,6 +18,7 @@ import {
   type Subnet,
   formatApiError,
 } from "@/lib/api";
+import { NameWarningList } from "@/components/NameWarningList";
 import { WarningNotes } from "@/components/ui/warning-notes";
 import { cn } from "@/lib/utils";
 import { usePreviewResult } from "@/lib/previewResult";
@@ -605,6 +606,11 @@ export function AddressImportModal({
                   </li>
                 ))}
               </ul>
+              {!!committed.name_warnings?.length && (
+                <div className="mt-2">
+                  <NameWarningList lines={committed.name_warnings} />
+                </div>
+              )}
             </div>
           ) : (
             <fieldset disabled={committing} className="min-w-0 space-y-4">
@@ -670,6 +676,9 @@ export function AddressImportModal({
                 </FormError>
               )}
 
+              {!!preview?.value.name_warnings?.length && (
+                <NameWarningList lines={preview.value.name_warnings} />
+              )}
               {preview && <PreviewTable preview={preview.value} />}
             </fieldset>
           )}

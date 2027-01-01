@@ -574,7 +574,7 @@ Activated when `DNSServer.credentials_encrypted` is set. Record writes then go o
 |---|---|---|
 | List zones | `Get-DnsServerZone \| Where { -not $_.IsAutoCreated }` | Feeds the group-level "Sync with Servers" step 1. |
 | Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure`; `-ZoneFile` when that reports 9901 (not a domain controller). Primary only: other types are refused (#6170). | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
-| Delete zone | `Remove-DnsServerZone -Name <n> -Force`, only if the server holds it as Primary (#6164) | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
+| Delete zone | `Remove-DnsServerZone -Name <n> -Force`, only if the server holds it as Primary (#6164). For a forward, stub or secondary zone in SpatiumDDI, also only if that primary zone holds nothing but its apex SOA and NS (#7388); what is left is named in the delete's answer and audit row | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
 | Pull records | `Get-DnsServerResourceRecord -ZoneName <n>` | Sidesteps AXFR ACLs on AD-integrated zones. Returns JSON that the driver normalises into `RecordData`. |
 | Test connection | `(Get-DnsServerSetting -All).BuildNumber` | Cheap probe used by the `POST /dns/test-windows-credentials` endpoint and the UI's Test button. |
 | Record writes | `Add-` / `Remove-DnsServerResourceRecord`, batched per zone | See below for TXT, NAPTR, CAA, SSHFP, TLSA and the apex NS. |
@@ -1548,9 +1548,19 @@ maps the ACL coarsely (`windows_dynamic_update_mode`):
 
 | ACL state | Windows enum |
 |---|---|
-| disabled | `None` |
+| switched off (`windows_updates: "refuse_all"`) | `None` |
+| `dynamic_update_enabled` false, nothing else said | left as the server has it |
 | enabled, TSIG-only | `Secure` (AD GSS-TSIG) |
 | enabled, any IP entry | `NonsecureAndSecure` **+ loud warning** |
+
+A Windows zone has a setting of its own, `Secure` on a domain, which the
+domain's computers and controllers register through. So it is written only when
+a save changes what SpatiumDDI asks of it, and `None` only for
+`windows_updates: "refuse_all"` (#7389). The one exception to "left as it is":
+switching updates off after an IP entry had opened the zone to
+`NonsecureAndSecure` sets it back to `Secure`. A `NonsecureAndSecure` that
+SpatiumDDI did not set is never narrowed to `Secure`. `GET .../update-acl` reads each
+server's setting (`windows_servers`).
 
 `NonsecureAndSecure` accepts **any** nonsecure client, not just the
 operator's CIDR — Windows can't restrict by source, so the API returns a
