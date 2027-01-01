@@ -6724,66 +6724,53 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
         )
     ).scalar_one()
     warn = f" Note: {active} active lease(s) currently held by this MAC." if active else ""
+    from app.services.dhcp.mac_blocks import block_in_force, blocks_by_group  # noqa: PLC0415
+
+    rows = await blocks_by_group(db, args.mac_address, groups)
+    in_force = sum(1 for row in rows.values() if block_in_force(row))
+    notes = ""
+    if len(rows) > in_force:
+        notes += (
+            f" {len(rows) - in_force} group(s) hold a block that is switched off or has "
+            "ended; it is switched on again, with no end."
+        )
+    if in_force:
+        notes += f" {in_force} group(s) block it already."
     return PreviewResult(
         ok=True,
         detail="ready",
-        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)." + warn,
+        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)."
+        + notes
+        + warn,
     )
 
 
 async def _apply_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -> dict[str, Any]:
-    from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
-    from app.core.agent_wake import collect_wake, dhcp_group_channel  # noqa: PLC0415
-    from app.models.dhcp import DHCPMACBlock  # noqa: PLC0415
+    from app.api.v1.dhcp.mac_blocks import _kick_windows_sync  # noqa: PLC0415
+    from app.services.dhcp.mac_blocks import put_blocks_in_force  # noqa: PLC0415
 
     enforce_operation_permission(user, _OPERATIONS["block_mac"])
     groups = await _block_target_groups(db, args)
     if not groups:
         raise ValueError("No DHCP server groups to block in")
-    already = {
-        r[0]
-        for r in (
-            await db.execute(
-                select(DHCPMACBlock.group_id).where(
-                    DHCPMACBlock.mac_address == args.mac_address,
-                    DHCPMACBlock.group_id.in_(groups),
-                )
-            )
-        ).all()
-    }
-    blocked: list[str] = []
-    for gid in groups:
-        if gid in already:
-            continue
-        db.add(
-            DHCPMACBlock(
-                group_id=gid,
-                mac_address=args.mac_address,
-                reason=args.reason,
-                description=args.description or "Blocked from new-device review (#459)",
-                enabled=True,
-                created_by_user_id=user.id,
-                updated_by_user_id=user.id,
-            )
-        )
-        collect_wake(dhcp_group_channel(gid))
-        blocked.append(str(gid))
-    if blocked:
-        write_audit(
-            db,
-            user=user,
-            action="create",
-            resource_type="dhcp_mac_block",
-            resource_id=args.mac_address,
-            resource_display=args.mac_address,
-            new_value={
-                "mac_address": args.mac_address,
-                "blocked_groups": len(blocked),
-                "via": "ai_proposal",
-            },
-        )
+    outcome = await put_blocks_in_force(
+        db,
+        user,
+        mac_address=args.mac_address,
+        group_ids=groups,
+        reason=args.reason,
+        description=args.description,
+        via="ai_proposal",
+    )
     await db.commit()
-    return {"mac_address": args.mac_address, "blocked_group_ids": blocked}
+    if outcome.changed:
+        _kick_windows_sync()
+    return {
+        "mac_address": args.mac_address,
+        "blocked_group_ids": [str(g) for g in outcome.changed],
+        "reactivated_group_ids": [str(g) for g in outcome.reactivated],
+        "already_blocked_group_ids": [str(g) for g in outcome.already],
+    }
 
 
 register(
@@ -6791,8 +6778,8 @@ register(
         name="block_mac",
         description=(
             "Block a MAC from getting a DHCP lease (creates a dhcp_mac_block in "
-            "one or every server group) — arpwatch with teeth. Always route via "
-            "propose_block_mac."
+            "one or every server group, or switches on again one that is off or "
+            "has ended) — arpwatch with teeth. Always route via propose_block_mac."
         ),
         args_model=BlockMacArgs,
         preview=_preview_block_mac,

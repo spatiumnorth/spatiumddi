@@ -53,7 +53,14 @@ from app.api.pagination import (
     paginate,
 )
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
-from app.api.v1._common import WinRMSettings, verify_tls_from_blob, winrm_settings_from_blob
+from app.api.v1._common import (
+    WinRMSettings,
+    readable_credentials,
+    stored_credentials_or_422,
+    unreadable_credentials,
+    verify_tls_from_blob,
+    winrm_settings_from_blob,
+)
 from app.config import settings
 from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
@@ -64,7 +71,7 @@ from app.core.agent_wake import (
 )
 from app.core.celery_dispatch import dispatch
 from app.core.content_disposition import content_disposition
-from app.core.crypto import decrypt_dict, encrypt_dict, encrypt_str
+from app.core.crypto import encrypt_dict, encrypt_str
 from app.core.dns_names import (
     admin_email_error,
     bind_check_names_error,
@@ -3682,11 +3689,10 @@ async def update_server(
             patch = body.windows_credentials.model_dump(exclude_none=True)
             if not patch:
                 pass  # empty WindowsCredentialsInput — no-op
-            elif server.credentials_encrypted:
+            elif (existing := readable_credentials(server.credentials_encrypted)) is not None:
                 # Merge: a key the request does not carry keeps its stored
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
-                existing = decrypt_dict(server.credentials_encrypted)
                 require_secret_for_weaker_tls(
                     existing,
                     patch,
@@ -3700,7 +3706,11 @@ async def update_server(
                 changes["windows_credentials_updated"] = sorted(patch.keys())
                 winrm_diff = winrm_settings_diff(before_creds, existing)
             else:
+                # Nothing stored, or nothing that can be read (#7296): what
+                # was typed is the whole set.
                 if not patch.get("username") or not patch.get("password"):
+                    if server.credentials_encrypted:
+                        raise unreadable_credentials("both the user name and the password")
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -3747,15 +3757,12 @@ async def update_server(
             # never returned — so a full replace meant "change the API URL"
             # silently wiped the token. Same decrypt-merge-reencrypt contract
             # the windows_credentials block above already honours.
-            merged: dict[str, Any] = {}
-            if server.credentials_encrypted:
-                try:
-                    merged = decrypt_dict(server.credentials_encrypted)
-                except ValueError:
-                    # Unreadable stored blob (key rotation, restore without
-                    # rewrap): treat the submitted set as the whole truth
-                    # rather than refusing the edit that would fix it.
-                    merged = {}
+            # Unreadable stored blob (key rotation, restore without rewrap):
+            # treat the submitted set as the whole truth rather than refusing
+            # the edit that would fix it.
+            stored = readable_credentials(server.credentials_encrypted)
+            readable = stored is not None
+            merged: dict[str, Any] = stored or {}
             # The stored API token goes with the API URL it was entered for: a
             # new URL needs the token sent again in the same request.
             if "api_url" in body.cloud_credentials:
@@ -3781,6 +3788,12 @@ async def update_server(
                 defaults=VERIFY_TLS_DEFAULTS,
             )
             merged.update(patch)
+            if server.credentials_encrypted and not readable:
+                missing = [
+                    f for f in get_driver(server.driver).credential_fields if not merged.get(f)
+                ]
+                if missing:
+                    raise unreadable_credentials(", ".join(missing))
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
             changes["cloud_credentials_set"] = True
@@ -4125,7 +4138,9 @@ async def test_windows_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(srv.credentials_encrypted)
+            existing = stored_credentials_or_422(
+                srv.credentials_encrypted, "the user name and the password"
+            )
             require_secret_for_changed_connection(
                 SimpleNamespace(
                     **{
@@ -4156,7 +4171,9 @@ async def test_windows_credentials_endpoint(
             raise HTTPException(status_code=404, detail="Server not found")
         if not srv.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(srv.credentials_encrypted)
+        creds = stored_credentials_or_422(
+            srv.credentials_encrypted, "the user name and the password"
+        )
         require_secret_for_changed_connection(
             srv,
             {"host": body.host},
