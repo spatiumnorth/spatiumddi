@@ -576,7 +576,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={fgToken}
                   onChange={(e) => setFgToken(e.target.value)}
-                  required={mustEnterFgToken}
+                  required={!editing || mustEnterFgToken}
                   placeholder={
                     mustEnterFgToken
                       ? reask.placeholder
@@ -872,7 +872,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  required={mustEnterWinUsername}
+                  required={!editing || mustEnterWinUsername}
                   placeholder={
                     mustEnterWinUsername
                       ? reask.placeholder
@@ -890,7 +890,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={winPassword}
                   onChange={(e) => setWinPassword(e.target.value)}
-                  required={mustEnterWinPassword}
+                  required={!editing || mustEnterWinPassword}
                   placeholder={
                     mustEnterWinPassword
                       ? reask.placeholder

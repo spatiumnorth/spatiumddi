@@ -1105,7 +1105,7 @@ class ChatOrchestrator:
                     yield StreamEvent(
                         "tool_result",
                         {
-                            "id": tc.id,
+                            "tool_call_id": tc.id,
                             "name": tc.name,
                             "preview": result_text[:200],
                             "is_error": False,

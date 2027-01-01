@@ -4719,15 +4719,23 @@ function CompliancePanel({
 
   // Open + recently-resolved compliance-change events. ``subject_type``
   // for these is ``audit:<resource_type>`` (see services/alerts.py).
+  // Asked for by rule: the newest alerts of every kind would leave these out
+  // once enough newer ones exist (#6811).
+  const ruleIds = complianceRules.map((r) => r.id);
   const { data: events = [], error: eventsFailure } = useQuery<AlertEvent[]>({
-    queryKey: ["alert-events", { compliance: true }],
-    queryFn: () => alertsApi.listEvents({ limit: 200 }),
+    queryKey: ["alert-events", { compliance: ruleIds }],
+    queryFn: async () =>
+      (
+        await Promise.all(
+          ruleIds.map((id) => alertsApi.listEvents({ rule_id: id, limit: 20 })),
+        )
+      ).flat(),
     refetchInterval: pollUnlessRefused(30_000),
-    enabled: gate.may,
+    enabled: gate.may && ruleIds.length > 0,
   });
-  const eventsError = eventsFailure ?? gate.error;
-  const complianceEvents = events
-    .filter((e) => e.subject_type.startsWith("audit:"))
+  const eventsError = eventsFailure ?? rulesError;
+  const complianceEvents = [...events]
+    .sort((a, b) => Date.parse(b.fired_at) - Date.parse(a.fired_at))
     .slice(0, 20);
 
   return (

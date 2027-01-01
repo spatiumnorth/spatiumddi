@@ -169,3 +169,12 @@ export function compareNetwork(a: string, b: string): number {
   if (na > nb) return 1;
   return Number(prefixA) - Number(prefixB);
 }
+
+/**
+ * A string that orders bare addresses numerically under a plain string
+ * compare, IPv4 before IPv6, for table sort getters (#6842).
+ */
+export function addressSortKey(addr: string): string {
+  const family = addr.includes(":") ? "6" : "4";
+  return `${family}:${addressToBigInt(addr).toString(16).padStart(32, "0")}`;
+}

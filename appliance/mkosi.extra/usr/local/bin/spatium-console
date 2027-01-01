@@ -1484,7 +1484,8 @@ def _rst_verdict(recent_restarts: int, k8s_state: str = "") -> str:
 # instead of a bare alarming count. We abbreviate the long k8s phase
 # ("CrashLoopBackOff" → "CrashLoop") to make room and trim the reason to
 # fit. "Completed" / exit-0 reasons are noise on a quiet pod, so we only
-# surface the reason when the pod actually restarted.
+# surface the reason when the pod actually restarted, and drop it once the
+# pod has settled again (#6853).
 _STATE_ABBREV = {
     "CrashLoopBackOff": "CrashLoop",
     "ImagePullBackOff": "ImgPull",
@@ -1497,9 +1498,10 @@ _STATE_ABBREV = {
 
 def _compose_state_cell(k8s_state: str, restarts: int,
                         last_exit_reason: str, last_exit_code: int | None,
-                        width: int = 16) -> str:
+                        width: int = 16, settled: bool = False) -> str:
     """Build the STATE cell text, folding the last-exit reason in for a
-    restarted pod and clamping to ``width`` so the column never reflows."""
+    restarted pod and clamping to ``width`` so the column never reflows.
+    ``settled`` (see ``_pod_settled``) leaves the reason out."""
     base = _STATE_ABBREV.get(k8s_state, k8s_state)
     # Only fold a NAMED, actionable reason (OOMKilled / Error /
     # ContainerCannotRun / …). ``Completed`` / exit-0 is the normal
@@ -1511,7 +1513,7 @@ def _compose_state_cell(k8s_state: str, restarts: int,
     reason = last_exit_reason
     if reason in ("", "Completed", "Unknown") or last_exit_code == 0:
         reason = ""
-    if restarts <= 0 or not reason:
+    if restarts <= 0 or not reason or settled:
         return base[:width]
     sep = " · "
     room = width - len(base) - len(sep)
@@ -1520,6 +1522,16 @@ def _compose_state_cell(k8s_state: str, restarts: int,
         # phase once we know it restarted, so lead with the reason.
         return reason[:width]
     return (base + sep + reason)[:width]
+
+
+def _pod_settled(k8s_state: str, ready: int, total: int,
+                 restarted_at: str) -> bool:
+    """A pod that is running, all ready, and whose last restart is older
+    than the restart window: why it once restarted is history, and
+    "Running · Error" reads as a fault (#6853)."""
+    if k8s_state != "Running" or ready < total or not restarted_at:
+        return False
+    return not _restarted_within_window(restarted_at)
 
 
 def health_from_status(status: str) -> str:
@@ -3451,6 +3463,7 @@ def render_services(
         state_cell = _compose_state_cell(
             k8s_state, restarts,
             row.get("LastExitReason") or "", row.get("LastExitCode"),
+            settled=_pod_settled(k8s_state, rn, rm, restarted_at),
         )
 
         cells = [
