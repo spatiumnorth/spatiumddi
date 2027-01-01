@@ -966,6 +966,7 @@ Same code path is hit whether the archive comes from an upload or a destination 
    The two guards work differently because the two conventions do. `tests/test_rewrap_coverage.py` diffs `ENCRYPTED_COLUMNS` against the mapped metadata, which finds every `LargeBinary` column. That is structurally blind to the second convention — Fernet ciphertext stored as a *string* inside JSONB, which is neither `LargeBinary` nor named `*_encrypted` — so `tests/test_rewrap_jsonb.py` diffs `JSONB_ENCRYPTED_FIELDS` against the source instead: every `encrypt_str(...).decode(...)` call site in the app must be registered, that idiom being exactly the act of embedding ciphertext in a JSON-friendly field.
    A rewrap that dies part-way through is reported as such. Each column commits on its own, so an abort leaves the credential store genuinely half-migrated — some columns under the destination key, the rest under the source key. The walk absorbs its own failure and returns the accumulated counters with `aborted=true` plus how far it got, and raises an operator-facing warning. Previously the caller discarded those counters and substituted an empty result, so the audit row claimed `rewrapped_rows=0` on a half-migrated database — the one reading that makes an operator conclude nothing happened (#781).
 7. **Audit row.** Inserts a `backup_restored` row into the `audit_log` table on a fresh session — this row sits in the *restored* database (the trail of evidence survives the wipe), and carries the manifest, pre-restore safety path, migration counters, rewrap counters (including `aborted`), the selected sections, `cascade_widened_tables`, and whether `allow_newer_schema` was used.
+8. **The DNS servers write their zones** (#7319). The data replay has settled what that needs, in the same transaction. Each agent does it when it next asks for its configuration: see [DNS servers after a restore](#dns-servers-after-a-restore).
 
 The restore endpoint is superadmin-only. Operators must type the literal phrase `RESTORE-FROM-BACKUP` server-side to confirm, so accidental drag-and-drops don't nuke the install. Selective restore is opt-in via the section checklist on the restore modal.
 
@@ -981,6 +982,27 @@ A plain-format dump is replayed in `psql`'s restricted mode, so a backslash comm
 A restore that fails or is refused after the archive was uploaded or fetched is recorded in the audit log as `backup_restore_failed`, with who asked, the destination, the archive's name, size and SHA-256, and the reason.
 
 A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+
+#### DNS servers after a restore
+
+The DNS servers go back to the restored records by themselves (#7319, `services/backup/dns_servers.py`). A record that was added, changed or deleted in SpatiumDDI since the backup is served again as it was when the backup was made. A selective restore does the same when it reloads zones or records. What the clients of a zone wrote there themselves since the backup is not taken back (see below).
+
+**A server with an agent** (BIND9, PowerDNS, Technitium) writes all its zones once from the restored database, when its agent next asks for its configuration. A server that was turned off or out of reach does so when it is back.
+
+- **Serials.** Each zone gets a later serial than the last one it was served at, so a secondary follows it. SpatiumDDI cannot know that serial for a zone that was deleted since the backup, for a zone that clients update themselves, and after a restore on another install. There it goes 100,000 further.
+- **Sync state.** A server counts as *not reported* until it says that it serves the restored zone, and the zone does not read as synced before that. Until then **Sync with server** refuses the zone, because it would copy the records from before the restore back into SpatiumDDI.
+- **Records that clients wrote themselves** (dynamic updates). What a client wrote since the backup stays: a name that it registered, or its new address. A name that a client took away since the backup stays away too, if one of the servers that had reported the zone when the backup was made has reported it since. Only a change to such a record that somebody made in SpatiumDDI is undone: an edit, another name, or a move to the trash. A record that was deleted for good there stays deleted until its client registers it again.
+- **A name that a client took away can be back.** SpatiumDDI only knows that a client did it while the same server goes on reporting the same zone. If the servers were replaced since the backup, if the zone was deleted (and perhaps made again), or if a backup was restored here since (also this one), all names that clients had at the time of the backup are back, next to what they wrote since. Delete those that no client uses any more.
+- **Views that changed since the backup.** What a client wrote since stays in its view, if the restored zone is served there. If the restored zone is in one view at most, it is served there. A name that a client registered since in a view that the backup does not have is missing where the restored zone is in several others, until the client registers it again. A name that is new since views were removed is answered in every view.
+- **A new installation** gets the clients' records of the backup, also when an older backup was tried on it first.
+
+**A server without an agent** (a hosted provider, Windows DNS, a Technitium server used through its API) is sent nothing. A restore must not delete at a provider what nobody asked it to delete there. The answer of the restore names these servers. They go on serving the records from before it, so do this for each of their zones, in this order:
+
+1. Open the **Drift** tab of the zone. It compares the server with SpatiumDDI.
+2. Delete at the server what the zone should not have.
+3. Use **Data → Sync with server**, which adds what is missing there. A zone that was deleted at the server since the backup has to be made there again first.
+
+Sync with server only adds, on both sides. Used first, it brings what was added since the backup back into SpatiumDDI. The scheduled sync (**Settings → Zone ↔ Server Reconciliation**) does the same by itself. After a restore it waits one full interval; turn it off until you are done. A change that waited for such a server when the backup was made is not sent any more, unless it still waits at the time of the restore.
 
 #### Confirmation phrase + selective restore
 
