@@ -299,6 +299,8 @@ class SyncLoop:
     # Class default so a loop built without __init__ (tests) reads "not known".
     _live_etag: str | None = None
     _retire_held = False
+    # #7311 — see ``_bootstrap_apply``.
+    _cache_etag: str | None = None
     # #5025 — see ``_report_served_serials``.
     _draining = False
     _served_deferred_since: float | None = None
@@ -335,6 +337,14 @@ class SyncLoop:
         # on its etag while the last-known-good serves. See
         # ``_confirm_live_bundle``.
         self._live_etag: str | None = None
+        # #7311 — etag of the cached bundle the daemon was rendered from at
+        # startup, until the control plane says it is current or another one is
+        # rendered. The cache can be any age: an appliance engine switched back
+        # in Fleet (the other engine's agent acked the ops meanwhile, for the
+        # same server row), a rolled-back or restored state directory. A newer
+        # bundle's records then reach the daemon by no op, and in a group
+        # without views they move no structural etag, so it is rendered whole.
+        self._cache_etag: str | None = None
         # structural_etag of the bundle _apply_with_revert is applying, so a
         # failure is quarantined by structure (#2647).
         self._applying_structural: str | None = None
@@ -480,6 +490,7 @@ class SyncLoop:
             self._guarded_apply(bundle, etag)
             self._live_etag = etag
             self._current_structural_etag = self._applied_fingerprint(bundle)
+            self._cache_etag = etag or ""
             if not booting_from_previous:
                 # Zones refused or held back are reported, not reverted —
                 # see ``_report_partial_apply`` — and the bundle is still
@@ -1030,6 +1041,7 @@ class SyncLoop:
             return
         self._current_etag = prev_etag
         self._current_structural_etag = self._applied_fingerprint(prev_bundle)
+        self._cache_etag = prev_etag or ""
         self._arm_boot_report(prev_bundle)
         self.apply_status = ApplyStatus(
             status=STATUS_REVERTED,
@@ -1360,6 +1372,7 @@ class SyncLoop:
         if resp.status_code == 304:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
+                self._cache_etag = None  # #7311 — the cache is current
                 self._confirm_live_bundle()
             self._retry_released_zones()
             return
@@ -1467,7 +1480,17 @@ class SyncLoop:
         # Record CRUD bumps the full etag but not structural_etag, so the
         # daemon stays running and ops are applied incrementally below.
         new_structural = bundle.get("structural_etag")
-        if not head_only and new_structural != self._current_structural_etag:
+        # #7311 — a bundle that differs from the cache the daemon was started
+        # from is rendered whatever its structure says, until one render
+        # lands or the control plane confirms the cache, so a plain restart
+        # with nothing changed renders nothing twice. A quarantined structure
+        # keeps to its backoff.
+        if etag == self._cache_etag:
+            self._cache_etag = None
+        cache_stale = self._cache_etag is not None and not self._quarantine.blocks(
+            etag, new_structural
+        )
+        if not head_only and (new_structural != self._current_structural_etag or cache_stale):
             # #882 — a bundle that already failed is not retried on every
             # poll. Advancing ``_current_etag`` parks the long-poll on a 304
             # until either the operator saves something different or the
@@ -1496,6 +1519,7 @@ class SyncLoop:
                 self._return_unapplied_ops(bundle, "the structural apply failed")
                 return
             self._current_structural_etag = self._applied_fingerprint(bundle)
+            self._cache_etag = None
             log.info("structural_reload_applied", structural_etag=new_structural)
 
             # Post the serials we just rendered so the control plane can
