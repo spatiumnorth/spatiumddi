@@ -175,7 +175,11 @@ async def vouch_waiting_deletes(db: AsyncSession, before: Any, server: DNSServer
     This is the one moment both sets of credentials are at hand. A waiting zone
     delete follows them only where both reach the same copy of the zone (a
     replaced token of the same account). Every other one stays as it is, and
-    ``send_zone_delete`` does not send it."""
+    ``send_zone_delete`` does not send it.
+
+    Credentials that see several accounts can reach several zones of the name,
+    and the delete takes one of them. So one zone in common is not enough there:
+    the new ones have to see just the zones that the old ones saw."""
     old, new = _destination(before), _destination(server)
     if old is None or new is None or old == new or before.driver != server.driver:
         return
@@ -202,7 +206,11 @@ async def vouch_waiting_deletes(db: AsyncSession, before: Any, server: DNSServer
                 error=ps_error_text(str(exc), 500),
             )
             continue
-        if had and has and had & has:
+        if not had or not has:
+            continue
+        # Where an id names a zone; elsewhere the ids are marks of one zone.
+        zone_ids = getattr(driver, "zone_id_is_opaque", False)
+        if had == has if zone_ids else had & has:
             row.record = {**row.record, "destination": new}
 
 

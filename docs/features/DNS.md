@@ -2549,7 +2549,7 @@ Two servers of one group can use the same provider account. When one of them has
 | Google Cloud DNS | always, while the project is the same |
 | Technitium (API) | always, while the API URL is the same |
 | Cloudflare with an account id | always, while the account id is the same. A token that cannot see that account finds no zone, and the delete reads as `applied` |
-| Cloudflare without one, Hetzner, Linode | while the old token still works: both must see the zone's id |
+| Cloudflare without one, Hetzner, Linode | while the old token still works: both must see the zone's id, and no other zone of the name. So with a Cloudflare token that sees another account with a zone of the name, nothing is deleted |
 | DigitalOcean, Vultr | while the old token still works: both must see the same records (at Vultr or the same creation date) |
 | Route 53 | while the old access key still works: both must see the hosted zone's id |
 

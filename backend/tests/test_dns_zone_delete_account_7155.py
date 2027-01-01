@@ -15,6 +15,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns._cloud_base import CloudDNSError
+from app.drivers.dns.cloudflare import CloudflareDNSDriver
 from tests.test_dns_agentless_server_off_7084 import _CLASSES, Operator, _operator
 
 A, B = "account A", "account B"
@@ -125,6 +126,28 @@ async def test_a_new_token_of_the_same_account_still_deletes(
 
     assert accounts.zones == {B: "zone-b"}
     assert (await _delete_op(op)).state == "applied"
+
+
+@pytest.mark.parametrize("first", [A, B])
+async def test_a_token_that_sees_both_accounts_deletes_nothing(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Without an account id a delete takes the zone listed first, and a list
+    can change its order."""
+    op, accounts = await _waiting_delete(client, db_session, monkeypatch, "cloudflare")
+    accounts.of["both"] = first
+
+    async def zone_copy_ids(_self: Any, server: Any, _name: str) -> frozenset[str]:
+        creds = CloudflareDNSDriver()._load_credentials(server)
+        return frozenset({"zone-a", "zone-b"} if creds["api_token"] == "both" else {"zone-a"})
+
+    monkeypatch.setattr(CloudflareDNSDriver, "zone_copy_ids", zone_copy_ids)
+    await _replace(op, "cloudflare", "both")
+    await op.enabled(True)
+    await op.site.sweep()
+
+    assert accounts.deletes == []
+    assert (await _delete_op(op)).state == "superseded"
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
