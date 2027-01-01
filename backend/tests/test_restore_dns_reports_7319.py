@@ -366,6 +366,28 @@ async def test_a_server_that_was_off_does_not_wait_for_its_own_reports(site: Sit
     assert (agent.full_writes, agent.a_records(ZONE)) == (writes + 1, {"www": "192.0.2.1"})
 
 
+async def test_a_zone_in_the_trash_is_not_waited_for(site: Site) -> None:
+    """Deleted after the restore and before its server wrote it, a zone is never reported
+    again. The server is done with the restore all the same: turned off and on again, it
+    reports its clients' records before it writes its zones, as it did before."""
+    group, (agent,) = await site.group("bind9")
+    await site.dynamic_zone(group, ZONE)
+    gone = await site.dynamic_zone(group, "gone.example.")
+    await agent.sync()
+    await site.restore(await site.backup())
+    zones = f"/api/v1/dns/groups/{group}/zones"
+    resp = await site.client.delete(f"{zones}/{gone}", headers=site.headers)
+    assert resp.status_code in (200, 204), resp.text
+    await agent.sync()
+
+    server = f"/api/v1/dns/groups/{group}/servers/{agent.server_id}"
+    for enabled in (False, True):
+        resp = await site.client.put(server, json={"is_enabled": enabled}, headers=site.headers)
+        assert resp.status_code == 200, resp.text
+    assert (await site.row(DNSServer, agent.server_id)).zone_resync_pending_since is not None
+    assert (await agent.ingest(ZONE, ("laptop", "192.0.2.50")))["added"] == 1
+
+
 @pytest.mark.parametrize("driver", ["bind9", "technitium"])
 async def test_sync_with_server_does_not_bring_the_old_records_back(
     site: Site, driver: str

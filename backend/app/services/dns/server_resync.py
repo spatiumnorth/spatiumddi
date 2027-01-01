@@ -90,9 +90,16 @@ async def awaits_restored_zones(
 ) -> bool:
     """Whether the server has yet to say that it serves the zones as the last restore
     left them (#7319), or this one of them. Until it has, a copy read from it is from
-    before the restore, and what is in it must not get back into the database."""
-    query = select(DNSServerZoneState.id).where(
-        DNSServerZoneState.server_id == server_id, DNSServerZoneState.is_awaited()
+    before the restore, and what is in it must not get back into the database.
+    A zone in the Trash is not waited for: no server serves it, so none reports it."""
+    query = (
+        select(DNSServerZoneState.id)
+        .join(DNSZone, DNSZone.id == DNSServerZoneState.zone_id)
+        .where(
+            DNSServerZoneState.server_id == server_id,
+            DNSServerZoneState.is_awaited(),
+            DNSZone.deleted_at.is_(None),
+        )
     )
     if zone_id is not None:
         query = query.where(DNSServerZoneState.zone_id == zone_id)
