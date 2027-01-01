@@ -6062,8 +6062,10 @@ export interface DNSServerSyncResult {
   zones_push_to_server_errors: string[];
   items: DNSZoneSyncItem[];
   /** From a sync job, which lists at most 100 zones of each kind: how many
-   *  failed zones, and zones with repaired records, it only counted (#7614). */
+   *  failed zones, zones with push errors, and zones with repaired records it
+   *  only counted (#7614). */
   failed_items_more?: number;
+  push_error_items_more?: number;
   repaired_items_more?: number;
 }
 
@@ -6099,6 +6101,8 @@ export interface DNSSyncJobServerSummary extends Omit<
   zones_on_server_count: number;
   failed_items: DNSZoneSyncItem[];
   failed_items_total: number;
+  /** Of `failed_items_total`, those with an `error`; the rest had push errors. */
+  error_items_total?: number;
   repaired_items?: DNSZoneSyncItem[];
   repaired_items_total?: number;
 }
@@ -6157,6 +6161,13 @@ export function isSyncJobFinished(job: DNSSyncJob): boolean {
   );
 }
 
+function unlistedFailures(r: DNSSyncJobServerSummary) {
+  const listed = r.failed_items.filter((it) => it.error).length;
+  const failed = (r.error_items_total ?? listed) - listed;
+  const all = (r.failed_items_total ?? 0) - r.failed_items.length;
+  return { failed_items_more: failed, push_error_items_more: all - failed };
+}
+
 /** A finished job as the result dialog draws it. Zone rows are the failed
  *  zones only: a 20,000-zone walk does not keep 20,000 rows. */
 export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
@@ -6186,8 +6197,7 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
         ? {
             ...s.result,
             zones_on_server: [],
-            failed_items_more:
-              (s.result.failed_items_total ?? 0) - s.result.failed_items.length,
+            ...unlistedFailures(s.result),
             repaired_items_more:
               (s.result.repaired_items_total ?? 0) -
               (s.result.repaired_items?.length ?? 0),

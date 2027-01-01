@@ -19,7 +19,7 @@ afterEach(cleanup);
 
 const group = { id: "g1", name: "win" } as unknown as DNSServerGroup;
 
-function show(repaired: number, totals: Record<string, number> = {}) {
+function show(repaired: number, totals: Record<string, unknown> = {}) {
   const item = {
     zone: "corp.example.com",
     imported: 0,
@@ -91,13 +91,41 @@ describe("Sync with servers repaired records", () => {
 
 describe("Sync with servers, a cut list (#7614)", () => {
   it("says how many zones it does not list", () => {
-    show(2, { failed_items_total: 3, repaired_items_total: 106 });
+    show(2, {
+      failed_items_total: 3,
+      error_items_total: 3,
+      repaired_items_total: 106,
+    });
     expect(
       screen.getByText("and 105 more zones with repaired records not listed"),
     ).toBeTruthy();
     expect(screen.getByText("and 3 more failed zones not listed")).toBeTruthy();
     expect(screen.getByText("Zones failed").parentElement?.textContent).toBe(
       "Zones failed3",
+    );
+  });
+
+  it("does not call a zone with push errors failed", () => {
+    const refused = Array.from({ length: 100 }, (_, i) => ({
+      zone: `z${i}.example.com`,
+      imported: 0,
+      repaired: 0,
+      pushed: 0,
+      server_records: 1,
+      push_errors: ["refused"],
+      error: null,
+    }));
+    show(0, {
+      failed_items: refused,
+      failed_items_total: 105,
+      error_items_total: 0,
+    });
+    expect(
+      screen.getByText("and 5 more zones with push errors not listed"),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("failed zone");
+    expect(screen.getByText("Zones failed").parentElement?.textContent).toBe(
+      "Zones failed0",
     );
   });
 

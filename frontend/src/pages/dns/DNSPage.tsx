@@ -15766,6 +15766,15 @@ export function SyncWithServersResultModal({
                           not listed
                         </p>
                       )}
+                      {(srv.result.push_error_items_more ?? 0) > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          and {srv.result.push_error_items_more} more{" "}
+                          {srv.result.push_error_items_more === 1
+                            ? "zone"
+                            : "zones"}{" "}
+                          with push errors not listed
+                        </p>
+                      )}
                       {(srv.result.repaired_items_more ?? 0) > 0 && (
                         <p className="text-[11px] text-muted-foreground">
                           and {srv.result.repaired_items_more} more{" "}
