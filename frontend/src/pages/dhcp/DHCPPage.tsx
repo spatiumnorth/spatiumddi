@@ -101,7 +101,7 @@ import {
   useGroupFailover,
 } from "./windowsFailover";
 import { deleteServerDescription } from "./serverDeleteCopy";
-import { DeleteConfirmModal, StatusDot, V6NoHaTag } from "./_shared";
+import { DeleteConfirmModal, isGone, StatusDot, V6NoHaTag } from "./_shared";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 import { scopeDeleteCopy } from "@/lib/dhcp-scope-delete";
 import { syncLabel } from "@/lib/dhcp-sync-label";
@@ -124,6 +124,11 @@ const DHCP_LABELS: Record<string, string> = {
   dhcp_client_class: "DHCP client classes",
   dhcp_option_template: "DHCP option templates",
 };
+
+/** Every DHCP list on the page; only those on screen are read again. */
+function isDhcpQuery(query: { queryKey: readonly unknown[] }): boolean {
+  return String(query.queryKey[0]).startsWith("dhcp-");
+}
 
 function useDhcpGate() {
   const perms = usePermissions();
@@ -239,6 +244,8 @@ function GroupSidebar({
               qc.refetchQueries({ queryKey: ["dhcp-groups"] });
               qc.refetchQueries({ queryKey: ["dhcp-servers"] });
               qc.refetchQueries({ queryKey: ["dhcp-scopes"] });
+              // #7557 — and whatever list the open tab shows.
+              qc.invalidateQueries({ predicate: isDhcpQuery });
             }}
             title="Refresh"
           >
@@ -609,6 +616,8 @@ function GroupDetailView({
     qc.invalidateQueries({ queryKey: ["dhcp-servers", group.id] });
     qc.invalidateQueries({ queryKey: ["dhcp-groups"] });
     qc.invalidateQueries({ queryKey: [GROUP_FAILOVER_QUERY_KEY, group.id] });
+    // #7557 — the open tab's own list (scopes, pools, reservations, …).
+    qc.invalidateQueries({ predicate: isDhcpQuery });
   };
 
   return (
@@ -686,7 +695,7 @@ function GroupDetailView({
               icon={RefreshCw}
               iconClassName={isFetching ? "animate-spin" : ""}
               onClick={handleRefresh}
-              title="Refresh server list + HA state"
+              title="Refresh server list, HA state and this tab"
             >
               Refresh
             </HeaderButton>
@@ -1647,6 +1656,9 @@ export function ServerScopesTab({ groupId }: { groupId: string }) {
       qc.invalidateQueries({ queryKey: ["dhcp-pools"] });
       setDelScope(null);
     },
+    onError: (e) => {
+      if (isGone(e)) qc.invalidateQueries({ queryKey: ["dhcp-scopes-group"] });
+    },
   });
 
   return (
@@ -2099,6 +2111,11 @@ export function ServerPoolsOrStaticsTab({
         queryKey: ["subnet-dns-sync", row.scope.subnet_id],
       });
       setDelStatic(null);
+    },
+    onError: (e, row) => {
+      // The dialog keeps the server's reason; the list behind it is read again.
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-statics", row.scope.id] });
     },
   });
   // #6135 — name the aliases that leave DNS with the reservation.

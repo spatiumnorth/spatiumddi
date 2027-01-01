@@ -24,7 +24,7 @@ import {
   staticIdentityMissing,
   staticMacField,
 } from "@/lib/formPayloads";
-import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { Modal, Field, Btns, inputCls, errMsg, isGone } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
 
 type StaticModalProps = {
@@ -149,6 +149,8 @@ function StaticModalForm({
       onClose();
     },
     onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
       const lines = takeoverWarnings(e);
       const names = parseCollisionWarnings(e)?.filter(
         (w) => w.kind === "fqdn_collision",
