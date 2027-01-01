@@ -6,9 +6,11 @@ without a word.
 
 from __future__ import annotations
 
+import io
 import uuid
 from typing import Any
 
+import openpyxl
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -110,3 +112,15 @@ async def test_a_zone_index_is_refused_as_the_api_refuses_it(db_session: AsyncSe
     payload = parse_payload(b'network,dns_servers\n10.81.0.0/24,"fe80::1%eth0"\n', "s.csv", None)
     preview = await preview_import(db_session, payload, space_id=target.id)
     assert "zone index" in (preview.errors[0].reason or "")
+
+
+@pytest.mark.parametrize("fmt", ["csv", "xlsx"])
+async def test_a_server_entry_is_written_as_text(db_session: AsyncSession, fmt: str) -> None:
+    space = await _source(db_session, dns_servers=["=1+1", "192.0.2.53"])
+    data, _, _ = await export_subtree(db_session, space_id=space.id, format=fmt)
+    if fmt == "csv":
+        assert '"\'=1+1, 192.0.2.53"' in data.decode()
+    else:
+        sheet = openpyxl.load_workbook(io.BytesIO(data))["subnets"]
+        cells = [c for row in sheet.iter_rows() for c in row if "1+1" in str(c.value)]
+        assert [(c.data_type, c.value) for c in cells] == [("s", "'=1+1, 192.0.2.53")]

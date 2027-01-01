@@ -350,7 +350,7 @@ def _col_cell(key: str, value: Any) -> Any:
     if key == "tags":
         return custom_field_json(value) if value else None
     if key == "dns_servers":
-        return ", ".join(value) if value else None
+        return _sanitize_cell(", ".join(value)) if value else None
     return _sanitize_cell(value)
 
 
