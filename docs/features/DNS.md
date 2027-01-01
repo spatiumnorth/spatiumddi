@@ -2856,28 +2856,30 @@ way: a Technitium forward zone may carry a hostname or DoH URL there.
 ## 16. Multi-group / split-horizon publishing at the IPAM layer (issue #25)
 
 Distinct from §2's DNS Views (which split horizons at the
-recursive-resolver layer): #25 splits at the **IPAM** layer so an
-operator can publish the same address into both an internal zone
-and a public zone simultaneously, with per-record routing overrides
-when a single host should appear only inside.
+recursive-resolver layer): #25 lets one address be published in more
+than one zone, for example an internal zone and a public one. The extra
+zones are picked per address; nothing is published to them on its own.
 
-**Block-level flag.** `IPBlock.dns_split_horizon` is a boolean. When
-true, descendant subnets that inherit DNS settings publish records
-to **both** `dns_zone_id` (the internal / primary zone) AND every
-entry in `dns_additional_zone_ids` (DMZ / external zones). The
-existing `dns_inherit_settings` walk picks this up, so flipping the
-flag at the block level cascades down without per-subnet edits.
+**Where an address is published.** In its forward zone, and in each zone
+listed in its `extra_zone_ids`. Nothing else: `dns_additional_zone_ids`
+on a space, block or subnet only says which zones the dialogs offer
+beside the primary one.
 
-**Per-record override.** `IPAddress.dns_zone_overrides` is a JSONB
-list of `[{zone_id, record_type}]` pairs. When set, the auto-sync
-emits records only into the listed zones for the listed record
-types — useful for "this one bastion should only have an A record
-in the internal zone, no PTR, no external A".
+**The flag.** `Subnet.dns_split_horizon`, set in Edit Subnet, makes
+Allocate IP offer a second picker, "Also publish in (extra zones)",
+when more than one zone is available. Nothing is ticked to begin with.
+Only the subnet's own flag counts: a block stores a `dns_split_horizon`
+of its own, but nothing reads it and it is not inherited.
 
-**Auto-sync.** The scheduled IPAM ↔ DNS auto-sync respects the
-split: each address that lands in a split-horizon subnet emits one
-record per zone that survives the override filter. DDNS for DHCP
-leases follows the same path.
+**Setting the extra zones.** Through that picker, or `extra_zone_ids` on
+the address create and update API. Populate from DNS also records the
+further zones in which it finds an address's records. There is no
+per-record override: one record type cannot be left out of one zone.
+
+**DHCP leases and requests.** A DDNS lease and an address created through
+the request portal get no extra zones of their own, so they are published
+in the one forward zone. An address that already has `extra_zone_ids`
+keeps them.
 
 **DNS zone "None" and extra zones.** An address with no zone is published
 nowhere, so `dns_zone_id: ""` with `extra_zone_ids` is a 422 and Allocate IP does

@@ -2719,15 +2719,14 @@ Compliance card on Platform Insights shows rolled-up counts.
 
 ### ✅ 15.23 Split-horizon DNS publishing at the IPAM layer (issue #25)
 
-`IPBlock.dns_split_horizon` boolean + the existing
-`dns_inherit_settings` walk. When set, descendant subnets publish
-records to `dns_zone_id` (internal) AND every entry in
-`dns_additional_zone_ids` (DMZ / external). Per-record routing is
-decided by the new `IPAddress.dns_zone_overrides` JSONB list
-(`[{zone_id, record_type}]`) so an operator can pin one address to
-publish only into the internal zone. Auto-sync task respects the
-split. Closes the IPAM-layer half of the split-horizon roadmap;
-DNS Views (#24) covers the recursive-resolver-side split.
+An address is published in its forward zone and in each zone listed in
+its `extra_zone_ids`. `Subnet.dns_split_horizon` (Edit Subnet; the
+subnet's own value, a block's is not read) makes Allocate IP offer the
+picker for them, with nothing ticked. `dns_additional_zone_ids` only
+says which zones are offered: nothing is published to them on its own,
+and there is no per-record override. A DHCP lease and a request from the
+portal are published in the one forward zone. See `docs/features/DNS.md`
+§16; DNS Views (#24) covers the recursive-resolver-side split.
 
 ## 16. Rules & constraints
 

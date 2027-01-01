@@ -971,16 +971,12 @@ Mirrors CLAUDE.md's three mixed sections:
     Zones / Alert History tabs.
 
 - ✅ **Multi-group DNS publishing — split-horizon at the IPAM
-  layer** (issue #25). `IPBlock.dns_split_horizon` boolean +
-  the existing `dns_inherit_settings` walk. When set,
-  descendant subnets publish records to `dns_zone_id`
-  (internal) AND every entry in `dns_additional_zone_ids`
-  (DMZ / external). Per-record routing is decided by the new
-  `IPAddress.dns_zone_overrides` JSONB list
-  (`[{zone_id, record_type}]`) so an operator can pin one
-  address to publish only into the internal zone. Auto-sync
-  task respects the split. Closes the IPAM-layer half of the
-  split-horizon roadmap; DNS Views (#24) covers the
+  layer** (issue #25). `IPAddress.extra_zone_ids` lists the zones an
+  address is published in beside its forward zone.
+  `Subnet.dns_split_horizon` makes Allocate IP offer the picker for
+  them. `dns_additional_zone_ids` only says which zones are offered;
+  nothing fans out to them on its own, a block's flag is not read, and
+  there is no per-record override. DNS Views (#24) covers the
   recursive-resolver-side split.
 
 - ✅ **IPAM template classes — reusable stamp templates with
