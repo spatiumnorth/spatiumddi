@@ -339,6 +339,10 @@ _HOST_TYPES = frozenset({"CNAME", "NS", "MX", "PTR", "DNAME"})
 # exchange and different preferences are two records).
 _PRIORITY_TYPES = frozenset({"MX", "SRV", "URI"})
 
+# Types whose value is this many numbers and then hex digits, which a provider
+# may keep in the other case or in groups.
+_HEX_TYPES = {"DS": 3, "CDS": 3, "SSHFP": 2, "TLSA": 3, "SMIMEA": 3}
+
 
 def host_key(value: str, zone_fqdn: str) -> str:
     text = (value or "").strip().lower()
@@ -382,6 +386,10 @@ def value_key(record: RecordData, zone_fqdn: str) -> tuple[Any, ...]:
         return (record.weight or 0, record.port or 0, host_key(value, zone_fqdn))
     if rtype in _HOST_TYPES:
         return (host_key(value, zone_fqdn),)
+    if rtype in _HEX_TYPES:
+        fields = value.split()
+        numbers = _HEX_TYPES[rtype]
+        return (*fields[:numbers], "".join(fields[numbers:]).lower())
     return (value.strip(),)
 
 

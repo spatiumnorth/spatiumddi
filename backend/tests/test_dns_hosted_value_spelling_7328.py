@@ -15,6 +15,7 @@ import pytest
 
 from app.core.crypto import encrypt_dict
 from app.drivers.dns import get_driver
+from app.drivers.dns._cloud_base import rdata_key
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from tests import dns_hosted_stand_ins as hosted
 from tests.dns_hosted_txt_stand_ins import Google, Route53
@@ -341,3 +342,37 @@ async def test_hetzner_resolved_set_sends_one_spelling_of_each_value(
     await drv._apply_record(SimpleNamespace(id="s"), {"api_token": "t"}, change)
 
     assert fake.writes()[0]["json"]["records"] == [{"value": LONG_V6}]
+
+
+@pytest.mark.parametrize("driver", ["route53", "google_dns"])
+@pytest.mark.parametrize(
+    ("rtype", "typed", "held"),
+    [
+        ("TLSA", "3 1 1 " + "AB" * 32, "3 1 1 " + "ab" * 32),
+        ("TLSA", "3 1 1 " + "ab" * 32, "3 1 1 " + "AB" * 16 + " " + "AB" * 16),
+        ("SSHFP", "4 2 " + "AB" * 32, "4 2 " + "ab" * 32),
+    ],
+)
+async def test_delete_finds_hex_digits_in_another_spelling(
+    monkeypatch: pytest.MonkeyPatch, driver: str, rtype: str, typed: str, held: str
+) -> None:
+    other = held[:-2] + "00"
+    world = _World(monkeypatch, driver, rtype)
+    world.hold(held, other)
+
+    await world.apply("delete", {"value": typed}, survivors=[])
+
+    assert world.values() == [other]
+
+
+@pytest.mark.parametrize(
+    ("rtype", "a", "b", "same"),
+    [
+        ("TLSA", "3 1 1 ABCD", "3 1 1 ab cd", True),
+        ("DS", "12345 13 2 ABCD", "12345 13 2 abcd", True),
+        ("TLSA", "3 1 1 abcd", "3 1 2 abcd", False),
+        ("SSHFP", "4 2 abcd", "4 2 abce", False),
+    ],
+)
+def test_hex_values_compare_by_their_digits(rtype: str, a: str, b: str, same: bool) -> None:
+    assert (rdata_key(rtype, a, ZONE) == rdata_key(rtype, b, ZONE)) is same
