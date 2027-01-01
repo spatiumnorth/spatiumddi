@@ -144,7 +144,12 @@ async def test_a_scope_edit_writes_only_text_somebody_typed(
         f"/api/v1/dhcp/scopes/{scope.id}", json=body, headers=_auth(await _token(db_session))
     )
     assert response.status_code == 200, response.text
-    update = _line(win.writes[-1], "Set-DhcpServerv4Scope")
+    # The line that also sets the range: others only switch the scope off and on.
+    (update,) = (
+        line
+        for line in win.writes[-1].splitlines()
+        if "Set-DhcpServerv4Scope" in line and line.endswith("`")
+    )
     assert ("-Name $name" in update) is written
     assert ("-Description $desc" in update) is written
 
