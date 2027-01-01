@@ -281,14 +281,22 @@ function ScopeModalForm({
   // Read fresh on open and pre-fill only from the settled answer (#4026): the
   // tab usually holds a copy from sign-in, and another client may have changed
   // the platform defaults since (same pattern as #3865).
-  const { data: settings, isFetching: settingsReading } = useQuery({
+  const {
+    data: settings,
+    isFetching: settingsReading,
+    isError: settingsFailed,
+  } = useQuery({
     queryKey: ["settings"],
     queryFn: settingsApi.get,
     enabled: !editing,
     staleTime: 0,
     refetchOnMount: "always",
   });
-  const { data: subnetDetail, isFetching: subnetReading } = useQuery({
+  const {
+    data: subnetDetail,
+    isFetching: subnetReading,
+    isError: subnetFailed,
+  } = useQuery({
     queryKey: ["subnet", subnetId],
     queryFn: () => ipamApi.getSubnet(subnetId),
     enabled: !editing && !!subnetId,
@@ -486,6 +494,30 @@ function ScopeModalForm({
     poolStart,
     poolEnd,
   ]);
+
+  // #6750 — Save waits until both reads have answered and what they answered
+  // is in the form; a Save before that stored a scope with no router, pool or
+  // platform defaults, without a word. A read that failed does not hold Save:
+  // it is said below.
+  const prefillPending =
+    !editing &&
+    (settingsReading ||
+      (!!subnetId && subnetReading) ||
+      (!!settings && familyKnown && settingsPrefill?.v6 !== isV6) ||
+      (!!subnetDetail && subnetPrefill?.subnetId !== subnetId));
+  const unread: string[] = [];
+  if (!editing && !prefillPending) {
+    if (!!subnetId && subnetFailed)
+      unread.push(
+        "Couldn't read the subnet: Routers (option 3) and the initial pool are not filled in from it.",
+      );
+    if (settingsFailed || (!settingsPrefill && !familyKnown))
+      unread.push(
+        settingsPrefill
+          ? "Couldn't read Settings: the lease time, DNS servers, domain name, search list and NTP servers shown may be out of date."
+          : "The defaults from Settings (lease time, DNS servers, domain name, search list, NTP servers) are not filled in.",
+      );
+  }
 
   const mut = useMutation({
     mutationFn: async (adoptExisting: boolean) => {
@@ -776,7 +808,7 @@ function ScopeModalForm({
           e.preventDefault();
           // The scope exists once the notice is up; Enter must not create a
           // second one (#3867).
-          if (poolNotice) return;
+          if (poolNotice || prefillPending) return;
           // Always try without adopting first; the 409 banner below offers
           // the explicit adopt-and-retry (#865).
           mut.mutate(false);
@@ -1355,7 +1387,13 @@ function ScopeModalForm({
             </button>
           </div>
         )}
-        {!poolNotice && <Btns onClose={onClose} pending={mut.isPending} />}
+        {!poolNotice && (
+          <Btns
+            onClose={onClose}
+            pending={mut.isPending}
+            disabled={prefillPending}
+          />
+        )}
       </form>
     </Modal>
   );
