@@ -6,8 +6,6 @@
 
 # ── Stage 1: build (platform independent output; see frontend/Dockerfile) ─────
 FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
-ARG VITE_APP_VERSION=dev
-ENV VITE_APP_VERSION=${VITE_APP_VERSION}
 WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm install --prefer-offline
