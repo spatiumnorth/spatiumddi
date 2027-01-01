@@ -7,6 +7,7 @@ import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { queryClient } from "@/lib/queryClient";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { safeLocalStorage } from "@/lib/safeStorage";
+import { keepNumbersOnWheel } from "@/lib/numberWheel";
 import { TooltipLayer } from "@/components/ui/tooltip";
 import App from "./App";
 import "./index.css";
@@ -24,6 +25,8 @@ import "./index.css";
       : saved;
   document.documentElement.classList.toggle("dark", resolved === "dark");
 })();
+
+keepNumbersOnWheel();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
