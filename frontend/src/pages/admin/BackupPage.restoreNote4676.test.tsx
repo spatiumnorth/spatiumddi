@@ -3,7 +3,7 @@
  *
  * The sign-in notice follows what the restore actually did (#4676). A 401 on
  * the restore POST means the session ended BEFORE Apply and nothing was
- * restored, so no "Restore applied" notice may be left behind. A dropped
+ * restored, so no restore notice may be left behind. A dropped
  * connection (no response) is the restore's own session loss and keeps it.
  */
 

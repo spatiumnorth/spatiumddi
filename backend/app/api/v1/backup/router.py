@@ -694,13 +694,26 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     fetchable here after signing in again. ``null`` (200) when no restore
     has been recorded, so a never-restored install does not log a failed
     request on every visit to the Backup page (#5149).
+
+    A restore that failed after it took its safety dump counts too, with
+    ``success`` false and the reason as ``note``: it can have signed everyone
+    out as well (#7476). One refused before that changed nothing and leaves
+    the earlier outcome in place.
     """
-    from sqlalchemy import select  # noqa: PLC0415
+    from sqlalchemy import and_, or_, select  # noqa: PLC0415
 
     row = (
         await db.execute(
             select(AuditLog)
-            .where(AuditLog.action == "backup_restored", AuditLog.result == "success")
+            .where(
+                or_(
+                    and_(AuditLog.action == "backup_restored", AuditLog.result == "success"),
+                    and_(
+                        AuditLog.action == "backup_restore_failed",
+                        AuditLog.new_value["pre_restore_safety_path"].astext.is_not(None),
+                    ),
+                )
+            )
             .order_by(AuditLog.timestamp.desc())
             .limit(1)
         )
@@ -708,6 +721,17 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     if row is None:
         return None
     v: dict[str, Any] = row.new_value or {}
+    if row.action == "backup_restore_failed":
+        return LastRestoreResponse(
+            success=False,
+            pre_restore_safety_path=v["pre_restore_safety_path"],
+            duration_ms=0,
+            manifest={},
+            secrets_payload_keys=[],
+            note=row.error_detail or "The restore failed.",
+            performed_at=row.timestamp,
+            performed_by=row.user_display_name,
+        )
     return LastRestoreResponse(
         success=True,
         pre_restore_safety_path=v.get("pre_restore_safety_path"),

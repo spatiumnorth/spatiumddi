@@ -973,7 +973,7 @@ Same code path is hit whether the archive comes from an upload or a destination 
 
 ##### Pre-restore safety dump
 
-A restore that failed and may have changed something ends its message with the path of the safety dump taken before **that** restore; the `backup_restore_failed` audit row holds it as `pre_restore_safety_path`. Use that file, not the one the *Last restore* card of an earlier restore names (the card is hidden while an error stands).
+A restore that failed and may have changed something ends its message with the path of the safety dump taken before **that** restore; the `backup_restore_failed` audit row holds it as `pre_restore_safety_path`. After such a failure the *Last restore* card on the Backup page is red and shows the reason and that path, also after you had to sign in again.
 
 To restore it, add a destination of the kind **Local volume** on `/var/lib/spatiumddi/backups` (Administration → Backup → Destinations), open its archives, and restore the file with the passphrase `pre-restore-safety`. Delete the destination afterwards if you do not want it to keep its own schedule.
 
@@ -990,7 +990,7 @@ A plain-format dump is replayed in `psql`'s restricted mode, so a backslash comm
 
 A restore that fails or is refused after the archive was uploaded or fetched is recorded in the audit log as `backup_restore_failed`, with who asked, the destination, the archive's name, size and SHA-256, the reason, and the safety dump's path if one was written. If the row cannot be written at once, it is tried again for a few minutes.
 
-A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. A restore that failed after its safety dump was written is returned the same way, with `success: false` and the reason as `note`. The sign-in page says a restore signed you out, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
 
 #### Confirmation phrase + selective restore
 
