@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -320,3 +321,29 @@ async def test_a_stored_name_the_rule_refuses_does_not_block_an_edit(
     assert r.status_code == 422, r.text
     assert r.json()["detail"][0]["loc"] == ["body", "hostname"]
     assert "not a valid host label" in r.json()["detail"][0]["msg"]
+
+
+async def test_empty_names_do_not_crowd_out_a_discovered_address(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older reservations with an empty name and no PTR fill no round (#7170)."""
+    monkeypatch.setattr(reverse_dns, "resolve_ptr", _fake_ptr({"192.0.2.9": "newer.example.com"}))
+    subnet = await _make_subnet(db_session)
+    now = datetime.now(UTC)
+    for n in range(1, 4):
+        db_session.add(
+            IPAddress(
+                subnet_id=subnet.id,
+                address=f"192.0.2.{n}",
+                status="static_dhcp",
+                hostname="",
+                created_at=now - timedelta(days=2),
+            )
+        )
+    newer = IPAddress(subnet_id=subnet.id, address="192.0.2.9", status="discovered", created_at=now)
+    db_session.add(newer)
+    await db_session.commit()
+    await populate_reverse_dns(db_session, resolvers=RESOLVERS, limit=3)
+    await db_session.flush()
+    await db_session.refresh(newer)
+    assert newer.hostname == "newer"

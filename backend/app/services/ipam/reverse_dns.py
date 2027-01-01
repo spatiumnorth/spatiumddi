@@ -126,7 +126,9 @@ async def populate_reverse_dns(
             IPAddress.tailscale_tenant_id.is_(None),
             IPAddress.unifi_controller_id.is_(None),
         )
-        .order_by(IPAddress.created_at.asc())
+        # Rows with an empty name (#7170) take only what the others leave of the
+        # round: those without a PTR are candidates again every time (#6588).
+        .order_by(IPAddress.hostname.is_not(None), IPAddress.created_at.asc())
         .limit(max(1, min(limit, 5000)))
     )
     rows = list((await db.execute(stmt)).scalars().all())
