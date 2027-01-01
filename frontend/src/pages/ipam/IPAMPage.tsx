@@ -271,6 +271,7 @@ import { toLocalInputValue } from "@/lib/localTime";
 import { FreeSpaceTreemap } from "@/components/ipam/FreeSpaceTreemap";
 import { DaysToFull } from "@/components/ipam/DaysToFull";
 import { SubnetUtilizationHistory } from "@/components/ipam/SubnetUtilizationHistory";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -3321,6 +3322,7 @@ export function CreateSubnetModal({
 
   const mutation = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       // "Find by size" carves atomically server-side (#372) — one locked
       // call picks the lowest free CIDR + creates it, so two concurrent
       // operators can't pick the same network. Manual mode posts the typed
@@ -4217,6 +4219,7 @@ export function AddAddressModal({
 
   const mutation = useMutation({
     mutationFn: async (force: boolean) => {
+      assertBoxesComplete();
       // "None (no DNS record)" is sent as "" — an absent / null zone means
       // "use the subnet's effective zone" to the API (#2466). "" goes out only
       // when the operator picked None (#3080): an untouched, still-empty pick
@@ -9909,6 +9912,7 @@ function EditSubnetModalForm({
 
   const mutation = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       const manageAuto =
         autoAddresses !== null && autoAddresses !== hasAutoAddresses
           ? !autoAddresses // True = remove, False = add
@@ -11309,6 +11313,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
 
   const mutation = useMutation({
     mutationFn: async (force: boolean) => {
+      assertBoxesComplete();
       // Empty string on role → null (clears the field).
       // Empty string on reservedUntil → null when status=reserved
       // (= no TTL); when status moved off reserved we still send
@@ -13063,6 +13068,7 @@ export function BulkEditAddressesModal({
 
   const mutation = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const changes: {
         status?: string;
         description?: string;
@@ -15041,8 +15047,9 @@ export function CreateBlockModal({
     : [];
 
   const mutation = useMutation({
-    mutationFn: () =>
-      ipamApi.createBlock({
+    mutationFn: () => {
+      assertBoxesComplete();
+      return ipamApi.createBlock({
         space_id: spaceId,
         network,
         name: name || undefined,
@@ -15456,6 +15463,7 @@ function EditBlockModalForm({
 
   const mutation = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       const now = {
         // ``""`` when cleared, as for a subnet (#3370).
         name,
@@ -18700,6 +18708,7 @@ export function BulkEditSubnetsModal({
 
   const mut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const changes: Record<string, unknown> = {};
       if (name.trim()) changes.name = name.trim();
       if (description.trim()) changes.description = description.trim();

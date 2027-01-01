@@ -1,4 +1,5 @@
 import { allNetworkDevices } from "@/lib/allNetworkDevices";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -449,7 +450,10 @@ export function PeerFormModal({
   }
 
   const createM = useMutation({
-    mutationFn: (body: BGPLGPeerCreate) => lookingGlassApi.createPeer(body),
+    mutationFn: (body: BGPLGPeerCreate) => {
+      assertBoxesComplete();
+      return lookingGlassApi.createPeer(body);
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["bgp-lg-sessions"] });
       void qc.invalidateQueries({ queryKey: ["bgp-lg-peers"] });
@@ -459,8 +463,10 @@ export function PeerFormModal({
   });
 
   const updateM = useMutation({
-    mutationFn: (body: BGPLGPeerUpdate) =>
-      lookingGlassApi.updatePeer(existing!.id, body),
+    mutationFn: (body: BGPLGPeerUpdate) => {
+      assertBoxesComplete();
+      return lookingGlassApi.updatePeer(existing!.id, body);
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["bgp-lg-sessions"] });
       void qc.invalidateQueries({ queryKey: ["bgp-lg-peers"] });

@@ -21,6 +21,7 @@
  * + backend ``require_module`` both gate it).
  */
 
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import {
@@ -673,6 +674,7 @@ function PolicyEditor({
     void
   >({
     mutationFn: () => {
+      assertBoxesComplete();
       const body: ApprovalPolicyWrite = {
         name: name.trim(),
         resource_type: resourceType.trim(),
