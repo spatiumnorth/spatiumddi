@@ -185,10 +185,9 @@ echo "rc=$rc"
 
 
 @pytest.mark.skipif(shutil.which("dash") is None, reason="needs dash")
-def test_one_name_for_both_families_leaves_the_v4_file_alone(tmp_path: Path) -> None:
-    """A ``KEA_LEASE_FILE`` without "leases4" derives the same name for v6. The
-    v6 check then rewrote the good v4 file under a v6 header, dropping every
-    lease."""
+def test_a_name_without_leases4_leaves_the_v4_file_alone(tmp_path: Path) -> None:
+    """A ``KEA_LEASE_FILE`` without "leases4" derived the same name for v6, so
+    the v6 check read the good v4 file. It checks its own file now (#6324)."""
     match = re.search(
         r"^LEASE_FILE=.*?^check_leases\(\) \{.*?^\}$",
         ENTRYPOINT.read_text(encoding="utf-8"),

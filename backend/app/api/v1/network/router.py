@@ -30,6 +30,7 @@ from app.core.celery_dispatch import dispatch
 from app.core.crypto import encrypt_str
 from app.core.permissions import require_permission, user_has_permission
 from app.core.stored_secret_guard import require_secret_with_destination_change
+from app.core.update_nulls import resolve_update_changes
 from app.models.audit import AuditLog
 from app.models.ipam import IPSpace
 from app.models.network import (
@@ -311,15 +312,20 @@ async def update_device(
     if dev is None:
         raise HTTPException(status_code=404, detail="Network device not found")
 
-    changes = body.model_dump(exclude_unset=True)
+    # #6519: an explicit null for a NOT NULL column is a 422, not a 500.
+    not_null = {c.key for c in NetworkDevice.__table__.columns if not c.nullable}
+    changes = resolve_update_changes(
+        body,
+        clearable=set(type(body).model_fields) - not_null,
+        non_nullable=not_null,
+    )
     if "ip_space_id" in changes:
         if (await db.get(IPSpace, changes["ip_space_id"])) is None:
             raise HTTPException(status_code=422, detail="ip_space_id not found")
 
     # The move check asks only for the secrets the post-change SNMP version
     # uses; the other version's are dropped below (#5136, #5137).
-    # ``or``: an explicit ``snmp_version: null`` is no switch.
-    is_v3 = (changes.get("snmp_version") or dev.snmp_version) == "v3"
+    is_v3 = changes.get("snmp_version", dev.snmp_version) == "v3"
     require_secret_with_destination_change(
         dev,
         changes,

@@ -18,8 +18,9 @@ the *state-machine* invariants (a request only ever transitions out of
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -28,16 +29,17 @@ import structlog
 from fastapi import HTTPException, Request, status
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.core.agent_wake import collecting_wakes
 from app.core.permissions import is_effective_superadmin
 from app.core.request_meta import clean_user_agent, client_ip
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.change_request import CHANGE_REQUEST_ORIGINS, ChangeRequest
 from app.services.api_token_scopes import enforce_operation_token_scope
 from app.services.dhcp import sync_notes
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -72,6 +74,16 @@ class ChangeRequestStateError(Exception):
     """
 
 
+# A code span, kept as its content, or a pair of bold marks. One pass, so a
+# ``*`` inside a code span (a wildcard record name) is never read as a mark.
+_MARKDOWN_MARKS = re.compile(r"`([^`]*)`|\*\*(.+?)\*\*")
+
+
+def _plain_text(text: str) -> str:
+    """A preview's Markdown as plain words, as the Requests page draws it."""
+    return _MARKDOWN_MARKS.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), text)
+
+
 def _audit(
     db: AsyncSession,
     *,
@@ -81,8 +93,11 @@ def _audit(
     cr: ChangeRequest,
     old_value: dict[str, Any] | None = None,
     new_value: dict[str, Any] | None = None,
+    error: str | None = None,
 ) -> None:
     """Append an ``audit_log`` row for a change-request transition.
+
+    ``error`` marks the transition as failed (#6504).
 
     ``user`` is the actor (None only for the system-driven expiry sweep,
     which records a synthetic ``system`` actor). ``request`` is None for the
@@ -96,6 +111,9 @@ def _audit(
             "source_ip": client_ip(request),
             "user_agent": clean_user_agent(request.headers.get("user-agent")),
         }
+    if action != _ACTION_REQUESTED:
+        # Who asked: the forwarded message about the decision names them (#7058).
+        new_value = {**(new_value or {}), "requested_by_name": cr.requested_by_display}
     db.add(
         AuditLog(
             user_id=user.id if user is not None else None,
@@ -105,9 +123,12 @@ def _audit(
             action=action,
             resource_type="change_request",
             resource_id=str(cr.id),
-            resource_display=cr.resource_display,
+            # Plain words, also for a request stored before (#6504).
+            resource_display=_plain_text(cr.resource_display),
             old_value=old_value,
             new_value=new_value,
+            result="error" if error else "success",
+            error_detail=error,
         )
     )
 
@@ -175,7 +196,7 @@ async def create_change_request(
         operation=operation,
         resource_type=resource_type,
         resource_id=resource_id,
-        resource_display=resource_display,
+        resource_display=_plain_text(resource_display),
         args=args,
         preview_text=preview_text,
         risk_reason=risk_reason,
@@ -583,6 +604,7 @@ async def mark_failed(
             "requested_by": str(requester_id) if requester_id is not None else None,
         },
         new_value={"state": "failed", "error": audit_error or error},
+        error=audit_error or error,
     )
     logger.warning(
         "change_request.failed",
@@ -839,14 +861,7 @@ async def requester_preview_text(
     if cr.requested_by_user_id is None:
         return None
     try:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        requester = await load_user_with_grants(db, cr.requested_by_user_id)
         op = get_operation(cr.operation)
         if requester is None or op is None:
             return None
@@ -899,14 +914,7 @@ async def _requester_error(
 
     requester = None
     if cr.requested_by_user_id is not None:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        requester = await load_user_with_grants(db, cr.requested_by_user_id)
     op = get_operation(cr.operation)
     if requester is None or op is None:
         return _SAFE_FALLBACK
@@ -1425,7 +1433,12 @@ async def approve_change_request(
             async with collecting_wakes():
                 # #6120 - the requester reads the result too, and may not read
                 # what the approver can: a reservation note names no values.
-                with sync_notes.values_hidden(requester_id != approver.id):
+                made_for = (
+                    operations.applying_request(str(cr.id))
+                    if cr.origin == "portal"
+                    else nullcontext()
+                )
+                with sync_notes.values_hidden(requester_id != approver.id), made_for:
                     result = await op.apply(db, approver, args)
     except OperationPermissionError as exc:
         await _safe_rollback(db)

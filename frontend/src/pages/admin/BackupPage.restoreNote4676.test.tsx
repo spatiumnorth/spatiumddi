@@ -14,6 +14,7 @@ import { RESTORE_IN_FLIGHT_KEY } from "@/lib/restoreInFlight";
 
 const previewManifest = vi.fn();
 const restore = vi.fn();
+const restorePreflight = vi.fn(async () => {});
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
@@ -24,6 +25,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
       ...actual.backupApi,
       previewManifest,
       restore,
+      restorePreflight,
       lastRestore: () => Promise.resolve(null),
     },
   };

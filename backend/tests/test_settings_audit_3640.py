@@ -27,6 +27,10 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.services import feature_modules as fm_svc
 
+# The step-up in front of host settings is covered by
+# test_host_settings_confirmation.py.
+pytestmark = pytest.mark.usefixtures("host_change_confirmed")
+
 
 def _ed25519_key() -> str:
     name = b"ssh-ed25519"
@@ -35,8 +39,14 @@ def _ed25519_key() -> str:
     return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii") + " alice@host"
 
 
-# Acknowledgements, not columns (popped before anything is written).
-NOT_COLUMNS = {"ssh_lockdown_force", "acknowledge_console_only"}
+# Acknowledgements and the operator's confirmation, not columns (popped before
+# anything is written).
+NOT_COLUMNS = {
+    "ssh_lockdown_force",
+    "acknowledge_console_only",
+    "stepup_password",
+    "stepup_totp_code",
+}
 
 # Fields a plain "different value" generator cannot produce (validators,
 # cross-field guards, enumerations). Each maps to a value that differs from the

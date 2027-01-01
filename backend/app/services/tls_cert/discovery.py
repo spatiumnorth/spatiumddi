@@ -202,7 +202,6 @@ async def reconcile_discovered_targets(
                 host=host,
                 port=port,
                 server_name=None,
-                display_name=host,
                 source=SOURCE_DISCOVERED,
                 dns_record_id=cand.get("dns_record_id"),
                 dns_zone_id=cand.get("dns_zone_id"),

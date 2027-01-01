@@ -91,6 +91,43 @@ describe("Edit Pool class restriction (#2481)", () => {
   });
 });
 
+describe("Edit Pool with a class the group does not have (#6740)", () => {
+  it("says the pool serves nobody, until another class is picked", async () => {
+    const pool = {
+      id: "p1",
+      name: "p",
+      start_ip: "10.0.0.10",
+      end_ip: "10.0.0.20",
+      pool_type: "dynamic",
+      class_restriction: "phones",
+      class_missing: true,
+    } as unknown as DHCPPool;
+    listPools.mockResolvedValue([pool]);
+    const scope = {
+      id: "s1",
+      group_id: "g1",
+      address_family: "ipv4",
+    } as DHCPScope;
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CreatePoolModal pool={pool} scope={scope} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    const sel = (
+      await screen.findByText("Restrict to Client Class", {
+        selector: "label",
+      })
+    ).nextElementSibling as HTMLSelectElement;
+    await waitFor(() => expect(sel.options.length).toBe(5));
+    expect(sel.selectedOptions[0].textContent).toBe(
+      "phones (no such class in this group)",
+    );
+    expect(screen.getByText(/no client gets an address/)).toBeTruthy();
+    fireEvent.change(sel, { target: { value: "voip" } });
+    expect(screen.queryByText(/no client gets an address/)).toBeNull();
+  });
+});
+
 describe("Add Pool offers device-policy classes (#2752)", () => {
   it("lists each policy's generated class, labelled, and selectable", async () => {
     const createPool = vi.mocked(

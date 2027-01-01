@@ -24,7 +24,13 @@ from app.models.dns import DNSBlockList, DNSBlockListEntry, DNSBlockListExceptio
 from app.services.agents.daemon_state import forget_stale_ok
 from app.services.dns_blocklist import looks_like_html, parse_feed_detailed
 from app.services.feature_modules import is_module_enabled
-from app.services.forward_secrets import redact, secret_url_in_flight, url_display
+from app.services.forward_secrets import (
+    MASKED_ADDRESS_MESSAGE,
+    is_masked_address,
+    redact,
+    secret_url_in_flight,
+    url_display,
+)
 from app.tasks._system_audit import add_system_audit
 from app.tasks.module_gate import module_gated
 
@@ -191,6 +197,11 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
         bl.last_synced_at = datetime.now(UTC)
         await db.commit()
         return {"status": "error", "added": 0, "removed": 0}
+
+    if is_masked_address(bl.feed_url):
+        return await _refuse_feed_refresh(
+            db, bl, f"Fetch refused: {MASKED_ADDRESS_MESSAGE}", "blocklist_feed_address_masked"
+        )
 
     # The feed URL is operator-typed and fetched by the control
     # plane, so it goes through the guarded fetch: http/https only,
@@ -598,7 +609,8 @@ AGENT_STALE_AFTER_SECONDS = 90  # 3× heartbeat interval per DNS_AGENT.md §4
 
 async def _dns_agent_stale_sweep_async() -> dict[str, int]:
     """Mark agents stale when no heartbeat seen for AGENT_STALE_AFTER_SECONDS,
-    and re-elect a primary in any group left without one (#2276).
+    re-elect a primary in any group left without one (#2276), and start the
+    removal of a server again that has not come to its end (#6943).
 
     Idempotent — only flips status for servers whose status is currently
     'active' but whose last_seen_at is beyond the threshold.
@@ -666,6 +678,14 @@ async def _dns_agent_stale_sweep_async() -> dict[str, int]:
 
             resynced = await force_overdue_resyncs(db)
             await db.commit()
+            # #6943: a server marked for removal whose task was never started
+            # (the broker was away) or failed would stay "Removing…" for good.
+            from app.services.dns.server_removal import overdue_removals, start_removals
+
+            overdue = await overdue_removals(db)
+            if overdue:
+                logger.warning("dns_server_removal_overdue", servers=[str(sid) for sid in overdue])
+                await start_removals(overdue)
             if resynced:
                 logger.info(
                     "dns_zone_resync_ingest_wait_expired",

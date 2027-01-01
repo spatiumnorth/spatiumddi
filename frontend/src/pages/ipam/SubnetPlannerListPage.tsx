@@ -15,6 +15,8 @@ import { Modal } from "@/components/ui/modal";
 import { newNodeId } from "@/lib/uuid";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { breakLongWords } from "@/lib/longWords";
+import { cn } from "@/lib/utils";
 
 /**
  * Index of saved subnet plans. New plans bootstrap with a root node and a
@@ -128,17 +130,30 @@ export function SubnetPlannerListPage() {
                     <td className="px-3 py-2">
                       <Link
                         to={`/ipam/plans/${p.id}`}
-                        className="font-medium text-primary hover:underline"
+                        className={cn(
+                          "font-medium text-primary hover:underline",
+                          breakLongWords(p.name),
+                        )}
                       >
                         {p.name}
                       </Link>
                       {p.description && (
-                        <div className="text-xs text-muted-foreground">
+                        <div
+                          className={cn(
+                            "text-xs text-muted-foreground",
+                            breakLongWords(p.description),
+                          )}
+                        >
                           {p.description}
                         </div>
                       )}
                     </td>
-                    <td className="px-3 py-2 text-xs text-muted-foreground">
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-xs text-muted-foreground",
+                        breakLongWords(spaceNameById.get(p.space_id)),
+                      )}
+                    >
                       {spaceNameById.get(p.space_id) ?? "—"}
                     </td>
                     <td className="px-3 py-2">

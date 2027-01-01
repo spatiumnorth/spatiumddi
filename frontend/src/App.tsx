@@ -7,6 +7,7 @@ import {
 } from "react-router-dom";
 
 import { AppLayout } from "@/components/layout/AppLayout";
+import { CopyFailedDialog } from "@/components/ui/copy-failed-dialog";
 import { useBrandDocumentTitle } from "@/hooks/usePublicSettings";
 import { LoginPage } from "@/pages/LoginPage";
 import { AboutPage } from "@/pages/AboutPage";
@@ -179,177 +180,192 @@ export default function App() {
   useBrandDocumentTitle();
 
   return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route path="/login/callback" element={<LoginCallbackPage />} />
-      <Route path="/change-password" element={<ChangePasswordPage />} />
-      <Route
-        path="/"
-        element={
-          <ProtectedRoute>
-            <AppLayout />
-          </ProtectedRoute>
-        }
-      >
-        <Route index element={<HomeRedirect />} />
-        {/* #2895 — signed-in only: the version, the libraries and the
-            third-party tools are not for someone probing from outside. */}
-        <Route path="about" element={<AboutPage />} />
-        <Route path="account" element={<AccountPage />} />
-        <Route path="appliance" element={<AppliancePage />} />
-        <Route path="appliance/setup" element={<SetupWizardPage />} />
-        <Route path="dashboard" element={<DashboardRoute />} />
-        <Route path="ipam" element={<IPAMPage />} />
-        <Route path="ipam/nat" element={<NATPage />} />
-        <Route path="ipam/stale" element={<StaleIPReportPage />} />
-        <Route path="ipam/plans" element={<SubnetPlannerListPage />} />
-        <Route path="ipam/plans/:id" element={<SubnetPlannerEditorPage />} />
-        <Route path="dns" element={<DNSPage />} />
-        <Route path="dns/pools" element={<DNSPoolsPage />} />
-        <Route path="dns/dnssec-policies" element={<DNSSECPoliciesPage />} />
-        {/* Network section — Devices / VLANs / VRFs / ASNs. The old top-
-            level /network and /vlans paths redirect here so existing
-            bookmarks keep working. See issue #84. */}
+    <>
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/login/callback" element={<LoginCallbackPage />} />
+        <Route path="/change-password" element={<ChangePasswordPage />} />
         <Route
-          path="network"
-          element={<Navigate to="/network/devices" replace />}
-        />
-        <Route path="network/devices" element={<NetworkPage />} />
-        <Route path="network/devices/:id" element={<DeviceDetailView />} />
-        <Route path="network/vlans" element={<VLANsPage />} />
-        <Route path="network/vrfs" element={<VRFsPage />} />
-        <Route path="network/vrfs/:id" element={<VRFDetailPage />} />
-        <Route path="network/asns" element={<AsnsPage />} />
-        <Route path="network/asns/:id" element={<AsnDetailPage />} />
-        {/* Vertical network-awareness surfaces (#543): AV over IP (#540),
-            BACnet/IP (#541), OT / industrial (#542). */}
-        <Route path="network/av" element={<AVFlowsPage />} />
-        <Route path="network/bacnet" element={<BACnetDevicesPage />} />
-        <Route path="network/dicom" element={<DICOMPage />} />
-        <Route path="network/e911" element={<E911Page />} />
-        <Route path="network/ot" element={<OTDevicesPage />} />
-        <Route path="network/certificates" element={<CertificatesPage />} />
-        <Route path="network/circuits" element={<CircuitsPage />} />
-        <Route path="network/customers" element={<CustomersPage />} />
-        <Route path="network/looking-glass" element={<LookingGlassPage />} />
-        <Route path="network/multicast" element={<MulticastGroupsPage />} />
-        {/* Old separate-route deep links redirect to the sub-tab so
-            existing bookmarks keep working. */}
-        <Route
-          path="network/multicast/domains"
-          element={<Navigate to="/network/multicast?tab=domains" replace />}
-        />
-        <Route path="network/overlays" element={<OverlaysPage />} />
-        <Route path="network/overlays/:id" element={<OverlayDetailPage />} />
-        <Route path="network/providers" element={<ProvidersPage />} />
-        <Route path="network/services" element={<ServicesPage />} />
-        <Route path="network/sites" element={<SitesPage />} />
-        <Route
-          path="vlans"
-          element={<Navigate to="/network/vlans" replace />}
-        />
-        {/* Legacy device-detail bookmark (/network/:id) — preserve by
-            redirecting to /network/devices/:id. */}
-        <Route path="network/:id" element={<LegacyDeviceRoute />} />
-        <Route path="tools/nmap" element={<NmapToolsPage />} />
-        <Route path="tools/pcap" element={<PacketCapturePage />} />
-        <Route path="tools/network" element={<NetworkToolsPage />} />
-        <Route path="tools/cidr" element={<CidrCalculatorPage />} />
-        <Route path="tools/wake-schedules" element={<WakeSchedulesPage />} />
-        <Route path="security/new-devices" element={<NewDevicesPage />} />
-        <Route path="security/block-sync" element={<BlockSyncPage />} />
-        <Route path="security/firewall-feeds" element={<FirewallFeedsPage />} />
-        <Route path="dhcp" element={<DHCPPage />} />
-        <Route path="dhcp/groups/:groupId/pxe" element={<PXEProfilesPage />} />
-        <Route path="logs" element={<LogsPage />} />
-        <Route path="reports" element={<ReportsPage />} />
-        <Route path="kubernetes" element={<KubernetesPage />} />
-        <Route path="docker" element={<DockerPage />} />
-        <Route path="proxmox" element={<ProxmoxPage />} />
-        <Route path="opnsense" element={<OpnsensePage />} />
-        <Route path="paloalto" element={<PanosPage />} />
-        <Route path="fortinet" element={<FortinetPage />} />
-        <Route path="meraki" element={<MerakiPage />} />
-        <Route path="cloud" element={<CloudPage />} />
-        <Route path="netbird" element={<NetbirdPage />} />
-        <Route path="vsphere" element={<VspherePage />} />
-        <Route path="tailscale" element={<TailscalePage />} />
-        <Route path="unifi" element={<UnifiPage />} />
-        <Route path="unifi/:id" element={<UnifiControllerDetailPage />} />
-        <Route path="admin/users" element={<UsersPage />} />
-        <Route path="admin/groups" element={<GroupsPage />} />
-        <Route path="admin/tenants" element={<TenantsPage />} />
-        <Route path="admin/roles" element={<RolesPage />} />
-        <Route path="admin/audit" element={<AuditPage />} />
-        {/* Configuration → Import hub (#36): one shell with a left sub-nav.
-            The legacy per-importer routes render the same shell with the
-            matching initialTab so existing deep-links keep working (notably
-            the DNS page's navigate("/admin/dns-import", {state: cloudServerId}). */}
-        <Route path="admin/import" element={<ImportPage />} />
-        <Route
-          path="admin/dns-import"
-          element={<ImportPage initialTab="dns" />}
-        />
-        <Route
-          path="admin/dhcp-import"
-          element={<ImportPage initialTab="dhcp" />}
-        />
-        <Route
-          path="admin/netbox-import"
-          element={<ImportPage initialTab="netbox" />}
-        />
-        <Route
-          path="admin/cutover"
-          element={<ImportPage initialTab="cutover" />}
-        />
-        <Route
-          path="admin/ddi-mirror"
-          element={<ImportPage initialTab="ddi_mirror" />}
-        />
-        <Route path="admin/backup" element={<BackupPage />} />
-        <Route
-          path="admin/diagnostics/errors"
-          element={<DiagnosticsErrorsPage />}
-        />
-        <Route path="admin/ai/providers" element={<AIProvidersPage />} />
-        <Route path="admin/ai/prompts" element={<AIPromptsPage />} />
-        <Route path="admin/ai/tools" element={<AIToolCatalogPage />} />
-        <Route path="admin/features" element={<FeaturesPage />} />
-        <Route path="admin/custom-fields" element={<CustomFieldsPage />} />
-        <Route path="admin/ipam/templates" element={<IPAMTemplatesPage />} />
-        <Route path="admin/auth-providers" element={<AuthProvidersPage />} />
-        <Route path="admin/certificates" element={<CertificatesStorePage />} />
-        <Route path="admin/api-tokens" element={<ApiTokensPage />} />
-        <Route path="admin/sessions" element={<SessionsPage />} />
-        <Route path="admin/alerts" element={<AlertsPage />} />
-        <Route path="admin/dns-blocklists" element={<DNSBLPage />} />
-        <Route path="admin/domains" element={<DomainsPage />} />
-        <Route path="admin/domains/:id" element={<DomainDetailPage />} />
-        <Route path="admin/webhooks" element={<WebhooksPage />} />
-        <Route path="admin/change-requests" element={<ChangeRequestsPage />} />
-        {/* #696 self-service portal — deliberately top-level, not under
-            admin/: requesters are ordinary users, not administrators. */}
-        <Route path="requests" element={<RequestsPage />} />
-        <Route path="admin/compliance" element={<CompliancePage />} />
-        <Route path="admin/conformity" element={<ConformityPage />} />
-        <Route path="admin/trash" element={<TrashPage />} />
-        <Route
-          path="admin/platform-insights"
-          element={<PlatformInsightsPage />}
-        />
-        <Route
-          path="admin/failover-channels"
-          element={<Navigate to="/dhcp" replace />}
-        />
-        <Route path="settings" element={<SettingsPage />} />
-        {/* #1360 — catch-all, deliberately a child of the protected layout
-            (react-router ranks `*` below every other match, so its position
-            among the children does not matter): an unknown URL renders
-            inside the app chrome, and a signed-out user is sent to /login by
-            ProtectedRoute like on any other page. Without it <Routes>
-            rendered null — a blank page. */}
-        <Route path="*" element={<NotFoundPage />} />
-      </Route>
-    </Routes>
+          path="/"
+          element={
+            <ProtectedRoute>
+              <AppLayout />
+            </ProtectedRoute>
+          }
+        >
+          <Route index element={<HomeRedirect />} />
+          {/* #2895 — signed-in only: the version, the libraries and the
+              third-party tools are not for someone probing from outside. */}
+          <Route path="about" element={<AboutPage />} />
+          <Route path="account" element={<AccountPage />} />
+          <Route path="appliance" element={<AppliancePage />} />
+          <Route path="appliance/setup" element={<SetupWizardPage />} />
+          <Route path="dashboard" element={<DashboardRoute />} />
+          <Route path="ipam" element={<IPAMPage />} />
+          <Route path="ipam/nat" element={<NATPage />} />
+          <Route path="ipam/stale" element={<StaleIPReportPage />} />
+          <Route path="ipam/plans" element={<SubnetPlannerListPage />} />
+          <Route path="ipam/plans/:id" element={<SubnetPlannerEditorPage />} />
+          <Route path="dns" element={<DNSPage />} />
+          <Route path="dns/pools" element={<DNSPoolsPage />} />
+          <Route path="dns/dnssec-policies" element={<DNSSECPoliciesPage />} />
+          {/* Network section — Devices / VLANs / VRFs / ASNs. The old top-
+              level /network and /vlans paths redirect here so existing
+              bookmarks keep working. See issue #84. */}
+          <Route
+            path="network"
+            element={<Navigate to="/network/devices" replace />}
+          />
+          <Route path="network/devices" element={<NetworkPage />} />
+          <Route path="network/devices/:id" element={<DeviceDetailView />} />
+          <Route path="network/vlans" element={<VLANsPage />} />
+          <Route path="network/vrfs" element={<VRFsPage />} />
+          <Route path="network/vrfs/:id" element={<VRFDetailPage />} />
+          <Route path="network/asns" element={<AsnsPage />} />
+          <Route path="network/asns/:id" element={<AsnDetailPage />} />
+          {/* Vertical network-awareness surfaces (#543): AV over IP (#540),
+              BACnet/IP (#541), OT / industrial (#542). */}
+          <Route path="network/av" element={<AVFlowsPage />} />
+          <Route path="network/bacnet" element={<BACnetDevicesPage />} />
+          <Route path="network/dicom" element={<DICOMPage />} />
+          <Route path="network/e911" element={<E911Page />} />
+          <Route path="network/ot" element={<OTDevicesPage />} />
+          <Route path="network/certificates" element={<CertificatesPage />} />
+          <Route path="network/circuits" element={<CircuitsPage />} />
+          <Route path="network/customers" element={<CustomersPage />} />
+          <Route path="network/looking-glass" element={<LookingGlassPage />} />
+          <Route path="network/multicast" element={<MulticastGroupsPage />} />
+          {/* Old separate-route deep links redirect to the sub-tab so
+              existing bookmarks keep working. */}
+          <Route
+            path="network/multicast/domains"
+            element={<Navigate to="/network/multicast?tab=domains" replace />}
+          />
+          <Route path="network/overlays" element={<OverlaysPage />} />
+          <Route path="network/overlays/:id" element={<OverlayDetailPage />} />
+          <Route path="network/providers" element={<ProvidersPage />} />
+          <Route path="network/services" element={<ServicesPage />} />
+          <Route path="network/sites" element={<SitesPage />} />
+          <Route
+            path="vlans"
+            element={<Navigate to="/network/vlans" replace />}
+          />
+          {/* Legacy device-detail bookmark (/network/:id) — preserve by
+              redirecting to /network/devices/:id. */}
+          <Route path="network/:id" element={<LegacyDeviceRoute />} />
+          <Route path="tools/nmap" element={<NmapToolsPage />} />
+          <Route path="tools/pcap" element={<PacketCapturePage />} />
+          <Route path="tools/network" element={<NetworkToolsPage />} />
+          <Route path="tools/cidr" element={<CidrCalculatorPage />} />
+          <Route path="tools/wake-schedules" element={<WakeSchedulesPage />} />
+          <Route path="security/new-devices" element={<NewDevicesPage />} />
+          <Route path="security/block-sync" element={<BlockSyncPage />} />
+          <Route
+            path="security/firewall-feeds"
+            element={<FirewallFeedsPage />}
+          />
+          <Route path="dhcp" element={<DHCPPage />} />
+          <Route
+            path="dhcp/groups/:groupId/pxe"
+            element={<PXEProfilesPage />}
+          />
+          <Route path="logs" element={<LogsPage />} />
+          <Route path="reports" element={<ReportsPage />} />
+          <Route path="kubernetes" element={<KubernetesPage />} />
+          <Route path="docker" element={<DockerPage />} />
+          <Route path="proxmox" element={<ProxmoxPage />} />
+          <Route path="opnsense" element={<OpnsensePage />} />
+          <Route path="paloalto" element={<PanosPage />} />
+          <Route path="fortinet" element={<FortinetPage />} />
+          <Route path="meraki" element={<MerakiPage />} />
+          <Route path="cloud" element={<CloudPage />} />
+          <Route path="netbird" element={<NetbirdPage />} />
+          <Route path="vsphere" element={<VspherePage />} />
+          <Route path="tailscale" element={<TailscalePage />} />
+          <Route path="unifi" element={<UnifiPage />} />
+          <Route path="unifi/:id" element={<UnifiControllerDetailPage />} />
+          <Route path="admin/users" element={<UsersPage />} />
+          <Route path="admin/groups" element={<GroupsPage />} />
+          <Route path="admin/tenants" element={<TenantsPage />} />
+          <Route path="admin/roles" element={<RolesPage />} />
+          <Route path="admin/audit" element={<AuditPage />} />
+          {/* Configuration → Import hub (#36): one shell with a left sub-nav.
+              The legacy per-importer routes render the same shell with the
+              matching initialTab so existing deep-links keep working (notably
+              the DNS page's navigate("/admin/dns-import", {state: cloudServerId}). */}
+          <Route path="admin/import" element={<ImportPage />} />
+          <Route
+            path="admin/dns-import"
+            element={<ImportPage initialTab="dns" />}
+          />
+          <Route
+            path="admin/dhcp-import"
+            element={<ImportPage initialTab="dhcp" />}
+          />
+          <Route
+            path="admin/netbox-import"
+            element={<ImportPage initialTab="netbox" />}
+          />
+          <Route
+            path="admin/cutover"
+            element={<ImportPage initialTab="cutover" />}
+          />
+          <Route
+            path="admin/ddi-mirror"
+            element={<ImportPage initialTab="ddi_mirror" />}
+          />
+          <Route path="admin/backup" element={<BackupPage />} />
+          <Route
+            path="admin/diagnostics/errors"
+            element={<DiagnosticsErrorsPage />}
+          />
+          <Route path="admin/ai/providers" element={<AIProvidersPage />} />
+          <Route path="admin/ai/prompts" element={<AIPromptsPage />} />
+          <Route path="admin/ai/tools" element={<AIToolCatalogPage />} />
+          <Route path="admin/features" element={<FeaturesPage />} />
+          <Route path="admin/custom-fields" element={<CustomFieldsPage />} />
+          <Route path="admin/ipam/templates" element={<IPAMTemplatesPage />} />
+          <Route path="admin/auth-providers" element={<AuthProvidersPage />} />
+          <Route
+            path="admin/certificates"
+            element={<CertificatesStorePage />}
+          />
+          <Route path="admin/api-tokens" element={<ApiTokensPage />} />
+          <Route path="admin/sessions" element={<SessionsPage />} />
+          <Route path="admin/alerts" element={<AlertsPage />} />
+          <Route path="admin/dns-blocklists" element={<DNSBLPage />} />
+          <Route path="admin/domains" element={<DomainsPage />} />
+          <Route path="admin/domains/:id" element={<DomainDetailPage />} />
+          <Route path="admin/webhooks" element={<WebhooksPage />} />
+          <Route
+            path="admin/change-requests"
+            element={<ChangeRequestsPage />}
+          />
+          {/* #696 self-service portal — deliberately top-level, not under
+              admin/: requesters are ordinary users, not administrators. */}
+          <Route path="requests" element={<RequestsPage />} />
+          <Route path="admin/compliance" element={<CompliancePage />} />
+          <Route path="admin/conformity" element={<ConformityPage />} />
+          <Route path="admin/trash" element={<TrashPage />} />
+          <Route
+            path="admin/platform-insights"
+            element={<PlatformInsightsPage />}
+          />
+          <Route
+            path="admin/failover-channels"
+            element={<Navigate to="/dhcp" replace />}
+          />
+          <Route path="settings" element={<SettingsPage />} />
+          {/* #1360 — catch-all, deliberately a child of the protected layout
+              (react-router ranks `*` below every other match, so its position
+              among the children does not matter): an unknown URL renders
+              inside the app chrome, and a signed-out user is sent to /login by
+              ProtectedRoute like on any other page. Without it <Routes>
+              rendered null — a blank page. */}
+          <Route path="*" element={<NotFoundPage />} />
+        </Route>
+      </Routes>
+      <CopyFailedDialog />
+    </>
   );
 }

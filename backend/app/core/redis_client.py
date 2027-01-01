@@ -40,6 +40,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import re
+import socket
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -47,6 +49,7 @@ import redis as redis_sync
 import redis.asyncio as aioredis
 from redis.asyncio.sentinel import MasterNotFoundError as AsyncMasterNotFoundError
 from redis.asyncio.sentinel import Sentinel
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.sentinel import MasterNotFoundError
 from redis.sentinel import Sentinel as SentinelSync
 
@@ -87,23 +90,114 @@ def _quiet_master_errors() -> None:
 
     @functools.wraps(sync_discover)
     def discover_master(self: Any, service_name: str, *args: Any, **kwargs: Any) -> Any:
+        _lookup.names_lost = 0
         try:
-            return sync_discover(self, service_name, *args, **kwargs)
+            master = sync_discover(self, service_name, *args, **kwargs)
         except MasterNotFoundError as exc:
             raise MasterNotFoundError(_short_master_message(service_name, exc)) from None
+        finally:
+            _lookup.names_lost = None
+        _remember_who_answered(self)
+        return master
 
     @functools.wraps(async_discover)
     async def discover_master_async(self: Any, service_name: str, *args: Any, **kwargs: Any) -> Any:
         try:
-            return await async_discover(self, service_name, *args, **kwargs)
+            master = await async_discover(self, service_name, *args, **kwargs)
         except AsyncMasterNotFoundError as exc:
             raise AsyncMasterNotFoundError(_short_master_message(service_name, exc)) from None
+        _remember_who_answered(self)
+        return master
 
     SentinelSync.discover_master = discover_master  # type: ignore[method-assign]
     Sentinel.discover_master = discover_master_async  # type: ignore[method-assign]
 
 
 _quiet_master_errors()
+
+# The Sentinel that named a master last, in this process (#7103).
+_answered_last: tuple[str, int] | None = None
+
+
+def _name_and_port(at: Any) -> tuple[str, int]:
+    """One Sentinel, however it is written: Celery's addresses have a dot at
+    the end of its name, ``REDIS_URL`` has none."""
+    return at[0].rstrip("."), int(at[1])
+
+
+def _remember_who_answered(client: Any) -> None:
+    """redis-py has just put the Sentinel that answered at the top of its list."""
+    global _answered_last
+    at = client.sentinels[0].connection_pool.connection_kwargs
+    _answered_last = _name_and_port((at["host"], at["port"]))
+
+
+def _begin_with_who_answered_last(sentinel_class: Any) -> None:
+    """Let each new client of ``sentinel_class`` ask first the Sentinel that
+    another client had the last answer from.
+
+    A client asks in the order of its list and waits two seconds for each
+    Sentinel of a lost node. redis-py remembers who answered, but only within
+    one client, and kombu makes two for every channel. While the first Sentinel
+    of the list was gone, each job on a new connection took four seconds to
+    send, and the worker's liveness probe thirteen (#7103).
+    """
+    init = sentinel_class.__init__
+
+    @functools.wraps(init)
+    def init_in_turn(self: Any, sentinels: Any, *args: Any, **kwargs: Any) -> None:
+        in_turn = sorted(sentinels, key=lambda at: _name_and_port(at) != _answered_last)
+        init(self, in_turn, *args, **kwargs)
+
+    sentinel_class.__init__ = init_in_turn
+
+
+for _sentinel_class in (SentinelSync, Sentinel):
+    _begin_with_who_answered_last(_sentinel_class)
+
+
+class _Lookup(threading.local):
+    """The lookup of the master that this thread is at."""
+
+    # Sentinels' names that DNS had no answer for. None: at no lookup.
+    names_lost: int | None = None
+
+
+_lookup = _Lookup()
+
+
+def _give_up_when_dns_is_away() -> None:
+    """A lookup asks no more Sentinels after two whose names the cluster's DNS
+    had no answer for (#7103).
+
+    Such a name holds the lookup for seconds, which no socket timeout bounds,
+    and a third would most likely do so too. With two, a lookup takes no longer
+    than when Celery's addresses had one name, which the resolver tried twice,
+    and a worker makes ten lookups while it stops (``DNS_LOOKUP_STALL_S`` in
+    celery_app.py). Only for clients that are not async: Celery builds those.
+
+    Nothing else counts. When DNS answers, and the node behind the name is gone
+    or its Sentinel is silent, the next one is asked, to the last of them. So it
+    is when DNS does not know the name, because that node is not ready.
+    """
+    ask = redis_sync.Redis.sentinel_masters
+
+    @functools.wraps(ask)
+    def sentinel_masters(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if _lookup.names_lost == 2:
+            raise RedisConnectionError("not asked, DNS had no answer for two others")
+        try:
+            return ask(self, *args, **kwargs)
+        except RedisConnectionError as exc:
+            unanswered = getattr(exc.__context__, "errno", None) == socket.EAI_AGAIN
+            if unanswered and _lookup.names_lost is not None:
+                _lookup.names_lost += 1
+            raise
+
+    redis_sync.Redis.sentinel_masters = sentinel_masters  # type: ignore[method-assign]
+
+
+_give_up_when_dns_is_away()
 
 
 def _with_default_timeouts(kwargs: dict[str, Any]) -> dict[str, Any]:

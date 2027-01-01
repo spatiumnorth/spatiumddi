@@ -343,9 +343,10 @@ class PlatformSettings(Base):
     # Scheduled "pull leases from DHCP server" — counterpart to the DNS
     # pull-from-server setting above, but for lease reads (Windows DHCP
     # WinRM today). Beat fires every 60s; task gates on these so the UI can
-    # change cadence without restarting celery-beat. Additive-only: lease
-    # rows are upserted by (server_id, ip_address); mirrored IPAM rows are
-    # removed by the existing lease-cleanup sweep when expires_at passes.
+    # change cadence without restarting celery-beat. Set-reconcile, not
+    # additive: lease rows are upserted by (server_id, ip_address), and what
+    # the server no longer lists is deleted with its IPAM mirror (Windows:
+    # pools and reservations too; see services/dhcp/pull_leases.py).
     dhcp_pull_leases_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Interval in *seconds* (was minutes pre-b2f7e91d3c48). Beat ticks every
     # 10 s now, so values down to ~10 s take effect as configured; anything

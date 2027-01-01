@@ -143,6 +143,7 @@ The `DNS_REQUIRE_AGENT_APPROVAL` environment variable (default **false** for hom
 - Agent receives `200` and a token, but config polls answer `{"pending_approval": true, "etag": null}` with an `X-Spatium-Pending-Approval: 1` header.
 - No config is served.
 - Heartbeats still accepted (for telemetry).
+- Every other agent route answers `425 Too Early`: nothing the server reports is stored, and no record change is queued for it. The agent keeps what it could not send in its spool and sends it after the approval (within the spool's size and age limits). On approval the server renders every zone again from the database.
 
 The hold is cleared through the API with `POST /api/v1/dns/groups/{group_id}/servers/{server_id}/approve` (superadmin; the DNS twin of `POST /api/v1/dhcp/servers/{id}/approve`), which sets `pending_approval=false`, writes a `dns.server.approve` audit event and wakes the agent so its next config poll serves the bundle. The row keeps the fingerprint the agent re-registered with, so approving accepts that identity (spatiumddi#1121).
 
@@ -171,6 +172,17 @@ the row's daemon / config-apply / spool state. A persisting episode shows
 the **Duplicate agent** chip on the DHCP server and raises the default-on
 `dhcp_agent_duplicate_instance` alert. An agent that sends no id (older
 than these changes) is never judged and registers and polls as before.
+
+A **second machine under a server name already in use** has its own
+`agent_id` and reaches the server by name (DHCP: any group; DNS: the same
+group). Its registration is answered with the same `409` while the server's
+own agent was heard from within the last minute
+([#7220](https://github.com/spatiumnorth/spatiumddi/issues/7220)), and it is
+let in by itself once that agent has been silent for that long, which is also
+how a replaced machine or a lost state directory recovers. An appliance
+whose DNS engine was switched is such a replacement: the new engine registers
+once the old one has been silent for a minute. With agent approval on, a new
+identity waits for approval instead, as before. Give every machine its own server name (`DNS_HOSTNAME` / `DHCP_HOSTNAME`).
 
 ### Alternatives considered
 
@@ -747,7 +759,7 @@ before (and every in-memory buffer was lost on an agent restart besides).
 | Streams | DNS: `query_log`, `metrics`. (DHCP: `dhcp_log`, `lease_events`, `metrics`, `mac_sightings`, `fingerprints`, `ra_observations`, `discover_rates` — see [`DHCP.md`](../features/DHCP.md).) |
 | `AGENT_SPOOL_ENABLED` | Default `true`. `false` restores the pre-#1077 drop behaviour — kept for the negative control in tests, not as a tuning knob. |
 | `AGENT_SPOOL_MAX_BYTES` | Default `268435456` (256 MiB), shared across the agent's streams by fixed weights. At the cap the **oldest** batches are trimmed and counted. Keep it well under the agent state volume (the Helm chart's `storage.agentState` defaults to 1 Gi, and PowerDNS also keeps `pdns.log` in that directory). |
-| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. |
+| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. Raising it brings back no older log lines, as the control plane refuses lines past its own retention. Raised past that retention plus 2 days, or set to `0` (no limit), a batch replayed later than that can store its blocklist (RPZ) hits a second time. |
 
 **Ordering.** A live batch never overtakes the backlog: while anything is
 spooled, new batches queue behind it. Drain stops at the first failure so a
@@ -760,7 +772,8 @@ the batch in flight when the control plane went away — committed, but its
 response lost — is answered `{"status": "ok", "duplicate": true}` on replay
 and inserts nothing. This matters most for metrics, which accumulate per
 bucket: an undeduplicated replay would double a minute of traffic. Receipts
-are kept 35 days (pruned by the hourly log sweep). A body without `batch_id`
+are kept 35 days, those of log batches for the log retention (at least 24 h)
+plus 2 days (pruned by the hourly log sweep). A body without `batch_id`
 (a pre-#1077 agent) is ingested exactly as before. A 4xx that is not about
 auth or rate-limiting is a verdict on the batch, so that one batch is dropped
 rather than jamming everything queued behind it. A batch that keeps drawing a
@@ -871,7 +884,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 
 - Control plane marks `DNSServer.status = unreachable` if no heartbeat for **3 × heartbeat_interval** (90 s default).
 - UI: the existing server-group view shows colored status dots; a new "Last seen" column uses `last_health_check_at`.
-- A Celery beat job `dns_agent_stale_sweep` runs every 60 s, flips statuses, emits an audit entry, and triggers notifications (Phase 4).
+- A Celery beat job `dns_agent_stale_sweep` runs every 60 s, flips statuses, emits an audit entry, and triggers notifications (Phase 4). It also starts the removal of a deleted server again when that has not come to its end after five minutes (see [DNS.md](../features/DNS.md#designating-the-group-primary-934)).
 - Metrics: the control plane emits a per-server up series and a config-apply series (`spatiumddi_dns_server_up`, `spatiumddi_dns_server_config_apply_ok`, labelled `server_id, server, group`; [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)), but no config-lag, zone-serial or failed-op series; the heartbeat age, config apply status and per-server zone serials are on the server row in the console and the API. The agent does not expose a scrape endpoint, which keeps it egress-only. See [OBSERVABILITY.md](../OBSERVABILITY.md#dns-agent-telemetry).
 
 ---

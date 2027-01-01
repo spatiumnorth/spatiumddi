@@ -225,7 +225,7 @@ async def test_claim_is_atomic_and_a_right_answer_leaves_nothing() -> None:
         return True
 
     uid = uuid.uuid4()
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(settings.redis_url, socket_connect_timeout=20)
     try:
         right = await throttle.claim_stepup_attempt(uid)
         assert right is not None

@@ -106,7 +106,7 @@ async def _clean_budget():
     sure nothing is left behind."""
     keys: list[str] = []
     yield keys
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(settings.redis_url, socket_connect_timeout=20)
     try:
         for k in keys:
             await r.delete(k)
@@ -115,7 +115,7 @@ async def _clean_budget():
 
 
 async def _failures(user: User) -> int:
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(settings.redis_url, socket_connect_timeout=20)
     try:
         v = await r.get(_stepup_key(user.id))
         return int(v) if v is not None else 0

@@ -176,6 +176,31 @@ def untouched_gateway_row() -> ColumnElement[bool]:
     )
 
 
+def add_boundary_rows(
+    db: AsyncSession,
+    subnet: Subnet,
+    net: IPNetwork,
+    *,
+    created_by_user_id: uuid.UUID | None,
+) -> list[str]:
+    """Add the network and broadcast rows alone, for a create that may have no
+    gateway to reserve (the DHCP import, #6663). Returns the addresses added.
+    Does not flush."""
+    created: list[str] = []
+    for addr, row_status, desc in boundary_rows(net):
+        db.add(
+            IPAddress(
+                subnet_id=subnet.id,
+                address=addr,
+                status=row_status,
+                description=desc,
+                created_by_user_id=created_by_user_id,
+            )
+        )
+        created.append(addr)
+    return created
+
+
 async def create_placeholder_rows(
     db: AsyncSession,
     subnet: Subnet,
@@ -189,18 +214,7 @@ async def create_placeholder_rows(
     Subnet. The caller decides whether the subnet takes them
     (``has_boundary_rows``, and ``skip_auto_addresses`` on New Subnet).
     Returns ``(addresses created, gateway row)``. Does not flush."""
-    created: list[str] = []
-    for addr, row_status, desc in boundary_rows(net):
-        db.add(
-            IPAddress(
-                subnet_id=subnet.id,
-                address=addr,
-                status=row_status,
-                description=desc,
-                created_by_user_id=created_by_user_id,
-            )
-        )
-        created.append(addr)
+    created = add_boundary_rows(db, subnet, net, created_by_user_id=created_by_user_id)
     gw_addr = gateway or str(net.network_address + 1)
     gw_row = IPAddress(
         subnet_id=subnet.id,

@@ -9,6 +9,8 @@ import {
   type PlatformSettings,
   type SshAuthorizedKey,
 } from "@/lib/api";
+import { StepUpSection } from "@/components/StepUpSection";
+import { useHostStepUp } from "@/components/useHostStepUp";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { SettingsRow } from "@/components/SettingsRow";
 import { Toggle } from "@/components/ui/toggle";
@@ -103,6 +105,7 @@ export function SSHSection({
 
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const stepUp = useHostStepUp();
   const [confirmLockout, setConfirmLockout] = useState<string | null>(null);
   const [confirmConsoleOnly, setConfirmConsoleOnly] = useState<string | null>(
     null,
@@ -124,8 +127,10 @@ export function SSHSection({
   );
 
   const mutation = useMutation({
-    mutationFn: (patch: Partial<PlatformSettings>) => settingsApi.update(patch),
+    mutationFn: (patch: Partial<PlatformSettings>) =>
+      settingsApi.update({ ...patch, ...stepUp.body }),
     onSuccess: (updated) => {
+      stepUp.reset();
       qc.setQueryData(["settings"], updated);
       // #1013 — the door report is derived from BOTH settings, so an SSH
       // save makes it stale. Without this the Firewall tab keeps rendering
@@ -149,6 +154,10 @@ export function SSHSection({
       // always "Request failed with status code 422" and never the FastAPI
       // detail, so matching on it below would never fire and the
       // acknowledgement would be unreachable from the UI entirely.
+      if (stepUp.asked(err)) {
+        setSaveErr(null);
+        return;
+      }
       const msg = formatApiError(err, "Failed to save");
       // Both self-lockout pre-flights are questions, not failures — surface
       // each as a confirmation the operator can accept, carrying the
@@ -524,6 +533,15 @@ export function SSHSection({
           </div>
         )}
       </div>
+
+      {stepUp.needed && (
+        <div className="mt-4">
+          <StepUpSection
+            reason="This change lets someone new reach the appliance hosts. Confirm that it is you, then save again."
+            {...stepUp.fields}
+          />
+        </div>
+      )}
 
       <div className="mt-4 flex items-center gap-3 border-t pt-4">
         <button

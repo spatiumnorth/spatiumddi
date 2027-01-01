@@ -17,15 +17,17 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import structlog
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup, stepup_attempt
+from app.api.v1.auth.router import _app_base_url
 from app.core.auth.backup_list import split_backup_list
 from app.core.auth.ldap import test_connection as ldap_test_connection
+from app.core.auth.number_config import number_field_errors
 from app.core.auth.oidc import invalidate_caches as oidc_invalidate_caches
 from app.core.auth.oidc import probe_discovery as oidc_probe_discovery
 from app.core.auth.radius import test_connection as radius_test_connection
@@ -42,7 +44,6 @@ from app.models.auth_provider import (
     AuthGroupMapping,
     AuthProvider,
 )
-from app.models.settings import PlatformSettings
 from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.provider_sign_in import (
     SIGN_IN_ORDER,
@@ -204,6 +205,13 @@ async def _get_provider_or_404(db: DB, provider_id: uuid.UUID) -> AuthProvider:
     return p
 
 
+def _refuse_bad_numbers(provider_type: str, config: dict[str, Any]) -> None:
+    """422 naming each number setting that sign-in could not use (#6302)."""
+    errors = number_field_errors(provider_type, config)
+    if errors:
+        raise HTTPException(status_code=422, detail="; ".join(errors))
+
+
 # ── Provider endpoints ────────────────────────────────────────────────────────
 
 
@@ -239,6 +247,7 @@ async def create_provider(body: ProviderCreate, db: DB, user: SuperAdmin) -> Pro
     existing = await db.execute(select(AuthProvider).where(AuthProvider.name == body.name))
     if existing.scalar_one_or_none() is not None:
         raise HTTPException(status_code=409, detail="A provider with that name already exists")
+    _refuse_bad_numbers(body.type, body.config)
 
     # An enabled password-type provider is handed what people type at sign-in,
     # wherever it sits in the order. Before anything is written, as on update.
@@ -472,6 +481,7 @@ async def update_provider(
     provider = await _get_provider_or_404(db, provider_id)
 
     if body.config is not None:
+        _refuse_bad_numbers(provider.type, body.config)
         _require_secret_for_new_address(provider, body.config, body.secrets)
 
     # A session alone must not point a provider that reaches superadmin at a
@@ -681,6 +691,7 @@ async def _run_probe(
     body_username: str | None,
     body_password: str | None,
     db: DB,
+    request: Request,
 ) -> dict[str, Any]:
     """Dispatch a test probe for an in-memory or persisted provider. Returns
     the raw ``{ok, message, details}`` dict from the per-type probe."""
@@ -698,11 +709,11 @@ async def _run_probe(
         except TimeoutError:
             return {"ok": False, "message": "OIDC discovery probe timed out", "details": {}}
     if provider.type == "saml":
-        settings_row = await db.get(PlatformSettings, 1)
-        base_url = (settings_row.app_base_url if settings_row else "").rstrip("/")
+        # The address sign-in and /metadata use (#6772).
+        base_url = await _app_base_url(db, request)
         try:
             return await asyncio.wait_for(
-                saml_probe_metadata(provider, base_url or "http://localhost"),
+                saml_probe_metadata(provider, base_url),
                 timeout=15,
             )
         except TimeoutError:
@@ -782,6 +793,7 @@ async def _test_provider(
     provider: AuthProvider,
     username: str | None,
     password: str | None,
+    request: Request,
     *,
     saved: AuthProvider | None,
     form: bool,
@@ -839,12 +851,12 @@ async def _test_provider(
             await db.commit()
 
         async with stepup_attempt(user, on_blocked=refused) as attempt:
-            report = await _run_probe(provider, username, password, db)
+            report = await _run_probe(provider, username, password, db, request)
             rejected = (report.get("details") or {}).get("user_bind") == "rejected"
             if not rejected:
                 attempt.passed()
     else:
-        report = await _run_probe(provider, username, password, db)
+        report = await _run_probe(provider, username, password, db, request)
         rejected = False
 
     dn = (report.get("details") or {}).get("dn")
@@ -866,6 +878,7 @@ async def _test_provider(
 @router.post("/test", response_model=TestConnectionResponse)
 async def test_unsaved_provider(
     body: TestUnsavedRequest,
+    request: Request,
     db: DB,
     user: SuperAdmin,
 ) -> TestConnectionResponse:
@@ -902,7 +915,7 @@ async def test_unsaved_provider(
         auto_update_users=False,
     )
     return await _test_provider(
-        db, user, transient, body.username, body.password, saved=saved, form=True
+        db, user, transient, body.username, body.password, request, saved=saved, form=True
     )
 
 
@@ -910,12 +923,13 @@ async def test_unsaved_provider(
 async def test_provider(
     provider_id: uuid.UUID,
     body: TestConnectionRequest,
+    request: Request,
     db: DB,
     user: SuperAdmin,
 ) -> TestConnectionResponse:
     provider = await _get_provider_or_404(db, provider_id)
     return await _test_provider(
-        db, user, provider, body.username, body.password, saved=provider, form=False
+        db, user, provider, body.username, body.password, request, saved=provider, form=False
     )
 
 

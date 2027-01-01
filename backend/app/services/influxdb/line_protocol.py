@@ -9,6 +9,10 @@ they live in one place:
 * **tag key, tag value, field key** — escape ``,``, ``=`` and space.
 * **string field value** — wrap in double quotes, escape ``"`` and ``\\``.
 * newlines are illegal anywhere; they terminate the point.
+* a backslash before ``,``, ``=`` or space takes away its meaning and
+  cannot itself be escaped, so a tag key or value may not end in one:
+  trailing backslashes are dropped (#6685). The ``*_id`` tags keep the
+  series apart.
 
 Integers are suffixed ``i`` (InfluxDB's integer field type); floats are
 written bare. Booleans render as ``true`` / ``false``.
@@ -84,9 +88,8 @@ def render_point(point: Point) -> str:
     if not point.fields:
         raise ValueError(f"point {point.measurement!r} has no fields")
     head = escape_measurement(point.measurement)
-    tag_parts = [
-        f"{escape_key(k)}={escape_key(v)}" for k, v in sorted(point.tags.items()) if v != ""
-    ]
+    tags = {k: v.rstrip("\\") for k, v in point.tags.items()}
+    tag_parts = [f"{escape_key(k)}={escape_key(v)}" for k, v in sorted(tags.items()) if v != ""]
     if tag_parts:
         head = head + "," + ",".join(tag_parts)
     field_parts = [

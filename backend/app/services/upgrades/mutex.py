@@ -76,6 +76,10 @@ class LeaseUnknownError(RuntimeError):
     neither conclude it lost it nor that it is free."""
 
 
+class LeaseLostError(RuntimeError):
+    """The Lease names another holder, or nobody (#7249)."""
+
+
 def _identity() -> str:
     """The pod's hostname (k8s sets it to the pod name).
 
@@ -286,6 +290,32 @@ def read_state_strict(*, namespace: str | None = None) -> LeaseState:
     if status != 200 or body is None:
         raise LeaseUnknownError(f"lease read returned {status}")
     return _parse_lease(body)
+
+
+def confirm_held(holder: str, *, namespace: str | None = None) -> None:
+    """Return only if ``holder`` holds the Lease now, for a drive that is about to
+    write late (#7249): while the kubeapi was away another may have taken over.
+
+    :class:`LeaseLostError`: the Lease names somebody else, or nobody.
+    ``KubeapiUnavailableError``, in words that ``kubeapi_retry`` can judge: the
+    kubeapi did not say, or the Lease has run out under this holder's name. The
+    drive's renewal goes on beside it and takes such a Lease back (#1713), unless
+    another drive is faster, so that is a question to ask again.
+    """
+    if k8s.get_config() is None:
+        return  # docker-compose: no Lease to hold
+    status, body = k8s.get_lease(LEASE_NAME, namespace=namespace)
+    if status != 404 and (status != 200 or body is None):
+        raise k8s.KubeapiUnavailableError(f"kubeapi status {status}: read of the upgrade Lease")
+    state = _parse_lease(body)
+    if state.holder != holder:
+        raise LeaseLostError(
+            f"this run no longer holds the upgrade Lease (held by {state.holder or 'nobody'})"
+        )
+    if state.expired:
+        raise k8s.KubeapiUnavailableError(
+            "kubeapi says that this run's upgrade Lease has run out, and it is not renewed yet"
+        )
 
 
 def renew(

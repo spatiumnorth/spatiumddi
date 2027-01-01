@@ -355,9 +355,9 @@ def test_sigterm_during_the_idle_wait_exits_at_once_and_leaves_the_daemon(
     agent_cfg: AgentConfig, monkeypatch
 ) -> None:
     """#5596: the daemon keeps answering until the container is torn down. The
-    handler only sets an event (it never raises into whatever the main thread
-    is doing); the idle wait is ``Event.wait``, so a SIGTERM mid-wait ends the
-    tick immediately instead of up to a second later."""
+    handler only leaves a note (it never raises into whatever the main thread
+    is doing); the idle wait takes it, so a SIGTERM mid-wait ends the tick
+    immediately instead of up to a second later."""
     import signal as _signal
     import time as _time
 
@@ -398,7 +398,7 @@ def test_sigterm_during_the_idle_wait_exits_at_once_and_leaves_the_daemon(
         "DnssecGuard",
     ):
         monkeypatch.setattr(supervisor, n, _Idle)
-    # The REAL idle wait, widened so only the event can end it early.
+    # The REAL idle wait, widened so only the signal can end it early.
     real_wait = supervisor._idle_wait
     monkeypatch.setattr(supervisor, "_idle_wait", lambda ev, s: real_wait(ev, 30.0))
     saved = _signal.getsignal(_signal.SIGTERM)

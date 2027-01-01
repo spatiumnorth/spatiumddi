@@ -107,8 +107,7 @@ async def test_a_template_and_a_bulk_edit_cannot_turn_it_on(client: AsyncClient,
     await db_session.commit()
     body = _new(a, "10.50.4.0/24", template_id=str(template.id))
     r = await send(client, db_session, "POST", "/api/v1/ipam/subnets", a.headers, json=body)
-    assert r.status_code == 201, r.text
-    assert r.json()["discovery_enabled"] is False
+    assert r.status_code == 403, r.text  # #6529: no template at all
     r = await send(
         client,
         db_session,

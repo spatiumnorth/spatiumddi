@@ -16,7 +16,8 @@ SpatiumDDI's auth stack has three layers:
    any mix of enabled external providers. All external providers funnel
    through a unified `sync_external_user()` that creates / updates the
    local `User` and replaces their group membership from the provider's
-   group mappings. A login with **no** group mapping match is rejected.
+   group mappings (a [tenant-bound group](#tenants-and-tenant-users-4263) added
+   by hand is kept). A login with **no** group mapping match is rejected.
 2. **Session** — the login handler issues a short-lived JWT access token
    (15 min default) and a longer-lived rotating refresh token stored as a
    hashed row in `user_session`.
@@ -71,7 +72,9 @@ unknown name, whose time also includes the round trips to the providers.
   refresh cookie AFTER the grace window below means a second holder of the
   cookie (RFC 9700 §4.14). The live end of that rotation chain is revoked, so
   neither holder keeps a session, a `session.refresh_reuse_detected` audit row
-  is written (result `denied`), and the request gets a 401. Inside the grace
+  is written (result `denied`), and the request gets a 401. If the live end
+  cannot be found (the chain's rows are damaged), every live session of the
+  account is revoked and the audit row says `chain_broken`. Inside the grace
   window it is treated as two tabs racing, not theft. Trade-off: a client
   that loses a refresh response and retries after more than 10 seconds is
   signed out and must sign in again.
@@ -114,7 +117,12 @@ unknown name, whose time also includes the round trips to the providers.
     one at the same moment either finishes first (and its successor is
     revoked with the rest) or waits and is refused. A force-logout from the
     session viewer follows a row that was rotated after the list was
-    fetched to its live successor, and revokes that.
+    fetched to its live successor, however many rotations later, and
+    revokes that; a refresh of the same user waits for it, and it waits
+    for one already running. When the successor cannot be followed (the
+    rows are damaged) it answers `409`, records a `session.revoked` audit
+    row with result `failure`, and revokes nothing: reload the list and
+    revoke the user's sessions shown there.
 - **A password change or an admin reset revokes sessions, not API tokens**
   (#1359). API tokens are long-lived credentials separate from the password,
   so a self-service change (`POST /auth/change-password`) and an admin reset
@@ -147,7 +155,7 @@ says nothing about whether the account exists.
 | Budget | Limit | Keyed by |
 |---|---|---|
 | Per source | 30 attempts / 60 s (`_LOGIN_RL_MAX` in `app/core/auth_throttle.py`). Shared with `/auth/login/mfa` and the approvals break-glass | The client address: an IPv4 address as itself, an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as its IPv4 address, any other IPv6 address as its **/64**. A single host is routinely handed a whole /64, so counting each /128 separately gave it a fresh budget per address |
-| Per username | 20 failed passwords / 15 min (`LOGIN_FAIL_MAX_PER_USERNAME`) | The submitted name, lower-cased, **whether or not an account has it** |
+| Per username | 20 failed passwords / 15 min (`LOGIN_FAIL_MAX_PER_USERNAME`) | The submitted name, whatever its letter case, **whether or not an account has it** |
 | Install-wide | 500 failed passwords / 15 min (`LOGIN_FAIL_MAX_GLOBAL`) | Nothing: one counter for the install |
 
 The per-username and install-wide budgets count failures only. The attempt
@@ -291,7 +299,7 @@ session alone doesn't prove and an SSO account has no local password.
   | Change password (`POST /auth/change-password`) | `400` | `change_password` |
   | Appliance delete and permanent delete | `403` | `appliance.delete_denied`, `appliance.permanent_delete_denied` |
   | Factory reset | `401` | `factory_reset_denied` |
-  | The operator step-up (secret reveals, API token mint and edit, superadmin grants) | `403` | the endpoint's own |
+  | The operator step-up (secret reveals, API token mint and edit, superadmin grants, [backup and restore](SYSTEM_ADMIN.md#what-asks-you-to-confirm-again)) | `403` | the endpoint's own |
   | Approval-control break-glass | `403` | the break-glass row |
   | MFA enrolment begin, disable, recovery-code regeneration | `403` | `mfa.enrol_begin`, `mfa.disable`, `mfa.recovery_regenerate` |
   | MFA enrolment verify (the first code) | `403` | none |
@@ -356,6 +364,37 @@ session alone doesn't prove and an SSO account has no local password.
   password-less external-auth users supply just the current TOTP code).
   The action lands in the audit log (`action="mfa.disabled"`) and the
   user can re-enrol from scratch.
+- **Reset by a superadmin (#7260)**: for someone who lost their
+  authenticator and recovery codes. **Users** → the *Reset second factor*
+  button on an account with MFA on, or
+  `POST /users/{id}/reset-mfa` (`204`). It removes the authenticator
+  secret, the recovery codes, any unfinished enrolment and the MFA
+  wrong-code budget, ends the user's sessions as an admin password reset
+  does, and writes a `user.mfa_reset` audit row (no secrets). API tokens
+  keep working, and a sign-in lockout is cleared separately (*Clear
+  lockout*).
+  - Superadmin only, and always behind the caller's own step-up
+    (`stepup_password`, or `stepup_totp_code` for an account without a
+    password). A role that grants user management is not enough. An API
+    token needs write scope and the owner's step-up.
+  - Not for your own account (`400`): turn it off under Account, which
+    asks for a current code.
+  - Works for external accounts too (their authenticator is only used to
+    re-confirm), and for disabled ones, which stay disabled. An account
+    with nothing to remove answers `409` and writes no audit row.
+  - There is no platform setting that requires a second factor, so after a
+    reset a local user signs in with the password alone. What still needs
+    one (the step-up of an account without a password) asks for a new
+    enrolment, behind the usual step-up.
+  - The two-person approval module does not cover it (it covers deletes
+    and feature modules), and the Operator Copilot has no tool for it.
+  - If no superadmin can sign in, do it on the host: see
+    [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
+- **A stored factor that can no longer be decrypted** (the install's
+  encryption key changed) answers `409` at sign-in, disable and code
+  regeneration, naming the reset above, the host recipe and restoring the
+  previous key. It counts as no failed attempt. Recovery codes are under
+  the same key.
 - **Re-confirming sensitive reveals (#408)**: the secret-reveal
   endpoints (agent keys / SNMP community / appliance kubeconfig / pairing
   codes / block-sync and firewall-feed secrets) re-verify the operator right
@@ -384,8 +423,26 @@ session alone doesn't prove and an SSO account has no local password.
   (fails closed; an omitted answer is refused without spending it), a refusal is `403`, and every attempt is audited with the
   method used (`stepup_method`). Once the budget is spent the step-up
   answers `429` with `Retry-After` set to the time left on the block, and
-  that refusal is audited too (`error_detail: stepup_blocked`, #1413). An SSO account must enrol TOTP before it can
-  mint an API token.
+  that refusal is audited too (`error_detail: stepup_blocked`, #1413). An account
+  that signs in through a directory or SSO has no local password: it must set up
+  an authenticator before it can do anything that needs the step-up, or a local
+  admin does it.
+- **So do approving an appliance and opening up the appliance hosts.**
+  `POST /appliance/appliances/{id}/approve` and `…/reauthorize` ask, because an
+  approved appliance is handed the install's agent keys. `PUT /settings` asks
+  when the request adds an SSH key, loosens SSH access (password sign-in or
+  root login switched on, the source restriction switched off, the allowed
+  networks widened or emptied, the port changed) or changes the package
+  sources, their origins, signing keys or credentials, the proxies, or whether
+  APT is managed. Removing or renaming a key, tightening SSH, switching
+  unattended upgrades or their automatic reboot on or off, their package
+  blocklist and reboot time, sending the stored values back unchanged and every
+  other setting do not ask. One change that asks makes the whole save ask. A
+  credential written out in the request (an APT password, or one inside a proxy
+  or source URL) always asks, even when it is the stored one. The Copilot cannot
+  approve an appliance, since a proposal has nowhere to take the answer. The
+  SSH keys an appliance reports from its installer are imported only once it is
+  approved.
 - **So does granting superadmin through a group (#1412).** A user is also
   a superadmin when one of their groups holds a role carrying `*` / `*`, or
   a live `*` / `*` time-bound grant. So the step-up is required by any
@@ -490,7 +547,8 @@ groups case-insensitively and **rejects the login if no mapping matches**.
 **An external account belongs to one provider** ([#1235](https://github.com/spatiumnorth/spatiumddi/issues/1235)).
 `user.auth_provider_id` records it, and a login matches on
 `(auth_provider_id, external_id)`: the LDAP DN, OIDC `sub`, SAML `NameID`,
-or `<provider id>:<username>` for RADIUS / TACACS+. It used to match on
+or `<provider id>:<username>` for RADIUS / TACACS+ (compared without regard
+to letter case, see below). It used to match on
 `(auth_source, external_id)`, and `auth_source` is the provider's *type*,
 so with two LDAP domains or two OIDC IdPs configured a subject from the
 second signed in as the first one's user of the same name, superadmin flag
@@ -510,8 +568,42 @@ In order, a login through provider P as subject S with username U:
    one provider of the type existing *now* does not show that only one ever
    did, and a deleted provider's accounts kept their identifiers in
    released builds;
-4. else refuses with `username_collision` if any other account holds U;
+4. else refuses with `username_collision` if any other account holds U, in
+   any letter case;
 5. else provisions a new account under P (if `auto_create_users`).
+
+**RADIUS and TACACS+ names and letter case.** These two protocols return no
+identifier for a person, so the name typed at the sign-in form is the key,
+and a directory such as Active Directory takes it in any letter case. **Two
+spellings are one person when they differ only in letter case, one letter for
+one letter** (`kim` and `KIM`, `müller` and `MÜLLER`; but `strauß` and
+`strauss`, or a Turkish `ı` and `i`, are different people). Such spellings are
+one person of that provider, at all of steps 1 to 3, and sign in to the one
+account. The account keeps the name it was created with. The check that stops a
+**new** account taking an existing name (steps 4 and 5) is wider on purpose and
+refuses `strauss` beside `strauß` too.
+Realm and domain forms (`kim@realm`, `REALM\kim`) are still separate names.
+LDAP, OIDC and SAML keys are what the directory returns and are compared
+exactly.
+
+An install can hold several accounts for one person, one per spelling used
+before this rule. While **any** of them is disabled, a sign-in under any
+spelling is refused as a disabled account. Otherwise the oldest one is used,
+whatever spelling was typed, and the others are no longer signed in to (their
+open sessions and API tokens stay until they are disabled or deleted). To
+tidy up:
+
+1. On the Users page, find the accounts of that provider whose names differ
+   only in letter case. A refused sign-in's audit row links to the disabled
+   account and, where the person has several, lists the disabled ones
+   (`disabled_accounts`).
+2. To keep the person out, leave one disabled. Nothing else is needed.
+3. To let the person in, delete the duplicates and re-enable the account you
+   keep (or delete them all, and the next sign-in makes a new one if the
+   provider auto-creates).
+
+`POST /users/{id}/link-provider` answers `409` rather than give one person a
+second account on the provider.
 
 On the password grant (LDAP / RADIUS / TACACS+), a refusal at step 3 or 4
 does not end the login: the next provider by priority still gets its turn,
@@ -562,7 +654,7 @@ Key config fields:
 | `port` | 636 (SSL) / 389 | |
 | `backup_hosts` | `[]` | List of `"host"` or `"host:port"` entries. Bracketed IPv6 (`[::1]:389`) allowed. |
 | `use_ssl` | `true` | `ldaps://` on port 636. |
-| `start_tls` | `false` | Upgrade a plain connection after bind. |
+| `start_tls` | `false` | Upgrade a plain connection to TLS before the bind; no password is sent unless that succeeds. Ignored with `use_ssl`. |
 | `bind_dn` | — | Service account DN. |
 | `user_base_dn` | — | Search base for user lookups. |
 | `user_filter` | `(&(objectClass=user)(sAMAccountName={username}))` | Must contain `{username}`. |
@@ -786,6 +878,15 @@ URLs without user info or query, and the LDAP bind DN), the tested user name,
 the DN it matched and the result. A refusal by the limit is a `denied` row. No password or
 secret is recorded, and an unsaved test records no server message.
 
+A SAML provider with no IdP metadata URL is checked from the fields, and the
+answer names the ACS URL and entity ID that sign-in will use: built on the
+**External URL**, or on the address of the request when that is blank, as the
+SP metadata is. A provider that is not saved yet has no id, so no ACS URL is
+named for it, and an entity ID only when one was typed.
+
+The OIDC probe asks the discovery URL every time. Sign-in keeps the discovery
+document and signing keys for an hour, per provider and address.
+
 ## Provider priority
 
 When a password-grant login arrives at `/auth/login`:
@@ -954,6 +1055,26 @@ per-token resource-instance binding (`resource_grants`, #374) can narrow
 further to specific `{action, resource_type, resource_id}` grants, validated
 at create time to be a subset of what the issuing user holds.
 
+Each grant's action holds on that grant's row only. A token with `read` on
+subnet A and `write` on subnet C writes C and only reads A, and `write` without
+`delete` on a row does not delete it, or anything in it through a delete
+request, whatever another grant allows. A write is judged by its method,
+previews of a write included.
+
+A write is also held to the rows. One that names no subnet, address or zone,
+and does not take its rows from the body to check each, is refused: a bound
+token creates no zone or subnet, and changes no server group, view, ACL, TSIG
+key, block or space. It splits and merges no subnet, since both replace the rows
+its grants name with new ones. "Populate from DNS" plans from a zone it may
+read, and links addresses only to a zone it may write or one the subnet already
+publishes into. Nor can it change what its row is: a zone-bound token
+cannot change its zone's name, kind, type, view or linked subnet, domain or
+customer (a request that sends the stored values back is fine), and a
+subnet-bound token is held to the rule for a role scoped to one subnet (#2438),
+so it cannot change the subnet's block, VLAN, site, customer, DHCP or DNS
+server group or inherit switches, nor publish into a zone the subnet does not
+already use unless it also holds that zone.
+
 The IPAM router and the DNS zone and pool routers also check the ids a
 request names before any handler runs: `subnet_id`, `address_id` and `zone_id` must be within the
 token's grants, whether they appear in the path or the query string, and a
@@ -964,7 +1085,10 @@ subnets (DNS-sync previews, aggregation suggestions) and the IPAM reports
 Free-space queries over a block or space are refused to a token bound to
 subnets, since free space is a fact about every subnet in the container.
 `backend/tests/test_token_path_scope_sweep.py` walks the route table for
-each of these rules, so a route added later is covered without an edit.
+each of these rules, and `test_token_binding_action_and_row.py` for the action
+and the rows of every write, so a route added later is covered without an edit.
+A write that takes its rows from the body declares `@checks_bound_rows`
+(`app/api/token_binding.py`).
 
 Outside those routers a resource-scoped token is refused with `403`.
 A report, dashboard or metrics series mounted elsewhere answers about
@@ -974,8 +1098,9 @@ instance. The only exceptions are routes that narrow their own answer to
 the token's grants or return nothing about the estate: `GET /auth/me`,
 `GET /auth/me/permissions`, global search (`GET /search`,
 `GET /search/types`), the MCP endpoint (`/ai/mcp`, which applies the
-per-tool rule below), and the DNS tools that query public resolvers
-(`/dns/tools/*`). A route joins that list by being mounted with
+per-tool rule below), and the list of default public resolvers
+(`GET /dns/tools/default-resolvers`). The propagation check refuses such a
+token: the caller chooses both the name and the resolvers it asks. A route joins that list by being mounted with
 `include_token_scoped` (`app/api/token_path_scope.py`) or by declaring
 `@honours_token_binding` (`app/api/token_binding.py`); a route added
 anywhere else refuses such a token until it does. The same rule covers
@@ -987,7 +1112,10 @@ IPAM write that names a DNS zone in its body (`dns_zone_id`,
 `extra_zone_ids`, the zone bindings of a subnet, block or space) may name
 only one of the subnet's own effective zones, the row's current zone, or a
 zone the token
-holds a `dns_zone` grant on (GHSA-875w). Reads that belong to no grantable
+holds a `dns_zone` `write` grant on (GHSA-875w). A MAC or host name already in
+use on a row the token cannot read is reported without its address, name,
+subnet or id, and a resize preview answers a subnet-bound token with the
+refusal alone. Reads that belong to no grantable
 resource at all, such as a DNS server's recent events and `rndc status`,
 are refused to a resource-scoped token (GHSA-c4v7).
 
@@ -1128,7 +1256,11 @@ work only in their own.
 2. **Bind a group.** In Administration → Groups, pick the group's tenant (superadmin
    only). Its members become tenant users, and the roles the group carries apply *inside*
    the tenant: an `IPAM Editor` edits that tenant's IPAM and sees nothing else. A group
-   with a `*` / `*` role cannot be bound.
+   with a `*` / `*` role cannot be bound. Only a superadmin may remove a member from a
+   bound group or delete it. A sign-in through a directory or SSO keeps the membership of a
+   bound group that no mapping of that provider names; one that a mapping does name follows
+   the directory. Removing a group's last mapping therefore removes nobody from it: a
+   superadmin removes the members.
 3. **Pin a token** (optional): an API token created with a `tenant_id` sees that tenant
    only; for a tenant user it can only narrow, never widen.
 
@@ -1150,6 +1282,9 @@ combine and what is deliberately out of scope in phase 1: DNS zones and records,
 and leases, audit history, alerts, dashboards and reports per tenant, a Tenant Admin role,
 per-tenant quotas and webhooks, and rules for server groups shared between tenants.
 
+Give each tenant its own DNS zone: on a zone two tenants share, a tenant user is refused a
+host name the other tenant holds there.
+
 ## Open items
 
 - **SCIM provisioning** — not planned for Phase 1.
@@ -1170,13 +1305,20 @@ rather than swallowing the failure. Permission-related rejections
 
 ### Login & session
 
+- **Another person in the same tab.** The console keeps recent searches, the
+  Copilot draft, the last page of a module and open folders in the tab's
+  session storage. It is emptied when somebody else signs in there; the same
+  person keeps it across a reload or a sign-in after a timeout. An open tab
+  whose refresh answers for another account loads afresh. Theme and pane widths
+  stay with the browser.
 - **Invalid credentials.** Local password verification failure returns
   `401`. Enforced at `backend/app/api/v1/auth/router.py`.
 - **Account disabled.** Login is refused with `403` when
   `user.is_active` is false — regardless of auth source. For an external
   account the check is in `sync_external_user`, before any session, token
-  or profile update, and the attempt is audited as `denied` with reason
-  `account_disabled` (#1242); the OIDC / SAML redirect flows land on the
+  or profile update, and the attempt is audited with reason
+  `account_disabled` and result `failure` (#1242). For RADIUS / TACACS+ it covers every
+  spelling of the name (see above); the OIDC / SAML redirect flows land on the
   login page with `?error=account_disabled`.
   `backend/app/api/v1/auth/router.py`, `backend/app/core/auth/user_sync.py`.
 - **Must change password applies to local accounts only (#1242).** An
@@ -1207,7 +1349,15 @@ rather than swallowing the failure. Permission-related rejections
 - **Username collision.** An external subject not linked to an account,
   whose username already belongs to any account — local, or linked to
   another provider — is rejected (`username_collision`) rather than
-  adopting it (#1235). `backend/app/core/auth/user_sync.py`.
+  adopting it (#1235). Letter case does not matter, for any provider type
+  (and here `ß` / `ss` and `ı` / `i` count as the same name):
+  with a local `admin`, a first sign-in as `Admin` creates no account. An
+  account that already exists keeps signing in as before. `POST /users` also
+  answers `409` for a name that differs from an existing one only in letter
+  case. An account pre-created for LDAP, OIDC or SAML is claimed only by its
+  exact name; if the provider sends another spelling, the sign-in is refused
+  and the audit row names the account (`existing_account`): delete it and
+  create it with the provider's spelling. `backend/app/core/auth/user_sync.py`.
 - **Account not linked.** An account from before provider linking that
   the upgrade could not attribute is rejected (`account_link_required`)
   until an administrator links it; the denied audit row names the account.
@@ -1302,4 +1452,4 @@ multi-protocol auth.
 - Delegate IP ranges and zones by role
 - API tokens with auto-expiry
 - **Scoped API tokens** — `scopes` JSONB column on `api_token` lists the scopes the token carries (vs. inheriting all of the user's permissions). The vocabulary is exactly `read`, `ipam:write`, `dns:write` and `dhcp:write`; anything else (`subnet:read`, `*`, …) is refused with a 422 naming the unknown scope, and the retired `agent` scope is refused with its own explanation. Scopes form a union — the first scope that matches a request passes it — and an empty list means no scope restriction. The token can do at most what its scopes allow AND what the user has permission for. The scope section above has the detail.
-- **Resource-scoped API tokens** (#374) — a `resource_grants` list binds a token to specific instances (`{action, resource_type, resource_id}`, resource_type ∈ `subnet` / `dns_zone`) so a leaked CI / Terraform secret can only touch the one subnet or zone it was minted for. The binding only ever *narrows* the owner: the effective permission is the intersection of the owner's RBAC and the token grants, validated at create time to be a subset of what the issuer holds (you can't mint a token more powerful than yourself). Enforced per-row at the IP-create/edit/delete + DNS-record CRUD handlers.
+- **Resource-scoped API tokens** (#374) — a `resource_grants` list binds a token to specific instances (`{action, resource_type, resource_id}`, resource_type ∈ `subnet` / `dns_zone`) so a leaked CI / Terraform secret can only touch the one subnet or zone it was minted for. The binding only ever *narrows* the owner: the effective permission is the intersection of the owner's RBAC and the token grants, validated at create time to be a subset of what the issuer holds (you can't mint a token more powerful than yourself). Action and row are checked together, on every route the token can reach.

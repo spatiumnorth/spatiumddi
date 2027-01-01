@@ -79,7 +79,7 @@ async def maintenance_status(
     description=(
         "Propose turning system-wide maintenance mode on or off (issue #57), "
         "optionally with the operator banner message. Preview/apply: the "
-        "model proposes, the operator clicks Apply. Maintenance mode makes "
+        "model proposes, the operator clicks Approve. Maintenance mode makes "
         "the ENTIRE platform read-only (every mutating request 503s for "
         "non-superadmins), so this broad-blast-radius write is disabled by "
         "default per non-negotiable #13. Superadmin only."

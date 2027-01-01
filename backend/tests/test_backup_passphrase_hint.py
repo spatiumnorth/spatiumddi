@@ -43,6 +43,9 @@ from app.services.backup.crypto import (
     hint_reveals_passphrase,
 )
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _PASS = "Correct-Horse-Battery-9"
 
 # ── the predicate ─────────────────────────────────────────────────────

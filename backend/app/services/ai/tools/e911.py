@@ -40,6 +40,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import permitted_resource_ids
 from app.models.auth import User
 from app.models.e911 import (
     DISPATCHABLE_DETAIL_COLUMNS,
@@ -297,7 +298,8 @@ class CountUnboundVoiceSubnetsArgs(BaseModel):
         "call from one of these carries no dispatchable location, and the "
         "duty is on the enterprise, not the carrier. Use this for 'are we "
         "E911 compliant', 'which voice networks have no location', or before "
-        "an audit. Zero is the answer you want."
+        "an audit. Zero is the answer you want. The counts cover every voice "
+        "subnet; only those the caller may read are listed, else ``withheld``."
     ),
     args_model=CountUnboundVoiceSubnetsArgs,
     category="network",
@@ -307,7 +309,6 @@ class CountUnboundVoiceSubnetsArgs(BaseModel):
 async def count_e911_unbound_voice_subnets(
     db: AsyncSession, user: User, args: CountUnboundVoiceSubnetsArgs
 ) -> dict[str, Any]:
-    _ = user
     stmt = select(Subnet).where(Subnet.subnet_role == "voice")
     site_id = _as_uuid(args.site_id)
     if site_id is not None:
@@ -350,6 +351,11 @@ async def count_e911_unbound_voice_subnets(
         and (s.vlan_ref_id is None or s.vlan_ref_id not in by_vlan)
         and (s.site_id is None or s.site_id not in by_site)
     ]
+    # The gate is read on E911 locations, whose routes list no subnets; a
+    # subnet's range and name need read on that subnet.
+    readable = permitted_resource_ids(user, "read", "subnet")
+    listed = [s for s in unbound if readable is None or str(s.id) in readable]
+    left_out = {"withheld": ["subnet"]} if len(listed) < len(unbound) else {}
     return {
         "voice_subnets": len(subnets),
         "unbound": len(unbound),
@@ -360,8 +366,9 @@ async def count_e911_unbound_voice_subnets(
                 "name": s.name,
                 "site_id": str(s.site_id) if s.site_id else None,
             }
-            for s in unbound[:100]
+            for s in listed[:100]
         ],
+        **left_out,
     }
 
 

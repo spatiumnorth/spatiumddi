@@ -43,6 +43,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from app.config import settings
+from app.core.log_mask import QUERY_TOKEN_RE, QUERY_TOKEN_REPLACEMENT
 
 # ── Address space for synthetic values ──────────────────────────────────
 #
@@ -83,7 +84,7 @@ _KEYWORD_CREDENTIAL_RE = re.compile(
     # The key: any prefix (``PG``, ``POSTGRES_``, ``client_``, ``db.``),
     # ending in a credential word.
     r"(?P<key>[\w.-]*?(?:password|passwd|passphrase|pwd|secret|"
-    r"(?:secret|api|access|private)[_-]?key|(?:auth|access|refresh)[_-]?token))"
+    r"(?:secret|api|access|private|agent)[_-]?key|(?:auth|access|refresh)[_-]?token))"
     # Separator, with the closing quote of a JSON key (escaped or not).
     r"(?P<sep>\\?[\"']?[ \t]*[:=][ \t]*)"
     # Not a value already redacted (a second pass must not count it again),
@@ -148,6 +149,19 @@ _SECRET_VALUE_PATTERNS: tuple[
         re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
         f"{_REDACTED}:jwt",
     ),
+    # The product's own API token: a fixed prefix and nothing benign looks
+    # like it. No word boundary in front, so ``Bearer%20sddi_…`` is caught.
+    ("api-token", re.compile(r"sddi_[A-Za-z0-9_\-]{20,}"), f"{_REDACTED}:api-token"),
+    # ``?token=`` in a logged request line (a firewall feed's poll URL, the
+    # nmap scan stream). The value has no shape of its own.
+    ("url-token", QUERY_TOKEN_RE, QUERY_TOKEN_REPLACEMENT),
+    # A TSIG secret as BIND writes it: ``secret "…";``. The closing ``;`` is
+    # required, so prose that quotes a secret's NAME is left alone.
+    (
+        "bind-secret",
+        re.compile(r"(secret[ \t]+\\?\")[^\"\\\n\[]+(?=\\?\"[ \t]*;)"),
+        rf"\1{_REDACTED}",
+    ),
     # Credentials embedded in a URL's userinfo. Found by testing rather
     # than by reading: DATABASE_URL ships as
     # ``postgresql+asyncpg://user:password@host/db`` and no name-based
@@ -197,6 +211,23 @@ _SECRET_VALUE_PATTERNS: tuple[
         "chat-webhook-url",
         re.compile(r"(?<=\.webhook\.office\.com/)webhookb2/[^\s\"'<>]+"),
         f"{_REDACTED}:chat-webhook-url",
+    ),
+    # A credential as a URL query parameter whose name the keyword rule below
+    # does not end in: ``?token=``, ``&session_token=``, ``&key=``. A bare
+    # ``key`` needs a long value, so ``?key=env`` (a tag name in an access
+    # line) is left alone. So is a paging marker (``page_token=``), which is
+    # no credential.
+    (
+        "url-token",
+        re.compile(
+            r"(?i)([?&](?!(?:next_)?page_token=|next_token=)(?:[\w.-]*[_-])?token=)[^&#\s\"'<>\\\[\]]+"
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    (
+        "url-key",
+        re.compile(r"(?i)([?&]key=)[A-Za-z0-9%_+/=.~-]{16,}"),
+        rf"\1{_REDACTED}",
     ),
     # A Shared Access Signature in a query string: a Teams Workflows
     # (Power Automate / Logic Apps) webhook, or any Azure SAS URL.

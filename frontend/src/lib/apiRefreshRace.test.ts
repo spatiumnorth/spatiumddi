@@ -71,4 +71,33 @@ describe("401 interceptor (#2960)", () => {
     expect(getAccessToken()).toBeNull();
     expect(location.href).toBe("/login");
   });
+
+  it("reloads rather than carrying on when the refresh answers for another person", async () => {
+    const token = (sub: string) =>
+      `h.${btoa(JSON.stringify({ sub, exp: 4_000_000_000 }))}.s`;
+    const assign = vi.fn();
+    vi.stubGlobal("window", {
+      location: { pathname: "/ipam", href: "/ipam", assign },
+    });
+    setAccessToken(token("alice"));
+    const urls: string[] = [];
+    api.defaults.adapter = async (config) => {
+      urls.push(String(config.url));
+      if (config.url === "/auth/refresh") {
+        return {
+          data: { access_token: token("bob"), token_type: "bearer" },
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config,
+        };
+      }
+      throw unauthorized(config);
+    };
+    await expect(api.post("/x", {})).rejects.toBeInstanceOf(AxiosError);
+    // The first person's request is not sent again under the second's token.
+    expect(urls).toEqual(["/x", "/auth/refresh"]);
+    expect(getAccessToken()).toBe(token("alice"));
+    expect(assign).toHaveBeenCalledWith("/");
+  });
 });

@@ -17,6 +17,8 @@ import type { DHCPServer } from "@/lib/api";
 
 const createServer = vi.fn();
 const updateServer = vi.fn();
+const testWindows = vi.fn();
+const testFortigate = vi.fn();
 // Edit reads the server fresh on open (#3739).
 let stored: unknown;
 vi.mock("@/lib/api", () => ({
@@ -26,6 +28,8 @@ vi.mock("@/lib/api", () => ({
     getServer: () => Promise.resolve(stored),
     createServer: (...a: unknown[]) => createServer(...a),
     updateServer: (...a: unknown[]) => updateServer(...a),
+    testWindowsCredentials: (...a: unknown[]) => testWindows(...a),
+    testFortigateCredentials: (...a: unknown[]) => testFortigate(...a),
   },
 }));
 
@@ -148,6 +152,19 @@ describe("a changed WinRM port asks for the stored password", () => {
     expect(password().required).toBe(false);
   });
 
+  it("the old address put back empties the typed sign-in (#6711)", async () => {
+    ui(STORED);
+    await ready();
+    const host = () => control<HTMLInputElement>("Host");
+    const username = () => control<HTMLInputElement>("Username");
+    fireEvent.change(host(), { target: { value: "other.corp.example" } });
+    fireEvent.change(username(), { target: { value: "CORP\\svc" } });
+    fireEvent.change(password(), { target: { value: "typed" } });
+    fireEvent.change(host(), { target: { value: STORED.host } });
+    expect(username().value).toBe("");
+    expect(password().value).toBe("");
+  });
+
   it("clearing the box is the default port, which is the stored one", async () => {
     ui(STORED);
     await ready();
@@ -169,5 +186,112 @@ describe("a driver switch has no stored credential", () => {
       target: { value: "windows_dhcp" },
     });
     expect(screen.getByText("Credentials set.")).toBeTruthy();
+  });
+});
+
+describe("Test Connection tests what the dialog shows (#6300)", () => {
+  const password = () => control<HTMLInputElement>("Password");
+  const button = () =>
+    screen.getByRole<HTMLButtonElement>("button", { name: "Test Connection" });
+  const press = async () => {
+    testWindows.mockResolvedValue({ ok: true, message: "reached" });
+    fireEvent.click(button());
+    await waitFor(() => expect(testWindows).toHaveBeenCalled());
+    return testWindows.mock.calls[0][0];
+  };
+  const shown = {
+    winrm_port: 5986,
+    transport: "credssp",
+    use_tls: true,
+    verify_tls: true,
+  };
+
+  it("an untouched dialog sends the stored settings and no secret", async () => {
+    ui(STORED);
+    await ready();
+    expect(await press()).toEqual({
+      host: STORED.host,
+      server_id: "s1",
+      credentials: shown,
+    });
+    expect(screen.getByText("will use stored credentials")).toBeTruthy();
+  });
+
+  it("sends the changed transport and TLS boxes", async () => {
+    ui(STORED);
+    await ready();
+    fireEvent.change(transport(), { target: { value: "ntlm" } });
+    expect((await press()).credentials).toEqual({
+      ...shown,
+      transport: "ntlm",
+    });
+  });
+
+  const username = () => control<HTMLInputElement>("Username");
+
+  it("another port waits for the user name and the password", async () => {
+    ui(STORED);
+    await ready();
+    fireEvent.change(port(), { target: { value: "8099" } });
+    expect(password().required).toBe(true);
+    expect(username().required).toBe(true);
+    expect(button().disabled).toBe(true);
+    expect(screen.queryByText("will use stored credentials")).toBeNull();
+    fireEvent.change(password(), { target: { value: "typed" } });
+    expect(button().disabled).toBe(true);
+    expect(screen.queryByText("will use the stored user name")).toBeNull();
+    fireEvent.change(username(), { target: { value: "CORP\\svc" } });
+    expect(button().disabled).toBe(false);
+    expect(await press()).toEqual({
+      host: STORED.host,
+      server_id: "s1",
+      credentials: {
+        ...shown,
+        winrm_port: 8099,
+        username: "CORP\\svc",
+        password: "typed",
+      },
+    });
+  });
+
+  it("a less strict certificate check waits for both too", async () => {
+    ui(STORED);
+    await ready();
+    fireEvent.click(verifyTls());
+    expect(button().disabled).toBe(true);
+    fireEvent.change(password(), { target: { value: "typed" } });
+    expect(button().disabled).toBe(true);
+    fireEvent.change(username(), { target: { value: "svc" } });
+    expect((await press()).credentials.verify_tls).toBe(false);
+  });
+});
+
+describe("the FortiGate test sends the boxes with the stored token", () => {
+  const FG = {
+    id: "s9",
+    name: "fw1",
+    description: "",
+    driver: "fortigate",
+    host: "fw01.corp.example",
+    port: 443,
+    server_group_id: null,
+    ha_peer_url: "",
+    has_credentials: true,
+    verify_tls: false,
+    vdom: "lab",
+  } as unknown as DHCPServer;
+
+  it("sends VDOM and Verify TLS, and no token", async () => {
+    testFortigate.mockResolvedValue({ ok: true, message: "reached" });
+    ui(FG);
+    fireEvent.click(await screen.findByLabelText("Verify TLS certificate"));
+    fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+    await waitFor(() => expect(testFortigate).toHaveBeenCalled());
+    expect(testFortigate.mock.calls[0][0]).toEqual({
+      host: "fw01.corp.example",
+      port: 443,
+      server_id: "s9",
+      credentials: { vdom: "lab", verify_tls: true },
+    });
   });
 });

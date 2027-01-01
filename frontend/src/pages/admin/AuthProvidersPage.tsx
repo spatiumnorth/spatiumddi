@@ -56,60 +56,6 @@ const TYPE_BADGE: Record<AuthProviderType, string> = {
   tacacs: "bg-rose-500/15 text-rose-700 dark:text-rose-400",
 };
 
-// JSON scaffolds — still used for OIDC/SAML (structured forms arrive with
-// Waves A.3 / A.4) and as the default for new LDAP providers before the user
-// switches to the structured form.
-const CONFIG_EXAMPLES: Record<AuthProviderType, string> = {
-  ldap: `{
-  "host": "ldap.example.com",
-  "port": 636,
-  "use_ssl": true,
-  "start_tls": false,
-  "bind_dn": "CN=spatium-svc,OU=ServiceAccounts,DC=example,DC=com",
-  "user_base_dn": "OU=Users,DC=example,DC=com",
-  "user_filter": "(&(objectClass=user)(sAMAccountName={username}))",
-  "group_base_dn": "OU=Groups,DC=example,DC=com",
-  "attr_username": "sAMAccountName",
-  "attr_email": "mail",
-  "attr_display_name": "displayName",
-  "attr_member_of": "memberOf"
-}`,
-  oidc: `{
-  "discovery_url": "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration",
-  "client_id": "00000000-0000-0000-0000-000000000000",
-  "scopes": ["openid", "profile", "email", "groups"],
-  "claim_username": "preferred_username",
-  "claim_email": "email",
-  "claim_display_name": "name",
-  "claim_groups": "groups"
-}`,
-  saml: `{
-  "idp_metadata_url": "https://idp.example.com/metadata.xml",
-  "idp_entity_id": "https://idp.example.com/",
-  "idp_sso_url": "https://idp.example.com/sso",
-  "idp_x509_cert": "-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----",
-  "sp_entity_id": "https://ddi.example.com/saml",
-  "attr_username": "NameID",
-  "attr_email": "email",
-  "attr_display_name": "displayName",
-  "attr_groups": "groups"
-}`,
-  radius: `{
-  "server": "radius.example.com",
-  "port": 1812,
-  "timeout": 5,
-  "retries": 3,
-  "nas_identifier": "spatiumddi",
-  "attr_groups": "Filter-Id"
-}`,
-  tacacs: `{
-  "server": "tacacs.example.com",
-  "port": 49,
-  "timeout": 5,
-  "attr_groups": "priv-lvl"
-}`,
-};
-
 const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
   ldap: `{
   "bind_password": "..."
@@ -128,9 +74,11 @@ const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
 }`,
 };
 
+// No ``port``: the structured form spreads these under the stored config, and
+// without one sign-in takes 389 or 636 by ``use_ssl`` (#6301). The box shows
+// that; the config gets a port only when somebody types one.
 const LDAP_DEFAULTS = {
   host: "",
-  port: 636,
   backup_hosts: "",
   use_ssl: true,
   start_tls: false,
@@ -188,7 +136,83 @@ const TACACS_DEFAULTS = {
   attr_groups: "priv-lvl",
 };
 
+// What each type's form starts with, and the settings it has. LDAP's port has
+// a box and no starting value.
+const TYPE_DEFAULTS: Record<AuthProviderType, Record<string, unknown>> = {
+  ldap: LDAP_DEFAULTS,
+  oidc: OIDC_DEFAULTS,
+  saml: SAML_DEFAULTS,
+  radius: RADIUS_DEFAULTS,
+  tacacs: TACACS_DEFAULTS,
+};
+
+const settingsOf = (type: AuthProviderType) => [
+  ...new Set([
+    ...Object.keys(TYPE_DEFAULTS[type]),
+    ...(type === "ldap" ? ["port"] : []),
+  ]),
+];
+
+/**
+ * The config of a new provider whose type changes (#6771). The new type starts
+ * as it always does, plus what the operator typed into a setting it also has.
+ * ``typed`` collects those across changes, so that going back to a type finds
+ * them again; a value left at its type's start is not one of them.
+ */
+function configForType(
+  from: AuthProviderType,
+  to: AuthProviderType,
+  configJson: string,
+  typed: Record<string, unknown>,
+): string {
+  const current: Record<string, unknown> = JSON.parse(configJson || "{}");
+  for (const key of settingsOf(from)) {
+    const value = current[key];
+    if (
+      value === undefined ||
+      JSON.stringify(value) === JSON.stringify(TYPE_DEFAULTS[from][key])
+    )
+      delete typed[key];
+    else typed[key] = value;
+  }
+  const next = { ...TYPE_DEFAULTS[to] };
+  for (const key of settingsOf(to)) if (key in typed) next[key] = typed[key];
+  return JSON.stringify(next, null, 2);
+}
+
 type ModalMode = "create" | "edit";
+
+// A number setting of a password provider. An emptied box stays empty while it
+// has the focus, so that a new number can be typed; the config then has no
+// value for it, which sign-in reads as the default (#6302). It never writes 0
+// for an empty box: the API refuses that.
+function ConfigNumberInput({
+  id,
+  value,
+  className,
+  onChange,
+}: {
+  id: string;
+  value: unknown;
+  className: string;
+  onChange: (value: number | undefined) => void;
+}) {
+  const [cleared, setCleared] = useState(false);
+  return (
+    <input
+      id={id}
+      type="number"
+      value={cleared ? "" : String(value ?? "")}
+      onChange={(e) => {
+        const typed = e.target.value;
+        setCleared(!typed);
+        onChange(typed ? Number(typed) : undefined);
+      }}
+      onBlur={() => setCleared(false)}
+      className={className}
+    />
+  );
+}
 
 // The config keys that decide where a provider's stored secret is sent (#4135).
 const SECRET_DESTINATION_KEYS = [
@@ -394,8 +418,7 @@ function LdapConfigFields({
       return { ...LDAP_DEFAULTS };
     }
   }, [form.config_json]);
-
-  function setCfg(patch: Partial<typeof LDAP_DEFAULTS>) {
+  function setCfg(patch: Partial<typeof LDAP_DEFAULTS> & { port?: number }) {
     const next = { ...cfg, ...patch };
     setForm((prev) => ({
       ...prev,
@@ -425,11 +448,10 @@ function LdapConfigFields({
           <label htmlFor="auth-providers-port" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port"
-            type="number"
-            value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            value={secretPortOf("ldap", cfg)}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -671,8 +693,8 @@ function OidcConfigFields({
           className={cn(input, "font-mono text-xs")}
         />
         <p className="mt-1 text-xs text-muted-foreground">
-          The IdP's OIDC metadata URL. Fetched at provider save + cached for one
-          hour.
+          The IdP's OIDC metadata URL. Sign-in caches it for one hour; the Test
+          button fetches it each time.
         </p>
       </div>
 
@@ -1041,11 +1063,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-auth-port" className={label}>
             Auth port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-auth-port"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1073,11 +1094,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-timeout-seconds" className={label}>
             Timeout (seconds)
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-timeout-seconds"
-            type="number"
             value={cfg.timeout}
-            onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+            onChange={(timeout) => setCfg({ timeout })}
             className={input}
           />
         </div>
@@ -1085,11 +1105,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-retries" className={label}>
             Retries
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-retries"
-            type="number"
             value={cfg.retries}
-            onChange={(e) => setCfg({ retries: Number(e.target.value) || 0 })}
+            onChange={(retries) => setCfg({ retries })}
             className={input}
           />
         </div>
@@ -1212,11 +1231,10 @@ function TacacsConfigFields({
           <label htmlFor="auth-providers-port-2" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port-2"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1243,11 +1261,10 @@ function TacacsConfigFields({
         <label htmlFor="auth-providers-timeout-seconds-2" className={label}>
           Timeout (seconds)
         </label>
-        <input
+        <ConfigNumberInput
           id="auth-providers-timeout-seconds-2"
-          type="number"
           value={cfg.timeout}
-          onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+          onChange={(timeout) => setCfg({ timeout })}
           className={input}
         />
       </div>
@@ -1933,42 +1950,23 @@ function ProviderModal({
     setJsonError("");
   }
 
+  const typedSettings = useRef<Record<string, unknown>>({});
+
+  // Add only: the type of a saved provider cannot change.
   function handleTypeChange(newType: AuthProviderType) {
-    // Swap the scaffolds for the new type if the user hasn't meaningfully
-    // edited them. Structured-form defaults (LDAP_DEFAULTS, OIDC_DEFAULTS,
-    // …) count as "example" too so switching away from them does the right
-    // thing.
-    const ldapStructured = JSON.stringify(LDAP_DEFAULTS, null, 2);
-    const oidcStructured = JSON.stringify(OIDC_DEFAULTS, null, 2);
-    const samlStructured = JSON.stringify(SAML_DEFAULTS, null, 2);
-    const radiusStructured = JSON.stringify(RADIUS_DEFAULTS, null, 2);
-    const tacacsStructured = JSON.stringify(TACACS_DEFAULTS, null, 2);
-    const unchangedConfigs = [
-      ldapStructured,
-      oidcStructured,
-      samlStructured,
-      radiusStructured,
-      tacacsStructured,
-      ...Object.values(CONFIG_EXAMPLES),
-    ];
-    const configIsExample = unchangedConfigs.includes(form.config_json);
+    const configJson = configForType(
+      form.type,
+      newType,
+      form.config_json,
+      typedSettings.current,
+    );
     const secretsIsExample = Object.values(SECRETS_EXAMPLES).includes(
       form.secrets_json,
     );
-    const newConfig =
-      newType === "ldap"
-        ? ldapStructured
-        : newType === "oidc"
-          ? oidcStructured
-          : newType === "saml"
-            ? samlStructured
-            : newType === "radius"
-              ? radiusStructured
-              : tacacsStructured;
     setForm((prev) => ({
       ...prev,
       type: newType,
-      config_json: configIsExample ? newConfig : prev.config_json,
+      config_json: configJson,
       secrets_json: secretsIsExample
         ? SECRETS_EXAMPLES[newType]
         : prev.secrets_json,

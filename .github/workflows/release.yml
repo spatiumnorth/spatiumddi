@@ -146,6 +146,20 @@ jobs:
           fi
           python3 scripts/changelog_assemble.py --pending
 
+      # A final release opens with "### Highlights": the few changes a reader
+      # should not miss. Asked here because release prep is done by hand and a
+      # forgotten list is only noticed once the notes are public.
+      - name: Require the changelog highlights
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          CHECK=$(python3 scripts/release_version.py check "$VERSION")
+          if [ "$CHECK" = "prerelease=true" ]; then
+            echo "::notice::pre-release: highlights are not required"
+            exit 0
+          fi
+          python3 scripts/changelog_assemble.py --require-highlights "$VERSION"
+
       - name: Require CI to have passed on this commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

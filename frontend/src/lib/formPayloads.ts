@@ -8,6 +8,7 @@
 // #1596. On create there is no stored value to protect, so the hidden fields
 // keep going out as `null` exactly as before.
 
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { hasOptions } from "@/lib/customFieldValues";
 import type {
   BlocklistWildcardMode,
@@ -102,15 +103,17 @@ export function staticDuidField(
 }
 
 /** DNS server: the API port is hidden for cloud drivers (agentless, nothing
- *  to reach) and for `technitium_api` (addressed through its credential
- *  block's api_url). */
+ *  to reach), for `technitium_api` (addressed through its credential block's
+ *  api_url) and for `windows_dns` (WinRM port in its credentials; the API
+ *  refuses an api_port there, #6159). */
 export function serverApiPortField(
   f: { driver: string; cloud: boolean; apiPort: string },
   editing: boolean,
 ): { api_port?: number | null } {
   if (f.cloud) return editing ? {} : { api_port: null };
   if (f.driver === "technitium_api" && editing) return {};
-  return { api_port: f.apiPort ? parseInt(f.apiPort, 10) : null };
+  if (f.driver === "windows_dns") return editing ? {} : { api_port: null };
+  return { api_port: readWholeNumber("API port", f.apiPort, 1, 65535) };
 }
 
 /** Custom field definition form state. */
