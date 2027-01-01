@@ -89,6 +89,7 @@ class PeerStateReport(BaseModel):
     prefixes_accepted: int | None = None
     last_state_change: datetime | None = None
     last_flap_at: datetime | None = None
+    # Accepted but not stored: the route ingest counts it (#7020).
     rpki_invalid_count: int | None = None
 
 
@@ -444,8 +445,6 @@ async def agent_heartbeat(
             peer.last_state_change = rep.last_state_change
         if rep.last_flap_at is not None:
             peer.last_flap_at = rep.last_flap_at
-        if rep.rpki_invalid_count is not None:
-            peer.rpki_invalid_count = rep.rpki_invalid_count
 
     rotated_token = None
     rotated_exp = None

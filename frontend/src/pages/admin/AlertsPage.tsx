@@ -26,6 +26,8 @@ import {
   type AlertRuleUpdate,
   type AlertSeverity,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
@@ -529,6 +531,7 @@ export function AlertsPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alert-rules"] }),
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
   const del = useMutation({
     mutationFn: (id: string) => alertsApi.deleteRule(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alert-rules"] }),
@@ -741,9 +744,6 @@ export function AlertsPage() {
               {rulesError ? "not loaded" : `${rules.length} total`}
             </span>
           </div>
-          <FormError className="px-4 py-2 text-sm">
-            {del.error ? formatApiError(del.error, "Delete failed") : null}
-          </FormError>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="text-xs uppercase tracking-wider text-muted-foreground">
@@ -873,11 +873,7 @@ export function AlertsPage() {
                         </button>
                         <button
                           onClick={() => {
-                            del.reset();
-                            if (confirm(`Delete rule "${r.name}"?`)) {
-                              armRemovalFocus();
-                              del.mutate(r.id);
-                            }
+                            confirmDelete.ask(r);
                           }}
                           title="Delete"
                           aria-label="Delete"
@@ -916,6 +912,22 @@ export function AlertsPage() {
             )}
           </FreshEdit>
         )}
+        <ConfirmModal
+          open={confirmDelete.open}
+          title="Delete alert rule"
+          message={`Delete rule "${confirmDelete.target?.name}"?`}
+          confirmLabel={"Delete rule"}
+          tone="destructive"
+          autoFocusCancel
+          loading={confirmDelete.loading}
+          error={
+            confirmDelete.error
+              ? formatApiError(confirmDelete.error, "Delete failed")
+              : null
+          }
+          onConfirm={() => confirmDelete.run((r) => del.mutateAsync(r.id))}
+          onClose={confirmDelete.close}
+        />
       </div>
     </div>
   );

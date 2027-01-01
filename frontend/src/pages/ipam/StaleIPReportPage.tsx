@@ -1,5 +1,5 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { History, RefreshCw, Trash2 } from "lucide-react";
@@ -110,6 +110,12 @@ export function StaleIPReportPage() {
 
   const entries = report.data?.entries ?? [];
   const total = report.data?.total ?? 0;
+  // Deprecating the last rows of the last page hides the pager and would leave
+  // the report past its end (#6551, as in components/ui/pager.tsx).
+  useEffect(() => {
+    if (report.data && !report.isFetching && offset > 0 && offset >= total)
+      setOffset(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
+  }, [report.data, report.isFetching, offset, total]);
   const selectableIds = useMemo(() => entries.map((e) => e.id), [entries]);
   const allSelected =
     selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));

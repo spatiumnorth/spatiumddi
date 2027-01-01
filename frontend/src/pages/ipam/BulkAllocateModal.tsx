@@ -48,6 +48,7 @@ import {
   ipamApi,
   type Subnet,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { zoneKindForName } from "@/lib/dnsNames";
 import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { useTenantUser } from "@/hooks/useTenantUser";
@@ -209,9 +210,6 @@ export function BulkAllocateModal({
     ];
   }, [subnet.network, v6]);
 
-  const [phase, setPhase] = useState<"form" | "previewed" | "committed">(
-    "form",
-  );
   const [rangeStart, setRangeStart] = useState(defaultStart);
   const [rangeEnd, setRangeEnd] = useState(defaultEnd);
   const [hostnameTemplate, setHostnameTemplate] = useState("host-{n}");
@@ -228,8 +226,6 @@ export function BulkAllocateModal({
   const [onCollision, setOnCollision] = useState<"skip" | "abort">("skip");
 
   const [serverError, setServerError] = useState<string | null>(null);
-  const [previewData, setPreviewData] =
-    useState<BulkAllocatePreviewResponse | null>(null);
   const [commitData, setCommitData] =
     useState<BulkAllocateCommitResponse | null>(null);
 
@@ -377,14 +373,25 @@ export function BulkAllocateModal({
     on_collision: onCollision,
   });
 
+  // #6913 — the preview lasts only while the request stays as it was, so a
+  // late answer, or a zone that is re-picked after it, returns to the form.
+  const [preview, beginPreview, dropPreview] = usePreviewResult<
+    BulkAllocateRequest,
+    BulkAllocatePreviewResponse
+  >(buildBody());
+  const previewData = preview?.value ?? null;
+  const phase = commitData ? "committed" : preview ? "previewed" : "form";
+
   const previewMut = useMutation({
-    mutationFn: () => ipamApi.bulkAllocatePreview(subnet.id, buildBody()),
-    onSuccess: (data) => {
-      setPreviewData(data);
-      setPhase("previewed");
-      setServerError(null);
+    mutationFn: (
+      req: PreviewRequest<BulkAllocateRequest, BulkAllocatePreviewResponse>,
+    ) => ipamApi.bulkAllocatePreview(subnet.id, req.settings),
+    onSuccess: (data, req) => {
+      if (req.accept(data)) setServerError(null);
     },
-    onError: (err) => setServerError(formatApiError(err)),
+    onError: (err, req) => {
+      if (req.current()) setServerError(formatApiError(err));
+    },
   });
 
   const refreshLists = () => {
@@ -398,10 +405,12 @@ export function BulkAllocateModal({
   const [stillRunning, setStillRunning] = useState(false);
 
   const commitMut = useMutation({
-    mutationFn: () => ipamApi.bulkAllocateCommit(subnet.id, buildBody()),
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return ipamApi.bulkAllocateCommit(subnet.id, preview.settings);
+    },
     onSuccess: (data) => {
       setCommitData(data);
-      setPhase("committed");
       setServerError(null);
       refreshLists();
       onCommitted?.();
@@ -438,7 +447,7 @@ export function BulkAllocateModal({
               ? "Waiting for the subnet's DNS zones to load"
               : undefined
           }
-          onClick={() => previewMut.mutate()}
+          onClick={() => previewMut.mutate(beginPreview())}
           className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {previewMut.isPending ? (
@@ -453,10 +462,7 @@ export function BulkAllocateModal({
       <>
         <button
           type="button"
-          onClick={() => {
-            setPhase("form");
-            setPreviewData(null);
-          }}
+          onClick={dropPreview}
           className="rounded border px-3 py-1.5 text-sm hover:bg-accent"
         >
           Back to edit

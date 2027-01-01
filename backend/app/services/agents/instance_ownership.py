@@ -28,6 +28,12 @@ So the server keeps one OWNER, and only the owner is served:
 Requests that carry no instance id (an agent too old to send one) bypass all
 of this and behave exactly as before.
 
+A second MACHINE is a different case (#7220): it has its own identity, and
+reaches a server only by registering under the same name. That registration is
+refused while the server's own agent was heard from within
+:data:`NAME_HOLDER_QUIET_AFTER`, whether or not it names a process
+(:func:`refuse_name_takeover`, DNS and DHCP).
+
 Shared by any agent-backed server model carrying the six ownership columns
 (``agent_instance`` / ``agent_instance_seen_at`` / ``agent_instances_displaced``
 / ``duplicate_agent_first_at`` / ``duplicate_agent_last_at`` /
@@ -42,7 +48,7 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dhcp import DHCPServer
@@ -76,6 +82,12 @@ DUPLICATE_WINDOW = timedelta(minutes=10)
 #: (the old pod finishing its last poll while the new one starts) is refused
 #: once or twice and then exits; that is not a misconfiguration to alarm about.
 DUPLICATE_PERSIST = timedelta(minutes=2)
+#: #7220 — how long a server's agent must be silent before an agent with
+#: another identity may register under the server's name. Two of the shipped
+#: agents' 30 s heartbeats and config polls.
+NAME_HOLDER_QUIET_AFTER = timedelta(minutes=1)
+#: First key of the two-key advisory lock of :func:`lock_agent_name`.
+_AGENT_NAME_LOCK_SPACE = 7220
 
 
 def parse_agent_instance(raw: str | None) -> str | None:
@@ -108,6 +120,74 @@ def duplicate_instance_response(kind: str, server_name: str) -> JSONResponse:
             )
         },
     )
+
+
+def name_in_use_response(kind: str, server_name: str) -> JSONResponse:
+    """:func:`duplicate_instance_response` for a registration that
+    :func:`refuse_name_takeover` refused: the same status and header, so the
+    agent treats it the same, with the advice that fits a second machine."""
+    return JSONResponse(
+        status_code=409,
+        headers={DUPLICATE_INSTANCE_HEADER: "1"},
+        content={
+            "detail": (
+                f"Another agent is registered as {kind} server '{server_name}' and was "
+                "heard from within the last minute. Every agent needs its own server "
+                "name: give this one another, or stop the other one. A replacement "
+                "is let in by itself about a minute after the old agent stops."
+            )
+        },
+    )
+
+
+async def lock_agent_name(db: AsyncSession, kind: str, name: str) -> None:
+    """Serialise the registrations under one server name (#7220), to the end
+    of the transaction, so that the second of two at the same moment reads
+    what the first wrote. Only registration takes it, before any other lock."""
+    await db.execute(
+        select(func.pg_advisory_xact_lock(_AGENT_NAME_LOCK_SPACE, func.hashtext(f"{kind}:{name}")))
+    )
+
+
+async def refuse_name_takeover(
+    db: AsyncSession,
+    server: DNSServer | DHCPServer,
+    fingerprint: str,
+    heard_at: datetime | None,
+    *,
+    kind: str,
+    now: datetime | None = None,
+    client_ip: str | None = None,
+) -> bool:
+    """Decide whether an agent with another identity than ``server``'s may
+    register as it (#7220).
+
+    True while the server's own agent was heard from (``heard_at``, its last
+    heartbeat or registration, or its last config poll) within
+    :data:`NAME_HOLDER_QUIET_AFTER`: two machines under one name would both
+    serve it. The episode is recorded and committed as for any duplicate; the
+    caller answers :func:`name_in_use_response` and mints nothing. False, with
+    nothing written, for the agent's own identity, for a server no agent has
+    registered or been heard from, and once it has gone quiet (the machine was
+    replaced, or lost its state directory).
+
+    Not asked when agent approval is on: a new identity then waits for the
+    operator instead."""
+    if not server.agent_fingerprint or server.agent_fingerprint == fingerprint:
+        return False
+    now = now or datetime.now(UTC)
+    heard = [t for t in (heard_at, server.agent_instance_seen_at) if t is not None]
+    if not heard or now - max(heard) >= NAME_HOLDER_QUIET_AFTER:
+        return False
+    _record_refusal(server, now, client_ip)
+    await db.commit()
+    logger.warning(
+        f"{kind}_agent_register_name_in_use",
+        server_id=str(server.id),
+        server=server.name,
+        client_ip=client_ip,
+    )
+    return True
 
 
 def duplicate_active(server: DNSServer | DHCPServer, now: datetime | None = None) -> bool:

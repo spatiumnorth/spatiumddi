@@ -49,6 +49,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from email.message import EmailMessage
+from email.utils import make_msgid, parseaddr
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -683,6 +685,39 @@ _TEAMS_TITLE_COLOURS = {
 }
 
 
+def _change_request_sentence(payload: dict[str, Any], what: str, user: str) -> str | None:
+    """What became of a change request, in words (#7058).
+
+    Its audit ``result`` says only that the step was recorded, so
+    ``(success)`` behind the request's sentence reads as "done" on a request
+    that was refused or still waits. ``None`` for an unknown action.
+    """
+    new = payload.get("new_value") or {}
+    requester = new.get("requested_by_name")
+    by = f" (asked for by {requester})" if requester and requester != user else ""
+    note = f" Reason: {new['note']}" if new.get("note") else ""
+    what = what.rstrip(".")
+    action = payload.get("action")
+    if action == "requested":
+        return f"{user} asks for: {what}. It waits for approval."
+    if action == "approved":
+        return f"Approved by {user}: {what}{by}.{note}"
+    if action == "rejected":
+        return f"Refused by {user}, not carried out: {what}{by}.{note}"
+    if action == "cancelled":
+        return f"Withdrawn by {user}, not carried out: {what}{by}.{note}"
+    if action == "executed":
+        if (new.get("result") or {}).get("idempotent"):
+            return f"Approved by {user}, nothing left to change: {what}{by}."
+        return f"Carried out, approved by {user}: {what}{by}."
+    if action == "failed":
+        reason = f" Reason: {new['error']}" if new.get("error") else ""
+        return f"Approved by {user} but it failed, not carried out: {what}{by}.{reason}"
+    if action == "expired":
+        return f"Expired without a decision, not carried out: {what}{by}."
+    return None
+
+
 def _payload_summary_lines(payload: dict[str, Any]) -> tuple[str, str]:
     """Return ``(short_title, longer_body)`` for chat-card rendering.
 
@@ -710,6 +745,8 @@ def _payload_summary_lines(payload: dict[str, Any]) -> tuple[str, str]:
     result = payload.get("result") or "success"
     title = f"{action} · {rtype}".strip(" ·")
     body = f"{rid} ({result}) by {user}".strip()
+    if rtype == "change_request":
+        body = _change_request_sentence(payload, str(rid), str(user)) or body
     if payload.get("source_ip"):
         body = f"{body} from {payload['source_ip']}"
     return title, body
@@ -908,6 +945,34 @@ def _certificate_problem(exc: ssl.SSLCertVerificationError, host: str, has_ca: b
     return f"The mail server's certificate could not be verified: {why}"
 
 
+def build_mail(
+    from_address: str,
+    to_addresses: list[str],
+    subject: str,
+    body: str,
+    reply_to: str | None = None,
+) -> EmailMessage:
+    """Every mail the product sends. ``smtplib`` adds neither ``Date`` nor
+    ``Message-ID``, and some providers refuse a mail without them (#6681)."""
+    msg = EmailMessage()
+    msg["From"] = from_address
+    msg["To"] = ", ".join(to_addresses)
+    msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    msg["Date"] = datetime.now(UTC)
+    # The sender's domain, which the mail already shows. ``make_msgid``
+    # would otherwise take this host's name.
+    _, at, domain = parseaddr(from_address)[1].rpartition("@")
+    try:
+        domain = domain.encode("idna").decode("ascii") if at else ""
+    except UnicodeError:
+        domain = ""
+    msg["Message-ID"] = make_msgid(domain=domain or "spatiumddi.invalid")
+    msg.set_content(body)
+    return msg
+
+
 async def _send_smtp(
     host: str,
     port: int,
@@ -938,16 +1003,9 @@ async def _send_smtp(
         return
 
     import smtplib
-    from email.message import EmailMessage
 
     def _sync_send() -> None:
-        msg = EmailMessage()
-        msg["From"] = from_address
-        msg["To"] = ", ".join(to_addresses)
-        msg["Subject"] = subject
-        if reply_to:
-            msg["Reply-To"] = reply_to
-        msg.set_content(body)
+        msg = build_mail(from_address, to_addresses, subject, body, reply_to)
 
         context: ssl.SSLContext | None = None
         if security != "none":
@@ -1017,6 +1075,9 @@ def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
             f"Result: {payload.get('result', 'success')}",
             f"Timestamp: {payload.get('timestamp', '')}",
         ]
+        if payload.get("resource_type") == "change_request":
+            # The summary says what became of the request (#7058).
+            body_lines = [line for line in body_lines if not line.startswith("Result: ")]
         if payload.get("source_ip"):
             body_lines.insert(3, f"Source IP: {payload['source_ip']}")
         if summary:

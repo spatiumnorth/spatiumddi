@@ -58,7 +58,7 @@ Mirrors CLAUDE.md's three mixed sections:
   | Phase | Wave | Commit | What landed |
   |---|---|---|---|
   | 1 | 1 | `787a328` | Data model — migration `b7e2d9a5f314` adds `import_source` + `imported_at` to `dns_zone` + `dns_record` with partial index `WHERE import_source IS NOT NULL`; seeds `dns.import` feature module (default-enabled, new "DNS" group on Features & Integrations) |
-  | 1 | 2 | `32f4059` | BIND9 archive parser — `services/dns_import/bind9.py` unpacks `.zip` / `.tar(.gz/.bz2/.xz)` (50 MB archive cap, 200 MB unpacked cap, path-traversal rejection, regular-files-only filter), tokenises `named.conf` for `zone "..." { ... };` declarations including nested `view {} ` blocks, four-strategy `file` directive resolution (absolute-as-archive-relative → `options.directory` → named.conf parent dir → basename search), reuses `dns_io.parser.parse_zone_file` (dnspython-backed) for per-zone master file parsing. DNSSEC records (DNSKEY/RRSIG/NSEC*/DS/CDS/CDNSKEY) stripped with per-zone "stripped N records, re-sign post-import" warning |
+  | 1 | 2 | `32f4059` | BIND9 archive parser — `services/dns_import/bind9.py` unpacks `.zip` / `.tar(.gz/.bz2/.xz)` (50 MB archive cap, 200 MB unpacked cap, path-traversal rejection, regular-files-only filter), tokenises `named.conf` for `zone "..." { ... };` declarations including nested `view {} ` blocks, four-strategy `file` directive resolution (absolute-as-archive-relative → `options.directory` → named.conf parent dir → file of the same name; since #6669 only the best path fit, named in the preview), reuses `dns_io.parser.parse_zone_file` (dnspython-backed) for per-zone master file parsing. DNSSEC records (DNSKEY/RRSIG/NSEC*/DS/CDS/CDNSKEY) stripped with per-zone "stripped N records, re-sign post-import" warning |
   | 1 | 3 | `920b31f` | Preview/commit endpoints — `POST /dns/import/bind9/{preview,commit}` (preview is multipart, commit is JSON carrying the previewed plan + per-zone `conflict_actions`), source-agnostic `commit_import` write layer with per-zone savepoints (failure on zone N rolls back N but keeps zones 1..N-1) + audit log per zone tagged `new_value.import_source=bind9` |
   | 1 | 4 | `196e1a2` | Admin UI — `/admin/dns-import` page with three tabs (BIND9 active, Windows DNS / PowerDNS placeholder), preview + commit panels with per-row Action-on-conflict select (skip/overwrite/rename), action pills + records-created/deleted columns on the result panel, sidebar entry under Administration → Configuration |
   | 1 | 5 | `cddd82a` | 17 tests — parser layer (basic .tar.gz + .zip, reverse zone, view block, DNSSEC strip, missing named.conf, empty zone list, path traversal, partial import, comment styles) + commit layer (preview, commit with provenance, default skip-on-conflict, overwrite, rename, missing target group → 422). Companion: `dns_io.parser.ParsedZone` gains `skipped_types` histogram so callers can warn about DNSSEC + experimental rdtypes. View warning fires on any view, not just multi-view |
@@ -326,10 +326,11 @@ Mirrors CLAUDE.md's three mixed sections:
   element and emits a `hosts[]` list when more than one
   responded — single-host fields stay populated for backward
   compat. Celery task on the `default` queue, SSE endpoint at
-  `GET /api/v1/nmap/scans/{id}/stream`. SSE auth uses
-  `?token=<...>` because EventSource can't set Authorization
-  headers; the router has no global `Depends(get_current_user)`
-  because that would 401 before the query-token resolver runs
+  `GET /api/v1/nmap/scans/{id}/stream`. The console reads it with
+  `fetch()` and sends `Authorization: Bearer` (#400); `?token=<...>`
+  is still accepted from older clients, and is masked in the access
+  logs. The router has no global `Depends(get_current_user)`
+  because that would 401 before the stream's own token resolver runs
   (each non-SSE endpoint declares its own permission dep).
   Bulk operations on the history surface:
   `POST /nmap/scans/bulk-delete` (cap 500; per-row policy
@@ -1078,7 +1079,7 @@ Mirrors CLAUDE.md's three mixed sections:
     webhook channels (off by default). Write tools follow a
     two-phase preview / apply contract: model proposes via
     `propose_*` returning a planned `proposed_change`
-    envelope, operator clicks Apply in the chat drawer,
+    envelope, operator clicks Approve in the chat drawer,
     frontend sends `apply_change` follow-up that hits the
     real CRUD endpoint. Three pilot tools:
     `propose_create_ip`, `propose_update_ip_status`,

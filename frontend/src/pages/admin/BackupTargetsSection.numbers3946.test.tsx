@@ -109,7 +109,7 @@ describe("backup destination Add sends a port as a number (#3946)", () => {
       target: { value: "t1" },
     });
     const pass = Array.from(
-      container.querySelectorAll('input[type="password"]'),
+      container.querySelectorAll('input[autocomplete="new-password"]'),
     ).at(-1) as HTMLInputElement;
     fireEvent.change(pass, { target: { value: "passphrase-123" } });
     fireEvent.submit(container.querySelector("form")!);
@@ -138,7 +138,7 @@ describe("backup destination Add sends a port as a number (#3946)", () => {
       target: { value: "t2" },
     });
     const pass = Array.from(
-      container.querySelectorAll('input[type="password"]'),
+      container.querySelectorAll('input[autocomplete="new-password"]'),
     ).at(-1) as HTMLInputElement;
     fireEvent.change(pass, { target: { value: "passphrase-123" } });
     fireEvent.submit(container.querySelector("form")!);

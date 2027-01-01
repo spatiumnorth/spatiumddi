@@ -685,19 +685,16 @@ async def commit_move(
             status_code=423,
         )
 
+    # #6273 — creates in the target space wait until the move has committed.
+    await lock_ipam_spaces(db, [target_space_id])
+
     plan = await assemble_move_plan(db, moved_block, target_space_id, target_parent_id)
 
-    # #6334 — a bulk allocate holds the audit-chain lock when it writes its
-    # subnet's counters, and this writes the subnet rows before it takes that
-    # lock: take each subnet's allocation gate before the first row lock. The
-    # wait can be long (a split is another holder), so read the plan again.
+    # #6334 — the subnets' allocation gates, after the locks the caller took
+    # (``lock_ipam_restructure``) and before any row lock.
     await lock_subnet_allocation(
         db, *(uuid.UUID(s) for s in (*plan.descendant_subnet_ids, *plan.trashed_subnet_ids))
     )
-    # #6273 — creates in the target space wait until the move has committed.
-    # After the gates: a resize takes a gate, then its space's lock.
-    await lock_ipam_spaces(db, [target_space_id])
-    plan = await assemble_move_plan(db, moved_block, target_space_id, target_parent_id)
 
     if plan.integration_blockers:
         # Race-window catch: someone added an integration-owned row

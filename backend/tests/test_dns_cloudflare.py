@@ -95,6 +95,17 @@ class _Server:
 _CREDS = {"api_token": "tok"}
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(CloudflareDNSDriver, "_held_in", _no_records)
+
+
 # ── _list_zones pagination ──────────────────────────────────────────────
 async def test_list_zones_paginates_and_flags_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
     page1 = _env(
@@ -158,7 +169,10 @@ async def test_list_zone_records_relativizes_and_normalizes_ttl(
 async def test_apply_record_create_posts_absolute_name(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeClient(
         {
-            "get": [_FakeResponse(200, _env([{"id": "zid"}]))],
+            "get": [
+                _FakeResponse(200, _env([{"id": "zid"}])),
+                _FakeResponse(200, _env([])),  # nothing at the name yet
+            ],
             "post": [_FakeResponse(200, _env({"id": "new"}))],
         }
     )
@@ -189,7 +203,19 @@ async def test_apply_record_update_puts_existing(monkeypatch: pytest.MonkeyPatch
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),  # resolve zone
                 # find existing record (content-keyed lookup)
-                _FakeResponse(200, _env([{"id": "rid", "content": "2.2.2.2"}])),
+                _FakeResponse(
+                    200,
+                    _env(
+                        [
+                            {
+                                "id": "rid",
+                                "type": "A",
+                                "name": "www.example.com",
+                                "content": "2.2.2.2",
+                            }
+                        ]
+                    ),
+                ),
             ],
             "put": [_FakeResponse(200, _env({"id": "rid"}))],
         }
@@ -243,7 +269,19 @@ async def test_apply_record_delete_dispatches(monkeypatch: pytest.MonkeyPatch) -
         {
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
-                _FakeResponse(200, _env([{"id": "rid", "content": "1.1.1.1"}])),
+                _FakeResponse(
+                    200,
+                    _env(
+                        [
+                            {
+                                "id": "rid",
+                                "type": "A",
+                                "name": "www.example.com",
+                                "content": "1.1.1.1",
+                            }
+                        ]
+                    ),
+                ),
             ],
             "delete": [_FakeResponse(200, _env({"id": "rid"}))],
         }
@@ -303,7 +341,7 @@ async def test_apply_record_update_matches_content_in_multivalue_rrset(
         {
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),  # resolve zone
-                _FakeResponse(200, multi),  # find existing record (content-filtered)
+                _FakeResponse(200, multi),  # find existing record (name + type)
             ],
             "put": [_FakeResponse(200, _env({"id": "rid-b"}))],
         }
@@ -318,9 +356,9 @@ async def test_apply_record_update_matches_content_in_multivalue_rrset(
 
     await driver._apply_record(_Server(), _CREDS, change)
 
-    # The lookup carried the content filter so Cloudflare narrows the RRset…
+    # The rows are read by name + type, never filtered by the value…
     lookup = fake.calls[1]
-    assert lookup["params"] == {"name": "www.example.com", "type": "A", "content": "5.6.7.8"}
+    assert lookup["params"] == {"name": "www.example.com", "type": "A", "per_page": 100, "page": 1}
     # …and we PUT against the id whose content actually matched the op value.
     put = next(c for c in fake.calls if c["method"] == "put")
     assert put["path"] == "/zones/zid/dns_records/rid-b"
@@ -360,7 +398,7 @@ async def test_apply_record_delete_matches_content_in_multivalue_rrset(
     await driver._apply_record(_Server(), _CREDS, change)
 
     lookup = fake.calls[1]
-    assert lookup["params"]["content"] == "1.2.3.4"
+    assert "content" not in lookup["params"]
     delete = next(c for c in fake.calls if c["method"] == "delete")
     # The value-keyed row, not the first-listed sibling.
     assert delete["path"] == "/zones/zid/dns_records/rid-drop"
@@ -602,11 +640,19 @@ def _set_change(
     )
 
 
-def _row(rid: str, content: str, *, rtype: str = "TXT", ttl: int = 300, **extra: Any) -> dict:
+def _row(
+    rid: str,
+    content: str,
+    *,
+    rtype: str = "TXT",
+    ttl: int = 300,
+    name: str = "_dmarc.example.com",
+    **extra: Any,
+) -> dict:
     return {
         "id": rid,
         "type": rtype,
-        "name": "_dmarc.example.com",
+        "name": name,
         "content": content,
         "ttl": ttl,
         **extra,
@@ -654,7 +700,9 @@ async def test_set_write_keeps_siblings_and_adds_the_new_member(
         {
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
-                _FakeResponse(200, _env([_row("a", "10.0.0.1", rtype="A")])),
+                _FakeResponse(
+                    200, _env([_row("a", "10.0.0.1", rtype="A", name="www.example.com")])
+                ),
             ],
             "post": [_FakeResponse(200, _env({"id": "b"}))],
         }
@@ -726,7 +774,12 @@ async def test_set_write_matches_mx_on_priority_too(monkeypatch: pytest.MonkeyPa
         {
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
-                _FakeResponse(200, _env([_row("m10", "mx.example.com", rtype="MX", priority=10)])),
+                _FakeResponse(
+                    200,
+                    _env(
+                        [_row("m10", "mx.example.com", rtype="MX", name="example.com", priority=10)]
+                    ),
+                ),
             ],
             "post": [_FakeResponse(200, _env({"id": "m20"}))],
             "delete": [_FakeResponse(200, _env({"id": "m10"}))],
@@ -784,7 +837,19 @@ async def test_delete_with_rrset_stays_a_single_value_delete(
         {
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
-                _FakeResponse(200, _env([{"id": "gone", "content": "10.0.0.2"}])),
+                _FakeResponse(
+                    200,
+                    _env(
+                        [
+                            {
+                                "id": "gone",
+                                "type": "A",
+                                "name": "www.example.com",
+                                "content": "10.0.0.2",
+                            }
+                        ]
+                    ),
+                ),
             ],
             "delete": [_FakeResponse(200, _env({"id": "gone"}))],
         }
@@ -818,7 +883,19 @@ async def test_set_write_leaves_a_proxied_row_alone(monkeypatch: pytest.MonkeyPa
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
                 _FakeResponse(
-                    200, _env([_row("p", "203.0.113.10", rtype="A", ttl=1, proxied=True)])
+                    200,
+                    _env(
+                        [
+                            _row(
+                                "p",
+                                "203.0.113.10",
+                                rtype="A",
+                                name="www.example.com",
+                                ttl=1,
+                                proxied=True,
+                            )
+                        ]
+                    ),
                 ),
             ],
         }
@@ -843,8 +920,22 @@ async def test_set_write_ttl_correction_carries_proxied(monkeypatch: pytest.Monk
                     200,
                     _env(
                         [
-                            _row("p", "203.0.113.10", rtype="A", ttl=1, proxied=True),
-                            _row("d", "203.0.113.11", rtype="A", ttl=3600, proxied=False),
+                            _row(
+                                "p",
+                                "203.0.113.10",
+                                rtype="A",
+                                name="www.example.com",
+                                ttl=1,
+                                proxied=True,
+                            ),
+                            _row(
+                                "d",
+                                "203.0.113.11",
+                                rtype="A",
+                                name="www.example.com",
+                                ttl=3600,
+                                proxied=False,
+                            ),
                         ]
                     ),
                 ),
@@ -878,7 +969,19 @@ async def test_set_write_value_change_keeps_the_record_proxied(
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
                 _FakeResponse(
-                    200, _env([_row("old", "203.0.113.10", rtype="A", ttl=1, proxied=True)])
+                    200,
+                    _env(
+                        [
+                            _row(
+                                "old",
+                                "203.0.113.10",
+                                rtype="A",
+                                name="www.example.com",
+                                ttl=1,
+                                proxied=True,
+                            )
+                        ]
+                    ),
                 ),
             ],
             "post": [_FakeResponse(200, _env({"id": "new"}))],
@@ -925,7 +1028,18 @@ async def test_apply_record_update_without_rrset_carries_proxied(
             "get": [
                 _FakeResponse(200, _env([{"id": "zid"}])),
                 _FakeResponse(
-                    200, _env([{"id": "rid", "content": "203.0.113.10", "proxied": True}])
+                    200,
+                    _env(
+                        [
+                            {
+                                "id": "rid",
+                                "type": "A",
+                                "name": "www.example.com",
+                                "content": "203.0.113.10",
+                                "proxied": True,
+                            }
+                        ]
+                    ),
                 ),
             ],
             "put": [_FakeResponse(200, _env({"id": "rid"}))],
@@ -956,7 +1070,7 @@ async def test_apply_record_create_srv_sends_data_object(
     port and target — not a bare-target content string."""
     fake = _FakeClient(
         {
-            "get": [_FakeResponse(200, _env([{"id": "zid"}]))],
+            "get": [_FakeResponse(200, _env([{"id": "zid"}])), _FakeResponse(200, _env([]))],
             "post": [_FakeResponse(200, _env({"id": "new"}))],
         }
     )

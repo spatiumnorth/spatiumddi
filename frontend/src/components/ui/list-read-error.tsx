@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-import { isRefused, listReadErrorMessage } from "@/lib/refusal";
+import { apiErrorStatus, isRefused, listReadErrorMessage } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 import { handOffFocusOnRemove } from "./focus-return";
 
@@ -15,11 +15,15 @@ export function ListReadError({
   error,
   what,
   className,
+  onRetry,
 }: {
   error: unknown;
   /** What the list holds, as the reader would say it: "users". */
   what: string;
   className?: string;
+  /** Adds a "Try again" button, except on a refusal, which asking again
+   *  does not change (#6433). */
+  onRetry?: () => void;
 }) {
   return (
     <span
@@ -29,8 +33,43 @@ export function ListReadError({
       )}
     >
       {listReadErrorMessage(error, what)}
+      {onRetry && !isRefused(error) && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className="underline hover:no-underline"
+            onClick={onRetry}
+          >
+            Try again
+          </button>
+        </>
+      )}
     </span>
   );
+}
+
+/**
+ * What a detail page shows when it could not read its own record (#6800).
+ * "Not found" is only for a record the server says is not there (404, or a 422
+ * for an address that names no record); a refusal or a failure is said as
+ * such.
+ */
+export function RecordReadError({
+  error,
+  what,
+  notFound,
+}: {
+  error: unknown;
+  /** The record, as the reader would say it: "this device". */
+  what: string;
+  notFound: string;
+}) {
+  const status = apiErrorStatus(error);
+  if (!error || status === 404 || status === 422) {
+    return <span className="text-destructive">{notFound}</span>;
+  }
+  return <ListReadError error={error} what={what} />;
 }
 
 /**

@@ -310,9 +310,10 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
 
     Yields a namespace: ``run(script, cfg=None)`` executes the supervisor,
     firing ``script[n]`` at tick ``n``, and returns the exit code; ``sigterm()``
-    raises SIGTERM and then waits for the stopped worker threads to actually
-    die — the order the live agent sees, since its 1 s sleep outlasts them;
-    ``settle(names)`` waits for just those threads; ``idles`` are the stubs.
+    raises SIGTERM; its handler only leaves a note (#6687), and the loop stops
+    the worker threads once it has ended, so ``run`` checks that they did after
+    every exit 0; ``settle(names)`` waits for just those threads; ``idles`` are
+    the stubs.
     """
     drv = _ScriptedDriver(agent_cfg.state_dir)
     idles: list[_Idle] = []
@@ -329,7 +330,6 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
 
     def sigterm() -> None:
         signal.raise_signal(signal.SIGTERM)  # the handler runs before we return
-        settle()
 
     def _idle(*a: Any, **kw: Any) -> _Idle:
         o = _Idle(*a, **kw)
@@ -365,7 +365,10 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
         monkeypatch.setattr(supervisor, "_idle_wait", fake_sleep)
         saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
         try:
-            return supervisor.run(cfg if cfg is not None else agent_cfg)
+            rc = supervisor.run(cfg if cfg is not None else agent_cfg)
+            if rc == 0:
+                settle()
+            return rc
         finally:
             for s, h in saved.items():
                 signal.signal(s, h)
@@ -455,7 +458,7 @@ def test_a_thread_that_dies_while_not_stopping_still_exits_2(supervised) -> None
 
 
 def test_a_stop_that_lands_inside_the_daemon_check_is_still_a_stop(supervised) -> None:
-    """``_sig`` runs between bytecodes, so the tick's stop check closes the
+    """The handler runs between bytecodes, so the tick's stop check closes the
     1 s sleep but not the checks themselves: a SIGTERM that lands while the
     loop is inside ``daemon_running()`` — a rollout that took named first —
     used to reach ``dns_daemon_exited`` and exit 2."""
@@ -476,9 +479,10 @@ def test_a_stop_that_lands_inside_the_daemon_check_is_still_a_stop(supervised) -
 
 
 def test_a_stop_that_lands_inside_the_thread_check_is_still_a_stop(supervised) -> None:
-    """The same window on the other check: the daemon is fine, the stop lands
-    after the daemon check has passed, and the threads it stopped are dead by
-    the time the thread check runs — ``dns_agent_thread_died``, exit 2."""
+    """The same window on the other check: the daemon is fine and the stop lands
+    after the daemon check has passed. When the handler itself stopped the
+    threads, the thread check then found them dead — ``dns_agent_thread_died``,
+    exit 2."""
     sv = supervised
 
     def stop_after_the_daemon_check() -> None:

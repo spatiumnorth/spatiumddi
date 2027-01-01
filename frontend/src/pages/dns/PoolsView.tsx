@@ -39,7 +39,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { poolHealthCheckFields } from "@/lib/formPayloads";
-import { parseTtlInput, POOL_TTL_BOUNDS } from "@/lib/dnsNames";
+import { defaultPoolTtl, parseTtlInput, POOL_TTL_BOUNDS } from "@/lib/dnsNames";
 import {
   POOL_HC_INTERVAL_BOUNDS,
   POOL_HC_TIMEOUT_BOUNDS,
@@ -58,7 +58,8 @@ import { pollUnlessRefused } from "@/lib/refusal";
  *
  * Caveat (also surfaced in the create modal): DNS is cached
  * client-side, so a member dropping out doesn't take effect until
- * the pool's TTL expires. Default 30s. This is **not** a real
+ * the pool's TTL expires. Default 30s, or 60s where a provider takes no
+ * less (#7074). This is **not** a real
  * L4/L7 load balancer; for real LB see the LBMapping roadmap.
  */
 export function PoolsView({
@@ -244,7 +245,11 @@ function PoolCard({
     { healthy: 0, unhealthy: 0, unknown: 0 } as Record<string, number>,
   );
   const live = pool.members.filter(
-    (m) => m.enabled && m.last_check_state === "healthy" && !m.family_mismatch,
+    (m) =>
+      m.enabled &&
+      m.last_check_state === "healthy" &&
+      !m.family_mismatch &&
+      !m.publish_error,
   ).length;
   return (
     <div className="rounded-md border bg-card">
@@ -302,6 +307,11 @@ function PoolCard({
           </button>
         </div>
       </div>
+      {pool.ttl_warning && (
+        <p className="border-b bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+          {pool.ttl_warning}
+        </p>
+      )}
       <div className="px-4 py-2">
         {pool.members.length === 0 ? (
           <p className="text-xs italic text-muted-foreground">
@@ -387,6 +397,14 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
               geo
             </span>
           )}
+          {member.publish_error && (
+            <span
+              title={member.publish_error}
+              className="rounded bg-red-500/15 px-1 py-0.5 text-[9px] font-medium uppercase tracking-wider text-red-600 dark:text-red-400"
+            >
+              not published · not served
+            </span>
+          )}
           {member.family_mismatch && (
             <span
               title={familyMismatchTitle(member.address)}
@@ -418,10 +436,15 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
         )}
       </td>
       <td
-        className="max-w-md truncate py-1.5 text-muted-foreground"
-        title={member.last_check_error ?? ""}
+        className={
+          "max-w-md truncate py-1.5 " +
+          (member.publish_error
+            ? "text-red-600 dark:text-red-400"
+            : "text-muted-foreground")
+        }
+        title={member.publish_error ?? member.last_check_error ?? ""}
       >
-        {member.last_check_error ?? "—"}
+        {member.publish_error ?? member.last_check_error ?? "—"}
       </td>
       <td className="py-1.5 text-right">
         <button
@@ -509,7 +532,8 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
   const [recordType, setRecordType] = useState<"A" | "AAAA">(
     pool?.record_type ?? "A",
   );
-  const [ttlText, setTtlText] = useState(String(pool?.ttl ?? 30));
+  const startTtl = defaultPoolTtl(group.server_drivers ?? []);
+  const [ttlText, setTtlText] = useState(String(pool?.ttl ?? startTtl));
   const [enabled, setEnabled] = useState(pool?.enabled ?? true);
   const [hcType, setHcType] = useState<DNSPoolWrite["hc_type"]>(
     pool?.hc_type ?? "tcp",
@@ -809,8 +833,8 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
         <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-[11px] text-amber-700 dark:text-amber-400">
           <strong>Heads up:</strong> DNS is cached client-side. A member
           dropping out doesn&apos;t take effect until the pool&apos;s TTL
-          expires. Use a short TTL (default 30s). This is <em>not</em> a real
-          load balancer — see the LBMapping roadmap entry for that.
+          expires. Use a short TTL (default {startTtl}s). This is <em>not</em> a
+          real load balancer — see the LBMapping roadmap entry for that.
         </div>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Name" hint="Operator-facing label.">
@@ -851,7 +875,14 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
               <option value="AAAA">AAAA (IPv6)</option>
             </select>
           </Field>
-          <Field label="TTL (seconds)">
+          <Field
+            label="TTL (seconds)"
+            hint={
+              startTtl > 30
+                ? "This group's DNS provider takes 60 or more (Cloudflare takes 30 on Enterprise zones only)."
+                : undefined
+            }
+          >
             <input
               type="text"
               inputMode="numeric"

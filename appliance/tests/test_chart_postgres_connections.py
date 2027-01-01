@@ -146,11 +146,15 @@ def test_the_rule_is_the_appliances() -> None:
     guard = SCRIPT.read_text(encoding="utf-8")
     sup = K8S_API.read_text(encoding="utf-8")
     helpers = HELPERS.read_text(encoding="utf-8")
-    assert _const(guard, "BACKEND_MIB") == _const(sup, "_PG_BACKEND_BASE_MIB")
+    # The chart keeps the young-backend figure every appliance is at least
+    # given. The appliance also budgets 32 MiB where the node has room
+    # (#6381); the chart does not on the 1.1.x line, because a patch release
+    # must not double a limit that a namespace quota may refuse.
+    assert _const(guard, "BACKEND_MIB") == _const(sup, "_PG_BACKEND_GRANTED_MIB")
     assert _const(guard, "FIXED_MIB") == _const(sup, "_PG_FIXED_MIB")
     assert _const(guard, "HOOKS") == _const(sup, "_HOOK_DB_CONN_PER_PROCESS")
     assert _const(guard, "WORKER_SLACK") == _const(sup, "_WORKER_DB_CONN_SLACK")
-    backend = _const(sup, "_PG_BACKEND_BASE_MIB")
+    backend = _const(sup, "_PG_BACKEND_GRANTED_MIB")
     fixed = _const(sup, "_PG_FIXED_MIB")
     reserve = _const(sup, "_PG_CONN_RESERVE")
     assert f"add $sb {fixed} (mul $conns (add {backend} (div (add $sb 511) 512)))" in helpers

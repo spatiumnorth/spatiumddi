@@ -34,7 +34,7 @@ export function DuplicateAgentChip({
   const title =
     `Two ${kind} agent processes are polling as this server at once. Only the most recent one is served; the other is refused and keeps serving a configuration that no longer changes.` +
     where +
-    "\n\nUsually a cloned VM or a copied agent state directory that kept the same agent_id: stop the extra agent, or clear its state directory so it registers as a server of its own." +
+    "\n\nUsually a cloned VM or a copied agent state directory that kept the same agent_id: stop the extra agent, or clear its state directory so it registers as a server of its own. A second machine given the same server name needs a name of its own." +
     since;
   return (
     <span

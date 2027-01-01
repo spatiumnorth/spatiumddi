@@ -32,6 +32,9 @@ from app.services.backup import drill as drill_mod
 from app.services.backup import node_local
 from app.services.backup.runner import run_backup_for_target
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 THIS = "ddipg-member-2"
 WRITER = "ddipg-member-1"
 NAME = "spatiumddi-backup-spatium-control-api-s4cl7-20261013-065126-a1a455.zip"
@@ -128,7 +131,7 @@ async def test_download_miss_on_a_cluster_without_a_recorded_writer_names_this_n
     hdr = await _token(db_session)
     await _cluster(db_session, 3)
     target = await _target(db_session, tmp_path)
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 502, res.text
@@ -146,7 +149,7 @@ async def test_download_miss_on_a_single_node_appliance_has_no_cluster_caveat(
     hdr = await _token(db_session)
     await _cluster(db_session, 1)
     target = await _target(db_session, tmp_path)
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 502, res.text

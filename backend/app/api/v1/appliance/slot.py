@@ -20,6 +20,7 @@ from sqlalchemy import update
 from app.api.deps import DB, CurrentUser
 from app.config import settings
 from app.core.permissions import require_permission
+from app.core.safe_fetch import mask_url_credentials
 from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.services.appliance.cluster_guard import reject_if_clustered
@@ -172,8 +173,12 @@ async def apply(
             action="apply_slot_upgrade",
             resource_type="appliance",
             resource_id="slot",
-            resource_display=body.image_url,
-            new_value={"image_url": body.image_url, "checksum_url": body.checksum_url},
+            # A signed or token URL: keep its credential out of the row.
+            resource_display=mask_url_credentials(body.image_url),
+            new_value={
+                "image_url": mask_url_credentials(body.image_url),
+                "checksum_url": mask_url_credentials(body.checksum_url or "") or None,
+            },
             result="success",
         )
     )

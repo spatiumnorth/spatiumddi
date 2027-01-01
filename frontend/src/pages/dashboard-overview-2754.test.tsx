@@ -52,7 +52,7 @@ const refused = () =>
 
 beforeEach(() => {
   for (const k of Object.keys(calls)) delete calls[k];
-  grants = [];
+  grants = [{ action: "read", resource_type: "*", resource_id: null }];
 });
 afterEach(cleanup);
 
@@ -65,6 +65,10 @@ async function show() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  // The permissions answer first, then the reads it allows (#6365).
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 400));
   });

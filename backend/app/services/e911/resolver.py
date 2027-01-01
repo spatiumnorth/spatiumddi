@@ -40,7 +40,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from sqlalchemy import cast, func, or_, select
+from sqlalchemy import ColumnElement, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import INET
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -64,6 +64,7 @@ from app.models.network import (
     NetworkInterface,
     NetworkNeighbour,
 )
+from app.services.ipam.live_address import live_subnet_clause
 from app.services.ipam.new_device import TYPED_SOURCES
 
 #: One missed poll is tolerated; two is not.
@@ -243,7 +244,7 @@ async def _mac_from_ip(
         # answer "no location". It is also non-sargable, on the flagship
         # query of the feature.
         .join(IPAddress, IPAddress.id == IpMacHistory.ip_address_id)
-        .where(IPAddress.address == ip)
+        .where(IPAddress.address == ip, _not_a_trashed_mirror())
         # A typed MAC is not one "observed" at this address (#6037).
         .where(IpMacHistory.source.not_in(TYPED_SOURCES))
         .order_by(IpMacHistory.last_seen.desc())
@@ -422,6 +423,11 @@ async def _port_from_mac(
     )
 
 
+def _not_a_trashed_mirror() -> ColumnElement[bool]:
+    """A lease mirror kept for a subnet in the Trash (#6952) answers for no device."""
+    return or_(IPAddress.auto_from_lease.is_(False), live_subnet_clause())
+
+
 async def _ip_row_id(db: AsyncSession, ip: str, subnet: Subnet | None) -> uuid.UUID | None:
     """The IPAM row for ``ip``, scoped to its subnet where we know it.
 
@@ -432,7 +438,7 @@ async def _ip_row_id(db: AsyncSession, ip: str, subnet: Subnet | None) -> uuid.U
     audit row. Scoped first; ordered-and-limited as the fallback, because
     answering from one of several candidate rows beats answering nothing.
     """
-    stmt = select(IPAddress.id).where(IPAddress.address == ip)
+    stmt = select(IPAddress.id).where(IPAddress.address == ip, _not_a_trashed_mirror())
     if subnet is not None:
         scoped = (
             await db.execute(stmt.where(IPAddress.subnet_id == subnet.id).limit(1))

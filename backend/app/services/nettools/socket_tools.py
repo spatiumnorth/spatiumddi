@@ -253,7 +253,8 @@ async def inspect_tls_cert(
             ok=False,
             error=f"TLS handshake timed out after {timeout:.1f}s",
         )
-    except (ssl.SSLError, OSError, socket.gaierror) as exc:
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        # ValueError: a server name the ssl module will not send (#6996).
         return TlsCertResult(
             host=host,
             port=port,

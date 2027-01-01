@@ -38,6 +38,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // Shown in the create modal so operators know how to expose their
@@ -440,19 +441,20 @@ function HostModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<DockerTestResult | null>(null);
+  const testBody = {
+    host_id: host?.id,
+    connection_type: connectionType,
+    endpoint: endpoint || undefined,
+    ca_bundle_pem: caBundlePem || undefined,
+    client_cert_pem: clientCertPem || undefined,
+    client_key_pem: clientKeyPem || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<DockerTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      dockerApi.testConnection({
-        host_id: host?.id,
-        connection_type: connectionType,
-        endpoint: endpoint || undefined,
-        ca_bundle_pem: caBundlePem || undefined,
-        client_cert_pem: clientCertPem || undefined,
-        client_key_pem: clientKeyPem || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => dockerApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -789,7 +791,9 @@ function HostModal({
               <span>Include stopped containers</span>
               <p className="text-[11px] text-muted-foreground/70">
                 Requires Mirror container IPs. By default only Running
-                containers land in IPAM.
+                containers land in IPAM. A stopped container has an address to
+                show only if it was fixed by hand (<code>--ip</code> or{" "}
+                <code>ipv4_address</code>, likewise for IPv6).
               </p>
             </div>
           </label>

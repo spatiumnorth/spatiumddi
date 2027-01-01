@@ -94,10 +94,12 @@ class _Api:
     def __init__(self, accepted: str | None) -> None:
         self.accepted = accepted
         self.seen: list[str | None] = []
+        self.urls: list[str] = []
 
     def __call__(self, request: urllib.request.Request, timeout: float = 0) -> io.BytesIO:
         auth = request.get_header("Authorization")
         self.seen.append(auth)
+        self.urls.append(request.full_url)
         if self.accepted is not None and auth != f"Bearer {self.accepted}":
             raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)  # type: ignore[arg-type]
         return io.BytesIO(_METRICS)
@@ -152,3 +154,13 @@ def test_a_refused_scrape_renders_as_unavailable(monkeypatch: pytest.MonkeyPatch
     kubectl, api = _Kubectl("wrong"), _Api(accepted="right")
     _wire(monkeypatch, kubectl, api)
     assert console["fetch_api_metrics"]("10.43.0.10") == {}
+
+
+def test_only_the_process_metrics_are_asked_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#6716 — the panel must not make the api build the per-subnet series
+    every few seconds. An older api ignores the parameter."""
+    console = _console()
+    kubectl, api = _Kubectl("tok-1159"), _Api(accepted="tok-1159")
+    _wire(monkeypatch, kubectl, api)
+    assert console["fetch_api_metrics"]("10.43.0.10")["total"] == 5
+    assert api.urls == ["http://10.43.0.10:8000/metrics?business=false"]

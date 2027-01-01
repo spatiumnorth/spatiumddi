@@ -100,6 +100,7 @@ ip() {{ :; }}
 tighten_kubeconfig() {{ :; }}
 record_etcd_peer_addr() {{ :; }}
 pin_control_failure_policy() {{ :; }}
+pin_existing_failure_policies() {{ :; }}
 place_deferred_tls_manifest() {{ :; }}
 reassert_control_plane_class() {{ :; }}
 place_deferred_control_manifest() {{ :; }}
@@ -261,6 +262,7 @@ ip() {{ :; }}
 tighten_kubeconfig() {{ :; }}
 record_etcd_peer_addr() {{ :; }}
 pin_control_failure_policy() {{ :; }}
+pin_existing_failure_policies() {{ :; }}
 place_deferred_tls_manifest() {{ :; }}
 reassert_control_plane_class() {{ :; }}
 place_deferred_control_manifest() {{ :; }}

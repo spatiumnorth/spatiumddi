@@ -49,7 +49,8 @@ _SECRET_QUERY = re.compile(
 _FAILING_ROW = re.compile(r"(?i)(Failing row contains ).*")
 
 
-def _scrub(text: str) -> str:
+def scrub_error_text(text: str) -> str:
+    """``text`` with the credentials an error message may quote masked."""
     text = _URL_USERINFO.sub(r"\1***@", text)
     text = _SECRET_QUERY.sub(r"\1***", text)
     return _FAILING_ROW.sub(r"\1(…)", text)
@@ -71,7 +72,7 @@ def describe_sync_crash(exc: BaseException) -> str:
         text = str(exc.orig)
     else:
         text = str(exc)
-    text = _scrub(text.split("[SQL:", 1)[0].strip())
+    text = scrub_error_text(text.split("[SQL:", 1)[0].strip())
     text = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
     if len(text) > _MAX_ERROR_CHARS:
         text = text[: _MAX_ERROR_CHARS - 1] + "…"

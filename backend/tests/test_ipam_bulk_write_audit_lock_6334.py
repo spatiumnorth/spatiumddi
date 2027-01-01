@@ -5,7 +5,6 @@ briefly. The races run two real sessions (``Race`` of #6208)."""
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -13,15 +12,15 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 from httpx import AsyncClient
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app import db as app_db
 from app.api.v1.ipam import router
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSRecordOp
 from app.models.ipam import IPAddress, Subnet
-from app.services import lock_order
 from app.services.ai import operations_risky
 from tests.test_dhcp_static_readdress_live_lease import _superadmin_token
 from tests.test_ipam_bulk_delete_set_based_6259 import _call, _first, _seed, _statements
@@ -489,51 +488,55 @@ async def test_a_new_subnet_domain_takes_the_audit_lock_before_the_subnet_row(
     assert _first(seen, "INSERT INTO audit_log") < _first(seen, "UPDATE subnet SET dns_zone_id")
 
 
-async def test_a_block_move_holds_no_space_lock_while_it_waits_for_a_gate(
+@pytest.mark.parametrize("permanent", [False, True], ids=["orphan", "permanent"])
+async def test_next_available_beside_a_bulk_delete_does_not_deadlock(
     client: AsyncClient,
     db_session: AsyncSession,
     engine: AsyncEngine,  # noqa: F811
+    race: Race,  # noqa: F811
+    permanent: bool,
 ) -> None:
-    """The gates come first: a resize holds its subnet's gate when it takes the
-    space's lock, so a move holding that lock and waiting for the gate would
-    deadlock with it. A create in the target space keeps running meanwhile."""
-    net = await make_net(client, db_session, 171)
-    h = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
-    await db_session.commit()
-    target = await _call(client, h, "/ipam/spaces", {"name": "to-171"})
+    """The delete holds the zones and needs the subnet row at its end; "Next
+    available" holds that row and asks for the zone."""
+    net = await make_net(client, db_session, 172 if permanent else 173)
+    allocated = await _publish_rows(engine, net, 20, 3)
+    victims = await db_session.scalars(
+        select(IPAddress.id).where(
+            IPAddress.subnet_id == net.subnet_id, IPAddress.status == "allocated"
+        )
+    )
+    ids = list(victims)
+    assert len(ids) == allocated
 
-    async def _move() -> Any:
-        async with AsyncSession(engine, expire_on_commit=False) as db:
-            user = await db.get(User, net.user_id)
-            body = router.BlockMoveCommitRequest(
-                target_space_id=uuid.UUID(target["id"]), confirmation_cidr="10.171.0.0/16"
-            )
-            return await router.move_block_commit(uuid.UUID(net.block_id), body, user, db)
+    async def _delete(db: AsyncSession, user: User) -> Any:
+        body = router.IPAddressBulkDeleteRequest(ip_ids=ids, permanent=permanent)
+        return await router.bulk_delete_addresses(body, user, db)
 
-    async with AsyncSession(engine) as holder:
-        await lock_order.lock_subnet_allocation(holder, net.subnet_id)
-        pid = await holder.scalar(text("SELECT pg_backend_pid()"))
-        move = asyncio.create_task(_move())
-        async with asyncio.timeout(20):
-            while True:
-                # pg_stat_activity is frozen at a transaction's first read.
-                await holder.execute(text("SELECT pg_stat_clear_snapshot()"))
-                if await holder.scalar(
-                    text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE :pid = ANY(pg_blocking_pids(pid))"
-                    ),
-                    {"pid": pid},
-                ):
-                    break
-                await asyncio.sleep(0.05)
-        async with AsyncSession(engine) as create:
-            free = await create.scalar(
-                text("SELECT pg_try_advisory_xact_lock(:ns, :key)"),
-                {"ns": lock_order.IPAM_SPACE_NS, "key": lock_order._space_key(target["id"])},
-            )
-        await holder.commit()
+    async def _next(db: AsyncSession, user: User) -> Any:
+        return await router.allocate_next_ip(
+            net.subnet_id, router.NextIPRequest(hostname="next"), user, db
+        )
 
-    moved = await move
-    assert free, "the move held the target space's lock while it waited for the gate"
-    assert moved.target_space_id == target["id"]
+    # Held with the zones locked and the address rows not yet rewritten.
+    race.hold(router, "_delete_address_rows" if permanent else "_orphan_address_rows")
+    deleted, created = await race.run(net.user_id, _delete, _next)
+    succeeded(deleted, created)
+    assert deleted.deleted_count == allocated
+
+
+async def _publish_rows(engine: AsyncEngine, net: Net, first: int, n: int) -> int:  # noqa: F811
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        user = await db.get(User, net.user_id)
+        assert user is not None
+        return (await _allocate(net, first, n)(db, user)).created
+
+
+def test_inserts_are_sent_in_small_pages() -> None:
+    """A PostgreSQL backend keeps the memory of the largest INSERT it ran."""
+    assert app_db.engine.dialect.insertmanyvalues_page_size == 100
+
+
+async def test_task_sessions_send_inserts_in_small_pages() -> None:
+    async with app_db.task_sessionmaker() as factory:
+        async with factory() as db:
+            assert db.bind.dialect.insertmanyvalues_page_size == 100

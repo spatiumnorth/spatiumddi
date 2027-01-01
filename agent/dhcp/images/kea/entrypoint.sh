@@ -58,6 +58,17 @@ export KEA_EVENT_HANDLER_TYPE="${KEA_EVENT_HANDLER_TYPE:-poll}"
 
 # Ensure state + runtime dirs are writable by the agent user.
 mkdir -p /var/lib/spatium-dhcp-agent /var/lib/kea /run/kea /var/log/kea
+
+# #6563 — one agent at a time on a node. When a node that was cut off is back,
+# the pod this one replaces may still run, and its Kea still writes the lease
+# files below. The lock is on the state directory, held by descriptor 9. Every
+# process started from here on inherits it, so it is free once all of them have
+# ended. Nothing in it keeps this container from starting (see the module).
+if [ -r /var/lib/spatium-dhcp-agent ]; then
+    exec 9</var/lib/spatium-dhcp-agent
+    python3 -m spatium_dhcp_agent.one_at_a_time 9 || true
+fi
+
 if [ "$(id -u)" = "0" ]; then
     # The usual start (Docker Compose, the appliance, a plain Kubernetes pod):
     # chown, then drop to ``spatium`` for every process below.
@@ -93,19 +104,18 @@ KEA6_PID_FILE="/run/kea/kea-dhcp6.kea-dhcp6.pid"
 # entire container came back up with the tmpfs state intact.
 rm -f "$KEA_PID_FILE" "$KEA6_PID_FILE" 2>/dev/null || true
 
-# The lease files, v6 beside v4 as the agent derives it (config.py).
+# The lease files, v6 beside v4 under the name the agent derives too (#6324).
+# A kea-dhcp6 file left under the old shared name moves to it before any start.
 LEASE_FILE="${KEA_LEASE_FILE:-/var/lib/kea/kea-leases4.csv}"
-LEASE_FILE6=$(printf '%s' "$LEASE_FILE" | sed 's/leases4/leases6/g')
+LEASE_FILE6=$(python3 -m spatium_dhcp_agent.lease_files name "$LEASE_FILE")
+# shellcheck disable=SC2086
+$RUN_AS python3 -m spatium_dhcp_agent.lease_files hand-over "$LEASE_FILE" \
+    || echo "entrypoint: lease file hand-over failed, starting Kea anyway" >&2
 
 # #6295 — Kea refuses to start over a lease file whose first line is not its
 # header, so each file it reads is checked (and repaired) before EVERY start.
 # A healthy file is only read. A failure here must not keep Kea from starting.
 check_leases() {
-    # A KEA_LEASE_FILE with no "leases4" in it gives both families one name.
-    # That file is kea-dhcp4's: checked as v6, a good one would be rewritten.
-    if [ "$1" = 6 ] && [ "$2" = "$LEASE_FILE" ]; then
-        return 0
-    fi
     # shellcheck disable=SC2086
     $RUN_AS python3 -m spatium_dhcp_agent.lease_repair --family "$1" "$2" \
         || echo "kea-dhcp$1: lease file check failed, starting Kea anyway" >&2

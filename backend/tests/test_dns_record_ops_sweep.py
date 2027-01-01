@@ -1,19 +1,15 @@
-"""#964 — the zone-scoped ``DNSRecordOp`` sweep lives in ONE helper, and its
-name-scoping under split-horizon is a documented decision, not an accident.
+"""#964 — the zone-scoped ``DNSRecordOp`` sweep lives in ONE helper.
 
-``DNSRecordOp`` carries ``(server_id, zone_name)`` and no view discriminator,
-while ``DNSZone`` is unique on ``(group_id, view_id, name)`` — so two zones
-of the same name in sibling views share a queue. ``queued_zone_ops_where``
-records why that is accepted: with views present the bundle build ships no
-ops at all (records ride the structural fingerprint and every queued op is
-retired as ``applied``), so a sibling's op the sweep discards was never going
-to reach the agent. These tests pin:
+``DNSZone`` is unique on ``(group_id, view_id, name)`` and a trashed zone's
+name can be taken again, so two zone rows can share a queue's ``zone_name``.
+The sweep takes the zone's own ops by ``zone_id`` (#7274) and goes by the name
+only for rows that have none. These tests pin:
 
   * the helper's behaviour — queued states swept, history kept, other
     groups untouched, the count agrees with the sweep;
-  * the documented over-sweep, so a future change to it is deliberate;
-  * that the mechanism the decision rests on still holds — a group with
-    views dispatches no ops and retires the queue;
+  * the name-only fallback for rows with no ``zone_id``, and that another
+    zone's ops of the same name stay;
+  * that a group with views dispatches no ops and retires the queue;
   * that no module outside ``record_ops`` carries a copy of the predicate
     or spells the queued-state tuple by hand.
 """
@@ -134,14 +130,11 @@ async def test_sweep_discards_queued_keeps_history_and_other_groups(
 
 
 @pytest.mark.asyncio
-async def test_sweep_is_name_scoped_across_sibling_views_by_decision(
+async def test_sweep_goes_by_name_only_for_rows_without_a_zone_id(
     db_session: AsyncSession,
 ) -> None:
-    """The documented over-sweep (#964). Under split-horizon the same name
-    exists once per view and the op queue cannot tell them apart — and does
-    not need to, because a group with views ships no ops (next test). If this
-    starts failing because the sweep became view-exact, update the decision in
-    ``queued_zone_ops_where`` in the same change."""
+    """Rows queued before ``zone_id`` existed say nothing but the name, so a
+    sweep for one view's zone takes them too (#964)."""
     grp, (a,) = await _group_with_servers(db_session, 1)
     internal = DNSView(group_id=grp.id, name="internal", order=0)
     external = DNSView(group_id=grp.id, name="external", order=1)
@@ -161,12 +154,34 @@ async def test_sweep_is_name_scoped_across_sibling_views_by_decision(
 
 
 @pytest.mark.asyncio
+async def test_sweep_leaves_the_ops_of_another_zone_of_the_name(db_session: AsyncSession) -> None:
+    """#7274 — the other view's DNSSEC rollover, and a zone made again while
+    the old one is in the Trash, keep what waits for them."""
+    grp, (a,) = await _group_with_servers(db_session, 1)
+    internal = DNSView(group_id=grp.id, name="internal", order=0)
+    external = DNSView(group_id=grp.id, name="external", order=1)
+    db_session.add_all([internal, external])
+    await db_session.flush()
+    name = f"own{uuid.uuid4().hex[:6]}.example."
+    z_int = await _zone(db_session, grp, name, view_id=internal.id)
+    z_ext = await _zone(db_session, grp, name, view_id=external.id)
+    mine, theirs = _op(a, name, "pending"), _op(a, name, "pending")
+    mine.zone_id, theirs.zone_id = z_int.id, z_ext.id
+    theirs.op, theirs.record = "dnssec_rollover", {"name": "@", "type": "DNSSEC_OP"}
+    db_session.add_all([mine, theirs])
+    await db_session.flush()
+
+    assert await count_queued_zone_ops(db_session, z_int, grp.id) == 1
+    assert await sweep_zone_ops(db_session, z_int, grp.id) == 1
+    assert await count_queued_zone_ops(db_session, z_ext, grp.id) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_group_with_views_ships_no_ops_and_retires_its_queue(
     db_session: AsyncSession,
 ) -> None:
-    """The invariant the #964 decision rests on. If a future change makes ops
-    view-aware and starts dispatching them under split-horizon, this fails and
-    the sweep's name-scoping must be revisited in the same change."""
+    """Record changes of a group with views ride the bundle render, so its
+    queue is retired at each build."""
     grp, (a,) = await _group_with_servers(db_session, 1)
     view = DNSView(group_id=grp.id, name="internal", order=0)
     db_session.add(view)

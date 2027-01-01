@@ -305,12 +305,18 @@ async def reclaim_available_row(
 
 
 async def take_address_row(
-    db: AsyncSession, subnet: Subnet, address: str, user: Any, **fields: Any
+    db: AsyncSession,
+    subnet: Subnet,
+    address: str,
+    user: Any,
+    *,
+    defer_audits: bool = False,
+    **fields: Any,
 ) -> IPAddress:
     """The row a create writes ``address`` into: the reclaimed ``available``
     row (``reclaim_available_row``) with ``fields`` set on it, or a new row.
-    Flushes."""
-    row = await reclaim_available_row(db, subnet, address, user)
+    Flushes. ``defer_audits`` is ``reclaim_available_row``'s."""
+    row = await reclaim_available_row(db, subnet, address, user, defer_audits=defer_audits)
     if row is None:
         row = IPAddress(subnet_id=subnet.id, address=address, **fields)
         db.add(row)

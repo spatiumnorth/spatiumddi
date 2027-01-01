@@ -257,7 +257,9 @@ def test_google_merge_create_ttl(change_ttl: int | None, expected: int) -> None:
     from app.drivers.dns.googledns import GoogleCloudDNSDriver
 
     existing = SimpleNamespace(ttl=60, rrdatas=["10.0.0.9"])
-    _merged, ttl = GoogleCloudDNSDriver()._merge_create(existing, "10.0.0.1", change_ttl)
+    _merged, ttl = GoogleCloudDNSDriver()._merge_create(
+        existing, ["10.0.0.9"], "10.0.0.1", change_ttl
+    )
     assert ttl == expected
 
 

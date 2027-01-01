@@ -16,7 +16,8 @@ that applies whether or not lockout is enabled (``MFA_FAIL_MAX`` wrong
 codes per ``MFA_FAIL_WINDOW_MINUTES``). It lives on the user row rather
 than in Redis so it holds when Redis is unavailable, and the login
 handler reads it under a row lock so concurrent attempts cannot all see
-an under-budget count.
+an under-budget count. The password step counts under the same lock
+(``lock_for_count``), taken after the password has been checked.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
 from app.models.settings import PlatformSettings, platform_setting_default
@@ -74,6 +76,26 @@ def is_locked(user: User, now: datetime | None = None) -> bool:
         return False
     now = now or datetime.now(UTC)
     return user.failed_login_locked_until > now
+
+
+async def lock_for_count(db: AsyncSession, user: User) -> None:
+    """Lock the user row and re-read its counters, so that attempts sent
+    together are counted one at a time and each sees a lock the others set.
+    The caller commits (or closes the session) to release it.
+
+    ``FOR NO KEY UPDATE``: rows that only reference the user (a session, an
+    audit entry) are not made to wait."""
+    await db.refresh(
+        user,
+        attribute_names=[
+            "failed_login_count",
+            "failed_login_locked_until",
+            "last_failed_login_at",
+            "mfa_failed_count",
+            "mfa_last_failed_at",
+        ],
+        with_for_update={"key_share": True},
+    )
 
 
 def register_failure(user: User, policy: LockoutPolicy, now: datetime | None = None) -> bool:

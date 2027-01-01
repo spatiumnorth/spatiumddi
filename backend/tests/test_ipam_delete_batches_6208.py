@@ -95,6 +95,9 @@ async def _rows_per_delete(
         words = statement.split()
         if words[:2] == ["DELETE", "FROM"]:
             seen.append((words[2], len(parameters) if executemany else cursor.rowcount))
+            # A row to a statement keeps the zone locked for longer (#6208).
+            if executemany and words[2] in ("dns_record", "ip_address"):
+                seen.append((f"row by row: {words[2]}", 0))
 
     event.listen(_test_engine.sync_engine, "after_cursor_execute", _note)
     try:
@@ -179,6 +182,7 @@ async def test_bulk_delete_takes_no_more_rows_in_one_command(
     )
 
     assert max(rows for _table, rows in seen) <= _BATCH, seen
+    assert not [table for table, _rows in seen if table.startswith("row by row")]
     assert _totals(seen) == {
         "dns_record": records,
         "ip_address": _N,
@@ -202,6 +206,7 @@ async def test_orphan_purge_takes_no_more_rows_in_one_command(
     )
 
     assert max(rows for _table, rows in seen) <= _BATCH, seen
+    assert not [table for table, _rows in seen if table.startswith("row by row")]
     assert _totals(seen) == {"dns_record": withdrawn, "ip_address": _N}
     await _gone_and_audited(db_session, ids)
 
@@ -241,3 +246,24 @@ async def test_a_batch_that_fails_leaves_every_row(
     assert await _count(db_session, IPAddress, IPAddress.id.in_(uids)) == _N
     assert await _count(db_session, DNSRecord, _of(ids)) == records
     assert await _count(db_session, AuditLog, AuditLog.action == "delete") == 0
+
+
+@pytest.mark.asyncio
+async def test_the_zone_of_a_record_deleted_in_a_set_is_marked(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bundle-dirty listener does not see a Core delete (``bundle_dirty``)."""
+    h, _subnet, ids = await _setup(client, db_session)
+    zones = set(
+        (await db_session.execute(select(DNSRecord.zone_id).where(_of(ids)))).scalars().all()
+    )
+    marked: set[uuid.UUID] = set()
+    real = router.mark_bundles_dirty
+
+    async def _mark(db: AsyncSession, **kwargs: Any) -> Any:
+        marked.update(kwargs.get("zone_ids", ()))
+        return await real(db, **kwargs)
+
+    monkeypatch.setattr(router, "mark_bundles_dirty", _mark)
+    await _call(client, h, "/ipam/addresses/bulk-delete", {"ip_ids": ids, "permanent": True})
+    assert zones and marked >= zones

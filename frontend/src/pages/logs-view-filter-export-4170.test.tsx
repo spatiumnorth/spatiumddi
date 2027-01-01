@@ -146,7 +146,13 @@ describe("Export (#4171)", () => {
       }),
       "csv",
     );
-    fireEvent.click(screen.getByRole("button", { name: /Export JSONL/ }));
+    // Both buttons are off until the first export is done, and a click on a
+    // disabled button is lost.
+    const jsonl = screen.getByRole("button", { name: /Export JSONL/ });
+    await waitFor(() =>
+      expect((jsonl as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(jsonl);
     await waitFor(() =>
       expect(logsApi.exportDnsQueries).toHaveBeenLastCalledWith(
         expect.anything(),
