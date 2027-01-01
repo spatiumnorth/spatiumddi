@@ -291,7 +291,8 @@ async def test_a_delete_as_an_overwrite_starts_does_not_lose_the_earlier_host(
         client, env, [*FILE, _res(ADDR, "02:00:78:01:00:4a", "web-r1")], action="overwrite"
     )
     assert result["scopes"][0]["action_taken"] == "overwrote", result
-    assert (await deletes[0]).status_code == 204
+    # #6208 — it waits for the import, which has replaced the reservation by then.
+    assert (await deletes[0]).status_code == 404
 
     new = (await _rows(client, env))[ADDR]["static_assignment_id"]
     r = await client.delete(f"/api/v1/dhcp/statics/{new}", headers=env["h"])

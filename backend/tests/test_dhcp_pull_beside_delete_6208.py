@@ -17,6 +17,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.api.v1.dhcp import statics
 from app.api.v1.ipam import router
 from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
@@ -111,3 +112,70 @@ async def test_pull_beside_a_delete_of_its_scope(
     pulled, deleted = await race.run(w.net.user_id, _pull(w), _delete)
 
     succeeded(pulled, deleted)
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_a_pull_does_not_bring_back_a_scope_deleted_after_its_read(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    permanent: bool,
+) -> None:
+    w = await _windows(client, db_session, engine, 108 + permanent, range(20, 22))
+    async with AsyncSession(engine) as db:
+        scope_id = await db.scalar(select(DHCPScope.id).where(DHCPScope.group_id == w.group_id))
+
+    async def _pushed(*_args: Any) -> None:
+        return None
+
+    monkeypatch.setattr(windows_writethrough, "push_scope_delete", _pushed)
+    real = FakeWindows.get_scopes
+
+    async def _read_then_delete(self: Any, server: Any) -> list[dict[str, Any]]:
+        read = await real(self, server)
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            op = get_operation("delete_scope")
+            user = await db.get(User, w.net.user_id)
+            assert op is not None and user is not None
+            await op.apply(db, user, DeleteScopeArgs(scope_id=scope_id, permanent=permanent))
+        return read
+
+    monkeypatch.setattr(FakeWindows, "get_scopes", _read_then_delete)
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        result = await _pull_once(db, w)
+
+    assert any("was deleted in SpatiumDDI" in m for m in result.warnings), result.warnings
+    async with AsyncSession(engine) as db:
+        live = await db.scalars(select(DHCPScope.id).where(DHCPScope.group_id == w.group_id))
+        assert live.all() == []
+
+
+async def test_a_pull_does_not_bring_back_a_reservation_deleted_after_its_read(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = await _windows(client, db_session, engine, 112, range(20, 23))
+    _, static_id = (await _reservations(engine, w))[w.net.address(20)]
+
+    async def _pushed(*_args: Any, **_kwargs: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(statics, "push_static_change", _pushed)
+    real = FakeWindows.get_scopes
+
+    async def _read_then_delete(self: Any, server: Any) -> list[dict[str, Any]]:
+        read = await real(self, server)
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            user = await db.get(User, w.net.user_id)
+            await statics.delete_static(static_id, db, user)
+        return read
+
+    monkeypatch.setattr(FakeWindows, "get_scopes", _read_then_delete)
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        result = await _pull_once(db, w)
+
+    assert not result.errors, result.errors
+    assert sorted(await _reservations(engine, w)) == [w.net.address(21), w.net.address(22)]

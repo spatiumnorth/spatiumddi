@@ -1840,7 +1840,13 @@ async def _apply_delete_scope(
         resource_type="dhcp_scope",
         resource_id=str(scope.id),
         resource_display=str(scope.id),
-        old_value=cleanup_audit,
+        # The two ids tell a lease pull already under way that the scope went
+        # (``pull_leases._scope_removed_since``).
+        old_value={
+            "group_id": str(scope.group_id),
+            "subnet_id": str(scope.subnet_id),
+            **cleanup_audit,
+        },
     )
     await db.delete(scope)
     await recount_subnets_and_blocks(db, touched)

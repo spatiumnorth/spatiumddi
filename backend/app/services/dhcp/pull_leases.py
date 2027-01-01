@@ -1720,6 +1720,15 @@ async def _upsert_scope(
         .unique()
         .scalar_one_or_none()
     )
+    if existing_scope is None and await _scope_removed_since(
+        db, server.server_group_id, matching_subnet.id, snapshot_at
+    ):
+        # #6208 — read from the server before the delete took it off there.
+        result.warnings.append(
+            f"scope {cidr}: it was deleted in SpatiumDDI while this sync was running, "
+            "so it was not imported."
+        )
+        return
 
     scope_fields = {
         "name": wscope.get("name") or "",
@@ -2062,6 +2071,37 @@ async def _merge_statics(
 
 # The audit row's time is the API's clock, the snapshot's the database's.
 _CLOCK_SKEW = timedelta(seconds=5)
+
+
+async def _scope_removed_since(
+    db: AsyncSession, group_id: Any, subnet_id: Any, snapshot_at: datetime
+) -> bool:
+    """Whether the group's scope on ``subnet_id`` was deleted here since
+    ``snapshot_at``: it is in the Trash, or, deleted for good, in the audit log."""
+    since = snapshot_at - _CLOCK_SKEW
+    trashed = await db.scalar(
+        select(DHCPScope.id)
+        .where(
+            DHCPScope.group_id == group_id,
+            DHCPScope.subnet_id == subnet_id,
+            DHCPScope.deleted_at > since,
+        )
+        .limit(1)
+        .execution_options(include_deleted=True)
+    )
+    if trashed is not None:
+        return True
+    rows = await db.scalars(
+        select(AuditLog.old_value).where(
+            AuditLog.timestamp > since,
+            AuditLog.resource_type == "dhcp_scope",
+            AuditLog.action == "delete",
+        )
+    )
+    return any(
+        old and old.get("group_id") == str(group_id) and old.get("subnet_id") == str(subnet_id)
+        for old in rows
+    )
 
 
 async def _removed_since(db: AsyncSession, scope_id: Any, snapshot_at: datetime) -> set[str]:

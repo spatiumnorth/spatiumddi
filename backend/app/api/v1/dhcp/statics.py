@@ -35,6 +35,7 @@ from app.services.dhcp.static_ipam import (
     hold_scope_for_reservation,
     lock_reservation_rows,
     publish_handover_ddns,
+    removed_static_value,
     settle_moved_reservation,
     static_aliases,
     static_hostname_cname_error,
@@ -552,6 +553,21 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     scope = await db.get(DHCPScope, st.scope_id)
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
+        # #6208 — the locks of an edit, before the push: an address edit holding
+        # the row still sees the reservation and would push it to Windows again
+        # after it was removed there.
+        await lock_reservation_gate(db, scope.group_id, exclusive=False)
+        await hold_scope_for_reservation(db, scope.id)
+        await lock_reservation_rows(db, [static_id], scope.subnet_id, [str(st.ip_address)])
+        held = await db.scalar(
+            select(DHCPStaticAssignment.id)
+            .where(DHCPStaticAssignment.id == static_id)
+            .with_for_update()
+        )
+        if held is None:
+            raise HTTPException(status_code=404, detail="Static assignment not found")
+        # As the writer that was waited for left it.
+        await db.refresh(st)
     await push_static_change(db, st, action="delete")
     ip_audits: list[AuditLog] = []
     handovers = await detach_ipam_for_static(db, st, user=user, audits=ip_audits)
@@ -562,6 +578,9 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
         resource_type="dhcp_static_assignment",
         resource_id=str(st.id),
         resource_display=f"{st.mac_address or st.duid}->{st.ip_address}",
+        # A lease pull that read the server before this delete looks here
+        # (``pull_leases._removed_since``) and does not make it again.
+        old_value=removed_static_value(st),
     )
     await db.delete(st)
     # #1274 — a row handed to a live lease gets its DDNS back, but only once
