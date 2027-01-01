@@ -33,6 +33,7 @@ from app.services.dns.pull_from_server import (
     _key,
     non_authoritative_reason,
     targets_are_relative,
+    txt_in_stored_strings,
     without_agent_ns_glue,
     without_server_apex_ns,
 )
@@ -520,6 +521,7 @@ async def compute_zone_drift(
         db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows_cmp}
         on_wire = without_agent_ns_glue(on_wire, srv, zone.name, db_keys)
         on_wire = without_server_apex_ns(on_wire, srv, zone.name, db_keys)
+        on_wire = txt_in_stored_strings(srv.driver, db_rows_cmp, on_wire)
         wire_by_key = {_key(r, zone.name, relative_targets=rel): r for r in on_wire}
         extra = {k: r for k, r in wire_by_key.items() if k not in db_keys}
         # What this copy is meant to hold (#6024): the answering view's records

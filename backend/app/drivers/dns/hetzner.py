@@ -48,7 +48,6 @@ returns ``ttl: null`` — surfaced as ``ttl=None`` on read, and on write the
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from typing import Any
 from urllib.parse import quote
@@ -60,9 +59,12 @@ from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
+    joined_form,
     normalize_fqdn,
+    parse_txt_rdata,
     rdata_key,
 )
+from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Hetzner Cloud API base. Pinned here (not configurable) — there is no
@@ -94,14 +96,13 @@ _HOSTNAME_TARGET_TYPES = {"CNAME", "NS", "PTR", "MX", "SRV"}
 # A single TXT character-string is at most 255 bytes (RFC 1035 §3.3).
 _TXT_CHUNK = 255
 
-_TXT_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
-
 
 class HetznerDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Hetzner-hosted authoritative zones."""
 
     name = "hetzner"
     honours_adopt_existing = True
+    joined_txt_on_read = True
     zone_id_is_opaque = True
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
@@ -310,12 +311,19 @@ class HetznerDNSDriver(CloudDNSDriverBase):
         )
 
     @staticmethod
-    def _txt_from_wire(value: str) -> str:
-        """Join a quoted TXT presentation value back into one plain string."""
-        parts = _TXT_STRING.findall(value or "")
-        if not parts:
+    def _wire_strings(value: str) -> list[bytes]:
+        """The character-strings of a held TXT value. A value without quotation
+        marks is one text, blanks and all."""
+        if value.strip().startswith('"'):
+            return parse_txt_rdata(value)
+        return [value.encode("utf-8")]
+
+    @classmethod
+    def _txt_from_wire(cls, value: str) -> str:
+        """The stored value for a held TXT value: its strings are kept (#7307)."""
+        if not value.strip().startswith('"'):
             return value
-        return "".join(re.sub(r"\\(.)", r"\1", p) for p in parts)
+        return txt_value(cls._wire_strings(value))
 
     @classmethod
     def _wire_value(cls, rec: RecordData) -> str:
@@ -493,17 +501,17 @@ class HetznerDNSDriver(CloudDNSDriverBase):
         """The held values that are neither ``deleted`` nor in ``desired``.
 
         A TXT value is ours too when only its split into strings differs: an
-        older release split it in another way.
+        older release split it in another way, or read it as one.
         """
         ours = [self._wire_value(deleted), *desired]
         keys = {rdata_key(rtype, v, zone_fqdn) for v in ours}
-        texts = {self._read_value(rtype, v) for v in ours} if rtype == "TXT" else set()
+        texts = {b"".join(self._wire_strings(v)) for v in ours} if rtype == "TXT" else set()
         return [
             self._read_value_cmp(rtype, v)
             for r in (current or {}).get("records") or []
             if isinstance(v := r.get("value"), str)
             and rdata_key(rtype, v, zone_fqdn) not in keys
-            and self._read_value(rtype, v) not in texts
+            and (rtype != "TXT" or b"".join(self._wire_strings(v)) not in texts)
         ]
 
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
@@ -519,11 +527,20 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             # #783 — the complete desired set is known: converge the RRset
             # to exactly that in one write. Replaying the op is harmless.
             if change.rrset is not None:
-                desired = [self._wire_value(r) for r in change.rrset.as_records(rec)]
-                # The API refuses a value twice, in any spelling.
-                desired = self._distinct_rdata(rtype, desired, zone_fqdn)
                 ttl = change.rrset.ttl if change.rrset.ttl is not None else rec.ttl
                 current = await self._get_rrset(client, zone_fqdn, name, rtype)
+                members = change.rrset.as_records(rec)
+                if rtype == "TXT":
+                    held_strings = [
+                        self._wire_strings(r.get("value") or "")
+                        for r in (current or {}).get("records") or []
+                    ]
+                    members = self._as_held(
+                        rec, members, held_strings, deleting=change.op == "delete"
+                    )
+                desired = [self._wire_value(r) for r in members]
+                # The API refuses a value twice, in any spelling.
+                desired = self._distinct_rdata(rtype, desired, zone_fqdn)
                 if change.op == "delete":
                     # Only ours goes: a value made there by hand stays, as at
                     # the other providers.
@@ -567,6 +584,20 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             )
 
             if change.op == "delete":
+                if held not in values and rtype == "TXT":
+                    # A value an older release stored joined (#7307): delete it
+                    # in the strings it is held in.
+                    mine = self._wire_strings(value)
+                    if joined_form(mine):
+                        text = b"".join(mine)
+                        held = next(
+                            (
+                                v
+                                for v in values
+                                if isinstance(v, str) and b"".join(self._wire_strings(v)) == text
+                            ),
+                            held,
+                        )
                 if current is None or held not in values:
                     return  # idempotent delete — nothing to remove
                 if values == [held]:

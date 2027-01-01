@@ -41,6 +41,7 @@ from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
+    joined_form,
     normalize_fqdn,
     record_key,
 )
@@ -471,6 +472,9 @@ class AzureDNSDriver(CloudDNSDriverBase):
         # common single-value RRset (CNAME, a host with one A/TXT).
         attr = _RECORD_TYPE_TO_AZURE_ATTR.get(rtype)
         if change.rrset is not None and change.rrset.members and attr is not None:
+            if rtype == "TXT":
+                held = await self._held_txt(client, rg, zone_label, relative)
+                members = self._as_held(change.record, members, held, deleting=False)
             params = {
                 "ttl": (
                     change.rrset.ttl
@@ -483,6 +487,19 @@ class AzureDNSDriver(CloudDNSDriverBase):
             params = self._build_record_set_params(change.record)
 
         await self._put_unless_alias(client, rg, zone_label, relative, rtype, params)
+
+    async def _held_txt(
+        self, client: Any, rg: str, zone_label: str, relative: str
+    ) -> list[list[bytes]]:
+        """The strings of each TXT value Azure holds at ``relative``."""
+        try:
+            existing = await asyncio.to_thread(
+                self._get_record_set, client, rg, zone_label, relative, "TXT"
+            )
+        except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
+            raise self._wrap_errors(exc) from exc
+        records = getattr(existing, "txt_records", None) or []
+        return [[s.encode("utf-8") for s in r.value] for r in records]
 
     async def _put_unless_alias(
         self,
@@ -619,6 +636,22 @@ class AzureDNSDriver(CloudDNSDriverBase):
             if len(remaining) == len(entries):
                 # Value isn't present — idempotent no-op.
                 return
+            if rtype == "TXT":
+                # A record that stays, stored joined by an older release, takes
+                # the place of the other strings of its text (#7309).
+                kept = {b"".join(txt_strings(_entry_record(rtype, e).value)) for e in remaining}
+                text = b"".join(txt_strings(record.value))
+                twin = next(
+                    (
+                        m
+                        for m in members
+                        if joined_form(txt_strings(m.value))
+                        and b"".join(txt_strings(m.value)) == text
+                    ),
+                    None,
+                )
+                if twin is not None and text not in kept:
+                    remaining.append(self._build_record_entry(twin))
             if not remaining:
                 client.record_sets.delete(rg, zone_label, relative, rtype)
                 return
