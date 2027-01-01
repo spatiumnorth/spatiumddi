@@ -912,6 +912,73 @@ async def test_a_block_that_ends_while_its_alias_is_renamed_is_lifted_after_it(
 
 
 @OPNSENSE
+@pytest.mark.parametrize("by", ["lift", "expiry", "lift, and the reload fails"])
+async def test_a_block_that_ends_under_a_wrong_name_is_lifted_from_where_it_was_put(
+    target: _Target, by: str
+) -> None:
+    """The alias that is set is not on the firewall, and the one with the address is."""
+    target.device.held["trial"].add("192.0.2.70")
+    theirs, ours = await target.block("192.0.2.70"), await target.block("192.0.2.69")
+    block = await target.block()
+    target.device.gone.add("trail")
+    await target.arm("trail")
+    await target.work()
+    target.device.did.clear()
+    if "fails" in by:
+        target.device.refuses["reload"] = "it said no"
+    if by == "expiry":
+        ended = update(NetworkBlock).where(NetworkBlock.value != "192.0.2.69")
+        await target.db.execute(ended.values(expires_at=datetime.now(UTC) - timedelta(minutes=1)))
+        await target.db.commit()
+        await target.settle()
+    else:
+        await target.lift(theirs)
+        await target.lift(block)
+    assert target.device.did == ["take trial", *(["reload"] if "fails" not in by else [])]
+    assert target.device.held["trial"] == {"192.0.2.69", "192.0.2.70"}
+    assert [await target.says(b) for b in (block, theirs, ours)] == [[], [], [("pushed", None)]]
+    assert (await target.row()).last_block_sync_error == "the firewall has no alias trail"
+    assert (await target.audited())[-1] == {"added": [], "removed": [f"{IP} (trial)"]}
+
+
+@OPNSENSE
+@pytest.mark.parametrize(
+    "why", ["renamed there", "not known", "one of two is renamed", "refused", "cannot be read"]
+)
+async def test_a_block_that_ends_under_a_wrong_name_stays_on_record_until_it_is_out(
+    target: _Target, why: str
+) -> None:
+    """Where its address is now is not known, or the alias does not give it back."""
+    block = await target.block()
+    if why == "renamed there":
+        target.device.rename("trial", "blocked")
+    elif why == "not known":
+        await target.write_rows(places=None)
+    elif why == "one of two is renamed":
+        target.device.refuses["trial"] = "it said no"
+        await target.arm("second")
+        await target.settle()
+        assert target.device.where(IP) == ["second", "trial"]
+        target.device.rename("second", "blocked")
+    else:
+        target.device.refuses["trial" if why == "refused" else "list trial"] = "it said no"
+    before = target.device.where(IP)
+    target.device.gone.add("trail")
+    await target.arm("trail")
+    await target.lift(block)
+    assert target.device.where(IP) == before
+    assert len(await target.says(block)) == 1
+    assert (await target.row()).last_block_sync_error == "the firewall has no alias trail"
+
+    target.device.refuses.clear()
+    await target.arm("blocked" if "renamed" in why else "trial")
+    await target.settle()
+    assert target.device.where(IP) == []
+    assert await target.says(block) == []
+    assert (await target.row()).last_block_sync_error is None
+
+
+@OPNSENSE
 async def test_a_disarm_under_a_wrong_name_lifts_from_where_it_was_put(target: _Target) -> None:
     block = await target.block()
     target.device.gone.add("trail")

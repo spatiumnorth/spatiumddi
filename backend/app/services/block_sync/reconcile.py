@@ -30,6 +30,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -447,15 +448,19 @@ async def _opnsense_held(client: OPNsenseClient, alias: str, listed: set[str]) -
         return listed  # it does not know the question, and blocks have to go on
 
 
+class _NoAliasError(OPNsenseClientError):
+    """The firewall has no alias of the name that is set."""
+
+
 async def _opnsense_read(client: OPNsenseClient, alias: str) -> tuple[set[str], set[str]]:
     """What the alias that is set lists, and what it holds.
 
     When the firewall has no such alias, the name is wrong, or the alias was renamed on
-    one side so far. Nothing on record may change for that."""
+    one side so far. Nothing may be written down for that."""
     listed = set(await client.alias_list_addresses(alias))
     held = await _opnsense_held(client, alias, listed)
     if held is None:
-        raise OPNsenseClientError(f"the firewall has no alias {alias}")
+        raise _NoAliasError(f"the firewall has no alias {alias}")
     return listed, held
 
 
@@ -492,6 +497,32 @@ def _opnsense_take(
                     raise
 
     return take
+
+
+async def _opnsense_lift_elsewhere(
+    db: AsyncSession,
+    summary: BlockSyncSummary,
+    client: OPNsenseClient,
+    rows: Iterable[tuple[NetworkBlockPush, NetworkBlock | None]],
+    here: str,
+    taken: list[str],
+) -> None:
+    """Lift what has ended while the firewall has no alias ``here`` (#6991).
+
+    Only out of an alias that is there. One that is gone too may have been renamed, with
+    the address in it, so a row that names it waits until the name is right."""
+    lists: dict[str, set[str] | None] = {here: None}
+    there: list[tuple[NetworkBlockPush, NetworkBlock | None]] = []
+    for push, b in rows:
+        places = _places(push, here)
+        for alias in places:
+            if alias not in lists:
+                lists[alias] = await _opnsense_members(client, alias)
+        if all(lists[alias] is not None for alias in places):
+            there.append((push, b))
+    await _lift(db, summary, there, here, _opnsense_take(client, here, lists, taken), _ALIAS)
+    if taken:
+        await client.alias_reconfigure()
 
 
 async def _opnsense_has(client: OPNsenseClient, alias: str) -> bool:
@@ -610,7 +641,13 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
     to_confirm: list[tuple[NetworkBlock, NetworkBlockPush | None, str | None]] = []
     try:
         async with _opnsense_client(router) as client:
-            on_device, held = await _opnsense_read(client, alias)
+            try:
+                on_device, held = await _opnsense_read(client, alias)
+            except _NoAliasError:
+                ended = _to_lift(pushes, block_by_id, now)
+                with suppress(OPNsenseClientError):  # the name is what has to be put right
+                    await _opnsense_lift_elsewhere(db, summary, client, ended, alias, removed_vals)
+                raise
             await _opnsense_renamed(client, alias, held, pushes, block_by_id)
             if await _note_first(db, "opnsense", router.id, active_blocks, pushes, alias, held):
                 return await reconcile_opnsense(db, router)  # from the start, in a new turn
@@ -677,6 +714,7 @@ async def reconcile_opnsense(db: AsyncSession, router: OPNsenseRouter) -> BlockS
         summary.ok = False
         summary.error = str(exc)
         router.last_block_sync_error = str(exc)
+        _audit_device_push(db, "opnsense", router.id, router.name, added_vals, removed_vals)
         return summary
 
     router.last_block_sync_at = now
