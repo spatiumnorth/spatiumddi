@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
+import { useAuth } from "@/hooks/useAuth";
 import { apiTokensApi, authApi, formatApiError } from "@/lib/api";
 import { setMustChangePassword } from "@/lib/authToken";
 import { evaluatePolicy, parsePasswordError } from "@/lib/password-policy";
@@ -14,6 +15,7 @@ const GENERIC_FAILURE = "Failed to change password — try again.";
 
 export function ChangePasswordPage() {
   const navigate = useNavigate();
+  const { logout } = useAuth();
   // Account's "Change password…" link says the change is the user's own
   // choice; a forced change arrives by redirect with no such state (#2441).
   const voluntary =
@@ -108,6 +110,12 @@ export function ChangePasswordPage() {
     } finally {
       setLoading(false);
     }
+  }
+
+  // The forced screen has no app frame, so no header to sign out from (#6526).
+  async function signOut() {
+    await logout();
+    navigate("/login");
   }
 
   async function revokeLeft() {
@@ -247,13 +255,21 @@ export function ChangePasswordPage() {
           >
             {loading ? "Updating…" : "Set New Password"}
           </button>
-          {voluntary && (
+          {voluntary ? (
             <Link
               to="/account"
               className="block w-full rounded-md border px-4 py-2 text-center text-sm hover:bg-muted"
             >
               Cancel
             </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={signOut}
+              className="block w-full rounded-md border px-4 py-2 text-center text-sm hover:bg-muted"
+            >
+              Sign out
+            </button>
           )}
         </form>
       </div>

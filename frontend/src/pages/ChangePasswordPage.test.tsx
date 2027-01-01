@@ -36,6 +36,9 @@ vi.mock("react-router-dom", () => ({
 
 const changePassword = vi.fn();
 const passwordPolicy = vi.fn();
+const logout = vi.fn(async () => {});
+vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ logout }) }));
+
 vi.mock("@/lib/api", () => ({
   authApi: {
     changePassword: (...a: unknown[]) => changePassword(...a),
@@ -272,5 +275,21 @@ describe("the token step does not leave focus on the page body (#5811)", () => {
     expect(status.textContent).toContain("2 API tokens are still active");
     const heading = screen.getByRole("heading", { name: "Password changed" });
     await waitFor(() => expect(document.activeElement).toBe(heading));
+  });
+});
+
+describe("Change Password sign out (#6526)", () => {
+  it("ends the session from the forced screen", async () => {
+    locationState = null;
+    passwordPolicy.mockReturnValue(POLICY);
+    render(<ChangePasswordPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/login"));
+    expect(logout).toHaveBeenCalled();
+  });
+
+  it("offers Cancel, not Sign out, on a voluntary change", () => {
+    setupVoluntary();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
   });
 });
