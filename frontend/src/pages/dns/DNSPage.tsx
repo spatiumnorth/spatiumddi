@@ -3155,7 +3155,7 @@ function DnssecCard({
         <div>
           <div className="mb-1 text-xs text-muted-foreground">
             {enabled
-              ? "DS records of an earlier signing, of keys the zone no longer uses. Remove any that is still at the parent."
+              ? "DS records handed out before, for keys that are being replaced or are gone. Remove any that is still at the parent."
               : "DS records the zone had when it was unsigned. None of them may stay at the parent: remove any that is still there."}
           </div>
           <ul className="space-y-1">

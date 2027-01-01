@@ -186,7 +186,7 @@ describe("Unsign on the DNSSEC card (#7391)", () => {
 
     await screen.findByText(older);
     expect(document.body.textContent).toMatch(
-      /DS records of an earlier signing, of keys the zone no longer uses/,
+      /DS records handed out before, for keys that are being replaced or are gone/,
     );
   });
 });
