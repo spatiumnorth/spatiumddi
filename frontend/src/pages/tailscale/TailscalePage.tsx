@@ -596,6 +596,7 @@ function TenantModal({
           </Field>
           <Field label="API key">
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={apiKey}

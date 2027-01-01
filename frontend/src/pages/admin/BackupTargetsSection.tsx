@@ -1142,7 +1142,7 @@ function RestoreFromArchiveModal({
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-              autoComplete="off"
+              autoComplete="new-password"
               autoFocus
             />
           </Field>
@@ -1700,7 +1700,7 @@ function TargetFormModal({
                           ? "(set — leave empty to keep, type to replace)"
                           : undefined
                     }
-                    autoComplete={f.secret ? "new-password" : undefined}
+                    autoComplete="new-password"
                     className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                   />
                 )}

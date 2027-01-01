@@ -569,7 +569,7 @@ function ServerModalForm({
                         ? "(unchanged)"
                         : "required"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="VDOM" hint="Virtual domain (default: root)">
@@ -883,7 +883,7 @@ function ServerModalForm({
                         ? "(unchanged)"
                         : "required"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="WinRM Port">

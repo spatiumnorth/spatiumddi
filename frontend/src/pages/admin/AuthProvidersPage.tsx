@@ -1418,6 +1418,7 @@ function TestConnectionPanel({
             </label>
             <input
               id="auth-providers-password-optional"
+              autoComplete="new-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -2191,6 +2192,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-service-bind-password"
+                  autoComplete="new-password"
                   type="password"
                   value={form.bind_password}
                   required={askSecret}
@@ -2213,6 +2215,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-client-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.oidc_client_secret}
                   required={askSecret}
@@ -2261,6 +2264,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-radius-shared-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.radius_secret}
                   required={askSecret}
@@ -2283,6 +2287,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-tacacs-shared-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.tacacs_secret}
                   required={askSecret}

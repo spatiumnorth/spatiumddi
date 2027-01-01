@@ -652,6 +652,7 @@ function InfluxTargetModal({
                   Password
                 </div>
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={form.password ?? ""}
@@ -718,6 +719,7 @@ function InfluxTargetModal({
                   Token
                 </div>
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={form.token ?? ""}

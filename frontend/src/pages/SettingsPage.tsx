@@ -856,7 +856,7 @@ function DeviceProfilingSection({
           <div className="flex items-center gap-2">
             <input
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
               spellCheck={false}
               value={draft ?? ""}
               onChange={(e) => set("fingerbank_api_key", e.target.value)}

@@ -509,6 +509,7 @@ function ConnectForm({
             </p>
             <input
               id="net-box-import-api-token"
+              autoComplete="new-password"
               type="password"
               value={state.token}
               onChange={(e) =>

@@ -526,7 +526,7 @@ function RestoreBackupCard() {
             onChange={(e) => setPassphrase(e.target.value)}
             placeholder="The passphrase used at backup time"
             className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-            autoComplete="off"
+            autoComplete="new-password"
           />
         </Field>
 
