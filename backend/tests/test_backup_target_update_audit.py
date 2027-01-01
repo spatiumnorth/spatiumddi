@@ -11,6 +11,9 @@ from app.models.audit import AuditLog
 from app.services.backup.targets.secrets_config import ENC_PREFIX
 from tests.test_backup_target_update_bounds import _enc, _headers, _target
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 
 async def _rows(db: AsyncSession) -> list[AuditLog]:
     res = await db.execute(
@@ -62,7 +65,11 @@ async def test_save_records_only_what_changed(client: AsyncClient, db_session: A
     (row,) = await _rows(db_session)
     assert row.changed_fields == ["config", "name"]
     assert row.old_value == {"name": "dest"}
-    assert row.new_value == {"name": "renamed", "config_keys_changed": ["container"]}
+    assert row.new_value == {
+        "name": "renamed",
+        "config_keys_changed": ["container"],
+        "stepup_method": "password",
+    }
     assert "CS-SECRET" not in str(row.new_value) + str(row.old_value)
 
 
@@ -79,7 +86,10 @@ async def test_rotating_a_secret_records_the_key_not_the_value(
     res = await client.patch(f"/api/v1/backup/targets/{t.id}", json=body, headers=headers)
     assert res.status_code == 200, res.text
     (row,) = await _rows(db_session)
-    assert row.new_value == {"config_keys_changed": ["connection_string"]}
+    assert row.new_value == {
+        "config_keys_changed": ["connection_string"],
+        "stepup_method": "password",
+    }
     assert "CS-NEW" not in str(row.new_value)
 
 
@@ -122,4 +132,7 @@ async def test_undecryptable_stored_secret_does_not_fail_the_edit(
     res = await client.patch(f"/api/v1/backup/targets/{t.id}", json=body, headers=headers)
     assert res.status_code == 200, res.text
     (row,) = await _rows(db_session)
-    assert row.new_value == {"config_keys_changed": ["connection_string"]}
+    assert row.new_value == {
+        "config_keys_changed": ["connection_string"],
+        "stepup_method": "password",
+    }

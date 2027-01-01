@@ -40,7 +40,19 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.netbird import NetbirdInstance
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
-from app.services.dns.record_ops import retract_address_dns
+from app.services.dns.mirror_record_ops import (
+    MirrorRecordChanges,
+    queue_mirror_record_changes,
+)
+from app.services.dns.record_ops import (
+    provision_zone_at_agentless_servers,
+    retract_address_dns,
+)
+from app.services.integration_claim import (
+    claim_address,
+    merged_custom_fields,
+    release_vanished,
+)
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
@@ -307,13 +319,17 @@ async def _apply_addresses(
 
     # Claim pre-existing operator rows at desired addresses.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, instance.ipam_space_id, desired_addrs)
         for row in existing:
             if row.netbird_instance_id == instance.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "netbird_instance_id", instance.id, desired_map, summary.warnings
+                )
+                continue
             if row.netbird_instance_id is not None:
                 summary.warnings.append(
                     f"address {row.address} owned by another NetBird instance; not claiming"
@@ -324,9 +340,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.netbird_instance_id = instance.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "netbird_instance_id", instance.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -342,20 +358,14 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.netbird_instance_id == instance.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.netbird_instance_id == instance.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Operator invested edits — un-claim, leave as a
-                # manually-managed row rather than deleting their data.
-                row.netbird_instance_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "netbird_instance_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:
@@ -408,8 +418,9 @@ async def _apply_addresses(
                 # Peer metadata (last_seen / version / groups) refreshes
                 # alongside the other soft fields on non-locked rows so it
                 # stays current.
-                if (row.custom_fields or {}) != d.custom_fields:
-                    row.custom_fields = d.custom_fields
+                wanted = merged_custom_fields(row, d.custom_fields, "netbird_instance_id")
+                if (row.custom_fields or {}) != wanted:
+                    row.custom_fields = wanted
                     changed = True
             if changed:
                 dirty_subnets.add(subnet.id)
@@ -537,6 +548,8 @@ async def _apply_synthetic_dns(
         )
         db.add(zone)
         await db.flush()
+        # A server without an agent has to be given the zone before its records.
+        await provision_zone_at_agentless_servers(db, zone)
         summary.dns_zones_created += 1
 
     desired = _peer_records(instance, peers, summary.dns_domain)
@@ -552,9 +565,11 @@ async def _apply_synthetic_dns(
     for r in rec_res.scalars().all():
         current_by_key.setdefault((r.name, r.record_type, r.value), r)
 
+    changes = MirrorRecordChanges()
     for key, row in current_by_key.items():
         if key in desired_keys:
             continue
+        changes.delete(row)
         await db.delete(row)
         summary.dns_records_deleted += 1
 
@@ -578,19 +593,21 @@ async def _apply_synthetic_dns(
             )
             continue
         fqdn = zone_name.rstrip(".") if label == "@" else f"{label}.{zone_name.rstrip('.')}"
-        db.add(
-            DNSRecord(
-                zone_id=zone.id,
-                name=label,
-                fqdn=fqdn,
-                record_type=rtype,
-                value=value,
-                ttl=_SYNTHESISED_RECORD_TTL,
-                auto_generated=True,
-                netbird_instance_id=instance.id,
-            )
+        new_row = DNSRecord(
+            zone_id=zone.id,
+            name=label,
+            fqdn=fqdn,
+            record_type=rtype,
+            value=value,
+            ttl=_SYNTHESISED_RECORD_TTL,
+            auto_generated=True,
+            netbird_instance_id=instance.id,
         )
+        db.add(new_row)
+        changes.creates.append(new_row)
         summary.dns_records_created += 1
+
+    await queue_mirror_record_changes(db, changes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────

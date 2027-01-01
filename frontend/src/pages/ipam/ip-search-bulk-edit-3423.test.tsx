@@ -148,13 +148,14 @@ async function searchAndTick() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(
-    await screen.findByRole(
-      "button",
-      { name: "Find IP addresses across all subnets" },
-      { timeout: 4000 },
-    ),
-  );
+  const opener = (await screen.findByRole(
+    "button",
+    { name: "Find IP addresses across all subnets" },
+    { timeout: 4000 },
+  )) as HTMLButtonElement;
+  // Disabled until the permissions arrive (#6498).
+  await vi.waitFor(() => expect(opener.disabled).toBe(false));
+  fireEvent.click(opener);
   const dialog = await screen.findByRole("dialog", {
     name: /Find IP addresses/,
   });

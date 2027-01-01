@@ -131,6 +131,11 @@ externalDatabase:
   existingSecretPasswordKey: password
 ```
 
+Restore drills need the role to be a superuser, or to hold `CREATEDB` and
+`CREATEROLE` on PostgreSQL 16 or later:
+`ALTER ROLE spatiumddi CREATEDB CREATEROLE;`. Without that they do not run and
+say why.
+
 ### Using an external Redis
 
 ```yaml
@@ -339,7 +344,7 @@ them:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `api.replicas` | `2` | The api's count while `api.autoscaling.enabled` is `false`. With the autoscaler on (the default) the chart renders no count and the HPA alone sets it (#3111) |
-| `api.podDisruptionBudget.enabled` / `.maxUnavailable` (and `worker.…`, `frontend.…`) | `true` / `1` | #1250 — a PDB per replicated workload, so a drain cannot evict every pod at once. `maxUnavailable`, never `minAvailable`, so a drain always progresses; rendered only while the workload can run more than one pod (the api counts its `autoscaling.minReplicas`). Beat is a singleton and has none |
+| `api.podDisruptionBudget.enabled` / `.maxUnavailable` (and `worker.…`, `frontend.…`) | `true` / `1` | #1250 — a PDB per replicated workload, so a drain cannot evict every pod at once. `maxUnavailable`, never `minAvailable`, so a drain always progresses; rendered only while the workload can run more than one pod (the api counts its `autoscaling.minReplicas`). `maxUnavailable: 0` allows no voluntary disruption, so it blocks node drains. Beat is a singleton and has none |
 | `api.service.type` | `ClusterIP` |  |
 | `api.service.port` | `8000` |  |
 | `api.service.trafficDistribution` | `""` | #1805 — `""` renders no field (kube-proxy spreads every caller over every api pod). `PreferSameNode` keeps each node's in-cluster callers (the supervisor, the DNS/DHCP agents, the frontend's `/api` proxy) on the api pod on their own node while it is ready, so a lost node's api pod cannot hold their requests. The appliance sets it (firstboot's `spatium-control` values and the supervisor's HelmChartConfig), where every control-plane node runs one api pod. Elsewhere it pins a node's callers to the one api pod on that node, which can leave the others idle and the HPA reacting late. Rendered on Kubernetes 1.34+ |
@@ -512,7 +517,8 @@ before the new pods start serving. Under `helm template` (GitOps), see
 
 `--reuse-values` keeps every value of the release it upgrades, including
 the defaults of the chart it was installed from. To take this chart's api
-sizing and autoscaler defaults (#3110), upgrade once with
+sizing and autoscaler defaults (#3110), and the shorter
+`redis.sentinel.failoverTimeoutMs` (#6941), upgrade once with
 `--reset-then-reuse-values` (Helm 3.14 or later). It starts from this
 chart's defaults and keeps the values you set:
 
@@ -520,6 +526,19 @@ chart's defaults and keeps the values you set:
 helm upgrade ddi oci://ghcr.io/spatiumnorth/charts/spatiumddi \
   --version <NEW_CHART_VERSION> \
   --namespace spatiumddi --reset-then-reuse-values
+```
+
+### Changing the Redis password (#7123)
+
+Another `redis.auth.password` restarts Redis, the api, the worker and beat, and
+so does setting the first one or taking `redis.auth` away. With `redis.kind:
+sentinel` nothing that is written to Redis meanwhile is lost. The chart does not
+see what is in a Secret of your own (`redis.auth.existingSecret`), and each pod
+reads it when it starts. So restart them by hand after you have changed it:
+
+```bash
+kubectl -n spatiumddi rollout restart statefulset/<release>-redis \
+  deployment/<release>-api deployment/<release>-worker deployment/<release>-beat
 ```
 
 ### The api's replica count under the autoscaler (#3111)
@@ -619,8 +638,17 @@ kubectl -n spatiumddi delete pvc data-<release>-redis-<ordinal>
 kubectl -n spatiumddi delete pod <release>-redis-<ordinal>
 ```
 
+The new pod starts with an empty volume. While the sentinels still name it as
+the master, it stays in `Init` until another copy is the master, and then
+fetches the data from there; the log of its `render-config` container says what
+it waits for. Chart versions before the #6861 fix started it as an empty
+master, and the others could copy that. There, first ask one of the `sentinel`
+containers which copy is the master (`redis-cli -p 26379 sentinel
+get-master-addr-by-name mymaster`), and leave that one's volume alone.
+
 Clusters whose replicas were already spread one-per-node upgrade with no
-action. This does not apply to `redis.kind: standalone`.
+action. This does not apply to `redis.kind: standalone`. On the SpatiumDDI
+appliance the supervisor does it by itself once a node is free (#6719).
 
 ### The same step for CloudNativePG, if you set `podAntiAffinityType: required`
 

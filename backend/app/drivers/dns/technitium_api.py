@@ -132,6 +132,7 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
     """Agentless driver for an operator's own Technitium DNS Server."""
 
     name = "technitium_api"
+    zone_create_tells_ours = True
     # Rendered by the Add-DNS-server modal and required by the probe.
     # ``verify_tls`` is a checkbox with a default, not a required field.
     credential_fields: tuple[str, ...] = ("api_url", "api_token")

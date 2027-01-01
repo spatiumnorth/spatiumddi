@@ -190,7 +190,9 @@ def test_no_usable_address_leaves_the_address_keys_out(source_ip: str | None) ->
     for fmt in ("rfc5424_cef", "rfc5424_leef"):
         out = svc.render_for_target(fmt, 16, payload)
         assert "src=" not in out
-        assert "c6a2" not in out
+        # The key, not the bare letters: the row's random id can hold "c6a2".
+        assert "c6a2=" not in out
+        assert "c6a2Label=" not in out
 
 
 def test_row_without_a_request_says_nothing_about_an_address() -> None:

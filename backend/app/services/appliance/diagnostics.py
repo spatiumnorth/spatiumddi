@@ -410,21 +410,26 @@ def generate_diagnostic_bundle() -> bytes:
             except OSError:
                 pass
 
-        # Last 500 lines for each spatium pod's stdout/stderr via kubeapi.
+        # Last 500 lines of each of a spatium pod's containers via kubeapi,
+        # named as in the support bundle (``LogSource``).
         try:
             for c in list_containers():
                 if not c.is_spatium:
                     continue
-                try:
-                    # Context before the 500-line window, so a key the
-                    # window starts inside is caught by its BEGIN line.
-                    requested = 500 + LOG_CONTEXT_LINES
-                    logs = redact_log_tail(
-                        get_container_logs(c.name, tail=requested), 500, requested=requested
-                    )
-                except DockerUnavailableError as exc:
-                    logs = f"[unable to fetch logs: {exc}]"
-                _put(zf, f"pods/{c.name}.log", logs)
+                for source in c.log_sources:
+                    try:
+                        # Context before the 500-line window, so a key the
+                        # window starts inside is caught by its BEGIN line.
+                        requested = 500 + LOG_CONTEXT_LINES
+                        logs = redact_log_tail(
+                            get_container_logs(c.name, tail=requested, **source.read_args()),
+                            500,
+                            requested=requested,
+                        )
+                    except DockerUnavailableError as exc:
+                        what = "no previous log" if source.previous else "unable to fetch logs"
+                        logs = f"[{what}: {exc}]"
+                    _put(zf, f"pods/{c.name}{source.suffix}.log", logs)
         except DockerUnavailableError as exc:
             _put(zf, "pods/_error.txt", f"kubeapi unreachable: {exc}")
 

@@ -3,28 +3,25 @@
 Two coexisting capability tiers, on the same driver class. Which one
 applies at runtime depends on whether the server has credentials set:
 
-**Path A — agentless, RFC 2136 (always available).**
-Record CRUD via ``dnspython``; AXFR for record pulls. Used when no WinRM
-credentials are configured. The Windows DNS admin is expected to create
-zones in DNS Manager, enable "Nonsecure and secure" dynamic updates (or
-front with a TSIG-aware forwarder), and allow zone transfers to the
-SpatiumDDI host.
+**Path A — agentless, RFC 2136 (no credentials).**
+Record CRUD via ``dnspython``; AXFR for record pulls. The Windows DNS admin
+is expected to create zones in DNS Manager, enable "Nonsecure and secure"
+dynamic updates (or front with a TSIG-aware forwarder), and allow zone
+transfers to the SpatiumDDI host.
 
 **Path B — agentless, WinRM + PowerShell (credentials required).**
-Zone CRUD and server-level reads via ``pypsrp``/``pywinrm`` against the
-``DnsServer`` PowerShell module. Enabled per-server by setting
+Everything goes through the ``DnsServer`` PowerShell module over
+``pypsrp``/``pywinrm``: record writes (``Add-`` / ``Remove-`` /
+``Set-DnsServerResourceRecord``, batched per zone), record pulls, zone
+listing and primary zone create / delete. Secure-only zones take these
+writes, since they are not dynamic updates. Enabled per server by setting
 ``credentials_encrypted`` (the same Fernet-encoded dict shape used by
-Windows DHCP). This unlocks ``pull_zones_from_server`` so zone topology
-reconciles both directions — record CRUD still rides RFC 2136 so we
-don't pay the PowerShell-per-record cost for hot writes.
+Windows DHCP).
 
 Not yet (follow-up work):
-  * GSS-TSIG (Kerberos-signed updates) — Windows' default for AD-integrated
-    zones' "Secure only" setting. Today Path B is the mitigation: create
-    / manage zones via WinRM while records use plain RFC 2136.
+  * GSS-TSIG (Kerberos-signed updates), which Path A would need for a
+    "Secure only" zone.
   * SIG(0) authentication.
-  * Zone writes via WinRM (``Add-DnsServerPrimaryZone`` / ``Remove-Dns...``).
-    Scaffolding is here; wire-up lives behind a future endpoint.
 """
 
 from __future__ import annotations
@@ -52,6 +49,7 @@ from app.drivers._winrm import (
     run_ps as _winrm_run_ps,
 )
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
+from app.drivers.dns._damaged import DamagedRefusal, holds_replacement, reconcile, suspect
 from app.drivers.dns._windows_rrset import (
     ENCODED_TYPES,
     add_statement,
@@ -67,6 +65,7 @@ from app.drivers.dns.base import (
     DynamicUpdateCaps,
     EffectiveBlocklistData,
     RecordChange,
+    RecordChangeRefused,
     RecordChangeResult,
     RecordData,
     RRsetMember,
@@ -156,7 +155,9 @@ def _format_rdata(r: RecordData) -> str:
     """Render ``RecordData`` into the wire-format string dnspython expects."""
     rtype = r.record_type.upper()
     if rtype == "MX":
-        return f"{r.priority or 10} {r.value}"
+        # 0 is a priority, not a missing one (#6748).
+        prio = r.priority if r.priority is not None else 10
+        return f"{prio} {r.value}"
     if rtype == "SRV":
         return f"{r.priority or 0} {r.weight or 0} {r.port or 0} {r.value}"
     if rtype == "TXT":
@@ -276,7 +277,7 @@ def _pack_record_chunks(
 
 
 class WindowsDNSDriver(DNSDriver):
-    """Agentless RFC 2136 driver for Windows Server DNS.
+    """Agentless driver for Windows Server DNS (RFC 2136 or WinRM).
 
     The rendering methods return empty strings: SpatiumDDI does not write
     ``named.conf``-style config for Windows DNS. Only ``apply_record_change``
@@ -469,10 +470,19 @@ class WindowsDNSDriver(DNSDriver):
         """Record create/update/delete via ``*-DnsServerResourceRecord``."""
         creds = _load_credentials(server)
         sent = _qualified(change)
+        if not _needs_blocks(sent) and suspect(sent):
+            try:
+                checked = await self._reconcile_with_server(server, creds, sent)
+            except DamagedRefusal as exc:
+                raise RecordChangeRefused(f"windows_dns: {exc}") from exc
+            if checked is None:
+                return
+            sent = checked
         if _needs_blocks(sent):
             (result,) = await self._apply_blocks_winrm(server, creds, [sent])
             if not result.ok:
-                raise RuntimeError(f"windows_dns: {result.error}")
+                error = RecordChangeRefused if result.refused else RuntimeError
+                raise error(f"windows_dns: {result.error}")
         else:
             await asyncio.to_thread(_run_ps, server, creds, _PS_WRITE_LOCK + _ps_apply_record(sent))
         logger.info(
@@ -485,6 +495,25 @@ class WindowsDNSDriver(DNSDriver):
             type=change.record.record_type,
         )
 
+    async def _reconcile_with_server(
+        self, server: Any, creds: dict[str, Any], change: RecordChange
+    ) -> RecordChange | None:
+        """``change`` checked against what the server holds (:mod:`._damaged`).
+
+        Used for the types the cmdlets write, when the change holds text that
+        may be damaged; the encoded types are checked against the read their
+        write already makes.
+        """
+        zone = (change.zone_name or "").rstrip(".")
+        name, rtype = _rel_name(change), change.record.record_type.upper()
+        raw = await asyncio.to_thread(_run_ps, server, creds, _ps_list_records(zone, [name]))
+        current = [
+            r
+            for r in _parse_records(raw)
+            if r.name.lower() == name.lower() and r.record_type == rtype
+        ]
+        return reconcile(change, current)
+
     async def _apply_blocks_winrm(
         self, server: Any, creds: dict[str, Any], changes: list[RecordChange]
     ) -> list[RecordChangeResult]:
@@ -496,6 +525,7 @@ class WindowsDNSDriver(DNSDriver):
         written once, as the set they add up to.
         """
         errors: dict[int, str] = {}
+        refused: set[int] = set()
         groups: dict[tuple[str, str, str], list[int]] = {}
         apex: list[int] = []
         for i, change in enumerate(changes):
@@ -535,7 +565,9 @@ class WindowsDNSDriver(DNSDriver):
                     )
                 new = old
                 for i in ids:
-                    new = _desired_after(changes[i], new)
+                    safe = reconcile(changes[i], old)
+                    if safe is not None:
+                        new = _desired_after(safe, new)
                 ttl = _change_ttl(changes[ids[-1]])
                 before = sorted(
                     add_statement(zone, name, r, r.ttl if r.ttl is not None else ttl) for r in old
@@ -546,11 +578,14 @@ class WindowsDNSDriver(DNSDriver):
                 covers.append(ids)
             except (ValueError, dns.exception.DNSException) as exc:
                 errors.update(dict.fromkeys(ids, str(exc)))
+                if isinstance(exc, DamagedRefusal):
+                    refused.update(ids)
         for i in apex:
             change = changes[i]
             members = _rrset_members_or_self(change)
             keep = [m.value for m in members] if members is not None else []
             add = keep if members is not None or change.op == "delete" else [change.record.value]
+            add = [v for v in add if not holds_replacement(v)]
             drop = change.record.value if change.op == "delete" else None
             zone = (change.zone_name or "").rstrip(".")
             blocks.append(apex_ns_block(len(blocks), zone, keep, add, drop, _change_ttl(change)))
@@ -566,7 +601,9 @@ class WindowsDNSDriver(DNSDriver):
                 if not outcome.ok:
                     errors.update(dict.fromkeys(covers[j], outcome.error or "write failed"))
         return [
-            RecordChangeResult(ok=i not in errors, change=c, error=errors.get(i))
+            RecordChangeResult(
+                ok=i not in errors, change=c, error=errors.get(i), refused=i in refused
+            )
             for i, c in enumerate(changes)
         ]
 
@@ -636,7 +673,8 @@ class WindowsDNSDriver(DNSDriver):
                 await self._apply_record_change_rfc2136(server, change)
                 results[idx] = RecordChangeResult(ok=True, change=change)
             except Exception as exc:  # noqa: BLE001 — per-op isolation
-                results[idx] = RecordChangeResult(ok=False, change=change, error=str(exc))
+                error = str(exc) or type(exc).__name__  # #7179
+                results[idx] = RecordChangeResult(ok=False, change=change, error=error)
 
         if rfc2136_ops:
             await asyncio.gather(*(_one_rfc2136(i, c) for i, c in rfc2136_ops))
@@ -644,6 +682,22 @@ class WindowsDNSDriver(DNSDriver):
         # WinRM dispatch — chunked into single-script round trips.
         if winrm_eligible:
             creds = _load_credentials(server)
+            checked: list[tuple[int, RecordChange]] = []
+            for idx, change in winrm_eligible:
+                if suspect(change):
+                    try:
+                        safe = await self._reconcile_with_server(server, creds, change)
+                    except DamagedRefusal as exc:
+                        results[idx] = RecordChangeResult(
+                            ok=False, change=change, error=str(exc), refused=True
+                        )
+                        continue
+                    if safe is None:
+                        results[idx] = RecordChangeResult(ok=True, change=change)
+                        continue
+                    change = safe
+                checked.append((idx, change))
+            winrm_eligible = checked
             chunks = _pack_record_chunks(winrm_eligible)
             total_chunks = len(chunks)
             for chunk_index, chunk in enumerate(chunks):
@@ -805,14 +859,19 @@ class WindowsDNSDriver(DNSDriver):
             "views": False,
             "rpz": False,
             "dnssec_inline_signing": False,
+            # Path A; with credentials records are written over WinRM.
             "incremental_updates": "rfc2136",
             "tsig": "optional",
             "zone_types": ["primary (external)", "secondary (external)"],
+            # #6159 — with credentials SpatiumDDI creates zones on the server,
+            # and only these types (#6170). Empty-handed groups (Path A) only
+            # record zones that already exist there.
+            "creatable_zone_types": ["primary"],
             "record_types": list(_SUPPORTED_RECORD_TYPES),
             "notes": (
-                "Agentless Windows DNS driver. Path A: record CRUD via RFC "
-                "2136 (always). Path B: zone topology reads via WinRM + "
-                "PowerShell when credentials are configured on the server."
+                "Agentless Windows DNS driver. Path A (no credentials): record "
+                "CRUD via RFC 2136. Path B (credentials): records, zone create / "
+                "delete and pulls via WinRM + PowerShell."
             ),
         }
 
@@ -933,7 +992,7 @@ _PS_LIST_ZONES = (
     "Get-DnsServerZone "
     "| Where-Object { -not $_.IsAutoCreated } "
     "| Select-Object ZoneName, ZoneType, IsDsIntegrated, IsReverseLookupZone, "
-    "DynamicUpdate, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
+    "DynamicUpdate, IsSigned, @{n='MasterServers';e={@($_.MasterServers | ForEach-Object { \"$_\" }) -join ' '}} "
     "| ConvertTo-Json -Compress"
 )
 
@@ -1228,6 +1287,7 @@ def _parse_zones(raw: str) -> list[dict[str, Any]]:
                 "is_ad_integrated": bool(item.get("IsDsIntegrated")),
                 "is_reverse_lookup": bool(item.get("IsReverseLookupZone")),
                 "dynamic_update": item.get("DynamicUpdate"),
+                "is_signed": bool(item.get("IsSigned")),
                 # Space-joined: PowerShell 5 serialises an array property as
                 # ``{value, Count}``.
                 "masters": str(item.get("MasterServers") or "").split(),

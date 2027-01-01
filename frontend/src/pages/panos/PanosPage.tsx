@@ -41,6 +41,8 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
+import { uncoveredTitle } from "@/lib/driftTitle";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // Steps an operator follows in the PAN-OS / Panorama web UI to mint a
@@ -449,11 +451,7 @@ function DriftBadge({ firewall }: { firewall: PANOSFirewall }) {
   return (
     <span
       className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400"
-      title={
-        data.subnets_uncovered_cidrs.length > 0
-          ? `Uncovered: ${data.subnets_uncovered_cidrs.join(", ")}`
-          : undefined
-      }
+      title={uncoveredTitle(data)}
     >
       {data.objects_unlinked} unlinked · {data.subnets_uncovered} uncovered
     </span>
@@ -649,31 +647,44 @@ export function FirewallModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<PANOSTestResult | null>(null);
+  const testBody = {
+    firewall_id: firewall?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    api_version: apiVersion || undefined,
+    is_panorama: isPanorama,
+    vsys: vsys || undefined,
+    device_group: deviceGroup || undefined,
+    api_key: authMode === "api_key" && apiKey ? apiKey : undefined,
+    username: authMode === "keygen" && username ? username : undefined,
+    password: authMode === "keygen" && password ? password : undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<PANOSTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      panosApi.test({
-        firewall_id: firewall?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        api_version: apiVersion || undefined,
-        is_panorama: isPanorama,
-        vsys: vsys || undefined,
-        device_group: deviceGroup || undefined,
-        api_key: authMode === "api_key" && apiKey ? apiKey : undefined,
-        username: authMode === "keygen" && username ? username : undefined,
-        password: authMode === "keygen" && password ? password : undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => panosApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => {
-      setTestResult(result);
       // A keygen test mints and returns a fresh API key — capture it into the
       // form so the operator doesn't have to paste it manually.
-      if (result.ok && result.api_key) {
-        setApiKey(result.api_key);
+      const minted = result.ok ? result.api_key : undefined;
+      setTestResult(
+        result,
+        minted
+          ? // The answer is for the form as it stands with the minted key.
+            (tested) => ({
+              ...tested,
+              api_key: minted,
+              username: undefined,
+              password: undefined,
+            })
+          : undefined,
+      );
+      if (minted) {
+        setApiKey(minted);
         setAuthMode("api_key");
       }
     },

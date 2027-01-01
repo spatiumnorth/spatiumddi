@@ -1,13 +1,10 @@
 import { mergeMapsIntoDiff, StaleKeysError } from "@/lib/keyedMerge";
-import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { LayoutTemplate, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   ipamApi,
-  dnsApi,
-  dhcpApi,
   type IPAMTemplate,
   type IPAMTemplateAppliesTo,
   type IPAMTemplateCreate,
@@ -15,6 +12,10 @@ import {
   type IPAMTemplateUpdate,
   formatApiError,
 } from "@/lib/api";
+import { breakLongWords } from "@/lib/longWords";
+import { cn } from "@/lib/utils";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { Modal } from "@/components/ui/modal";
 import { parseTtlInput } from "@/lib/dnsNames";
 import {
@@ -22,6 +23,9 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { MissingGroupOption } from "@/components/MissingGroupOption";
+import { useServerGroupLists } from "@/hooks/useServerGroupLists";
+import { groupName } from "@/lib/groupName";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
@@ -222,18 +226,9 @@ function TemplateEditor({
   // edit, while core.dns is off. The stored values stay in the form state
   // and are sent back unchanged on save.
   const dnsOn = useModuleOn("core.dns");
-  const dnsGroupsQ = useQuery({
-    queryKey: ["dns-groups"],
-    queryFn: dnsApi.listGroups,
-    enabled: dnsOn,
-  });
   // #2130 — no DHCP server groups to pick while core.dhcp is off.
   const dhcpOn = useModuleOn("core.dhcp");
-  const dhcpGroupsQ = useQuery({
-    queryKey: ["dhcp-groups"],
-    queryFn: dhcpApi.listGroups,
-    enabled: dhcpOn,
-  });
+  const { dnsGroupsQ, dhcpGroupsQ } = useServerGroupLists(dnsOn, dhcpOn);
 
   function set<K extends keyof TemplateForm>(key: K, v: TemplateForm[K]) {
     setForm((p) => ({ ...p, [key]: v }));
@@ -421,6 +416,10 @@ function TemplateEditor({
                     className={inputCls}
                   >
                     <option value="">— none —</option>
+                    <MissingGroupOption
+                      groupId={initial.dns_group_id}
+                      list={dnsGroupsQ}
+                    />
                     {(dnsGroupsQ.data ?? []).map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -444,6 +443,10 @@ function TemplateEditor({
                     className={inputCls}
                   >
                     <option value="">— none —</option>
+                    <MissingGroupOption
+                      groupId={initial.dhcp_group_id}
+                      list={dhcpGroupsQ}
+                    />
                     {(dhcpGroupsQ.data ?? []).map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -744,6 +747,8 @@ export function ReapplyConfirmModal({
 export function IPAMTemplatesPage() {
   const dhcpOn = useModuleOn("core.dhcp");
   const dnsOn = useModuleOn("core.dns");
+  // The table's group names.
+  const { dnsGroupsQ, dhcpGroupsQ } = useServerGroupLists(dnsOn, dhcpOn);
   // #1341 — a read-only user is offered no write it would be refused:
   // the router asks write (delete) on 'manage_ipam_templates'.
   const perms = usePermissions();
@@ -838,6 +843,7 @@ export function IPAMTemplatesPage() {
     },
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
   const deleteMut = useMutation({
     mutationFn: (id: string) => ipamApi.deleteTemplate(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ipam-templates"] }),
@@ -950,12 +956,6 @@ export function IPAMTemplatesPage() {
           />
         </div>
 
-        <FormError className="text-sm">
-          {deleteMut.error
-            ? formatApiError(deleteMut.error, "Delete failed")
-            : null}
-        </FormError>
-
         <div className="overflow-x-auto rounded-lg border">
           <table className="w-full text-sm">
             <thead className="border-b bg-muted/30 text-left text-xs uppercase text-muted-foreground">
@@ -1003,9 +1003,21 @@ export function IPAMTemplatesPage() {
               {visible.map((t) => (
                 <tr key={t.id} className="border-b last:border-b-0">
                   <td className="px-3 py-2 align-top">
-                    <div className="font-medium break-words">{t.name}</div>
+                    <div
+                      className={cn(
+                        "font-medium break-words",
+                        breakLongWords(t.name),
+                      )}
+                    >
+                      {t.name}
+                    </div>
                     {t.description && (
-                      <div className="text-xs text-muted-foreground break-words">
+                      <div
+                        className={cn(
+                          "text-xs text-muted-foreground break-words",
+                          breakLongWords(t.description),
+                        )}
+                      >
                         {t.description}
                       </div>
                     )}
@@ -1014,13 +1026,23 @@ export function IPAMTemplatesPage() {
                     {APPLIES_TO_LABEL[t.applies_to]}
                   </td>
                   {dnsOn && (
-                    <td className="px-3 py-2 text-xs font-mono">
-                      {t.dns_group_id ? t.dns_group_id.slice(0, 8) : "—"}
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-xs break-words",
+                        breakLongWords(groupName(t.dns_group_id, dnsGroupsQ)),
+                      )}
+                    >
+                      {groupName(t.dns_group_id, dnsGroupsQ)}
                     </td>
                   )}
                   {dhcpOn && (
-                    <td className="px-3 py-2 text-xs font-mono">
-                      {t.dhcp_group_id ? t.dhcp_group_id.slice(0, 8) : "—"}
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-xs break-words",
+                        breakLongWords(groupName(t.dhcp_group_id, dhcpGroupsQ)),
+                      )}
+                    >
+                      {groupName(t.dhcp_group_id, dhcpGroupsQ)}
                     </td>
                   )}
                   <td className="px-3 py-2 text-xs">
@@ -1055,15 +1077,7 @@ export function IPAMTemplatesPage() {
                     </button>
                     <button
                       onClick={() => {
-                        deleteMut.reset();
-                        if (
-                          confirm(
-                            `Delete template "${t.name}"? Applied instances are not removed; their applied_template_id is cleared.`,
-                          )
-                        ) {
-                          armRemovalFocus();
-                          deleteMut.mutate(t.id);
-                        }
+                        confirmDelete.ask(t);
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:text-destructive hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={`Delete template ${t.name}`}
@@ -1122,6 +1136,24 @@ export function IPAMTemplatesPage() {
             }
           />
         )}
+        <ConfirmModal
+          open={confirmDelete.open}
+          title="Delete IPAM template"
+          message={`Delete template "${confirmDelete.target?.name}"? Applied instances are not removed; their applied_template_id is cleared.`}
+          confirmLabel={"Delete template"}
+          tone="destructive"
+          autoFocusCancel
+          loading={confirmDelete.loading}
+          error={
+            confirmDelete.error
+              ? formatApiError(confirmDelete.error, "Delete failed")
+              : null
+          }
+          onConfirm={() =>
+            confirmDelete.run((t) => deleteMut.mutateAsync(t.id))
+          }
+          onClose={confirmDelete.close}
+        />
       </div>
     </div>
   );

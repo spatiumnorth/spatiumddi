@@ -205,7 +205,7 @@ async def find_dnsbl_lists(
     permission=("write", "dnsbl"),
     description=(
         "Prepare a proposal to pin an IP for DNSBL / RBL reputation "
-        "monitoring. The operator must click Apply for the pin to be "
+        "monitoring. The operator must click Approve for the pin to be "
         "created. Returns kind='proposal'; surface the preview and wait "
         "for the operator's decision."
     ),

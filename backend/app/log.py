@@ -4,6 +4,7 @@ from typing import TextIO
 import structlog
 
 from app.config import settings
+from app.core.log_mask import install_access_log_mask
 
 #: Marks the root handler ``configure_logging`` installed, so a second call
 #: (a test re-running the lifespan, a Celery ``setup_logging`` after an
@@ -59,7 +60,8 @@ def configure_logging(
     closes it when this handler is replaced or at shutdown.
     ``level`` (Celery's ``--loglevel``) applies only when it is MORE verbose
     than ``LOG_LEVEL``, so neither a command-line default nor the setting
-    can hide what the other asked to see.
+    can hide what the other asked to see. Neither applies to ``httpx`` and
+    ``httpcore``, which stay at WARNING.
     """
     level_no = _level_number(settings.log_level, logging.INFO)
     if level is not None:
@@ -122,3 +124,11 @@ def configure_logging(
             existing.close()
     root.addHandler(handler)
     root.setLevel(level_no)
+    # uvicorn's access log keeps its own handler, so it is filtered at the logger.
+    install_access_log_mask()
+
+    # httpx logs every request line, full URL included, at INFO, and a URL can
+    # carry a credential. Warnings and errors only, at every ``LOG_LEVEL``,
+    # DEBUG too. The agents do the same.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)

@@ -100,6 +100,8 @@ class HetznerDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Hetzner-hosted authoritative zones."""
 
     name = "hetzner"
+    honours_adopt_existing = True
+    zone_id_is_opaque = True
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
 
@@ -559,6 +561,13 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             await self._set_ttl_if_needed(client, zone_fqdn, name, rtype, current, rec.ttl)
 
     # ── Zone writes ─────────────────────────────────────────────────────
+    async def _zone_is_there(self, client: httpx.AsyncClient, zone_fqdn: str) -> bool:
+        resp = await client.get(f"/zones/{self._zone_ref(zone_fqdn)}")
+        if self._status(resp) == 404:
+            return False
+        self._unwrap(resp)
+        return True
+
     async def _apply_zone(
         self,
         server: Any,
@@ -567,6 +576,7 @@ class HetznerDNSDriver(CloudDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
+        adopt_existing: bool = False,
     ) -> bool | None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(getattr(zone, "name", ""))
@@ -578,10 +588,21 @@ class HetznerDNSDriver(CloudDNSDriverBase):
                     "/zones",
                     json={"name": zone_fqdn.rstrip("."), "mode": "primary"},
                 )
-                await self._wait_action(client, self._unwrap(resp))
+                try:
+                    body = self._unwrap(resp)
+                except CloudDNSError:
+                    # #7114 — refused: is the zone in this project already?
+                    if not await self._zone_is_there(client, zone_fqdn):
+                        raise
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    return self._take_existing_zone(server, zone_fqdn, live, adopt_existing)
+                await self._wait_action(client, body)
                 return True
 
             if op == "delete":
+                if await self._zone_is_there(client, zone_fqdn):
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    self._refuse_unmanaged_delete(zone_fqdn, live, managed_records)
                 resp = await self._send(client, "delete", f"/zones/{self._zone_ref(zone_fqdn)}")
                 if self._status(resp) == 404:
                     return False

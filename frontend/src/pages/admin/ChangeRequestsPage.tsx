@@ -60,6 +60,7 @@ import {
 import { featureModulesApi } from "@/lib/api";
 import { plainText } from "@/lib/requestWords";
 import { usePermissions } from "@/hooks/usePermissions";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -417,19 +418,24 @@ function RequestRow({
       <td className="px-3 py-2">
         <StateChip state={cr.state} />
       </td>
-      <td className="px-3 py-2">
+      <td
+        className={cn(
+          "px-3 py-2",
+          breakLongWords(
+            [cr.resource_display, cr.error, otherRefusal].join(" "),
+          ),
+        )}
+      >
         <div className="font-mono text-xs">{cr.operation}</div>
         <div className="text-[11px] text-muted-foreground">
           {cr.resource_type}
           {cr.resource_display ? ` · ${cr.resource_display}` : ""}
         </div>
         {cr.error && (
-          <div className="mt-1 text-[11px] text-destructive break-words">
-            {cr.error}
-          </div>
+          <div className="mt-1 text-[11px] text-destructive">{cr.error}</div>
         )}
         {isPending && otherRefusal && !scopeChanged && (
-          <div className="mt-1 text-[11px] text-destructive break-words">
+          <div className="mt-1 text-[11px] text-destructive">
             {plainText(otherRefusal)} Reject it; the requester can cancel it and
             submit it again.
           </div>
@@ -456,7 +462,7 @@ function RequestRow({
           </div>
         )}
       </td>
-      <td className="px-3 py-2 text-xs">
+      <td className={cn("px-3 py-2 text-xs", breakLongWords(cr.decision_note))}>
         <UserChip label={cr.requested_by_display} />
         {cr.decided_by_display && (
           <>
@@ -465,7 +471,7 @@ function RequestRow({
           </>
         )}
         {cr.decision_note && (
-          <div className="mt-1 italic text-muted-foreground break-words">
+          <div className="mt-1 italic text-muted-foreground">
             “{cr.decision_note}”
           </div>
         )}
@@ -1173,8 +1179,10 @@ function LoadMore({ q, noun }: { q: PagedRequests; noun: string }) {
 }
 
 export function ChangeRequestsPage() {
-  const { can, isSuperadmin } = usePermissions();
+  const { can, isSuperadmin, unanswered } = usePermissions();
   const canApprove = can("approve", "change_request");
+  // The server lists only the caller's own rows for anyone else (#7062).
+  const ownOnly = !canApprove && !unanswered;
   const myUserId = useMyUserId();
 
   const [tab, setTab] = useState<"queue" | "history" | "policies">("queue");
@@ -1277,7 +1285,11 @@ export function ChangeRequestsPage() {
               scopeChanged={scopeChanged}
               onDecide={(cr, mode) => setDecision({ cr, mode })}
               onCancel={setCancelTarget}
-              emptyText="Nothing waiting for approval."
+              emptyText={
+                ownOnly
+                  ? "None of your own requests is waiting. Only an approver sees the requests of others."
+                  : "Nothing waiting for approval."
+              }
               error={queueQuery.error}
             />
           ))}
@@ -1295,7 +1307,11 @@ export function ChangeRequestsPage() {
               scopeChanged={scopeChanged}
               onDecide={(cr, mode) => setDecision({ cr, mode })}
               onCancel={setCancelTarget}
-              emptyText="No decided requests yet."
+              emptyText={
+                ownOnly
+                  ? "None of your own requests has been decided. Only an approver sees the requests of others."
+                  : "No decided requests yet."
+              }
               error={historyQuery.error}
             />
           ))}

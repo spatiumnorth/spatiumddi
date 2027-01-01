@@ -123,11 +123,13 @@ spec:
             # the sentinel:// URLs below. The URLs cannot live in the
             # ConfigMap: interpolation only expands in an env `value`,
             # and a ConfigMap must never carry a credential. Same
-            # wiring as the umbrella chart's commonEnv. REDIS_URL
-            # lists every Sentinel by its per-pod headless DNS name so
-            # one is reachable mid-failover; the Celery URLs go through
-            # the `redis-sentinel` Service (backend/app/core/
-            # redis_client.py, backend/app/celery_app.py).
+            # wiring as the umbrella chart's commonEnv. All three list
+            # every Sentinel by its per-pod headless DNS name, so that
+            # another one is asked when one does not answer. Celery
+            # wants a whole URL for each, joined with ";" (#7103);
+            # the `\` at the end of a line only wraps the value
+            # (backend/app/core/redis_client.py, backend/app/
+            # celery_app.py).
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -148,9 +150,13 @@ spec:
             - name: REDIS_URL
               value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local:26379,redis-1.redis-headless.spatiumddi.svc.cluster.local:26379,redis-2.redis-headless.spatiumddi.svc.cluster.local:26379/0"
             - name: CELERY_BROKER_URL
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/1"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/1"
             - name: CELERY_RESULT_BACKEND
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/2"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/2"
           # Liveness — "process responds to HTTP". Deliberately shallow:
           # a transient Postgres blip should not trigger a pod restart.
           #

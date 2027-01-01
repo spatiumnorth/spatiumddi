@@ -105,15 +105,24 @@ def require_secret_for_weaker_tls(
 
     ``stored`` is the decrypted blob, ``defaults`` what the driver assumes for
     a setting the blob does not carry, ``changes`` the submitted part of it
-    and ``secret`` the key that holds the credential (``""`` keeps it).
+    and ``secret`` the key that holds the credential (``""`` keeps it). A
+    WinRM ``password`` goes with its ``username``: both are asked.
     """
+    names = winrm_login_keys(secret)
     require_secret_with_destination_change(
         SimpleNamespace(**{**defaults, **stored}),
         changes,
         destination=(),
-        secrets={secret: stored.get(secret)},
-        blank_keeps=(secret,),
+        secrets={name: stored.get(name) for name in names},
+        blank_keeps=names,
     )
+
+
+def winrm_login_keys(secret: str) -> tuple[str, ...]:
+    """The blob keys that together are the credential named by ``secret``.
+    A WinRM login is a ``password`` and its ``username``, and the API returns
+    neither; a token is one value."""
+    return ("password", "username") if secret == "password" else (secret,)
 
 
 def winrm_port(creds: Mapping[str, Any]) -> int:
@@ -126,8 +135,8 @@ def winrm_port(creds: Mapping[str, Any]) -> int:
 def require_secret_for_new_winrm_port(
     stored: Mapping[str, Any], changes: Mapping[str, Any]
 ) -> None:
-    """422 when an edit of a stored WinRM blob moves the port the password is
-    sent to (:func:`winrm_port`) without sending the password again.
+    """422 when an edit of a stored WinRM blob moves the port the login is
+    sent to (:func:`winrm_port`) without sending user name and password again.
 
     ``stored`` is the decrypted blob and ``changes`` the submitted part of it.
     """
@@ -136,10 +145,11 @@ def require_secret_for_new_winrm_port(
         {
             "winrm_port": winrm_port({**stored, **changes}),
             "password": changes.get("password"),
+            "username": changes.get("username"),
         },
         destination=("winrm_port",),
-        secrets={"password": stored.get("password")},
-        blank_keeps=("password",),
+        secrets={name: stored.get(name) for name in winrm_login_keys("password")},
+        blank_keeps=winrm_login_keys("password"),
     )
 
 
@@ -238,43 +248,49 @@ def require_secret_with_destination_change(
     moved += weakened
     if not moved:
         return
-    for name, stored in secrets.items():
-        sent = changes.get(name)
-        if sent == "" and name in keeps_blank:
-            sent = None
-        if _present(stored) and sent is None:
-            if moved[0] in set(trust):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{moved[0]} changed (the trusted host keys are different): "
-                        f"re-enter {name} in the same request"
-                    ),
-                )
-            if moved[0] in set(transport):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{moved[0]} changed to a less protected transport: "
-                        f"re-enter {name} in the same request"
-                    ),
-                )
-            if moved[0] in set(weakened):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"{(labels or {}).get(moved[0], moved[0])} changed "
-                        "(the server's certificate is checked less "
-                        f"strictly): re-enter {name} in the same request"
-                    ),
-                )
+    missing = [
+        name
+        for name, stored in secrets.items()
+        if _present(stored)
+        and (changes.get(name) is None or (name in keeps_blank and changes[name] == ""))
+    ]
+    if missing:
+        # One refusal names them all (#6711).
+        *others, name = missing
+        if others:
+            name = f"{', '.join(others)} and {name}"
+        if moved[0] in set(trust):
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f"{moved[0]} changed: re-enter {name} in the same request "
-                    "(stored credentials are not re-sent to a different destination)"
+                    f"{moved[0]} changed (the trusted host keys are different): "
+                    f"re-enter {name} in the same request"
                 ),
             )
+        if moved[0] in set(transport):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{moved[0]} changed to a less protected transport: "
+                    f"re-enter {name} in the same request"
+                ),
+            )
+        if moved[0] in set(weakened):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{(labels or {}).get(moved[0], moved[0])} changed "
+                    "(the server's certificate is checked less "
+                    f"strictly): re-enter {name} in the same request"
+                ),
+            )
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{moved[0]} changed: re-enter {name} in the same request "
+                "(stored credentials are not re-sent to a different destination)"
+            ),
+        )
 
 
 def checked_credential_block(model: type[BaseModel], value: Any) -> Any:
@@ -305,20 +321,21 @@ def sent_server_credential(windows_credentials: Any, cloud_credentials: Any) -> 
 
     ``None`` when the request does not re-supply it, ``""`` when it clears
     the blob, otherwise the new secret (the WinRM password or the REST API
-    token). A request that carries only transport / port / TLS settings
-    keeps the stored secret and so returns ``None``.
+    token). A request that carries only transport / port / TLS settings, or
+    only one half of a WinRM login, keeps part of the stored credential and so
+    returns ``None``.
     """
     for blob, secret_key in ((windows_credentials, "password"), (cloud_credentials, "api_token")):
         if blob is None:
             continue
-        if isinstance(blob, Mapping):
-            if not blob:
-                return ""
-            value = blob.get(secret_key)
-        else:
-            value = getattr(blob, secret_key, None)
-        if value:
-            return str(value)
+        if isinstance(blob, Mapping) and not blob:
+            return ""
+        values = [
+            blob.get(k) if isinstance(blob, Mapping) else getattr(blob, k, None)
+            for k in winrm_login_keys(secret_key)
+        ]
+        if all(values):
+            return str(values[0])
     return None
 
 

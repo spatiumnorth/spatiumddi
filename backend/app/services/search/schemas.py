@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 from pydantic import BaseModel, Field
+from sqlalchemy import Select, any_, bindparam
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 
-__all__ = ["QueryShape", "SearchResponse", "SearchResult", "shape_of"]
+__all__ = ["QueryShape", "RowScope", "SearchResponse", "SearchResult", "shape_of"]
 
 
 _MAC_PATTERNS = (
@@ -17,6 +22,61 @@ _MAC_PATTERNS = (
     re.compile(r"^[0-9a-fA-F]{12}$"),
     re.compile(r"^([0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}$"),  # Cisco dotted
 )
+
+
+# Result types whose rows are named by another resource's id: a record by its
+# zone and an address by its subnet, as the zone / subnet routes enforce
+# resource-scoped tokens. Every other type is named by the row's own id.
+ROW_SCOPE_FIELD: dict[str, str] = {"dns_record": "dns_zone_id", "ip_address": "subnet_id"}
+
+
+@dataclass(frozen=True)
+class RowScope:
+    """Which rows of each result type this request may read (#6497).
+
+    The providers put it into their queries, so the per-type ``LIMIT``, and
+    with it ``total`` and ``total_capped``, only ever count readable rows.
+    Cutting the rows after the fetch instead loses the caller's own row behind
+    a hundred others, and counts rows the caller may not read.
+    """
+
+    # Result types to return; ``None`` = every type.
+    types: frozenset[str] | None = None
+    # Result type -> the resource ids its rows are limited to (matched against
+    # ``ROW_SCOPE_FIELD``). A type with no entry is not limited by row.
+    rows: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def wants(self, result_type: str) -> bool:
+        return self.types is None or result_type in self.types
+
+    def restrict(self, stmt: Select, result_type: str, column: Any) -> Select:
+        """``stmt`` limited to the rows of ``result_type`` the caller may read.
+
+        ``column`` is the column holding the id named by ``ROW_SCOPE_FIELD``.
+        One array parameter, however many ids a role names.
+        """
+        ids = self.rows.get(result_type)
+        if ids is None:
+            return stmt
+        values = [uuid.UUID(i) for i in ids if _is_canonical_uuid(i)]
+        return stmt.where(column == any_(bindparam(None, values, type_=ARRAY(UUID(as_uuid=True)))))
+
+    def allows(self, result: SearchResult) -> bool:
+        if not self.wants(result.type):
+            return False
+        ids = self.rows.get(result.type)
+        if ids is None:
+            return True
+        return str(getattr(result, ROW_SCOPE_FIELD.get(result.type, "id")) or "") in ids
+
+
+def _is_canonical_uuid(value: str) -> bool:
+    """Whether ``value`` is a UUID written as ``str(uuid)`` writes it, which is
+    how a permission check compares a grant's id with a row's."""
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -39,6 +99,8 @@ class QueryShape:
     # ``10.0.96.0/24``). PostgreSQL refuses ``CAST(... AS cidr)`` on a value
     # with bits set right of the mask, so providers cast this, never ``raw``.
     cidr: str = ""
+    # What this request may read; the providers narrow their queries with it.
+    scope: RowScope = field(default_factory=RowScope)
 
     @property
     def is_address_like(self) -> bool:

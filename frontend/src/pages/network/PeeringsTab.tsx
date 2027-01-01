@@ -1,4 +1,3 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -11,6 +10,8 @@ import {
   type BGPPeering,
   type BGPRelationshipType,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -341,6 +342,11 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<BGPPeering | null>(null);
 
+  const confirmDelete = useConfirmAction<{
+    id: string;
+    counter: string;
+    rel: string;
+  }>();
   const deleteMut = useMutation({
     mutationFn: (id: string) => asnsApi.deletePeering(id),
     onSuccess: () =>
@@ -368,12 +374,6 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
           Add Peering
         </button>
       </div>
-
-      <FormError className="text-sm">
-        {deleteMut.error
-          ? formatApiError(deleteMut.error, "Delete failed")
-          : null}
-      </FormError>
 
       {peerings.length === 0 ? (
         <p className="rounded-lg border p-8 text-center text-sm text-muted-foreground">
@@ -446,17 +446,8 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
                             const counter = isLocal
                               ? `AS${p.peer_asn_number}`
                               : `AS${p.local_asn_number}`;
-                            deleteMut.reset();
-                            if (
-                              confirm(
-                                `Delete peering with ${counter} (${rel})? This cannot be undone.`,
-                              )
-                            ) {
-                              armRemovalFocus();
-                              deleteMut.mutate(p.id);
-                            }
+                            confirmDelete.ask({ id: p.id, counter, rel });
                           }}
-                          disabled={deleteMut.isPending}
                           title="Delete"
                           aria-label="Delete"
                           className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
@@ -506,6 +497,22 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
           )}
         </FreshEdit>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete BGP peering"
+        message={`Delete peering with ${confirmDelete.target?.counter} (${confirmDelete.target?.rel})? This cannot be undone.`}
+        confirmLabel={"Delete peering"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() => confirmDelete.run((p) => deleteMut.mutateAsync(p.id))}
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }

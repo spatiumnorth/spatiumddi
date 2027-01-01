@@ -40,6 +40,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { usePermissions } from "@/hooks/usePermissions";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
@@ -48,6 +49,7 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { pollUnlessRefused } from "@/lib/refusal";
 import { fieldWords, plainText, submitErrorWords } from "@/lib/requestWords";
+import { NameTargetHint } from "@/pages/dns/NameTargetHint";
 import {
   Ban,
   Check,
@@ -165,13 +167,15 @@ function errMessage(e: unknown, fallback: string): string {
  * What provisioning changed beyond what was asked (#6214), or could not do as
  * asked (#6243), one sentence each. The server writes them on
  * ``result.warnings``, where it leaves out what the requester may not read,
- * and on ``result.dhcp_static_warning``.
+ * on ``result.dhcp_static_warning``, and, for a DNS record, on
+ * ``result.warning``: the zone's apex NS warning, as the record dialog shows it.
  */
 function resultWarnings(request: ProvisioningRequest): string[] {
   const listed = request.result?.warnings;
   const raw = [
     ...(Array.isArray(listed) ? listed : []),
     request.result?.dhcp_static_warning,
+    request.result?.warning,
   ];
   return raw.filter(
     (w): w is string => typeof w === "string" && w.trim() !== "",
@@ -183,7 +187,7 @@ function ResultWarnings({ warnings }: { warnings: string[] }) {
   return (
     <ul
       data-testid="result-warnings"
-      className="mt-1 space-y-1 break-words rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-xs text-amber-700 dark:text-amber-300"
+      className="mt-1 space-y-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-1 text-xs text-amber-700 dark:text-amber-300"
     >
       {warnings.map((w, i) => (
         <li key={i}>{plainText(w)}</li>
@@ -277,7 +281,8 @@ export function ResourcePicker({
   id?: string;
   resource: string;
   value: string;
-  onChange: (id: string) => void;
+  /** ``label`` is the chosen option's own name, "" when cleared. */
+  onChange: (id: string, label: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -307,7 +312,7 @@ export function ResourcePicker({
           aria-label="Clear selection"
           className="ml-auto shrink-0 text-muted-foreground hover:text-foreground"
           onClick={() => {
-            onChange("");
+            onChange("", "");
             setSelectedLabel(null);
             setSearch("");
           }}
@@ -367,7 +372,7 @@ export function ResourcePicker({
                 className="block w-full px-2 py-1.5 text-left text-sm hover:bg-muted"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
-                  onChange(o.id);
+                  onChange(o.id, o.label);
                   setSelectedLabel(
                     o.sublabel ? `${o.label} — ${o.sublabel}` : o.label,
                   );
@@ -409,6 +414,8 @@ function NewRequestModal({
   const [values, setValues] = useState<Record<string, string>>({});
   const [justification, setJustification] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // The chosen zone's name, for where a record's target will point (#6487).
+  const [zoneName, setZoneName] = useState("");
 
   const kind = kinds.find((k) => k.kind === kindId);
   const fields = useMemo(() => (kind ? fieldsFrom(kind) : []), [kind]);
@@ -469,6 +476,7 @@ function NewRequestModal({
             onChange={(e) => {
               setKindId(e.target.value as RequestKindId);
               setValues({});
+              setZoneName("");
               setError(null);
             }}
           >
@@ -509,9 +517,10 @@ function NewRequestModal({
                     id={`request-field-${f.name}`}
                     resource={f.resource}
                     value={values[f.name] ?? ""}
-                    onChange={(id) =>
-                      setValues((v) => ({ ...v, [f.name]: id }))
-                    }
+                    onChange={(id, label) => {
+                      setValues((v) => ({ ...v, [f.name]: id }));
+                      if (f.resource === "dns_zone") setZoneName(label);
+                    }}
                   />
                 ) : f.enum ? (
                   <select
@@ -539,6 +548,14 @@ function NewRequestModal({
                     }
                   />
                 )}
+                {kindId === "dns_record" && f.name === "value" ? (
+                  <NameTargetHint
+                    recordType={values.record_type ?? ""}
+                    value={values.value ?? ""}
+                    zoneName={zoneName || undefined}
+                    onChange={(value) => setValues((v) => ({ ...v, value }))}
+                  />
+                ) : null}
                 {f.description ? (
                   <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
                     {f.description}
@@ -612,6 +629,17 @@ function TemplateLine({ request }: { request: ProvisioningRequest }) {
     <p data-testid="request-template" className="mt-1 text-xs">
       <span className="font-medium">Template applied on approval:</span>{" "}
       {request.template_name || id}
+    </p>
+  );
+}
+
+/** Which zone / subnet / block / scope of that name the request is for
+ * (#6493), from the server, which names only what the reader may see. */
+function TargetLine({ request }: { request: ProvisioningRequest }) {
+  if (!request.target_context) return null;
+  return (
+    <p data-testid="request-target" className="mt-1 text-xs">
+      <span className="font-medium">In:</span> {request.target_context}
     </p>
   );
 }
@@ -742,6 +770,7 @@ function DecisionModal({
           <p className="whitespace-pre-wrap break-words text-xs font-medium">
             {plainText(shownText)}
           </p>
+          <TargetLine request={request} />
           <TemplateLine request={request} />
         </div>
         {recheckLoading ? (
@@ -854,7 +883,7 @@ function DecisionModal({
 // ── Page ───────────────────────────────────────────────────────────────────
 
 export default function RequestsPage() {
-  const { can, isSuperadmin } = usePermissions();
+  const { can, isSuperadmin, unanswered } = usePermissions();
   const [showNew, setShowNew] = useState(false);
   const [decision, setDecision] = useState<{
     request: ProvisioningRequest;
@@ -870,6 +899,8 @@ export default function RequestsPage() {
   // only for readability at the call sites below.
   const canApprove = isSuperadmin || can("approve", "change_request");
   const canSubmit = isSuperadmin || can("write", "provisioning_request");
+  // The list holds only the caller's own rows for anyone else (#7062).
+  const ownOnly = !canApprove && !unanswered;
 
   // Own-row detection for the Withdraw affordance. Cached under the shared
   // ["me"] key other pages already use, so this adds no extra request.
@@ -971,7 +1002,7 @@ export default function RequestsPage() {
                   <Inbox className="mx-auto mb-2 h-6 w-6 text-muted-foreground" />
                   <p className="text-sm text-muted-foreground">
                     <ListEmpty error={list.error} what="requests">
-                      No requests
+                      {ownOnly ? "None of your own requests" : "No requests"}
                       {stateFilter
                         ? ` in state "${
                             STATE_FILTERS.find((f) => f.value === stateFilter)
@@ -979,6 +1010,9 @@ export default function RequestsPage() {
                           }"`
                         : ""}
                       .
+                      {ownOnly
+                        ? " Only an approver sees the requests of others."
+                        : ""}
                     </ListEmpty>
                   </p>
                 </td>
@@ -986,13 +1020,28 @@ export default function RequestsPage() {
             ) : (
               rows.map((r) => (
                 <tr key={r.id} className="align-top">
-                  <td className="px-3 py-2">
-                    <p className="whitespace-pre-wrap break-words font-medium">
+                  <td
+                    className={cn(
+                      "px-3 py-2",
+                      breakLongWords(
+                        [
+                          r.preview_text,
+                          r.target_context,
+                          r.template_name,
+                          r.justification,
+                          r.error,
+                          ...resultWarnings(r),
+                        ].join(" "),
+                      ),
+                    )}
+                  >
+                    <p className="whitespace-pre-wrap font-medium">
                       {plainText(r.preview_text)}
                     </p>
+                    <TargetLine request={r} />
                     {canApprove ? <TemplateLine request={r} /> : null}
                     {r.justification ? (
-                      <p className="mt-1 break-words text-xs italic text-muted-foreground">
+                      <p className="mt-1 text-xs italic text-muted-foreground">
                         “{r.justification}”
                       </p>
                     ) : null}
@@ -1000,7 +1049,7 @@ export default function RequestsPage() {
                         silently vanishes is the failure mode that destroys
                         trust in a portal (#696). */}
                     {r.error ? (
-                      <p className="mt-1 break-words rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-1 text-xs text-rose-600 dark:text-rose-400">
+                      <p className="mt-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-1 text-xs text-rose-600 dark:text-rose-400">
                         {plainText(r.error)}
                       </p>
                     ) : null}

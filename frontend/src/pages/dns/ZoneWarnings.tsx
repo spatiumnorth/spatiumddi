@@ -13,6 +13,26 @@ export function ZoneWarning({ text }: { text: string }) {
   );
 }
 
+/** A save the group's DNS provider did not take (#1538, #6491): what was
+ * saved, then the server's `provider_warning`. */
+export function ProviderWarning({
+  saved,
+  text,
+}: {
+  saved: string;
+  text: string;
+}) {
+  return (
+    <div
+      role="status"
+      data-testid="provider-warning"
+      className="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 break-words dark:text-amber-400"
+    >
+      {saved} {text}
+    </div>
+  );
+}
+
 /** Record changes a server answered with an error and has not taken (#6242),
  * shown while they are retried and not only once the alert fires. */
 export function RefusedChanges({

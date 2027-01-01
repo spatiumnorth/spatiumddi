@@ -44,7 +44,8 @@ spec:
       # WORKER_TERMINATION_GRACE_S in backend/app/celery_app.py.
       terminationGracePeriodSeconds: 90
       # #1754 — bound getaddrinfo (socket timeouts do not): a stalled cluster
-      # DNS endpoint costs ~8 s per lookup instead of ~20 s. ndots untouched.
+      # DNS endpoint costs ~8 s per lookup instead of ~20 s, and ~4 s for
+      # Celery's Sentinels, whose names end with a dot (#7103). ndots untouched.
       # Trade-off and arithmetic: DNS_LOOKUP_STALL_S in backend/app/celery_app.py.
       dnsConfig:
         options:
@@ -171,9 +172,13 @@ spec:
             - name: REDIS_URL
               value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local:26379,redis-1.redis-headless.spatiumddi.svc.cluster.local:26379,redis-2.redis-headless.spatiumddi.svc.cluster.local:26379/0"
             - name: CELERY_BROKER_URL
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/1"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/1"
             - name: CELERY_RESULT_BACKEND
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/2"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/2"
           resources:
             requests:
               cpu: 200m
@@ -325,9 +330,13 @@ spec:
             - name: REDIS_URL
               value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local:26379,redis-1.redis-headless.spatiumddi.svc.cluster.local:26379,redis-2.redis-headless.spatiumddi.svc.cluster.local:26379/0"
             - name: CELERY_BROKER_URL
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/1"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/1"
             - name: CELERY_RESULT_BACKEND
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/2"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/2"
           resources:
             requests:
               cpu: 50m

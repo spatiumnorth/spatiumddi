@@ -37,6 +37,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.drivers.dhcp import AGENTLESS_DRIVERS
 from app.drivers.dhcp.base import ConfigBundle
 from app.drivers.dhcp.kea import option_defs_for_option_maps
 from app.models.dhcp import (
@@ -74,7 +75,12 @@ RENDERED_BY_API = "api"
 # 2: #6198 cuts excluded ranges out of the pools and #6199 drops the client id
 # of a reservation with a MAC; both must reach agents at upgrade.
 # 3: #6272 changes the peer names of a Kea pair.
-RENDERER_REVISION = 3
+# 4: ``radvd_conf`` leaves out a resolver address that carries a zone index.
+# 5: #6539 gives a PXE chain rule its iPXE test, puts chain rules first and
+# adds ``excludes_ipxe`` (1.1.1's revision 2).
+# 6: #6867 sends each scope's ``kea_subnet_id``. A body without it, served
+# after a resize, would have the agent make a new id from the new CIDR.
+RENDERER_REVISION = 6
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -112,6 +118,9 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
         "scopes": [
             {
                 "subnet_cidr": s.subnet_cidr,
+                # #6867 — Kea's subnet id. An agent older than this ignores it
+                # and makes one from the CIDR.
+                "kea_subnet_id": s.kea_subnet_id,
                 "lease_time": s.lease_time,
                 # #430 — min/max were settable + in the ETag but
                 # never shipped, so the agent never rendered
@@ -226,6 +235,8 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
                 "next_server": p.next_server,
                 "boot_file_name": p.boot_file_name,
                 "is_ipxe_chain": p.is_ipxe_chain,
+                # #6539 — sent only when set, like its ETag input.
+                **({"excludes_ipxe": True} if p.excludes_ipxe else {}),
             }
             for p in bundle.pxe_classes
         ],
@@ -483,19 +494,35 @@ def _marks(session: Any) -> _Marks:
     return marks
 
 
-def _bump(session: Any) -> list[uuid.UUID]:
-    """Bump every agent server's ``bundle_dirty_seq`` on the session's
-    connection, locking the rows in id order first so two committers marking
-    the same servers cannot deadlock."""
-    conn = session.connection()
-    ids = list(
-        conn.execute(select(DHCPServer.id).order_by(DHCPServer.id).with_for_update(key_share=True))
+def _lock_agent_rows(session: Any) -> list[uuid.UUID]:
+    """Lock every agent server's row, lowest id first, and return the ids.
+
+    An agentless server (Windows DHCP, FortiGate) has no bundle, so its row is
+    left out: a lease pull holds it while it waits for the audit-chain lock,
+    which a committer that marks already has.
+    """
+    return list(
+        session.connection()
+        .execute(
+            select(DHCPServer.id)
+            .where(DHCPServer.driver.not_in(list(AGENTLESS_DRIVERS)))
+            .order_by(DHCPServer.id)
+            .with_for_update(key_share=True)
+        )
         .scalars()
         .all()
     )
+
+
+def _bump(session: Any) -> list[uuid.UUID]:
+    """Bump every agent server's ``bundle_dirty_seq`` on the session's
+    connection, locking the rows in id order first so two committers marking
+    the same servers cannot deadlock. ``_before_flush`` keeps that true for a
+    transaction that also writes one of the rows itself."""
+    ids = _lock_agent_rows(session)
     if not ids:
         return []
-    conn.execute(
+    session.connection().execute(
         update(DHCPServer)
         .where(DHCPServer.id.in_(ids))
         .values(bundle_dirty_seq=DHCPServer.bundle_dirty_seq + 1)
@@ -507,6 +534,34 @@ async def mark_bundles_dirty(db: AsyncSession) -> None:
     """Mark every DHCP bundle dirty for a write the listener cannot see (a Core
     statement on a bundle input). Takes effect at the caller's commit."""
     await db.run_sync(lambda session: setattr(_marks(session), "pending", True))
+
+
+def _writes_agent_row(session: Any) -> bool:
+    """Whether the flush about to run writes the row of an agent server, by
+    the driver the database still has for it."""
+    for obj in (*session.dirty, *session.deleted):
+        if not isinstance(obj, DHCPServer):
+            continue
+        hist = sa_inspect(obj).attrs["driver"].history
+        if next(iter(hist.deleted or hist.unchanged or hist.added), None) in AGENTLESS_DRIVERS:
+            continue
+        if obj in session.deleted or session.is_modified(obj):
+            return True
+    return False
+
+
+def _before_flush(session: Any, flush_context: Any, instances: Any) -> None:  # noqa: ARG001
+    """Take ``_bump``'s locks before a marking transaction writes a server row
+    of its own (#6717).
+
+    ``_bump`` locks at commit, after the flush. A transaction that got there
+    with a row in hand asked for the lower ids while another committer, which
+    had those, waited for that row: the heartbeat that reports a new set of
+    applied subnets, beside any DHCP change, and Postgres cancelled one of them.
+    A server row that marks nothing (every other heartbeat) is written as before.
+    """
+    if _writes_agent_row(session) and (_marks(session).pending or _touches_bundle(session)):
+        _lock_agent_rows(session)
 
 
 def _after_flush(session: Any, flush_context: Any) -> None:  # noqa: ARG001
@@ -577,6 +632,7 @@ def schedule_renders(server_ids: Iterable[uuid.UUID | str]) -> None:
 
 
 _LISTENERS = (
+    ("before_flush", _before_flush),
     ("after_flush", _after_flush),
     ("before_commit", _before_commit),
     ("after_commit", _after_commit),

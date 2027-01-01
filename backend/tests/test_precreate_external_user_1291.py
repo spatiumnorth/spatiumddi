@@ -167,7 +167,15 @@ async def test_a_precreated_superadmin_needs_the_step_up(
     async def _not_blocked(_user_id: object) -> bool:
         return False
 
+    async def _claim(_user_id: object) -> str:
+        return "claim"
+
+    async def _settle(_user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        return None
+
     monkeypatch.setattr(stepup, "stepup_password_blocked", _not_blocked)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
     provider = await _provider(db_session)
     headers = await _headers(db_session)
     await db_session.commit()

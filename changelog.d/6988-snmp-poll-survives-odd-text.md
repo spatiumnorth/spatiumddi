@@ -1,0 +1,3 @@
+### Fixed
+
+- **A zero byte in one answer of a switch no longer ends its whole SNMP poll** ([#6988](https://github.com/spatiumnorth/spatiumddi/issues/6988)). An empty port alias on some Dell switches, a port name or port id with a zero byte at the end, or a desk phone at an address like 10.0.5.23 made the database refuse the poll, and nothing of the switch was stored: the device stayed on "pending", or kept its old ports and read "success". Zero bytes are now removed, and a neighbour that is identified by its IP address is shown as that address. Should one table still fail to store, the others are saved and the device reads "partial" with the reason.

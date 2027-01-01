@@ -49,7 +49,7 @@ from app.models.event_subscription import EventOutbox, EventSubscription
 from app.models.settings import PlatformSettings
 from app.services import dispatch_db
 from app.services.after_commit_dispatch import dispatch
-from app.services.audit_redact import redact_audit_value
+from app.services.audit_redact import redact_audit_row_value
 
 logger = structlog.get_logger(__name__)
 
@@ -369,8 +369,8 @@ def _serialize_audit(row: AuditLog, event_type: str) -> dict[str, Any]:
         # Redacted as the audit API redacts them (#2009 / #2015): this
         # body is persisted in ``event_outbox`` and POSTed to a receiver
         # outside the box. The stored audit row itself is not modified.
-        "old_value": redact_audit_value(row.old_value),
-        "new_value": redact_audit_value(row.new_value),
+        "old_value": redact_audit_row_value(row.resource_type, row.old_value),
+        "new_value": redact_audit_row_value(row.resource_type, row.new_value),
         "changed_fields": list(row.changed_fields or []),
     }
 

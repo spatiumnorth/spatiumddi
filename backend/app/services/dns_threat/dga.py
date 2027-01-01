@@ -41,6 +41,7 @@ domain is not a DGA; forty in an hour is.
 from __future__ import annotations
 
 import statistics
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -124,6 +125,11 @@ MIN_PARENTS_TO_SCORE = 12
 # ``bit``), and are overwhelmingly legitimate short brandables.
 _MIN_LABEL_LENGTH = 6
 
+# Domains the evidence blob carries, worst first. It is for an operator
+# triaging one finding — showing all 200 domains of a crop would bury the
+# point rather than make it.
+_MAX_EVIDENCE = 10
+
 
 def bigram_implausibility(label: str) -> float:
     """Fraction of a label's character bigrams absent from the common set.
@@ -190,6 +196,7 @@ class DGACandidate:
 @dataclass
 class DGAVerdict:
     score: float = 0.0
+    # The _MAX_EVIDENCE worst domains, worst first.
     candidates: list[DGACandidate] = field(default_factory=list)
     detail: str = ""
     signals: list[Signal] = field(default_factory=list)
@@ -200,11 +207,43 @@ class DGAVerdict:
         return [s.as_dict() for s in self.signals]
 
     def candidates_json(self) -> list[dict[str, Any]]:
-        # Worst first, capped. The evidence blob is for an operator
-        # triaging one finding — showing all 200 domains of a crop would
-        # bury the point rather than make it.
-        ranked = sorted(self.candidates, key=lambda c: c.implausibility, reverse=True)
-        return [c.as_dict() for c in ranked[:10]]
+        return [c.as_dict() for c in self.candidates]
+
+
+class DGACrop:
+    """What the score needs of the domains one client asked for.
+
+    Fed one domain at a time, each of them once. It keeps how often each
+    measured value came up, and the few worst domains, but not the crop:
+    one client can ask for a million domains in an hour, and a map of them
+    got the worker OOM-killed (#6978). A label has at most 63 characters,
+    so there are only so many different values to keep, and the means over
+    them are the means over every single domain.
+    """
+
+    def __init__(self) -> None:
+        self.judged = 0
+        self.implausibilities: Counter[float] = Counter()
+        self.vowels: Counter[float] = Counter()
+        self.lengths: Counter[int] = Counter()
+        self.worst: list[DGACandidate] = []
+
+    def add(self, parent: str, label: str) -> None:
+        # Labels too short to judge are dropped rather than scored as
+        # plausible — averaging in a pile of 0.0s from three-letter domains
+        # would dilute a real crop's implausibility toward nothing.
+        if len(label) < _MIN_LABEL_LENGTH:
+            return
+        implausibility, vowels = bigram_implausibility(label), vowel_ratio(label)
+        self.judged += 1
+        self.implausibilities[implausibility] += 1
+        self.vowels[vowels] += 1
+        self.lengths[len(label)] += 1
+        if len(self.worst) < _MAX_EVIDENCE or implausibility > self.worst[-1].implausibility:
+            self.worst.append(DGACandidate(parent, label, implausibility, vowels))
+            # A stable sort: of two equals, the one that came first stays first.
+            self.worst.sort(key=lambda c: c.implausibility, reverse=True)
+            del self.worst[_MAX_EVIDENCE:]
 
 
 def score_dga(
@@ -216,54 +255,55 @@ def score_dga(
 
     ``parent_labels`` maps each distinct non-allowlisted parent domain
     the client queried to its registrable label — ``xkqjfhwbz.com`` →
-    ``xkqjfhwbz``. The aggregator builds it while it is already walking
-    the client's rows, so this costs no extra pass.
+    ``xkqjfhwbz``.
 
     Scored across the crop rather than per-domain: a single
     unpronounceable name is a hashed CDN bucket or an odd brand, and
     scoring it alone would flag half the internet. The signal is *many*
     implausible parents at once.
     """
-    # Labels too short to judge are dropped rather than scored as
-    # plausible — averaging in a pile of 0.0s from three-letter domains
-    # would dilute a real crop's implausibility toward nothing.
-    judged = {
-        parent: label for parent, label in parent_labels.items() if len(label) >= _MIN_LABEL_LENGTH
-    }
+    crop = DGACrop()
+    for parent, label in parent_labels.items():
+        crop.add(parent, label)
+    return score_crop(crop, min_parents=min_parents)
+
+
+def score_crop(crop: DGACrop, *, min_parents: int = MIN_PARENTS_TO_SCORE) -> DGAVerdict:
+    """:func:`score_dga` for a crop the caller has already gone through.
+
+    The rollup fills it while it reads the client's queries, so this costs
+    no extra pass, and no map of all the domains.
+    """
     # ``max(1, ...)``: a caller passing min_parents=0 would otherwise
-    # skip this guard with an empty ``judged`` and reach
+    # skip this guard with an empty crop and reach
     # statistics.fmean() on an empty sequence, raising StatisticsError
     # out of aggregate_window's _flush and aborting the hourly rollup
     # for EVERY client, not just this one.
-    if len(judged) < max(1, min_parents):
+    if crop.judged < max(1, min_parents):
         return DGAVerdict(
             score=0.0,
             detail=(
-                f"{len(judged)} distinct judgeable domains in the window; "
+                f"{crop.judged} distinct judgeable domains in the window; "
                 f"{min_parents} needed before a crop can be distinguished from "
                 f"ordinary browsing"
             ),
             signals=[
                 Signal(
                     "insufficient_domains",
-                    float(len(judged)),
+                    float(crop.judged),
                     0.0,
                     "a DGA is identifiable by the size of its crop, not by any one name",
                 )
             ],
         )
 
-    implausibilities = {p: bigram_implausibility(lbl) for p, lbl in judged.items()}
-    vowels = {p: vowel_ratio(lbl) for p, lbl in judged.items()}
-    lengths = [len(lbl) for lbl in judged.values()]
-
-    mean_implaus = statistics.fmean(implausibilities.values())
-    mean_vowel = statistics.fmean(vowels.values())
-    mean_len = statistics.fmean(lengths)
-    length_cv = (statistics.pstdev(lengths) / mean_len) if mean_len > 0 else 1.0
+    mean_implaus = statistics.fmean(crop.implausibilities.elements())
+    mean_vowel = statistics.fmean(crop.vowels.elements())
+    mean_len = statistics.fmean(crop.lengths.elements())
+    length_cv = (statistics.pstdev(crop.lengths.elements()) / mean_len) if mean_len > 0 else 1.0
 
     ngram_r = ramp(mean_implaus, _NGRAM_FLOOR, _NGRAM_CEIL)
-    fanout_r = ramp(float(len(judged)), _FANOUT_FLOOR, _FANOUT_CEIL)
+    fanout_r = ramp(float(crop.judged), _FANOUT_FLOOR, _FANOUT_CEIL)
     vowel_r = _inverse_ramp(mean_vowel, _VOWEL_RATIO_IMPLAUSIBLE, _VOWEL_RATIO_NORMAL)
     uniform_r = _inverse_ramp(length_cv, _LENGTH_CV_UNIFORM, _LENGTH_CV_ORGANIC)
 
@@ -284,15 +324,15 @@ def score_dga(
             "ngram_implausibility",
             mean_implaus,
             ngram_r * _W_NGRAM,
-            f"{mean_implaus:.0%} of character pairs across {len(judged)} domains are "
+            f"{mean_implaus:.0%} of character pairs across {crop.judged} domains are "
             f"not word-shaped (algorithmic labels measure ~0.60, real ones ~0.06)",
             max_contribution=_W_NGRAM,
         ),
         Signal(
             "domain_fanout",
-            float(len(judged)),
+            float(crop.judged),
             fanout_r * ngram_r * _W_PARENT_FANOUT,
-            f"{len(judged)} distinct registrable domains in one hour (a DGA tries a "
+            f"{crop.judged} distinct registrable domains in one hour (a DGA tries a "
             f"whole crop; this is the signal that separates it from tunneling, which "
             f"concentrates under one parent). Scaled by the implausibility signal — "
             f"a busy host querying ordinary domains scores nothing here.",
@@ -319,23 +359,13 @@ def score_dga(
     ]
     score = sum(sig.contribution for sig in signals)
 
-    candidates = [
-        DGACandidate(
-            parent=parent,
-            label=judged[parent],
-            implausibility=implausibilities[parent],
-            vowel_ratio=vowels[parent],
-        )
-        for parent in judged
-    ]
-    worst = max(candidates, key=lambda c: c.implausibility)
     return DGAVerdict(
         score=score,
-        candidates=candidates,
+        candidates=crop.worst,
         signals=signals,
         detail=(
-            f"{len(judged)} distinct domains queried, mean bigram implausibility "
-            f"{mean_implaus:.0%} (worst: {worst.parent}) — this is what a "
+            f"{crop.judged} distinct domains queried, mean bigram implausibility "
+            f"{mean_implaus:.0%} (worst: {crop.worst[0].parent}) — this is what a "
             f"domain-generation algorithm's crop looks like; confirm against the "
             f"host's software before treating it as an infection, since hashed CDN "
             f"and shortlink traffic shares the shape"

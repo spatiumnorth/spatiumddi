@@ -11,7 +11,14 @@ import stat
 
 import pytest
 
-from app.services.backup import restore
+from app.services.backup import ownership, restore
+
+
+@pytest.fixture(autouse=True)
+def _every_dump_is_ours(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about pruning, not about whose dumps it may count
+    (test_backup_retention_ownership_6578.py)."""
+    monkeypatch.setattr(ownership, "tag_of", lambda _name: "ours")
 
 
 async def _fake_build(db, *, passphrase, passphrase_hint):

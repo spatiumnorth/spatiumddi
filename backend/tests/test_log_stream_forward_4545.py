@@ -371,15 +371,17 @@ async def _post(client: AsyncClient, kind: str, server: object, path: str, body:
     from app.main import app
 
     if kind == "dhcp":
-        from app.api.v1.dhcp.agents import _auth_agent
+        from app.api.v1.dhcp.agents import _auth_agent, _auth_any_agent
     else:
-        from app.api.v1.dns.agents import _auth_agent  # type: ignore[no-redef]
+        from app.api.v1.dns.agents import _auth_agent, _auth_any_agent  # type: ignore[no-redef]
     far = int((datetime.now(UTC) + timedelta(days=30)).timestamp())
     app.dependency_overrides[_auth_agent] = lambda: (server, {"exp": far})
+    app.dependency_overrides[_auth_any_agent] = lambda: (server, {"exp": far})
     try:
         return await client.post(f"/api/v1/{kind}/agents/{path}", json=body)
     finally:
         app.dependency_overrides.pop(_auth_agent, None)
+        app.dependency_overrides.pop(_auth_any_agent, None)
 
 
 def _bind_line(qname: str, port: int = 54321) -> str:
@@ -698,7 +700,8 @@ async def test_open_drop_event_follows_the_current_count_and_time_4720(
     row = await db_session.get(AuditForwardTarget, tid)
     assert row is not None
     row.log_stream_dropped_total = 480
-    row.log_stream_last_drop_at = datetime.now(UTC)
+    last_drop = datetime.now(UTC)
+    row.log_stream_last_drop_at = last_drop
     await db_session.commit()
     await alerts.evaluate_all(db_session)
 
@@ -711,6 +714,6 @@ async def test_open_drop_event_follows_the_current_count_and_time_4720(
     assert len(events) == 1 and events[0].resolved_at is None
     msg = events[0].message
     assert "480 dropped in total" in msg and "84 dropped" not in msg
-    assert f"{datetime.now(UTC):%Y-%m-%d %H:%M} UTC" in msg
+    assert f"{last_drop:%Y-%m-%d %H:%M} UTC" in msg
     assert "[now:" not in msg
     assert len(sent) == 1

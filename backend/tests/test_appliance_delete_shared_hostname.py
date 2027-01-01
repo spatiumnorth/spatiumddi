@@ -24,6 +24,7 @@ from app.models.appliance import (
 from app.models.auth import User
 from app.models.dhcp import DHCPServer
 from app.models.dns import DNSServer, DNSServerGroup
+from tests.test_appliance_delete_dependents import finish_removals
 
 PW = "test-pw-1810"
 
@@ -113,6 +114,7 @@ async def _delete_and_check(
         json={"password": PW},
     )
     assert r.status_code == 200, r.text
+    await finish_removals(db)
     db.expire_all()
     for m, i in keep_ids:
         assert (await db.execute(select(m).where(m.id == i))).scalar_one_or_none() is not None

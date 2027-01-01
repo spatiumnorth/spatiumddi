@@ -11,6 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.services.backup.targets.base import DESTINATIONS, list_destination_kinds
 from tests.test_backup_target_update_bounds import _enc, _headers, _target
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 
 def test_https_put_catalogue_lists_credential_unused_under_auth_none() -> None:
     kinds = {k["kind"]: k for k in list_destination_kinds()}

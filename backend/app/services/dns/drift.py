@@ -483,7 +483,7 @@ async def compute_zone_drift(
             )
         except Exception as exc:  # noqa: BLE001 — per-server, never fail the whole report
             entry.status = "error"
-            entry.error = str(exc)
+            entry.error = str(exc) or type(exc).__name__  # #7179
             logger.warning(
                 "dns.drift.pull_failed",
                 zone=zone.name,

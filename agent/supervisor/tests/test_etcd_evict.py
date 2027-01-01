@@ -247,3 +247,12 @@ def test_a_late_arrival_is_logged_once_and_only_for_a_watched_name(tmp_path: Pat
     late = [kw for e, kw in warnings if e == "supervisor.etcd_evict.late_member_removed"]
     assert len(late) == 1 and late[0]["node"] == M3
 
+
+
+def test_the_runners_own_record_lines_are_not_nodes() -> None:
+    """#6283: the runner keeps `gone <epoch> <hostname>` lines in the state for
+    its next run. They have no tab, so no name is read from them."""
+    rid, res = ee.parse_state(f"id abc\n{M3}\terror\tunreadable\ngone 1790000000 {M3}\n"
+                              f"gone 1790000000 {M4}\n")
+    assert rid == "abc"
+    assert res == {M3: ("error", "unreadable")}

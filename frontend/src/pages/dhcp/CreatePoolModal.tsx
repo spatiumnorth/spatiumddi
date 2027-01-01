@@ -55,6 +55,9 @@ function PoolModalForm({
   const [classRestriction, setClassRestriction] = useState(
     pool?.class_restriction ?? "",
   );
+  // #6740 — the server says which stored restriction names no class at all.
+  const classMissing =
+    !!pool?.class_missing && classRestriction === pool.class_restriction;
   // DHCPv6 prefix delegation (#368) — only offered on v6 scopes.
   const isV6 = scope.address_family === "ipv6";
   const isPd = poolType === "pd";
@@ -229,7 +232,18 @@ function PoolModalForm({
               </Field>
             </>
           )}
-          <Field label="Restrict to Client Class">
+          <Field
+            label="Restrict to Client Class"
+            hint={
+              classMissing && (
+                <span className="text-amber-700 dark:text-amber-400">
+                  This group has no class named {classRestriction}, so no client
+                  gets an address from this pool. Create the class, or pick
+                  another.
+                </span>
+              )
+            }
+          >
             <select
               className={inputCls}
               value={classRestriction}
@@ -258,7 +272,10 @@ function PoolModalForm({
                   (p) => p.class_name === classRestriction,
                 ) && (
                   <option value={classRestriction}>
-                    {classRestriction} (built-in or generated class)
+                    {classRestriction}{" "}
+                    {classMissing
+                      ? "(no such class in this group)"
+                      : "(built-in or generated class)"}
                   </option>
                 )}
             </select>

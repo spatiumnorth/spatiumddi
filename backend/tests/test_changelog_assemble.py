@@ -130,6 +130,50 @@ def test_a_missing_section_is_created_in_canonical_order() -> None:
     assert unrel.index("### Added") < unrel.index("### Changed") < unrel.index("### Fixed")
 
 
+def test_highlights_lead_the_release_also_above_hand_written_headings() -> None:
+    frag = (
+        "### Fixed\n\n- **Fast (#14).** Body.\n\n### Highlights\n\n- **Much faster (#14).** Why.\n"
+    )
+    text = CHANGELOG.replace("### Added", "### Upgrading\n\n- Read this.\n\n### Added", 1)
+    unrel = _unreleased(ca.assemble(text, [("14-fast.md", frag)]))
+    order = [line for line in unrel.splitlines() if line.startswith("### ")]
+    assert order == [
+        "### Highlights",
+        "### Upgrading",
+        "### Added",
+        "### Fixed",
+        "### Migrations",
+    ]
+    assert unrel.startswith("## Unreleased\n\n### Highlights\n\n- **Much faster (#14).** Why.\n\n")
+
+
+@pytest.mark.parametrize(
+    ("section", "want"),
+    [
+        ("Intro.\n\n### Highlights\n\n- **Fast.** Why.\n\n### Fixed\n\n- a\n", None),
+        ("Intro.\n\n### Fixed\n\n- a\n", "has no '### Highlights'"),
+        ("### Fixed\n\n- a\n\n### Highlights\n\n- b\n", "must be the first section"),
+        ("### Highlights\n\n### Fixed\n\n- a\n", "lists nothing"),
+    ],
+)
+def test_a_final_release_needs_highlights(
+    tmp_path: pathlib.Path, section: str, want: str | None
+) -> None:
+    """The next release down has the section, so a check that read past the end would pass."""
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(
+        f"# Changelog\n\n## 1.1.2 — 2027-01-01\n\n{section}\n"
+        "## 1.1.1 — 2026-12-30\n\n### Highlights\n\n- **Old.**\n",
+        encoding="utf-8",
+    )
+    problem = ca.highlights_problem("1.1.2", changelog.read_text(encoding="utf-8"))
+    assert problem is None if want is None else want in (problem or "")
+    rc = ca.main(["--changelog", str(changelog), "--require-highlights", "1.1.2"])
+    assert rc == (0 if want is None else 1)
+    # 1.1 is not 1.1.2, and a missing release is refused rather than passed.
+    assert "no '## 1.1' section" in ca.highlights_problem("1.1", changelog.read_text())
+
+
 def test_a_changelog_without_unreleased_is_refused() -> None:
     """After the rename, a fold would file the entries under that release."""
     text = CHANGELOG.replace(_unreleased(CHANGELOG), "")

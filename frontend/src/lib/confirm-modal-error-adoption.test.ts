@@ -51,6 +51,10 @@ const ALLOWED: Record<string, { count: number; why: string }> = {
     count: 1,
     why: "a bulk of per-image deletes, each outcome (refused, missing, failed) reported in the table's results",
   },
+  "pages/admin/DiagnosticsErrorsPage.tsx": {
+    count: 1,
+    why: "no mutation: Open GitHub only opens a new tab",
+  },
   "pages/network/DeviceFormModal.tsx": {
     count: 1,
     why: "Save and test closes at the press; a failure is the form's role=alert test-result banner",

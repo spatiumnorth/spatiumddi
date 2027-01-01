@@ -21,6 +21,11 @@ TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
 TTYVTDisallocate=yes
+# #6398 — the script execs a login shell (``shell``, or the wizard's own after
+# ``install``), so that shell is this unit's main process. An interactive bash
+# ignores SIGTERM: without SIGHUP a power-off or reboot typed there waits the
+# whole 90 s stop timeout.
+SendSIGHUP=yes
 # #6472 — ``shell`` execs a login shell, so leaving it ends the unit, with the
 # exit code of the last command typed. on-failure left tty1 black after a
 # clean exit (getty@tty1 is stopped above). Always: the screen comes back.

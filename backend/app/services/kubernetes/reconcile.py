@@ -56,12 +56,18 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.kubernetes import KubernetesCluster
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
-from app.services.dns.record_ops import retract_address_dns
+from app.services.dns.mirror_record_ops import (
+    MirrorRecordChanges,
+    queue_mirror_record_changes,
+)
+from app.services.dns.record_ops import record_op_payload, retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     move_stays_in_space,
     owned_addresses_in_space,
     owned_by_other_integration,
@@ -428,6 +434,17 @@ async def _apply_blocks_and_subnets(
     After subnets are in place, delete cluster-owned wrapper blocks
     that no longer have any cluster-owned subnets referencing them.
     """
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "kubernetes_cluster_id",
+        cluster.id,
+        cluster.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
     desired_subnets = await claim_mirror_subnets(  # #6273
         db, cluster.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
     )
@@ -488,7 +505,7 @@ async def _apply_blocks_and_subnets(
     # when operator / foreign / operator-edited addresses survive in it,
     # like the OPNsense reconciler does.
     for net_str, row in current_subnets.items():
-        if net_str not in desired_map:
+        if net_str not in desired_map and row.id not in plan.hold:
             if await retire_vanished_subnet(
                 db, row, "kubernetes_cluster_id", warnings=summary.warnings
             ):
@@ -621,12 +638,16 @@ async def _apply_addresses(
     # addresses. See the matching block in services/proxmox/reconcile.py
     # for the full rationale.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, cluster.ipam_space_id, desired_addrs)
         for row in existing:
             if row.kubernetes_cluster_id == cluster.id:
+                claimed_dirty |= await claim_address(
+                    db, row, "kubernetes_cluster_id", cluster.id, desired_map, summary.warnings
+                )
                 continue
             if row.kubernetes_cluster_id is not None:
                 summary.warnings.append(
@@ -638,9 +659,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.kubernetes_cluster_id = cluster.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "kubernetes_cluster_id", cluster.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -662,20 +683,14 @@ async def _apply_addresses(
     # still fix stale numbers left by pre-backfill data or out-of-
     # band edits. Non-k8s subnets (e.g. the node LAN) land here
     # only when something actually changed.
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.kubernetes_cluster_id == cluster.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.kubernetes_cluster_id == cluster.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Preserve operator-edited rows when the upstream
-                # disappears — release the FK rather than delete.
-                row.kubernetes_cluster_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "kubernetes_cluster_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:
@@ -781,8 +796,10 @@ async def _apply_records(
             continue
         desired_map[key] = d
 
+    changes = MirrorRecordChanges()
     for key, row in current.items():
         if key not in desired_map:
+            changes.delete(row)
             await db.delete(row)
             summary.records_deleted += 1
 
@@ -795,6 +812,7 @@ async def _apply_records(
         full_fqdn = d.fqdn.rstrip(".").lower() + "."
         if key in current:
             row = current[key]
+            old_zone_id, old = row.zone_id, record_op_payload(row)
             changed = False
             if row.zone_id != zone.id:
                 row.zone_id = zone.id
@@ -816,6 +834,17 @@ async def _apply_records(
                 changed = True
             if changed:
                 summary.records_updated += 1
+                new = record_op_payload(row)
+                if (old_zone_id, old["name"].lower(), old["type"]) != (
+                    zone.id,
+                    label.lower(),
+                    d.record_type,
+                ):
+                    # Another zone, name or type: the old one has to go.
+                    changes.deletes.append((old_zone_id, old))
+                    changes.creates.append(row)
+                elif new != old:
+                    changes.updates.append(row)
         else:
             # #1561: never insert beside a non-owned record at this
             # name (operator A, another cluster's record, a CNAME) —
@@ -835,19 +864,21 @@ async def _apply_records(
                     f"this cluster; skipping insert"
                 )
                 continue
-            db.add(
-                DNSRecord(
-                    zone_id=zone.id,
-                    name=label,
-                    fqdn=full_fqdn,
-                    record_type=d.record_type,
-                    value=d.value,
-                    ttl=d.ttl,
-                    auto_generated=True,
-                    kubernetes_cluster_id=cluster.id,
-                )
+            row = DNSRecord(
+                zone_id=zone.id,
+                name=label,
+                fqdn=full_fqdn,
+                record_type=d.record_type,
+                value=d.value,
+                ttl=d.ttl,
+                auto_generated=True,
+                kubernetes_cluster_id=cluster.id,
             )
+            db.add(row)
+            changes.creates.append(row)
             summary.records_created += 1
+
+    await queue_mirror_record_changes(db, changes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────

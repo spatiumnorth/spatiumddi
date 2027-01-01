@@ -401,7 +401,7 @@ async def test_a_reservation_restored_from_the_trash_reports_the_cname(
 
 
 @pytest.mark.asyncio
-async def test_removing_a_held_reservation_leaves_no_record(
+async def test_removing_a_held_reservation_gives_the_address_back(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     from app.models.dhcp import DHCPStaticAssignment
@@ -427,7 +427,9 @@ async def test_removing_a_held_reservation_leaves_no_record(
     r = await client.delete(f"/api/v1/dhcp/statics/{static.id}", headers=headers)
     assert r.status_code == 204, r.text
 
-    assert not {t for t, _ in await _served(db_session, ip_id)} & {"A", "PTR"}
+    # #6488: the reservation took over a hand allocation, which is given back
+    # with what it served, and nothing of the reservation's beside it.
+    assert await _served(db_session, ip_id) == before
 
 
 @pytest.mark.asyncio

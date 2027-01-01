@@ -14,7 +14,7 @@ from app.core.permissions import require_permission
 from app.core.responses import PdfResponse
 from app.models.audit import AuditLog
 from app.services.audit_chain import verify_chain
-from app.services.audit_redact import redact_audit_value
+from app.services.audit_redact import redact_audit_row_value, redact_audit_value
 from app.services.audit_report import generate_change_report_pdf
 
 router = APIRouter(dependencies=[Depends(require_permission("read", "audit_log"))])
@@ -145,8 +145,8 @@ def _to_response(row: AuditLog, *, details: bool) -> AuditLogResponse:
     # cannot break a list that never shows it.
     out = AuditLogResponse.model_validate({f: getattr(row, f) for f in _SUMMARY_FIELDS})
     if details:
-        out.old_value = redact_audit_value(_as_object(row.old_value))
-        out.new_value = redact_audit_value(_as_object(row.new_value))
+        out.old_value = redact_audit_row_value(row.resource_type, _as_object(row.old_value))
+        out.new_value = redact_audit_row_value(row.resource_type, _as_object(row.new_value))
         cf = row.changed_fields
         out.changed_fields = [str(f) for f in cf] if isinstance(cf, list) else None
         out.error_detail = redact_audit_value(row.error_detail)
