@@ -343,6 +343,18 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: python3 scripts/lint_migrations.py
 
+      # A database that a release brought up to date stands at that release's
+      # last migration, and Alembic takes everything before it here as done.
+      # So the migrations before it must be the ones the release had, or an
+      # upgrade from it skips some without a word (#7423). One ``*`` per
+      # refspec is all git takes; a pattern no tag matches is fine.
+      - name: Upgrades from a release run every migration
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --quiet --depth=1 --no-tags origin \
+            'refs/tags/1.*:refs/tags/1.*' 'refs/tags/2.*:refs/tags/2.*'
+          python3 scripts/release_schema_heads.py --order
+
       # #975 — every version pin Dependabot cannot see (Helm's five copies,
       # chart values.yaml, Dockerfile ARGs, the appliance bake arrays, CI
       # script defaults, action `with:` inputs) is declared in the root

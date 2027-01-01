@@ -19,6 +19,9 @@ the server as the operator meant them:
   records carry one ``key=value`` per string, so joining them changes
   the record), and ``\\DDD`` is ONE octet (RFC 1035 §5.1), not a code
   point. Only a string over the 255-octet limit is split further.
+  Codes such as ``\\303`` are over 255 as decimals, so a value that
+  holds one is in Route 53's octal spelling, which releases before
+  #7076 imported as it stood, and is read as octal throughout.
 
 All work is done in bytes. On output, printable ASCII is emitted as
 itself (``"`` and ``\\`` escaped), a valid printable UTF-8 character as
@@ -29,11 +32,22 @@ that single octet.
 
 from __future__ import annotations
 
+import re
+
 _MAX_STRING_OCTETS = 255
+_ESCAPE = re.compile(r"\\(?:([0-9]{3})|.)", re.DOTALL)
 
 
 def _strip_control(value: str) -> str:
     return "".join(ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+
+
+def _escape_base(s: str) -> int:
+    """8 when the ``\\nnn`` codes of ``s`` can only be octal, else 10."""
+    codes = [m.group(1) for m in _ESCAPE.finditer(s) if m.group(1)]
+    if any(int(c) > 255 for c in codes) and all(re.fullmatch("[0-3][0-7]{2}", c) for c in codes):
+        return 8
+    return 10
 
 
 def _parse_quoted_txt(s: str) -> list[bytes] | None:
@@ -41,6 +55,7 @@ def _parse_quoted_txt(s: str) -> list[bytes] | None:
     character-strings (as octets), or None if ``s`` is not exactly one
     or more quoted character-strings separated by whitespace."""
     parts: list[bytes] = []
+    base = _escape_base(s)
     i, n = 0, len(s)
     while i < n:
         if s[i].isspace():
@@ -58,7 +73,7 @@ def _parse_quoted_txt(s: str) -> list[bytes] | None:
                     return None
                 digits = s[i + 1 : i + 4]
                 if len(digits) == 3 and digits.isdigit() and digits.isascii():
-                    octet = int(digits)
+                    octet = int(digits, base)
                     if octet > 255:
                         return None
                     buf.append(octet)

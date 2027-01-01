@@ -17,7 +17,10 @@ supervisor is actually talking to, so they are captured first
 rewrap (:func:`adopt`):
 
 * the CA, when the archive's differs from the running one, so the
-  supervisors' certificates verify again;
+  supervisors' certificates verify again. Not on a rebuilt control plane
+  (#7261): there the archive's remote appliances trust the archive's CA and
+  nothing else, so that one is kept and this install's appliances are
+  re-signed with it (:func:`_archive_ca_can_be_kept`);
 * every live appliance row the archive does not carry by id, with its
   certificate, roles, state and kubeconfig as they were. A restored row for
   the same host (same hostname, another identity: the appliance was
@@ -42,14 +45,25 @@ archive does not have leaves the assignment empty.
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_private_key,
+)
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.core.crypto import decrypt_str
+from app.models.appliance import ApplianceCA
+from app.services.appliance.ca import sign_supervisor_cert
+from app.services.appliance.ca_regenerate import is_control_plane_node
 from app.services.backup.host_intents import CARRIED_MEMBERSHIP_COLUMNS
 
 logger = structlog.get_logger(__name__)
@@ -88,6 +102,95 @@ def _warning(hosts: list[str], out: AdoptionOutcome) -> str:
         "different appliance registry or certificate authority, and replacing it would have "
         "revoked the appliance running this control plane."
     )
+
+
+def _ca_key_usable(cert_pem: str, key_encrypted: bytes) -> bool:
+    """Whether this install can sign with that CA: the key decrypts and belongs
+    to the certificate."""
+    try:
+        key = load_pem_private_key(decrypt_str(key_encrypted).encode("ascii"), password=None)
+        cert = x509.load_pem_x509_certificate(cert_pem.encode("ascii"))
+        spki = (Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        return key.public_key().public_bytes(*spki) == cert.public_key().public_bytes(*spki)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+async def _archive_ca_can_be_kept(
+    conn: Any, snap: IdentitySnapshot, archive_remote: list[str], present: int
+) -> str | None:
+    """None when the restore should keep the ARCHIVE's CA (#7261), else why not.
+
+    A remote appliance accepts a new control-plane certificate only from the
+    CA it already holds; the ones in the archive hold the archive's, and
+    nothing else can bring them back. This install's own nodes can follow
+    either way, through their cluster (#7255) and the session token. So it is
+    kept when this is a rebuild (the archive knows none of the running
+    appliances), no running REMOTE appliance holds this install's CA, and the
+    archive's key can still sign.
+    """
+    if present:
+        return "the backup was taken from this fleet"
+    live_remote = sorted(
+        str(a["hostname"])
+        for a in snap.appliances
+        if a.get("state") == "approved"
+        and not is_control_plane_node(a.get("cluster_role"), a.get("appliance_variant"))
+    )
+    if live_remote:
+        return (
+            "appliance(s) already paired with this install would be cut off instead: "
+            + ", ".join(live_remote)
+        )
+    # Their certificates will not chain to the backup's CA until the re-signed
+    # ones arrive, so the heartbeat that carries them rests on the token.
+    if any(
+        a.get("state") == "approved" and not a.get("session_token_hash") for a in snap.appliances
+    ):
+        return "an appliance of this install has no session token to fall back on"
+    row = (
+        await conn.execute(text("SELECT cert_pem, key_encrypted FROM appliance_ca WHERE id = 1"))
+    ).first()
+    if row is None:
+        return "the backup does not carry the certificate authority (Exclude secrets)"
+    if not _ca_key_usable(row[0], bytes(row[1])):
+        return "the certificate authority key in the backup cannot be decrypted here"
+    return None
+
+
+async def _resign_with_restored_ca(conn: Any, snap: IdentitySnapshot) -> None:
+    """Re-sign this install's approved appliances with the CA now in place."""
+    cert_pem, key_encrypted = (
+        await conn.execute(text("SELECT cert_pem, key_encrypted FROM appliance_ca WHERE id = 1"))
+    ).one()
+    ca = ApplianceCA(cert_pem=cert_pem, key_encrypted=bytes(key_encrypted))
+    for a in snap.appliances:
+        found = (
+            await conn.execute(
+                text(
+                    "SELECT public_key_der, public_key_fingerprint, hostname FROM appliance "
+                    "WHERE id = CAST(:i AS uuid) AND state = 'approved' "
+                    "AND public_key_der IS NOT NULL"
+                ),
+                {"i": str(a["id"])},
+            )
+        ).first()
+        if found is None:
+            continue
+        cert, serial, issued, expires = sign_supervisor_cert(
+            ca=ca,
+            appliance_id=uuid.UUID(str(a["id"])),
+            public_key_der=bytes(found[0]),
+            public_key_fingerprint=found[1],
+            hostname=found[2],
+        )
+        await conn.execute(
+            text(
+                "UPDATE appliance SET cert_pem = :c, cert_serial = :s, cert_issued_at = :i, "
+                "cert_expires_at = :e WHERE id = CAST(:id AS uuid)"
+            ),
+            {"c": cert, "s": serial, "i": issued, "e": expires, "id": str(a["id"])},
+        )
 
 
 def _engine(db_url: str):
@@ -299,12 +402,25 @@ async def adopt(db_url: str, snap: IdentitySnapshot) -> AdoptionOutcome:
     engine = _engine(db_url)
     try:
         async with engine.begin() as conn:
-            existing = {
-                r[0]: (r[1], r[2])
-                for r in await conn.execute(
-                    text("SELECT id::text, public_key_fingerprint, lower(hostname) FROM appliance")
+            existing: dict[str, tuple[str, str]] = {}
+            # archive rows that are approved remote appliances: id -> hostname
+            remote_rows: dict[str, str] = {}
+            for r in await conn.execute(
+                text(
+                    "SELECT id::text, public_key_fingerprint, lower(hostname), hostname, "
+                    "to_jsonb(a) FROM appliance a"
                 )
-            }
+            ):
+                existing[r[0]] = (r[1], r[2])
+                doc = r[4]
+                if (
+                    doc.get("state") == "approved"
+                    and doc.get("revoked_at") is None
+                    and not is_control_plane_node(
+                        doc.get("cluster_role"), doc.get("appliance_variant")
+                    )
+                ):
+                    remote_rows[r[0]] = str(r[3])
             dns_ids = {
                 r[0]: r[1]
                 for r in await conn.execute(text("SELECT name, id::text FROM dns_server_group"))
@@ -320,16 +436,55 @@ async def adopt(db_url: str, snap: IdentitySnapshot) -> AdoptionOutcome:
             restored_ca = (
                 await conn.execute(text("SELECT cert_pem FROM appliance_ca WHERE id = 1"))
             ).scalar_one_or_none()
+            # Archive appliances this install is not running. A row for the
+            # same host or key is this install's own, reinstalled.
+            live_hosts = {str(a["hostname"]).lower() for a in snap.appliances}
+            live_keys = {a["public_key_fingerprint"] for a in snap.appliances}
+            live_ids = {str(a["id"]) for a in snap.appliances}
+            archive_remote = sorted(
+                name
+                for rid, name in remote_rows.items()
+                if rid not in live_ids
+                and existing[rid][0] not in live_keys
+                and existing[rid][1] not in live_hosts
+            )
+            resign = False
             if snap_ca and restored_ca != snap_ca[0]["cert_pem"]:
-                await conn.execute(text("DELETE FROM appliance_ca"))
-                await conn.execute(
-                    text(
-                        "INSERT INTO appliance_ca SELECT * FROM "
-                        "json_populate_recordset(null::appliance_ca, CAST(:j AS json))"
-                    ),
-                    {"j": snap.ca_json},
+                why_not = (
+                    await _archive_ca_can_be_kept(
+                        conn, snap, archive_remote, len(snap.appliances) - len(todo)
+                    )
+                    if archive_remote
+                    else "no remote appliance needs it"
                 )
-                out.ca_replaced = True
+                if why_not is None:
+                    resign = True
+                    out.warnings.append(
+                        "Kept the appliance certificate authority of the restored backup, so "
+                        f"that {', '.join(archive_remote)} can verify this control plane. Each "
+                        "reconnects by itself once it reaches this control plane at the address "
+                        "it was paired with. One that does not show a new heartbeat on the Fleet "
+                        "page (its address for the control plane changed, for instance) needs "
+                        "`sudo spatium-pair` on its own console."
+                    )
+                else:
+                    await conn.execute(text("DELETE FROM appliance_ca"))
+                    await conn.execute(
+                        text(
+                            "INSERT INTO appliance_ca SELECT * FROM "
+                            "json_populate_recordset(null::appliance_ca, CAST(:j AS json))"
+                        ),
+                        {"j": snap.ca_json},
+                    )
+                    out.ca_replaced = True
+                    if archive_remote:
+                        out.warnings.append(
+                            f"{', '.join(archive_remote)}: paired with the control plane this "
+                            "backup is from, and may not be able to verify this one, because "
+                            f"{why_not}. Re-key from the Fleet page cannot reach them. One that "
+                            "does not show a new heartbeat on the Fleet page needs "
+                            "`sudo spatium-pair` on its own console, with a new pairing code."
+                        )
 
             # Rows the archive carries by id keep the archive's state, but the
             # live row is what the supervisor authenticates against (state,
@@ -369,6 +524,7 @@ async def adopt(db_url: str, snap: IdentitySnapshot) -> AdoptionOutcome:
                 await _carry_membership(conn, present)
             if not todo:
                 # The same install: the archive carries the running rows.
+                # (``resign`` needs a rebuild, so it is False here.)
                 failed = await _carry_agent_identity(conn, snap, kept_ids_now)
                 if failed:
                     out.warnings.append(_carry_warning(failed))
@@ -465,14 +621,9 @@ async def adopt(db_url: str, snap: IdentitySnapshot) -> AdoptionOutcome:
             failed = await _carry_agent_identity(conn, snap, adopted_ids | kept_ids)
             if failed:
                 out.warnings.append(_carry_warning(failed))
+            if resign:
+                await _resign_with_restored_ca(conn, snap)
         out.warnings.append(_warning([str(a["hostname"]) for a in out.adopted], out))
-        if out.ca_replaced and out.archive_only:
-            out.warnings.append(
-                f"{len(out.archive_only)} appliance row(s) from the archive were kept but their "
-                "certificates were signed by the archive's CA, which this install no longer "
-                "uses. Any of them that still exist must be re-keyed or paired again from "
-                "the Fleet page."
-            )
         return out
     finally:
         await engine.dispose()

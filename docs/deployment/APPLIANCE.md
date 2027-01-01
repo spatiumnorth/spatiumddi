@@ -1275,6 +1275,34 @@ passes it in `X-Forwarded-For`, which the api believes from a loopback peer
 only). The http port 8000 stays for the frontend, the worker, the role agents
 and older supervisors.
 
+**When the appliance CA cannot vouch (#7255).** A supervisor adopts a new
+certificate only when the CA it already holds signed for it, and the new CA
+reaches it in a heartbeat, over that same connection. The CA cannot vouch
+while its key is unreadable
+([TROUBLESHOOTING](../TROUBLESHOOTING.md#appliance-ca-key-unreadable)), or for
+a supervisor that still holds the previous CA after it was regenerated or
+replaced by a restore. What happens then depends on the node:
+
+| Node | Source it trusts |
+|---|---|
+| Control-plane node (the seed or a member) | Its own cluster. The api publishes the certificates it serves (public parts only) in the ConfigMap `spatium-appliance-served-certs` in namespace `spatium`, within a minute of a change. The supervisor reads it through its own Kubernetes API and pins the presented certificate only if it is listed there and the copy is less than a day old (`supervisor.tls.repinned_from_cluster`). |
+| Remote appliance | Nothing but the appliance CA and its pin. It keeps the pinned certificate, or refuses. With a matching pin its heartbeats go on and bring the new CA; otherwise run `sudo spatium-pair` on its console. |
+
+Of SpatiumDDI's own service accounts only the api's may write that ConfigMap
+(cluster administrators, and operators with cluster-wide ConfigMap rights such
+as CloudNativePG's, can too, as they can already replace what is served). For the sake of remote appliances, a **self-signed**
+certificate is not re-minted (for a new node IP, VIP or member) while a remote
+appliance could not verify the new one: while the CA key is unreadable, and for
+up to 7 days after a regenerate while a remote appliance has not heartbeated
+since (log `appliance_cert_regeneration_deferred`, which names them). Uploaded
+and ACME certificates are yours and are applied as before; with an unreadable
+CA key they lock remote appliances out, so regenerate the CA first.
+
+A supervisor whose clock is wrong refuses a good certificate too. Its log now
+says so (`supervisor.tls.pinned_certificate_rejected` and
+`supervisor.tls.repin_refused` name the appliance's own time): fix NTP before
+replacing anything.
+
 **Upgrade window.** There is no flag day. An old supervisor keeps using http
 8000, which the new api still serves. A new supervisor whose node-local api
 pod has no TLS listener yet (a pod from before this change, mid rolling
@@ -4612,16 +4640,40 @@ release and restore the pre-upgrade backup. The steps:
 
 A restore replaces the appliance registry and the internal CA with the
 archive's. Since #4677 the restore keeps the rows of the appliances that
-are alive in this install before the replay (certificate, roles, state),
-puts the install's CA back when the archive's differs, and drops an
-archive row for the same hostname, so the supervisor on this node keeps
-heartbeating and its DNS and DHCP roles keep serving. The restore result
+are alive in this install before the replay (certificate, roles, state)
+and drops an archive row for the same hostname, so the supervisor on this
+node keeps heartbeating and its DNS and DHCP roles keep serving.
+
+**Which CA the install ends up with (#7261).** Remote appliances of the
+restored fleet trust the backup's CA only, so the restore **keeps the
+backup's CA** and re-signs this install's own appliances with it, when all of
+these hold: the backup knows none of this install's appliances (a rebuild),
+it lists approved remote appliances, no remote appliance is already paired
+with this install, and the backup's CA key can be decrypted here (not an
+"Exclude secrets" archive). Otherwise it puts this install's CA back, as
+before, and the restore warnings name the appliances that may not be able to
+verify it.
+
+With the backup's CA kept, a remote appliance reconnects by itself, whatever
+its release, **if it can reach the new control plane at the address
+it was paired with** (the same IP, the same VIP, or a DNS name you move).
+If that address changed, nothing can tell it: run `sudo spatium-pair` on its
+console with the new URL and a new pairing code. The same command is the way
+out for an appliance the warnings name. **Re-key** on the Fleet page does not
+help, because the new certificate travels in a heartbeat answer the appliance
+cannot receive.
+
+Keeping the backup's CA also means this install trusts whoever holds that CA's
+key, as the remote appliances still do. If you rebuilt because the old control
+plane was stolen or broken into, pair every appliance again with
+`spatium-pair` and regenerate the CA
+(`POST /api/v1/appliance/ca/regenerate` with `"force": true`) rather than let
+them follow. The restore result
 names what was kept, and the audit entry `backup_restored` carries
 `adopted_appliances`. Group assignments are matched by group name; a node
 whose group the archive lacks has no group until you assign one. Archive
 appliances that exist no more stay in the Fleet list with no heartbeat:
-delete them there. One that does still exist, on another node, has a
-certificate from the archive's CA, so re-key it or pair it again.
+delete them there.
 Releases before this fix revoke the appliance about 30 seconds after the
 restore, and nothing in the console brings it back.
 

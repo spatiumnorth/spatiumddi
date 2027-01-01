@@ -67,6 +67,8 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_appliance_current_slot_mirror_3172.py": (
         "agent/supervisor/spatium_supervisor/appliance_state.py"
     ),
+    # #7255 — runs the supervisor's verifier against what the backend produces.
+    "test_ca_vouch_lockout_7255.py": "agent/supervisor/spatium_supervisor/cp_tls.py",
     "test_ci_backend_relevant.py": ".github/scripts/ci-backend-relevant.sh",
     "test_openapi_export.py": "scripts/export_openapi.py",
     # #1465: runs the demo seeder's own template payloads through the API model.
@@ -109,6 +111,7 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_check_blocklist_catalog.py": "scripts/check_blocklist_catalog.py",
     "test_lint_workflow_shell.py": "scripts/lint_workflow_shell.py",
     "test_lint_image_upgrades.py": "scripts/lint_image_upgrades.py",
+    "test_release_migration_order_7423.py": "scripts/release_schema_heads.py",
     "test_release_version_script.py": "scripts/release_version.py",
     "test_changelog_assemble.py": "scripts/changelog_assemble.py",
     "test_format_release_notes.py": "scripts/format_release_notes.py",

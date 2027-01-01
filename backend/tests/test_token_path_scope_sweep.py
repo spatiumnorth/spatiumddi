@@ -1260,7 +1260,9 @@ _CONTAINER_BODY_FIELDS = {
 }
 
 #: Calls that hold a token to the zones named in a body.
-_ZONE_CHECKS = ("_enforce_zone_token_scope(",)
+#: ``_bulk_edit_refusal`` is the per-row gate of the bulk address edit and its
+#: preview; it calls ``token_scope_allows`` and ``_enforce_zone_token_scope``.
+_ZONE_CHECKS = ("_enforce_zone_token_scope(", "_bulk_edit_refusal(")
 #: Calls that hold a token to the subnet, block or space named in a body.
 _CONTAINER_CHECKS = (
     "_enforce_subnet_token_binding(",
@@ -1271,6 +1273,7 @@ _CONTAINER_CHECKS = (
     "_token_subnet_scope_uuids(",
     "token_scope_allows(",
     "_enforce_zone_token_scope(",
+    "_bulk_edit_refusal(",
 )
 
 #: Routes whose body carries such an id and that need no handler check, with
