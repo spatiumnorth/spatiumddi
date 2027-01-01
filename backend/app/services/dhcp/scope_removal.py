@@ -8,7 +8,8 @@ as served while the server had none of them. So: first every scope is read and a
 delete that can be seen not to go is refused with nothing changed; then they are
 removed; and when one is refused after all, the request's transaction is rolled
 back and what was removed is written again, in sessions of their own. A scope
-that cannot be put back is stored switched off and named in the refusal.
+that cannot be put back is named in the refusal, and stored switched off only
+when no member of its group is left that serves it.
 """
 
 from __future__ import annotations
@@ -23,10 +24,11 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import dhcp_group_channel, publish_wake
-from app.drivers.dhcp import get_driver, is_cloud
+from app.drivers.dhcp import get_driver, is_agentless, is_cloud
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPServer, DHCPStaticAssignment
@@ -42,6 +44,8 @@ logger = structlog.get_logger(__name__)
 _ANSWER_SECONDS = 50
 #: ... and gets at least this long, however long the removal itself took.
 _PUT_BACK_MIN_SECONDS = 15
+#: One read of a server, to say who still serves a scope.
+_LOOK_SECONDS = 5
 
 
 @dataclass
@@ -166,41 +170,46 @@ async def _put_back(
     db: AsyncSession, tried: Sequence[_Scope], actor: dict[str, Any], deadline: float
 ) -> str:
     back: list[str] = []
-    gone: list[str] = []
+    left_out: list[str] = []
     for was in tried:
         if not was.held:
             continue
-        left = deadline - time.monotonic()
+        names: list[str] = []
+        errors: list[str] = []
         try:
+            left = deadline - time.monotonic()
             if left <= 0:
                 raise RuntimeError("there was no time left to put it back")
             async with AsyncSession(db.bind, expire_on_commit=False) as own:
                 async with asyncio.timeout(left):
-                    names = await _put_back_one(own, was)
-                    await own.commit()
-            if names:
-                back.append(f"{was.cidr} on {', '.join(names)}")
+                    await _put_back_one(own, was, names, errors)
         except Exception as exc:  # noqa: BLE001 — reported, the others still go
-            logger.error("dhcp_scope_put_back_failed", scope=str(was.id), error=_said(exc))
-            gone.append(f"{was.cidr} ({_said(exc).rstrip('.')})")
-            await _store_off(db, was, actor, _said(exc))
+            errors.append(_said(exc))
+        if names:
+            back.append(f"{was.cidr} on {', '.join(names)}")
+        if errors:
+            reason = "; ".join(e.rstrip(".") for e in errors)
+            logger.error("dhcp_scope_put_back_failed", scope=str(was.id), error=reason)
+            said = await _settle(db, was, actor, reason)
+            if said:
+                left_out.append(said)
     parts = []
     if back:
         parts.append(f"What had been removed was put back: {'; '.join(back)}.")
-    if gone:
-        parts.append(
-            f"NOT put back, and gone from the server or only partly there: {'; '.join(gone)}. "
-            "These scopes are stored switched off. Once the server can take them, switch each "
-            "on in Edit Scope, which sends it again."
-        )
+    if left_out:
+        parts.append(f"NOT all put back. {' '.join(left_out)}")
     return " ".join(parts) or "Nothing was removed from any server."
 
 
-async def _put_back_one(db: AsyncSession, was: _Scope) -> list[str]:
-    """Write the scope again where it was held and is not now; the server names."""
+async def _put_back_one(db: AsyncSession, was: _Scope, names: list[str], errors: list[str]) -> None:
+    """Write the scope again where it was held and is not now.
+
+    Every member is tried on its own: ``names`` collects those written,
+    ``errors`` what the others said.
+    """
     scope = await db.get(DHCPScope, was.id)
     if scope is None:
-        return []
+        return
     servers = {s.id: s for s in await direct_servers(db, was.group_id)}
     missing: list[tuple[DHCPServer, _Held]] = []
     there: list[DHCPServer] = []
@@ -208,19 +217,45 @@ async def _put_back_one(db: AsyncSession, was: _Scope) -> list[str]:
         server = servers.get(held.server_id)
         if server is None:
             continue
-        present, _active = await _state(server, was.cidr)
+        try:
+            present, _active = await _state(server, was.cidr)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{server.name}: {_said(exc)}")
+            continue
         if present:
             there.append(server)
         else:
             missing.append((server, held))
-    if not missing:
-        return []
-    scope_id = str(ipaddress.ip_network(was.cidr, strict=False).network_address)
-    windows = [(s, h) for s, h in missing if not is_cloud(s.driver)]
     for server, held in missing:
-        if is_cloud(server.driver):
+        if not is_cloud(server.driver):
+            continue
+        try:
             await push_cloud_scope_upsert(db, scope, active=held.active, only={server.id})
-    if windows and was.relationship:
+            # At once: the device's new id must survive whatever comes next.
+            await db.commit()
+            names.append(server.name)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{server.name}: {_said(exc)}")
+    windows = [(s, h) for s, h in missing if not is_cloud(s.driver)]
+    if not windows:
+        return
+    try:
+        await _put_back_windows(db, scope, was, windows, there)
+        await db.commit()
+        names.extend(s.name for s, _ in windows)
+    except Exception as exc:  # noqa: BLE001
+        errors.append(_said(exc))
+
+
+async def _put_back_windows(
+    db: AsyncSession,
+    scope: DHCPScope,
+    was: _Scope,
+    windows: Sequence[tuple[DHCPServer, _Held]],
+    there: Sequence[DHCPServer],
+) -> None:
+    scope_id = str(ipaddress.ip_network(was.cidr, strict=False).network_address)
+    if was.relationship:
         # Windows copies a scope to the partner itself.
         holder = next((s for s in there if not is_cloud(s.driver)), None)
         if holder is None:
@@ -233,25 +268,70 @@ async def _put_back_one(db: AsyncSession, was: _Scope) -> list[str]:
             await get_driver(holder.driver).add_failover_scopes(  # type: ignore[attr-defined]
                 holder, name=was.relationship, scope_ids=[scope_id]
             )
-    elif windows:
-        await wt.push_scope_upsert(
-            db, scope, rewrite=wt.ScopeRewrite(restore_to=frozenset(s.id for s, _ in windows))
-        )
-        for server, held in windows:
-            if held.active != scope.is_active:
-                await get_driver(server.driver).set_scope_state(  # type: ignore[attr-defined]
-                    server, scope_id, active=held.active
-                )
-    return [s.name for s, _ in missing]
+        return
+    await wt.push_scope_upsert(
+        db, scope, rewrite=wt.ScopeRewrite(restore_to=frozenset(s.id for s, _ in windows))
+    )
+    for server, held in windows:
+        if held.active != scope.is_active:
+            await get_driver(server.driver).set_scope_state(  # type: ignore[attr-defined]
+                server, scope_id, active=held.active
+            )
 
 
-async def _store_off(db: AsyncSession, was: _Scope, actor: dict[str, Any], reason: str) -> None:
-    """SpatiumDDI must not list as served what a server no longer has."""
+async def _peek(server: DHCPServer, cidr: str) -> tuple[bool, bool] | None:
+    """:func:`_state`, or ``None`` when the server cannot be read."""
+    try:
+        async with asyncio.timeout(_LOOK_SECONDS):
+            return await _state(server, cidr)
+    except Exception:  # noqa: BLE001 — unknown, and said so
+        return None
+
+
+async def _settle(
+    db: AsyncSession,
+    was: _Scope,
+    actor: dict[str, Any],
+    reason: str,
+    *,
+    reservations: bool = False,
+) -> str:
+    """A scope some member lacks (or lacks ``reservations`` of): switch it off
+    only when no member is left that serves it, write the audit row and return
+    the sentence for the refusal.
+
+    An agent-based member serves the scope while it is active here. A member
+    without an agent that cannot be read may still serve it.
+    """
     async with AsyncSession(db.bind, expire_on_commit=False) as own:
         scope = await own.get(DHCPScope, was.id)
-        if scope is None or not scope.is_active:
-            return
-        scope.is_active = False
+        if scope is None:
+            return ""
+        members = list(
+            await own.scalars(
+                select(DHCPServer)
+                .where(DHCPServer.server_group_id == was.group_id)
+                .order_by(DHCPServer.name)
+            )
+        )
+        direct = [s for s in members if s.driver == "windows_dhcp" or is_cloud(s.driver)]
+        states = await asyncio.gather(*(_peek(s, was.cidr) for s in direct))
+        serving = [s.name for s in members if scope.is_active and not is_agentless(s.driver)]
+        serving += [s.name for s, st in zip(direct, states, strict=True) if st and st[1]]
+        unknown = [s.name for s, st in zip(direct, states, strict=True) if st is None]
+        if reservations:
+            lacking = [s for s in direct if is_cloud(s.driver)]
+        else:
+            held = {h.server_id for h in was.held}
+            lacking = [
+                s
+                for s, st in zip(direct, states, strict=True)
+                if s.id in held and (st is None or not st[0])
+            ]
+        names = ", ".join(s.name for s in lacking) or "no server"
+        switch_off = scope.is_active and not serving and not unknown
+        if switch_off:
+            scope.is_active = False
         own.add(
             AuditLog(
                 **actor,
@@ -261,13 +341,46 @@ async def _store_off(db: AsyncSession, was: _Scope, actor: dict[str, Any], reaso
                 resource_display=was.cidr,
                 result="error",
                 new_value={
-                    "is_active": False,
                     "reason": f"removed by a refused delete and not put back: {reason}",
+                    "missing_reservations_on" if reservations else "missing_on": [
+                        s.name for s in lacking
+                    ],
+                    "served_by": serving,
+                    "not_read": unknown,
+                    **({"is_active": False} if switch_off else {}),
                 },
             )
         )
         await own.commit()
-    await publish_wake(dhcp_group_channel(was.group_id))
+    if switch_off:
+        await publish_wake(dhcp_group_channel(was.group_id))
+
+    what = f"may lack reservations on {names}" if reservations else f"is missing on {names}"
+    said = f"{was.cidr} {what} ({reason})"
+    if switch_off:
+        said += "; no server is left that serves it, so it is stored switched off."
+    elif not scope.is_active:
+        said += "; it is switched off here."
+    else:
+        if serving:
+            said += f"; {', '.join(serving)} still serves it"
+        if unknown:
+            said += f"; {', '.join(unknown)} could not be read and may still serve it"
+        said += "; it is left switched on."
+    windows = sum(s.driver == "windows_dhcp" for s in direct)
+    if windows > 1 and any(s.driver == "windows_dhcp" for s in lacking):
+        # A save writes only the members that already hold the scope (#1110).
+        return (
+            f"{said} Edit Scope does not send it to one of several Windows servers: add it to "
+            "a failover relationship in the group's Windows failover panel, or create it on "
+            "that server in Windows."
+        )
+    if scope.is_active:
+        return (
+            f"{said} Once the server can take it, change something in Edit Scope (a word in "
+            "the description) and save, which sends it again."
+        )
+    return f"{said} Once the server can take it, switch it on in Edit Scope, which sends it again."
 
 
 async def delete_statics_or_put_back(
@@ -322,29 +435,10 @@ async def _resend(
                     await push_cloud_scope_upsert(own, scope)
                     await own.commit()
         except Exception as exc:  # noqa: BLE001 — reported, the others still go
-            logger.error("dhcp_reservations_put_back_failed", scope=str(scope_id), error=_said(exc))
-            failed.append(f"{cidr} ({_said(exc).rstrip('.')})")
-            # Still served: only its reservations are behind. Gone: store it off.
-            if await _reads_off(db, group_id, cidr):
-                await _store_off(db, _Scope(scope_id, group_id, cidr, []), actor, _said(exc))
+            reason = _said(exc).rstrip(".")
+            logger.error("dhcp_reservations_put_back_failed", scope=str(scope_id), error=reason)
+            was = _Scope(scope_id, group_id, cidr, [])
+            failed.append(await _settle(db, was, actor, reason, reservations=True))
     if failed:
-        return (
-            f"The reservations could NOT be sent again to {'; '.join(failed)}: the FortiGate "
-            "may lack some that SpatiumDDI still lists. Once it can take them, save the scope "
-            "(Edit Scope) to send them."
-        )
+        return f"The reservations could NOT all be sent again. {' '.join(failed)}"
     return "The reservations were sent again; the FortiGate holds them as listed here."
-
-
-async def _reads_off(db: AsyncSession, group_id: uuid.UUID, cidr: str) -> bool:
-    async with AsyncSession(db.bind) as own:
-        servers = [s for s in await direct_servers(own, group_id) if is_cloud(s.driver)]
-        for server in servers:
-            try:
-                async with asyncio.timeout(5):
-                    present, _active = await _state(server, cidr)
-            except Exception:  # noqa: BLE001 — unknown is not gone
-                continue
-            if not present:
-                return True
-    return False

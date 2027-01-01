@@ -964,10 +964,17 @@ relationship it cannot take the scope out of, a server that does not answer).
 When a removal is refused later, what this Delete had already removed is written
 again from SpatiumDDI's rows, to the servers that held it, switched on or off as
 it was there. A scope that cannot be written again, or for which there is no
-time left (about 50 s after the start, and at least 15 s), is **stored switched
-off** and named in the answer: switch it on in Edit Scope once the server can
-take it. A write that timed out may still arrive on the server. A Delete of
-several addresses refused by a FortiGate sends the reservations again.
+time left (about 50 s after the start, and at least 15 s), is named in the
+answer, with the server that lacks it and an audit row. It is **stored switched
+off** only when no member of the group is left that serves it; while a Kea
+member, another Windows server or a FortiGate still does, or a member without an
+agent cannot be read, it stays on. A save in Edit Scope with a change (a word in
+the description is enough) sends it again with its reservations and exclusions,
+except to one of several Windows servers of a group: add it there to a failover
+relationship in the group's Windows failover panel, or create it in Windows. A
+write that timed out may still arrive on the server. A Delete of several
+addresses refused by a FortiGate sends the reservations again, and follows the
+same rule when that fails.
 
 **Restore pushes the inverse** — `push_scope_restore` re-creates the scope, its
 exclusions, and its reservations on every Windows member. It is

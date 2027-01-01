@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_dict
+from app.models.audit import AuditLog
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp.server_write import write_scope
@@ -284,10 +285,81 @@ async def test_a_scope_that_cannot_be_put_back_is_stored_switched_off(
 
     assert res.status_code == 502, res.text
     assert "10.20.0.0/24" in res.json()["detail"]
-    assert "switched off" in res.json()["detail"]
+    assert "stored switched off" in res.json()["detail"]
     assert "10.20.0.0" not in w.on_windows()
     assert (await w.enabled())[0] is False
     assert await w.live() == 2
+
+
+async def _audit_of(w: World, scope: int) -> dict[str, Any]:
+    row = await w.db.scalar(
+        select(AuditLog.new_value).where(
+            AuditLog.resource_id == str(w.scopes[scope]), AuditLog.result == "error"
+        )
+    )
+    await w.db.rollback()
+    assert row is not None
+    return row
+
+
+async def test_a_scope_kea_still_serves_is_left_on_and_a_save_sends_it_again(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = await _world(client, db_session, monkeypatch, [["kea", "windows_dhcp"]])
+    res = await client.post(
+        f"/api/v1/dhcp/scopes/{w.scopes[0]}/statics",
+        headers=w.headers,
+        json={"ip_address": "10.20.0.10", "mac_address": "02:00:00:00:75:00"},
+    )
+    assert res.status_code == 201, res.text
+    before = copy.deepcopy(w.windows.scopes("dc1")["10.20.0.0"])
+    w.windows.fail_scope.add(("dc1", "remove_scope", "10.20.1.0"))
+    w.windows.fail_scope.add(("dc1", "apply_scope", "10.20.0.0"))
+
+    res = await w.delete(_path(w, "block"))
+
+    assert res.status_code == 502, res.text
+    detail = res.json()["detail"]
+    assert "is missing on dc1" in detail and "kea0 still serves it" in detail, detail
+    assert "10.20.0.0" not in w.on_windows()
+    assert (await w.enabled())[0] is True
+    row = await _audit_of(w, 0)
+    assert (row["missing_on"], row["served_by"]) == (["dc1"], ["kea0"])
+
+    # What the answer says to do.
+    w.windows.fail_scope.clear()
+    res = await client.put(
+        f"/api/v1/dhcp/scopes/{w.scopes[0]}", headers=w.headers, json={"description": "again"}
+    )
+    assert res.status_code == 200, res.text
+    after = w.windows.scopes("dc1")["10.20.0.0"]
+    assert after["reservations"] == before["reservations"] != {}
+    assert after["exclusions"] == before["exclusions"]
+    assert after["active"] is True
+
+
+@pytest.mark.parametrize("stuck", ["windows", "fortigate"])
+async def test_one_of_two_members_cannot_be_put_back(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, stuck: str
+) -> None:
+    w = await _world(client, db_session, monkeypatch, [["fortigate", "windows_dhcp"]])
+    w.windows.fail_scope.add(("dc1", "remove_scope", "10.20.1.0"))
+    if stuck == "windows":
+        w.windows.fail_scope.add(("dc1", "apply_scope", "10.20.0.0"))
+    else:
+        w.forti.fail_on.add(("post", "port2"))
+
+    res = await w.delete(_path(w, "block"))
+
+    assert res.status_code == 502, res.text
+    # The other member got it back, and serves it: the scope stays on.
+    assert ("10.20.0.0" in w.on_windows()) is (stuck == "fortigate")
+    assert ("port2" in w.on_forti()) is (stuck == "windows")
+    assert (await w.enabled())[0] is True
+    lacking, other = ("dc1", "fw1") if stuck == "windows" else ("fw1", "dc1")
+    assert f"is missing on {lacking}" in res.json()["detail"], res.text
+    assert f"{other} still serves it" in res.json()["detail"], res.text
+    assert (await _audit_of(w, 0))["missing_on"] == [lacking]
 
 
 @pytest.mark.parametrize("fail", [("put", "port3"), ("put", "port2")])
