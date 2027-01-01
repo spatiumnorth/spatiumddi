@@ -5721,6 +5721,7 @@ async def delete_appliance(
         )
     )
     await db.commit()
+    await publish_wake(appliance_channel(row.id))
     await start_dns_removals([s.id for s in dns_servers])
     await start_dhcp_removals([s.id for s in dhcp_servers])
     await db.refresh(row)
@@ -5782,6 +5783,7 @@ async def reauthorize_appliance(
         )
     )
     await db.commit()
+    await publish_wake(appliance_channel(row.id))
     await db.refresh(row)
     logger.info(
         "appliance_reauthorized",
