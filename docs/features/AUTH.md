@@ -389,6 +389,9 @@ session alone doesn't prove and an SSO account has no local password.
     and feature modules), and the Operator Copilot has no tool for it.
   - If no superadmin can sign in, do it on the host: see
     [Resetting a second factor on the host](../TROUBLESHOOTING.md#resetting-a-second-factor-on-the-host).
+    The password stays as it is. To set a new one as well, use
+    `python -m app.core.recover_admin`: see
+    [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 - **A stored factor that can no longer be decrypted** (the install's
   encryption key changed) answers `409` at sign-in, disable, code
   regeneration and the step-up of an account without a password, naming the

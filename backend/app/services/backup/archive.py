@@ -245,9 +245,9 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             "  backup targets and the APT proxy and sources.\n"
             "  There is no key to copy anywhere.\n"
             "  WARNING: every local password hash, session and API token was cleared,\n"
-            "  so nobody can sign in after a restore until a password is reset by\n"
-            "  hand (docs/TROUBLESHOOTING.md, password reset; on the appliance or\n"
-            "  Helm run the same recipe inside the api container or pod).\n"
+            "  so nobody can sign in after a restore until an account is recovered\n"
+            "  on the host: python -m app.core.recover_admin in the api container or\n"
+            "  pod (docs/TROUBLESHOOTING.md, Resetting the admin password).\n"
         )
     elif manifest.get("keys_omitted"):
         secrets_note = (
