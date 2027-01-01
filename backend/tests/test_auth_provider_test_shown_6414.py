@@ -15,6 +15,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.auth_providers.router import _audit_message, _tested_address
 from app.core.auth import ldap, oidc
 from app.core.auth.oidc import OIDCConfig
 from tests import test_auth_provider_test_limit as base
@@ -152,3 +153,55 @@ async def test_an_oidc_probe_answers_for_the_url_it_was_given(monkeypatch: pytes
         )
         report = await oidc.probe_discovery(provider)
         assert report["details"]["issuer"] == f"https://{host}"
+
+
+@pytest.mark.parametrize(
+    ("key", "typed", "kept"),
+    [
+        ("host", "ldap.example.com", "ldap.example.com"),
+        ("host", "ldaps://ldap.example.com:636", "ldaps://ldap.example.com:636"),
+        ("host", "[2001:db8::5]:636", "[2001:db8::5]:636"),
+        ("host", "2001:db8::5", "2001:db8::5"),
+        ("host", "admin:Planted1@ldap.example.com", "ldap.example.com"),
+        ("host", "ldap://admin:Planted1@ldap.example.com", "ldap://ldap.example.com"),
+        ("host", "admin:Plan/ted1@ldap.example.com", "(not an address)"),
+        ("host", "admin:Plan?ted1@ldap.example.com", "(not an address)"),
+        ("host", "Planted1! x", "(not an address)"),
+        ("port", "Planted1", "(not a port)"),
+        ("port", 636, "636"),
+        ("backup_hosts", "b1\nldap://admin:Planted1@b2:389", "b1, ldap://b2:389"),
+        ("backup_servers", ["b1", "admin:Planted1@b2"], "b1, b2"),
+        ("discovery_url", "admin:Planted1@idp.example.com/x", "idp.example.com"),
+        (
+            "discovery_url",
+            "https://idp.example.com/a/b?t=Planted1#f",
+            "https://idp.example.com/a/b",
+        ),
+        ("bind_dn", "Planted1", "(not a name)"),
+        ("bind_dn", "P@Planted1", "(not a name)"),
+        ("bind_dn", "cn=svc,dc=example,dc=com", "cn=svc,dc=example,dc=com"),
+        ("bind_dn", "svc@example.com", "svc@example.com"),
+        ("bind_dn", "EXAMPLE\\svc", "EXAMPLE\\svc"),
+    ],
+)
+def test_the_audit_row_keeps_addresses_only(key: str, typed: Any, kept: str) -> None:
+    assert _tested_address({key: typed}) == {key: kept}
+
+
+@pytest.mark.parametrize(
+    ("message", "kept"),
+    [
+        (
+            "cannot reach https://u:Planted1@idp.example.com/x?t=Planted1: refused",
+            "cannot reach https://idp.example.com/x: refused",
+        ),
+        ("cannot reach 'u:Planted1@ldap.example.com'", "cannot reach 'ldap.example.com'"),
+        ("user 'ann@example.com' not found", "user 'ann@example.com' not found"),
+        (
+            "no answer from https://idp.example.com:8443.",
+            "no answer from https://idp.example.com:8443.",
+        ),
+    ],
+)
+def test_the_audit_row_keeps_the_probes_sentence(message: str, kept: str) -> None:
+    assert _audit_message(message) == kept

@@ -10,11 +10,12 @@ field leaves the stored ciphertext untouched; passing an empty dict clears it.
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response, status
@@ -762,17 +763,34 @@ def _audit_text(value: Any) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")[:500]
 
 
-def _without_url_secrets(value: str) -> str:
-    """A URL without its user info, query and fragment, any of which may hold
-    a password or token. Anything that is not a URL comes back unchanged."""
-    if "://" not in value:
-        return value
+_HOST_PORT = re.compile(
+    r"(?:\[[0-9A-Fa-f:.%\w]+\]|[\w.-]+)(?::\d{1,5})?|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*"
+)
+_BIND_NAME = re.compile(
+    r"(?:cn|uid|ou|dc|o|c|l|st|sn|mail|samaccountname|userprincipalname)\s*=.+"  # a DN
+    r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # user@domain.tld
+    r"|[\w.-]+\\[\w.$ -]+",  # DOMAIN\user
+    re.IGNORECASE | re.DOTALL,
+)
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+_USER_INFO_IN_TEXT = re.compile(r"[^\s'\"<>]+:[^\s'\"<>]*@(?=[\w.\[-])")
+
+
+def _without_user_info(value: str) -> str:
+    """An address as the audit row keeps it: scheme, host, port and path. What
+    stands before an ``@``, a query and a fragment go, and so does a value that
+    is no address: a form field may hold anything, and the row is permanent."""
+    scheme, sep, rest = value.strip().rpartition("://")
     try:
-        parts = urlsplit(value)
-        netloc = parts.netloc.rsplit("@", 1)[-1]
-        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        parts = urlsplit(f"//{rest}")
     except ValueError:
-        return "(unreadable URL)"
+        return "(not an address)"
+    host = parts.netloc.rsplit("@", 1)[-1]
+    # An "@" further on can be that of a name and password with a "/" in it.
+    elsewhere = f"{parts.path}{parts.query}{parts.fragment}"
+    if "@" in elsewhere or not _HOST_PORT.fullmatch(host):
+        return "(not an address)"
+    return f"{scheme}{sep}{host}{parts.path}" if sep else host
 
 
 def _tested_address(config: dict[str, Any]) -> dict[str, str]:
@@ -781,10 +799,27 @@ def _tested_address(config: dict[str, Any]) -> dict[str, str]:
         value = config.get(key)
         if value in (None, "", []):
             continue
-        if isinstance(value, list):
-            value = ", ".join(_without_url_secrets(str(v)) for v in value)
-        address[key] = _audit_text(_without_url_secrets(str(value)))
+        if key in ("backup_hosts", "backup_servers"):
+            text = ", ".join(_without_user_info(v) for v in split_backup_list(value))
+        elif key == "port":
+            text = str(value) if str(value).strip().isdecimal() else "(not a port)"
+        elif key == "bind_dn":
+            text = str(value) if _BIND_NAME.fullmatch(str(value).strip()) else "(not a name)"
+        else:
+            text = _without_user_info(str(value))
+        address[key] = _audit_text(text)
     return address
+
+
+def _audit_message(message: str) -> str:
+    """A probe's sentence without what the addresses it quotes carry."""
+
+    def cleaned(found: re.Match[str]) -> str:
+        url = found[0].rstrip(".,:;)")
+        return _without_user_info(url) + found[0][len(url) :]
+
+    text = _URL_IN_TEXT.sub(cleaned, message[:2000])
+    return _audit_text(_USER_INFO_IN_TEXT.sub("", text))
 
 
 async def _test_provider(
@@ -828,7 +863,7 @@ async def _test_provider(
         }
         # A probe's message can quote what an unsaved form held.
         if not form and message is not None:
-            detail["message"] = message[:500]
+            detail["message"] = _audit_message(message)
         db.add(
             AuditLog(
                 user_id=user.id,
