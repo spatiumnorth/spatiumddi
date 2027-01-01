@@ -108,11 +108,19 @@ def _withheld(result) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_reimport_of_export_leaves_orphan_out_of_dns(db_session: AsyncSession) -> None:
-    space, subnet, _, user = await _world(db_session, "rt")
+    space, subnet, zone, user = await _world(db_session, "rt")
     db_session.add_all(
         [
             IPAddress(subnet_id=subnet.id, address=ADDR, status="orphan", hostname="web"),
-            IPAddress(subnet_id=subnet.id, address=LIVE, status="allocated", hostname="web"),
+            # In its zone: a row with no zone and no record is one kept out of
+            # DNS, which a re-import leaves out (#6421).
+            IPAddress(
+                subnet_id=subnet.id,
+                address=LIVE,
+                status="allocated",
+                hostname="web",
+                forward_zone_id=zone.id,
+            ),
         ]
     )
     await db_session.flush()

@@ -89,7 +89,7 @@
           "type": "string",
           "required": true,
           "placeholder": "dc01.corp.example.com.",
-          "hint": "FQDN of the DC. Add additional DCs as extra SRV records after creation."
+          "hint": "FQDN of the DC, with its final dot; without the dot it's relative to this zone. Add additional DCs as extra SRV records after creation."
         },
         {
           "key": "site_name",
@@ -311,7 +311,7 @@
           "type": "string",
           "required": false,
           "placeholder": "web.example.com.",
-          "hint": "Creates mta-sts as a CNAME to the host that serves the policy file. Leave blank if mta-sts already resolves to it."
+          "hint": "Creates mta-sts as a CNAME to the host that serves the policy file (a trailing dot for an outside host; otherwise it's relative to this zone). Leave blank if mta-sts already resolves to it."
         }
       ],
       "records": [
