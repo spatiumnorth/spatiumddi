@@ -3550,6 +3550,9 @@ What is never deleted, and so stays or comes back as a client's record:
 - a value written again after our delete was applied, or after a report without
   it;
 - anything on the first report after the upgrade that added `managed_held`;
+- a client's record that another DNS engine did not take over (PowerDNS refuses
+  some values, and prints others in another form): it is listed again after the
+  switch back;
 - a record a server never reported and never got by a record op, and one made
   and deleted before an engine switch with no read-back in between.
 

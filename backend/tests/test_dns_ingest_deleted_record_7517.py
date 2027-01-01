@@ -353,3 +353,53 @@ async def test_restored_record_is_left_alone(client: AsyncClient, db_session: As
     r = await _post(client, ns1, [WWW])
     assert (r["added"], r["corrections"]) == (0, 0)
     assert await _live(db_session, zone) == [("www", "192.0.2.10")]
+
+
+HTTPS = {"name": "web", "record_type": "HTTPS", "value": '1 . alpn="h2,h3"', "ttl": 300}
+
+
+async def _switch_engine(db: AsyncSession, server: DNSServer, driver: str) -> None:
+    await forget_reporting_engine(db, server.id)
+    server.driver = driver
+    await db.commit()
+
+
+async def test_a_clients_record_the_other_engine_never_took_over_survives(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """There and back: PowerDNS never held it, so nobody deleted it."""
+    for names in (1, 2):
+        zone, servers = await _group(db_session, *["bind9"] * names)
+        ns1 = servers[0]
+        for _ in range(2):
+            await _post(client, ns1, [WWW, HTTPS])
+        await _switch_engine(db_session, ns1, "powerdns")
+        r = await _post(client, ns1, [WWW])
+        assert r["removed"] == 1, names
+        await _apply_all(db_session, zone)
+        await _age_ops(db_session, zone)
+        await _switch_engine(db_session, ns1, "bind9")
+
+        before = len(await _deletes(db_session, zone, ns1))
+        r = await _post(client, ns1, [WWW, HTTPS])
+        assert (r["added"], r["removed"]) == (1, 0), names
+        assert len(await _deletes(db_session, zone, ns1)) == before, names
+        assert await _live(db_session, zone) == [
+            ("web", '1 . alpn="h2,h3"'),
+            ("www", "192.0.2.10"),
+        ]
+
+
+async def test_a_clients_record_deleted_under_the_other_engine_stays_deleted(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """PowerDNS held it and then did not: the client deleted it there."""
+    zone, (ns1,) = await _group(db_session, "bind9")
+    await _post(client, ns1, [WWW])
+    await _switch_engine(db_session, ns1, "powerdns")
+    await _post(client, ns1, [WWW])
+    assert (await _post(client, ns1, []))["removed"] == 1
+    await _switch_engine(db_session, ns1, "bind9")
+    r = await _post(client, ns1, [WWW])
+    assert (r["added"], r["corrections"]) == (0, 1)
+    assert await _live(db_session, zone) == []

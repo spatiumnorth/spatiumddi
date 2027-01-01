@@ -65,7 +65,9 @@ also keeps what the server was seen to hold that the database had too
 Such a value that the database no longer has is a leftover: it is not mirrored,
 and that server is sent a per-value delete. It is forgotten once a report lacks
 it, or once a delete of ours has applied, so a client that writes the same value
-again is taken as new. Where the (name, type) is still managed nothing is sent:
+again is taken as new. A writer's value that an engine never reported and now
+lacks went with the engine switch (PowerDNS refuses some types), not by anyone's
+delete: every engine's list forgets it, so the way back mirrors it again. Where the (name, type) is still managed nothing is sent:
 the render replaces that RRset. A snapshot from before this column says nothing,
 so the first report after an upgrade deletes nothing.
 
@@ -365,11 +367,11 @@ async def reconcile_external_records(
             managed_nt,
             result,
             mirror_view_id,
-            held.state,
+            held,
         )
     else:
         await _full_reconcile(
-            db, zone, desired, external_by_key, result, mirror_view_id, held.state
+            db, zone, desired, external_by_key, result, mirror_view_id, held, managed_nt
         )
         await _save_snapshot(db, server, zone, set(desired), held.state)
 
@@ -399,6 +401,7 @@ class _Held:
     state: dict[str, Any]  # the new ``managed_held``
     leftovers: list[IncomingRecord] = field(default_factory=list)  # never mirrored
     to_delete: list[IncomingRecord] = field(default_factory=list)  # remove from the server
+    reported: set[_Identity] = field(default_factory=set)  # this engine's list before this report
 
 
 @dataclass(frozen=True)
@@ -460,6 +463,7 @@ async def _sort_out_deleted(
 
     out = _Held(state={k: v for k, v in old.items() if k not in ("driver", "view", "retired")})
     out.state.update(driver=server.driver, view=view)
+    out.reported = set(evidence)
     keep: dict[_Identity, str] = {}
     now = datetime.now(UTC)
     for i, rec in enumerate(incoming):
@@ -625,13 +629,14 @@ async def _full_reconcile(
     external_by_key: dict[tuple[str, str, str], DNSRecord],
     result: IngestResult,
     view_id: Any = None,
-    managed_held: dict[str, Any] | None = None,
+    held: _Held | None = None,
+    managed_nt: set[tuple[str, str]] | None = None,
 ) -> None:
     """The report is the whole truth: one agent server in the group (#641)."""
     for k, rec in desired.items():
         if k in external_by_key:
             continue  # already mirrored
-        _add_mirror(db, zone, rec, result, view_id, managed_held)
+        _add_mirror(db, zone, rec, result, view_id, held.state if held else None)
 
     # Remove mirrors that vanished upstream (present in DB, absent from the
     # agent's current external set). Hard-delete — a stale mirror would
@@ -642,6 +647,8 @@ async def _full_reconcile(
     # row the caller writes from ``removed_records`` (#2302).
     for k, row in external_by_key.items():
         if k not in desired:
+            if held is not None and _nt(k) not in (managed_nt or set()):
+                _forget_unreported(held, row, zone)
             await _drop_mirror(db, row, result)
 
 
@@ -681,8 +688,8 @@ async def _transition_reconcile(
     external_by_key: dict[tuple[str, str, str], DNSRecord],
     managed_nt: set[tuple[str, str]],
     result: IngestResult,
-    view_id: Any = None,
-    managed_held: dict[str, Any] | None = None,
+    view_id: Any,
+    held: _Held,
 ) -> None:
     """Several agent servers: act on what changed on ``server`` (#2654)."""
     from app.services.dns.record_ops import (  # noqa: PLC0415 — record_ops imports models heavily
@@ -712,7 +719,7 @@ async def _transition_reconcile(
             carried.discard(k)  # look again next report
             result.deferred += 1
             continue
-        added_rows.append(_add_mirror(db, zone, desired[k], result, view_id, managed_held))
+        added_rows.append(_add_mirror(db, zone, desired[k], result, view_id, held.state))
 
     # Vanished from this server since its last report.
     for k in previous - current:
@@ -724,6 +731,7 @@ async def _transition_reconcile(
             result.deferred += 1
             continue
         peer_ops.append(learned_record_op("delete", row))
+        _forget_unreported(held, row, zone)
         await _drop_mirror(db, row, result)
         del external_by_key[k]
 
@@ -764,7 +772,7 @@ async def _transition_reconcile(
         result.corrections = await enqueue_agent_record_ops(
             db, zone, self_ops, only_server_ids={server.id}
         )
-    await _save_snapshot(db, server, zone, carried, managed_held)
+    await _save_snapshot(db, server, zone, carried, held.state)
     if result.peer_ops or result.corrections or result.deferred:
         logger.info(
             "dns_ingest_multi_server",
@@ -813,6 +821,18 @@ def _add_mirror(
     result.added += 1
     result.added_records.append(_describe(fqdn, rec.name, rtype, rec.value, rec.ttl))
     return row
+
+
+def _forget_unreported(held: _Held, row: DNSRecord, zone: DNSZone) -> None:
+    """A mirror this report lacks is about to go. If this engine never reported
+    it, nobody deleted it: take it out of the other engines' lists, or the way
+    back to one of them would delete the writer's record (#7517)."""
+    ident = _identity(row, zone)
+    if ident in held.reported:
+        return
+    for engine, rows in held.state.items():
+        if engine not in ("driver", "view", "retired"):
+            held.state[engine] = [r for r in rows if tuple(r[:6]) != ident]
 
 
 async def _drop_mirror(db: AsyncSession, row: DNSRecord, result: IngestResult) -> None:
