@@ -1081,9 +1081,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 WakeResult,
                 wake_subscription,
             )
+            from app.db import AsyncSessionLocal  # noqa: PLC0415
             from app.services.appliance.bootstrap import (  # noqa: PLC0415
                 retry_bootstrap_if_no_active_cert,
                 sync_active_cert_to_secret,
+            )
+            from app.services.appliance.tls_pins import (  # noqa: PLC0415
+                publish_served_certs,
             )
 
             while True:
@@ -1093,6 +1097,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     if result is WakeResult.UNAVAILABLE:
                         await asyncio.sleep(30)  # Redis down: tick-only
                     out = await sync_active_cert_to_secret()
+                    # #7255 — keep the copy this cluster's own supervisors read
+                    # in step with what is served.
+                    async with AsyncSessionLocal() as db:
+                        published = await publish_served_certs(db)
+                    if published not in ("published", "current", "no-certs"):
+                        logger.warning("appliance_served_certs_unpublished", reason=published)
                     if out.get("status") == "no-active-cert":
                         # The startup bootstrap lost the reconcile lock to a
                         # sibling and nothing else issues the first cert (#4442).

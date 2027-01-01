@@ -184,6 +184,17 @@ PINNED_DIGESTS: dict[int, dict[str, str]] = {
         "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
         "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
     },
+    # 23 — a list a left-out zone-index entry would widen ships as ``none``.
+    # These fixtures hold none.
+    23: {
+        "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
+        "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
+    },
+    # 24 — an address ships without its zone index. No fixture holds one.
+    24: {
+        "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
+        "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
+    },
 }
 
 

@@ -324,6 +324,7 @@ async def test_google_delete_404_from_the_delete_call_means_gone(
             ("GET", "/managedZones"): [
                 (200, {"managedZones": [_gzone("gone-example-com", "gone.example.com.")]})
             ],
+            ("GET", "/rrsets"): [(200, {"rrsets": []})],
             ("DELETE", "/managedZones/gone-example-com"): [_gerr(404, "notFound")],
         }
     )
@@ -345,6 +346,7 @@ async def test_google_delete_other_errors_raise(
             ("GET", "/managedZones"): [
                 (200, {"managedZones": [_gzone("gone-example-com", "gone.example.com.")]})
             ],
+            ("GET", "/rrsets"): [(200, {"rrsets": []})],
             ("DELETE", "/managedZones/gone-example-com"): [_gerr(status, reason)],
         }
     )

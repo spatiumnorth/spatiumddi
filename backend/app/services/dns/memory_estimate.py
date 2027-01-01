@@ -28,6 +28,7 @@ gathers their inputs from the database the way the bundle builder
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -39,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
+    DNSBlockListRevision,
     DNSRecord,
     DNSServer,
     DNSView,
@@ -212,32 +214,82 @@ def warning_message(est: GroupMemoryEstimate) -> str:
 # ── Gathering the inputs ────────────────────────────────────────────────────
 
 
+#: Entry counts by (enabled list ids, block list revisions), most recent last.
+#: Per process: the revisions come from the database, so a write by any process
+#: makes every other process's stored count unreachable.
+_COUNTS: OrderedDict[tuple[tuple[uuid.UUID, ...], tuple[uuid.UUID, ...]], int | None] = (
+    OrderedDict()
+)
+_COUNTS_MAX = 256
+
+
+async def _blocklist_revisions(db: AsyncSession) -> tuple[uuid.UUID, ...] | None:
+    """The revisions a count may be stored under, or None when it may not be:
+    this transaction has written entries or exceptions it has not committed
+    (a later write of its own would not move the revisions), or there is no
+    revision yet to tell one state from another."""
+    rows = (
+        await db.execute(
+            select(
+                DNSBlockListRevision.revision,
+                func.current_setting("spatium.blocklist_changed", True),
+            ).order_by(DNSBlockListRevision.revision)
+        )
+    ).all()
+    if not rows or rows[0][1] == "on":
+        return None
+    return tuple(revision for revision, _ in rows)
+
+
 async def _rpz_entry_count(
     db: AsyncSession,
     lists: list[DNSBlockList],
-    exceptions: Iterable[str],
-    memo: dict[Any, int] | None = None,
-) -> int:
+    memo: dict[tuple[uuid.UUID, ...], int | None] | None = None,
+) -> int | None:
     """Owner names the RPZ zone for ``lists`` holds: each domain once across
     every enabled list (the #878 first-writer-wins dedup), plus the
     exception domains, which render as passthru owners in place of any entry
-    they cancel.
+    they cancel. None when the lists carry no entry, so no zone is built.
 
-    ``memo`` keeps one count per set of lists and exceptions: under views
-    every view folds the same group lists into a zone of its own, and the
-    deduplicated count over a million-entry feed takes seconds."""
-    ids = sorted({bl.id for bl in lists if bl.enabled})
+    The answer is kept until an entry or an exception changes (#7245): the
+    deduplicated count over a million-entry feed takes seconds, and the alert
+    asks every minute. Which lists are enabled and assigned is read afresh by
+    the caller and is part of the key. ``memo`` covers one call: under views
+    every view folds the same group lists into a zone of its own."""
+    ids = tuple(sorted({bl.id for bl in lists if bl.enabled}))
     if not ids:
-        return 0
-    exc = sorted({e.lower() for e in exceptions})
-    key = (tuple(ids), tuple(exc))
-    if memo is not None and key in memo:
-        return memo[key]
+        return None
+    if memo is not None and ids in memo:
+        return memo[ids]
+    before = await _blocklist_revisions(db)
+    if before is not None and (ids, before) in _COUNTS:
+        _COUNTS.move_to_end((ids, before))
+        n = _COUNTS[(ids, before)]
+    else:
+        n = await _count_rpz_entries(db, lists, ids)
+        # Stored only if nothing committed while counting.
+        if before is not None and before == await _blocklist_revisions(db):
+            _COUNTS[(ids, before)] = n
+            if len(_COUNTS) > _COUNTS_MAX:
+                _COUNTS.popitem(last=False)
+    if memo is not None:
+        memo[ids] = n
+    return n
+
+
+async def _count_rpz_entries(
+    db: AsyncSession, lists: list[DNSBlockList], ids: tuple[uuid.UUID, ...]
+) -> int | None:
+    from app.services.dns_blocklist import exception_domains, has_entries  # noqa: PLC0415
+
+    if not await has_entries(db, lists):
+        return None
+    exc = sorted({e.lower() for e in await exception_domains(db, lists)})
     if len(ids) == 1 and not exc:
         # One list holds each domain once (``uq_dns_blocklist_entry_list_domain``)
         # and every writer stores it lowercased, so there is nothing to
         # deduplicate: a plain count over the list's index.
-        n = int(
+        return int(
             await db.scalar(
                 select(func.count())
                 .select_from(DNSBlockListEntry)
@@ -245,9 +297,6 @@ async def _rpz_entry_count(
             )
             or 0
         )
-        if memo is not None:
-            memo[key] = n
-        return n
     parts: list[Any] = [
         select(func.lower(DNSBlockListEntry.domain).label("d")).where(
             DNSBlockListEntry.list_id.in_(ids)
@@ -260,10 +309,7 @@ async def _rpz_entry_count(
     # ``union`` of one SELECT renders as that SELECT alone, with no DISTINCT:
     # without exceptions a domain two lists share would count twice.
     sub = (union(*parts) if len(parts) > 1 else parts[0].distinct()).subquery()
-    n = int(await db.scalar(select(func.count()).select_from(sub)) or 0)
-    if memo is not None:
-        memo[key] = n
-    return n
+    return int(await db.scalar(select(func.count()).select_from(sub)) or 0)
 
 
 async def _rpz_loads(
@@ -279,24 +325,22 @@ async def _rpz_loads(
     from app.services.dns_blocklist import (  # noqa: PLC0415
         effective_lists_for_group,
         effective_lists_for_view,
-        exception_domains,
-        has_entries,
     )
 
     loads: list[RpzLoad] = []
     own: set[str] = set()
-    memo: dict[Any, int] = {}
+    memo: dict[tuple[uuid.UUID, ...], int | None] = {}
     for v in operator_views:
         lists = await effective_lists_for_view(db, v.id) or []
-        if lists and await has_entries(db, lists):
-            n = await _rpz_entry_count(db, lists, await exception_domains(db, lists), memo)
+        n = await _rpz_entry_count(db, lists, memo)
+        if n is not None:
             loads.append(RpzLoad(f"spatium-blocklist-{v.name}.rpz.", (v.name,), n))
             own.add(v.name)
     if view_names and len(own) == len(view_names):
         return loads
     lists = await effective_lists_for_group(db, group_id) or []
-    if lists and await has_entries(db, lists):
-        n = await _rpz_entry_count(db, lists, await exception_domains(db, lists), memo)
+    n = await _rpz_entry_count(db, lists, memo)
+    if n is not None:
         loads.append(
             RpzLoad("spatium-blocklist.rpz.", tuple(v for v in view_names if v not in own), n)
         )
