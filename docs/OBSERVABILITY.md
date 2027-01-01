@@ -511,6 +511,12 @@ CEF, LEEF, chat and email leave it out when there is none. CEF and LEEF
 also leave out a value that is not an IP address. Alert and digest
 events have no source address.
 
+Chat cards are markup, so Slack, Teams and Discord deliveries escape
+each value (a name, a subject, a message) for that format and show it as
+written. A digest keeps its own emphasis and lists; only links and tags
+are escaped in it. Generic webhook, syslog and mail carry the values
+unchanged.
+
 **Transports.**
 - **Syslog UDP** — `socket.sendto`, fire-and-forget, one syscall.
 - **Syslog TCP** — `asyncio.open_connection`, 5 s connect timeout.
