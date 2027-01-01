@@ -3190,6 +3190,8 @@ async def _matching_server_subjects(
         res = await db.execute(
             select(DNSServer).where(
                 or_(DNSServer.status == "unreachable", DNSServer.status == "error"),
+                # A paused server keeps the status it had (#7350).
+                DNSServer.maintenance_mode.is_(False),
                 # A server that is being removed (#4173) has its agent refused.
                 or_(
                     DNSServer.removing_at.is_(None),
@@ -3208,6 +3210,8 @@ async def _matching_server_subjects(
                 or_(
                     and_(
                         DHCPServer.removing_at.is_(None),
+                        # A paused server keeps the status it had (#7350).
+                        DHCPServer.maintenance_mode.is_(False),
                         or_(DHCPServer.status == "unreachable", DHCPServer.status == "error"),
                     ),
                     # Nothing checks a server that is being removed (#6977). One
