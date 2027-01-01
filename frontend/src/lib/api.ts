@@ -3428,6 +3428,9 @@ export interface BackupManifestPreviewResponse {
    *  (#5433). Absent from an older server; the manifest carries the same
    *  flag. */
   secrets_excluded?: boolean;
+  /** The archive's Web UI / SSH source restrictions that do not include
+   *  your address; a restore does not apply them (#7376). */
+  access_warnings?: string[];
 }
 
 /** The operator step-up: a local account's password, or an authenticator
@@ -5139,6 +5142,8 @@ export interface AuthProviderUpdate {
   // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthGroupMapping {
@@ -5163,6 +5168,8 @@ export interface AuthGroupMappingUpdate extends StepUp {
   external_group?: string;
   internal_group_id?: string;
   priority?: number;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthProviderTestResult {

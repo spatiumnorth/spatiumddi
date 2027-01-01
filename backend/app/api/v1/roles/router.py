@@ -202,8 +202,9 @@ async def _enforce_superadmin_remains(
     action: str,
     role: Role,
 ) -> None:
-    """Refuse (409) a role change that would leave no active superadmin."""
-    if not await leaves_no_active_superadmin(db, change):
+    """Refuse (409) a role change that would leave no superadmin who can sign in."""
+    refusal = await leaves_no_active_superadmin(db, change)
+    if refusal is None:
         return
     await refuse_and_audit(
         db,
@@ -215,10 +216,7 @@ async def _enforce_superadmin_remains(
         resource_display=f"{action} role {role.name}",
         reason="would leave no active superadmin",
         status_code=status.HTTP_409_CONFLICT,
-        detail=(
-            "This change would leave no active superadmin. Make another account a "
-            "superadmin first."
-        ),
+        detail=refusal,
     )
 
 

@@ -35,7 +35,7 @@ import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { cn } from "@/lib/utils";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { StepUpSection } from "@/components/StepUpSection";
-import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
+import { isStepUpRequired, signInRiskMessage, stepUpBody } from "@/lib/stepup";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
 
@@ -317,6 +317,15 @@ function emptyForm(): ProviderForm {
 
 // Why the server asks for a step-up. A password-type provider may be asked
 // about for another provider's superadmins: it is handed what they type.
+/** An edit without its step-up, to tell a repeated save from a changed one. */
+function riskKey(body: AuthProviderUpdate & StepUp): string {
+  return JSON.stringify({
+    ...body,
+    stepup_password: undefined,
+    stepup_totp_code: undefined,
+  });
+}
+
 function stepUpReason(type: AuthProviderType): string {
   return type === "oidc" || type === "saml"
     ? "This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
@@ -1510,6 +1519,13 @@ function MappingsSection({ providerId }: { providerId: string }) {
     setStepTotp("");
   }
 
+  // An edit the server will only take with the risk acknowledged (#7375).
+  const [pendingRisk, setPendingRisk] = useState<{
+    message: string;
+    mappingId: string;
+    body: AuthGroupMappingUpdate;
+  } | null>(null);
+
   function failed(err: unknown, retry: NonNullable<typeof pendingStepUp>) {
     if (isStepUpRequired(err)) {
       setPendingStepUp(retry);
@@ -1550,12 +1566,19 @@ function MappingsSection({ providerId }: { providerId: string }) {
       setError(null);
       clearStepUp();
     },
-    onError: (err, vars) =>
+    onError: (err, vars) => {
+      const message = signInRiskMessage(err);
+      if (message) {
+        setPendingRisk({ message, ...vars });
+        setError(null);
+        return;
+      }
       failed(err, {
         kind: "update",
         mappingId: vars.mappingId,
         body: vars.body,
-      }),
+      });
+    },
   });
 
   function confirmStepUp() {
@@ -1829,6 +1852,22 @@ function MappingsSection({ providerId }: { providerId: string }) {
       {error && (
         <FormError className="text-xs text-destructive">{error}</FormError>
       )}
+      <ConfirmModal
+        open={pendingRisk !== null}
+        title="Save this mapping anyway?"
+        message={pendingRisk?.message ?? ""}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        onConfirm={() => {
+          if (!pendingRisk) return;
+          updateMut.mutate({
+            mappingId: pendingRisk.mappingId,
+            body: { ...pendingRisk.body, acknowledge_sign_in_risk: true },
+          });
+          setPendingRisk(null);
+        }}
+        onClose={() => setPendingRisk(null)}
+      />
       <ConfirmModal
         open={confirmDeleteId !== null}
         title="Delete mapping"
@@ -2429,6 +2468,15 @@ export function AuthProvidersPage() {
       setMutateError(formatApiError(err));
     },
   });
+  const [riskyUpdate, setRiskyUpdate] = useState<{
+    message: string;
+    id: string;
+    body: AuthProviderUpdate;
+  } | null>(null);
+  // The edit the operator chose to save anyway. Saving the same edit again
+  // (with the step-up the server asked for next) does not ask twice; a
+  // changed one does.
+  const [acceptedRisk, setAcceptedRisk] = useState<string | null>(null);
   const updateMut = useMutation({
     mutationFn: ({
       id,
@@ -2443,7 +2491,16 @@ export function AuthProvidersPage() {
       setEditing(null);
       setMutateError("");
     },
-    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+    onError: (
+      err: Error & { response?: { data?: { detail?: string } } },
+      vars,
+    ) => {
+      const message = signInRiskMessage(err);
+      if (message) {
+        setRiskyUpdate({ message, ...vars });
+        setMutateError("");
+        return;
+      }
       if (isStepUpRequired(err)) {
         setNeedsStepUp(true);
         setMutateError("");
@@ -2525,6 +2582,7 @@ export function AuthProvidersPage() {
     }
     setEditing(p);
     setNeedsStepUp(false);
+    setAcceptedRisk(null);
     setInitialForm(initialFormFromProvider(p));
     setModalMode("edit");
   }
@@ -2581,7 +2639,16 @@ export function AuthProvidersPage() {
         setEditing(null);
         return;
       }
-      updateMut.mutate({ id: editing.id, body: { ...body, ...stepUp } });
+      updateMut.mutate({
+        id: editing.id,
+        body: {
+          ...body,
+          ...stepUp,
+          ...(acceptedRisk === riskKey(body) && {
+            acknowledge_sign_in_risk: true,
+          }),
+        },
+      });
     }
   }
 
@@ -2726,6 +2793,23 @@ export function AuthProvidersPage() {
           {mutateError}
         </FormError>
       )}
+      <ConfirmModal
+        open={riskyUpdate !== null}
+        title="Save this provider anyway?"
+        message={riskyUpdate?.message ?? ""}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        onConfirm={() => {
+          if (!riskyUpdate) return;
+          setAcceptedRisk(riskKey(riskyUpdate.body));
+          updateMut.mutate({
+            id: riskyUpdate.id,
+            body: { ...riskyUpdate.body, acknowledge_sign_in_risk: true },
+          });
+          setRiskyUpdate(null);
+        }}
+        onClose={() => setRiskyUpdate(null)}
+      />
       <ConfirmModal
         open={confirmDelete !== null}
         title="Delete auth provider"
