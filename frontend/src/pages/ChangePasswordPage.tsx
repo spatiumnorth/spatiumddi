@@ -114,8 +114,13 @@ export function ChangePasswordPage() {
 
   // The forced screen has no app frame, so no header to sign out from (#6526).
   async function signOut() {
-    await logout();
-    navigate("/login");
+    try {
+      await logout();
+    } catch {
+      // The session is over in this browser, whatever the server answered.
+    }
+    // Replaced, so Back does not show this screen again without a session.
+    navigate("/login", { replace: true });
   }
 
   async function revokeLeft() {

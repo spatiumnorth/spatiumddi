@@ -284,8 +284,22 @@ describe("Change Password sign out (#6526)", () => {
     passwordPolicy.mockReturnValue(POLICY);
     render(<ChangePasswordPage />);
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/login"));
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/login", { replace: true }),
+    );
     expect(logout).toHaveBeenCalled();
+  });
+
+  it("leaves the forced screen when the server does not answer", async () => {
+    locationState = null;
+    passwordPolicy.mockReturnValue(POLICY);
+    logout.mockRejectedValueOnce(new Error("Network Error"));
+    render(<ChangePasswordPage />);
+    navigate.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/login", { replace: true }),
+    );
   });
 
   it("offers Cancel, not Sign out, on a voluntary change", () => {
