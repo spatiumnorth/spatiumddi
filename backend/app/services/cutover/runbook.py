@@ -309,6 +309,15 @@ def _parity_block(facts: dict[str, Any] | None) -> list[str]:
             f"**Parity** — the object exists on one side only ({facts.get('error')}).",
             "",
         ]
+    if status == "unverified":
+        # Nothing was compared, so there are no differences to count (#7025).
+        return [
+            (
+                f"**Parity** — not verified, the last check established nothing: "
+                f"{facts.get('error')}"
+            ),
+            "",
+        ]
     diffs = facts.get("difference_count") or 0
     freshness = "checked for this runbook" if facts.get("fresh") else "last recorded check"
     if not diffs:
