@@ -39,6 +39,9 @@ metadata:
   namespace: spatiumddi
 spec:
   clusterIP: None
+  # An HA pair finds its own and its partner's address by this name, and a pod
+  # that is starting is not ready yet (#7209).
+  publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/name: spatium-dhcp
     app.kubernetes.io/instance: dhcp1

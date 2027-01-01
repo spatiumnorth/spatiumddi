@@ -224,6 +224,7 @@ from app.services.appliance.var_disk import (
     var_disk_fields,
     var_disk_reading,
 )
+from app.services.appliance.vip_check import vip_refusal
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.dhcp.server_removal import groups_left as dhcp_groups_left
 from app.services.dhcp.server_removal import mark_removing as mark_dhcp_removing
@@ -6296,12 +6297,12 @@ async def update_appliance_roles(
     if row.assigned_dns_group_id is not None and "dns-powerdns" in (row.assigned_roles or []):
         if "dns-powerdns" not in prev_dns_roles or row.assigned_dns_group_id != prev_dns_group_id:
             from app.models.dns import DNSServerGroup
-            from app.services.dns.server_move import group_powerdns_refusal, group_views_refusal
+            from app.services.dns.server_move import group_views_refusal, group_zone_type_refusal
 
             pdns_group = await db.get(DNSServerGroup, row.assigned_dns_group_id)
             if pdns_group is not None:
                 if pdns_problem := (
-                    await group_powerdns_refusal(db, pdns_group)
+                    await group_zone_type_refusal(db, pdns_group)
                     or await group_views_refusal(db, pdns_group, "powerdns")
                 ):
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, pdns_problem)
@@ -8325,7 +8326,9 @@ async def put_metallb_config(
     """Persist the cluster-wide MetalLB pool + control-plane VIP.
 
     Validated all-or-nothing (VIP must fall inside the pool; enabling
-    requires both). The seed supervisor picks the new values up on its
+    requires both). A VIP that is a node's address, a node's gateway or
+    otherwise unusable is refused (#7377, ``services.appliance.vip_check``).
+    The seed supervisor picks the new values up on its
     next heartbeat (``desired_metallb_*`` in the response) and patches
     the spatium-bootstrap + spatium-control HelmCharts; helm-controller
     then renders the IPAddressPool / L2Advertisement + flips the
@@ -8363,6 +8366,21 @@ async def put_metallb_config(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 refusal_for_groups(new_relay_vip, [g.name for g in direct]),
             )
+    # #7377 — MetalLB announces a VIP whoever holds it already. Only a VIP
+    # this request starts to announce is checked, so that an edit to another
+    # field is not blocked by what the install already has.
+    announced = {old["control_plane_vip"], old["dns_vip"], old["dhcp_relay_vip"]}
+    starting = {
+        label: vip
+        for label, vip in (
+            ("control-plane VIP", body.control_plane_vip),
+            ("DNS resolver VIP", body.dns_vip),
+            ("DHCP relay VIP", body.dhcp_relay_vip),
+        )
+        if body.enabled and vip and not (old["enabled"] and vip in announced)
+    }
+    if starting and (refusal := await vip_refusal(db, starting)):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, refusal)
     row.metallb_enabled = body.enabled
     row.metallb_pool_addresses = body.pool_addresses
     row.control_plane_vip = body.control_plane_vip

@@ -18,6 +18,7 @@ import {
   type Subnet,
   formatApiError,
 } from "@/lib/api";
+import { NameWarningList } from "@/components/NameWarningList";
 import { WarningNotes } from "@/components/ui/warning-notes";
 import { cn } from "@/lib/utils";
 import { usePreviewResult } from "@/lib/previewResult";
@@ -282,8 +283,18 @@ function PreviewTable({ preview }: { preview: ImportPreviewResponse }) {
     ...preview.conflicts.map((r) => ({ ...r, _class: "conflict" as const })),
     ...preview.errors.map((r) => ({ ...r, _class: "error" as const })),
   ];
+  // #7396 — rows whose commit deletes a DHCP reservation.
+  const removals = preview.updates.filter(
+    (r) => r.details?.dhcp_static_removes,
+  ).length;
   return (
     <div className="space-y-2">
+      {removals > 0 && (
+        <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">
+          This import deletes {countNoun(removals, "DHCP reservation")}. They do
+          not go to the Trash.
+        </p>
+      )}
       {preview.errors.length > 0 && (
         <FormError>
           {preview.errors.length} error{preview.errors.length === 1 ? "" : "s"}{" "}
@@ -323,7 +334,14 @@ function PreviewTable({ preview }: { preview: ImportPreviewResponse }) {
                 <td className="px-2 py-1 font-mono">{r.action}</td>
                 <td className="px-2 py-1">{r.kind}</td>
                 <td className="px-2 py-1 font-mono">{r.network}</td>
-                <td className="px-2 py-1">{r.name || r.reason || ""}</td>
+                <td className="px-2 py-1">
+                  {r.name || r.reason || ""}
+                  {!!r.details?.dhcp_static_removes && (
+                    <div className="text-amber-700 dark:text-amber-400">
+                      {String(r.details.dhcp_static_removes)}
+                    </div>
+                  )}
+                </td>
               </tr>
             ))}
             {rows.length === 0 && (
@@ -605,6 +623,11 @@ export function AddressImportModal({
                   </li>
                 ))}
               </ul>
+              {!!committed.name_warnings?.length && (
+                <div className="mt-2">
+                  <NameWarningList lines={committed.name_warnings} />
+                </div>
+              )}
             </div>
           ) : (
             <fieldset disabled={committing} className="min-w-0 space-y-4">
@@ -670,6 +693,9 @@ export function AddressImportModal({
                 </FormError>
               )}
 
+              {!!preview?.value.name_warnings?.length && (
+                <NameWarningList lines={preview.value.name_warnings} />
+              )}
               {preview && <PreviewTable preview={preview.value} />}
             </fieldset>
           )}

@@ -37,17 +37,17 @@ def synthesised_zone_error(zone: Any, op: str) -> str | None:
         return (
             f"Zone {zone.name!r} is synthesised by the Tailscale "
             f"integration, so {_SYNTHESISED_REFUSALS[op]}. The reconciler "
-            f"will overwrite any changes on the next sync. Unbind the "
-            f"DNS group on the Tailscale tenant or delete the tenant "
-            f"to release the zone."
+            f"will overwrite any changes on the next sync. To release the "
+            f"zone, unbind the DNS group on the Tailscale tenant or choose "
+            f"another one. Deleting the tenant removes the zone."
         )
     if zone.netbird_instance_id is not None:
         return (
             f"Zone {zone.name!r} is synthesised by the NetBird "
             f"integration, so {_SYNTHESISED_REFUSALS[op]}. The reconciler "
-            f"will overwrite any changes on the next sync. Unbind the "
-            f"DNS group on the NetBird instance or delete the instance "
-            f"to release the zone."
+            f"will overwrite any changes on the next sync. To release the "
+            f"zone, unbind the DNS group on the NetBird instance or choose "
+            f"another one. Deleting the instance removes the zone."
         )
     return None
 

@@ -2096,7 +2096,10 @@ export function ServerPoolsOrStaticsTab({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({
-        queryKey: ["subnet-dns-sync", row.scope.subnet_id],
+        queryKey: ["dns-sync-summary", row.scope.subnet_id],
+      });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", row.scope.subnet_id],
       });
       setDelStatic(null);
     },
@@ -2987,9 +2990,13 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                         : "—"}
                     </td>
                     <td className="px-3 py-1.5 text-xs text-muted-foreground">
-                      {l.last_seen_at
-                        ? new Date(l.last_seen_at).toLocaleString()
-                        : "—"}
+                      {l.seen_unknown_reason ? (
+                        <span title={l.seen_unknown_reason}>Unknown</span>
+                      ) : l.last_seen_at ? (
+                        new Date(l.last_seen_at).toLocaleString()
+                      ) : (
+                        "—"
+                      )}
                     </td>
                     {isSuperadmin && (
                       <td className="px-3 py-1.5 text-right whitespace-nowrap">

@@ -46,6 +46,7 @@ from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_blocks import add_private_blocks, nest_blocks
 from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     ResizePlan,
@@ -85,16 +86,6 @@ from app.services.unifi.client import (
 
 logger = structlog.get_logger(__name__)
 
-# Same private-supernet roster as the other integration reconcilers.
-# When a UniFi network's CIDR has no enclosing operator block, we
-# auto-create the supernet (10.0.0.0/8 / 172.16.0.0/12 / 192.168.0.0/16)
-# as an unowned top-level block to keep the IPAM tree consistent.
-_PRIVATE_SUPERNETS = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-]
 _BIGINT_MAX = 2**63 - 1
 
 
@@ -167,16 +158,6 @@ def _parse_net(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | No
         return ipaddress.ip_network(value, strict=False)
     except (ValueError, TypeError):
         return None
-
-
-def _private_supernet_of(cidr: str) -> str | None:
-    net = _parse_net(cidr)
-    if net is None or not isinstance(net, ipaddress.IPv4Network):
-        return None
-    for parent in _PRIVATE_SUPERNETS:
-        if net.subnet_of(parent) and net.prefixlen > parent.prefixlen:  # type: ignore[arg-type]
-            return str(parent)
-    return None
 
 
 def _lan_total_ips(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> int:
@@ -641,23 +622,15 @@ async def _apply_blocks_and_subnets(
     controller_owned_wrappers = {
         str(b.network): b for b in blocks if b.unifi_controller_id == controller.id
     }
-    existing_networks = {str(b.network): b for b in blocks}
-
-    for d in desired_subnets:
-        supernet = _private_supernet_of(d.network)
-        if supernet is None or supernet in existing_networks:
-            continue
-        parent = IPBlock(
-            space_id=controller.ipam_space_id,
-            network=supernet,
-            name=f"Private {supernet}",
-            description=f"Auto-created as the private-address parent for {d.network}",
-        )
-        db.add(parent)
-        await db.flush()
-        blocks.append(parent)
-        existing_networks[supernet] = parent
-        summary.blocks_created += 1
+    # Rule 9 of docs/features/INTEGRATIONS.md (#7324).
+    summary.blocks_created += await add_private_blocks(
+        db,
+        "unifi_controller_id",
+        controller.id,
+        controller.ipam_space_id,
+        blocks,
+        [d.network for d in desired_subnets],
+    )
 
     # #2577 — only subnets in the controller's own space; anything it owns
     # in another (its old space, after a space change) is released first.
@@ -1313,6 +1286,7 @@ async def reconcile_controller(db: AsyncSession, controller: UnifiController) ->
         )
     )
     await db.commit()
+    await nest_blocks(db, "unifi_controller_id", controller.id, controller.ipam_space_id)
     summary.ok = True
     logger.info(
         "unifi_reconcile_ok",

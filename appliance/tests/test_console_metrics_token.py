@@ -21,6 +21,7 @@ import os
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -157,10 +158,15 @@ def test_a_refused_scrape_renders_as_unavailable(monkeypatch: pytest.MonkeyPatch
 
 
 def test_only_the_process_metrics_are_asked_for(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#6716 — the panel must not make the api build the per-subnet series
-    every few seconds. An older api ignores the parameter."""
+    """#7327 — the panel names the two samples it shows. #6716 —
+    ``business=false`` stays, for an api that predates ``name[]``."""
     console = _console()
     kubectl, api = _Kubectl("tok-1159"), _Api(accepted="tok-1159")
     _wire(monkeypatch, kubectl, api)
     assert console["fetch_api_metrics"]("10.43.0.10")["total"] == 5
-    assert api.urls == ["http://10.43.0.10:8000/metrics?business=false"]
+    url = urllib.parse.urlsplit(api.urls[0])
+    assert url.path == "/metrics"
+    assert urllib.parse.parse_qs(url.query) == {
+        "business": ["false"],
+        "name[]": ["spatiumddi_api_requests_total", "spatiumddi_api_active_requests"],
+    }

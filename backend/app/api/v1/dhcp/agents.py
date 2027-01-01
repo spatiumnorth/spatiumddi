@@ -75,6 +75,7 @@ from app.services.agents.instance_ownership import (
     AGENT_INSTANCE_HEADER,
     claim_poll,
     duplicate_instance_response,
+    end_duplicate_episode,
     is_displaced,
     is_refused,
     lock_agent_name,
@@ -353,9 +354,9 @@ class HAStatusReport(BaseModel):
     ``partner-down`` / ``hot-standby`` / ``load-balancing`` /
     ``backup`` / ``passive-backup`` / ``terminated``).
 
-    ``raw`` carries the full Kea response so future additions like
-    ``unsent-update-count`` / ``in-touch`` show up in the UI without a
-    schema change here.
+    ``raw`` carries the full Kea response. Only the partner's
+    ``communication-interrupted`` is read from it (``_reported_ha_state``);
+    nothing of it is stored.
     """
 
     state: str
@@ -1022,6 +1023,8 @@ async def agent_register(
             server.agent_approved = False
             pending_approval = True
             logger.warning("dhcp_agent_fingerprint_mismatch", server_id=str(server.id))
+        elif server.agent_fingerprint != body.fingerprint:
+            end_duplicate_episode(server)  # #7313
         server.agent_fingerprint = body.fingerprint
         server.driver = body.driver
         server.roles = body.roles
@@ -3527,6 +3530,24 @@ async def agent_mac_sightings(
     return {"recorded": recorded, "new": new_count}
 
 
+def _reported_ha_state(body: HAStatusReport) -> str:
+    """The HA state to store for one report.
+
+    Kea keeps saying ``hot-standby`` / ``load-balancing`` after it has lost its
+    partner and says so only in ``communication-interrupted`` (#7219), so that
+    is stored as ``communications-interrupted``, which the console shows amber.
+    """
+    if body.state not in ("hot-standby", "load-balancing"):
+        return body.state
+    relationships = (body.raw or {}).get("high-availability")
+    first = relationships[0] if isinstance(relationships, list) and relationships else None
+    peers = first.get("ha-servers") if isinstance(first, dict) else None
+    remote = peers.get("remote") if isinstance(peers, dict) else None
+    if isinstance(remote, dict) and remote.get("communication-interrupted") is True:
+        return "communications-interrupted"
+    return body.state
+
+
 def _forget_ha_state(server: DHCPServer) -> bool:
     """#3241: clear the HA state ``server`` last reported. True if it held one."""
     if server.ha_state is None and server.ha_last_heartbeat_at is None:
@@ -3578,7 +3599,7 @@ async def agent_ha_status(
         if _forget_ha_state(server):
             await db.commit()
         return {"status": "not_in_ha"}
-    server.ha_state = body.state
+    server.ha_state = _reported_ha_state(body)
     server.ha_last_heartbeat_at = datetime.now(UTC)
     await db.commit()
     return {"status": "ok"}

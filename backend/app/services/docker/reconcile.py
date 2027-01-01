@@ -48,6 +48,7 @@ from app.services.docker.client import (
     DockerClient,
     DockerClientError,
 )
+from app.services.integration_blocks import add_private_blocks, nest_blocks
 from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
@@ -73,38 +74,6 @@ logger = structlog.get_logger(__name__)
 # Docker-default networks we ignore by default. The first is the
 # unconfigured bridge every daemon ships with — usually noise in IPAM.
 _DEFAULT_SKIP_NAMES = {"bridge", "host", "none", "docker_gwbridge", "ingress"}
-
-# Private-address supernets we auto-create as top-level IPBlocks
-# when a mirrored network falls inside one but no enclosing block
-# exists yet. Keeps the IPAM tree tidy: a 172.20.0.0/16 bridge lands
-# under 172.16.0.0/12 instead of creating its own top-level wrapper.
-# Unowned (no FK) so they persist across integration removal and can
-# be shared between Docker + Kubernetes + manual allocations.
-# Covers RFC 1918 (10/8, 172.16/12, 192.168/16) plus RFC 6598 CGNAT
-# (100.64/10) — the latter isn't strictly RFC 1918 but shows up in
-# container networks often enough (Tailscale, k3s service CIDR on
-# some distros) that it deserves the same treatment.
-_PRIVATE_SUPERNETS = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-]
-
-
-def _private_supernet_of(cidr: str) -> str | None:
-    """Return the private-address supernet that strictly contains
-    ``cidr`` as a string, or ``None``. Only IPv4 ranges — IPv6 ULA
-    detection (fc00::/7) is a future extension.
-    """
-    net = _parse_net(cidr)
-    if net is None or not isinstance(net, ipaddress.IPv4Network):
-        return None
-    for parent in _PRIVATE_SUPERNETS:
-        if net.subnet_of(parent) and net.prefixlen > parent.prefixlen:  # type: ignore[arg-type]
-            return str(parent)
-    return None
-
 
 # Swarm overlay networks we always skip — they're cluster-wide, so
 # per-host mirroring creates duplicate IPAM entries on every node.
@@ -346,26 +315,15 @@ async def _apply_blocks_and_subnets(
     blocks = list(block_rows)
     host_owned_wrappers = {str(b.network): b for b in blocks if b.docker_host_id == host.id}
 
-    # Ensure a private-address supernet exists for every desired CIDR
-    # that falls in a private range (RFC 1918 or RFC 6598 CGNAT).
-    # Auto-created unowned so the block survives host removal and can
-    # be shared with other integrations or manual allocations.
-    existing_networks = {str(b.network): b for b in blocks}
-    for d in desired_subnets:
-        supernet = _private_supernet_of(d.network)
-        if supernet is None or supernet in existing_networks:
-            continue
-        parent = IPBlock(
-            space_id=host.ipam_space_id,
-            network=supernet,
-            name=f"Private {supernet}",
-            description=f"Auto-created as the private-address parent for {d.network}",
-        )
-        db.add(parent)
-        await db.flush()
-        blocks.append(parent)
-        existing_networks[supernet] = parent
-        summary.blocks_created += 1
+    # Rule 9 of docs/features/INTEGRATIONS.md (#7324).
+    summary.blocks_created += await add_private_blocks(
+        db,
+        "docker_host_id",
+        host.id,
+        host.ipam_space_id,
+        blocks,
+        [d.network for d in desired_subnets],
+    )
 
     # #2577 — only subnets in the host's own space; anything it owns in
     # another (its old space, after a space change) is released first.
@@ -710,6 +668,7 @@ async def reconcile_host(db: AsyncSession, host: DockerHost) -> ReconcileSummary
         )
     )
     await db.commit()
+    await nest_blocks(db, "docker_host_id", host.id, host.ipam_space_id)
     summary.ok = True
     logger.info(
         "docker_reconcile_ok",

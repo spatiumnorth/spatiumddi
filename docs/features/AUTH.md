@@ -143,8 +143,8 @@ unknown name, whose time also includes the round trips to the providers.
   `revoke_api_tokens`. `GET /users` carries `api_token_count` per
   user, as does the `list_users` copilot tool. No copilot tool revokes: that
   is a broad-blast-radius credential write. `backend/app/services/api_token_revocation.py`.
-- `admin` / `admin` is seeded on first start with `force_password_change=True`.
-  Reset the password from the CLI with the one-liner in the README.
+- The `admin` account is seeded on first start: `admin` / `admin` with `force_password_change=True` on Compose and Helm, the installer's web UI password with no forced change on an appliance, and `admin` / `admin` with no forced change on the Codespaces demo.
+  Reset the password from the CLI with the one-liner in [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ### Sign-in throttles
 
@@ -374,7 +374,8 @@ session alone doesn't prove and an SSO account has no local password.
   - Superadmin only, and always behind the caller's own step-up
     (`stepup_password`, or `stepup_totp_code` for an account without a
     password). A role that grants user management is not enough. An API
-    token needs write scope and the owner's step-up.
+    token works only if it has no scope limit and no resource binding (any
+    scoped token is refused `403`), and it still needs the owner's step-up.
   - Not for your own account (`400`): turn it off under Account, which
     asks for a current code.
   - Works for external accounts too (their authenticator is only used to
@@ -387,12 +388,15 @@ session alone doesn't prove and an SSO account has no local password.
   - The two-person approval module does not cover it (it covers deletes
     and feature modules), and the Operator Copilot has no tool for it.
   - If no superadmin can sign in, do it on the host: see
+    [Resetting a second factor on the host](../TROUBLESHOOTING.md#resetting-a-second-factor-on-the-host).
+    The password stays as it is. To set a new one as well, use
+    `python -m app.core.recover_admin`: see
     [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 - **A stored factor that can no longer be decrypted** (the install's
-  encryption key changed) answers `409` at sign-in, disable and code
-  regeneration, naming the reset above, the host recipe and restoring the
-  previous key. It counts as no failed attempt. Recovery codes are under
-  the same key.
+  encryption key changed) answers `409` at sign-in, disable, code
+  regeneration and the step-up of an account without a password, naming the
+  reset above and the host recipe. It counts as no failed attempt. Recovery
+  codes are under the same key.
 - **Re-confirming sensitive reveals (#408)**: the secret-reveal
   endpoints (agent keys / SNMP community / appliance kubeconfig / pairing
   codes / block-sync and firewall-feed secrets) re-verify the operator right
@@ -499,6 +503,36 @@ session alone doesn't prove and an SSO account has no local password.
   set up to be tried. While no directory account or mapping reaches superadmin,
   none of this asks. A restored backup brings its providers and their order as
   they were saved.
+
+### The last way in (#7375)
+
+No change may take the install from having a superadmin who can sign in to
+having none. "Can sign in" means an active account that holds superadmin by the
+flag or a `*` / `*` role (not only a time-bound grant) and either has a local
+password, or is linked to a provider that is on and has a group mapping that
+can still give the right at the next sign-in.
+
+These are refused with `409`, naming the way out (make a local account a
+superadmin first): deleting, disabling or demoting an account; changing a
+group's members or roles, or deleting it; editing or deleting a role; turning a
+provider off or deleting it; deleting a mapping or pointing it at another group;
+linking an account to another provider; and a factory reset of users, groups and
+auth providers. Where a local superadmin exists, a broken provider is still
+turned off with no question.
+
+The check reads the database only and never asks a provider. It cannot know
+whether the provider answers, whether it still accepts the person, or whether it
+still reports the external group a mapping names. So two edits that may or may
+not work ask first when every superadmin who can sign in depends on them: a
+provider's connection, attribute or secret change, and a new external group name
+on a mapping. The answer is `409` with `code: "sign_in_risk"`; the dialog asks
+again, and an API caller repeats the request with
+`acknowledge_sign_in_risk: true`.
+
+An install already without such a superadmin is not held back: changes that do
+not make it worse are allowed. A sign-in itself (which replaces an external
+account's groups) and a restore (which brings back the archive's accounts) are
+not checked.
 
 ## External identity providers
 

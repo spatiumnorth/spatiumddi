@@ -8,6 +8,8 @@ end-to-end.
 
 from __future__ import annotations
 
+import ipaddress
+import random
 import uuid
 
 import pytest
@@ -17,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.ipam import IPBlock, IPSpace, Subnet
-from app.services.ipam.free_space import find_free_space
+from app.services.ipam.free_space import _candidates_for_block, find_free_space
 
 
 async def _make_admin(db: AsyncSession) -> tuple[User, str]:
@@ -295,3 +297,61 @@ async def test_candidates_carry_free_addresses_and_min_filter(
     assert len(ok.candidates) == 5
     none = await find_free_space(db_session, min_free_addresses=255, **kw)
     assert none.candidates == []
+
+
+@pytest.mark.asyncio
+async def test_finds_free_behind_a_very_large_taken_range(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A /126 in a /48 whose first /64 is taken: the free ones start at the
+    second /64, and the candidates inside the first are not stepped through.
+    The count stops a step-by-step search at once instead of hanging."""
+    space = await _make_space(db_session)
+    block = IPBlock(space_id=space.id, network="2001:db8:17::/48", name="v6")
+    db_session.add(block)
+    await db_session.flush()
+    db_session.add(
+        Subnet(space_id=space.id, block_id=block.id, network="2001:db8:17::/64", name="busy")
+    )
+    await db_session.flush()
+
+    real = ipaddress.IPv6Network.overlaps
+    calls = 0
+
+    def counted(self: ipaddress.IPv6Network, other: ipaddress.IPv6Network) -> bool:
+        nonlocal calls
+        calls += 1
+        assert calls < 10_000, "candidates are being tried one by one"
+        return real(self, other)
+
+    monkeypatch.setattr(ipaddress.IPv6Network, "overlaps", counted)
+
+    result = await find_free_space(
+        db_session, space_id=space.id, prefix_length=126, address_family=6, count=3
+    )
+
+    assert [c.cidr for c in result.candidates] == [
+        "2001:db8:17:1::/126",
+        "2001:db8:17:1::4/126",
+        "2001:db8:17:1::8/126",
+    ]
+
+
+@pytest.mark.parametrize(("block", "longest"), [("10.0.0.0/22", 30), ("2001:db8::/118", 126)])
+def test_free_candidates_match_trying_every_one(block: str, longest: int) -> None:
+    rng = random.Random(block)
+    net = ipaddress.ip_network(block)
+    for _ in range(300):
+        taken = [
+            rng.choice(list(net.subnets(new_prefix=rng.randint(net.prefixlen, longest))))
+            for _ in range(rng.randrange(6))
+        ]
+        length = rng.randint(net.prefixlen - 1, longest)
+        want_count = rng.randint(1, 8)
+        if length < net.prefixlen:
+            want = []
+        else:
+            want = [
+                c for c in net.subnets(new_prefix=length) if not any(c.overlaps(t) for t in taken)
+            ][:want_count]
+        assert _candidates_for_block(net, taken, length, want_count) == want, (taken, length)

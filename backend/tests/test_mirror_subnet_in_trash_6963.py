@@ -908,6 +908,9 @@ async def test_a_block_in_the_trash_that_keeps_nothing_out(
     await db.commit()
     by_hand = await person.makes_block(source.space_id, NET if case == "has grown" else VPC)
     await source.sync()
+    if PRIVATE not in await _blocks(db, source.space_id):  # as up to #7324
+        db.add(IPBlock(space_id=source.space_id, network=PRIVATE, name=f"Private {PRIVATE}"))
+        await db.commit()
     private = (await _blocks(db, source.space_id))[PRIVATE]
     first = (await _subnets(db, source.space_id))[NET]
     assert first.block_id == by_hand

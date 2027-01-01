@@ -609,7 +609,7 @@ async def test_last_superadmin_check_holds_a_lock_until_commit(
     )
 
     await _user(db_session, superadmin=True)
-    assert await leaves_no_active_superadmin(db_session, lambda m: None) is False
+    assert await leaves_no_active_superadmin(db_session, lambda m: None) is None
 
     probe = "SELECT pg_try_advisory_xact_lock(:k)"
     async with AsyncSession(db_session.bind) as other:

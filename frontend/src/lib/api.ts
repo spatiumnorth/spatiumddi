@@ -611,6 +611,8 @@ export interface DnsSyncMissing {
   expected_value: string;
   zone_id: string;
   zone_name: string;
+  /** #6229 — another address has this name too. */
+  name_taken?: boolean;
 }
 
 export interface DnsSyncMismatch {
@@ -664,6 +666,8 @@ export interface DnsSyncPreview {
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
   reverse_zone_skipped_reason?: string | null;
+  // #6882 — reverse zones that Apply creates before it writes anything.
+  reverse_zones_to_create?: string[];
   /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
    * whose forward zone is served in every view; the other views get none. */
   reverse_view_gap?: string | null;
@@ -710,6 +714,8 @@ export interface DnsSyncSummary {
   held_back?: number;
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
+  // #6882 — reverse zones that Apply creates before it writes anything.
+  reverse_zones_to_create?: string[];
   reverse_view_gap?: string | null;
   zone_warnings?: string[];
 }
@@ -1042,6 +1048,8 @@ export interface IPAddress {
   owner_user_id?: string | null;
   last_seen_at?: string | null;
   last_seen_method?: string | null;
+  /** #6155 — why it cannot be told whether the device is there; else null. */
+  seen_unknown_reason?: string | null;
   tags: Record<string, unknown>;
   custom_fields: Record<string, unknown>;
   // Linkage (§3) — populated by Wave 3 DDNS/DHCP integration.
@@ -1139,6 +1147,8 @@ export interface AddressSearchIdsResponse {
   ids: string[];
   total: number;
   capped: boolean;
+  /** The ids among `ids` that have a DHCP reservation (#7396). */
+  reservation_ids?: string[];
 }
 
 /** Page size ``ipamApi.listAddresses`` reads a whole subnet in (#1256). */
@@ -2297,7 +2307,19 @@ export const ipamApi = {
         /** What the operator should read: updated rows whose DNS could not follow
          *  (#6090), and what changed on DHCP reservations unasked (#6120). */
         warnings?: string[];
+        /** Rows moved under a name that is shared (#6229). */
+        name_warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
+      .then((r) => r.data),
+  /** #6229 — which names a bulk zone change would share. Writes nothing. */
+  previewBulkEditAddresses: (data: {
+    ip_ids: string[];
+    changes: Record<string, unknown>;
+  }) =>
+    api
+      .post<{
+        name_warnings: string[];
+      }>(`/ipam/addresses/bulk-edit/preview`, data)
       .then((r) => r.data),
   backfillReverseZonesSpace: (spaceId: string) =>
     api
@@ -2525,6 +2547,8 @@ export interface ImportPreviewResponse {
   updates: ImportDiffRow[];
   conflicts: ImportDiffRow[];
   errors: ImportDiffRow[];
+  /** Address imports: rows whose DNS name is shared (#6229). */
+  name_warnings?: string[];
 }
 
 export interface ImportCommitResponse {
@@ -2545,6 +2569,7 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  name_warnings?: string[];
   /** Reservation sync refusals, and what it changed unasked (#6120). */
   dhcp_warnings?: string[];
 }
@@ -3409,6 +3434,9 @@ export interface BackupManifestPreviewResponse {
    *  (#5433). Absent from an older server; the manifest carries the same
    *  flag. */
   secrets_excluded?: boolean;
+  /** The archive's Web UI / SSH source restrictions that do not include
+   *  your address; a restore does not apply them (#7376). */
+  access_warnings?: string[];
 }
 
 /** The operator step-up: a local account's password, or an authenticator
@@ -5120,6 +5148,8 @@ export interface AuthProviderUpdate {
   // at sign-in, and in what order.
   stepup_password?: string | null;
   stepup_totp_code?: string | null;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthGroupMapping {
@@ -5144,6 +5174,8 @@ export interface AuthGroupMappingUpdate extends StepUp {
   external_group?: string;
   internal_group_id?: string;
   priority?: number;
+  /** Save although it could leave no superadmin able to sign in (#7375). */
+  acknowledge_sign_in_risk?: boolean;
 }
 
 export interface AuthProviderTestResult {
@@ -5810,6 +5842,11 @@ export interface ZoneMovePreview {
    *  doesn't define (#1316). Non-empty means the commit refuses, for the
    *  same reason as ``acl_names_lost``. */
   key_names_lost: string[];
+  /** #7392 — TSIG key names: another secret or algorithm in the target. */
+  keys_differ?: string[];
+  /** Missing in the target; ``copy_tsig_keys`` takes them along. */
+  keys_copyable?: string[];
+  keys_to_copy?: string[];
   /** #1784 — why the experimental technitium_api target refuses this zone.
    *  Non-null means the commit refuses — not waivable by acknowledgement. */
   technitium_api_refusal?: string | null;
@@ -6011,6 +6048,8 @@ export interface DNSServerSyncResult {
   /** Part of total_pushed that is queued, not yet on the server. */
   total_queued?: number;
   total_push_errors: number;
+  /** Records stored damaged that were repaired or removed (#7436). */
+  total_repaired?: number;
   /** Zones listed on the server via WinRM — windows_dns Path B only.
    * Empty for BIND9 and windows_dns without credentials. */
   zones_on_server: string[];
@@ -6046,13 +6085,15 @@ export interface DNSGroupSyncResult {
   /** Part of total_pushed that is queued, not yet on the server. */
   total_queued?: number;
   total_push_errors: number;
+  total_repaired?: number;
   total_zones_imported: number;
   total_zones_pushed_to_server: number;
   items: DNSPerServerSyncItem[];
 }
 
 /** One server's counts in a finished sync job (#5337). `failed_items` lists
- *  at most 100 zones that failed; the rest are only counted. */
+ *  at most 100 zones that failed, `repaired_items` at most 100 others with
+ *  repaired records (#7436); the rest are only counted. */
 export interface DNSSyncJobServerSummary extends Omit<
   DNSServerSyncResult,
   "items" | "zones_on_server"
@@ -6060,6 +6101,8 @@ export interface DNSSyncJobServerSummary extends Omit<
   zones_on_server_count: number;
   failed_items: DNSZoneSyncItem[];
   failed_items_total: number;
+  repaired_items?: DNSZoneSyncItem[];
+  repaired_items_total?: number;
 }
 
 export type DNSSyncJobStatus =
@@ -6094,6 +6137,7 @@ export interface DNSSyncJob {
   total_pushed: number;
   total_queued: number;
   total_push_errors: number;
+  total_repaired?: number;
   error: string | null;
   result: {
     servers_succeeded: number;
@@ -6126,6 +6170,7 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
     total_pushed: job.total_pushed,
     total_queued: job.total_queued,
     total_push_errors: job.total_push_errors,
+    total_repaired: job.total_repaired,
     total_zones_imported: servers.reduce(
       (n, s) => n + (s.result?.zones_imported.length ?? 0),
       0,
@@ -6143,7 +6188,10 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
         ? {
             ...s.result,
             zones_on_server: [],
-            items: s.result.failed_items,
+            items: [
+              ...s.result.failed_items,
+              ...(s.result.repaired_items ?? []),
+            ],
           }
         : null,
     })),
@@ -7006,6 +7054,9 @@ export interface ZoneTemplateParameter {
   default: string | null;
   placeholder: string | null;
   hint: string | null;
+  /** The text becomes a name target (SRV / MX / CNAME), relative to the zone
+   * without a final dot (#6425). */
+  name_target: boolean;
 }
 
 export interface ZoneTemplate {
@@ -7159,10 +7210,20 @@ export interface ZoneUpdateAcl {
   caps: DynamicUpdateCaps;
   entries: UpdateAclEntry[];
   warnings: string[];
+  // #7389 — each Windows DNS server's own setting of the zone.
+  windows_servers?: WindowsDynamicUpdate[];
+}
+
+export interface WindowsDynamicUpdate {
+  server_name: string;
+  mode: "none" | "secure" | "nonsecure_and_secure" | null;
+  error: string | null;
 }
 
 export interface ZoneUpdateAclReplace {
   dynamic_update_enabled?: boolean | null;
+  // #7389 — "refuse_all" sets a Windows zone to None; nothing else does.
+  windows_updates?: "allow" | "refuse_all" | null;
   entries: UpdateAclEntryInput[];
   // The `version` last read; a stale one answers 409 (#3381). Omitted = unconditional.
   expected_version?: string | null;
@@ -7377,6 +7438,8 @@ export interface ZoneDnssecInfo {
   dnssec_policy_id: string | null;
   dnssec_ds_records: string[];
   dnssec_synced_at: string | null;
+  /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
+  unsigned_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;
@@ -7500,11 +7563,19 @@ export const dnsApi = {
   // #935 — move a zone to another server group. Preview is a pure read
   // and safe to call repeatedly; commit demands the typed zone name plus
   // an acknowledgement for each consequence the preview flagged.
-  previewZoneMove: (groupId: string, zoneId: string, targetGroupId: string) =>
+  previewZoneMove: (
+    groupId: string,
+    zoneId: string,
+    targetGroupId: string,
+    copyTsigKeys = false,
+  ) =>
     api
       .post<ZoneMovePreview>(
         `/dns/groups/${groupId}/zones/${zoneId}/move/preview`,
-        { target_group_id: targetGroupId },
+        {
+          target_group_id: targetGroupId,
+          ...(copyTsigKeys && { copy_tsig_keys: true }),
+        },
       )
       .then((r) => r.data),
   commitZoneMove: (
@@ -7514,6 +7585,7 @@ export const dnsApi = {
       target_group_id: string;
       confirmation_zone_name: string;
       acknowledgements: string[];
+      copy_tsig_keys?: boolean;
     },
   ) =>
     api
@@ -8622,6 +8694,8 @@ export interface DNSImportPreview {
   warnings: string[];
   total_records: number;
   record_type_histogram: Record<string, number>;
+  /** #7266: zones the commit refuses as live at a hosted provider, and why. */
+  provider_refusals?: Record<string, string>;
 }
 
 export interface DNSImportConflictDecision {
@@ -8935,6 +9009,9 @@ export interface DHCPImportPreview {
   mac_blocks?: DHCPImportedMACBlock[];
   /** What commit does to the scopes' enabled state unless told (#6197). */
   activation_note?: string | null;
+  source_server_id?: string | null;
+  /** The target group holds the Windows server: scopes keep its state. */
+  keeps_source_state?: boolean;
 }
 
 export interface DHCPImportConflictDecision {
@@ -9372,6 +9449,8 @@ export interface CutoverTTLPreflightPlan {
   // PowerShell the operator runs on the Windows side — SpatiumDDI never
   // writes TTLs there, and an unexplained one-sided drop is worse than none.
   source_side_instructions: string;
+  // Its way back, a separate script so that one paste cannot run both.
+  source_side_restore_instructions: string;
 }
 
 export interface CutoverLeaseEntry {
@@ -9520,6 +9599,8 @@ export interface CutoverDiscoverSide {
 export interface CutoverDiscoverResult {
   dns: CutoverDiscoverSide;
   dhcp: CutoverDiscoverSide;
+  // Items already on the plan that this discovery linked to a zone / scope.
+  linked: string[];
 }
 
 export interface CutoverItemIn {
@@ -9561,6 +9642,12 @@ export interface CutoverSwitchResult {
   acknowledged_warnings?: CutoverBlocker[];
   records_restored?: number;
   ttl_lowered_at?: string | null;
+  // DHCP way back: holders of a SpatiumDDI lease Windows does not know of.
+  clients_to_check?: {
+    ip_address: string;
+    mac_address: string;
+    hostname: string;
+  }[];
   warnings?: string[];
 }
 
@@ -11330,6 +11417,8 @@ export interface NewDeviceBlockResult {
   mac_address: string;
   blocked_group_ids: string[];
   already_blocked_group_ids: string[];
+  // Part of ``blocked_group_ids``: an earlier block switched on again.
+  reactivated_group_ids: string[];
   // #601 — set when ``block_upstream`` also pushed an L2 quarantine into
   // the active block-sync set (or queued it for two-person approval).
   upstream_block_created: boolean;
@@ -11519,7 +11608,8 @@ export type DHCPStaticAssignmentWrite = Partial<
   >
 > & {
   tags?: Record<string, unknown>;
-  // Take the gateway's address, or one held for another host (#6488, #6489).
+  /** Reserve although the address is the gateway's or another host's (#6488,
+   * #6489), or the name is already in use (#6229). */
   force?: boolean;
 };
 
@@ -11818,6 +11908,8 @@ export interface DHCPLease {
   ends_at: string | null;
   expires_at: string | null;
   last_seen_at: string;
+  /** #6155 — set when its renewals cannot be seen: ``last_seen_at`` says nothing. */
+  seen_unknown_reason?: string | null;
   vendor?: string | null;
   // Issue #112 phase 3 — flag from the curated VoIP-phone vendor list.
   // Drives a Phone icon next to the lease's MAC in the lease table.
@@ -13513,6 +13605,10 @@ export interface ChangeRequest {
   can_approve: boolean;
   /** The server's refusal text when a pending row is not approvable. */
   approve_blocked_reason: string | null;
+  /** Why an "executed" request's change was not carried out (#7424). */
+  not_made?: string | null;
+  /** Why approving would change nothing; only the single GET fills it. */
+  approve_noop_reason?: string | null;
 }
 
 export interface ChangeRequestListParams {

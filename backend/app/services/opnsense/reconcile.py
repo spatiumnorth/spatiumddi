@@ -42,6 +42,7 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.opnsense import OPNsenseRouter
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_blocks import add_private_blocks, nest_blocks
 from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
@@ -72,17 +73,6 @@ from app.services.opnsense.client import (
 )
 
 logger = structlog.get_logger(__name__)
-
-# Private-address supernets — auto-created as unowned top-level
-# IPBlocks when a mirrored CIDR is contained and no enclosing block
-# exists. Same list as the Proxmox / Docker reconcilers so the tree
-# stays consistent across integrations.
-_PRIVATE_SUPERNETS = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-]
 
 _BIGINT_MAX = 2**63 - 1
 
@@ -147,16 +137,6 @@ def _parse_net(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | No
         return ipaddress.ip_network(value, strict=False)
     except (ValueError, TypeError):
         return None
-
-
-def _private_supernet_of(cidr: str) -> str | None:
-    net = _parse_net(cidr)
-    if net is None or not isinstance(net, ipaddress.IPv4Network):
-        return None
-    for parent in _PRIVATE_SUPERNETS:
-        if net.subnet_of(parent) and net.prefixlen > parent.prefixlen:  # type: ignore[arg-type]
-            return str(parent)
-    return None
 
 
 def _lan_total_ips(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> int:
@@ -368,22 +348,15 @@ async def _apply_blocks_and_subnets(
     blocks = list(block_rows)
     router_owned_wrappers = {str(b.network): b for b in blocks if b.opnsense_router_id == router.id}
 
-    existing_networks = {str(b.network): b for b in blocks}
-    for d in desired_subnets:
-        supernet = _private_supernet_of(d.network)
-        if supernet is None or supernet in existing_networks:
-            continue
-        parent = IPBlock(
-            space_id=router.ipam_space_id,
-            network=supernet,
-            name=f"Private {supernet}",
-            description=f"Auto-created as the private-address parent for {d.network}",
-        )
-        db.add(parent)
-        await db.flush()
-        blocks.append(parent)
-        existing_networks[supernet] = parent
-        summary.blocks_created += 1
+    # Rule 9 of docs/features/INTEGRATIONS.md (#7324).
+    summary.blocks_created += await add_private_blocks(
+        db,
+        "opnsense_router_id",
+        router.id,
+        router.ipam_space_id,
+        blocks,
+        [d.network for d in desired_subnets],
+    )
 
     # Classify every subnet in the space: router-owned (update/delete),
     # operator-owned (reuse untouched), or foreign (another integration
@@ -885,6 +858,7 @@ async def reconcile_router(db: AsyncSession, router: OPNsenseRouter) -> Reconcil
         )
     )
     await db.commit()
+    await nest_blocks(db, "opnsense_router_id", router.id, router.ipam_space_id)
     summary.ok = True
     logger.info(
         "opnsense_reconcile_ok",

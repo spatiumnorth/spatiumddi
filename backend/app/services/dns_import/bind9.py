@@ -833,6 +833,8 @@ def _parse_one_zone(
                     # land here with a count; we surface them as a
                     # warning so the operator knows to re-sign via
                     # the zone DNSSEC tab post-import.
+                    if outside := parsed.outside_note(fqdn):
+                        warnings.append(f"Zone {fqdn!r}: {outside}")
                     skipped = dict(parsed.skipped_types)
                     dnssec_skipped = {k: v for k, v in skipped.items() if k in _DNSSEC_RECORDS}
                     if dnssec_skipped:

@@ -891,7 +891,9 @@ async def test_status_change_removes_reservation_in_trash_5651(
         f"/api/v1/ipam/addresses/{row_id}", headers=headers, json={"status": "allocated"}
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["dhcp_static_warning"] is None
+    # #7396: a reservation deleted out of the Trash is named too.
+    note = resp.json()["dhcp_static_warning"]
+    assert "which is in the Trash," in note and "was removed" in note, note
     assert await _trashed_statics(db_session) == []
     row = await db_session.get(IPAddress, uuid.UUID(row_id))
     assert row is not None

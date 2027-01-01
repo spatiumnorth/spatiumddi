@@ -54,6 +54,7 @@ from app.core.permissions import user_has_permission
 from app.db import exists_including_deleted
 from app.drivers._winrm import ps_error_text
 from app.drivers.dns import AGENTLESS_DRIVERS, get_driver, is_agentless
+from app.drivers.dns._cloud_base import CloudDNSTTLNotSetError
 from app.drivers.dns.base import (
     RecordChange,
     RecordChangeRefused,
@@ -1165,9 +1166,17 @@ async def _dispatch_claimed(
                 for job in jobs:
                     op_name = None
                     try:
+                        ttl_refused: CloudDNSTTLNotSetError | None = None
                         for change in job.changes:
                             op_name = change.op
-                            await driver.apply_record_change(server, change)
+                            try:
+                                await driver.apply_record_change(server, change)
+                            except CloudDNSTTLNotSetError as exc:
+                                # The value was written: the rest of the job
+                                # still goes, so the error stays true (#7300).
+                                ttl_refused = exc
+                        if ttl_refused is not None:
+                            raise ttl_refused
                         _record(job, None)
                     except Exception as exc:  # noqa: BLE001 — per-op wire error
                         logger.warning(
@@ -1538,6 +1547,11 @@ async def _retract_zone_removed_mid_dispatch(
                 if r.zone_name == name and (c := _change_from_op_row(r)) is not None
             ]
             zone = DNSZone(id=uuid.uuid4(), group_id=claimed_group_id, name=name)
+            if server.driver == "windows_dns":
+                # #7388 — the deleted row's kind is not known here, and a late
+                # record write cannot make a zone on Windows: only an empty
+                # one may still go.
+                zone.zone_type = "forward"
             if isinstance(driver, CloudDNSDriverBase):
                 changed = await driver.apply_zone_change(
                     server, zone, "delete", managed_records=managed
@@ -1549,7 +1563,8 @@ async def _retract_zone_removed_mid_dispatch(
                 server=str(server.id),
                 driver=server.driver,
                 zone=name,
-                changed=changed is not False,
+                # Text means that the zone was left there (``ZoneLeft``).
+                changed=changed is not False and not isinstance(changed, str),
             )
     except Exception as exc:  # noqa: BLE001 — the dispatch itself already finished
         logger.warning(
@@ -1581,7 +1596,7 @@ AGENTLESS_SWEEP_ZONE_CREATES = 32
 
 
 async def _create_zone_at_provider(
-    server: DNSServer, zone: DNSZone, *, only_ours: bool = False
+    server: DNSServer, zone: DNSZone, *, only_ours: bool = False, take_live: bool = False
 ) -> tuple[str | None, bool]:
     """Create ``zone`` on one agentless server. Returns ``(error, created)``:
     ``error`` is None when the zone is there afterwards; ``created`` is True
@@ -1589,11 +1604,12 @@ async def _create_zone_at_provider(
     "SpatiumDDI created it here" fact (#1771) that a later retire needs.
     Never raises: callers are past a commit.
 
-    A provider that already holds a zone of this name counts as present —
-    whether the driver adopts it (an empty Technitium zone, a Route 53 zone
-    from this row's own earlier attempt) or refuses to adopt it
-    (``CloudDNSConflictError``): either way the record ops have a zone to
-    write into, and a foreign zone is the operator's to resolve.
+    A zone of this name that the driver takes (an empty one, a Route 53 zone
+    from this row's own earlier attempt) counts as present. One it refuses to
+    adopt (``CloudDNSConflictError``) is a live zone nobody was asked about, so
+    that is an error and nothing is written into it (#7266). ``take_live``
+    takes it all the same, for a zone that was read from it (see
+    :func:`_zones_to_take_live`).
 
     ``only_ours`` (a zone an operator made while the server was off, #7084):
     a refusal to adopt stays an error, as it is on the create request of a
@@ -1614,8 +1630,21 @@ async def _create_zone_at_provider(
                 "did not create it. Remove it there, or run Sync with Servers to take it over."
             )
     except CloudDNSConflictError as exc:
-        if only_ours:
-            return ps_error_text(str(exc), 500) or exc.__class__.__name__, False
+        if only_ours or not take_live:
+            logger.warning(
+                "dns.zone.provision_agentless_live",
+                server=str(server.id),
+                zone=zone.name,
+                detail=ps_error_text(str(exc), 500),
+            )
+            # First what to do: the answer is cut to a length.
+            return (
+                ps_error_text(
+                    "nothing was written to it; Sync with Servers takes the zone over. " f"{exc}",
+                    500,
+                ),
+                False,
+            )
         logger.info(
             "dns.zone.provision_agentless_exists",
             server=str(server.id),
@@ -1690,6 +1719,35 @@ async def _servers_sharing_our_copy(
     }
 
 
+async def _zones_to_take_live(
+    s: AsyncSession, zone: DNSZone, servers: Sequence[DNSServer], in_place: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """Those of ``servers`` where a zone found holding records is SpatiumDDI's
+    to write into (#7266):
+
+    * ``zone`` was imported from a provider of that kind and no server has it
+      yet. An import from before #7114 waits for exactly that; a later one is
+      checked before it is committed, and marks the server it was read from.
+    * an earlier zone of this name, now in the Trash, was created there by
+      SpatiumDDI."""
+    rows = await s.scalars(
+        select(DNSZone)
+        .where(
+            DNSZone.group_id == zone.group_id,
+            DNSZone.name == zone.name,
+            DNSZone.id != zone.id,
+            DNSZone.deleted_at.is_not(None),
+        )
+        .execution_options(include_deleted=True)
+    )
+    made = {uuid.UUID(x) for z in rows for x in (z.agentless_created_server_ids or [])}
+    return {
+        srv.id
+        for srv in servers
+        if srv.id in made or (not in_place and zone.import_source == srv.driver)
+    }
+
+
 async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.UUID, str | None]:
     """Create an outstanding zone on its group's enabled agentless servers.
 
@@ -1714,6 +1772,7 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             in_place |= held_back & (
                 moved | await _servers_sharing_our_copy(s, zone, servers, in_place)
             )
+        take_live = await _zones_to_take_live(s, zone, servers, in_place)
         apex: dict[str, Any] | None = None
         if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
             apex = await technitium_api_apex.zone_apex_for(s, zone)
@@ -1751,7 +1810,10 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
                     outcomes[server.id] = None
                 else:
                     outcomes[server.id], made = await _create_zone_at_provider(
-                        server, zone, only_ours=server.id in held_back
+                        server,
+                        zone,
+                        only_ours=server.id in held_back,
+                        take_live=server.id in take_live,
                     )
                     if made:
                         created.append(str(server.id))
@@ -1900,7 +1962,11 @@ async def servers_not_created_by_us(db: AsyncSession, zone: DNSZone) -> set[uuid
 
 
 async def provision_zone_at_agentless_servers(
-    db: AsyncSession, zone: DNSZone, *, read_from: uuid.UUID | None = None
+    db: AsyncSession,
+    zone: DNSZone,
+    *,
+    read_from: uuid.UUID | None = None,
+    imported: bool = False,
 ) -> bool:
     """Have a zone this transaction auto-created reach its group's agentless
     servers (#1932). Returns whether a provider create was queued.
@@ -1918,7 +1984,12 @@ async def provision_zone_at_agentless_servers(
 
     ``read_from`` (an import): the server the zone was just read from. It has
     the zone, so nothing is created there (#7114).
+
+    ``imported``: a hosted server that is off or paused is owed the create, as
+    after Add Zone, so a live zone it turns out to hold is refused (#7266).
     """
+    from app.drivers.dns._cloud_base import CloudDNSDriverBase  # noqa: PLC0415
+
     targets = await _agentless_zone_targets(db, zone.group_id)
     if not targets:
         return False
@@ -1937,7 +2008,18 @@ async def provision_zone_at_agentless_servers(
     # its record ops; the sweep picks the zone up if that process dies.
     zone.agentless_create_due_at = datetime.now(UTC) + AGENTLESS_DISPATCH_GRACE
     await db.flush()
-    await agentless_held.note_in_place(db, zone, have_it)
+    held = [
+        t
+        for t in targets
+        if imported
+        and t.id not in have_it
+        and agentless_held.held_reason(t) is not None
+        and isinstance(get_driver(t.driver), CloudDNSDriverBase)
+    ]
+    if held:
+        await agentless_held.queue_zone_create(db, zone, held, in_place_on=have_it)
+    else:
+        await agentless_held.note_in_place(db, zone, have_it)
     note_zone_provision(db, zone.id)
     _defer_unit(db, _AgentlessUnit(server_id=None, op_rows=[], batched=False, zone_id=zone.id))
     return True

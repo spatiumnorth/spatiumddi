@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import dns.exception
 import dns.grange
@@ -46,15 +47,60 @@ class ZoneParseError(ValueError):
 #: line of a few bytes can name any number of them.
 MAX_GENERATED_RECORDS = 10_000
 
+#: How many names of records outside the zone are kept to be shown (#7404); the
+#: count is always the full one.
+MAX_OUTSIDE_NAMES = 20
+
+OUTSIDE_ZONE_PHRASE = "their names are not in the zone"
+
 
 class _BoundedReader(dns.zonefile.Reader):
-    """dnspython's zone reader, counting what ``$GENERATE`` is asked to make.
+    """dnspython's zone reader, counting what ``$GENERATE`` is asked to make
+    and what it passes over as outside the zone.
 
-    The count sits where the reader runs the directive, not in a scan of the
+    The counts sit where the reader runs the directive, not in a scan of the
     text: the reader also runs one that follows another on the same line.
     """
 
     generated = 0
+    #: Records left out because their name is not in the zone (#7404), and the
+    #: first few of their names.
+    outside = 0
+    outside_names: list[str]
+    #: Whether there are names past the ones kept.
+    outside_more = False
+    #: Records the ``$GENERATE`` line being read names, else 0.
+    _range = 0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.outside_names = []
+
+    def _eat_line(self) -> None:
+        # dnspython calls this for one thing only: a record whose name is not
+        # below the zone's origin, which it drops without a word (#7404).
+        rtype = None
+        while True:
+            token = self.tok.get()
+            if token.is_eol_or_eof():
+                break
+            if rtype is None and token.is_identifier():
+                try:
+                    rtype = dns.rdatatype.from_text(token.value)
+                except Exception:  # noqa: BLE001 - a TTL, class or rdata word
+                    pass
+        # An SOA is never imported as a record, so it is not one left out.
+        if rtype == dns.rdatatype.SOA:
+            return
+        # A $GENERATE stops at its first name outside the zone: the names share
+        # their suffix, so the whole range is outside.
+        self.outside += self._range or 1
+        name = self.last_name.to_text() if self.last_name is not None else "?"
+        if name not in self.outside_names:
+            if len(self.outside_names) < MAX_OUTSIDE_NAMES:
+                self.outside_names.append(name)
+            else:
+                self.outside_more = True
 
     def _generate_line(self) -> None:
         token = self.tok.get()
@@ -63,7 +109,8 @@ class _BoundedReader(dns.zonefile.Reader):
         except Exception:  # noqa: BLE001 - the parse reports it
             pass
         else:
-            self.generated += (stop - start) // step + 1
+            self._range = (stop - start) // step + 1
+            self.generated += self._range
         if self.generated > MAX_GENERATED_RECORDS:
             raise ZoneParseError(
                 f"The $GENERATE lines of this zone file make more than "
@@ -71,17 +118,21 @@ class _BoundedReader(dns.zonefile.Reader):
                 "Use smaller ranges, or import the file in parts."
             )
         self.tok.unget(token)
-        super()._generate_line()  # type: ignore[misc]
+        try:
+            super()._generate_line()  # type: ignore[misc]
+        finally:
+            self._range = 0
 
 
-def _read_zone(text: str, origin: str) -> dns.zone.Zone:
+def _read_zone(text: str, origin: str) -> tuple[dns.zone.Zone, _BoundedReader]:
     """``dns.zone.from_text(..., relativize=False, check_origin=False)`` with
     the bounded reader, which ``from_text`` has no argument for."""
     zone = dns.zone.Zone(origin, dns.rdataclass.IN, relativize=False)
     with zone.writer(True) as txn:
         tokens = dns.tokenizer.Tokenizer(text, "<string>")
-        _BoundedReader(tokens, dns.rdataclass.IN, txn).read()
-    return zone
+        reader = _BoundedReader(tokens, dns.rdataclass.IN, txn)
+        reader.read()
+    return zone, reader
 
 
 @dataclass(frozen=True)
@@ -140,6 +191,22 @@ class ParsedZone:
     soa: ParsedSOA | None
     records: list[ParsedRecord]
     skipped_types: dict[str, int] = field(default_factory=dict)
+    # #7404 — records whose name is not in the zone: how many, and the first
+    # MAX_OUTSIDE_NAMES names.
+    outside_count: int = 0
+    outside_names: list[str] = field(default_factory=list)
+    outside_more: bool = False
+
+    def outside_note(self, zone_name: str) -> str | None:
+        """The line naming the records left out as outside the zone, or None."""
+        if not self.outside_count:
+            return None
+        names = ", ".join(self.outside_names)
+        more = ", and more" if self.outside_more else ""
+        return (
+            f"{self.outside_count} record(s) skipped - {OUTSIDE_ZONE_PHRASE} "
+            f"{zone_name.rstrip('.')}: {names}{more}"
+        )
 
 
 def _normalize_zone_name(name: str) -> str:
@@ -189,7 +256,7 @@ def parse_zone_file(text: str, zone_name: str) -> ParsedZone:
     """
     origin_str = _normalize_zone_name(zone_name)
     try:
-        zone = _read_zone(text, origin_str)
+        zone, reader = _read_zone(text, origin_str)
     except ZoneParseError:
         raise
     except dns.exception.DNSException as exc:
@@ -250,4 +317,11 @@ def parse_zone_file(text: str, zone_name: str) -> ParsedZone:
                     )
                 )
 
-    return ParsedZone(soa=soa, records=records, skipped_types=skipped_types)
+    return ParsedZone(
+        soa=soa,
+        records=records,
+        skipped_types=skipped_types,
+        outside_count=reader.outside,
+        outside_names=reader.outside_names,
+        outside_more=reader.outside_more,
+    )

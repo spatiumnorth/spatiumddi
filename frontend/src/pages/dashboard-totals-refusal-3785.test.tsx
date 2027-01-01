@@ -95,6 +95,16 @@ describe("Dashboard IPv4 totals (#3785)", () => {
     const text = await show("ipam");
     expect(text).toContain("5 / 12");
   });
+
+  // #6427: an imported /29 with its network and broadcast addresses reads
+  // 8 of 6. It has no free address, and takes none from the /24.
+  it("never count an over-full subnet as negative free", async () => {
+    calls["ipamApi.listSubnets"] = () =>
+      Promise.resolve([sub("a", "10.0.0.0/29", 6, 8)]);
+    const text = await show("ipam");
+    expect(text).toContain("0 free");
+    expect(text).not.toContain("-2 free");
+  });
 });
 
 describe("refused ASN / VRF / Domain cards (#3796)", () => {

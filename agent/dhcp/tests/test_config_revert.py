@@ -189,7 +189,7 @@ def test_revert_failure_is_reported_distinctly(
     loop: SyncLoop, agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert _apply(loop, "good") is True
-    # Every -t check from here on fails, including the revert's.
+    # Every -T check from here on fails, including the revert's.
     _reject(monkeypatch, "boom")
     assert _apply(loop, "bad") is False
     assert loop.apply_status.status == STATUS_REVERT_FAILED
@@ -330,7 +330,7 @@ def test_a_daemon_that_accepted_the_refused_bundle_keeps_its_file(
 def test_a_daemon_that_could_not_be_asked_keeps_its_file_when_the_other_refuses(
     loop: SyncLoop, agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its document passed ``-t``, and the file is how it gets it when it
+    """Its document passed ``-T``, and the file is how it gets it when it
     starts: putting the idle one back would leave it silent."""
     _idle_files(agent_cfg)
 

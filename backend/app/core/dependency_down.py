@@ -77,31 +77,42 @@ def _context_chain(exc: BaseException) -> list[BaseException]:
     return seen
 
 
-def is_dependency_down(exc: BaseException) -> bool:
+def is_dependency_down(exc: BaseException, _above: frozenset[int] = frozenset()) -> bool:
     """True when ``exc`` means a dependency did not answer. A group counts
-    only when every leaf does."""
+    only when every leaf does.
+
+    ``_above`` holds the errors this answer is already being asked for. An
+    error that passed a ``BaseHTTPMiddleware`` can have the task group's
+    ``ExceptionGroup`` as its cause, and that group holds the error itself, so
+    following the chain without it never ends (#7556)."""
+    if id(exc) in _above:
+        return False
     if isinstance(exc, BaseExceptionGroup):
-        return is_only_dependency_down(exc)
+        return is_only_dependency_down(exc, _above)
     if isinstance(exc, DEPENDENCY_DOWN_CLASSES):
         return True
     if isinstance(exc, PendingRollbackError):
         if _INVALIDATED_MARKER in str(exc).lower():
             return True
-        return any(is_dependency_down(c) for c in _context_chain(exc)[1:])
+        above = _above | {id(exc)}
+        return any(is_dependency_down(c, above) for c in _context_chain(exc)[1:])
     return is_transient_db_error(exc)
 
 
-def is_only_dependency_down(exc: BaseException) -> bool:
+def is_only_dependency_down(exc: BaseException, _above: frozenset[int] = frozenset()) -> bool:
     """True when ``exc``, or every leaf of it when it is a group, is
     dependency-down."""
     if not isinstance(exc, BaseExceptionGroup):
-        return is_dependency_down(exc)
+        return is_dependency_down(exc, _above)
+    if id(exc) in _above:
+        return False
     # Checked on the group first: for a leaf raised inside the driver's task
     # group it is the GROUP's traceback that carries the driver frames
     # ``is_transient_db_error`` needs; a per-leaf check alone would miss it.
     if is_transient_db_error(exc):
         return True
-    return bool(exc.exceptions) and all(is_only_dependency_down(e) for e in exc.exceptions)
+    above = _above | {id(exc)}
+    return bool(exc.exceptions) and all(is_only_dependency_down(e, above) for e in exc.exceptions)
 
 
 def first_leaf(exc: BaseException) -> BaseException:
