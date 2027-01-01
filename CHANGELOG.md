@@ -165,6 +165,7 @@ It adds one small database migration.
   forward, stub or secondary zone stays there**, and Sync with Servers
   does not mention it. Delete it in DNS Manager: it answers "no such
   name" for names that should be forwarded (#6170).
+- **Changes stop reaching the DNS and DHCP servers after Redis was silent for some seconds, on every kind of install (#7606).** It is rare: Redis has to stop answering for more than ten seconds, for example because its disk stalls, at the moment background jobs end. The worker can then run no more jobs, while its health stays green. The signs are a **Beat** light on the Platform Health card that says "stalled", and new DNS or DHCP changes that are saved and not served. Restart the worker; the waiting changes then go out within minutes. As in 1.1.1.
 - The known issues of 1.1.1 that do not concern Windows still apply.
 
 ### Fixed
