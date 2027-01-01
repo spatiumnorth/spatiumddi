@@ -39,6 +39,7 @@ import { StepUpSection } from "@/components/StepUpSection";
 import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 const TYPE_LABELS: Record<AuthProviderType, string> = {
   ldap: "LDAP / Active Directory",
@@ -1762,6 +1763,11 @@ function MappingsSection({ providerId }: { providerId: string }) {
             <input
               id="auth-providers-external-group-dn"
               value={draftExternal}
+              data-unadded={
+                draftExternal.trim()
+                  ? `The mapping for “${draftExternal.trim()}” is not added yet. Press Add beside it, or clear the box.`
+                  : undefined
+              }
               onChange={(e) => setDraftExternal(e.target.value)}
               placeholder="CN=DDI Admins,OU=Groups,DC=example,DC=com"
               className="mt-1 w-full rounded-md border bg-background px-2 py-1 font-mono text-xs"
@@ -2007,6 +2013,12 @@ function ProviderModal({
       JSON.parse(form.config_json || "{}");
     } catch {
       setJsonError("Connection config is not valid JSON.");
+      return;
+    }
+    // A mapping typed and not added would be dropped (#6919).
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setJsonError(unfinished);
       return;
     }
     setJsonError("");

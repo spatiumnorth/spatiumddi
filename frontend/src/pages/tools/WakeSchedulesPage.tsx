@@ -2908,6 +2908,11 @@ function HolidayStep({
             type="date"
             className={inputCls}
             value={draft}
+            data-unadded={
+              draft
+                ? `The blackout date ${draft} is not added yet. Press Add beside it, or clear the box.`
+                : undefined
+            }
             onChange={(e) => setDraft(e.target.value)}
           />
           <button

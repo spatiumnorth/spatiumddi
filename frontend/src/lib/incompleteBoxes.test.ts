@@ -27,6 +27,13 @@ describe("unfinished date and number boxes (#6918)", () => {
     );
   });
 
+  it("keeps a row that was filled and not added (#6919)", () => {
+    document.body.innerHTML = `<div role="dialog">
+      <input data-unadded="The alias is not added yet.">
+    </div>`;
+    expect(() => assertBoxesComplete()).toThrow("not added yet");
+  });
+
   it("leaves a filter outside a dialog alone", () => {
     document.body.innerHTML = `<input id="f" type="date">`;
     halfTyped("#f");

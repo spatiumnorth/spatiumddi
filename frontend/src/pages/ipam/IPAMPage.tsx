@@ -11898,6 +11898,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                   className={cn(inputCls, "flex-1 min-w-0")}
                   placeholder="alias name (e.g. www, mail)"
                   value={newAliasName}
+                  data-unadded={
+                    newAliasName.trim()
+                      ? `The alias “${newAliasName.trim()}” is not added yet. Press Add beside it, or clear the box.`
+                      : undefined
+                  }
                   onChange={(e) => setNewAliasName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && newAliasName.trim()) {

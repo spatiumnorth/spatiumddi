@@ -240,6 +240,7 @@ import {
 } from "@/lib/approvalQueue";
 import { countNoun } from "@/lib/count-noun";
 import { useTestResult } from "@/lib/testResult";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -3055,6 +3056,11 @@ function DnssecCard({
                 onChange={(e) => setPolicyId(e.target.value)}
                 className="min-w-0 max-w-full rounded border bg-background px-2 py-1 text-xs"
                 aria-label="DNSSEC signing policy"
+                data-unadded={
+                  policyId
+                    ? "The DNSSEC signing policy is picked and the zone is not signed. Press Sign zone, or set the picker back to the default policy."
+                    : undefined
+                }
                 title="DNSSEC signing policy (applied by BIND9 and Technitium; PowerDNS ignores it)"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
               >
@@ -3453,10 +3459,13 @@ function ZoneModalForm({
     primaryNsErr !== null && (!zone || primaryNs !== (zone.primary_ns ?? ""));
 
   const mut = useMutation({
-    mutationFn: (d: Record<string, unknown>) =>
-      zone
+    mutationFn: (d: Record<string, unknown>) => {
+      // A signing policy picked and not applied would be dropped (#6919).
+      assertBoxesComplete();
+      return zone
         ? dnsApi.updateZone(groupId, zone.id, d)
-        : dnsApi.createZone(groupId, d),
+        : dnsApi.createZone(groupId, d);
+    },
     onSuccess: (saved) => {
       if (zone) patchCachedRow(qc, ["dns-zones", groupId], saved);
       qc.invalidateQueries({ queryKey: ["dns-zones", groupId] });

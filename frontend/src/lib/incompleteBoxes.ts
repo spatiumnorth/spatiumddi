@@ -12,8 +12,15 @@ function nameOf(box: HTMLInputElement): string {
   return label ? `“${label}”` : "A date or number box";
 }
 
-/** What to say about an unfinished box in the open dialog, or null. */
+/**
+ * What to say about an unfinished box in the open dialog, or null.
+ *
+ * A row with its own small Add button marks its box with ``data-unadded``
+ * while it holds something: the dialog's Save would drop it (#6919).
+ */
 export function incompleteBoxMessage(): string | null {
+  const unadded = document.querySelector('[role="dialog"] [data-unadded]');
+  if (unadded) return unadded.getAttribute("data-unadded");
   for (const box of document.querySelectorAll<HTMLInputElement>(BOXES)) {
     if (!box.validity.badInput) continue;
     const what =
