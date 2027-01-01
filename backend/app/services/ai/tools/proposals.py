@@ -492,7 +492,9 @@ async def propose_allocate_multicast_group(
         "click Approve to apply — the reservation propagates to the "
         "Kea / Windows DHCP backend. Pass scope_id (UUID), ip_address "
         "(must lie inside the scope), mac_address; hostname + "
-        "description are optional. Use when the operator says 'pin "
+        "description are optional. A hostname another address already uses is "
+        "refused unless force=true, which you set only when the operator says "
+        "two addresses should share the name. Use when the operator says 'pin "
         "11:22:33:44:55:66 to 10.0.0.7 in the corp scope'."
     ),
     args_model=CreateDHCPStaticArgs,

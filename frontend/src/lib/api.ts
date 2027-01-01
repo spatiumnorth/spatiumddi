@@ -611,6 +611,8 @@ export interface DnsSyncMissing {
   expected_value: string;
   zone_id: string;
   zone_name: string;
+  /** #6229 — another address has this name too. */
+  name_taken?: boolean;
 }
 
 export interface DnsSyncMismatch {
@@ -2297,7 +2299,19 @@ export const ipamApi = {
         /** What the operator should read: updated rows whose DNS could not follow
          *  (#6090), and what changed on DHCP reservations unasked (#6120). */
         warnings?: string[];
+        /** Rows moved under a name that is shared (#6229). */
+        name_warnings?: string[];
       }>(`/ipam/addresses/bulk-edit`, data)
+      .then((r) => r.data),
+  /** #6229 — which names a bulk zone change would share. Writes nothing. */
+  previewBulkEditAddresses: (data: {
+    ip_ids: string[];
+    changes: Record<string, unknown>;
+  }) =>
+    api
+      .post<{
+        name_warnings: string[];
+      }>(`/ipam/addresses/bulk-edit/preview`, data)
       .then((r) => r.data),
   backfillReverseZonesSpace: (spaceId: string) =>
     api
@@ -2525,6 +2539,8 @@ export interface ImportPreviewResponse {
   updates: ImportDiffRow[];
   conflicts: ImportDiffRow[];
   errors: ImportDiffRow[];
+  /** Address imports: rows whose DNS name is shared (#6229). */
+  name_warnings?: string[];
 }
 
 export interface ImportCommitResponse {
@@ -2545,6 +2561,7 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  name_warnings?: string[];
   /** Reservation sync refusals, and what it changed unasked (#6120). */
   dhcp_warnings?: string[];
 }
@@ -11519,7 +11536,8 @@ export type DHCPStaticAssignmentWrite = Partial<
   >
 > & {
   tags?: Record<string, unknown>;
-  // Take the gateway's address, or one held for another host (#6488, #6489).
+  /** Reserve although the address is the gateway's or another host's (#6488,
+   * #6489), or the name is already in use (#6229). */
   force?: boolean;
 };
 

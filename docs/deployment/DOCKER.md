@@ -90,32 +90,17 @@ Access the UI at `http://your-host-or-ip:8077/` (or `http://localhost:8077/` if 
 
 ## 4. Resetting the Admin Password (CLI)
 
-If the admin password is lost, reset it directly against the database inside the API container:
+If no superadmin can sign in, recover an account from inside the API container:
 
 ```bash
-docker compose exec api python - <<'EOF'
-from app.core.security import hash_password
-import asyncio
-from sqlalchemy import update
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(
-            update(User)
-            .where(User.username == "admin")
-            .values(
-                hashed_password=hash_password("NewPassword123!"),
-                force_password_change=True,
-            )
-        )
-        await db.commit()
-        print("Password reset OK")
-
-asyncio.run(reset())
-EOF
+# in a terminal: asks for the new password
+docker compose exec api python -m app.core.recover_admin --username admin
+# without a terminal: -T, and have the password generated and printed once
+docker compose exec -T api python -m app.core.recover_admin --username admin --generate-password
 ```
+
+What it changes, the other options and the refusals are in
+[Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ---
 
