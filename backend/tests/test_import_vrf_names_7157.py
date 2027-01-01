@@ -1606,6 +1606,53 @@ async def test_phpipam_two_vrfs_with_one_rd_stay_two(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("names", [("RED", "BLUE"), ("MGMT", "MGMT")])
+async def test_phpipam_a_new_vrf_does_not_take_the_one_with_its_rd(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch, names: tuple[str, str]
+) -> None:
+    """Only the second one is here, and the new one is before it in the plan."""
+    _phpipam_has(monkeypatch, *names, rds=(ACME, ACME), gone=_UMBRELLA)
+    await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+    hosts, linked = await _hosts(db_session), await _links(db_session)
+
+    _phpipam_has(monkeypatch, *names, rds=(ACME, ACME))
+    plan = await _phpipam_preview(db_session)
+    await _commit(db_session, admin, plan, "per_section")
+
+    assert len(plan.vrfs) == 2
+    assert await _vrfs(db_session) == {v.name: ACME for v in plan.vrfs}
+    links = {s.name: s.vrf_name and f"{s.vrf_name} {ACME}" for s in plan.spaces}
+    assert await _links(db_session) == links == linked | links
+    after = await _hosts(db_session)
+    assert {space: after.pop(space) for space in hosts} == hosts
+    assert list(after.values()) == [["acme10", "acme11"]]
+
+
+@pytest.mark.asyncio
+async def test_phpipam_vrfs_with_one_rd_can_be_imported_again(
+    db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A section that is in one of the two alone is linked to that one."""
+    monkeypatch.setattr(ipam_preview, "PhpipamClient", _Phpipam)
+    monkeypatch.setattr(_Phpipam, "names", ("RED", "BLUE"))
+    monkeypatch.setattr(_Phpipam, "rds", (ACME, ACME))
+    apart = {
+        "Customers / RED": ["acme10", "acme11"],
+        "Customers / BLUE": ["umbrella10", "umbrella12"],
+        "Umbrella only": ["umbrella20"],
+    }
+    for _ in range(2):
+        done = await _commit(db_session, admin, await _phpipam_preview(db_session), "per_section")
+        assert await _hosts(db_session) == apart
+    assert done.total_created == 0
+    assert await _links(db_session) == {
+        "Customers / RED": f"RED {ACME}",
+        "Customers / BLUE": f"BLUE {ACME}",
+        "Umbrella only": f"BLUE {ACME}",
+    }
+
+
+@pytest.mark.asyncio
 async def test_phpipam_vrfs_with_one_rd_that_shared_a_vrf_can_be_imported_again(
     db_session: AsyncSession, admin: User, monkeypatch: pytest.MonkeyPatch
 ) -> None:
