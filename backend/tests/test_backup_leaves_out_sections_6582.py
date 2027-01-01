@@ -637,10 +637,10 @@ def test_the_preview_says_what_the_archive_leaves_out() -> None:
     old = archive_mod.manifest_preview_payload(_zip(included_sections=["all_persistent"]))
     assert old["left_out_sections"] == []
     # The preview of an archive at a destination has a schema of its own, which
-    # drops what it does not name.
+    # drops what it does not name. It may name more: a route can add to this.
     from app.api.v1.backup.targets import ArchiveManifestPreviewResponse
 
-    assert set(ArchiveManifestPreviewResponse.model_fields) == set(new)
+    assert set(new) <= set(ArchiveManifestPreviewResponse.model_fields)
 
 
 @pytest.mark.parametrize(
