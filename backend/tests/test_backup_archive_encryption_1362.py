@@ -208,6 +208,7 @@ async def test_new_target_defaults_to_unencrypted_and_changes_are_audited(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     headers = await _headers(db_session)
+    confirm = {"stepup_password": "password123"}
     res = await client.post(
         "/api/v1/backup/targets",
         json={
@@ -215,6 +216,7 @@ async def test_new_target_defaults_to_unencrypted_and_changes_are_audited(
             "kind": "local_volume",
             "config": {"path": "/var/lib/spatiumddi/backups"},
             "passphrase": PASSPHRASE,
+            **confirm,
         },
         headers=headers,
     )
@@ -230,21 +232,25 @@ async def test_new_target_defaults_to_unencrypted_and_changes_are_audited(
             "config": {"path": "/var/lib/spatiumddi/backups"},
             "passphrase": PASSPHRASE,
             "encrypt_archive": True,
+            **confirm,
         },
         headers=headers,
     )
     assert res.status_code in (200, 201), res.text
     assert res.json()["encrypt_archive"] is True
 
-    res = await client.patch(
-        f"/api/v1/backup/targets/{body['id']}", json={"encrypt_archive": True}, headers=headers
-    )
+    url = f"/api/v1/backup/targets/{body['id']}"
+    res = await client.patch(url, json={"encrypt_archive": True}, headers=headers)
+    assert res.status_code == 403, res.text
+    res = await client.patch(url, json={"encrypt_archive": True, **confirm}, headers=headers)
     assert res.status_code == 200, res.text
     assert res.json()["encrypt_archive"] is True
     rows = (
         await db_session.execute(
             select(AuditLog).where(
-                AuditLog.resource_type == "backup_target", AuditLog.action == "update"
+                AuditLog.resource_type == "backup_target",
+                AuditLog.action == "update",
+                AuditLog.result == "success",
             )
         )
     ).scalars()
