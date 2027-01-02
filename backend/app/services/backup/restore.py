@@ -579,6 +579,11 @@ _COMMITTED = (
     "the restore's transaction was committed, so the archive has been applied, wholly "
     "or in part. Check the data against the pre-restore safety dump, or restore that dump"
 )
+# A replay keeps a lock for every table, index and constraint until its end, and
+# PostgreSQL has room for a fixed number of them (#7648). Looked for by the name
+# of the setting: the message itself comes in the server's language.
+_LOCK_TABLE_SETTING = "max_locks_per_transaction"
+_LOCK_TABLE_REASON = "PostgreSQL has no room for all the locks a restore takes"
 # How long the end of a replay is asked for before it counts as not known.
 _END_CHECK_SECONDS = 15
 
@@ -933,6 +938,12 @@ async def _replay_clean(
         else:
             detail = f"replay failed (psql exit {psql.returncode}): {_error_excerpt(stderr_text)}"
             reason = f"the dump did not replay (psql exit {psql.returncode})"
+            if _LOCK_TABLE_SETTING in stderr_text:
+                reason = f"{_LOCK_TABLE_REASON} ({_LOCK_TABLE_SETTING})"
+                detail = (
+                    f"{_LOCK_TABLE_REASON}. Set {_LOCK_TABLE_SETTING} to 256 or more on the "
+                    f"database server, restart PostgreSQL, and restore this archive again. {detail}"
+                )
             clean = BackupRestoreError(f"{detail}; nothing was applied", audit_reason=reason)
             if _CLIENT_COMMAND_RE.search(stderr_text):
                 clean = BackupRestoreError(
