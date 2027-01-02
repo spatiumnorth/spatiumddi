@@ -18,7 +18,7 @@ columns first, so each step may run again after an interrupted build, and an
 index such a build left unfinished is dropped and built anew.
 
 Revision ID: b9b98b65f49c
-Revises: a4c7e1b92d63
+Revises: d5b2c7e41a96
 Create Date: 2026-11-21 12:00:00.000000
 """
 
@@ -26,7 +26,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b9b98b65f49c"
-down_revision = "a4c7e1b92d63"
+down_revision = "d5b2c7e41a96"
 branch_labels = None
 depends_on = None
 

@@ -821,6 +821,94 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
     return clauses
 
 
+#: ``check-names`` modes a zone may carry (#3582). BIND's own default for a
+#: primary zone is ``fail``, which is also what the agent validates with.
+_CHECK_NAMES_CHOICES = frozenset({"fail", "warn", "ignore"})
+#: Largest ``max-records-per-type`` rendered (BIND takes a uint32; 0 = no limit).
+_MAX_RECORDS_PER_TYPE_CEILING = 1_000_000
+
+
+def _zone_check_names_mode(zone: dict[str, Any]) -> str | None:
+    """The zone's own ``check-names`` mode, or None to leave BIND's default."""
+    mode = str(zone.get("check_names") or "").strip().lower()
+    return mode if mode in _CHECK_NAMES_CHOICES else None
+
+
+def _zone_limit_clauses(zone: dict[str, Any]) -> str:
+    """``check-names`` / ``max-records-per-type`` for a primary zone (#3582).
+
+    Each is emitted only when the zone carries its own value, so a zone that
+    sets neither renders exactly as before and keeps BIND's defaults (fail,
+    100 records per type).
+    """
+    clauses = ""
+    mode = _zone_check_names_mode(zone)
+    if mode is not None:
+        clauses += f"check-names {mode}; "
+    limit = zone.get("max_records_per_type")
+    if (
+        isinstance(limit, int)
+        and not isinstance(limit, bool)
+        and 0 <= limit <= _MAX_RECORDS_PER_TYPE_CEILING
+    ):
+        clauses += f"max-records-per-type {limit}; "
+    return clauses
+
+
+#: A primary stanza's own ``_zone_limit_clauses``, which close it (#3582).
+_LIMIT_CLAUSES = re.compile(
+    r"(?:check-names (fail|warn|ignore); )?(?:max-records-per-type (\d+); )?(?=\};\s*$)"
+)
+
+
+def _stanza_limits(stanza: str | None) -> tuple[str | None, int | None]:
+    """A stanza's own ``check-names`` mode and ``max-records-per-type``."""
+    match = _LIMIT_CLAUSES.search(stanza or "")
+    if match is None:
+        return None, None
+    return match.group(1), None if match.group(2) is None else int(match.group(2))
+
+
+def _limits_tightened(old: str | None, new: str | None) -> bool:
+    """Whether the stanza ``new`` can refuse a zone file that loaded under the
+    stanza ``old``."""
+    old_mode, old_limit = _stanza_limits(old)
+    new_mode, new_limit = _stanza_limits(new)
+    if old_mode in ("warn", "ignore") and new_mode in (None, "fail"):
+        return True
+    default = _BIND_DEFAULT_MAX_RECORDS_PER_TYPE
+    was = default if old_limit is None else old_limit
+    now = default if new_limit is None else new_limit
+    return now != 0 and (was == 0 or now < was)
+
+
+#: BIND 9.20's own ``max-records-per-type`` when the zone does not set one.
+_BIND_DEFAULT_MAX_RECORDS_PER_TYPE = 100
+
+
+def _rrset_over_limit(sizes: dict[str, int], zone_limit: Any) -> str | None:
+    """Why a render cannot load under ``max-records-per-type``, else None.
+
+    named refuses a zone with more records of one type at one name than the
+    limit (the zone's own, else 100; 0 = none), and ``named-checkzone`` does
+    not apply it (#3582), so the agent counts what it rendered.
+    """
+    if isinstance(zone_limit, int) and not isinstance(zone_limit, bool) and zone_limit >= 0:
+        limit = zone_limit
+    else:
+        limit = _BIND_DEFAULT_MAX_RECORDS_PER_TYPE
+    if limit == 0 or not sizes:
+        return None
+    key, size = max(sizes.items(), key=lambda kv: (kv[1], kv[0]))
+    if size <= limit:
+        return None
+    owner, _, rtype = key.rpartition(" ")
+    return (
+        f"{owner} holds {size} {rtype} records, more than max-records-per-type "
+        f"{limit}; named would refuse to load the zone"
+    )
+
+
 def _zone_update_forwarding_clause(zone: dict[str, Any]) -> str:
     """A secondary zone's own ``allow-update-forwarding`` clause (#3570).
 
@@ -891,7 +979,13 @@ def _render_allow_transfer(
     return f'{clause} {transport}{{ {" ".join(items)} }}; '
 
 
-_UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
+_UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard"})
+#: The ``self`` family (``self`` / ``selfsub`` / ``selfwild``) matches on the signing identity alone. BIND ignores
+#: the rule's name field and refuses one that is not the identity itself
+#: ("identity and name fields are not the same"), so ``.`` is rendered (#3582).
+#: ``tcp-self`` / ``6to4-self`` (they trust a TCP source address) and ``external``
+#: (needs a daemon) are deliberately not offered.
+_UPDATE_POLICY_IDENTITY_SCOPES = frozenset({"self", "selfsub", "selfwild"})
 
 
 def _zone_needs_update_policy(zone: dict[str, Any]) -> bool:
@@ -947,6 +1041,8 @@ def _render_update_policy(
             if not name:
                 continue  # required by validation; skip defensively
             lines.append(f"{action} {identity} {scope} {name}{type_suffix};")
+        elif scope in _UPDATE_POLICY_IDENTITY_SCOPES:
+            lines.append(f"{action} {identity} {scope} .{type_suffix};")
         else:  # zonesub (default) — whole zone, no name
             lines.append(f"{action} {identity} zonesub{type_suffix};")
     if not lines:
@@ -2981,8 +3077,13 @@ def _stanza_signed(stanza: str | None) -> bool:
     return bool(stanza and _SIGNING_CLAUSE.search(stanza))
 
 
-def _unsign_stanzas(tree: Path, zones: Collection[tuple[str, str | None]]) -> None:
-    """Take the signing out of these zones' stanzas in ``tree``'s named.conf."""
+def _edit_stanzas(
+    tree: Path,
+    zones: Collection[tuple[str, str | None]],
+    edit: Callable[[tuple[str, str | None], str], str],
+) -> None:
+    """Put ``edit(zone, line)`` in place of each of these zones' stanzas in
+    ``tree``'s named.conf."""
     conf = tree / "named.conf"
     out: list[str] = []
     view: str | None = None
@@ -2991,10 +3092,17 @@ def _unsign_stanzas(tree: Path, zones: Collection[tuple[str, str | None]]) -> No
         if opened:
             view = opened.group(1)
         stanza = _ZONE_STANZA_LINE.match(line)
-        if stanza and (stanza.group(1).rstrip("."), view) in zones:
-            line = _SIGNING_CLAUSE.sub("", line)
+        if stanza:
+            zv = (stanza.group(1).rstrip("."), view)
+            if zv in zones:
+                line = edit(zv, line)
         out.append(line)
     conf.write_text("".join(out))
+
+
+def _unsign_stanzas(tree: Path, zones: Collection[tuple[str, str | None]]) -> None:
+    """Take the signing out of these zones' stanzas in ``tree``'s named.conf."""
+    _edit_stanzas(tree, zones, lambda _zv, line: _SIGNING_CLAUSE.sub("", line))
 
 
 def _zone_file_line(path: Path, reason: str) -> str:
@@ -4601,11 +4709,24 @@ class Bind9Driver(DriverBase):
     #: the zone needs is longer than the file system allows (#3672). Held back
     #: like a zone named-checkzone refuses: not served, everything else applies.
     _unwritable_zones: tuple[HeldZone, ...] = ()
+    #: ``{zone file (relative): check-names mode}`` for the zones that set one,
+    #: re-filled by every render; ``named-checkzone`` is run with it (#3582).
+    _zone_check_names: dict[str, str] | None = None
+    #: ``{staged zone file: reason}`` for the zones whose render holds more
+    #: records of one type at one name than the zone's ``max-records-per-type``
+    #: allows; re-filled by every render and read by the zone check (#3582).
+    _over_limit_zones: dict[str, str] | None = None
+    #: ``{zone file (relative): max-records-per-type}`` for the zones that set
+    #: one, re-filled by every render.
+    _zone_max_records: dict[str, Any] | None = None
 
     def render(self, bundle: dict[str, Any]) -> None:
         bundle = _deny_zone_losses(_without_zone_indexes(bundle))
         self._skipped_records = set()
         self._unwritable_zones = ()
+        self._zone_check_names = {}
+        self._zone_max_records = {}
+        self._over_limit_zones = {}
         self._learned_rrsets = {}
         # The RPZ zones this render makes dynamic, by file (#4191).
         self._rpz_update_keys = {}
@@ -4959,13 +5080,24 @@ class Bind9Driver(DriverBase):
                     f"{_zone_statistics_clause(zone)}"
                     f"{_zone_notify_clauses(zone)}"
                     f"{_zone_update_forwarding_clause(zone) if bind_type == 'slave' else ''}"
-                    "};\n"
+                    f"{_zone_limit_clauses(zone)}}};\n"
                 )
             # Relative path inside the rendered tree; absolute path written
             # into named.conf so BIND9 doesn't resolve against its
             # `directory` (/var/cache/bind, not our rendered tree).
             rel_zfile = f"zones/{file_prefix}{_zone_fname(zname.rstrip('.'))}.db"
             abs_zfile = self.state_dir / self.rendered_dir_name / rel_zfile
+            # The checker must judge the file as named will load it (#3582).
+            mode = _zone_check_names_mode(zone)
+            if mode is not None:
+                if self._zone_check_names is None:
+                    self._zone_check_names = {}
+                self._zone_check_names[rel_zfile] = mode
+            limit = zone.get("max_records_per_type")
+            if limit is not None:
+                if self._zone_max_records is None:
+                    self._zone_max_records = {}
+                self._zone_max_records[rel_zfile] = limit
             # Coarse allow-update (IP + TSIG) unless the ACL needs the
             # fine-grained update-policy path (name-scope / per-type / deny).
             if _zone_needs_update_policy(zone):
@@ -5027,7 +5159,7 @@ class Bind9Driver(DriverBase):
                 f'zone "{zname}" {{ type master; file "{abs_zfile}"; '
                 f"{_zone_statistics_clause(zone)}"
                 f"{update_clause}{allow_transfer}{dnssec_clause}"
-                f"{_zone_notify_clauses(zone)}}};\n"
+                f"{_zone_notify_clauses(zone)}{_zone_limit_clauses(zone)}}};\n"
             )
 
         def _rpz_stanza(bl: dict[str, Any], file_prefix: str) -> str:
@@ -5514,6 +5646,7 @@ class Bind9Driver(DriverBase):
         origin = (zone.get("name") or "").rstrip(".").lower() + "."
         # #2850 — RRset key -> whether every row of it is an ingest mirror.
         learned: dict[str, bool] = {}
+        rrset_sizes: dict[str, int] = {}
         for rec in zone.get("records", []) or []:
             # A record's own TTL wins, 0 included (#1382): 0 is how an operator
             # says "do not cache this" through a cut-over, and ``or`` served it
@@ -5598,8 +5731,14 @@ class Bind9Driver(DriverBase):
                 continue
             lines.append(f"{name_field} {rec_ttl} IN {rtype} {value}")
             key = f"{_canon_owner(name_field, origin)} {rtype}"
+            rrset_sizes[key] = rrset_sizes.get(key, 0) + 1
             learned[key] = learned.get(key, True) and bool(rec.get("learned"))
         path.write_text("\n".join(lines) + "\n")
+        over = _rrset_over_limit(rrset_sizes, zone.get("max_records_per_type"))
+        if over is not None:
+            if self._over_limit_zones is None:
+                self._over_limit_zones = {}
+            self._over_limit_zones[str(path)] = over
         if zone.get("dynamic_update_enabled"):
             # What the control plane owns in this zone, for the next render to
             # tell its deletions from a third party's records (#2850).
@@ -6096,16 +6235,24 @@ class Bind9Driver(DriverBase):
         ]
         small = [zv for zv in rest if zv not in set(large)]
         refused: dict[tuple[str, str | None], str] = {}
+        # ``named-checkzone`` does not apply max-records-per-type (#3582), so
+        # a zone over it passes every check and then fails to load in named.
+        # Hold it like one the checker refused: the last good copy keeps
+        # serving, and the reason reaches the control plane.
+        for zv in targets:
+            over = (self._over_limit_zones or {}).get(str(new_dir / _zone_rel(*zv)))
+            if over is not None:
+                refused[zv] = over
         verdicts = _parallel_map(
             lambda zv: self._checkzone(new_dir, zv, signed=zv in signed), small
         )
         for zv, reason in zip(small, verdicts):
             if reason is not None:
-                refused[zv] = reason
+                refused.setdefault(zv, reason)
         for zv in large:
             reason = self._checkzone(new_dir, zv, signed=zv in signed)
             if reason is not None:
-                refused[zv] = reason
+                refused.setdefault(zv, reason)
         unsigned = self._hold_signing(new_dir, last_tree, signed, live_stanzas, refused)
         self._ttl_checked = frozenset(
             _zone_rel(*zv)
@@ -6180,8 +6327,54 @@ class Bind9Driver(DriverBase):
                     "served. Every other change in the config applied."
                 ),
             )
+        held = self._keep_old_limits(new_dir, last_tree, held)
         # After any zone the render could not write at all (#3672).
         self.held_back = (*self.held_back, *unsigned, *held)
+
+    def _keep_old_limits(
+        self,
+        new_dir: Path,
+        old_tree: Path,
+        held: list[HeldZone],
+        sources: Mapping[tuple[str, str | None], tuple[str, str | None]] | None = None,
+    ) -> list[HeldZone]:
+        """Keep the old ``check-names`` / ``max-records-per-type`` of each held
+        zone whose settings were tightened; returns ``held`` saying so (#3582).
+
+        The copy it is held on loaded under the old settings and may not load
+        under the new ones. named would then refuse to thaw the zone, leaving
+        it frozen, and would not serve it after its next start. The stanza
+        differs from the render's until the zone's records fit, so every later
+        apply checks it again.
+        """
+        old = _zone_stanzas(old_tree)
+        new = _zone_stanzas(new_dir)
+        keep: dict[tuple[str, str | None], str] = {}
+        for h in held:
+            zv = (h.zone, h.view)
+            was = old.get((sources or {}).get(zv, zv))
+            if h.served and was and zv in new and _limits_tightened(was, new[zv]):
+                clauses = _LIMIT_CLAUSES.search(was)
+                keep[zv] = clauses.group(0) if clauses else ""
+        if not keep:
+            return held
+        _edit_stanzas(
+            new_dir,
+            keep.keys(),
+            lambda zv, line: _LIMIT_CLAUSES.sub(keep[zv], line, count=1),
+        )
+        return [
+            (
+                h._replace(
+                    reason=h.reason
+                    + " (its check-names / max-records-per-type setting was tightened; "
+                    "the zone keeps the old setting until its records fit the new one)",
+                )
+                if (h.zone, h.view) in keep
+                else h
+            )
+            for h in held
+        ]
 
     def _stage_last_good(self, zname: str, last_good: Path, new_dir: Path, rel: str) -> bool:
         """Stage a refused zone's last good copy: the file AND the journal
@@ -6314,7 +6507,7 @@ class Bind9Driver(DriverBase):
                 "-i",
                 "none",
                 "-k",
-                "fail",
+                (self._zone_check_names or {}).get(rel, "fail"),
                 *(["-l", str(_SIGNED_ZONE_MAX_TTL)] if signed else []),
                 zname,
                 str(new_dir / rel),
@@ -6427,7 +6620,9 @@ class Bind9Driver(DriverBase):
                 path = str(new_dir / _zone_rel(zname, view))
                 if not (_conf_safe(zname) and _conf_safe(path)):
                     return None
-                lines.append(f'zone "{zname}" {{ type master; file "{path}"; }};')
+                mode = (self._zone_check_names or {}).get(_zone_rel(zname, view))
+                names = f" check-names {mode};" if mode else ""
+                lines.append(f'zone "{zname}" {{ type master; file "{path}";{names} }};')
             lines.append("};")
         if not _conf_safe(str(self.state_dir)):
             return None
@@ -7097,6 +7292,7 @@ class Bind9Driver(DriverBase):
         )
         newly_held = [h for h in results if h is not None]
         if newly_held:
+            newly_held = self._keep_old_limits(new_dir, prev, newly_held, sources)
             self.held_back = (*self.held_back, *newly_held)
 
     def _carry_zone(
@@ -7246,7 +7442,15 @@ class Bind9Driver(DriverBase):
         )
         # Its serial is decided with every other zone's: by the freeze on a
         # running named, else by ``_settle_unfrozen_serials`` (#2864).
-        reason = self._checkzone(new_dir, zv)
+        # What is carried is in no RRset of the render, so it is counted alone;
+        # the render's own were counted as it was written (#3582).
+        sizes: dict[str, int] = {}
+        for line in lines:
+            owner, _ttl, _class, rtype = line.split(None, 4)[:4]
+            sizes[f"{owner} {rtype}"] = sizes.get(f"{owner} {rtype}", 0) + 1
+        reason = _rrset_over_limit(
+            sizes, (self._zone_max_records or {}).get(rel)
+        ) or self._checkzone(new_dir, zv)
         if reason is not None:
             self._stage_named_copy(staged, live, state)
             log.error(
