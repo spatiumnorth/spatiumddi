@@ -16,6 +16,8 @@ description and MAC against the sync.
   A deleted reservation leaves such a row, and locked it read as free for good.
 * An ``available`` row a person did write is locked, keeps those values, and
   takes the source's status, so it is not offered while a host is on it.
+* Another integration's row is not claimed. One makes way, and is **not** locked:
+  the cloud mirror's row of an address that it cannot say who has (#7008).
 
 A row an earlier build locked as ``available`` is mended at the next sync,
 unless the audit log shows a person set it to ``available`` while it was mirrored. The name
@@ -48,6 +50,7 @@ from app.models.audit import AuditLog
 from app.models.ipam import IPAddress
 from app.services.dhcp.normalize import norm_mac
 from app.services.integration_ownership import (
+    ID_CHUNK,
     INTEGRATION_OWNERSHIP,
     MIRROR_STATUSES,
     address_registry_ref,
@@ -259,11 +262,20 @@ async def claim_address(
 
     Called for a row no integration owns, and again for the target's own rows
     on every sync, which is what mends one an earlier build locked while it
-    read ``available``. The caller has already refused another owner's row.
+    read ``available``. The caller has already refused another owner's row, but
+    not the cloud mirror's ``unnamed_cloud_secondary`` that no person has edited.
     ``desired`` is the sync's address → wanted row map. Returns the subnets
     whose used count this changed.
     """
     ours = getattr(row, own_fk) == target_id
+    if not ours and row.unnamed_cloud_secondary:
+        # This source knows whose address it is, and the cloud mirror does not
+        # (#7008). The sync writes the host onto the row, without the lock.
+        # Asked first, so that the row is written once: there can be thousands.
+        await _note_content(db, row, own_fk)
+        row.cloud_endpoint_id = row.mac_address = None
+        setattr(row, own_fk, target_id)
+        return set()
     if not ours:
         setattr(row, own_fk, target_id)
     elif await _locked_by_an_earlier_claim(db, row):
@@ -433,11 +445,12 @@ async def release_vanished(
 
     unlocked = [r.id for r in rows if r.user_modified_at is None]
     kept: set[uuid.UUID] = set()
-    if unlocked:
-        kept = set(
+    for start in range(0, len(unlocked), ID_CHUNK):
+        kept.update(
             await db.scalars(
                 select(IPAddress.id).where(
-                    IPAddress.id.in_(unlocked), kept_content(own_fk, lease_mirror=lease_mirror)
+                    IPAddress.id.in_(unlocked[start : start + ID_CHUNK]),
+                    kept_content(own_fk, lease_mirror=lease_mirror),
                 )
             )
         )

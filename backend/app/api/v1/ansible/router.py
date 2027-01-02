@@ -100,6 +100,9 @@ async def ansible_inventory(
             continue
         if status is not None and (ip.status or "") != status:
             continue
+        # It belongs to a machine that is listed with its own address (#7008).
+        if ip.unnamed_cloud_secondary:
+            continue
 
         addr = str(ip.address)
         name = ip.hostname or addr

@@ -608,6 +608,7 @@ async def _apply_addresses(
     # for the full rationale.
     desired_addrs = list(desired_map.keys())
     claimed_dirty: set[Any] = set()
+    unnamed: dict[tuple[Any, str], IPAddress] = {}
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
@@ -622,6 +623,9 @@ async def _apply_addresses(
                 summary.warnings.append(
                     f"address {row.address} owned by another Kubernetes cluster; not claiming"
                 )
+                continue
+            if row.unnamed_cloud_secondary and row.user_modified_at is None:
+                unnamed[row.subnet_id, str(row.address)] = row
                 continue
             if owned_by_other_integration(row, "kubernetes_cluster_id"):
                 summary.warnings.append(
@@ -675,6 +679,13 @@ async def _apply_addresses(
         if subnet is None:
             summary.skipped_no_subnet += 1
             continue
+        if addr not in current and (subnet.id, addr) in unnamed:
+            # On EKS a pod has a secondary address of its node. The cloud mirror
+            # knows the address, and the cluster whose it is (#7008).
+            current[addr] = row = unnamed[subnet.id, addr]
+            await claim_address(
+                db, row, "kubernetes_cluster_id", cluster.id, desired_map, summary.warnings
+            )
         if addr in current:
             row = current[addr]
             changed = False

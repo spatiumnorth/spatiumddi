@@ -318,22 +318,28 @@ class AWSConnector(CloudConnector):
                 for eni in instance.get("NetworkInterfaces", []):
                     if not isinstance(eni, dict):
                         continue
-                    private_ip = eni.get("PrivateIpAddress")
-                    if not isinstance(private_ip, str) or not private_ip:
-                        continue
-                    assoc = eni.get("Association", {})
-                    public_ip = assoc.get("PublicIp") if isinstance(assoc, dict) else None
-                    nics.append(
-                        CloudNic(
-                            private_ip=private_ip,
-                            public_ip=public_ip if isinstance(public_ip, str) else None,
-                            mac=(
-                                eni.get("MacAddress")
-                                if isinstance(eni.get("MacAddress"), str)
-                                else None
-                            ),
+                    mac = eni.get("MacAddress")
+                    # The card itself names its primary address. The list beside
+                    # it has that one again, and every secondary one (#7008).
+                    for item in (eni, *(eni.get("PrivateIpAddresses") or ())):
+                        if not isinstance(item, dict):
+                            continue
+                        private_ip = item.get("PrivateIpAddress")
+                        if not isinstance(private_ip, str) or not private_ip:
+                            continue
+                        primary = private_ip == eni.get("PrivateIpAddress")
+                        if primary and item is not eni:
+                            continue
+                        assoc = item.get("Association", {})
+                        public_ip = assoc.get("PublicIp") if isinstance(assoc, dict) else None
+                        nics.append(
+                            CloudNic(
+                                private_ip=private_ip,
+                                public_ip=public_ip if isinstance(public_ip, str) else None,
+                                mac=mac if isinstance(mac, str) else None,
+                                primary=primary,
+                            )
                         )
-                    )
                 inv.instances.append(
                     CloudInstance(
                         id=instance_id,
