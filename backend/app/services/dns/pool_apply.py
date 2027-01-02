@@ -19,6 +19,7 @@ record CRUD endpoints reject operator edits.
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import structlog
@@ -29,6 +30,7 @@ from app.core.dns_names import bind_check_names_error
 from app.models.audit import AuditLog
 from app.models.dns import DNSPool, DNSPoolMember, DNSRecord, DNSZone
 from app.services.dns.cname_conflict import describe_cname_conflict, find_cname_conflict
+from app.services.dns.record_limits import record_limit_error, with_check_names_hint
 from app.services.dns.record_ops import enqueue_record_op
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.zone_synthesis import unauthored_zone_error
@@ -39,6 +41,8 @@ logger = structlog.get_logger(__name__)
 # check runs every tick and must not fill the log with the same refusal.
 _SKIP_AUDIT_ACTION = "dns.pool.render_skipped"
 _SKIP_AUDIT_WINDOW = timedelta(hours=24)
+# Members one such row names before it counts the rest.
+_SKIP_AUDIT_MEMBERS = 20
 
 
 _FAMILY_BY_TYPE = {"A": 4, "AAAA": 6}
@@ -78,9 +82,13 @@ async def pool_name_refusal(
     and hold it on its last good copy, so a pool must not write such a row.
     """
     fqdn = zone.name if record_name == "@" else f"{record_name}.{zone.name}"
-    err = bind_check_names_error(record_type, fqdn, None, origin=zone.name, check_target=False)
+    err = (
+        None
+        if zone.check_names in ("warn", "ignore")  # #3582: the zone loads it
+        else bind_check_names_error(record_type, fqdn, None, origin=zone.name, check_target=False)
+    )
     if err is not None:
-        return 422, err
+        return 422, with_check_names_hint(err)
     other = await find_cname_conflict(
         db, zone.id, view_id=None, name=record_name, record_type=record_type
     )
@@ -90,8 +98,23 @@ async def pool_name_refusal(
 
 
 async def _note_render_skipped(
-    db: AsyncSession, pool: DNSPool, zone: DNSZone, status_code: int, why: str
+    db: AsyncSession,
+    pool: DNSPool,
+    zone: DNSZone,
+    status_code: int,
+    why: str,
+    *,
+    members: Sequence[DNSPoolMember] = (),
 ) -> None:
+    """Log and audit what ``pool`` does not serve: the records of ``members``,
+    or with none every record. One call per pass: a pool gets one audit row in
+    ``_SKIP_AUDIT_WINDOW``, so that row has to name them all."""
+    what = "no record"
+    if members:
+        named = ", ".join(str(m.address) for m in members[:_SKIP_AUDIT_MEMBERS])
+        if (more := len(members) - _SKIP_AUDIT_MEMBERS) > 0:
+            named += f" and {more} more"
+        what += f" for member{'s' if len(members) > 1 else ''} {named}"
     logger.warning(
         "dns_pool_render_skipped",
         pool=pool.name,
@@ -123,7 +146,7 @@ async def _note_render_skipped(
             # A background task skipping a write, not a request refused: "skipped",
             # as other tasks record it ("denied" belongs to the denial-audit path).
             result="skipped",
-            error_detail=f"Pool {pool.name!r} renders no record: {why}",
+            error_detail=f"Pool {pool.name!r} renders {what}: {why}",
         )
     )
 
@@ -194,6 +217,8 @@ async def apply_pool_state(
             )
             deleted += 1
 
+    past_limit: list[DNSPoolMember] = []
+    past_limit_why = ""
     for member in pool.members:
         # Deliberately fail-open on an OLD verdict (#2312): ``last_check_at`` is not
         # consulted here, so a stopped health checker keeps the last-known set
@@ -212,6 +237,23 @@ async def apply_pool_state(
             and member_family_refusal(pool.record_type, member.address) is None
         )
         rec = existing_by_member.get(str(member.id))
+
+        # #3582 — a member past the zone's max-records-per-type is left out:
+        # named would not load the zone holding it.
+        if should_render and (
+            rec is None or rec.name != pool.record_name or rec.record_type != pool.record_type
+        ):
+            over = await record_limit_error(
+                db,
+                zone,
+                pool.record_type,
+                pool.record_name,
+                exclude_id=rec.id if rec is not None else None,
+            )
+            if over is not None:
+                past_limit.append(member)
+                past_limit_why = past_limit_why or over
+                should_render = False
 
         if should_render and rec is None:
             await _create_pool_record(db, zone, pool, member)
@@ -258,6 +300,9 @@ async def apply_pool_state(
             ttl_changed = member
         else:
             skipped += 1
+
+    if past_limit:
+        await _note_render_skipped(db, pool, zone, 422, past_limit_why, members=past_limit)
 
     if ttl_changed is not None:
         # A TTL change is a property of the RRset, not of one member, so it
