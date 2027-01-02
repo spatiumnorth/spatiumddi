@@ -136,7 +136,13 @@ describe("Export (#4171)", () => {
     fireEvent.change(screen.getByPlaceholderText("A / AAAA / MX…"), {
       target: { value: "aaaa" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /Export CSV/ }));
+    // Off until the list of log sources is fresh, which can be after the views;
+    // a click on a disabled button is lost.
+    const csv = screen.getByRole("button", { name: /Export CSV/ });
+    await waitFor(() =>
+      expect((csv as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(csv);
     await waitFor(() => expect(logsApi.exportDnsQueries).toHaveBeenCalled());
     expect(logsApi.exportDnsQueries).toHaveBeenCalledWith(
       expect.objectContaining({
