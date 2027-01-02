@@ -1270,7 +1270,17 @@ def _wrong_shape(bundle: DNSAgentBundle, features: str | None) -> bool:
     ) or bundle.blocklist_stream != reads_blocklist_stream(features)
 
 
-@router.get("/blocklist/{digest}")
+@router.get(
+    "/blocklist/{digest}",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "The entries, a gzipped JSON array.",
+            "content": {"application/gzip": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        503: {"description": "No stored bundle of this server names these entries."},
+    },
+)
 async def agent_blocklist_entries(
     digest: str,
     db: DB,
