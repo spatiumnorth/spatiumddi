@@ -64,8 +64,8 @@ NODES_BODY = json.dumps(
     }
 ).encode()
 
-# The four reads a plan makes, in their order.
-CNPG, LEASE, QUORUM, NODE_LIST = range(4)
+# The five reads a plan makes, in their order.
+CNPG, LEASE, COPIES, QUORUM, NODE_LIST = range(5)
 
 
 class _ApiServer:
@@ -149,7 +149,7 @@ async def _plan() -> tuple[orchestrator.PlanResult, dict[str, Any]]:
 
 
 @pytest.mark.usefixtures("_only_the_cluster_is_read")
-@pytest.mark.parametrize("met_by", [CNPG, LEASE, QUORUM, NODE_LIST])
+@pytest.mark.parametrize("met_by", [CNPG, LEASE, COPIES, QUORUM, NODE_LIST])
 async def test_a_plan_is_made_when_one_of_its_reads_meets_a_403(
     api: _ApiServer, met_by: int
 ) -> None:
@@ -177,14 +177,14 @@ async def test_a_403_that_stays_refuses_the_plan_soon_and_in_its_own_words(
     api: _ApiServer,
 ) -> None:
     # The service account may read everything but the nodes.
-    api.answers = [OK, OK, 403]
+    api.answers = [OK] * QUORUM + [403]
     with pytest.raises(orchestrator.OrchestratorError) as refused:
         await _plan()
     assert str(refused.value) == "node list returned 403"
     # Two more tries for the whole request: the pre-flight's read of the nodes
     # had them, so the plan's own is asked once and nobody waits for it again.
     assert api.pauses == [3.0, 3.0]
-    assert api.asked[2:] == ["GET /api/v1/nodes"] * 4
+    assert api.asked[QUORUM:] == ["GET /api/v1/nodes"] * 4
 
 
 @pytest.mark.usefixtures("_only_the_cluster_is_read")
@@ -203,7 +203,7 @@ async def test_what_a_403_took_is_not_missing_when_an_api_server_does_not_answer
     api: _ApiServer,
 ) -> None:
     # The last word is the true one: the 403 passed, the connection did not come back.
-    api.answers = [OK, OK, 403, OK, REFUSED]
+    api.answers = [OK] * QUORUM + [403, OK, REFUSED]
     with pytest.raises(orchestrator.OrchestratorError, match="^kubeapi unreachable: .*refused$"):
         await _plan()
     spent = sum(api.pauses)

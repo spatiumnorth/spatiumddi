@@ -898,7 +898,11 @@ def _reclone_stuck_postgres(log: Any, now: float | None = None) -> k8s_api.Postg
                     slot,
                 )
                 or "",
-                manual_fix=f"kubectl cnpg destroy <cluster> {instance}, or delete its PVC then its pod",
+                # The appliance's kubectl has no cnpg plugin (#7070).
+                manual_fix=(
+                    f"kubectl -n spatium delete pvc {instance} --wait=false; "
+                    f"kubectl -n spatium delete pod {instance}"
+                ),
             )
     for gone in set(_stuck_postgres_reported) - set(_stuck_postgres):
         _stuck_postgres_reported.pop(gone, None)
@@ -2860,6 +2864,8 @@ def heartbeat_once(
                 mem_total_mib=k8s_api.sizing_memory_mib(cfg.state_dir),
                 cpu_count=k8s_api.node_cpu_count(),
                 cnpg_instances=cnpg_instances,
+                cnpg_ready=pg_scale.ready,
+                cnpg_streaming=body_out.get("postgres_streaming_replicas"),
                 postgres_synchronous=body_out.get("desired_postgres_synchronous") or {},
                 cp_target=None if hold else cp_target,
             )

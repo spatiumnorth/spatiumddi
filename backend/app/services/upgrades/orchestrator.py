@@ -84,28 +84,37 @@ logger = structlog.get_logger(__name__)
 SYSTEM_ACTOR = per_node.SYSTEM_ACTOR
 
 
-def detect_cnpg_cluster_name(
-    namespace: str | None = None, *, raise_unavailable: bool = False
-) -> str:
-    """The CNPG Cluster this control plane's database runs on, or ``""``.
+def cnpg_cluster_of_the_database_url() -> str:
+    """The name the CNPG Cluster has if this control plane's database is one, or ``""``.
 
     The chart points ``DATABASE_URL`` at the ``<cluster>-rw`` Service CNPG
     creates for the primary, so the cluster name is the host's first label
-    without ``-rw``. It is confirmed by reading the Cluster CR, so a
-    non-CNPG database whose host happens to end in ``-rw`` detects nothing.
-
-    Plan used to take the name only from the operator, and the field is
-    empty by default, so a default Plan skipped the CNPG maintenance window
-    and the check that the primary has left a node before it is drained.
+    without ``-rw``. Whether that Cluster exists is for the caller to read.
     """
     try:
         host = make_url(settings.database_url).host or ""
     except ArgumentError:
         return ""
     label = host.split(".", 1)[0]
-    if not label.endswith("-rw") or len(label) <= 3:
+    return label[: -len("-rw")] if label.endswith("-rw") and len(label) > 3 else ""
+
+
+def detect_cnpg_cluster_name(
+    namespace: str | None = None, *, raise_unavailable: bool = False
+) -> str:
+    """The CNPG Cluster this control plane's database runs on, or ``""``.
+
+    The name of :func:`cnpg_cluster_of_the_database_url`, confirmed by reading
+    the Cluster CR, so a non-CNPG database whose host happens to end in
+    ``-rw`` detects nothing.
+
+    Plan used to take the name only from the operator, and the field is
+    empty by default, so a default Plan skipped the CNPG maintenance window
+    and the check that the primary has left a node before it is drained.
+    """
+    candidate = cnpg_cluster_of_the_database_url()
+    if not candidate:
         return ""
-    candidate = label[: -len("-rw")]
     try:
         status, _ = k8s.get_cnpg_cluster(candidate, namespace=namespace)
     except k8s.KubeapiUnavailableError:
@@ -298,11 +307,18 @@ async def _plan_upgrade(
     # Preflight gate. #1709 — an uploaded target the mirror holds needs no
     # room on it.
     report = await preflight.run_all(
-        target_version=target_version, slot_image_id=slot_image.image_id
+        target_version=target_version,
+        slot_image_id=slot_image.image_id,
+        cnpg_cluster_name=cnpg_cluster_name,
+        cnpg_namespace=cnpg_namespace,
     )
     if report.overall == "fail":
         fails = [r.name for r in report.results if r.level == "fail"]
         msg = f"preflight failed; refusing to plan: {', '.join(fails)}"
+        # #7069 — which copy of the database is missing.
+        if "database_copies" in fails:
+            copies = next(r for r in report.results if r.name == "database_copies")
+            msg += f" ({copies.detail['reason']})"
         # #2779 — an unreadable lease is the API, not another run: say so.
         if "kubeapi_unreachable" in fails:
             why = next(r.message for r in report.results if r.name == "kubeapi_unreachable")

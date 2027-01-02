@@ -433,7 +433,9 @@ def test_heartbeat_logs_info_then_warning_once_and_the_reclone(monkeypatch):
     stuck = _events(log, "postgres_instance_stuck")
     assert len(stuck) == 1 and stuck[0][0] == "warning"
     assert stuck[0][2]["instance"] == P2 and stuck[0][2]["reclone_in_s"] == 480
-    assert "cnpg destroy" in stuck[0][2]["manual_fix"]
+    assert stuck[0][2]["manual_fix"] == (
+        f"kubectl -n spatium delete pvc {P2} --wait=false; kubectl -n spatium delete pod {P2}"
+    )
     heartbeat._reclone_stuck_postgres(log, now=k8s_api.STUCK_INSTANCE_AFTER_S)
     assert (
         "warning",

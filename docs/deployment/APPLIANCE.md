@@ -680,7 +680,12 @@ the reference topologies are in
   least 2 control-plane members): `number` replicas must confirm each commit,
   so a failover loses nothing. With durability *required* the database stops
   accepting writes while fewer than `number` synchronous replicas are
-  available; *preferred* falls back to asynchronous instead. The seed
+  available; *preferred* falls back to asynchronous instead. *Required* starts
+  once a replica is Ready and streams, and asks for as many as do until there
+  are `number` of them, so a replica that is not there yet holds no write up
+  (#7107); until then a failover can lose commits, as without the setting. What
+  it asks for already it goes on asking for: a replica that goes away later does
+  stop writes. The seed
   supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
   later shrinks, `number` is lowered to fit and the block turns off below 2
   members, so a demote or dead-node replace never fails the chart render.
@@ -775,9 +780,9 @@ the reference topologies are in
     (`supervisor.heartbeat.postgres_slot_state_unknown`, once per reason). While it runs, the database row on the
     cluster-health page reads `degraded` (`readyInstances` below
     `instances`, or the copy named as not streaming). The manual equivalent
-    is `kubectl cnpg destroy <cluster> <n>`, or deleting the instance's PVC
-    (`--wait=false`) and then its pod; only for the copy that is named, never
-    the primary.
+    is to delete the instance's PVC (`--wait=false`) and then its pod; only for
+    the copy that is named, never the primary. The commands are in
+    TROUBLESHOOTING.md, "A Postgres standby is `lost` and never rejoins".
   - **Two copies on the same timeline number (#7044).** When all nodes are
     shut down and started minutes apart, two copies can each be promoted to
     the same new timeline, at different points. The former primary's
@@ -4656,7 +4661,7 @@ replacement told the seed to evict it.
   appliance running this control plane is recorded as it. So a three-node
   backup restored onto one rebuilt node asks for one database instance, whether
   or not the node has the old seed's hostname, and saved synchronous
-  replication stays off until there is a second instance to replicate to.
+  replication stays off until the second instance is Ready and streams.
   The seed also removes what its cluster still holds of each such node, as
   after a demote, and its row reads **left**. Rebuild the other nodes by
   installing, pairing and promoting them, and revoke the old rows.
@@ -5234,7 +5239,10 @@ so a first-time operator never gets stuck looking for the upload.
    state it warns "could not verify" and the run may proceed. The chart
    makes the role a member of `pg_monitor` through CNPG's
    `managed.roles` so the check can measure lag; CNPG reverts a GRANT
-   made by hand, #1445, #4610), `disk_headroom` (each
+   made by hand, #1445, #4610), `database_copies` (every copy of the
+   database is Ready and follows the primary; one that is missing or
+   stuck fails and is named, because the run waits for all of them at
+   each node, #7069), `disk_headroom` (each
    node's reported `/var`; a missing or stale report warns; a node
    already on the target stages nothing and is named instead of
    judged), `mirror_disk_headroom` (mirror PVC; skipped if not

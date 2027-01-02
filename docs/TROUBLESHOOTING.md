@@ -737,6 +737,8 @@ a standby that falls further behind than that loses its slot (`wal_status =
 lost`) and can never catch up by streaming. A former primary whose `pg_rewind`
 needs WAL that is gone loops the same way. CNPG retries both for ever, and the
 cluster-health database row reads `degraded` (`readyInstances` below `instances`).
+A rolling upgrade is refused for as long: `database_copies` in its pre-flight list
+names the copy (#7069).
 
 A copy can also be stuck while its slot reads `reserved` and its pod is Ready:
 after all nodes were down, two copies may each have been promoted to the same
@@ -762,12 +764,19 @@ If it has not, or elsewhere, rebuild that one instance from the primary. Only th
 copy that is named, never the primary:
 
 ```bash
-# k3s appliance; <n> is the stuck instance's number, not the primary's.
-kubectl -n spatium cnpg destroy <cluster> <n>
-# or, without the plugin: delete its PVC, then its pod. --wait=false, because
-# the claim is only removed once the pod that uses it is gone.
+# <n> is the stuck instance's number, not the primary's. Delete its PVC, then
+# its pod. --wait=false, because the claim is only removed once the pod that
+# uses it is gone.
 kubectl -n spatium delete pvc <cluster>-<n> --wait=false
 kubectl -n spatium delete pod <cluster>-<n>
+```
+
+Where CNPG's kubectl plugin is installed (it is not on the appliance), this does
+the same. kubectl takes no option before the name of a plugin, so the namespace
+stands at the end:
+
+```bash
+kubectl cnpg destroy <cluster> <n> -n <namespace>
 ```
 
 CNPG joins a fresh copy from the primary. Do one instance at a time and wait for it
