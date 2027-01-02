@@ -337,11 +337,12 @@ def test_dns_that_does_not_answer_changes_nothing(rig: _Rig) -> None:
 
 
 def test_a_service_made_again_brings_the_name_back(rig: _Rig) -> None:
-    rig.dns("10.43.12.34")
-    rig.start("10.43.12.34")
+    rig.dns("10.43.12.3")
+    rig.start("10.43.12.3")
     assert _wait_for(lambda: len(rig.calls("getent")) >= 2)
     (rig.state / "down").touch()
-    rig.dns("10.43.77.1")
+    # It begins like the old address and is another one all the same.
+    rig.dns("10.43.12.34")
     # A reload that finds no nginx yet is tried again.
     assert _wait_for(lambda: len(rig.calls("nginx failed")) >= 2)
     (rig.state / "down").unlink()
