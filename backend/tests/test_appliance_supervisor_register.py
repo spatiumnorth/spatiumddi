@@ -701,3 +701,30 @@ async def test_register_no_expiry_persistent_code_accepts(
         },
     )
     assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668",  # Arabic-Indic
+        "\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18",  # full width
+        "1234567\u00b2",  # superscript two
+    ],
+)
+async def test_non_ascii_digits_are_refused_as_malformed(
+    db_session: AsyncSession, client: AsyncClient, code: str
+) -> None:
+    """``str.isdigit`` accepts them and the ASCII hash then raised: a 500 from
+    an unauthenticated request (#6454)."""
+    await _enable_supervisor_registration(db_session)
+    await db_session.commit()
+    _priv, _der, pubkey_b64, _fp = _new_keypair()
+
+    resp = await client.post(
+        "/api/v1/appliance/supervisor/register",
+        json={"pairing_code": code, "hostname": "sup", "public_key_der_b64": pubkey_b64},
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "Pairing code must be 8 decimal digits." in resp.text

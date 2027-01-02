@@ -39,6 +39,10 @@ services:
       - tcp_keepalives_interval=10
       - -c
       - tcp_keepalives_count=6
+      # #7648 — a full restore locks every table and index in one transaction;
+      # PostgreSQL's default of 64 leaves it little room.
+      - -c
+      - max_locks_per_transaction=256
     networks:
       - spatiumddi
     environment:

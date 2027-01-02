@@ -216,6 +216,7 @@ async def reap_stale_backup_run(
     *,
     target: BackupTarget,
     actor_display: str = "system (stale-run reaper)",
+    actor_source: str | None = None,
 ) -> bool:
     """Stamp a stranded ``in_progress`` run ``failed`` so the target
     can run again (#1515). Returns True when it reaped.
@@ -286,6 +287,7 @@ async def reap_stale_backup_run(
             resource_display=target.name,
             user_id=None,
             user_display_name=actor_display,
+            auth_source=actor_source or "local",
             result="failure",
             new_value={
                 "triggered_by": "stale_reaper",
@@ -697,6 +699,7 @@ async def run_backup_for_target(
     triggered_by: str,
     actor_id: Any | None = None,
     actor_display: str = "system",
+    actor_source: str | None = None,
     stamp_session: Callable[[], AbstractAsyncContextManager[AsyncSession]] | None = None,
 ) -> dict[str, Any]:
     """Build + write + prune for one target. Caller passes the
@@ -879,6 +882,7 @@ async def run_backup_for_target(
         "resource_display": target.name,
         "user_id": actor_id,
         "user_display_name": actor_display,
+        "auth_source": actor_source or "local",
         "result": result_state,
         # No ``error`` here: this row is forwarded, and the text can name
         # the destination (#1617). ``failure_category`` says why.

@@ -46,6 +46,7 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.proxmox import ProxmoxNode
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_blocks import add_private_blocks, nest_blocks
 from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
@@ -75,17 +76,6 @@ from app.services.proxmox.client import (
 from app.services.proxmox.held import Held, hold_unread, remembered_vnets
 
 logger = structlog.get_logger(__name__)
-
-# Private-address supernets — auto-created as unowned top-level
-# IPBlocks when a mirrored CIDR is contained and no enclosing block
-# exists. Same list as the Docker reconciler so the tree stays
-# consistent across integrations.
-_PRIVATE_SUPERNETS = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-]
 
 _BIGINT_MAX = 2**63 - 1
 
@@ -183,16 +173,6 @@ def _ip_of_interface(iface_cidr: str) -> str | None:
         return str(ipaddress.ip_interface(iface_cidr).ip)
     except (ValueError, TypeError):
         return None
-
-
-def _private_supernet_of(cidr: str) -> str | None:
-    net = _parse_net(cidr)
-    if net is None or not isinstance(net, ipaddress.IPv4Network):
-        return None
-    for parent in _PRIVATE_SUPERNETS:
-        if net.subnet_of(parent) and net.prefixlen > parent.prefixlen:  # type: ignore[arg-type]
-            return str(parent)
-    return None
 
 
 def _lan_total_ips(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> int:
@@ -608,22 +588,15 @@ async def _apply_blocks_and_subnets(
     blocks = list(block_rows)
     node_owned_wrappers = {str(b.network): b for b in blocks if b.proxmox_node_id == node.id}
 
-    existing_networks = {str(b.network): b for b in blocks}
-    for d in desired_subnets:
-        supernet = _private_supernet_of(d.network)
-        if supernet is None or supernet in existing_networks:
-            continue
-        parent = IPBlock(
-            space_id=node.ipam_space_id,
-            network=supernet,
-            name=f"Private {supernet}",
-            description=f"Auto-created as the private-address parent for {d.network}",
-        )
-        db.add(parent)
-        await db.flush()
-        blocks.append(parent)
-        existing_networks[supernet] = parent
-        summary.blocks_created += 1
+    # Rule 9 of docs/features/INTEGRATIONS.md (#7324).
+    summary.blocks_created += await add_private_blocks(
+        db,
+        "proxmox_node_id",
+        node.id,
+        node.ipam_space_id,
+        blocks,
+        [d.network for d in desired_subnets],
+    )
 
     # Issue #177: match by CIDR across the whole space. Loading only
     # ``proxmox_node_id == node.id`` rows meant a manually-created or
@@ -1368,6 +1341,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
         )
     )
     await db.commit()
+    await nest_blocks(db, "proxmox_node_id", node.id, node.ipam_space_id)
     summary.ok = True
     logger.info(
         "proxmox_reconcile_ok",

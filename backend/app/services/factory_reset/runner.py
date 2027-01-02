@@ -457,6 +457,7 @@ async def apply_factory_reset(
     section_keys: list[str],
     calling_user_id: UUID,
     calling_user_display: str,
+    calling_user_source: str,
     db_url: str,
 ) -> FactoryResetOutcome:
     """Run every guardrail, dispatch each section's wipe, write
@@ -520,6 +521,7 @@ async def apply_factory_reset(
         audit_anchor_id = await _write_audit_anchor(
             calling_user_id=calling_user_id,
             calling_user_display=calling_user_display,
+            calling_user_source=calling_user_source,
             sections=[s.key for s in targets],
             previews=previews,
             duration_ms=int((datetime.now(UTC) - started).total_seconds() * 1000),
@@ -751,6 +753,7 @@ async def _write_audit_anchor(
     *,
     calling_user_id: UUID,
     calling_user_display: str,
+    calling_user_source: str,
     sections: list[str],
     previews: list[SectionPreview],
     duration_ms: int,
@@ -795,6 +798,7 @@ async def _write_audit_anchor(
                 resource_display=",".join(sections),
                 user_id=calling_user_id,
                 user_display_name=calling_user_display,
+                auth_source=calling_user_source,
                 result="success",
                 new_value=new_value,
             )

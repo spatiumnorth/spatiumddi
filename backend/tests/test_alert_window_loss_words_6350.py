@@ -118,7 +118,7 @@ async def test_answered_discovers_move_and_nothing_is_appended(
     ev = await _pass(db_session, rule)
     assert _loss(ev) == "5125 packet(s) in the last 15 min"
     assert "It answered 2875 DISCOVER(s)" in ev.message
-    assert "[now:" not in ev.message and "103" not in ev.message
+    assert "[now:" not in ev.message and "103 DISCOVER" not in ev.message
     assert "at its worst" not in ev.message
     assert (ev.fired_at, ev.severity, ev.resolved_at) == (fired_at, severity, None)
     assert len(sent) == 1

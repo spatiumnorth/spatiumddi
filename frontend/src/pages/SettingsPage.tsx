@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { ListInput } from "@/components/ui/list-input";
 import { useInRouterContext, useLocation } from "react-router-dom";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
@@ -856,7 +857,7 @@ function DeviceProfilingSection({
           <div className="flex items-center gap-2">
             <input
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
               spellCheck={false}
               value={draft ?? ""}
               onChange={(e) => set("fingerbank_api_key", e.target.value)}
@@ -1783,6 +1784,7 @@ export function SettingsPage() {
                 <button
                   onClick={handleReset}
                   disabled={
+                    mutation.isPending ||
                     !defaults ||
                     sectionIsDefault() ||
                     !SECTION_FIELDS[activeId].every((k) => canEdit(k))
@@ -1821,7 +1823,11 @@ export function SettingsPage() {
             </FormError>
           )}
 
-          <div className="rounded-lg border bg-card divide-y px-4 md:px-5">
+          {/* #6914: off while a Save runs, which then empties the form. */}
+          <fieldset
+            disabled={mutation.isPending}
+            className="min-w-0 rounded-lg border bg-card divide-y px-4 md:px-5"
+          >
             {activeId === "branding" && (
               <>
                 <Field
@@ -1848,6 +1854,17 @@ export function SettingsPage() {
                     disabled={!isSuperadmin}
                     className={cn(inputCls, "w-72")}
                   />
+                  {/* #6587: a value saved before this was checked. */}
+                  {data?.app_base_url &&
+                    !/^https?:\/\/[^\s/?#]+[^\s?#]*$/i.test(
+                      data.app_base_url,
+                    ) &&
+                    form.app_base_url === undefined && (
+                      <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                        The stored value is not a full http:// or https://
+                        address, so links built from it do not work.
+                      </p>
+                    )}
                 </Field>
 
                 {/* ── Logo (#886) ──────────────────────────────────── */}
@@ -2252,18 +2269,9 @@ export function SettingsPage() {
                   label="Resolvers"
                   description="Comma-separated resolver IPs to query for PTR records. Leave blank to use the worker's system resolvers."
                 >
-                  <input
-                    type="text"
-                    value={(values.reverse_dns_resolvers ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "reverse_dns_resolvers",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.reverse_dns_resolvers ?? []}
+                    onChange={(list) => set("reverse_dns_resolvers", list)}
                     placeholder="10.0.0.53, 1.1.1.1 (blank = system)"
                     disabled={!isSuperadmin || !values.reverse_dns_enabled}
                     className={inputCls}
@@ -2473,18 +2481,9 @@ export function SettingsPage() {
                   label="Default DNS Servers"
                   description="Comma-separated IPs. Pre-filled as option 6 on new scopes."
                 >
-                  <input
-                    type="text"
-                    value={(values.dhcp_default_dns_servers ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "dhcp_default_dns_servers",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.dhcp_default_dns_servers ?? []}
+                    onChange={(list) => set("dhcp_default_dns_servers", list)}
                     placeholder="10.0.0.53, 10.0.0.54"
                     disabled={!isSuperadmin}
                     className={inputCls}
@@ -2509,18 +2508,9 @@ export function SettingsPage() {
                   label="Default Domain Search List"
                   description="DHCP option 119 — comma-separated search suffixes."
                 >
-                  <input
-                    type="text"
-                    value={(values.dhcp_default_domain_search ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "dhcp_default_domain_search",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.dhcp_default_domain_search ?? []}
+                    onChange={(list) => set("dhcp_default_domain_search", list)}
                     placeholder="corp.example.com, example.com"
                     disabled={!canEdit("dhcp_default_domain_search")}
                     className={inputCls}
@@ -2530,18 +2520,9 @@ export function SettingsPage() {
                   label="Default NTP Servers"
                   description="DHCP option 42 — comma-separated NTP server IPs."
                 >
-                  <input
-                    type="text"
-                    value={(values.dhcp_default_ntp_servers ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "dhcp_default_ntp_servers",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.dhcp_default_ntp_servers ?? []}
+                    onChange={(list) => set("dhcp_default_ntp_servers", list)}
                     placeholder="10.0.0.10, 10.0.0.11"
                     disabled={!isSuperadmin}
                     className={inputCls}
@@ -3139,7 +3120,7 @@ export function SettingsPage() {
                 </Field>
               </>
             )}
-          </div>
+          </fieldset>
         </div>
       </main>
     </div>

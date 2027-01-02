@@ -666,6 +666,8 @@ export interface DnsSyncPreview {
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
   reverse_zone_skipped_reason?: string | null;
+  // #6882 — reverse zones that Apply creates before it writes anything.
+  reverse_zones_to_create?: string[];
   /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
    * whose forward zone is served in every view; the other views get none. */
   reverse_view_gap?: string | null;
@@ -712,6 +714,8 @@ export interface DnsSyncSummary {
   held_back?: number;
   /** Why the counts say nothing about some PTRs, as on the preview. */
   reverse_zone_skipped_reason?: string | null;
+  // #6882 — reverse zones that Apply creates before it writes anything.
+  reverse_zones_to_create?: string[];
   reverse_view_gap?: string | null;
   zone_warnings?: string[];
 }
@@ -904,7 +908,9 @@ export interface SubnetReconciliation {
       | "do_not_probe"
       | "discovery_disabled"
       | "subnet_missing"
-      | "subnet_resized";
+      | "subnet_resized"
+      | "too_large"
+      | "ipv6";
   } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;
@@ -1044,6 +1050,8 @@ export interface IPAddress {
   owner_user_id?: string | null;
   last_seen_at?: string | null;
   last_seen_method?: string | null;
+  /** #6155 — why it cannot be told whether the device is there; else null. */
+  seen_unknown_reason?: string | null;
   tags: Record<string, unknown>;
   custom_fields: Record<string, unknown>;
   // Linkage (§3) — populated by Wave 3 DDNS/DHCP integration.
@@ -2862,13 +2870,16 @@ export interface MfaStatusResponse {
   /** What starting an enrolment asks for (#1241, #1354): the local
    *  password; the password at the account's own LDAP / RADIUS / TACACS+
    *  provider; a forced re-login at its OIDC / SAML IdP; or, only when the
-   *  provider is gone or off, a recent sign-in. */
+   *  provider is gone, a recent sign-in. `provider_disabled` means the
+   *  provider is turned off and no enrolment can be started. */
   enrol_requires:
     | "password"
     | "provider_password"
     | "provider_reauth"
-    | "recent_sign_in";
-  /** The provider named by `provider_password` / `provider_reauth`. */
+    | "recent_sign_in"
+    | "provider_disabled";
+  /** The provider named by `provider_password` / `provider_reauth` /
+   *  `provider_disabled`. */
   enrol_provider_name: string | null;
   /** For `recent_sign_in`: false means sign out and back in first. */
   enrol_sign_in_recent: boolean;
@@ -5218,7 +5229,20 @@ export const groupsApi = {
   update: (id: string, body: InternalGroupUpdate) =>
     api.put<InternalGroup>(`/groups/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/groups/${id}`),
+  deleteImpact: (id: string) =>
+    api
+      .get<GroupDeleteImpact>(`/groups/${id}/delete-impact`)
+      .then((r) => r.data),
 };
+
+export interface GroupDeleteImpact {
+  sign_in_mappings: {
+    provider_name: string;
+    provider_type: string;
+    external_group: string;
+  }[];
+  active_time_bound_grants: number;
+}
 
 // ── Time-bound grants (#65) ─────────────────────────────────────────────────
 
@@ -5311,12 +5335,16 @@ export const authProvidersApi = {
     api
       .post<AuthProviderTestResult>(`/auth-providers/${id}/test`, body)
       .then((r) => r.data),
-  // Dry-run test against an unsaved provider config. Nothing is persisted —
-  // lets admins iterate on config + secrets before committing a row.
+  // Dry-run test against unsaved provider settings. Nothing is persisted —
+  // lets admins iterate on config + secrets before saving. With `provider_id`,
+  // empty `secrets` means that provider's stored ones, which the server only
+  // uses at the address they were entered for; `clear_secrets` means none.
   testUnsaved: (body: {
     type: AuthProviderType;
     config: Record<string, unknown>;
     secrets: Record<string, unknown>;
+    provider_id?: string;
+    clear_secrets?: boolean;
     username?: string;
     password?: string;
   }) =>
@@ -6026,6 +6054,8 @@ export interface DNSZoneSyncItem {
   pushed: number;
   server_records: number;
   push_errors: string[];
+  /** Things to look at, which are not failures (#7309). */
+  notes?: string[];
   /** The pushed records are queued for background delivery (#3817). */
   queued_for_agent?: boolean;
   error: string | null;
@@ -6060,6 +6090,9 @@ export interface DNSServerSyncResult {
   zones_pushed_to_server: string[];
   /** Per-zone error strings when the DB→server zone push failed. */
   zones_push_to_server_errors: string[];
+  /** A sync job's notes as "zone: note" (#7309), capped; `notes_total` counts all. */
+  notes?: string[];
+  notes_total?: number;
   items: DNSZoneSyncItem[];
 }
 
@@ -7048,6 +7081,9 @@ export interface ZoneTemplateParameter {
   default: string | null;
   placeholder: string | null;
   hint: string | null;
+  /** The text becomes a name target (SRV / MX / CNAME), relative to the zone
+   * without a final dot (#6425). */
+  name_target: boolean;
 }
 
 export interface ZoneTemplate {
@@ -7394,7 +7430,7 @@ export interface ResolverInfo {
 export interface PropagationResolverResult {
   resolver: string;
   name: string | null;
-  status: "ok" | "nxdomain" | "timeout" | "error";
+  status: "ok" | "nodata" | "nxdomain" | "timeout" | "error";
   rtt_ms: number | null;
   answers: string[];
   error: string | null;
@@ -7546,6 +7582,8 @@ export const dnsApi = {
       cloud_credentials?:
         | Record<string, string | boolean>
         | Record<string, never>;
+      // #7379: accept that the old group is left without a server.
+      acknowledge_service_loss?: boolean;
     },
   ) =>
     api
@@ -7786,24 +7824,42 @@ export const dnsApi = {
   // Views
   listViews: (groupId: string) =>
     api.get<DNSView[]>(`/dns/groups/${groupId}/views`).then((r) => r.data),
-  createView: (groupId: string, data: Partial<DNSView>) =>
+  createView: (
+    groupId: string,
+    data: Partial<DNSView> & { acknowledge_refused_clients?: boolean },
+  ) =>
     api.post<DNSView>(`/dns/groups/${groupId}/views`, data).then((r) => r.data),
-  updateView: (groupId: string, viewId: string, data: Partial<DNSView>) =>
+  updateView: (
+    groupId: string,
+    viewId: string,
+    data: Partial<DNSView> & { acknowledge_refused_clients?: boolean },
+  ) =>
     api
       .put<DNSView>(`/dns/groups/${groupId}/views/${viewId}`, data)
       .then((r) => r.data),
   // #2275 — refused (409) while the view still scopes zones or records;
-  // blocking lists scoped to it need the explicit acknowledgement.
+  // blocking lists scoped to it need the explicit acknowledgement, as does
+  // refusing the clients no other view matches (#7378).
   deleteView: (
     groupId: string,
     viewId: string,
-    opts: { acknowledgeBlocklistDetach?: boolean } = {},
-  ) =>
-    api.delete(`/dns/groups/${groupId}/views/${viewId}`, {
-      params: opts.acknowledgeBlocklistDetach
+    opts: {
+      acknowledgeBlocklistDetach?: boolean;
+      acknowledgeRefusedClients?: boolean;
+    } = {},
+  ) => {
+    const params = {
+      ...(opts.acknowledgeBlocklistDetach
         ? { acknowledge_blocklist_detach: true }
-        : undefined,
-    }),
+        : {}),
+      ...(opts.acknowledgeRefusedClients
+        ? { acknowledge_refused_clients: true }
+        : {}),
+    };
+    return api.delete(`/dns/groups/${groupId}/views/${viewId}`, {
+      params: Object.keys(params).length ? params : undefined,
+    });
+  },
 
   // TLD registry (#986) — the IANA root-zone list behind zone name_scope.
   // Read by anyone who can read DNS; refresh is superadmin-only and is the
@@ -8276,6 +8332,7 @@ export const dnsApi = {
           ttl: number | null;
         }[];
         push_errors: string[];
+        notes?: string[];
         queued_for_agent?: boolean;
       }>(`/dns/groups/${groupId}/zones/${zoneId}/sync-with-server`, { apply })
       .then((r) => r.data),
@@ -8640,6 +8697,8 @@ export interface DNSImportedZone {
   forwarders: string[];
   skipped_record_types: Record<string, number>;
   parse_warnings: string[];
+  /** #7577 — `[name, type]` of record sets not imported; sent back on commit. */
+  left_out?: string[][];
   /**
    * #986 — TLD scope of the incoming name. Optional because this same
    * shape is posted back on commit, where it is ignored server-side.
@@ -8685,6 +8744,8 @@ export interface DNSImportPreview {
   warnings: string[];
   total_records: number;
   record_type_histogram: Record<string, number>;
+  /** #7266: zones the commit refuses as live at a hosted provider, and why. */
+  provider_refusals?: Record<string, string>;
 }
 
 export interface DNSImportConflictDecision {
@@ -9886,13 +9947,13 @@ export const dnsBlocklistApi = {
     api
       .post<DNSBlockListEntry>(`/dns/blocklists/${id}/entries`, data)
       .then((r) => r.data),
-  bulkAddEntries: (id: string, domains: string[]) =>
+  bulkAddEntries: (id: string, domains: string[], is_wildcard: boolean) =>
     api
       .post<{
         added: number;
         skipped: number;
         total: number;
-      }>(`/dns/blocklists/${id}/entries/bulk`, { domains })
+      }>(`/dns/blocklists/${id}/entries/bulk`, { domains, is_wildcard })
       .then((r) => r.data),
   updateEntry: (
     id: string,
@@ -10213,6 +10274,8 @@ export interface DHCPServer {
   // Driver runs from the control plane without a co-located agent
   // (windows_dhcp). Drives lease-pull visibility.
   is_agentless: boolean;
+  // #7468 — false when the group's MAC blocks are never sent to this server.
+  enforces_mac_blocks?: boolean;
   // Driver takes no whole-config push — UI hides Force Sync. Not "read-only":
   // windows_dhcp is still written to as scopes are saved (#6201).
   is_read_only: boolean;
@@ -10523,6 +10586,11 @@ export interface DHCPScope {
   pxe_profile_id?: string | null;
   created_at: string;
   modified_at: string;
+  // Set by a create with ``initial_pool`` only: IPAM addresses already in use
+  // inside that pool's range.
+  initial_pool_existing_ips?:
+    | { address: string; status: string; hostname: string }[]
+    | null;
 }
 
 // ── PXE / iPXE profiles (issue #51) ─────────────────────────────
@@ -10860,8 +10928,10 @@ export const dhcpApi = {
     api.get<DHCPServer>(`/dhcp/servers/${id}`).then((r) => r.data),
   createServer: (data: Partial<DHCPServer>) =>
     api.post<DHCPServer>("/dhcp/servers", data).then((r) => r.data),
-  updateServer: (id: string, data: Partial<DHCPServer>) =>
-    api.put<DHCPServer>(`/dhcp/servers/${id}`, data).then((r) => r.data),
+  updateServer: (
+    id: string,
+    data: Partial<DHCPServer> & { acknowledge_service_loss?: boolean },
+  ) => api.put<DHCPServer>(`/dhcp/servers/${id}`, data).then((r) => r.data),
   deleteServer: (id: string) => api.delete(`/dhcp/servers/${id}`),
   // `adoptExisting` (cloud/FortiGate only) opts in to overwriting a
   // pre-existing provider DHCP object SpatiumDDI never created; without it a
@@ -11022,7 +11092,10 @@ export const dhcpApi = {
   // isAdoptionRequired) so the modal can offer an adopt-and-retry.
   createScope: (
     subnetId: string,
-    data: Partial<DHCPScope>,
+    // #6758 — ``initial_pool`` is stored with the scope or not at all.
+    data: Partial<DHCPScope> & {
+      initial_pool?: { name?: string; start_ip: string; end_ip: string };
+    },
     adoptExisting = false,
   ) =>
     api
@@ -11406,10 +11479,14 @@ export interface NewDeviceBlockResult {
   mac_address: string;
   blocked_group_ids: string[];
   already_blocked_group_ids: string[];
+  // Part of ``blocked_group_ids``: an earlier block switched on again.
+  reactivated_group_ids: string[];
   // #601 — set when ``block_upstream`` also pushed an L2 quarantine into
   // the active block-sync set (or queued it for two-person approval).
   upstream_block_created: boolean;
   upstream_change_request_id: string | null;
+  // #7468 — servers of the chosen groups that never get the block.
+  not_enforced_by?: string[];
 }
 
 export const newDeviceApi = {
@@ -11895,6 +11972,8 @@ export interface DHCPLease {
   ends_at: string | null;
   expires_at: string | null;
   last_seen_at: string;
+  /** #6155 — set when its renewals cannot be seen: ``last_seen_at`` says nothing. */
+  seen_unknown_reason?: string | null;
   vendor?: string | null;
   // Issue #112 phase 3 — flag from the curated VoIP-phone vendor list.
   // Drives a Phone icon next to the lease's MAC in the lease table.
@@ -12869,6 +12948,8 @@ export const alertsApi = {
     params: {
       open_only?: boolean;
       rule_id?: string;
+      subject_type?: string;
+      subject_id?: string;
       limit?: number;
       offset?: number;
     } = {},
@@ -13590,6 +13671,10 @@ export interface ChangeRequest {
   can_approve: boolean;
   /** The server's refusal text when a pending row is not approvable. */
   approve_blocked_reason: string | null;
+  /** Why an "executed" request's change was not carried out (#7424). */
+  not_made?: string | null;
+  /** Why approving would change nothing; only the single GET fills it. */
+  approve_noop_reason?: string | null;
 }
 
 export interface ChangeRequestListParams {
@@ -14533,6 +14618,9 @@ export interface AcmeIssueRequest {
   // #3067 — make the issued cert the Web UI certificate (the API default).
   // Needs admin on appliance; a certificate-store-only caller sends false.
   activate?: boolean;
+  // #7582 — the CA settings to order with, written with the order or not at
+  // all. Another CA becomes the account's only when the order succeeds.
+  account?: AcmeAccountUpsert;
 }
 
 // Well-known Let's Encrypt directory endpoints surfaced as form
@@ -15490,6 +15578,8 @@ export interface ApplianceRolesUpdate {
   dhcp_group_id?: string | null;
   tags?: Record<string, string>;
   firewall_extra?: string | null;
+  /** #7379: accept that a server group is left without a server. */
+  acknowledge_service_loss?: boolean;
 }
 
 export interface MtuFinding {

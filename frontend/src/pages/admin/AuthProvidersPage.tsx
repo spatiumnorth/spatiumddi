@@ -1,7 +1,10 @@
 import { useMemo, useRef, useState } from "react";
+import { ListInput } from "@/components/ui/list-input";
+import { putBack } from "@/lib/putBack";
 import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTestResult } from "@/lib/testResult";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { destinationText } from "@/lib/secretDestination";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -38,6 +41,7 @@ import { StepUpSection } from "@/components/StepUpSection";
 import { isStepUpRequired, signInRiskMessage, stepUpBody } from "@/lib/stepup";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 const TYPE_LABELS: Record<AuthProviderType, string> = {
   ldap: "LDAP / Active Directory",
@@ -364,8 +368,8 @@ const SECRET_FIELD = {
 
 // Build the payload for the dry-run `/auth-providers/test` endpoint from
 // the live form state. Only the secret for the selected provider type is
-// included; empty secrets are sent as an empty dict so the backend's probe
-// fails fast with "missing secret" rather than bouncing off a Fernet error.
+// included. An empty dict means "the stored one" where `provider_id` goes
+// along, and otherwise makes the probe answer that the secret is missing.
 function buildDryRunPayload(form: ProviderForm): {
   type: AuthProviderType;
   config: Record<string, unknown>;
@@ -390,6 +394,15 @@ function buildDryRunPayload(form: ProviderForm): {
     secrets.secret = form.tacacs_secret;
   }
   return { type: form.type, config, secrets };
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text || "{}");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ── LDAP structured form ──────────────────────────────────────────────────────
@@ -674,9 +687,11 @@ function OidcConfigFields({
   const input =
     "mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm";
 
-  const scopesText = Array.isArray(cfg.scopes)
-    ? cfg.scopes.join(" ")
-    : String(cfg.scopes ?? "");
+  const scopes: string[] = Array.isArray(cfg.scopes)
+    ? cfg.scopes
+    : String(cfg.scopes ?? "")
+        .split(/\s+/)
+        .filter(Boolean);
 
   return (
     <div className="space-y-3">
@@ -717,17 +732,12 @@ function OidcConfigFields({
         >
           Scopes (space-separated)
         </label>
-        <input
+        <ListInput
           id="auth-providers-scopes-space-separated"
-          value={scopesText}
-          onChange={(e) =>
-            setCfg({
-              scopes: e.target.value
-                .split(/\s+/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-            })
-          }
+          value={scopes}
+          separator={/\s+/}
+          joinWith=" "
+          onChange={(list) => setCfg({ scopes: list })}
           placeholder="openid profile email groups"
           className={cn(input, "font-mono text-xs")}
         />
@@ -1300,49 +1310,47 @@ function TacacsConfigFields({
 
 // ── Test connection panel (works in both create and edit mode) ──────────────
 //
-// In edit mode we call `POST /auth-providers/{id}/test` with the stored,
-// already-encrypted secrets. In create mode (or when the form has dirty
-// secrets that haven't been saved yet) we call the dry-run endpoint
-// `POST /auth-providers/test` with the current form's plaintext config +
-// secrets — nothing is persisted.
-//
-// The dry-run version is what lets admins iterate on LDAP TLS settings,
-// bind DN, backup hosts, etc. without polluting the database with broken
-// provider rows.
+// The test is about what the dialog shows (#6414): the form's config and
+// secret go to `POST /auth-providers/test`, and nothing is persisted. In edit
+// mode `provider_id` goes along, so that a secret field left blank means the
+// stored secret, which the server uses only at the address it was entered for,
+// and so that the answer and the audit row are about that provider.
 
 type DryRunTestPayload = {
   type: AuthProviderType;
   config: Record<string, unknown>;
   secrets: Record<string, unknown>;
+  provider_id?: string;
+  clear_secrets?: boolean;
 };
 
 function TestConnectionPanel({
-  providerId,
   providerType,
-  dryRunPayload,
+  payload,
+  configError,
 }: {
-  providerId?: string;
   providerType: AuthProviderType;
-  /** If provided, the panel always uses the dry-run endpoint with this
-   * snapshot of the form (overrides `providerId`). Pass this from create
-   * mode, or from edit mode when secrets are dirty. */
-  dryRunPayload?: () => DryRunTestPayload;
+  /** The settings as the form holds them now. */
+  payload: DryRunTestPayload;
+  /** Why the form cannot be tested, if it cannot. */
+  configError?: string;
 }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [result, setResult] = useState<AuthProviderTestResult | null>(null);
+  // The answer goes away when anything it was about changes (#6390).
+  const [result, setResult, startTest] = useTestResult<AuthProviderTestResult>({
+    ...payload,
+    configError,
+    username,
+    password,
+  });
   const [showUser, setShowUser] = useState(false);
   const mut = useMutation({
-    mutationFn: (body: { username?: string; password?: string }) => {
-      if (dryRunPayload) {
-        const snapshot = dryRunPayload();
-        return authProvidersApi.testUnsaved({ ...snapshot, ...body });
-      }
-      if (providerId) {
-        return authProvidersApi.test(providerId, body);
-      }
-      throw new Error("no providerId and no dryRunPayload — cannot test");
+    mutationFn: async (body: { username?: string; password?: string }) => {
+      if (configError) throw new Error(configError);
+      return authProvidersApi.testUnsaved({ ...payload, ...body });
     },
+    onMutate: startTest,
     onSuccess: (r) => setResult(r),
     onError: (err: Error & { response?: { data?: { detail?: string } } }) =>
       setResult({
@@ -1353,11 +1361,9 @@ function TestConnectionPanel({
   });
 
   function testService() {
-    setResult(null);
     mut.mutate({});
   }
   function testUser() {
-    setResult(null);
     mut.mutate({ username, password });
   }
 
@@ -1427,6 +1433,7 @@ function TestConnectionPanel({
             </label>
             <input
               id="auth-providers-password-optional"
+              autoComplete="new-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -1538,17 +1545,24 @@ function MappingsSection({ providerId }: { providerId: string }) {
   const createMut = useMutation({
     mutationFn: (body: AuthGroupMappingCreate) =>
       authProvidersApi.createMapping(providerId, body),
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setDraftExternal("");
+      setDraftGroupId("");
+    },
     onSuccess: () => {
       qc.invalidateQueries({
         queryKey: ["auth-providers", providerId, "mappings"],
       });
       qc.invalidateQueries({ queryKey: ["auth-providers"] });
-      setDraftExternal("");
-      setDraftGroupId("");
       setError(null);
       clearStepUp();
     },
-    onError: (err, body) => failed(err, { kind: "create", body }),
+    onError: (err, body) => {
+      setDraftExternal(putBack(body.external_group));
+      setDraftGroupId(putBack(body.internal_group_id));
+      failed(err, { kind: "create", body });
+    },
   });
   const updateMut = useMutation({
     mutationFn: ({
@@ -1777,6 +1791,11 @@ function MappingsSection({ providerId }: { providerId: string }) {
             <input
               id="auth-providers-external-group-dn"
               value={draftExternal}
+              data-unadded={
+                draftExternal.trim()
+                  ? `The mapping for “${draftExternal.trim()}” is not added yet. Press Add beside it, or clear the box.`
+                  : undefined
+              }
               onChange={(e) => setDraftExternal(e.target.value)}
               placeholder="CN=DDI Admins,OU=Groups,DC=example,DC=com"
               className="mt-1 w-full rounded-md border bg-background px-2 py-1 font-mono text-xs"
@@ -1968,13 +1987,6 @@ function ProviderModal({
   const mustEnterSecret =
     askSecret && !form.clear_secrets && !enteredSecret.trim();
   const hasStoredSecret = mode === "edit" && !!initialProvider?.has_secrets;
-  // Save would keep the stored secret, so Test uses it too: the saved provider
-  // is probed, not the form with no secret.
-  const keepsStoredSecret =
-    hasStoredSecret &&
-    !askSecret &&
-    !form.clear_secrets &&
-    !enteredSecret.trim();
   const storedPlaceholder =
     hasStoredSecret && !askSecret ? "(stored — leave blank to keep)" : null;
 
@@ -2038,6 +2050,12 @@ function ProviderModal({
       JSON.parse(form.config_json || "{}");
     } catch {
       setJsonError("Connection config is not valid JSON.");
+      return;
+    }
+    // A mapping typed and not added would be dropped (#6919).
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setJsonError(unfinished);
       return;
     }
     setJsonError("");
@@ -2230,6 +2248,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-service-bind-password"
+                  autoComplete="new-password"
                   type="password"
                   value={form.bind_password}
                   required={askSecret}
@@ -2252,6 +2271,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-client-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.oidc_client_secret}
                   required={askSecret}
@@ -2300,6 +2320,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-radius-shared-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.radius_secret}
                   required={askSecret}
@@ -2322,6 +2343,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-tacacs-shared-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.tacacs_secret}
                   required={askSecret}
@@ -2354,20 +2376,25 @@ function ProviderModal({
             )}
           </div>
 
-          {/* Test connection — all provider types, both create and edit.
-              In create mode (or edit mode when Save would change the secret)
-              we pass a dryRunPayload so the backend uses the unsaved form
-              state. */}
+          {/* Test connection — all provider types, both create and edit, and
+              always about the form as it is now. "Clear stored secret" tests
+              without one, as saving would leave it. */}
           <div className="border-t pt-4">
             <TestConnectionPanel
-              providerId={mode === "edit" ? initialProvider?.id : undefined}
               providerType={form.type}
-              dryRunPayload={
-                mode === "create" ||
-                form.clear_secrets ||
-                (form.secrets_dirty && !keepsStoredSecret)
-                  ? () => buildDryRunPayload(form)
-                  : undefined
+              payload={{
+                ...buildDryRunPayload(form),
+                ...(mode === "edit" && initialProvider
+                  ? {
+                      provider_id: initialProvider.id,
+                      clear_secrets: form.clear_secrets,
+                    }
+                  : {}),
+              }}
+              configError={
+                isJson(form.config_json)
+                  ? undefined
+                  : "Connection config is not valid JSON."
               }
             />
           </div>

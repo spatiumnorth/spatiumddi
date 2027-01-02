@@ -56,6 +56,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 import zlib
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -70,6 +71,7 @@ from app.models.dhcp import (
     DHCPPool,
     DHCPScope,
     DHCPServer,
+    DHCPServerGroup,
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
@@ -97,6 +99,7 @@ from app.services.ipam.subnet_placeholders import (
     registry_referenced_ip_ids,
     untouched_gateway_row,
 )
+from app.services.lock_order import lock_subnet_allocation
 
 logger = structlog.get_logger(__name__)
 
@@ -369,19 +372,29 @@ async def _multiple_scopes_detail(
         .all()
     )
     cidrs = {s.id: str(s.network) for s in sources}
-    listed = ", ".join(f"{cidrs[s.subnet_id]} ({held.get(s.id, 0)} reservation(s))" for s in scopes)
-    detail = (
-        f"{len(scopes)} DHCP scopes are on the source subnets: {listed}. Merge takes "
-        "one at most, and a scope cannot be moved or combined with another, so the "
-        "pools and settings of every other scope are lost. To keep the reserved "
-        "addresses, their host names and DNS names: (1) in each subnet whose scope "
-        "goes, use Bulk edit to set its static_dhcp addresses to allocated; (2) delete "
-        "that scope, then delete it permanently in Administration → Trash (superadmin); "
-        "(3) merge; (4) set those addresses to static_dhcp again and add the pools "
-        "again. Each of those reservations loses its own description, options, client "
-        "ID and tags, and its device has no reservation until step 4. A scope deleted "
-        "with its reservations still in it takes their addresses and DNS names with it."
+    groups = dict(
+        (
+            await db.execute(
+                select(DHCPServerGroup.id, DHCPServerGroup.name).where(
+                    DHCPServerGroup.id.in_([s.group_id for s in scopes])
+                )
+            )
+        )
+        .tuples()
+        .all()
     )
+    per_subnet = Counter(s.subnet_id for s in scopes)
+
+    def _named(scope: DHCPScope) -> str:
+        # A subnet with a scope in two groups is listed twice (#7563).
+        group = (
+            f" in server group {groups.get(scope.group_id)!r}"
+            if per_subnet[scope.subnet_id] > 1
+            else ""
+        )
+        return f"{cidrs[scope.subnet_id]}{group} ({held.get(scope.id, 0)} reservation(s))"
+
+    listed = ", ".join(_named(s) for s in scopes)
     windows = await db.scalar(
         select(DHCPServer.id)
         .where(
@@ -390,11 +403,29 @@ async def _multiple_scopes_detail(
         )
         .limit(1)
     )
-    if windows is not None:
-        detail += (
-            " A Windows DHCP server keeps the remaining scope's old range after a "
-            "merge: change it on that server."
+    # Step 4 is refused while the Windows server lacks the scope (#7563).
+    on_windows = (
+        ""
+        if windows is None
+        else (
+            ", then make the remaining scope anew on the Windows DHCP server at the "
+            "merged size (it keeps the old range after a merge, and step 4 is refused "
+            "until the scope is there; Windows takes one dynamic range per scope, so a "
+            "second dynamic pool cannot be added again)"
         )
+    )
+    detail = (
+        f"{len(scopes)} DHCP scopes are on the source subnets: {listed}. Merge takes "
+        "one at most, and a scope cannot be moved or combined with another, so the "
+        "pools and settings of every other scope are lost. To keep the reserved "
+        "addresses, their host names and DNS names: (1) write down the pools, settings "
+        "and reservations of each scope that goes, then in its subnet use Bulk edit to set its static_dhcp addresses to allocated; (2) delete "
+        "that scope, then delete it permanently in Administration → Trash (superadmin); "
+        f"(3) merge{on_windows}; (4) set those addresses to static_dhcp again and add the pools "
+        "again. Each of those reservations loses its own description, options, client "
+        "ID and tags, and its device has no reservation until step 4. A scope deleted "
+        "with its reservations still in it takes their addresses and DNS names with it."
+    )
     return detail
 
 
@@ -622,9 +653,9 @@ async def preview_subnet_merge(
             )
         )
 
-    if scopes:
+    if surviving_scope is not None:
         # Even with a single survivor, surface a warning so operators
-        # know what's happening.
+        # know what's happening. With several, none is re-bound (#7563).
         warnings.append(
             "DHCP scope will be re-bound to the merged subnet. Pools and "
             "static assignments stay where they are."
@@ -684,6 +715,8 @@ async def commit_subnet_merge(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6334: bulk allocates in the sources commit first, so their rows move too.
+    await lock_subnet_allocation(db, target.id, *sibling_subnet_ids)
 
     preview = await preview_subnet_merge(db, target, sibling_subnet_ids, current_user=current_user)
     if preview.conflicts or preview.merged_cidr is None:

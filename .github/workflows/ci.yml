@@ -585,6 +585,25 @@ jobs:
           pg_dump --version
           pg_dump --version | grep -Eq ' 16\.'
 
+      - name: Give the postgres service room for more locks
+        # #7648 — a full restore and ``DROP SCHEMA`` lock every table and index
+        # in one transaction, and the xdist workers share one server: with the
+        # default 64 a shard now and then ends in "out of shared memory". A
+        # service container takes no command, and the setting needs a restart.
+        env:
+          PG: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG" psql -U spatiumddi -d spatiumddi_test -c \
+            "ALTER SYSTEM SET max_locks_per_transaction = 512"
+          docker restart "$PG"
+          for _ in $(seq 60); do
+            if docker exec "$PG" pg_isready -h 127.0.0.1 -U spatiumddi; then break; fi
+            sleep 1
+          done
+          test "$(docker exec "$PG" psql -U spatiumddi -d spatiumddi_test -Atc \
+            "SHOW max_locks_per_transaction")" = 512
+
       - name: Run migrations
         env:
           DATABASE_URL: postgresql+asyncpg://spatiumddi:test@localhost:5432/spatiumddi_test

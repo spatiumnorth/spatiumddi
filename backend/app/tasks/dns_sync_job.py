@@ -62,6 +62,9 @@ def _server_summary(result: Any) -> dict[str, Any]:
     failed = [i for i in result.items if i.error or i.push_errors]
     summary["failed_items"] = [i.model_dump(mode="json") for i in failed[: sj.MAX_FAILED_ITEMS]]
     summary["failed_items_total"] = len(failed)
+    notes = [f"{i.zone}: {n}" for i in result.items for n in i.notes]
+    summary["notes"] = notes[: sj.MAX_FAILED_ITEMS]
+    summary["notes_total"] = len(notes)
     # #7436 — zones that did not fail but had damaged records repaired.
     repaired = [i for i in result.items if i.repaired and not (i.error or i.push_errors)]
     summary["repaired_items"] = [i.model_dump(mode="json") for i in repaired[: sj.MAX_FAILED_ITEMS]]

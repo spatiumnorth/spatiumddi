@@ -148,3 +148,28 @@ async def test_route53_zone_ids(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("driver", ["azure_dns", "google_dns", "technitium_api", "windows_dns"])
 async def test_the_others_go_by_their_identity(driver: str) -> None:
     assert await get_driver(driver).zone_copy_ids(_server(driver), "example.test.") is None
+
+
+async def test_with_an_account_id_cloudflare_asks_for_that_account_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token can see two accounts with a zone of one name (#7155)."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        account = request.url.params.get("account.id")
+        zones = [{"id": f"z-{a}", "name": "example.test"} for a in ("one", "two") if account == a]
+        return httpx.Response(200, json={"success": True, "result": zones})
+
+    monkeypatch.setattr(
+        type(get_driver("cloudflare")),
+        "_client",
+        lambda _self, _token: httpx.AsyncClient(
+            base_url="http://provider.invalid", transport=httpx.MockTransport(handle)
+        ),
+    )
+    server = _server("cloudflare")
+    server.credentials_encrypted = encrypt_dict({"api_token": "t", "account_id": "two"})
+    driver = get_driver("cloudflare")
+    assert await driver.zone_copy_ids(server, "example.test.") == {"z-two"}
+    server.credentials_encrypted = encrypt_dict({"api_token": "t", "account_id": "three"})
+    assert await driver.zone_copy_ids(server, "example.test.") == set()

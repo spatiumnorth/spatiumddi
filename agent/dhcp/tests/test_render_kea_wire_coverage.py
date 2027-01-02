@@ -17,7 +17,7 @@ from __future__ import annotations
 from spatium_dhcp_agent.render_kea import (
     _dynamic_pool,
     _options_from_mapping,
-    _phone_class,
+    _phone_classes,
     _pxe_class,
     render,
 )
@@ -111,7 +111,7 @@ def test_pxe_class_without_match_omits_test() -> None:
 
 
 def test_phone_class_renders_vendor_codes() -> None:
-    c = _phone_class(
+    (c,) = _phone_classes(
         {
             "name": "voip-abc",
             "match_expression": "substring(option[60].hex,0,5) == 'Cisco'",

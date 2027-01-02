@@ -295,3 +295,23 @@ describe("the FortiGate test sends the boxes with the stored token", () => {
     });
   });
 });
+
+// #6767: an empty credential stops the Save at its box, as Name and Host do,
+// not with a "Failed to save server" that names nothing.
+describe("New DHCP Server required credentials (#6767)", () => {
+  it.each([
+    ["windows_dhcp", ["Username", "Password"]],
+    ["fortigate", ["API Token"]],
+  ])("%s marks its empty credential boxes", (driver, labels) => {
+    ui();
+    fireEvent.change(control<HTMLSelectElement>("Driver"), {
+      target: { value: driver },
+    });
+    for (const label of labels) {
+      const box = control<HTMLInputElement>(label);
+      expect(box.required).toBe(true);
+      expect(box.validity.valueMissing).toBe(true);
+    }
+    expect(createServer).not.toHaveBeenCalled();
+  });
+});

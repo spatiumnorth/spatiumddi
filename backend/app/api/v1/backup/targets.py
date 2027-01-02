@@ -566,6 +566,7 @@ async def create_target(
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "kind": body.kind,
@@ -902,6 +903,7 @@ async def update_target(
                 resource_display=row.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=changed_fields,
                 old_value=old_value or None,
@@ -959,6 +961,7 @@ async def delete_target(target_id: uuid.UUID, db: DB, current_user: SuperAdmin) 
             resource_display=row.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -1007,7 +1010,12 @@ async def run_target_now(target_id: uuid.UUID, db: DB, current_user: SuperAdmin)
     # A run stranded by a dead process (#1515) is reaped to ``failed``
     # first — otherwise a manual-only target (which the schedule
     # sweep never visits) would 409 here forever.
-    await reap_stale_backup_run(db, target=row, actor_display=current_user.username)
+    await reap_stale_backup_run(
+        db,
+        target=row,
+        actor_display=current_user.username,
+        actor_source=current_user.auth_source,
+    )
     try:
         result = await run_backup_for_target(
             db,
@@ -1015,6 +1023,7 @@ async def run_target_now(target_id: uuid.UUID, db: DB, current_user: SuperAdmin)
             triggered_by="manual",
             actor_id=current_user.id,
             actor_display=current_user.username,
+            actor_source=current_user.auth_source,
         )
     except BackupRunBusyError as exc:
         # The runner's atomic claim lost to a run already in flight
@@ -1195,6 +1204,7 @@ async def _audit_download(
             resource_display=row.name,
             user_id=user.id,
             user_display_name=user.username,
+            auth_source=user.auth_source,
             result="success",
             new_value={"filename": filename, "stepup_method": method},
         )
@@ -1606,6 +1616,7 @@ async def restore_from_archive(
     # Read now: the restore closes ``db`` and replaces the row behind it.
     target_id_str, target_name = str(row.id), row.name
     user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     try:
         if not archive_bytes:
             raise HTTPException(
@@ -1629,6 +1640,7 @@ async def restore_from_archive(
             exc,
             user_id=user_id,
             username=username,
+            auth_source=auth_source,
             resource_type="backup_target",
             resource_id=target_id_str,
             resource_display=target_name,
@@ -1657,6 +1669,7 @@ async def restore_from_archive(
                 resource_display=row.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 new_value={
                     "source": "destination",
@@ -1826,6 +1839,7 @@ async def delete_unmarked_archives(
         raise HTTPException(status_code=409, detail=ownership.IDENTITY_UNREADABLE)
     row_id, row_name, config = row.id, row.name, row.config
     user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     # The destination may be slow: hold no transaction across it. Each delete
     # is recorded and committed on its own.
     await db.commit()
@@ -1877,6 +1891,7 @@ async def delete_unmarked_archives(
                 resource_display=row_name,
                 user_id=user_id,
                 user_display_name=username,
+                auth_source=auth_source,
                 result="failure" if error else "success",
                 new_value={"filename": filename, "reason": "unmarked_cleanup"},
                 # Not ``new_value``: that is forwarded, and a driver's error
@@ -1922,6 +1937,7 @@ async def delete_target_archive(
             resource_display=row.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={"filename": filename},
         )

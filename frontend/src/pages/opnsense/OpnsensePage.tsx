@@ -660,6 +660,7 @@ function RouterModal({
             hint={mustEnter ? reask.hint : "The 'secret' line from apikey.txt."}
           >
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={apiSecret}

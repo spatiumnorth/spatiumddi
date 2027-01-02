@@ -2035,3 +2035,33 @@ async def test_dhcp_way_back_records_a_failure_to_reactivate(switch: _Switch) ->
     last = (await switch.events())[-1]
     assert last["kind"] == "rollback" and "could not be activated again" in last["summary"]
     assert (await switch.audit())[-1] == ("rollback_cutover_item_failed", "error")
+
+
+async def test_runbook_does_not_call_an_unverified_zone_in_sync(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#7025: a check that compared nothing has no differences to count."""
+    from app.services.cutover.runbook import render_runbook
+
+    user = await _user(db_session)
+    group, source, _m, zone = await _dns_side(db_session, import_source="windows_dns")
+    db_session.add(DNSRecord(zone_id=zone.id, name="www", record_type="A", value="10.0.0.1"))
+    plan, item = await _plan_with_item(
+        db_session,
+        kind="dns_zone",
+        source_ref="corp.example",
+        user=user,
+        source_dns=source,
+        dns_group_id=group.id,
+        zone=zone,
+    )
+    report = await _run_dns_parity(db_session, monkeypatch, zone=zone, source=source, wire=[])
+    assert report.status == "unverified"
+    item.last_parity = report.as_dict()
+    await db_session.commit()
+
+    for reports in (None, {str(item.id): report}):
+        text = render_runbook(plan, [item], reports=reports)
+        assert "in sync (" not in text
+        assert "not verified" in text
+        assert "returned no records at all" in text

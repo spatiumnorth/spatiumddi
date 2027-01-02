@@ -1,0 +1,3 @@
+### Fixed
+
+- **IPAM: the refusal of a subnet merge with several DHCP scopes can be followed in order, and status changes no longer announce a delete the user may not make** ([#7563](https://github.com/spatiumnorth/spatiumddi/issues/7563)). The steps now say to write down the pools and reservations first, name the server group where one subnet has two scopes, and put the Windows DHCP step before the one that needs it. The preview no longer says a scope is re-bound when none is. For a user who may not delete DHCP reservations, the status badge, Bulk edit and Edit IP Address say that the reservation stays.

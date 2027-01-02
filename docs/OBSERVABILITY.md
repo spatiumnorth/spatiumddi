@@ -511,6 +511,12 @@ CEF, LEEF, chat and email leave it out when there is none. CEF and LEEF
 also leave out a value that is not an IP address. Alert and digest
 events have no source address.
 
+Chat cards are markup, so Slack, Teams and Discord deliveries escape
+each value (a name, a subject, a message) for that format and show it as
+written. A digest keeps its own emphasis and lists; only links and tags
+are escaped in it. Generic webhook, syslog and mail carry the values
+unchanged.
+
 **Transports.**
 - **Syslog UDP** — `socket.sendto`, fire-and-forget, one syscall.
 - **Syslog TCP** — `asyncio.open_connection`, 5 s connect timeout.
@@ -630,6 +636,10 @@ sentence **Test** shows, with secrets removed). The API returns them with a
 | `not_tried` | Nothing has been sent since the target was added or its connection settings changed. |
 | `unconfirmed` | UDP syslog. UDP cannot confirm arrival, so it is never reported as working. A send that fails locally (the name does not resolve, no route) still shows `failing`. |
 
+- **A mail refused for some recipients** counts as a failure (#7579):
+  **Test** and `last_error` name each refused address with the server's words.
+  The others have the mail, so it is not sent again; an alert event still
+  reads as sent by email.
 - **Console notice.** A superadmin (the only user who can read the targets)
   sees a notice on every page while an **enabled** target has been failing for
   a minute or more with no success, so one lost delivery that another makes
@@ -913,8 +923,12 @@ scrape_configs:
 `/metrics?business=false` answers with the process metrics only and builds
 none of the business series below. It needs the same token.
 
+`/metrics?name[]=<sample name>`, repeated for each one, answers with those
+process samples only, as other Prometheus exporters do (#7327). It needs the
+same token, and never carries business series.
+
 The appliance console's API panel reads the scrape token from the
-chart's Secret, and asks with `business=false`.
+chart's Secret, and asks for the two samples it shows.
 `PROMETHEUS_METRICS_REQUIRE_AUTH=false` serves `/metrics`
 to anyone again; it isn't recommended for any deployment whose web port
 or API port is reachable.

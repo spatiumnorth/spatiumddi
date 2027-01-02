@@ -55,13 +55,26 @@ from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import Subnet
 from app.models.kea_subnet_id import fallback_clashes
 from app.services.dhcp import discover_rates
-from app.services.dhcp.class_refs import dangling_changed, dangling_restrictions
+from app.services.dhcp.class_refs import (
+    dangling_changed,
+    dangling_restrictions,
+    phone_class_name,
+)
 from app.services.dhcp.device_policy import (
     compile_device_policy,
     load_fingerprint_snapshot,
 )
 from app.services.dhcp.ha_members import kea_ha_members, kea_peer_names
 from app.services.dhcp.ha_peer_auth import current_peer_credential
+from app.services.dhcp.kea_limits import (
+    BOOT_FILE_KEA_REFUSES_ABOVE,
+    is_ipv4,
+    is_member_builtin,
+    loadable_pools,
+    member_refs,
+    order_client_classes,
+    test_structure_problem,
+)
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
     option_key_code,
@@ -88,6 +101,24 @@ log = structlog.get_logger(__name__)
 # #844 — log-dedupe for the duplicate-prefix drop below (see comment at the
 # call site). Log suppression only — never consulted for logic.
 _dup_prefix_logged: set[tuple[str, str]] = set()
+
+# Items left out because Kea would refuse the whole configuration for them
+# (#6542, #6543, #6544). Said once per process; log suppression only.
+_left_out_logged: set[tuple[str, str, str]] = set()
+
+
+def _log_left_out(kind: str, item: str, why: str) -> None:
+    if (kind, item, why) in _left_out_logged:
+        return
+    _left_out_logged.add((kind, item, why))
+    log.warning("dhcp_bundle_value_left_out", kind=kind, item=item, reason=why)
+
+
+def _loadable_threshold(value: float | None, kind: str, item: str) -> float | None:
+    if value is not None and value >= 1.0:
+        _log_left_out(kind, item, f"lease_cache_threshold {value} is not below 1")
+        return None
+    return value
 
 
 async def _resolve_failover(
@@ -342,6 +373,9 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     # #2731: assembled ahead of the scopes, because each v4 scope lists the
     # classes of its own profile and Kea evaluates them for that scope alone.
     pxe_classes, pxe_class_names = await _assemble_pxe_classes(db, scope_rows)
+    # #6420: ahead of the scopes too. Each v4 scope lists the phone profiles
+    # without a match that are attached to it.
+    phone_classes, phone_class_names = await _assemble_phone_classes(db, scope_rows)
 
     # #6867 — a scope with no stored number (an older release wrote it) is
     # rendered under its CIDR's hash, which another scope may keep.
@@ -357,6 +391,9 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         if subnet is None:
             continue
         subnet_cidr = str(subnet.network) if subnet.network else ""
+        kept_pools, bad_pools = loadable_pools(sc.pools)
+        for p, why in bad_pools:
+            _log_left_out("pd_pool", f"{p.pd_prefix} (pool {p.id})", why)
         stored_pools = tuple(
             PoolDef(
                 start_ip=str(p.start_ip),
@@ -370,7 +407,7 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 delegated_length=getattr(p, "delegated_length", None),
                 excluded_prefix=getattr(p, "excluded_prefix", None),
             )
-            for p in sc.pools
+            for p in kept_pools
         )
         # #6198 — cut here and not only in the renderers, so an agent older
         # than the control plane (and an HA partner of a newer one) does not
@@ -421,7 +458,9 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 # #637 — per-scope lease-cache override. NULL in the DB means
                 # "inherit the group", so pass None through verbatim; 0.0 is a
                 # real value (caching explicitly off) and must not be coalesced.
-                lease_cache_threshold=getattr(sc, "lease_cache_threshold", None),
+                lease_cache_threshold=_loadable_threshold(
+                    sc.lease_cache_threshold, "scope", str(sc.id)
+                ),
                 lease_cache_max_age=getattr(sc, "lease_cache_max_age", None),
                 # #2731: PXE classes are Dhcp4-only, so a v6 scope lists none.
                 pxe_class_names=(
@@ -430,10 +469,20 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                     and (getattr(sc, "address_family", "ipv4") or "ipv4") != "ipv6"
                     else ()
                 ),
+                phone_class_names=(
+                    phone_class_names.get(sc.id, ())
+                    if (getattr(sc, "address_family", "ipv4") or "ipv4") != "ipv6"
+                    else ()
+                ),
             )
         )
 
-    client_classes = tuple(_client_class_def(c) for c in cc_rows)
+    # #6544 — every class after the ones its test names; #6543 — without the
+    # ones Kea cannot load at all.
+    ordered, bad_classes = order_client_classes(cc_rows)
+    for name, why in bad_classes:
+        _log_left_out("client_class", f"'{name}' (group {group.id if group else '-'})", why)
+    client_classes = tuple(_client_class_def(o.row, o.families) for o in ordered)
 
     mac_blocks = tuple(
         MACBlockDef(
@@ -444,8 +493,12 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         for m in mb_rows
     )
 
-    phone_classes = await _assemble_phone_classes(db, scope_rows)
-    device_policy_classes = await _assemble_device_policy_classes(db, group.id if group else None)
+    device_policy_classes = _loadable_policy_classes(
+        await _assemble_device_policy_classes(db, group.id if group else None),
+        {c.name for c in client_classes if c.in_family("ipv4")}
+        | {p.name for p in pxe_classes}
+        | {p.name for p in phone_classes},
+    )
 
     # #2285 — defence in depth for a pool bound to a class nothing renders.
     # Deliberately NOT repaired: dropping the restriction would open a
@@ -505,6 +558,10 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     # feature's tests exist to protect.
     _group_threshold = getattr(group, "lease_cache_threshold", None) if group else None
     lease_cache_threshold = 0.0 if _group_threshold is None else float(_group_threshold)
+    if group is not None:
+        # Off, our default, rather than Kea's 0.25.
+        _loadable = _loadable_threshold(lease_cache_threshold, "server_group", str(group.id))
+        lease_cache_threshold = 0.0 if _loadable is None else _loadable
     lease_cache_max_age = getattr(group, "lease_cache_max_age", None) if group else None
 
     # #980 — Kea packet-worker pool size. ``is None`` rather than ``or``: 0 is
@@ -759,8 +816,8 @@ async def _assemble_pxe_classes(
                 match_expression=_build_pxe_match_expression(
                     m.vendor_class_match, m.arch_codes, m.match_kind
                 ),
-                next_server=str(prof.next_server),
-                boot_file_name=m.boot_filename,
+                next_server=_loadable_next_server(prof),
+                boot_file_name=_loadable_boot_file(prof, m),
                 is_ipxe_chain=(m.match_kind == "ipxe_chain"),
                 # Chain rules sort first, so ``chained`` is complete here.
                 excludes_ipxe=(m.match_kind != "ipxe_chain" and prof.id in chained),
@@ -772,33 +829,57 @@ async def _assemble_pxe_classes(
     return tuple(out), {pid: tuple(n) for pid, n in names.items()}
 
 
+def _loadable_next_server(prof: Any) -> str:
+    """The profile's next-server if Kea can be given it (#6554), else ""."""
+    value = str(prof.next_server).strip()
+    if is_ipv4(value):
+        return value
+    _log_left_out("pxe_next_server", f"{prof.name} ({prof.id})", f"{value!r} is no IPv4 address")
+    return ""
+
+
+def _loadable_boot_file(prof: Any, match: Any) -> str:
+    """The rule's boot file, or "" when Kea cannot take it (#6543). The class
+    stays, so a pool restricted to it keeps serving."""
+    if len(match.boot_filename.encode("utf-8")) <= BOOT_FILE_KEA_REFUSES_ABOVE:
+        return str(match.boot_filename)
+    _log_left_out("pxe_boot_filename", f"{prof.name} ({match.id})", "longer than Kea's field")
+    return ""
+
+
 async def _assemble_phone_classes(
     db: AsyncSession, scope_rows: list[DHCPScope]
-) -> tuple[PhoneClassDef, ...]:
+) -> tuple[tuple[PhoneClassDef, ...], dict[uuid.UUID, tuple[str, ...]]]:
     """Walk phone profiles attached to any of the bundle's scopes and
     emit one Kea client-class per enabled profile (issue #112).
 
-    A phone profile attached to *any* scope drives lease-time options
-    for matching clients group-wide — Kea evaluates classes globally.
-    Per-subnet gating is intentionally not enforced in Phase 1; vendor
-    fences are the primary scoping mechanism (a Polycom phone matches
-    the Polycom class regardless of which voice VLAN it landed in).
+    A phone profile with a vendor-class match, attached to *any* scope,
+    drives lease-time options for matching clients group-wide — Kea
+    evaluates classes globally, and the match is the fence (a Polycom phone
+    matches the Polycom class regardless of which voice VLAN it landed in).
+
+    A profile without a match answers every client of the scopes it is
+    attached to, and of no other (#6420). Its ``match_expression`` is empty
+    here; the second value maps each scope id to the names of those classes,
+    and the renderers scope them (``_render_phone_class``).
 
     Class name: ``voip-{profile_id[:8]}``. Stable across runs so the
     bundle ETag doesn't churn on rebuild.
     """
     if not scope_rows:
-        return ()
+        return (), {}
     scope_ids = [s.id for s in scope_rows]
 
-    profile_ids_res = await db.execute(
-        select(DHCPPhoneProfileScope.profile_id)
-        .where(DHCPPhoneProfileScope.scope_id.in_(scope_ids))
-        .distinct()
-    )
-    profile_ids = [row[0] for row in profile_ids_res.all()]
+    attached = (
+        await db.execute(
+            select(DHCPPhoneProfileScope.profile_id, DHCPPhoneProfileScope.scope_id).where(
+                DHCPPhoneProfileScope.scope_id.in_(scope_ids)
+            )
+        )
+    ).all()
+    profile_ids = list({row[0] for row in attached})
     if not profile_ids:
-        return ()
+        return (), {}
 
     profiles_res = await db.execute(
         select(DHCPPhoneProfile)
@@ -808,6 +889,7 @@ async def _assemble_phone_classes(
     profiles = list(profiles_res.scalars().all())
 
     out: list[PhoneClassDef] = []
+    by_scope: dict[uuid.UUID, list[str]] = {}
     for prof in profiles:
         if not prof.enabled:
             continue
@@ -843,14 +925,13 @@ async def _assemble_phone_classes(
                 option=key,
             )
 
-        out.append(
-            PhoneClassDef(
-                name=f"voip-{str(prof.id)[:8]}",
-                match_expression=match_expr,
-                options=options,
-            )
-        )
-    return tuple(out)
+        name = phone_class_name(prof.id)
+        out.append(PhoneClassDef(name=name, match_expression=match_expr, options=options))
+        if not match_expr:
+            for profile_id, scope_id in attached:
+                if profile_id == prof.id:
+                    by_scope.setdefault(scope_id, []).append(name)
+    return tuple(out), {sid: tuple(n) for sid, n in by_scope.items()}
 
 
 async def _assemble_device_policy_classes(
@@ -861,11 +942,12 @@ async def _assemble_device_policy_classes(
     Two properties worth stating because both are load-bearing:
 
     **A policy that compiles to nothing is dropped, not emitted empty.**
-    A Kea client-class with no ``test`` matches every packet, so shipping
-    an empty expression would apply a quarantine option-set and lease time
-    to the entire network. "Compiles to nothing" is the normal state for a
-    freshly-created policy whose device classes have not been observed
-    yet, so this is a routine path rather than an error one.
+    Kea assigns a class with no ``test`` to no packet (#3404), so such a
+    class would do nothing, and nothing here may stand in ``member('ALL')``
+    for the empty expression: that would apply a quarantine option-set and
+    lease time to the entire network. "Compiles to nothing" is the normal
+    state for a freshly-created policy whose device classes have not been
+    observed yet, so this is a routine path rather than an error one.
 
     **The expression depends on observed fingerprints, so the bundle
     changes without an operator edit.** That is the feature — a newly
@@ -1006,10 +1088,35 @@ def _with_v4_domain_name(
     return {**options, "domain-name": domain}
 
 
-def _client_class_def(c: DHCPClientClass) -> ClientClassDef:
-    """A client class with the options each daemon gets (#1229, #1295)."""
+def _loadable_policy_classes(
+    classes: tuple[DevicePolicyClassDef, ...], defined: set[str]
+) -> tuple[DevicePolicyClassDef, ...]:
+    """Device-policy classes Kea can load, in the order given (#6544). Only a
+    hand-written override can be wrong; ``defined`` is what comes before them."""
+    known = set(defined)
+    kept: list[DevicePolicyClassDef] = []
+    for c in classes:
+        why = test_structure_problem(c.match_expression)
+        if why is None and any(
+            not is_member_builtin(r) and r not in known for r in member_refs(c.match_expression)
+        ):
+            why = "its test names a class that is not defined before it"
+        if why:
+            _log_left_out("device_policy_class", c.name, why)
+            continue
+        known.add(c.name)
+        kept.append(c)
+    return tuple(kept)
+
+
+def _client_class_def(c: DHCPClientClass, families: frozenset[str] | None = None) -> ClientClassDef:
+    """A client class with the options each daemon gets (#1229, #1295).
+    ``families`` is narrower than the row's when a class its test names is not
+    defined in one of the daemons (#6544)."""
     options = canonical_domain_options(c.options)
     family = c.address_family or "ipv4"
+    if families is not None:
+        family = "dual" if len(families) > 1 else next(iter(families))
     if family == "dual":
         v4, v6 = options_for_family(options, "ipv4"), options_for_family(options, "ipv6")
     elif family == "ipv6":
@@ -1018,7 +1125,8 @@ def _client_class_def(c: DHCPClientClass) -> ClientClassDef:
         v4, v6 = options, {}
     return ClientClassDef(
         name=c.name,
-        match_expression=c.match_expression or "",
+        # Kea refuses a test of spaces; without one the key is left out.
+        match_expression=c.match_expression if (c.match_expression or "").strip() else "",
         description=c.description or "",
         options=options,
         address_family=family,

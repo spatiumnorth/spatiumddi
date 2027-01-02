@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { putBack } from "@/lib/putBack";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
@@ -432,15 +433,20 @@ export function PortsTab({ groupId }: { groupId: string }) {
   const add = useMutation({
     mutationFn: (data: MulticastGroupPortCreate) =>
       multicastApi.createPort(groupId, data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["multicast-ports", groupId] });
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setError(null);
       setPortStart("");
       setPortEnd("");
       setNotes("");
-      setError(null);
     },
-    onError: (e: unknown) => {
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["multicast-ports", groupId] }),
+    onError: (e: unknown, sent) => {
       setError(formatApiError(e, "Add failed"));
+      setPortStart(putBack(String(sent.port_start)));
+      setPortEnd(putBack(sent.port_end?.toString()));
+      setNotes(putBack(sent.notes ?? ""));
     },
   });
 
@@ -500,7 +506,7 @@ export function PortsTab({ groupId }: { groupId: string }) {
           />
           <button
             type="button"
-            disabled={add.isPending || !portStart}
+            disabled={!portStart}
             onClick={() => {
               try {
                 add.mutate({

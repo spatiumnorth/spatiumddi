@@ -295,3 +295,37 @@ async def test_duplicate_queued_during_sweep_skips_repeat_sweep(
     assert (await task._run_subnet_discovery_async(sid, later))["status"] == "ok"
     assert (await task._run_subnet_discovery_async(sid))["status"] == "ok"
     assert len(sweeps) == 3
+
+
+@pytest.mark.parametrize(
+    ("cidr", "reason"), [("10.0.0.0/19", "too_large"), ("2001:db8::/64", "ipv6")]
+)
+async def test_a_subnet_that_cannot_be_swept_is_not_reported_as_swept(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, cidr: str, reason: str
+) -> None:
+    """#6384 — no sweep time, a reason in the report, and the dispatcher leaves
+    it alone from then on."""
+    from app.tasks import ipam_discovery as task
+
+    subnet = await _make_subnet(db_session, cidr)
+    subnet.discovery_enabled = True
+    # What an earlier release stamped without sending anything.
+    subnet.last_discovery_at = datetime.now(UTC) - timedelta(days=2)
+    await db_session.commit()
+
+    outcome = await task._run_subnet_discovery_async(str(subnet.id))
+
+    assert outcome == {"status": "skipped", "reason": "unsweepable"}
+    await db_session.refresh(subnet)
+    report = await build_reconciliation_report(db_session, subnet)
+    assert report["last_discovery_at"] is None
+    assert report["unfinished_sweep"]["reason"] == reason
+
+    queued: list[str] = []
+    monkeypatch.setattr(task.run_subnet_discovery, "delay", lambda sid, *_a: queued.append(sid))
+    monkeypatch.setattr(task.SweepQueue, "room", lambda _self: 5)
+    monkeypatch.setattr(task.SweepQueue, "waiting", lambda _self, _sid: False)
+    monkeypatch.setattr(task.SweepQueue, "take", lambda _self, _sid: True)
+    monkeypatch.setattr(task.SweepQueue, "close", lambda _self: None)
+    assert await task._dispatch_due_async() == 0
+    assert queued == []

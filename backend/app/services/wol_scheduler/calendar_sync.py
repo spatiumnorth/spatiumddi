@@ -12,7 +12,7 @@ Contract (mirrors the blocklist reconciler):
 * Transient failure (``httpx.HTTPError`` / ``socket.gaierror`` / CalDAV network
   or auth error) → persist ``last_sync_status='error'`` + ``last_sync_error``
   then **re-raise** so the Celery task's ``autoretry_for`` backs off.
-* Permanent failure (parse / shape error) → persist the same error state but
+* Permanent failure (parse / shape error, or a refused address) → persist the same error state but
   **swallow** (retrying a malformed feed won't help).
 * Success → ``last_sync_status='success'``, ``last_sync_error=None``,
   ``last_synced_at=now``, ``event_count`` recomputed.
@@ -46,6 +46,7 @@ from app.services.forward_secrets import (
 )
 from app.services.wol_scheduler.calendar import (
     DEFAULT_HORIZON_DAYS,
+    CalendarFetchRefused,
     ParsedEvent,
     fetch_caldav_events,
     fetch_ical_url,
@@ -134,6 +135,7 @@ async def sync_calendar(
     horizon_days: int = DEFAULT_HORIZON_DAYS,
     force: bool = False,
     now: datetime | None = None,
+    fetch_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Refresh one calendar's cached event spans. See module docstring for the
     transient/permanent error contract.
@@ -143,6 +145,9 @@ async def sync_calendar(
     beat-driven sweep) a successful-but-empty fetch against a non-empty cache is
     treated as suspect — the mass-delete is skipped and last-known-good is kept
     (see the zero-result guard below).
+
+    ``fetch_deadline`` caps the whole fetch, for a caller someone is waiting
+    on (#6946); passing it counts as a transient failure.
 
     Returns a summary dict (``status`` / ``added`` / ``removed`` / ``total``).
     """
@@ -186,8 +191,9 @@ async def sync_calendar(
     shown_url = url_display(calendar.url)
     try:
         with secret_url_in_flight(calendar.url):
-            parsed = await _load_events_for_calendar(
-                calendar, horizon_days=horizon_days, today=today
+            parsed = await asyncio.wait_for(
+                _load_events_for_calendar(calendar, horizon_days=horizon_days, today=today),
+                fetch_deadline,
             )
     except _TRANSIENT as exc:
         # Never surface the raw fetch exception — an httpx error echoes the
@@ -215,8 +221,12 @@ async def sync_calendar(
         # icalendar's ValueError echoes the offending feed line verbatim, so a
         # non-iCal body (e.g. an SSRF'd creds JSON) would leak through the
         # API-visible column. Store a generic message; keep detail server-side.
+        # A refused address was never fetched, so it is not a parse failure.
+        message = (
+            str(exc) if isinstance(exc, CalendarFetchRefused) else "feed is not valid iCalendar"
+        )
         calendar.last_sync_status = "error"
-        calendar.last_sync_error = "feed is not valid iCalendar"
+        calendar.last_sync_error = message
         calendar.last_synced_at = datetime.now(UTC)
         await db.commit()
         # A parse error's text is our own or icalendar's; any other library
@@ -237,7 +247,7 @@ async def sync_calendar(
             "added": 0,
             "removed": 0,
             "total": 0,
-            "error": "feed is not valid iCalendar",
+            "error": message,
         }
 
     # Dedupe parsed events by natural key (recurrence can repeat a UID; a feed

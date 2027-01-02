@@ -2,10 +2,11 @@
 
 Fires every 60 s from Celery Beat and gates on
 ``PlatformSettings.dhcp_mac_blocks_sync_interval_seconds`` (#4759). For every agentless DHCP server
-(Windows DHCP today), reconciles the server's deny filter list against
+whose driver enforces MAC blocks (Windows DHCP today), reconciles the server's deny filter list against
 the active MAC blocks on its group. Kea servers don't need this task —
 they pick up blocklist changes through the ConfigBundle + DROP class
-render, not per-object writes.
+render, not per-object writes. A FortiGate is not sent any blocks, so it is
+left out and never counted as synced (#7468).
 
 A server is skipped, with no WinRM round trip, when no block applies to it
 and ``DHCPServer.mac_blocks_pushed`` says nothing was ever pushed. Removing
@@ -38,7 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_connect_args
-from app.drivers.dhcp import is_agentless
+from app.drivers.dhcp import enforces_mac_blocks, is_agentless
 from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.registry import get_driver
 from app.models.dhcp import DHCPMACBlock, DHCPServer
@@ -70,6 +71,12 @@ async def _record(
         setattr(server, name, value)
 
 
+def _takes_mac_sync(driver_name: str) -> bool:
+    """Whether this task writes a server's MAC blocks: no agent carries them
+    there, and the driver can (#7468)."""
+    return is_agentless(driver_name) and enforces_mac_blocks(driver_name)
+
+
 async def _read_work(
     session_factory: async_sessionmaker[AsyncSession], server_id: uuid.UUID
 ) -> tuple[DHCPServer, list[MACBlockDef]] | None:
@@ -79,7 +86,7 @@ async def _read_work(
     """
     async with session_factory() as db:
         server = await db.get(DHCPServer, server_id)
-        if server is None or not is_agentless(server.driver) or server.server_group_id is None:
+        if server is None or not _takes_mac_sync(server.driver) or server.server_group_id is None:
             return None
         res = await db.execute(
             select(DHCPMACBlock).where(
@@ -107,7 +114,7 @@ async def _read_work(
 
 
 async def _run_sync(force: bool = False, server_ids: list[str] | None = None) -> dict[str, Any]:
-    """Sync every agentless server, or only ``server_ids`` (a busy run queued again)."""
+    """Sync every server that takes this sync, or only ``server_ids`` (a busy run queued again)."""
     engine = create_async_engine(
         settings.database_url, future=True, connect_args=task_connect_args()
     )
@@ -139,7 +146,7 @@ async def _run_sync(force: bool = False, server_ids: list[str] | None = None) ->
             candidates = [
                 s.id
                 for s in (await db.execute(select(DHCPServer))).scalars().all()
-                if is_agentless(s.driver)
+                if _takes_mac_sync(s.driver)
                 and s.server_group_id is not None
                 and (server_ids is None or str(s.id) in server_ids)
             ]

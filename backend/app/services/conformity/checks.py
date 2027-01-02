@@ -60,6 +60,7 @@ from app.services import alerts as alert_service
 from app.services.av.ranges import check_allocation_conflict
 from app.services.dicom.titles import is_vendor_default
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.renewal_blind import blind_address_ids
 from app.services.ot.zones import (
     effective_zone_for_address,
     purdue_mismatch,
@@ -573,6 +574,16 @@ async def check_last_seen_within(
 
     if isinstance(target, IPAddress):
         last = target.last_seen_at
+        # #6155 — a lease that shows no renewals can neither pass nor fail an
+        # address nothing else saw inside the window.
+        if (
+            last is None or last < cutoff or target.last_seen_method == "dhcp"
+        ) and await blind_address_ids(db, [target.id]):
+            return CheckOutcome.not_applicable(
+                f"cannot tell ({target.address}): its DHCP lease shows no renewals "
+                "and nothing else saw it",
+                {"max_age_days": max_age_days},
+            )
         if last is None:
             return CheckOutcome.fail(
                 f"never seen ({target.address})",
@@ -597,6 +608,22 @@ async def check_last_seen_within(
         if not rows:
             return CheckOutcome.not_applicable(
                 "subnet has no allocated IPs to evaluate",
+            )
+        # #6155 — left out of the verdict, as in the single-address branch.
+        blind = await blind_address_ids(db, [ip.id for ip in rows])
+        rows = [
+            ip
+            for ip in rows
+            if ip.id not in blind
+            or (
+                ip.last_seen_at is not None
+                and ip.last_seen_at >= cutoff
+                and ip.last_seen_method != "dhcp"
+            )
+        ]
+        if not rows:
+            return CheckOutcome.not_applicable(
+                "cannot tell: the DHCP leases show no renewals and nothing else saw them",
             )
         stale: list[str] = []
         for ip in rows:

@@ -86,9 +86,15 @@ SpatiumDDI does not query the parent, so it cannot tell whether a DS is there an
 
 **Add DNS server** also offers four cloud-hosted authoritative-DNS providers as driver choices: **Cloudflare**, **Amazon Route 53**, **Azure DNS**, and **Google Cloud DNS**. Once added, their zones and records are managed exactly like a local BIND9 / PowerDNS / Technitium zone — same Zones / Records / group surfaces, same CRUD — but the control plane drives the provider's REST/SDK API directly instead of an agent (an *agentless* driver, the same shape as Windows DNS Path B). A cloud DNS server lives in a normal `DNSServerGroup`; credentials are a provider-specific dict (Cloudflare API token, Route 53 access keys, an Azure service-principal triple + subscription / resource group, or a GCP service-account JSON + project id) entered in the Add DNS server modal and Fernet-encrypted in `DNSServer.credentials_encrypted`.
 
+A zone in a hosted provider's group is a **primary** zone: that is the only kind SpatiumDDI creates at a provider. A forward, stub or secondary zone is refused there ([#7086](https://github.com/spatiumnorth/spatiumddi/issues/7086)) when it is created, changed to that type, imported, moved in or restored from the Trash, and a provider cannot be added to a group that holds one. One stored by an older release can still be edited and deleted; SpatiumDDI deletes nothing at the provider for it on upgrade, and **Sync with Servers** reports an error for it instead of creating it where it is missing. Before deleting such a zone, look at the provider: it may be a zone that was there before.
+
 **A zone that is at the provider already.** Use **Import**  to bring it in. **Add Zone** refuses a zone that holds records ([#7080](https://github.com/spatiumnorth/spatiumddi/issues/7080)), and takes only an empty one. A zone is never deleted at the provider while it holds a record SpatiumDDI does not have: *Delete permanently* and the nightly purge fail and keep it in the Trash, naming the records. Remove them at the provider (or bring them in with **Sync with Servers** before deleting). At Google Cloud DNS a private or forwarding zone of the same name is left alone: SpatiumDDI works on the public one.
 
+The same holds for zones made in the background ([#7266](https://github.com/spatiumnorth/spatiumddi/issues/7266)). A DNS file import says in its preview which zones are live at a hosted provider of the target group, or could not be checked, and its commit does not create them. An automatic reverse zone, or the zone a Tailscale or NetBird integration makes, is not written into a live zone: the zone stays in SpatiumDDI and shows the refusal, the address save answers with it, and no record is sent. **Sync with Servers** takes the zone over, and the waiting records are then sent.
+
 **Aliases and routing policies.** A Route 53 or Azure DNS alias, and a Route 53 weighted, latency, failover, geolocation or multivalue record, is read-only here. Adding a record at the name of an alias keeps the alias and reports that the record was not published. Deleting or editing a Route 53 alias or routing-policy record is refused and the record stays listed; change it at the provider. Azure aliases are not listed.
+
+**TXT records after an upgrade.** Run **Sync with Servers** on each hosted zone, before changing other records at a name that holds TXT. Drift does not show two records with the same text at one name: look for them, above all SPF, DMARC and DKIM, where two records count as none (or are undefined). Sync with Servers (also as a preview) names the pairs it can tell in a note beside its result, until one of the two is deleted. A note is not an error, and the scheduled sync does not list them. At Google Cloud DNS the extra one is the cut value, such as `"v=DMARC1;" "p=reject"` beside `v=DMARC1; p=reject`; at Azure DNS and Hetzner it is the joined one ([#7309](https://github.com/spatiumnorth/spatiumddi/issues/7309)).
 
 **Values added at the provider's console.** Cloudflare, DigitalOcean, Linode and Vultr keep one row per value. When SpatiumDDI adds or changes a record there, by hand or through IPAM, it removes any other value at the same name and type that it does not hold itself (the provider's own apex name servers excepted). Deleting a record removes only that value. To keep a value made at the provider, bring it in with **Sync with Servers** (§12) before the next change; the zone's Drift lists such values as extra on the server.
 
@@ -224,6 +230,8 @@ the new group's — a failure that leaves every config valid and the listener
 simply unreachable. The pointer is only moved when it currently names the
 group being left; an appliance deliberately assigned elsewhere is not
 redirected on the strength of one server row moving.
+
+**Leaving a group with no server asks first ([#7379](https://github.com/spatiumnorth/spatiumddi/issues/7379)).** A move or a disable that takes away the only working agent server of a group with zones is a `409` (`detail.code` `group_left_without_server`) unless the request carries `acknowledge_service_loss`; the dialogs ask. The same holds for a Fleet save or a Copilot role assignment that moves that server or drops its role. A working server is one whose agent has registered and is let in, that is enabled and not being removed. Windows, FortiGate and cloud servers keep what they were sent, so nothing is asked for them.
 
 ### Moving a zone between groups (#935)
 
@@ -556,6 +564,8 @@ DNSView
   zones: [DNSZone]               -- zones present in this view (may differ per view)
   order: int                     -- views are evaluated in order (first match wins)
 ```
+
+**Clients that no view matches are refused ([#7378](https://github.com/spatiumnorth/spatiumddi/issues/7378)).** Once a group has one view, BIND answers only clients that some view's `match_clients` admits. A view create, edit or delete, or an ACL edit, that takes clients out of every view is a `409` (`detail.code` `view_clients_refused`) unless it carries `acknowledge_refused_clients` (a query parameter on delete). Nothing is asked while a view matches `any` (or `0.0.0.0/0` and `::/0` together are covered), for a group with no server, or under geo steering, which has its own catch-all.
 
 ### Common View Pattern
 
@@ -1090,7 +1100,7 @@ Zones are displayed and managed in a **tree hierarchy** that mirrors the DNS nam
 
 ### Zone Model
 
-> **Renaming (#3265).** A zone that holds records cannot be renamed: the API answers 409, because each record's name, the name IPAM keeps on its addresses and the PTR values it published are stored under the zone's name and would stay on the old one. Records in the Trash count too, since a restore brings a record back under the name it was deleted with. Create a zone under the new name and move the records, or delete them first and purge them from the Trash. An empty zone renames freely.
+> **Renaming (#3265).** A zone that holds records cannot be renamed: the API answers 409, because each record's name, the name IPAM keeps on its addresses and the PTR values it published are stored under the zone's name and would stay on the old one. Records in the Trash count too, since a restore brings a record back under the name it was deleted with. Create a zone under the new name and move the records (Export CSV, then Import CSV in the new zone with the `id` column cleared), or delete them first and purge them from the Trash. An empty zone renames freely. A change of type that is refused (a zone with records to secondary, stub or forward, or a stub zone to primary) is done by deleting the zone and creating it again under the new type; the old zone stays in the Trash until it is purged.
 
 ```
 DNSZone
@@ -1117,7 +1127,7 @@ Every subnet can be assigned:
 - A **forward DNS zone** (for auto-creating A/AAAA records)
 - A **reverse DNS zone** (for auto-creating PTR records)
 
-When a subnet is created or edited, the UI prompts: *"Auto-create reverse zone for 10.1.2.0/24?"* — which generates `2.1.10.in-addr.arpa.` on the designated server group.
+A subnet created with a DNS server group gets its reverse zone then (`2.1.10.in-addr.arpa.` for `10.1.2.0/24`), unless `skip_reverse_zone` is set. A subnet that gets its group later gets the zone on the next address write or from **Sync DNS**, whose dialog names the zones that Apply creates (below).
 
 A subnet gets one reverse zone per `/24` it spans (#1840), never one enclosing zone: a `/16` zone for a `10.1.2.0/23` would make SpatiumDDI authoritative for addresses outside the subnet and shadow reverse DNS someone else serves. A `/24` or longer gets its own `/24` (`2.1.10.in-addr.arpa.`; a `/25` shares its `/24`'s zone with its neighbours), a `/23` gets two, a `/20` sixteen and a `/17` 128. The bound for wide subnets is the `/16`: a `/9`–`/16` gets one zone per `/16` it contains (a `/16` its one `/16` zone, a `/12` sixteen), and a `/8` or wider one per `/8`, because per-`/24` would mean up to 32,768 zones and each `/16` lies wholly inside the subnet anyway. IPv6 uses one zone per nibble-aligned piece: a `/48`, `/56` and `/64` get one zone each, and a `/55` gets its two `/56` zones. The zones of a subnet are a set: delete retires every zone of it (a zone another subnet still lives in is re-linked to that subnet instead), a resize grow adds the zones for the new range, and the reverse-zone backfill creates the missing ones. Which zone takes an address's PTR is decided per address, as the most specific reverse zone in the subnet's group that covers it, so an install's earlier first-`/24` zone for a `/23` keeps serving its addresses and the second `/24`'s zone is added on the next allocation or backfill.
 
@@ -1468,7 +1478,9 @@ BIND refuses a zone as a whole for one line it cannot read.
 - **Bulk add** reads the name out of a hosts-file line
   (`0.0.0.0 ads.example.com`) and drops a `#` or `!` comment behind a name.
   Any other line that is not a name is skipped and counted. The single add and
-  edit answer 422 and say why.
+  edit answer 422 and say why. Like the single add, it blocks each name's
+  subdomains too, unless the checkbox is cleared (`is_wildcard: false` in the
+  API).
 - A row stored by an earlier release that no server could load is still
   listed, but left out of what the servers get, and named with its list in the
   API or worker log (`dns_blocklist_rows_not_rendered`). An exception stored as
@@ -2343,6 +2355,13 @@ bound to other zones is refused with 403. The preview classifies each record:
 | `conflict` | A CNAME clash at that name (RFC 2181 §10.1, the rule the record API applies), or a second `v=spf1` / `v=DMARC1` / `v=STSv1` / `v=TLSRPTv1` TXT at a name that already holds a different one. Shown with the existing record; never overwritten. |
 | `unsupported` | A DNS server in the zone's group cannot carry it (for example CAA on a provider without it), or it is a LUA record and the caller is not a superadmin. |
 
+A parameter that becomes a record's target name (the domain controller's
+host name, the mail server, the policy web host) follows the zone-file rule:
+without a final dot it is relative to the zone. Both template dialogs show
+under such a field where it will point, and offer **Add the dot** for a dotted
+name without one (#6425). The catalog marks these parameters `name_target`.
+The API takes the value as typed.
+
 Apply refuses with a 409 listing the problems while any record is a
 `conflict` or `unsupported`, unless `skip_conflicts` is true, which writes the
 `add` records and leaves the rest alone. Every record goes through the record
@@ -2530,7 +2549,7 @@ Every DNS server group has a **Sync with Servers** button on its detail header. 
 
 1. **List zones on the wire** — only the drivers that can enumerate zones from the authoritative side do this: Windows DNS with WinRM credentials (`Get-DnsServerZone | Where { -not $_.IsAutoCreated }`) and the cloud drivers (the provider's hosted-zone API). The agent-based drivers (BIND9 / PowerDNS / Technitium) have no topology read here, so steps 1–3 are no-ops for them and only step 4 runs.
 2. **Auto-import server-only zones** — any zone present on the wire but missing from SpatiumDDI is created as `is_auto_generated=False`. System-only zones (TrustAnchors, RootHints, Cache, anything without a dot) are skipped.
-3. **Push DB-only zones back to the server** — any SpatiumDDI zone not present on the wire is created via the driver's `apply_zone_change`. For Windows Path B, this is a primary zone; other zone types are not created there (§13.3).
+3. **Push DB-only zones back to the server** — any SpatiumDDI zone not present on the wire is created via the driver's `apply_zone_change`. For Windows Path B and the hosted providers, this is a primary zone; other zone types are not created there (§13.3).
 4. **Per-zone record sync** — for each zone, `pull_zone_records` reads what the server actually serves, reconciles against DB records, and applies the delta. Additive-only — never deletes. Only the drivers that implement it participate: AXFR for BIND9 and Technitium, `Get-DnsServerResourceRecord` over WinRM for Windows Path B, the provider API for cloud. **PowerDNS does not implement `pull_zone_records` at all** — `_resolve_primary_and_driver` guards on `hasattr` and raises, so record sync and the record-level drift report are both unavailable on a PowerDNS group today.
 
 > **TSIG key names are unique the way BIND reads them (#2295).** `foo`, `Foo` and `foo.` are one key, and the group's own generated key is `spatium-<label>`, so creating or renaming an operator key to a name that clashes with another key or the generated one is refused (409 / 422 naming the key), and the `spatium-` prefix is reserved. A clashing key stored earlier renders once (the group key first, then operator keys by name) and the skip is logged.
@@ -2578,9 +2597,25 @@ A hosted provider, Windows DNS or Technitium API server has no agent that catche
 
 A paused server can still be written by an action you take on it: **Sync with Servers**, and on a Technitium API server a change of the zone's apex.
 
-Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
+Once the server is on again, or resumed, the retry pass (every 60 s, 200 changes a pass) sends them. What is sent for a name is what SpatiumDDI lists at that moment, so many changes of one name are one write. Where only deletes waited for a name, just those values are removed and nothing is written, so a value made at the provider stays (#7474). A zone made meanwhile is not written into a zone of the same name that is already at the provider: it stays marked with the refusal, and deleting it in SpatiumDDI leaves the provider's zone. Once that zone is out of the way the new one is created, and the record changes that gave up on it are sent. To take the provider's zone over instead, run **Sync with Servers**: where both have records of the same name and type, those of SpatiumDDI win. The refusal can also follow a create of ours whose answer was lost on the way, and *Sync with Servers* settles that too. Until the queue is empty, **Sync with Servers** does not import back the names and zones still waiting.
 
 Two servers of one group can use the same provider account. When one of them has the zone already, the other is checked against it before anything is created or deleted there: at Cloudflare, Linode, Hetzner and Route 53 by the zone's id, at DigitalOcean by the ids of its records, at Vultr by those and the date the zone was made, elsewhere by the account, domain or address of the server. The same copy is accepted as it is, and a delete still waiting for an earlier zone of the name is dropped. That also holds when the server that has the zone was removed from the group in the meantime, and for a zone moved from another group: the ids are kept with what is waiting. A copy in another account is a zone of its own: the waiting delete is sent and the zone is created there. Where nothing tells the two apart, the delete is dropped, so an old zone can stay behind at that server.
+
+**Replaced credentials (#7155).** A waiting zone delete goes by name, so it is sent only to the account it was queued for. When the server's credentials are saved while a delete waits, SpatiumDDI reads the zone with the old and with the new ones: the same copy, and the delete stays. Otherwise it is not sent, and the server's **Sync** tab shows the `zone_delete` as `superseded` with the reason. If the zone is still at the provider and is yours, delete it there. How each provider is judged:
+
+| Provider | A replaced secret of the same account still deletes |
+|---|---|
+| Azure DNS | always, while subscription and resource group are the same |
+| Google Cloud DNS | always, while the project is the same |
+| Technitium (API) | always, while the API URL is the same |
+| Cloudflare with an account id | always, while the account id is the same. A token that cannot see that account finds no zone, and the delete reads as `applied` |
+| Cloudflare without one, Hetzner, Linode | while the old token still works: both must see the zone's id, and no other zone of the name. So with a Cloudflare token that sees another account with a zone of the name, nothing is deleted |
+| DigitalOcean, Vultr | while the old token still works: both must see the same records (at Vultr or the same creation date) |
+| Route 53 | while the old access key still works: both must see the hosted zone's id |
+
+So to replace a token at the last three rows, save the new one before the old one is revoked. Revoked first, or with the credentials cleared in one save and entered in the next, nothing can be compared and the zone stays at the provider. Record changes that wait are not held back: like any change made afterwards, they go to whatever account the server now reaches, so a server should keep to one account. A zone deleted while the server is on is also deleted with the credentials it has at that moment.
+
+**A zone that was never made (#7237).** A zone of a name in the Trash, or in another view, that no server has had and that still waits to be made uses no copy at the provider. It does not keep the copy of another zone of the name from being deleted; restoring it makes it.
 
 ---
 
@@ -2632,7 +2667,7 @@ Remove-DnsServerZone -Name "corp.example.com" -Force
 
 Both are idempotent: the driver probes for the zone first, so a missing zone on delete is a no-op.
 
-- Only **primary** zones are created on Windows; a forward, stub or secondary zone is refused ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). On a server that is not a domain controller the zone is file-backed.
+- Only **primary** zones are created on Windows; a forward, stub or secondary zone is refused ([#6170](https://github.com/spatiumnorth/spatiumddi/issues/6170)). On a server that is not a domain controller the zone is file-backed. A version before 1.1.2 made an empty primary zone for such a zone instead. **Sync with Servers** reports each one the server still holds as a primary zone, and reads and writes nothing there ([#7390](https://github.com/spatiumnorth/spatiumddi/issues/7390)): look at it in DNS Manager and, if it holds only its SOA and NS records, delete it there and make the forward, stub or secondary zone on the server by hand.
 - Only a primary zone is ever removed from Windows. Sync does not import Windows secondary, stub or forwarder zones ([#6164](https://github.com/spatiumnorth/spatiumddi/issues/6164)).
 - Moving a zone out of a Windows group deletes it there, so the move is refused while the server holds records SpatiumDDI does not: ones not synced yet, or types it cannot read ([#6171](https://github.com/spatiumnorth/spatiumddi/issues/6171)).
 
@@ -2696,11 +2731,13 @@ Implementation: `app.tasks.ipam_dns_sync.auto_sync_ipam_dns` (Celery beat fires 
 
 **Which zone an address is judged against.** The address's own zone (`ip_address.forward_zone_id`, set by Allocate, Edit and Bulk edit) when it has one that is still live, otherwise the subnet's effective zone ([#2104](https://github.com/spatiumnorth/spatiumddi/issues/2104)). The same rule applies to the manual Sync DNS at subnet, block and space scope, to auto-sync, and to the records a commit writes, so an address an operator placed in another zone stays there. `forward_zone_id` cannot tell a chosen zone from one inherited from the subnet, so **changing a subnet's zone does not move its existing addresses on Sync DNS, and removing it does not list their records as stale**. Move them with Bulk edit → DNS zone, or remove them by setting the address's DNS zone to None in Edit (its aliases are withdrawn until it has a zone again, [IPAM.md](IPAM.md), #6880). Only addresses with no zone of their own, or whose zone was deleted, follow the subnet. DDNS is different: a lease's name goes into the DDNS domain override's zone, else the subnet's, on every rename.
 
+**Apply creates the missing reverse zones first.** It does so for the whole subnet, block or space, whatever is ticked; on a subnet also for one with `skip_reverse_zone`, on a block or space not. The dialog names them before Apply, and the subnet's banner says so too ([#6882](https://github.com/spatiumnorth/spatiumddi/issues/6882)); the preview and summary endpoints answer them as `reverse_zones_to_create`. Each address applied gets its PTR there. Other PTRs of a new zone, such as a gateway's, are listed once it exists: open Sync DNS again to write them.
+
 **Unticked rows are not written.** Each missing record (an address's A, each extra-zone A, its PTR) has its own tick in the Sync DNS dialog. The commit sends the unticked ones as `skip_records` (`ip_id`, `record_type`, `zone_id`) and the API writes none of them, even when another row of the same address is ticked ([#2471](https://github.com/spatiumnorth/spatiumddi/issues/2471)). Records that already exist change only when ticked: `update_record_ids` names exactly the mismatched records to rewrite, and every other record of a synced address keeps its value, so an unticked hand-edited PTR survives its address's A being ticked ([#3081](https://github.com/spatiumnorth/spatiumddi/issues/3081)).
 
 ### 14.2 Zone ↔ Server Reconciliation
 
-Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. Identical to pressing "Sync with Servers" on every group, on a timer. AXFR imports out-of-band edits, then any DB-only records are pushed back the way the server takes writes (RFC 2136, or WinRM for a Windows server with credentials). Additive only.
+Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire. Like pressing "Sync with Servers" on every group, on a timer, with one exception: a zone that is still to be created at its hosted provider, or was refused there because a live zone has its name, is left out, so nobody's zone is taken over unasked ([#7266](https://github.com/spatiumnorth/spatiumddi/issues/7266)). The zone's own **Sync with server** does take it over: it is managed from here from then on, and deleting it here then deletes it at the provider. It needs `write` on `dns_group`, as the group's button does. A refused zone that was not taken over is only deleted here. AXFR imports out-of-band edits, then any DB-only records are pushed back the way the server takes writes (RFC 2136, or WinRM for a Windows server with credentials). Additive only.
 
 | Setting | Default | Description |
 |---|---|---|
@@ -2897,28 +2934,30 @@ way: a Technitium forward zone may carry a hostname or DoH URL there.
 ## 16. Multi-group / split-horizon publishing at the IPAM layer (issue #25)
 
 Distinct from §2's DNS Views (which split horizons at the
-recursive-resolver layer): #25 splits at the **IPAM** layer so an
-operator can publish the same address into both an internal zone
-and a public zone simultaneously, with per-record routing overrides
-when a single host should appear only inside.
+recursive-resolver layer): #25 lets one address be published in more
+than one zone, for example an internal zone and a public one. The extra
+zones are picked per address; nothing is published to them on its own.
 
-**Block-level flag.** `IPBlock.dns_split_horizon` is a boolean. When
-true, descendant subnets that inherit DNS settings publish records
-to **both** `dns_zone_id` (the internal / primary zone) AND every
-entry in `dns_additional_zone_ids` (DMZ / external zones). The
-existing `dns_inherit_settings` walk picks this up, so flipping the
-flag at the block level cascades down without per-subnet edits.
+**Where an address is published.** In its forward zone, and in each zone
+listed in its `extra_zone_ids`. Nothing else: `dns_additional_zone_ids`
+on a space, block or subnet only says which zones the dialogs offer
+beside the primary one.
 
-**Per-record override.** `IPAddress.dns_zone_overrides` is a JSONB
-list of `[{zone_id, record_type}]` pairs. When set, the auto-sync
-emits records only into the listed zones for the listed record
-types — useful for "this one bastion should only have an A record
-in the internal zone, no PTR, no external A".
+**The flag.** `Subnet.dns_split_horizon`, set in Edit Subnet, makes
+Allocate IP offer a second picker, "Also publish in (extra zones)",
+when more than one zone is available. Nothing is ticked to begin with.
+Only the subnet's own flag counts: a block stores a `dns_split_horizon`
+of its own, but nothing reads it and it is not inherited.
 
-**Auto-sync.** The scheduled IPAM ↔ DNS auto-sync respects the
-split: each address that lands in a split-horizon subnet emits one
-record per zone that survives the override filter. DDNS for DHCP
-leases follows the same path.
+**Setting the extra zones.** Through that picker, or `extra_zone_ids` on
+the address create and update API. Populate from DNS also records the
+further zones in which it finds an address's records. There is no
+per-record override: one record type cannot be left out of one zone.
+
+**DHCP leases and requests.** A DDNS lease and an address created through
+the request portal get no extra zones of their own, so they are published
+in the one forward zone. An address that already has `extra_zone_ids`
+keeps them.
 
 **DNS zone "None" and extra zones.** An address with no zone is published
 nowhere, so `dns_zone_id: ""` with `extra_zone_ids` is a 422 and Allocate IP does

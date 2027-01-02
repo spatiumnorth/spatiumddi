@@ -21,6 +21,11 @@ Idempotent + cheap by design:
     in the block (#2982), BIGINT-clamped ``total_ips``, ``deleted_at IS
     NULL`` guards on both blocks and subnets).
 
+A subnet total is otherwise left as its writer stored it. The one exception
+is what the NetBox and phpIPAM imports stored before #6427: the whole range of
+an IPv4 subnet instead of its usable size. The first hourly run after the
+upgrade corrects those rows, so no data migration is needed for them either.
+
 Upgrade note (#2982): block counters stored before the block rule
 changed are corrected by the first hourly run after the upgrade, and by
 any write under the block before that; no data migration is needed.
@@ -46,6 +51,7 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
 from app.models.audit import AuditLog
+from app.services.integration_ownership import INTEGRATION_OWNERSHIP_FKS
 from app.services.ipam.utilization import (
     COUNTS_TOWARD_UTILIZATION_SQL,
     block_allocated,
@@ -63,6 +69,18 @@ _SINGLETON_ID = 1
 _BIGINT_MAX = 2**63 - 1
 
 
+# An imported IPv4 subnet, shorter than /31, whose stored total is its whole
+# range (#6427). Only that exact value is matched. A subnet an integration owns
+# is left to its reconciler: the overlay and cloud mirrors count the whole range
+# on purpose, and an import overwrite can stamp ``import_source`` on one.
+_IMPORTED_FULL_RANGE_SQL = (
+    "import_source IN ('netbox', 'phpipam') "
+    "AND family(network) = 4 AND masklen(network) < 31 "
+    "AND total_ips = (CAST(1 AS bigint) << (32 - masklen(network))) AND "
+    + " AND ".join(f"{fk} IS NULL" for fk in sorted(INTEGRATION_OWNERSHIP_FKS))
+)
+
+
 def _num_addresses(network: Any) -> int:
     """Full CIDR size for a block/subnet network value (asyncpg returns an
     ``ip_network`` object for CIDR columns; ``str()`` handles both that and
@@ -71,7 +89,8 @@ def _num_addresses(network: Any) -> int:
 
 
 async def _recount_subnets(db: AsyncSession) -> int:
-    """Recompute per-subnet ``allocated_ips`` + ``utilization_percent``.
+    """Recompute per-subnet ``allocated_ips`` + ``utilization_percent``, and
+    ``total_ips`` where an import stored the whole range (#6427).
 
     Returns the number of subnet rows whose cached values drifted and were
     corrected. Writes only the changed rows.
@@ -91,18 +110,33 @@ async def _recount_subnets(db: AsyncSession) -> int:
         counts[str(sid)] = int(cnt)
 
     changes: list[dict[str, Any]] = []
-    for sid, total_ips, allocated_ips, util in (
+    for sid, total_ips, allocated_ips, util, full_range in (
         await db.execute(
             text(
-                "SELECT id, total_ips, allocated_ips, utilization_percent "
-                "FROM subnet WHERE deleted_at IS NULL"
+                "SELECT id, total_ips, allocated_ips, utilization_percent, "
+                f"({_IMPORTED_FULL_RANGE_SQL}) FROM subnet WHERE deleted_at IS NULL"
             )
         )
     ).all():
+        old_total = total_ips
+        if full_range:
+            total_ips -= 2  # network + broadcast
         new_alloc = counts.get(str(sid), 0)
         new_util = round(new_alloc / total_ips * 100, 2) if total_ips and total_ips > 0 else 0.0
-        if new_alloc != int(allocated_ips) or abs(new_util - float(util)) > 0.001:
-            changes.append({"id": str(sid), "a": new_alloc, "u": new_util})
+        if (
+            total_ips != old_total
+            or new_alloc != int(allocated_ips)
+            or abs(new_util - float(util)) > 0.001
+        ):
+            changes.append(
+                {
+                    "id": str(sid),
+                    "a": new_alloc,
+                    "u": new_util,
+                    "old_t": old_total,
+                    "t": total_ips,
+                }
+            )
 
     if changes:
         # Id order: the same lock order every incremental recount takes
@@ -110,7 +144,9 @@ async def _recount_subnets(db: AsyncSession) -> int:
         changes.sort(key=lambda c: c["id"])
         await db.execute(
             text(
-                "UPDATE subnet SET allocated_ips = :a, utilization_percent = :u "
+                "UPDATE subnet SET allocated_ips = :a, utilization_percent = :u, "
+                # A resize that landed since the read keeps its own total.
+                "total_ips = CASE WHEN total_ips = :old_t THEN :t ELSE total_ips END "
                 "WHERE id = CAST(:id AS uuid)"
             ),
             changes,
@@ -245,7 +281,8 @@ async def _run_recount() -> dict[str, int]:
 @celery_app.task(name="app.tasks.ipam_utilization_recount.recount_ipam_utilization")
 def recount_ipam_utilization() -> dict[str, int]:
     """Celery beat entrypoint — fires hourly. Idempotent: corrects cached
-    subnet/block utilization counters that drifted from the live row counts,
+    subnet/block utilization counters that drifted from the live row counts
+    (and an imported subnet's whole-range total, #6427),
     writing (and auditing) only what changed."""
     result = asyncio.run(_run_recount())
     logger.info(

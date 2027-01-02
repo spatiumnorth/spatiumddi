@@ -97,7 +97,7 @@ function CommunityField({
             <input
               type="password"
               aria-label="Community string"
-              autoComplete="off"
+              autoComplete="new-password"
               spellCheck={false}
               value={draft ?? ""}
               onChange={(e) => setDraft(e.target.value)}
@@ -693,7 +693,7 @@ function PassInput({
     <div className="flex items-center gap-1">
       <input
         type="password"
-        autoComplete="off"
+        autoComplete="new-password"
         spellCheck={false}
         value={value ?? ""}
         onChange={(e) => onChange(e.target.value)}

@@ -883,3 +883,34 @@ def test_a_corrupt_or_entity_bomb_sheet_is_a_spreadsheet_error() -> None:
         except sheet_io.SpreadsheetError:
             continue
         raise AssertionError("a broken sheet did not raise SpreadsheetError")
+
+
+async def test_export_moves_numbers_out_of_an_old_mx_or_srv_value(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#6854: a row saved before #6797 exports in columns an edit applies from."""
+    h = await _headers(db_session)
+    grp, zone, _ = await _zone(db_session)
+    db_session.add_all(
+        [
+            _rec(zone, "@", "MX", "10 mail.example.com."),
+            _rec(zone, "_sip._tcp", "SRV", "10 60 5060 sip.example.com."),
+        ]
+    )
+    await db_session.commit()
+
+    r = await client.get(f"{_base(grp, zone)}/export", headers=h, params={"format": "csv"})
+    rows = {row["type"]: row for row in _read_csv(r.content)}
+    assert (rows["MX"]["priority"], rows["MX"]["value"]) == ("10", "mail.example.com.")
+    assert [rows["SRV"][k] for k in ("priority", "weight", "port", "value")] == [
+        "10",
+        "60",
+        "5060",
+        "sip.example.com.",
+    ]
+
+    rows["MX"]["priority"] = "20"
+    rows["SRV"]["port"] = "5061"
+    p = await _preview(client, h, grp, zone, _csv(list(rows.values())))
+    assert p["errors"] == []
+    assert len(p["to_update"]) == 2 and p["unchanged"] == []
