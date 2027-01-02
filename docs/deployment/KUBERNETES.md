@@ -12,9 +12,10 @@
 > avoids duplicating them.
 
 > The chart is published as an OCI artifact at
-> `oci://ghcr.io/spatiumnorth/charts/spatiumddi` and listed on
-> [Artifact Hub](https://artifacthub.io/packages/search?repo=spatiumddi)
-> [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi)](https://artifacthub.io/packages/search?repo=spatiumddi).
+> `oci://ghcr.io/spatiumnorth/charts/spatiumddi`. Artifact Hub lists it
+> through Red Hat's OpenShift chart repository (`charts.openshift.io`), which
+> can be a release behind:
+> [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi)](https://artifacthub.io/packages/helm/openshift/spatiumddi).
 
 > **Picking a deployment shape?** See
 > [`TOPOLOGIES.md`](TOPOLOGIES.md) for reference production topologies with
