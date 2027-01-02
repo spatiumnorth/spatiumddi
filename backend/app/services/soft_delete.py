@@ -944,6 +944,34 @@ async def restore_batch(
     conflict rules are richer and the batches small.
     """
 
+    # #6273 — a restored subnet or block is an insert as far as the overlap
+    # rule goes: the spaces' write locks come before the checks and every row
+    # lock below.
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_dns_group_names,
+        lock_ipam_spaces,
+    )
+
+    space_ids: set[uuid.UUID] = set()
+    for ranged in (Subnet, IPBlock):
+        ids = await db.execute(
+            select(ranged.space_id)
+            .where(ranged.deletion_batch_id == batch_id)
+            .distinct()
+            .execution_options(include_deleted=True)
+        )
+        space_ids.update(ids.scalars().all())
+    await lock_ipam_spaces(db, space_ids)
+    # #7485 — a restored zone brings its ACL / TSIG key citations back, so they
+    # are checked (``default_conflict_check``) under the group's names lock.
+    zone_groups = await db.execute(
+        select(DNSZone.group_id)
+        .where(DNSZone.deletion_batch_id == batch_id)
+        .distinct()
+        .execution_options(include_deleted=True)
+    )
+    await lock_dns_group_names(db, zone_groups.scalars().all(), exclusive=False)
+
     result = RestoreResult()
     record_conflicts: dict[uuid.UUID, tuple[str, str]] = {}
     record_parent_conflicts: dict[uuid.UUID, str] = {}
@@ -1200,12 +1228,14 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
     if isinstance(obj, IPSpace):
         existing = (
             await db.execute(
-                select(IPSpace).where(
+                select(IPSpace)
+                .where(
                     IPSpace.name == obj.name,
                     IPSpace.id != obj.id,
                     # Names are unique per tenant (#4263).
                     IPSpace.tenant_id.is_not_distinct_from(obj.tenant_id),
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1219,6 +1249,8 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                     IPBlock.network == obj.network,
                     IPBlock.id != obj.id,
                 )
+                # An install can already hold two (#6273).
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1259,6 +1291,8 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                     Subnet.network == obj.network,
                     Subnet.id != obj.id,
                 )
+                # An install can already hold two (#6273).
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1324,12 +1358,14 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
     elif isinstance(obj, DNSZone):
         existing = (
             await db.execute(
-                select(DNSZone).where(
+                select(DNSZone)
+                .where(
                     DNSZone.group_id == obj.group_id,
                     DNSZone.view_id == obj.view_id,
                     DNSZone.name == obj.name,
                     DNSZone.id != obj.id,
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1353,20 +1389,22 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
         # secondary (#4570). A server may join the group while the zone is in
         # the Trash (the join guard counts live zones only, deliberately: a
         # trashed zone is not served), so the restore is where it is refused.
+        # The same for a hosted provider and any non-primary zone (#7086).
         # Every restore path (single, bulk, view / zone cascade) runs here.
         from app.models.dns import DNSServer  # noqa: PLC0415
-        from app.services.dns.server_move import powerdns_zone_type_refusal  # noqa: PLC0415
+        from app.services.dns.server_move import served_zone_type_refusal  # noqa: PLC0415
 
         drivers = set(
             (await db.execute(select(DNSServer.driver).where(DNSServer.group_id == obj.group_id)))
             .scalars()
             .all()
         )
-        pdns_refusal = powerdns_zone_type_refusal(drivers, obj.zone_type)
-        if pdns_refusal:
+        type_refusal = served_zone_type_refusal(drivers, obj.zone_type)
+        if type_refusal:
+            engine = "PowerDNS" if "powerdns" in drivers else "provider's"
             return (
-                f"Zone {obj.name!r} cannot be restored: {pdns_refusal} "
-                "Move the PowerDNS server out of the group, then restore the zone."
+                f"Zone {obj.name!r} cannot be restored: {type_refusal} "
+                f"Move the {engine} server out of the group, then restore the zone."
             )
         # #3855 — the single-signer rule (#1762). A signed zone in the Trash is
         # not counted when a second server joins its group, so the restore must
@@ -1390,11 +1428,13 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
     elif isinstance(obj, DHCPScope):
         existing = (
             await db.execute(
-                select(DHCPScope).where(
+                select(DHCPScope)
+                .where(
                     DHCPScope.group_id == obj.group_id,
                     DHCPScope.subnet_id == obj.subnet_id,
                     DHCPScope.id != obj.id,
                 )
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
@@ -1463,6 +1503,21 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                         "pool's class restriction, or re-enable the class's profile, first."
                     )
 
+        # #6542 — a delegation pool, or an address pool under one, made while
+        # this pool sat in the trash: Kea refuses the whole configuration.
+        from app.api.v1.dhcp.pools import _check_pool_overlap, pd_overlap  # noqa: PLC0415
+
+        if obj.pool_type == "pd":
+            clash = await pd_overlap(db, obj.scope_id, obj.pd_prefix, exclude_id=obj.id)
+        elif obj.pool_type == "dynamic" and ":" in str(obj.start_ip):
+            clash = await _check_pool_overlap(
+                db, obj.scope_id, str(obj.start_ip), str(obj.end_ip), exclude_id=obj.id
+            )
+        else:
+            clash = None
+        if clash:
+            return clash
+
     elif isinstance(obj, DHCPStaticAssignment):
         # A reservation's MAC is unique across the whole group, not just the
         # scope (see ``_conflict_check`` on the create path). While the scope
@@ -1479,6 +1534,40 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
         # Only within the reservation's address family, as on the create path
         # (#3900): a dual-stack host's v4 and v6 reservations share its MAC.
         # A DUID-only DHCPv6 reservation has no MAC to clash on.
+        # The reservations restored with it are still in the Trash, so the
+        # live check below does not see them; a MAC or DUID doubled within
+        # one scope breaks its unique index as the rows come back (#6029).
+        identity: list[Any] = []
+        if obj.mac_address is not None:
+            identity.append(DHCPStaticAssignment.mac_address == obj.mac_address)
+        if obj.duid:
+            identity.append(DHCPStaticAssignment.duid == obj.duid)
+        twin = None
+        if identity and obj.deletion_batch_id is not None:
+            twin = (
+                (
+                    await db.execute(
+                        select(DHCPStaticAssignment)
+                        .where(
+                            DHCPStaticAssignment.scope_id == obj.scope_id,
+                            DHCPStaticAssignment.deletion_batch_id == obj.deletion_batch_id,
+                            DHCPStaticAssignment.id != obj.id,
+                            or_(*identity),
+                        )
+                        .execution_options(include_deleted=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+        if twin is not None:
+            same_duid = bool(obj.duid) and twin.duid == obj.duid
+            held = f"DUID {obj.duid}" if same_duid else f"MAC {obj.mac_address}"
+            return (
+                f"{held} is on both the reservation of {obj.ip_address} and that of "
+                f"{twin.ip_address} in this scope; edit whichever of the two addresses is "
+                "still in IPAM and change that value there, then restore again"
+            )
         if parent is not None and obj.mac_address is not None:
             clash = (
                 await db.execute(

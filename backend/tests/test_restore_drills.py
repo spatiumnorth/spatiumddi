@@ -35,12 +35,13 @@ down sits either side of them.
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -272,7 +273,12 @@ def _wire_drill(
     async def _noop(*args: Any, **kwargs: Any) -> None:
         return None
 
+    async def _no_account(_name: str, *, live_db_url: str) -> str:
+        return live_db_url
+
     monkeypatch.setattr(drill_mod, "preflight", _noop)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _no_account)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _noop)
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _noop)
 
     async def _no_keeper(*_a: Any, **_k: Any) -> tuple[None, None]:
@@ -1075,6 +1081,8 @@ async def test_no_alert_event_rows_leak_between_targets(
 from app.services.backup import drill as _drill_real  # noqa: E402
 
 _REAL_CREATE = _drill_real._create_scratch_db
+_REAL_ACCOUNT = _drill_real._create_drill_account
+_REAL_DROP_ACCOUNT = _drill_real._drop_drill_account
 _REAL_DROP = _drill_real._drop_scratch_db
 _REAL_KEEPER = _drill_real._open_keeper
 _REAL_LOCK = _drill_real._acquire_scratch_lock
@@ -1087,6 +1095,26 @@ async def _db_exists(name: str, *, live_db_url: str) -> bool:
         timeout=30,
     )
     return out.strip() == "1"
+
+
+@pytest.fixture
+async def reaper_turn() -> AsyncIterator[None]:
+    """One test at a time, across xdist workers, may sweep or plant an orphan.
+
+    Each worker has its own database but they share the server, and the sweep
+    covers the whole server: one worker's sweep dropped the orphan another had
+    just planted. The lock lives in the ``postgres`` database, like the drill's.
+    """
+    from app.config import settings
+    from app.services.backup.drill import _connect_maintenance
+
+    engine, conn = await _connect_maintenance(str(settings.database_url))
+    try:
+        await conn.execute(text("SELECT pg_advisory_lock(5920)"))
+        yield
+    finally:
+        await conn.close()  # NullPool: ends the session, and the lock with it
+        await engine.dispose()
 
 
 async def _reaped(name: str, *, live_db_url: str, attempts: int = 20) -> bool:
@@ -1114,6 +1142,7 @@ async def _reaped(name: str, *, live_db_url: str, attempts: int = 20) -> bool:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_does_not_drop_a_live_drills_scratch_db(monkeypatch) -> None:
     """A sweep tick on another worker slot runs the reaper while this drill
     is still writing the dump to disk — before pg_restore has connected.
@@ -1127,14 +1156,15 @@ async def test_reaper_does_not_drop_a_live_drills_scratch_db(monkeypatch) -> Non
     # Real create / drop / keeper: the property under test is what the
     # catalogue looks like to the reaper.
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     monkeypatch.setattr(drill_mod, "_drop_scratch_db", _REAL_DROP)
     monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
 
     seen: dict[str, Any] = {}
 
-    async def _replay_while_reaper_runs(
-        _b: bytes, *, dump_format: str, scratch_db: str, live_db_url: str
-    ) -> None:
+    async def _replay_while_reaper_runs(_b: bytes, *, scratch_db: str, **_k: Any) -> None:
+        live_db_url = live_url
         seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
         seen["exists"] = await _query_scalar(
             f"SELECT count(*) FROM pg_database WHERE datname = '{scratch_db}'",
@@ -1159,6 +1189,7 @@ async def test_reaper_does_not_drop_a_live_drills_scratch_db(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_still_drops_a_scratch_db_nobody_holds() -> None:
     """The keeper must not blunt the reaper: a drill killed mid-run leaves a
     database with no backend, and that is still collected."""
@@ -1185,6 +1216,7 @@ async def test_reaper_still_drops_a_scratch_db_nobody_holds() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_in_the_create_to_keeper_gap_spares_the_scratch_db(monkeypatch) -> None:
     """The scratch database exists with no backend between CREATE DATABASE
     and the keeper connecting. A reaper sweep landing there must not drop
@@ -1200,11 +1232,13 @@ async def test_reaper_in_the_create_to_keeper_gap_spares_the_scratch_db(monkeypa
 
     seen: dict[str, Any] = {}
 
-    async def _create_then_reap(name: str, *, live_db_url: str) -> None:
-        await _REAL_CREATE(name, live_db_url=live_db_url)
+    async def _create_then_reap(name: str, *, live_db_url: str, owner: str | None = None) -> None:
+        await _REAL_CREATE(name, live_db_url=live_db_url, owner=owner)
         seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
 
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _create_then_reap)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
     outcome = await _execute(target, live_db_url=live_url)
 
@@ -1219,6 +1253,7 @@ async def test_reaper_in_the_create_to_keeper_gap_spares_the_scratch_db(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
     """A crashed drill's database (timestamped name, past the grace period)
     is still collected; a fresh one is not."""
@@ -1244,6 +1279,7 @@ async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_does_not_report_a_database_whose_drop_failed(monkeypatch) -> None:
     """A DROP the server refuses leaves the database in place; the sweep
     must not list it as reaped (#5920), and a later sweep collects it."""
@@ -1287,6 +1323,8 @@ async def test_drill_drops_its_scratch_db_while_the_keeper_is_attached(monkeypat
     live_url = str(settings.database_url)
     _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
 
     seen: dict[str, Any] = {}
@@ -1308,6 +1346,7 @@ async def test_drill_drops_its_scratch_db_while_the_keeper_is_attached(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_skips_a_backendless_scratch_db_a_drill_holds_the_lock_on(
     monkeypatch,
 ) -> None:
@@ -1363,6 +1402,7 @@ async def test_reaper_skips_a_backendless_scratch_db_a_drill_holds_the_lock_on(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_reaper_ignores_a_candidate_dropped_since_the_listing(monkeypatch) -> None:
     """A database the drill dropped between the reaper's listing and its
     lock is not an orphan: no warning, nothing reported."""
@@ -1389,6 +1429,7 @@ async def test_reaper_ignores_a_candidate_dropped_since_the_listing(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("reaper_turn")
 async def test_drill_holds_the_scratch_lock_through_its_drop(monkeypatch) -> None:
     """Run the real drill and sweep the reaper at the moment of the DROP:
     the lock must still be held (a second session cannot take it), and the
@@ -1408,6 +1449,8 @@ async def test_drill_holds_the_scratch_lock_through_its_drop(monkeypatch) -> Non
     live_url = str(settings.database_url)
     _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
     monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_create_drill_account", _REAL_ACCOUNT)
+    monkeypatch.setattr(drill_mod, "_drop_drill_account", _REAL_DROP_ACCOUNT)
     monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
     monkeypatch.setattr(drill_mod, "_acquire_scratch_lock", _REAL_LOCK)
     seen: dict[str, Any] = {}

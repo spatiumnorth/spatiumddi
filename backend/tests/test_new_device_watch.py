@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -586,13 +587,13 @@ async def test_a_sighting_that_fails_rolls_back_only_itself(
     real = discovery.record_mac_observation
 
     async def failing_for_one_mac(
-        db: AsyncSession, ip_id: uuid.UUID, mac: str | None, *, source: str = "sweep"
+        db: AsyncSession, ip_id: uuid.UUID, mac: str | None, **kwargs: Any
     ):  # noqa: ANN202
         if mac == "aa:bb:cc:de:ad:64":
             # A database error: without a savepoint around the sighting it
             # leaves the whole transaction aborted.
             await db.execute(text("SELECT 1 / 0"))
-        return await real(db, ip_id, mac, source=source)
+        return await real(db, ip_id, mac, **kwargs)
 
     monkeypatch.setattr(discovery, "record_mac_observation", failing_for_one_mac)
     server, subnet = await _seed_dhcp(db_session)

@@ -130,6 +130,7 @@ async def set_trusted_proxy(
             resource_display="trusted reverse proxy",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             source_ip=get_trusted_client_ip(request),
             result="success",
             changed_fields=["trusted_proxy_cidrs"],

@@ -257,11 +257,15 @@ function AsnRow({
       </td>
       <td className="whitespace-nowrap px-3 py-2">
         <Link to={`/network/asns/${a.id}`} className="hover:text-primary">
-          <div className="font-medium">
+          {/* The cell does not wrap, so long text is cut (#7057). */}
+          <div className="max-w-xs truncate font-medium" title={a.name}>
             {a.name || <span className="text-muted-foreground">—</span>}
           </div>
           {a.description && (
-            <div className="text-[11px] text-muted-foreground">
+            <div
+              className="max-w-xs truncate text-[11px] text-muted-foreground"
+              title={a.description}
+            >
               {a.description}
             </div>
           )}
@@ -271,7 +275,9 @@ function AsnRow({
         <KindBadge kind={a.kind} />
       </td>
       <td className="whitespace-nowrap px-3 py-2">
-        {a.holder_org ?? <span className="text-muted-foreground">—</span>}
+        <div className="max-w-xs truncate" title={a.holder_org ?? undefined}>
+          {a.holder_org ?? <span className="text-muted-foreground">—</span>}
+        </div>
       </td>
       <td className="px-3 py-2">
         <RegistryBadge registry={a.registry} />

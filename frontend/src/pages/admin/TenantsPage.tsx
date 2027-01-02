@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Layers, Pencil, Plus, Trash2 } from "lucide-react";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -21,7 +22,8 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { apiErrorStatus } from "@/lib/refusal";
-import { zebraBodyCls } from "@/lib/utils";
+import { breakLongWords } from "@/lib/longWords";
+import { cn, zebraBodyCls } from "@/lib/utils";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -106,6 +108,7 @@ function SpacesModal({
   tenant: Tenant;
   onClose: () => void;
 }) {
+  const singlePress = useSinglePress();
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const spaces = useQuery({
@@ -162,14 +165,16 @@ function SpacesModal({
                 )}
                 {mine ? (
                   <button
-                    onClick={() => unassign.mutate(s.id)}
+                    onClick={(ev) =>
+                      singlePress(ev, () => unassign.mutate(s.id))
+                    }
                     className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
                   >
                     Remove
                   </button>
                 ) : (
                   <button
-                    onClick={() => assign.mutate(s.id)}
+                    onClick={(ev) => singlePress(ev, () => assign.mutate(s.id))}
                     className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
                   >
                     Add
@@ -186,7 +191,7 @@ function SpacesModal({
                 in the Trash
               </span>
               <button
-                onClick={() => unassign.mutate(s.id)}
+                onClick={(ev) => singlePress(ev, () => unassign.mutate(s.id))}
                 className="rounded-md border px-2 py-0.5 text-xs hover:bg-muted"
               >
                 Remove
@@ -332,8 +337,20 @@ export function TenantsPage() {
                 )}
                 {(data ?? []).map((t) => (
                   <tr key={t.id} className="border-b last:border-0">
-                    <td className="px-4 py-3 font-medium">{t.name}</td>
-                    <td className="px-4 py-3 text-muted-foreground">
+                    <td
+                      className={cn(
+                        "px-4 py-3 font-medium",
+                        breakLongWords(t.name),
+                      )}
+                    >
+                      {t.name}
+                    </td>
+                    <td
+                      className={cn(
+                        "px-4 py-3 text-muted-foreground",
+                        breakLongWords(t.description),
+                      )}
+                    >
                       {t.description || <span className="opacity-40">—</span>}
                     </td>
                     <td className="px-4 py-3 text-xs">

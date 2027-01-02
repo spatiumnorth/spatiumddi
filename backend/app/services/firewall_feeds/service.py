@@ -17,9 +17,12 @@ import secrets
 from datetime import UTC, datetime
 from typing import Literal
 
+import structlog
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.address_text import parse_network
+from app.core.config_text import has_control_chars
 from app.core.crypto import decrypt_str
 from app.models.block_sync import NetworkBlock
 from app.models.firewall_feed import FirewallFeed
@@ -38,6 +41,8 @@ FEED_CONTENT_TYPES: dict[str, str] = {
 # subset so the value can never inject a CSV field or a line. Used with
 # ``fullmatch``: ``$`` would accept a trailing newline.
 F5_CATEGORY_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+logger = structlog.get_logger(__name__)
 
 
 def generate_feed_token() -> str:
@@ -64,7 +69,23 @@ def verify_feed_token(feed: FirewallFeed, presented: str | None) -> bool:
         actual = decrypt_str(feed.token_encrypted)
     except ValueError:
         return False
-    return bool(actual) and hmac.compare_digest(actual, presented)
+    # Bytes: compare_digest raises on a str with non-ASCII characters (#6613).
+    return bool(actual) and hmac.compare_digest(actual.encode(), presented.encode())
+
+
+def _is_one_line(kind: str, value: str) -> bool:
+    """Whether ``value`` is one entry of the feed: a firewall reads it line by
+    line. The door checks this; a row stored before it did is checked again."""
+    if has_control_chars(value):
+        return False
+    if kind != "ip":
+        return True
+    try:
+        # An address or a CIDR: the F5 renders take both.
+        parse_network(value)
+    except ValueError:
+        return False
+    return True
 
 
 async def _active_values(db: AsyncSession, feed: FirewallFeed) -> set[str]:
@@ -79,6 +100,9 @@ async def _active_values(db: AsyncSession, feed: FirewallFeed) -> set[str]:
         if not b.enabled:
             continue
         if b.expires_at is not None and b.expires_at <= now:
+            continue
+        if not _is_one_line(feed.kind, b.value):
+            logger.warning("firewall_feed_value_left_out", block_id=str(b.id))
             continue
         values.add(b.value)
     return values

@@ -65,10 +65,16 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_nightly_upgrade_cleared_3026.py": (
         "agent/supervisor/spatium_supervisor/appliance_state.py"
     ),
+    # #6256 — hands a heartbeat's answer to the supervisor's join / leave.
+    "test_restore_keeps_cluster_membership_6256.py": (
+        "agent/supervisor/spatium_supervisor/appliance_state.py"
+    ),
     # #3172 — the supervisor's booted-slot reader must agree with the api's.
     "test_appliance_current_slot_mirror_3172.py": (
         "agent/supervisor/spatium_supervisor/appliance_state.py"
     ),
+    # #7255 — runs the supervisor's verifier against what the backend produces.
+    "test_ca_vouch_lockout_7255.py": "agent/supervisor/spatium_supervisor/cp_tls.py",
     "test_ci_backend_relevant.py": ".github/scripts/ci-backend-relevant.sh",
     "test_openapi_export.py": "scripts/export_openapi.py",
     # #1465: runs the demo seeder's own template payloads through the API model.
@@ -109,10 +115,16 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_lint_versions.py": "scripts/lint_versions.py",
     "test_lint_docs_drift.py": "scripts/lint_docs_drift.py",
     "test_check_blocklist_catalog.py": "scripts/check_blocklist_catalog.py",
+    "test_check_nginx_fixed_versions.py": (
+        "scripts/check_nginx_fixed_versions.py",
+        "scripts/testdata/nginx_fixed_versions_page.html",
+    ),
     "test_lint_workflow_shell.py": "scripts/lint_workflow_shell.py",
     "test_lint_image_upgrades.py": "scripts/lint_image_upgrades.py",
+    "test_release_migration_order_7423.py": "scripts/release_schema_heads.py",
     "test_release_version_script.py": "scripts/release_version.py",
     "test_changelog_assemble.py": "scripts/changelog_assemble.py",
+    "test_alembic_heads_script.py": ".github/scripts/alembic_heads.py",
     "test_format_release_notes.py": "scripts/format_release_notes.py",
     # #5623 — the marker parser, the PR check and the route ids read from routes.mjs.
     "test_release_screenshots.py": (
@@ -133,11 +145,15 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
         ".github/workflows/build-supervisor-image.yml",
     ),
     "test_dhcp_packet_loss.py": "agent/dhcp/spatium_dhcp_agent/metrics.py",
+    # #6867 — the stored Kea subnet id must equal what the agent computes.
+    "test_dhcp_kea_subnet_id_6867.py": "agent/dhcp/spatium_dhcp_agent/",
     # #1513 — the SVCB block is duplicated in the agent's Technitium driver.
     "test_technitium_svcb_parity.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
     # #1760 — the TXT helper is duplicated, whole, in the agent.
     "test_txt_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_txt.py"),
     "test_caa_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_caa.py"),
+    # #6418 — the blocklist name rule is duplicated in the agent.
+    "test_blocklist_name_parity_6418.py": ("agent/dns/spatium_dns_agent/blocklist_names.py"),
     # #1765 — the BIND address-match translator is duplicated in the agent.
     "test_technitium_acl_parity.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
     "test_technitium_apex_parity_1774.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
@@ -175,6 +191,12 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     ),
     # #3119 — every resource type the server checks must be offered by New Role.
     "test_grant_vocabulary_covers_routes_3119.py": ("frontend/src/lib/permissionVocabulary.ts"),
+    # #7191 / #7197 — the Docker socket lines and the Kea agents' environment.
+    "test_compose_files_7191.py": (
+        "docker-compose.yml",
+        "docker-compose.dev.yml",
+        "docker-compose.agent-dhcp.yml",
+    ),
     "test_e911_held.py": (
         "frontend/default.conf.template",
         "charts/spatiumddi/templates/frontend-tls-config.yaml",

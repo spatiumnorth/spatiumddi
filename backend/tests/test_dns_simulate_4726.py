@@ -1013,13 +1013,12 @@ async def test_geo_view_gets_the_policy_the_bundle_gives_it(
     )
     await _blocklist(db_session, "grp", [("grp.example", False)], groups=[g])
     bundle = await build_config_bundle(db_session, await _server(db_session, g))
-    geo_has_zone = any(b["view_name"] is None for b in bundle["blocklists"])
-    assert geo_has_zone is not operator_views
+    # The group's zone ships for the geo views, operator views or not (#6081).
+    assert any(b["view_name"] is None for b in bundle["blocklists"])
 
     r = await simulate_query(db_session, group_id=g.id, client_ip="10.9.0.5", qname="grp.example")
     assert r.view is not None and r.view.startswith("spatium-geo-")
-    assert r.rcode == ("NOERROR" if operator_views else "NXDOMAIN")
-    assert any("gets no blocking list" in n for n in r.notes) is operator_views
+    assert r.rcode == "NXDOMAIN"
 
 
 async def _server(db, g) -> DNSServer:

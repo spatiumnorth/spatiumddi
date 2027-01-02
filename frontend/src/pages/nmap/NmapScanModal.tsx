@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
 import { type NmapPreset, type NmapScanRead, nmapApi } from "@/lib/api";
 import { NmapScanForm } from "./NmapScanForm";
@@ -94,7 +95,7 @@ function PastScans({
     "Requires delete permission on nmap scans",
   );
   const [pendingDelete, setPendingDelete] = useState<NmapScanRead | null>(null);
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["nmap-scans", { ipAddressId, targetIp }],
     queryFn: () =>
       nmapApi.listScans(
@@ -116,7 +117,9 @@ function PastScans({
   }
   if (isError) {
     return (
-      <p className="text-xs text-destructive">Failed to load past scans.</p>
+      <p className="text-xs">
+        <ListReadError error={error} what="past scans" />
+      </p>
     );
   }
   const items = data?.items ?? [];

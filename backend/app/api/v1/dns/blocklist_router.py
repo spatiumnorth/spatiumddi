@@ -33,7 +33,14 @@ from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
+from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.core.blocklist_names import (
+    clean_entry_name,
+    clean_exception_name,
+    dedupe_domains,
+    render_name,
+)
 from app.core.celery_dispatch import dispatch
 from app.core.permissions import require_resource_permission
 from app.core.safe_fetch import (
@@ -70,13 +77,11 @@ from app.services.dns.memory_estimate import warnings_by_group as memory_warning
 from app.services.dns_blocklist import (
     build_effective_for_group,
     build_effective_for_view,
-    dedupe_domains,
     effective_lists_for_group,
     effective_lists_for_view,
     rpz_zone_option_sources,
 )
 from app.services.dns_blocklist_match import match_domain
-from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(dependencies=[Depends(require_resource_permission("dns_blocklist"))])
@@ -164,7 +169,7 @@ def _check_sinkhole_ip(v: str | None) -> str | None:
     if not text:
         return None
     try:
-        return str(ipaddress.ip_address(text))
+        return str(parse_address(text))
     except ValueError:
         raise ValueError(f"sinkhole_ip must be an IPv4 or IPv6 address, not {v!r}") from None
 
@@ -454,40 +459,38 @@ class BlockListResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
-def _check_domain(domain: str) -> None:
-    """422 a blocklist name that is empty, undotted or too long to store.
-
-    The length is checked here so the answer names the limit (#5211); left to
-    the column it surfaced as the generic "cannot be stored as sent".
-    """
-    if not domain or "." not in domain:
-        raise HTTPException(status_code=422, detail="Invalid domain")
-    if len(domain) > MAX_STORED_DOMAIN:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Domain is too long ({len(domain)} characters; the maximum is {MAX_STORED_DOMAIN})",
-        )
+def _clean_domain(raw: str, *, exception: bool = False) -> str:
+    """The stored form of an entry or exception, or 422 saying why the text is
+    not a name (#6418). The length is checked so the answer names the limit
+    (#5211)."""
+    try:
+        return clean_exception_name(raw) if exception else clean_entry_name(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _check_redirect_target(entry_type: str | None, target: str | None) -> str | None:
     """A ``redirect`` entry needs a target the renderer can serve (#5828).
 
     Without one the agent answers the entry as the list's block mode; with
-    one that cannot be a name (whitespace, an empty label) it drops the
-    entry, so the domain is listed and not blocked at all. Same test as the
-    agent's ``_redirect_rdata``: an IP literal, or a name with no
-    whitespace and no empty label. Other entry types ignore the target.
+    one that cannot be a name (whitespace, an empty label, a label over 63
+    characters) it drops the entry, so the domain is listed and not blocked at
+    all. Same test as the agent's ``_redirect_rdata``: an IP literal, or a
+    name a zone file can hold. Other entry types ignore the target.
     """
     if entry_type != "redirect":
         return target
     text = (target or "").strip()
     if not text:
         raise ValueError("a redirect entry needs a target (an IP address or a host name)")
+    if "%" in text:
+        # Neither a host name nor an address a zone file can hold.
+        raise ValueError(f"redirect target {target!r} is not an IP address or a valid host name")
     try:
         ipaddress.ip_address(text)
     except ValueError:
         name = text.rstrip(".")
-        if not name or any(c.isspace() for c in name) or ".." in name or name.startswith("."):
+        if name.startswith(".") or render_name(name.lower()) is None:
             raise ValueError(
                 f"redirect target {target!r} is not an IP address or a valid host name"
             ) from None
@@ -563,7 +566,9 @@ class BulkAddRequest(BaseModel):
     domains: list[str]
     entry_type: str = "block"
     target: str | None = None
-    is_wildcard: bool = False
+    # As the single add's default (#6753): a domain added by hand covers what
+    # is under it unless the caller says otherwise.
+    is_wildcard: bool = True
 
     @field_validator("entry_type")
     @classmethod
@@ -2023,8 +2028,7 @@ async def add_entry(
     list_id: uuid.UUID, body: EntryCreate, db: DB, current_user: CurrentUser
 ) -> EntryResponse:
     bl = await _require_list(list_id, db)
-    domain = body.domain.strip().lower().strip(".")
-    _check_domain(domain)
+    domain = _clean_domain(body.domain)
 
     existing = await db.execute(
         select(DNSBlockListEntry).where(
@@ -2166,7 +2170,10 @@ async def update_entry(
     )
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        _check_domain(domain)
+        # An edit of another field sends the name unchanged; a row stored
+        # before #6418 must still take it.
+        if domain != entry.domain:
+            domain = _clean_domain(changes["domain"])
         if domain != entry.domain:
             dup = await db.execute(
                 select(DNSBlockListEntry).where(
@@ -2265,8 +2272,7 @@ async def add_exception(
     current_user: CurrentUser,
 ) -> DNSBlockListException:
     bl = await _require_list(list_id, db)
-    domain = body.domain.strip().lower().strip(".")
-    _check_domain(domain)
+    domain = _clean_domain(body.domain, exception=True)
 
     existing = await db.execute(
         select(DNSBlockListException).where(
@@ -2334,7 +2340,8 @@ async def update_exception(
     changes = body.model_dump(exclude_none=True)
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        _check_domain(domain)
+        if domain != ex.domain:
+            domain = _clean_domain(changes["domain"], exception=True)
         if domain != ex.domain:
             dup = await db.execute(
                 select(DNSBlockListException).where(

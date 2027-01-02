@@ -18,7 +18,13 @@ from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_stepup_if_granting_superadmin
-from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
+from app.core.line_text import is_storable
+from app.core.permissions import (
+    caller_can_grant,
+    is_any_instance,
+    refuse_and_audit,
+    require_permission,
+)
 from app.models.audit import AuditLog
 from app.models.auth import Group, Role, User, group_role
 from app.services.superadmin_grant import (
@@ -139,7 +145,8 @@ def _perm_list_to_dicts(perms: list[PermissionEntry]) -> list[dict[str, Any]]:
             "action": p.action,
             "resource_type": p.resource_type,
         }
-        if p.resource_id:
+        # "Any instance" is stored as no id, whichever way it was written.
+        if not is_any_instance(p.resource_id):
             entry["resource_id"] = p.resource_id
         out.append(entry)
     return out
@@ -196,8 +203,9 @@ async def _enforce_superadmin_remains(
     action: str,
     role: Role,
 ) -> None:
-    """Refuse (409) a role change that would leave no active superadmin."""
-    if not await leaves_no_active_superadmin(db, change):
+    """Refuse (409) a role change that would leave no superadmin who can sign in."""
+    refusal = await leaves_no_active_superadmin(db, change)
+    if refusal is None:
         return
     await refuse_and_audit(
         db,
@@ -209,10 +217,7 @@ async def _enforce_superadmin_remains(
         resource_display=f"{action} role {role.name}",
         reason="would leave no active superadmin",
         status_code=status.HTTP_409_CONFLICT,
-        detail=(
-            "This change would leave no active superadmin. Make another account a "
-            "superadmin first."
-        ),
+        detail=refusal,
     )
 
 
@@ -232,10 +237,13 @@ def _audit(
         resource_type="role",
         resource_id=str(role.id),
         resource_display=summary,
-        # #1412 — an edit that made users superadmins records how many, and
+        # #1412 — an edit that needed the step-up records how many users it
+        # made superadmins (none yet for a group only a directory fills), and
         # the step-up that allowed it.
         new_value=(
-            {"granted_superadmin": granted, "stepup_method": stepup_method} if granted else None
+            {"granted_superadmin": granted, "stepup_method": stepup_method}
+            if stepup_method
+            else None
         ),
     )
 
@@ -264,8 +272,9 @@ async def list_roles(db: DB, _: CurrentUser) -> list[RoleResponse]:
 async def create_role(
     body: RoleCreate, request: Request, current_user: CurrentUser, db: DB
 ) -> RoleResponse:
-    existing = await db.scalar(select(Role).where(Role.name == body.name))
-    if existing is not None:
+    # A name the database cannot hold has no duplicate to find; the refusal below
+    # still writes its row (#7469).
+    if is_storable(body.name) and await db.scalar(select(Role).where(Role.name == body.name)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Role name already in use")
     await _enforce_grant_ceiling(
         db,
@@ -323,7 +332,7 @@ async def update_role(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Built-in roles cannot be edited directly. Clone this role first.",
         )
-    if body.name is not None and body.name != r.name:
+    if body.name is not None and body.name != r.name and is_storable(body.name):
         dup = await db.scalar(select(Role).where(Role.name == body.name, Role.id != r.id))
         if dup is not None:
             raise HTTPException(
@@ -463,8 +472,9 @@ async def clone_role(
     src = await db.get(Role, role_id)
     if src is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found")
-    existing = await db.scalar(select(Role).where(Role.name == body.name))
-    if existing is not None:
+    # A name the database cannot hold has no duplicate to find; the refusal below
+    # still writes its row (#7469).
+    if is_storable(body.name) and await db.scalar(select(Role).where(Role.name == body.name)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Role name already in use")
     # SECURITY (#400, C4): cloning copies the source permissions verbatim into a
     # role the caller controls — apply the same ceiling so a non-superadmin can't

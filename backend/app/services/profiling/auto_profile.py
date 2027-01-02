@@ -25,12 +25,14 @@ The dispatch itself reuses the existing operator-driven nmap path
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.celery_dispatch import dispatch
 from app.models.ipam import IPAddress, Subnet
 from app.models.nmap import NmapScan
 from app.services.feature_modules import is_module_enabled
@@ -60,6 +62,11 @@ MAX_CONCURRENT_PROFILES_PER_SUBNET = 4
 # Every scan this module dispatches is an nmap scan, so it answers to the
 # nmap feature module (#2279).
 NMAP_MODULE_ID = "tools.nmap"
+
+# Set on the caller's session when a job could not be sent (#7253). One failed
+# send can take ten seconds, and a batch brings up to a hundred leases: the rest
+# of it does not ask again.
+_QUEUE_AWAY = "auto_profile_queue_away"
 
 
 async def _count_in_flight_profiles(db: AsyncSession, subnet_id) -> int:
@@ -117,6 +124,9 @@ async def maybe_enqueue_for_lease(
     """
     try:
         if not getattr(subnet, "auto_profile_on_dhcp_lease", False):
+            return None
+
+        if db.info.get(_QUEUE_AWAY):
             return None
 
         # The subnet flag outlives the module (#2279): an operator who turns
@@ -181,24 +191,31 @@ async def maybe_enqueue_for_lease(
         if ipam_row.id is None:
             await db.flush()
 
+        # Dispatch lazily — top-level import would create a Celery →
+        # SQLAlchemy → models → router → ... cycle that's hard to
+        # untangle in the lease-event hot path.
+        from app.tasks.nmap import run_scan_task
+
+        # The job first, then the row (#7253): a job that cannot be sent
+        # leaves nothing behind, and the next lease of this device asks
+        # again. The worker waits for the row, which the caller commits
+        # (#510), and ends quietly when none comes.
+        scan_id = uuid.uuid4()
+        try:
+            await dispatch(run_scan_task, str(scan_id))
+        except Exception:
+            db.info[_QUEUE_AWAY] = True
+            raise
+
         scan = NmapScan(
+            id=scan_id,
             target_ip=str(ipam_row.address),
             ip_address_id=ipam_row.id,
             preset=preset,
             status="queued",
         )
         db.add(scan)
-        # Flush so we know the scan id before dispatch — the celery
-        # task takes a string id and the row needs to be visible to
-        # the worker before it picks the task up. Caller commits.
         await db.flush()
-
-        # Dispatch lazily — top-level import would create a Celery →
-        # SQLAlchemy → models → router → ... cycle that's hard to
-        # untangle in the lease-event hot path.
-        from app.tasks.nmap import run_scan_task
-
-        run_scan_task.delay(str(scan.id))
 
         logger.info(
             "auto_profile_dispatched",
@@ -224,11 +241,12 @@ async def enqueue_now(
     ipam_row: IPAddress,
     preset: str | None = None,
 ) -> NmapScan:
-    """Operator-triggered "Re-profile now" dispatch.
+    """Store the scan of an operator-triggered "Re-profile now".
 
     Bypasses the refresh-window guard — the operator just told us to
     scan again — but still respects the per-subnet concurrency cap.
-    Caller owns the commit.
+    The caller commits, and then sends its job
+    (:func:`~app.services.nmap.jobs.send_scan_job`).
 
     Raises ``ValueError`` if the cap is exceeded so the API endpoint
     can return a 429-style response, and :class:`ProbeSuppressed` when
@@ -269,10 +287,6 @@ async def enqueue_now(
     )
     db.add(scan)
     await db.flush()
-
-    from app.tasks.nmap import run_scan_task
-
-    run_scan_task.delay(str(scan.id))
 
     logger.info(
         "auto_profile_enqueue_now",

@@ -17,8 +17,9 @@ idempotent writes again, within a budget, for a transient kubeapi answer only.
   and a socket error, and succeed when it clears.
 * An answer that never clears fails the step once the budget is spent, with the
   server's own error, as before.
-* A permission refusal, a sub-500 status, a non-kubeapi error, and a transient
-  answer at a step that is not an idempotent write are not retried.
+* A sub-500 status, a non-kubeapi error, and a transient answer at a step that
+  is not an idempotent write are not retried. A 403 is, but only twice (#7149,
+  ``test_kubeapi_403_of_a_starting_api_server_7149.py``).
 * The helpers behind those writes keep the API server's whole answer in the
   error (up to a bound only a pathological body reaches), so a failed run says
   why: #2449's run lost the webhook's own reason to a 200-byte cut.
@@ -125,7 +126,6 @@ async def test_an_answer_that_never_clears_fails_with_its_error(
     "error",
     [
         "ServiceAccount not mounted",
-        "kubeapi status 403: b'forbidden'",
         "kubeapi status 404: b'not found'",
         "kubeapi status 422: b'invalid'",
         "rbac forbidden",
@@ -288,7 +288,7 @@ async def test_uncordon_does_not_retry_a_refused_window_clear(
 
     def _window(*a: object, **k: object) -> tuple[bool, str]:
         calls.append("clear")
-        return False, "kubeapi status 403: b'forbidden'"
+        return False, "kubeapi status 404: b'not found'"
 
     monkeypatch.setattr(k8s, "patch_cnpg_maintenance_window", _window)
     result = await per_node._run_step_riding_db_failover(

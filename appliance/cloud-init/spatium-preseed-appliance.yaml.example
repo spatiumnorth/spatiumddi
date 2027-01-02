@@ -15,6 +15,12 @@ spatium_preseed:
 
   confirm_wipe: true
 
+  # A disk that already holds SpatiumDDI is left alone, even with
+  # confirm_wipe: an unattended install stops and writes nothing. Uncomment
+  # only to reinstall over it, and take it out again afterwards: a machine
+  # that boots the DVD / USB stick first would otherwise reinstall forever.
+  # replace_existing: true
+
   # Another attached disk carrying SpatiumDDI labels (var / state / ESP)
   # halts the install, because the installed system mounts by label and
   # could mount that disk instead. Uncomment to blank those labels (only

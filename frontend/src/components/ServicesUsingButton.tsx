@@ -21,6 +21,7 @@ import { Package } from "lucide-react";
 import { servicesApi, type ServiceResourceKind } from "@/lib/api";
 import { HeaderButton } from "@/components/ui/header-button";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useTenantUser } from "@/hooks/useTenantUser";
 
 function servicesByResourceHref(
   kind: ServiceResourceKind,
@@ -55,7 +56,9 @@ export function ServicesUsingButton({
   // both here. useFeatureModules is a single cached subscription — no
   // per-row fetch.)
   const moduleOff = ready && !moduleEnabled("network.service");
-  const enabled = Boolean(resourceId) && !moduleOff;
+  // Every /services route refuses a tenant user (#6027).
+  const tenantUser = useTenantUser();
+  const enabled = Boolean(resourceId) && !moduleOff && !tenantUser;
 
   // Header mode pre-fetches so the button can hide itself for 0-result
   // resources. Compact mode never fetches (avoids the per-row N+1).

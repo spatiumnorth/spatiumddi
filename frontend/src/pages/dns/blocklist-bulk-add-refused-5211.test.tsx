@@ -249,4 +249,58 @@ describe("blocking list walk follow-up (#5211)", () => {
     expect((addBlocked as HTMLButtonElement).disabled).toBe(true);
     expect(addEntry).not.toHaveBeenCalled();
   });
+
+  it("blocks subdomains as it opens, and sends the other choice (#6753)", async () => {
+    bulk.mockResolvedValue({});
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <BlocklistsTab group={{ id: "g1", name: "G" } as never} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByText("my-list"));
+    for (const exact of [false, true]) {
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Bulk add" }),
+      );
+      const box = screen.getByRole("checkbox", {
+        name: /every subdomain of each domain/,
+      });
+      if (exact) await userEvent.click(box);
+      await userEvent.type(
+        screen.getByLabelText(/One domain per line/),
+        "a.com",
+      );
+      await userEvent.click(
+        screen.getByRole("button", { name: "Add Domains" }),
+      );
+      await waitFor(() =>
+        expect(bulk).toHaveBeenLastCalledWith("l1", ["a.com"], !exact),
+      );
+      await waitFor(() =>
+        expect(screen.queryByText("Bulk Add Domains")).toBeNull(),
+      );
+    }
+  });
+});
+
+describe("blocking list remove button (#6912)", () => {
+  it("takes one entry at a double click", async () => {
+    deleteEntry.mockResolvedValue({});
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <BlocklistsTab group={{ id: "g1", name: "G" } as never} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByText("my-list"));
+    await userEvent.dblClick(
+      await screen.findByRole("button", { name: "Remove entry" }),
+    );
+    expect(deleteEntry).toHaveBeenCalledTimes(1);
+  });
 });

@@ -30,6 +30,7 @@ from typing import Any
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, AuthenticationError
 
 from app.core.crypto import decrypt_str
+from app.drivers.llm._refused_fields import open_stream
 from app.drivers.llm.base import (
     ChatChunk,
     ChatRequest,
@@ -172,7 +173,7 @@ class OpenAICompatDriver(LLMDriver):
         reasoning_buf = ""
         emitted_content = False
 
-        stream = await client.chat.completions.create(**kwargs)
+        stream = await open_stream(client, kwargs)
         async for chunk in stream:
             # OpenAI / Ollama with ``stream_options.include_usage``
             # emit a TRAILING chunk after ``finish_reason`` carrying

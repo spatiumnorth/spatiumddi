@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -17,8 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import app.api.v1.backup.router  # noqa: F401  (loads the module; the package attr is the APIRouter)
 from app.core.security import create_access_token, hash_password
+from app.models.audit import AuditLog
 from app.models.auth import User
 from app.services.backup.restore import RestoreOutcome
+
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
 
 backup_router = sys.modules["app.api.v1.backup.router"]
 
@@ -83,6 +88,48 @@ async def test_outcome_readable_after_restore(
     assert body["warnings"] == ["re-publish the DS records"]
     assert body["note"] == r.json()["note"]
     assert body["performed_at"]
+
+
+async def test_last_outcome_is_the_failed_restore(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """One that failed after its safety dump is the last restore; one refused
+    before it changed nothing (#7476)."""
+    admin = await _user(db_session, superadmin=True)
+    now = datetime.now(UTC)
+
+    def row(action: str, minutes: int, result: str, value: dict, reason: str | None = None) -> None:
+        db_session.add(
+            AuditLog(
+                action=action,
+                resource_type="platform",
+                resource_id="backup",
+                resource_display="uploaded archive",
+                user_display_name="ada",
+                result=result,
+                error_detail=reason,
+                new_value=value,
+                timestamp=now + timedelta(minutes=minutes),
+            )
+        )
+
+    row("backup_restored", 1, "success", {"pre_restore_safety_path": "/old.zip", "note": "ok"})
+    row("backup_restore_failed", 3, "failure", {"filename": "a.zip"}, "wrong passphrase")
+    await db_session.commit()
+    got = (await client.get("/api/v1/backup/restore/last", headers=admin)).json()
+    assert (got["success"], got["pre_restore_safety_path"]) == (True, "/old.zip")
+
+    row("backup_restore_failed", 2, "failure", {"pre_restore_safety_path": SAFETY}, "in part")
+    await db_session.commit()
+    r = await client.get("/api/v1/backup/restore/last", headers=admin)
+    assert r.status_code == 200, r.text
+    got = r.json()
+    assert (got["success"], got["pre_restore_safety_path"], got["note"], got["performed_by"]) == (
+        False,
+        SAFETY,
+        "in part",
+        "ada",
+    )
 
 
 async def test_outcome_requires_superadmin(client: AsyncClient, db_session: AsyncSession) -> None:

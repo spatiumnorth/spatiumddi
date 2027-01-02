@@ -41,7 +41,11 @@ from app.models.dhcp import DHCPScope, DHCPServer
 from app.models.dns import DNSServer, DNSZone
 from app.models.ipam import Subnet
 from app.services.cutover import readiness
-from app.services.cutover.canonical import Blocker
+from app.services.cutover.canonical import (
+    BLOCKER_NO_TARGET_SCOPE,
+    BLOCKER_NO_TARGET_ZONE,
+    Blocker,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -407,7 +411,8 @@ async def discover_candidates(db: AsyncSession, *, plan: CutoverPlan) -> dict[st
         each with its matched SpatiumDDI id (or ``None``), whether it is
         already an item on this plan, and its pre-computed blockers.
 
-    Read-only: nothing here writes to the database.
+    Read-only: nothing here writes to the database. Linking what was matched to
+    an item already on the plan is :func:`link_discovered_items`.
     """
     existing_rows = (
         await db.execute(
@@ -423,3 +428,78 @@ async def discover_candidates(db: AsyncSession, *, plan: CutoverPlan) -> dict[st
         "dns": await _discover_dns(db, plan=plan, existing=existing),
         "dhcp": await _discover_dhcp(db, plan=plan, existing=existing),
     }
+
+
+# ── linking items to what appeared after they were added (#7401) ──────
+
+
+async def has_live_link(db: AsyncSession, item: CutoverItem) -> bool:
+    """True while the item points at a zone / scope that is still there."""
+    model = DNSZone if item.kind == "dns_zone" else DHCPScope
+    target = item.zone_id if item.kind == "dns_zone" else item.scope_id
+    if target is None:
+        return False
+    # A column query, so that a row in the Trash is filtered out as everywhere.
+    return await db.scalar(select(model.id).where(model.id == target)) is not None
+
+
+def link_item(item: CutoverItem, target_id: uuid.UUID) -> None:
+    """Point ``item`` at its zone / scope.
+
+    What was recorded against an earlier one (TTL snapshot, lease handover,
+    parity and shadow reports) does not describe this one. A cut-over item
+    keeps it all: it is what its way back was made with.
+    """
+    if item.kind == "dns_zone":
+        item.zone_id = target_id
+    else:
+        item.scope_id = target_id
+    item.blockers = [
+        b
+        for b in item.blockers or []
+        if b.get("code") not in (BLOCKER_NO_TARGET_ZONE, BLOCKER_NO_TARGET_SCOPE)
+    ]
+    if item.stage == "cut_over":
+        return
+    item.ttl_snapshot = item.ttl_lowered_at = item.lease_handover = None
+    item.last_parity = item.last_parity_at = None
+    item.last_shadow = item.last_shadow_at = None
+    if item.stage in ("parity_checked", "preflight_done"):
+        item.stage = "pending"
+
+
+def _item_key(kind: str, source_ref: str) -> tuple[str, str]:
+    return kind, _normalise_zone_name(source_ref) if kind == "dns_zone" else source_ref
+
+
+async def link_discovered_items(
+    db: AsyncSession, *, plan: CutoverPlan, discovered: dict[str, Any]
+) -> list[CutoverItem]:
+    """Link the plan's unlinked items to what :func:`discover_candidates` matched.
+
+    An item gets its zone or scope when it is added. One added before the import
+    had none, and nothing could give it one afterwards. Does not commit.
+    """
+    matched = {
+        _item_key(c["kind"], c["source_ref"]): c
+        for side in discovered.values()
+        for c in side["candidates"]
+        if c["matched_id"] is not None
+    }
+    linked: list[CutoverItem] = []
+    # Read again: the pull from Windows takes a while, and an item may have been
+    # removed or cut over in the meantime.
+    items = await db.scalars(
+        select(CutoverItem)
+        .where(CutoverItem.plan_id == plan.id)
+        .execution_options(populate_existing=True)
+    )
+    for item in items.all():
+        candidate = matched.get(_item_key(item.kind, item.source_ref))
+        if candidate is None or await has_live_link(db, item):
+            continue
+        link_item(item, uuid.UUID(candidate["matched_id"]))
+        if item.stage != "cut_over":
+            item.blockers = list(candidate["blockers"])
+        linked.append(item)
+    return linked

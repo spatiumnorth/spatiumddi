@@ -1,0 +1,11 @@
+[Unit]
+Description=Look for older copies a node keeps from a cluster it left (#6564)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/6564
+ConditionKernelCommandLine=!boot=live
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

@@ -66,6 +66,9 @@ options {
     allow-update-forwarding { {% for a in options.allow_update_forwarding %}{{ a }}; {% endfor %}};
     {%- endif %}
     dnssec-validation {{ options.dnssec_validation }};
+    {#- #5976: RFC 8145 ``_ta-`` queries toward the root; BIND's default is
+        yes, ours is off unless the group opts in. #}
+    trust-anchor-telemetry {{ "yes" if options.trust_anchor_telemetry else "no" }};
     {#- #2935: nothing about the daemon over CHAOS queries. ``version.bind``
         answers "none" and ``hostname.bind`` is off; mirrors the agent
         renderer (``NAMED_CONF_SKELETON``). #}
@@ -132,6 +135,7 @@ options {
     recursive-clients {{ options.recursive_clients }};
     {%- endif %}
     {%- if options.serve_stale_enabled %}
+    stale-cache-enable yes;
     stale-answer-enable yes;
     {%- if options.stale_answer_ttl is not none %}
     stale-answer-ttl {{ options.stale_answer_ttl }};

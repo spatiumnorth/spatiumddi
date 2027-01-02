@@ -35,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSServer
+from app.services.dns.zone_apex import compute_served_apex
 
 from .canonical import ImportedRecord, ImportedZone, ImportPreview
 
@@ -144,6 +145,44 @@ def is_apex_ns_warning(warning: str, zone_name: str) -> bool:
     the commit drops it for a zone whose NS it replaced, since the plan's
     warnings round-trip into the commit result."""
     return warning.startswith(_warning_prefix(zone_name))
+
+
+_NO_ADDRESS_MARK = " has no A or AAAA record in the zone for its apex NS "
+
+
+def unaddressed_ns_warning(zone: ImportedZone) -> str | None:
+    """The warning for an imported primary zone whose apex NS names a host
+    inside it with no address (#6242): BIND9 will not load it. None otherwise."""
+    if zone.zone_type != "primary":
+        return None
+    names = compute_served_apex(
+        zone.name, None, None, ((r.name, r.record_type, r.value) for r in zone.records)
+    ).unaddressed_ns
+    if not names:
+        return None
+    return (
+        f"Zone {zone.name!r}{_NO_ADDRESS_MARK}{', '.join(names)}. BIND9 will not load such "
+        "a zone, so nothing of it is served until the A or AAAA record exists."
+    )
+
+
+def is_unaddressed_ns_warning(warning: str) -> bool:
+    return _NO_ADDRESS_MARK in warning
+
+
+async def annotate_unaddressed_ns(
+    db: AsyncSession, preview: ImportPreview, target_group_id: uuid.UUID
+) -> None:
+    """Add :func:`unaddressed_ns_warning` for each zone when a BIND9 server
+    (or, so far, no server) will serve the target group."""
+    drivers = set(
+        (await db.execute(select(DNSServer.driver).where(DNSServer.group_id == target_group_id)))
+        .scalars()
+        .all()
+    )
+    if drivers and "bind9" not in drivers:
+        return
+    preview.warnings.extend(w for z in preview.zones if (w := unaddressed_ns_warning(z)))
 
 
 def replace_apex_ns(

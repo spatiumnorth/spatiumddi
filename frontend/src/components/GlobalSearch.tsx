@@ -48,6 +48,7 @@ import { useAiAvailable } from "@/components/copilot/useAiAvailable";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useTenantUser } from "@/hooks/useTenantUser";
 import { useSessionState } from "@/lib/useSessionState";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useOverlayLayer } from "@/components/ui/use-draggable-modal";
 import {
@@ -146,6 +147,8 @@ const SCOPE_ORDER: { id: string; label: string }[] = [
 ];
 
 const RECENTS_KEY = "global-search-recents";
+/** Above this, "No results" says the search was limited without naming how. */
+const MAX_NAMED_TYPES = 6;
 const MAX_RECENTS = 6;
 const MAX_COMMANDS = 5;
 
@@ -303,7 +306,7 @@ export function GlobalSearch() {
   const navigate = useNavigate();
   const { enabled: moduleEnabled } = useFeatureModules();
   const tenantUser = useTenantUser();
-  const { can } = usePermissions();
+  const { can, isSuperadmin } = usePermissions();
 
   const [recents, setRecents] = useSessionState<string[]>(RECENTS_KEY, []);
 
@@ -332,7 +335,7 @@ export function GlobalSearch() {
     return inScope.length ? inScope.join(",") : undefined;
   }, [scope, availableTypes]);
 
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, error } = useQuery({
     queryKey: ["search", debouncedQuery, typesParam],
     queryFn: () => searchApi.search(debouncedQuery, typesParam, 20),
     enabled: debouncedQuery.length >= 1,
@@ -340,6 +343,12 @@ export function GlobalSearch() {
   });
 
   const results = useMemo(() => data?.results ?? [], [data]);
+  // The server searches only the types the caller may read, and names them.
+  // "No results" speaks for those alone (#6496), and for none of them when the
+  // search failed.
+  const failed = !!error && !data;
+  const searched = data?.searched_types;
+  const searchedNothing = searched?.length === 0;
 
   // Command-palette entries: the sidebar's own destinations, filtered by
   // the enabled feature modules exactly as the sidebar filters them. Only
@@ -692,8 +701,22 @@ export function GlobalSearch() {
                       Searching…
                     </p>
                   )}
+                  {/* A failure and "nothing was searched" are said whatever
+                      else is listed: a page or "Ask AI" row answers neither. */}
+                  {query && !isFetching && failed && (
+                    <p className="px-4 py-6 text-center text-sm">
+                      <ListReadError error={error} what="the search results" />
+                    </p>
+                  )}
+                  {query && !isFetching && searchedNothing && (
+                    <p className="px-4 py-6 text-center text-sm text-muted-foreground">
+                      Your role may search the console's pages only.
+                    </p>
+                  )}
                   {query &&
                     !isFetching &&
+                    !failed &&
+                    !searchedNothing &&
                     rows.length === 0 &&
                     debouncedQuery.length > 0 && (
                       <p className="px-4 py-6 text-center text-sm text-muted-foreground">
@@ -702,6 +725,13 @@ export function GlobalSearch() {
                           "{debouncedQuery}"
                         </span>
                         {scope !== "all" && " in this scope"}
+                        {!isSuperadmin && searched && (
+                          <span className="mt-1 block text-xs">
+                            {searched.length <= MAX_NAMED_TYPES
+                              ? `Searched only: ${searched.map((t) => t.label).join(", ")}.`
+                              : "Only what your role may read was searched."}
+                          </span>
+                        )}
                       </p>
                     )}
                 </div>

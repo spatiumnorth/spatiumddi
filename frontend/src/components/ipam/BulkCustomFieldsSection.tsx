@@ -1,5 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { CustomFieldMultiSelect } from "@/components/CustomFieldMultiSelect";
+import { TenantRefusedNote } from "@/components/tenant-refused";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import type { CustomField } from "@/lib/api";
 
 // Bulk-edit "Custom fields (merge)" section shared by the address and subnet
@@ -33,6 +35,8 @@ export function BulkCustomFieldsSection({
   /** What the change lands on, e.g. "selected IPs". */
   target: string;
 }) {
+  // The definitions read refuses a tenant user (#6027).
+  if (useTenantUser()) return <TenantRefusedNote what="Custom fields are" />;
   if (definitions.length === 0) return null;
   return (
     <div className="rounded-md border p-3 space-y-2">

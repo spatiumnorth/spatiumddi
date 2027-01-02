@@ -3,6 +3,7 @@ import {
   handOffFocusOnRemove,
 } from "@/components/ui/focus-return";
 import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import { addressSortKey } from "@/lib/cidr";
 import { countNoun } from "@/lib/count-noun";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
@@ -50,7 +51,11 @@ import {
   type DHCPLease,
   formatApiError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import {
+  ResizablePane,
+  useFoldingPane,
+  type FoldingPane,
+} from "@/components/ui/resizable-pane";
 import { useSessionState } from "@/lib/useSessionState";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn, zebraBodyCls } from "@/lib/utils";
@@ -102,7 +107,7 @@ import {
   useGroupFailover,
 } from "./windowsFailover";
 import { deleteServerDescription } from "./serverDeleteCopy";
-import { DeleteConfirmModal, StatusDot, V6NoHaTag } from "./_shared";
+import { DeleteConfirmModal, isGone, StatusDot, V6NoHaTag } from "./_shared";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 import { scopeDeleteCopy } from "@/lib/dhcp-scope-delete";
 import { syncLabel } from "@/lib/dhcp-sync-label";
@@ -125,6 +130,11 @@ const DHCP_LABELS: Record<string, string> = {
   dhcp_client_class: "DHCP client classes",
   dhcp_option_template: "DHCP option templates",
 };
+
+/** Every DHCP list on the page; only those on screen are read again. */
+function isDhcpQuery(query: { queryKey: readonly unknown[] }): boolean {
+  return String(query.queryKey[0]).startsWith("dhcp-");
+}
 
 function useDhcpGate() {
   const perms = usePermissions();
@@ -160,7 +170,9 @@ function GroupSidebar({
   onSelect,
   onCreateGroup,
   autoExpandGroupId,
+  fold,
 }: {
+  fold: FoldingPane;
   selection: Selection;
   onSelect: (s: Selection) => void;
   onCreateGroup: () => void;
@@ -189,8 +201,16 @@ function GroupSidebar({
   const { data: serversData, error: serversError } = useQuery({
     queryKey: ["dhcp-servers", "all"],
     queryFn: () => dhcpApi.listServers(),
+    // While a delete is being worked off (#6977) poll, so "Removing…" clears.
+    refetchInterval: (query) =>
+      query.state.data?.some((s) => s.removing) ? 3_000 : false,
   });
-  const ungrouped = serversData ?? [];
+  const ungrouped = (serversData ?? []).filter((s) => !s.removing);
+  // Shown where they were, or with the ungrouped ones when that group is gone.
+  const removing = (serversData ?? []).filter((s) => s.removing);
+  const removingUngrouped = removing.filter(
+    (s) => !groups.some((g) => g.id === s.removing_group_id),
+  );
 
   useEffect(() => {
     if (autoExpandGroupId)
@@ -209,6 +229,8 @@ function GroupSidebar({
 
   return (
     <ResizablePane
+      fold={fold}
+      foldName={selection?.type === "server" ? "Server" : "Server group"}
       storageKey="dhcp"
       defaultWidth={288}
       label="Resize DHCP server groups tree"
@@ -228,6 +250,8 @@ function GroupSidebar({
               qc.refetchQueries({ queryKey: ["dhcp-groups"] });
               qc.refetchQueries({ queryKey: ["dhcp-servers"] });
               qc.refetchQueries({ queryKey: ["dhcp-scopes"] });
+              // #7557 — and whatever list the open tab shows.
+              qc.invalidateQueries({ predicate: isDhcpQuery });
             }}
             title="Reload server groups, servers and scopes from the control plane. Changes nothing."
             aria-label="Refresh"
@@ -279,6 +303,9 @@ function GroupSidebar({
           const serversInGroup = ungrouped.filter(
             (s) => s.server_group_id === g.id,
           );
+          const removingFromGroup = removing.filter(
+            (s) => s.removing_group_id === g.id,
+          );
 
           return (
             <div key={g.id}>
@@ -299,12 +326,15 @@ function GroupSidebar({
                     e.stopPropagation();
                     toggle(g.id);
                   }}
+                  aria-expanded={isExpanded}
+                  aria-label={`${isExpanded ? "Collapse" : "Expand"} ${g.name}`}
                   title={isExpanded ? "Collapse" : "Expand"}
                 >
                   {isExpanded ? "−" : "+"}
                 </button>
                 <button
                   className="flex flex-1 items-center gap-2 py-1.5 pl-2 pr-1 min-w-0"
+                  aria-current={selected ? "page" : undefined}
                   onClick={() => {
                     onSelect({ type: "group", group: g });
                     if (!isExpanded) toggle(g.id);
@@ -330,6 +360,7 @@ function GroupSidebar({
                     </p>
                   )}
                   {serversInGroup.length === 0 &&
+                    removingFromGroup.length === 0 &&
                     serversData !== undefined &&
                     serversError == null && (
                       <p className="py-1 text-xs text-muted-foreground/70">
@@ -343,6 +374,7 @@ function GroupSidebar({
                     return (
                       <button
                         key={s.id}
+                        aria-current={active ? "page" : undefined}
                         onClick={() =>
                           onSelect({ type: "server", group: g, server: s })
                         }
@@ -358,6 +390,13 @@ function GroupSidebar({
                       </button>
                     );
                   })}
+                  {removingFromGroup.map((s) => (
+                    <RemovingServer
+                      key={s.id}
+                      server={s}
+                      className="px-2 py-1"
+                    />
+                  ))}
                 </div>
               )}
             </div>
@@ -365,7 +404,8 @@ function GroupSidebar({
         })}
 
         {/* Ungrouped servers */}
-        {ungrouped.some((s) => !s.server_group_id) && (
+        {(ungrouped.some((s) => !s.server_group_id) ||
+          removingUngrouped.length > 0) && (
           <div className="mt-3 border-t pt-2">
             <p className="px-4 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/60">
               Ungrouped Servers
@@ -378,6 +418,7 @@ function GroupSidebar({
                 return (
                   <button
                     key={s.id}
+                    aria-current={active ? "page" : undefined}
                     onClick={() =>
                       onSelect({ type: "server", group: null, server: s })
                     }
@@ -393,10 +434,51 @@ function GroupSidebar({
                   </button>
                 );
               })}
+            {removingUngrouped.map((s) => (
+              <RemovingServer
+                key={s.id}
+                server={s}
+                className="mx-1 px-3 py-1.5"
+              />
+            ))}
           </div>
         )}
       </div>
     </ResizablePane>
+  );
+}
+
+/** "Removing…" as on the DNS page (#4173): a worker is taking the server out. */
+function RemovingChip() {
+  return (
+    <span
+      className="inline-flex flex-shrink-0 items-center rounded bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+      title="Being deleted in the background: it serves nothing any more, its agent is refused, and it disappears here when done"
+    >
+      Removing…
+    </span>
+  );
+}
+
+/** A server on its way out (#6977). There is nothing to open: no page of it
+ * takes a change any more. */
+function RemovingServer({
+  server,
+  className,
+}: {
+  server: DHCPServer;
+  className: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-2 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <span className="truncate">{server.name}</span>
+      <RemovingChip />
+    </div>
   );
 }
 
@@ -418,10 +500,10 @@ function GroupSidebar({
  * groups are single-vendor today (Kea OR Windows, not mixed), so the
  * `kea_member_count >= 1` test is sufficient.
  */
-/** A lease's client identity (#1141): the MAC for DHCPv4 (and for the
- * DHCPv6 leases Kea could derive one for), otherwise the DHCPv6 DUID. DUIDs
- * run to 40+ characters, so the cell truncates and the tooltip carries the
- * whole value and the IAID. */
+/** A lease's client identity (#1141): the MAC where there is one, otherwise
+ * the DUID (DHCPv6, and DHCPv4 clients that send one, #6194) or, for a DHCPv4
+ * client with neither, its client id. These run to 40+ characters, so the cell
+ * truncates and the tooltip carries the whole value and the IAID. */
 function LeaseClientId({
   mac,
   duid,
@@ -433,13 +515,15 @@ function LeaseClientId({
 }) {
   if (mac) return <>{mac}</>;
   if (!duid) return <span className="text-muted-foreground">—</span>;
-  const title = `DHCPv6 DUID ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
+  // A DUID comes with an IAID; a bare client id does not.
+  const label = iaid != null ? "DUID" : "Client ID";
+  const title = `${label} ${duid}${iaid != null ? ` · IAID ${iaid}` : ""}`;
   return (
     <span
       title={title}
       className="inline-block max-w-[16rem] truncate align-bottom"
     >
-      <span className="text-muted-foreground">DUID </span>
+      <span className="text-muted-foreground">{label} </span>
       {duid}
     </span>
   );
@@ -546,14 +630,16 @@ function GroupDetailView({
     qc.invalidateQueries({ queryKey: ["dhcp-servers", group.id] });
     qc.invalidateQueries({ queryKey: ["dhcp-groups"] });
     qc.invalidateQueries({ queryKey: [GROUP_FAILOVER_QUERY_KEY, group.id] });
+    // #7557 — the open tab's own list (scopes, pools, reservations, …).
+    qc.invalidateQueries({ predicate: isDhcpQuery });
   };
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
       <div className="border-b px-6 py-4 bg-card">
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex items-start justify-between gap-4 max-md:flex-wrap">
           <div>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 max-md:flex-wrap">
               <h1 className="text-lg font-semibold">{group.name}</h1>
               <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
                 {group.mode}
@@ -605,7 +691,7 @@ function GroupDetailView({
                 </p>
               )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 max-md:flex-wrap">
             <AskAIButton
               context={[
                 `DHCP server group ${group.name}`,
@@ -623,7 +709,7 @@ function GroupDetailView({
               icon={RefreshCw}
               iconClassName={isFetching ? "animate-spin" : ""}
               onClick={handleRefresh}
-              title="Refresh server list + HA state"
+              title="Refresh server list, HA state and this tab"
             >
               Refresh
             </HeaderButton>
@@ -653,7 +739,10 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1" {...tabListProps("Group sections")}>
+          <div
+            className="flex gap-1 max-md:flex-wrap"
+            {...tabListProps("Group sections")}
+          >
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -1490,10 +1579,15 @@ function ScopeDeleteModal({
     queryFn: () => (groupId ? dhcpApi.listServers(groupId) : []),
     enabled: !!groupId,
   });
+  const { data: deletePreview } = useQuery({
+    queryKey: ["dhcp-scope-delete-preview", scope.id],
+    queryFn: () => dhcpApi.previewDeleteScope(scope.id),
+  });
   const copy = scopeDeleteCopy(
     scope.name || scope.id.slice(0, 8),
     pools.length,
     statics.length,
+    deletePreview?.alias_count,
   );
   const windowsNote = groupServers.some((s) => s.driver === "windows_dhcp")
     ? " The scope is also removed from the Windows DHCP server via WinRM."
@@ -1592,6 +1686,9 @@ export function ServerScopesTab({ groupId }: { groupId: string }) {
       qc.invalidateQueries({ queryKey: ["dhcp-scopes-group"] });
       qc.invalidateQueries({ queryKey: ["dhcp-pools"] });
       setDelScope(null);
+    },
+    onError: (e) => {
+      if (isGone(e)) qc.invalidateQueries({ queryKey: ["dhcp-scopes-group"] });
     },
   });
 
@@ -1972,14 +2069,7 @@ export function ServerPoolsOrStaticsTab({
   type PoolRow = { scope: DHCPScope; item: DHCPPool };
   type StaticRow = { scope: DHCPScope; item: DHCPStaticAssignment };
 
-  const ipToInt = (s: string | null | undefined) => {
-    if (!s) return -1;
-    const parts = s.split(".").map(Number);
-    if (parts.length !== 4 || parts.some(Number.isNaN)) return s;
-    return (
-      ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0
-    );
-  };
+  const ipKey = (s: string | null | undefined) => (s ? addressSortKey(s) : -1);
 
   // Both sort hooks run on every render (hooks can't be conditional), but
   // `rows` is homogeneous per `kind` — when kind=="pools", rows are all
@@ -1995,8 +2085,8 @@ export function ServerPoolsOrStaticsTab({
     (row, key) => {
       if (key === "scope") return row.scope?.name ?? "";
       if (key === "name") return row.item?.name ?? "";
-      if (key === "start") return ipToInt(row.item?.start_ip);
-      if (key === "end") return ipToInt(row.item?.end_ip);
+      if (key === "start") return ipKey(row.item?.start_ip);
+      if (key === "end") return ipKey(row.item?.end_ip);
       if (key === "type") return row.item?.pool_type ?? "";
       return "";
     },
@@ -2012,7 +2102,7 @@ export function ServerPoolsOrStaticsTab({
     (row, key) => {
       if (key === "scope") return row.scope?.name ?? "";
       if (key === "mac") return row.item?.mac_address ?? row.item?.duid ?? "";
-      if (key === "ip") return ipToInt(row.item?.ip_address);
+      if (key === "ip") return ipKey(row.item?.ip_address);
       if (key === "hostname") return row.item?.hostname ?? "";
       return "";
     },
@@ -2042,11 +2132,30 @@ export function ServerPoolsOrStaticsTab({
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
       qc.invalidateQueries({
-        queryKey: ["subnet-dns-sync", row.scope.subnet_id],
+        queryKey: ["dns-sync-summary", row.scope.subnet_id],
+      });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", row.scope.subnet_id],
       });
       setDelStatic(null);
     },
+    onError: (e, row) => {
+      // The dialog keeps the server's reason; the list behind it is read again.
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-statics", row.scope.id] });
+    },
   });
+  // #6135 — name the aliases that leave DNS with the reservation.
+  const delPreview = useQuery({
+    queryKey: ["dhcp-static-delete-preview", delStatic?.item.id],
+    queryFn: () => dhcpApi.previewDeleteStatic(delStatic!.item.id),
+    enabled: !!delStatic,
+    gcTime: 0,
+    retry: false,
+  });
+  const delAliases = delPreview.data
+    ? aliasReferences(delPreview.data)
+    : undefined;
   const canManageStatics =
     kind === "statics" && perms.can("write", "dhcp_static");
   const canDeleteStatics =
@@ -2102,7 +2211,7 @@ export function ServerPoolsOrStaticsTab({
             )}
           </p>
         ) : kind === "pools" ? (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2180,7 +2289,7 @@ export function ServerPoolsOrStaticsTab({
             </table>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2331,6 +2440,18 @@ export function ServerPoolsOrStaticsTab({
         <DeleteConfirmModal
           title="Delete Static Assignment"
           description={`Delete reservation ${delStatic.item.ip_address} (${delStatic.item.mac_address ?? delStatic.item.duid})?`}
+          referencesTitle={
+            delAliases
+              ? "These DNS aliases of the address go to the Trash:"
+              : delPreview.isError
+                ? "DNS aliases:"
+                : undefined
+          }
+          references={
+            delPreview.isError
+              ? ["They could not be read. Any the address has go to the Trash."]
+              : delAliases
+          }
           onConfirm={() => delMut.mutate(delStatic)}
           onClose={() => {
             setDelStatic(null);
@@ -2347,6 +2468,24 @@ export function ServerPoolsOrStaticsTab({
       )}
     </div>
   );
+}
+
+/** The list the reservation delete confirm shows: the aliases the caller may
+ *  read by name, the rest as a count. */
+function aliasReferences(preview: {
+  alias_count: number;
+  aliases: { fqdn: string; record_type: string }[];
+}): string[] | undefined {
+  if (!preview.alias_count) return undefined;
+  const lines = preview.aliases.map(
+    (a) => `${a.fqdn.replace(/\.$/, "")} ${a.record_type}`,
+  );
+  const hidden = preview.alias_count - lines.length;
+  if (hidden > 0)
+    lines.push(
+      `${hidden} DNS alias${hidden === 1 ? "" : "es"} you do not have permission to view`,
+    );
+  return lines;
 }
 
 export function ClientClassesTab({ groupId }: { groupId: string }) {
@@ -2396,7 +2535,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
             </ListEmpty>
           </p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2540,7 +2679,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
             </ListEmpty>
           </p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto max-md:relative">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
                 <tr className="border-b bg-muted/30 text-xs">
@@ -2660,23 +2799,25 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
     queryFn: () => ipamApi.listSubnets(),
   });
 
-  // Server-side pagination + search (#455). `search` (ip / mac / hostname) and
-  // `state` filter on the server so a busy server's older leases are reachable
-  // past page 1; subnet + device-class stay client-side refinements over the
-  // current page.
+  // Server-side pagination + search (#455). `search` (ip / mac / hostname),
+  // `state` and `subnet_id` (#6553) filter on the server so a busy server's
+  // older leases are reachable past page 1; device-class stays a client-side
+  // refinement over the current page.
   const params = useMemo(() => {
     const p: {
       page: number;
       page_size: number;
       search?: string;
       state?: string;
+      subnet_id?: string;
     } = { page, page_size: pageSize };
     if (search.trim()) p.search = search.trim();
     if (state) p.state = state;
+    if (subnetId) p.subnet_id = subnetId;
     return p;
-  }, [page, search, state]);
+  }, [page, search, state, subnetId]);
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-leases", server.id, params],
     queryFn: () => dhcpApi.getLeases(server.id, params),
   });
@@ -2685,20 +2826,22 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
   const total = data?.total ?? 0;
   // Distinct fingerbank device classes on the current page — drives the
   // device-class refinement (#373), client-side over the visible page.
+  // The chosen class stays listed, so it can be unchosen on a page (another
+  // subnet, say) that has no lease of it.
   const deviceClasses = Array.from(
     new Set(
-      allLeases.map((l) => l.device_class).filter((c): c is string => !!c),
+      [...allLeases.map((l) => l.device_class), deviceClass].filter(
+        (c): c is string => !!c,
+      ),
     ),
   ).sort();
-  const leases = allLeases.filter((l) => {
-    if (subnetId && l.scope_id !== subnetId) return false;
-    if (deviceClass && l.device_class !== deviceClass) return false;
-    return true;
-  });
+  const leases = allLeases.filter(
+    (l) => !deviceClass || l.device_class === deviceClass,
+  );
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-3 max-md:flex-wrap">
         <input
           className="rounded-md border bg-background px-2 py-1 text-xs"
           placeholder="Search ip / mac / hostname…"
@@ -2725,7 +2868,10 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
         <select
           className="rounded-md border bg-background px-2 py-1 text-xs"
           value={subnetId}
-          onChange={(e) => setSubnetId(e.target.value)}
+          onChange={(e) => {
+            setSubnetId(e.target.value);
+            setPage(1);
+          }}
         >
           <option value="">All subnets</option>
           {subnets.map((s) => (
@@ -2749,10 +2895,11 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
             ))}
           </select>
         )}
-        <div className="ml-auto flex items-center gap-3">
+        <div className="ml-auto flex items-center gap-3 max-md:flex-wrap">
           <Pager
             page={page}
             total={total}
+            answered={data !== undefined && !isFetching}
             pageSize={pageSize}
             onChange={setPage}
           />
@@ -2768,7 +2915,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           </button>
         </div>
       </div>
-      <div className="rounded-lg border overflow-auto">
+      <div className="rounded-lg border overflow-auto max-md:relative">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/30 text-xs">
@@ -2793,7 +2940,17 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                   colSpan={isSuperadmin ? 8 : 7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No leases."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="leases"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No leases."
+                  )}
                 </td>
               </tr>
             )}
@@ -2874,9 +3031,13 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                         : "—"}
                     </td>
                     <td className="px-3 py-1.5 text-xs text-muted-foreground">
-                      {l.last_seen_at
-                        ? new Date(l.last_seen_at).toLocaleString()
-                        : "—"}
+                      {l.seen_unknown_reason ? (
+                        <span title={l.seen_unknown_reason}>Unknown</span>
+                      ) : l.last_seen_at ? (
+                        new Date(l.last_seen_at).toLocaleString()
+                      ) : (
+                        "—"
+                      )}
                     </td>
                     {isSuperadmin && (
                       <td className="px-3 py-1.5 text-right whitespace-nowrap">
@@ -2952,13 +3113,14 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
       </div>
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>
-          {total.toLocaleString()} lease{total === 1 ? "" : "s"}
-          {(subnetId || deviceClass) && " (page filtered)"}
-          {isFetching && " · loading…"}
+          {data && `${total.toLocaleString()} lease${total === 1 ? "" : "s"}`}
+          {deviceClass && " (page filtered)"}
+          {isFetching && (data ? " · loading…" : "Loading…")}
         </span>
         <Pager
           page={page}
           total={total}
+          answered={data !== undefined && !isFetching}
           pageSize={pageSize}
           onChange={setPage}
         />
@@ -2998,7 +3160,7 @@ function defaultHistorySince(): string {
   return d.toISOString();
 }
 
-function LeaseHistoryTab({ server }: { server: DHCPServer }) {
+export function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   const [state, setState] = useState<string>("");
   const [mac, setMac] = useState<string>("");
   const [ip, setIp] = useState<string>("");
@@ -3020,7 +3182,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
     [state, mac, ip, hostname, since, page],
   );
 
-  const { data, isFetching, refetch } = useQuery({
+  const { data, error, isFetching, refetch } = useQuery({
     queryKey: ["dhcp-lease-history", server.id, params],
     queryFn: () => dhcpLeaseHistoryApi.list(server.id, params),
     placeholderData: (prev) => prev,
@@ -3044,6 +3206,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
           <option value="">All states</option>
           <option value="expired">Expired</option>
           <option value="released">Released</option>
+          <option value="declined">Declined</option>
           <option value="removed">Removed</option>
           <option value="superseded">Superseded</option>
         </select>
@@ -3094,7 +3257,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
           Refresh
         </button>
       </div>
-      <div className="rounded-lg border overflow-auto">
+      <div className="rounded-lg border overflow-auto max-md:relative">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/30 text-xs">
@@ -3113,7 +3276,17 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
                   colSpan={6}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No history entries match."}
+                  {error ? (
+                    <ListReadError
+                      error={error}
+                      what="the lease history"
+                      onRetry={() => refetch()}
+                    />
+                  ) : isFetching ? (
+                    "Loading…"
+                  ) : (
+                    "No history entries match."
+                  )}
                 </td>
               </tr>
             )}
@@ -3186,7 +3359,7 @@ function LeaseHistoryTab({ server }: { server: DHCPServer }) {
   );
 }
 
-function ServerDetailView({
+export function ServerDetailView({
   server,
   group,
   onEdit,
@@ -3219,13 +3392,19 @@ function ServerDetailView({
   // 409 from a FortiGate sync: an operator-managed DHCP object already exists
   // on the interface. Holds the detail so we can offer an adopt-and-retry.
   const [adoptConflict, setAdoptConflict] = useState<string | null>(null);
+  // This page draws the server from ["dhcp-server", id], not from the list, so
+  // what changes the server has to refresh both (#7214).
+  const refreshServer = () => {
+    qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+    qc.invalidateQueries({ queryKey: ["dhcp-server", server.id] });
+  };
   const syncMut = useMutation({
     mutationFn: (adoptExisting: boolean = false) =>
       dhcpApi.syncServer(server.id, adoptExisting),
     onSuccess: () => {
       setSyncBanner(null);
       setAdoptConflict(null);
-      qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+      refreshServer();
     },
     onError: (e) => {
       const response = (e as { response?: { status?: number } })?.response;
@@ -3246,7 +3425,7 @@ function ServerDetailView({
   const leaseSyncMut = useMutation({
     mutationFn: () => dhcpApi.syncLeasesNow(server.id),
     onSuccess: (result) => {
-      qc.invalidateQueries({ queryKey: ["dhcp-servers"] });
+      refreshServer();
       qc.invalidateQueries({ queryKey: ["dhcp-leases", server.id] });
       // Lease sync mirrors leases into IPAM as status=dhcp rows; broad
       // invalidation refreshes any ["addresses", subnetId] subquery.
@@ -3294,6 +3473,10 @@ function ServerDetailView({
           scopeBits.push(
             `${countNoun(result.statics_removed, "reservation")} removed`,
           );
+        if (result.addresses_kept?.length)
+          scopeBits.push(
+            `kept ${result.addresses_kept.join(", ")} (records attached, or reserved by another scope)`,
+          );
         // #1110 — shared with another Windows member that imports them.
         if (result.scopes_deferred)
           scopeBits.push(
@@ -3324,15 +3507,15 @@ function ServerDetailView({
   });
   const approveMut = useMutation({
     mutationFn: () => dhcpApi.approveServer(server.id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["dhcp-servers"] }),
+    onSuccess: refreshServer,
   });
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
       <div className="border-b px-6 py-4 bg-card">
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex items-start justify-between gap-4 max-md:flex-wrap">
           <div className="min-w-0">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 max-md:flex-wrap">
               <StatusDot status={server.status} />
               <h1 className="text-lg font-semibold truncate">{server.name}</h1>
               <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
@@ -3362,6 +3545,7 @@ function ServerDetailView({
                   pending approval
                 </span>
               )}
+              {server.removing && <RemovingChip />}
             </div>
             <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
               <span className="font-mono">
@@ -3371,7 +3555,7 @@ function ServerDetailView({
               <span>{syncLabel(server)}</span>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 max-md:flex-wrap">
             {!server.agent_approved && !server.is_agentless && (
               <HeaderButton
                 onClick={() => approveMut.mutate()}
@@ -3391,7 +3575,7 @@ function ServerDetailView({
                   leaseSyncMut.mutate();
                 }}
                 disabled={leaseSyncMut.isPending}
-                title="Poll this server for active leases and mirror them into DHCP + IPAM"
+                title="Read this server's leases, scopes and reservations into SpatiumDDI, and write the group's MAC blocks to it"
                 {...superadminGate}
               >
                 Sync Leases
@@ -3422,9 +3606,10 @@ function ServerDetailView({
         </div>
         {server.driver === "windows_dhcp" && (
           <div className="mt-3 rounded border border-sky-500/30 bg-sky-500/5 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-400">
-            Scope / pool / reservation edits on this server push to Windows DHCP
-            via WinRM as you save. Source of truth lives on the DC; SpatiumDDI
-            is a controller + mirror.
+            Saving or deleting a scope, pool or reservation in SpatiumDDI
+            changes this Windows DHCP server at once, over WinRM. A lease sync
+            reads its scopes and reservations back, so changes made on the
+            server itself are copied into SpatiumDDI.
           </div>
         )}
         {groupOwnsConfig && group && (
@@ -3494,7 +3679,10 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1" {...tabListProps("Server sections")}>
+        <div
+          className="flex gap-1 max-md:flex-wrap"
+          {...tabListProps("Server sections")}
+        >
           {!groupOwnsConfig && (
             <>
               <TabButton
@@ -3583,7 +3771,13 @@ function ServerDetailView({
         {tab === "options" && (
           <div className="rounded-lg border p-6 text-sm text-muted-foreground">
             Server-level default options (global pool, renew times, reservation
-            defaults) are managed via the driver. Push changes with Force Sync.
+            defaults) are managed via the driver.
+            {/* A server with no config push (``is_read_only``) has no Force
+                Sync, and Force Sync takes a superadmin (#5928). */}
+            {!server.is_read_only &&
+              (superadminGate.disabled
+                ? " A superadmin pushes changes with Force Sync."
+                : " Push changes with Force Sync.")}
           </div>
         )}
       </div>
@@ -3955,16 +4149,32 @@ export function DHCPPage() {
     return allServers?.find((s) => s.id === modalServer.id) ?? modalServer;
   }, [modalServer, allServers]);
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  const fold = useFoldingPane(
+    selection?.type === "server"
+      ? (effectiveServer?.name ?? null)
+      : selection
+        ? (liveGroup?.name ?? selection.group.name)
+        : null,
+  );
+
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex h-full overflow-hidden max-md:flex-col">
       <GroupSidebar
+        fold={fold}
         selection={selection}
-        onSelect={setSelection}
+        onSelect={(sel) => {
+          setSelection(sel);
+          fold.pick();
+        }}
         onCreateGroup={() => setShowCreateGroup(true)}
         autoExpandGroupId={autoExpandGroupId}
       />
 
-      <div className="flex-1 overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn("flex-1 overflow-hidden", fold.detailClassName)}
+      >
         {!selection && onlyDiffers && (
           <AgentVersionSkewList
             kind="DHCP"

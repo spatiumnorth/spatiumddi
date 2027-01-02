@@ -30,6 +30,7 @@ from app.core.agent_wake import (
     looking_glass_wake_channels,
     wake_subscription,
 )
+from app.core.denial_audit import AgentAuthRefused
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
 from app.models.bgp_looking_glass import (
@@ -105,6 +106,7 @@ class PeerStateReport(BaseModel):
     prefixes_accepted: int | None = None
     last_state_change: datetime | None = None
     last_flap_at: datetime | None = None
+    # Accepted but not stored: the route ingest counts it (#7020).
     rpki_invalid_count: int | None = None
 
 
@@ -283,20 +285,40 @@ async def _auth_agent(
     db: DB, authorization: str | None = Header(default=None)
 ) -> tuple[LookingGlassCollector, dict[str, Any]]:
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
+        raise AgentAuthRefused(
+            401, "Missing Bearer token", agent="looking_glass", reason="missing_token"
+        )
     token = authorization.split(None, 1)[1].strip()
     try:
         payload = verify_agent_token(token)
     except JWTError as e:
-        raise HTTPException(status_code=401, detail=f"Invalid token: {e}") from e
+        raise AgentAuthRefused(
+            401, f"Invalid token: {e}", agent="looking_glass", reason="invalid_token"
+        ) from e
     collector_id = payload.get("sub")
     if not collector_id:
-        raise HTTPException(status_code=401, detail="Token missing subject")
+        raise AgentAuthRefused(
+            401, "Token missing subject", agent="looking_glass", reason="no_subject"
+        )
     collector = await db.get(LookingGlassCollector, uuid.UUID(collector_id))
     if collector is None:
-        raise HTTPException(status_code=404, detail="Collector not found")
+        raise AgentAuthRefused(
+            404,
+            "Collector not found",
+            agent="looking_glass",
+            reason="collector_gone",
+            subject_id=collector_id,
+            proven=True,
+        )
     if collector.agent_token_hash and collector.agent_token_hash != hash_token(token):
-        raise HTTPException(status_code=401, detail="Stale token")
+        raise AgentAuthRefused(
+            401,
+            "Stale token",
+            agent="looking_glass",
+            reason="stale_token",
+            subject_id=collector.id,
+            proven=True,
+        )
     return collector, payload
 
 
@@ -529,8 +551,6 @@ async def agent_heartbeat(
             peer.last_state_change = rep.last_state_change
         if rep.last_flap_at is not None:
             peer.last_flap_at = rep.last_flap_at
-        if rep.rpki_invalid_count is not None:
-            peer.rpki_invalid_count = rep.rpki_invalid_count
 
     rotated_token = None
     rotated_exp = None

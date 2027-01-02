@@ -178,7 +178,7 @@ async def submit_request(
         # operation's preview returns the bare sentinel ``detail="ready"``,
         # so using detail made every portal row read "ready" everywhere.
         resource_display=(preview.preview_text or preview.detail)[:500],
-        args=parsed.model_dump(mode="json"),
+        args=op.stored_args(parsed),
         preview_text=preview.preview_text or preview.detail,
         # The gate's ``risk_reason`` is policy-derived; the portal's is fixed
         # and states the direction of travel, so an approver reading a mixed

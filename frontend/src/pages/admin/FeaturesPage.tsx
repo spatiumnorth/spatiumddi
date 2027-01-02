@@ -836,9 +836,9 @@ function EnableApprovalsModal({
     <Modal title="Enable Approval workflows" onClose={onClose} wide>
       <div className="space-y-4 text-sm">
         <p className="text-muted-foreground">
-          Risky operations (deletes, bulk changes, factory reset) that a policy
-          covers will require a second eligible operator to approve before they
-          run.
+          Deletes and block sync that a policy covers will require a second
+          eligible operator to approve before they run. Bulk changes, imports
+          and a factory reset cannot be put under a policy yet.
         </p>
         <label className="flex items-start gap-2">
           <input

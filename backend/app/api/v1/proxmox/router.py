@@ -257,7 +257,13 @@ def _to_response(n: ProxmoxNode) -> NodeResponse:
         pve_version=n.pve_version,
         cluster_name=n.cluster_name,
         node_count=n.node_count,
-        last_discovery=n.last_discovery,
+        # ``read`` is the sync's own memory (``services.proxmox.held``), not
+        # part of the Discovery report.
+        last_discovery=(
+            None
+            if n.last_discovery is None
+            else {k: v for k, v in n.last_discovery.items() if k != "read"}
+        ),
         created_at=n.created_at,
         modified_at=n.modified_at,
     )
@@ -554,7 +560,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Proxmox endpoint not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "token_secret": body.token_secret},
+            {
+                "host": body.host,
+                "port": body.port,
+                "token_secret": body.token_secret,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"token_secret": stored.token_secret_encrypted},
         )

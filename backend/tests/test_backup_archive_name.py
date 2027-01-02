@@ -36,6 +36,9 @@ from app.services.backup.targets.base import (
 )
 from app.services.backup.targets.webdav import WebDAVDestination
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _GOOD = "spatiumddi-backup-20260929-120000.zip"
 _BAD = ["", ".", "..", "../x.zip", "a/b.zip", "a\\b.zip", "/abs.zip", "a\x00.zip", "a\r\nb.zip"]
 
@@ -221,13 +224,13 @@ async def test_download_refuses_dotdot_and_sends_a_safe_header_otherwise(
     target = await _webdav_target(db_session)
     headers = {"Authorization": f"Bearer {token}"}
 
-    bad = await client.get(
+    bad = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/%2E%2E/download", headers=headers
     )
     assert bad.status_code == 422, bad.text
     assert driver_calls == []
 
-    ok = await client.get(
+    ok = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{_GOOD}/download", headers=headers
     )
     assert ok.status_code == 200, ok.text

@@ -29,6 +29,7 @@ more code than this whole module.
 
 from __future__ import annotations
 
+import ipaddress
 import ssl
 import tempfile
 from dataclasses import dataclass, field
@@ -50,7 +51,7 @@ class DockerClientError(Exception):
 
 @dataclass
 class _DockerNetwork:
-    """One Docker network with at least one IPv4 subnet configured.
+    """One Docker network with at least one subnet configured.
 
     Networks without IPAM config (``Config`` empty) are filtered out
     at fetch time since there's nothing to mirror.
@@ -72,14 +73,15 @@ class _DockerContainer:
     """One container that's attached to at least one bridge-like network
     with an IP. Host-networking containers don't get listed here (no IP
     to mirror). Stopped containers appear only if the reconciler was
-    told to include them."""
+    told to include them, and only with an address fixed by hand."""
 
     id: str
     name: str  # without leading slash
     image: str  # repository:tag as reported
     state: str  # "running" | "exited" | "paused" | ...
     status: str  # "Up 3 days", etc.
-    # One entry per connected network with an IP. A container can be
+    # One entry per connected network and address (IPv4, IPv6), in
+    # canonical text form. A container can be
     # on multiple networks — we surface all of them and let the
     # reconciler decide which subnets matter.
     ip_bindings: list[tuple[str, str]] = field(default_factory=list)
@@ -89,6 +91,28 @@ class _DockerContainer:
     compose_project: str | None = None
     compose_service: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
+
+
+def _endpoint_addresses(endpoint: dict[str, Any]) -> list[str]:
+    """The IPv4 and IPv6 address of a container on one network.
+
+    A stopped container holds none, so the engine leaves ``IPAddress`` /
+    ``GlobalIPv6Address`` empty; an address fixed by hand is still named in
+    ``IPAMConfig`` (#7217). That one is as the user typed it, hence the
+    canonical form: the reconciler compares addresses as text.
+    """
+    fixed = endpoint.get("IPAMConfig") or {}
+    out: list[str] = []
+    for held_key, fixed_key in (
+        ("IPAddress", "IPv4Address"),
+        ("GlobalIPv6Address", "IPv6Address"),
+    ):
+        value = endpoint.get(held_key) or fixed.get(fixed_key) or ""
+        try:
+            out.append(str(ipaddress.ip_address(value)))
+        except ValueError:
+            continue
+    return out
 
 
 class DockerClient:
@@ -192,8 +216,8 @@ class DockerClient:
 
         Networks with an empty ``IPAM.Config`` (e.g. ``host`` / ``none``)
         are skipped — there's nothing to mirror. Swarm overlay networks
-        are returned; the reconciler filters them based on
-        ``include_default_networks`` / driver.
+        are returned; the reconciler filters them by scope, and the
+        default networks by name (``include_default_networks``).
         """
         # #430 — Docker returns a JSON array on success; a 200 that decodes
         # to {} (proxy/gateway error in front of a tcp:// daemon) must raise,
@@ -225,7 +249,7 @@ class DockerClient:
         return out
 
     async def list_containers(self, *, include_stopped: bool) -> list[_DockerContainer]:
-        """Every container that has at least one network IP assigned."""
+        """Every container that has at least one network IP, held or fixed."""
         items = require_list(
             await self._get("/containers/json", all=str(include_stopped).lower()),
             make_error=DockerClientError,
@@ -240,9 +264,7 @@ class DockerClient:
             networks = ((item.get("NetworkSettings") or {}).get("Networks")) or {}
             bindings: list[tuple[str, str]] = []
             for net_name, net_info in networks.items():
-                ip = (net_info or {}).get("IPAddress") or ""
-                if ip:
-                    bindings.append((net_name, ip))
+                bindings.extend((net_name, ip) for ip in _endpoint_addresses(net_info or {}))
             if not bindings:
                 continue
             labels = item.get("Labels") or {}

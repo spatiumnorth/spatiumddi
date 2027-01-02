@@ -24,6 +24,8 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from kombu.exceptions import OperationalError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import health as health_module
@@ -143,6 +145,141 @@ async def test_hung_ping_is_joined_not_duplicated(
         gate.set()
     # Let the released thread finish so it does not outlive the test.
     await asyncio.sleep(0.05)
+
+
+class _Broker:
+    """Stands in for ``celery_app.connection_for_write()``."""
+
+    def __init__(self, refuses: bool = False) -> None:
+        self._refuses = refuses
+
+    def __call__(self) -> _Broker:
+        return self
+
+    def __enter__(self) -> _Broker:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def ensure_connection(self, **_kwargs: Any) -> None:
+        if self._refuses:
+            raise OperationalError("Connection refused.")
+
+
+class _DroppedControl(_CountingControl):
+    """A broker whose first ``failures`` pings meet a closed connection."""
+
+    def __init__(self, exc: Exception, failures: int) -> None:
+        super().__init__()
+        self._exc = exc
+        self._failures = failures
+
+    def ping(self) -> dict[str, Any]:
+        reply = super().ping()
+        if self.calls <= self._failures:
+            raise self._exc
+        return reply
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RedisConnectionError("Connection closed by server."),
+        OperationalError("Error 32 while writing to socket. Broken pipe."),
+    ],
+    ids=["redis", "kombu"],
+)
+@pytest.mark.asyncio
+async def test_one_lost_connection_is_pinged_again(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: Exception,
+) -> None:
+    """#6258: the first ping after a Redis restart meets a closed connection."""
+    from app.celery_app import celery_app
+
+    headers = await signed_in_headers(db_session)
+    ctl = _DroppedControl(exc, failures=1)
+    monkeypatch.setattr(celery_app, "control", ctl)
+    monkeypatch.setattr(celery_app, "connection_for_write", _Broker())
+    monkeypatch.setattr("app.core.redis_client.make_async_redis", lambda *a, **k: _FakeRedis())
+
+    body = (await client.get("/health/platform", headers=headers)).json()
+    assert _workers(body)["status"] == "ok"
+    assert _workers(body)["detail"] == "1 alive"
+    assert ctl.calls == 2
+
+
+@pytest.mark.parametrize(
+    ("exc", "pings"),
+    [(RedisConnectionError("refused"), 2), (RuntimeError("boom"), 1)],
+    ids=["lost-twice", "not-a-connection-error"],
+)
+@pytest.mark.asyncio
+async def test_a_lasting_ping_error_is_still_reported(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: Exception,
+    pings: int,
+) -> None:
+    from app.celery_app import celery_app
+
+    headers = await signed_in_headers(db_session)
+    ctl = _DroppedControl(exc, failures=99)
+    monkeypatch.setattr(celery_app, "control", ctl)
+    monkeypatch.setattr(celery_app, "connection_for_write", _Broker())
+    monkeypatch.setattr("app.core.redis_client.make_async_redis", lambda *a, **k: _FakeRedis())
+
+    body = (await client.get("/health/platform", headers=headers)).json()
+    assert _workers(body)["status"] == "error"
+    assert _workers(body)["detail"] == "inspect error"
+    assert ctl.calls == pings
+
+
+@pytest.mark.asyncio
+async def test_a_refusing_broker_is_not_pinged_again(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second ping to a Redis that refuses would retry for seconds."""
+    from app.celery_app import celery_app
+
+    headers = await signed_in_headers(db_session)
+    ctl = _DroppedControl(RedisConnectionError("Connection refused."), failures=99)
+    monkeypatch.setattr(celery_app, "control", ctl)
+    monkeypatch.setattr(celery_app, "connection_for_write", _Broker(refuses=True))
+    monkeypatch.setattr("app.core.redis_client.make_async_redis", lambda *a, **k: _FakeRedis())
+
+    body = (await client.get("/health/platform", headers=headers)).json()
+    assert _workers(body)["detail"] == "inspect error"
+    assert ctl.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_late_ping_error_is_not_retried(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second ping that cannot answer in time only keeps the thread busy."""
+    from app.celery_app import celery_app
+
+    headers = await signed_in_headers(db_session)
+    now = [1000.0]
+
+    class _SlowToFail(_DroppedControl):
+        def ping(self) -> dict[str, Any]:
+            now[0] += 2.0
+            return super().ping()
+
+    ctl = _SlowToFail(RedisConnectionError("No route to host."), failures=99)
+    monkeypatch.setattr(celery_app, "control", ctl)
+    monkeypatch.setattr(health_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr("app.core.redis_client.make_async_redis", lambda *a, **k: _FakeRedis())
+
+    body = (await client.get("/health/platform", headers=headers)).json()
+    assert _workers(body)["detail"] == "inspect error"
+    assert ctl.calls == 1
 
 
 def test_broker_pool_limit_is_explicit() -> None:

@@ -33,7 +33,10 @@ from app.models.metrics import DHCPMetricSample
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
 from app.services.agents.memory_status import fresh_memory_status
 from app.services.agents.version_skew import VersionSkew, dhcp_server_skew
+from app.services.ai.address_args import OptionalIpArg, OptionalMacArg
 from app.services.ai.tools.base import register_tool
+from app.services.ai.uuid_args import OptionalUuidArg
+from app.services.dhcp.deny_filter import server_deny_entries
 from app.services.dhcp.device_policy import compile_device_policy
 from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.stats import STATS_WINDOW_SECONDS, active_lease_count
@@ -41,7 +44,7 @@ from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normaliz
 
 
 class ListDHCPServersArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
     version_skew: list[VersionSkew] | None = Field(
         default=None,
         description=(
@@ -116,7 +119,7 @@ async def list_dhcp_servers(
 
 
 class ListDHCPScopesArgs(BaseModel):
-    group_id: str | None = None
+    group_id: OptionalUuidArg = None
     search: str | None = Field(
         default=None,
         description="Substring match on scope name or CIDR.",
@@ -182,13 +185,13 @@ async def list_dhcp_scopes(
 
 
 class FindDHCPLeasesArgs(BaseModel):
-    server_id: str | None = None
-    scope_id: str | None = None
-    mac_address: str | None = Field(
+    server_id: OptionalUuidArg = None
+    scope_id: OptionalUuidArg = None
+    mac_address: OptionalMacArg = Field(
         default=None,
         description="Filter by exact MAC address.",
     )
-    ip_address: str | None = Field(
+    ip_address: OptionalIpArg = Field(
         default=None,
         description="Filter by exact IP address.",
     )
@@ -379,7 +382,7 @@ async def list_dhcp_server_groups(
 
 
 class ListDHCPPoolsArgs(BaseModel):
-    scope_id: str | None = Field(default=None, description="Filter to one DHCP scope by UUID.")
+    scope_id: OptionalUuidArg = Field(default=None, description="Filter to one DHCP scope by UUID.")
     pool_type: str | None = Field(
         default=None,
         description="Filter by pool_type: dynamic / excluded / reserved / pd (v6 prefix delegation).",
@@ -442,9 +445,9 @@ async def list_dhcp_pools(
 
 
 class ListDHCPStaticsArgs(BaseModel):
-    scope_id: str | None = Field(default=None, description="Filter to one DHCP scope by UUID.")
-    mac_address: str | None = Field(default=None, description="Exact MAC address match.")
-    ip_address: str | None = Field(default=None, description="Exact IP address match.")
+    scope_id: OptionalUuidArg = Field(default=None, description="Filter to one DHCP scope by UUID.")
+    mac_address: OptionalMacArg = Field(default=None, description="Exact MAC address match.")
+    ip_address: OptionalIpArg = Field(default=None, description="Exact IP address match.")
     hostname_contains: str | None = Field(
         default=None, description="Substring match on the hostname."
     )
@@ -504,7 +507,7 @@ async def list_dhcp_statics(
 
 
 class ListDHCPClientClassesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
     search: str | None = Field(default=None, description="Substring match on class name.")
     limit: int = Field(default=100, ge=1, le=500)
 
@@ -552,7 +555,7 @@ async def list_dhcp_client_classes(
 
 
 class ListDHCPOptionTemplatesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
     address_family: str | None = Field(
         default=None,
         description="Filter by address family: ``ipv4`` or ``ipv6``.",
@@ -606,7 +609,7 @@ async def list_dhcp_option_templates(
 
 
 class ListPXEProfilesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
     enabled: bool | None = Field(default=None, description="Filter by ``enabled`` flag.")
     search: str | None = Field(default=None, description="Substring match on profile name.")
     limit: int = Field(default=50, ge=1, le=500)
@@ -669,7 +672,7 @@ async def list_pxe_profiles(
 
 
 class ListPhoneProfilesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
     enabled: bool | None = Field(default=None, description="Filter by ``enabled`` flag.")
     vendor: str | None = Field(default=None, description="Filter by curated vendor label.")
     search: str | None = Field(default=None, description="Substring match on profile name.")
@@ -756,8 +759,8 @@ async def list_phone_profiles(
 
 
 class ListDHCPMACBlocksArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
-    mac_address: str | None = Field(default=None, description="Exact MAC match.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
+    mac_address: OptionalMacArg = Field(default=None, description="Exact MAC match.")
     enabled: bool | None = Field(default=None, description="Filter by ``enabled`` flag.")
     reason: str | None = Field(
         default=None,
@@ -775,7 +778,11 @@ class ListDHCPMACBlocksArgs(BaseModel):
         "mac_address, reason, description, enabled flag, and "
         "expires_at (when timed). Use for 'is the rogue MAC "
         "blocked?', 'list lost/stolen entries', or 'when does the "
-        "quarantine expire?'."
+        "quarantine expire?'. With group_id (and no enabled / reason "
+        "filter) it also lists, as source 'added_on_server', the Deny "
+        "entries a Windows server holds that SpatiumDDI does not recognise "
+        "as its own (added there, or left by a release before 1.1.2): "
+        "read-only, as of the last sync."
     ),
     args_model=ListDHCPMACBlocksArgs,
     category="dhcp",
@@ -795,7 +802,7 @@ async def list_dhcp_mac_blocks(
         stmt = stmt.where(DHCPMACBlock.reason == args.reason.lower())
     stmt = stmt.order_by(DHCPMACBlock.mac_address.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
-    return [
+    out: list[dict[str, Any]] = [
         {
             "id": str(b.id),
             "group_id": str(b.group_id),
@@ -804,14 +811,41 @@ async def list_dhcp_mac_blocks(
             "description": b.description,
             "enabled": b.enabled,
             "expires_at": b.expires_at.isoformat() if b.expires_at else None,
+            "source": "spatiumddi",
         }
         for b in rows
     ]
+    if args.group_id and args.enabled is None and not args.reason:
+        wanted = args.mac_address.lower() if args.mac_address else None
+        for server in await server_deny_entries(db, uuid.UUID(args.group_id), user):
+            if server["error"] or server["read_at"] is None:
+                out.append(
+                    {
+                        "source": "added_on_server",
+                        "server_name": server["server_name"],
+                        "unreadable": server["error"] or "the list has not been read yet",
+                    }
+                )
+            out += [
+                {
+                    "source": "added_on_server",
+                    "server_name": server["server_name"],
+                    "mac_address": e["mac_address"],
+                    "description": e["description"],
+                    "read_at": server["read_at"],
+                    "enforced": server["enabled"],
+                }
+                for e in server["entries"]
+                if wanted is None or e["mac_address"] == wanted
+            ]
+    return out[: args.limit]
 
 
 class FindDHCPPoolOccupancyArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter to one DHCP server group UUID.")
-    scope_id: str | None = Field(default=None, description="Filter to one DHCP scope UUID.")
+    group_id: OptionalUuidArg = Field(
+        default=None, description="Filter to one DHCP server group UUID."
+    )
+    scope_id: OptionalUuidArg = Field(default=None, description="Filter to one DHCP scope UUID.")
     min_percent: float = Field(
         default=0.0,
         description="Only return pools at or above this live occupancy percent (0-100).",
@@ -933,7 +967,7 @@ async def find_dhcp_pool_expansion(
 
 
 class FindDHCPFailoverRelationshipsArgs(BaseModel):
-    group_id: str | None = Field(
+    group_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Limit to one DHCP server group (UUID). Omit to cover every group "
@@ -1058,7 +1092,7 @@ async def find_dhcp_dual_served_subnets(
 
 
 class FindDHCPRespondersArgs(BaseModel):
-    group_id: str | None = Field(
+    group_id: OptionalUuidArg = Field(
         default=None, description="Filter to one DHCP server group by UUID."
     )
     classification: str | None = Field(
@@ -1188,9 +1222,10 @@ class FindDHCPServerStatsArgs(BaseModel):
         "packets?'. socket_drop counts packets the kernel dropped before the "
         "server could read them (its receive buffer filled — the node is "
         "short of CPU); queue_evicted counts DHCPv4 requests the server read "
-        "and then discarded from its full packet queue during a burst, which "
-        "no server-side counter records; receive_drop counts packets the "
-        "server read and then discarded. Any may be null, meaning the agent "
+        "and then discarded from its full packet queue during a burst; "
+        "receive_drop counts packets the "
+        "server read and then discarded for other reasons. Any may be null, "
+        "meaning the agent "
         "did not measure it (too old, no raw-socket capability, a v6-only "
         "server) — null is NOT zero, and must not be reported as 'no packets "
         "were dropped'."
@@ -1301,10 +1336,10 @@ class FindDHCPLeaseHistoryArgs(BaseModel):
     mac_address: str | None = Field(
         default=None, description="Substring match on MAC (any separator form)."
     )
-    ip_address: str | None = Field(default=None, description="IP or CIDR.")
+    ip_address: OptionalIpArg = Field(default=None, description="IP or CIDR.")
     hostname_search: str | None = Field(default=None, description="Hostname substring.")
     lease_state: str | None = Field(
-        default=None, description="expired | released | removed | superseded."
+        default=None, description="expired | released | declined | removed | superseded."
     )
     server_id: str | None = Field(default=None, description="Filter to one DHCP server UUID.")
     days: int = Field(default=90, ge=1, le=3650, description="Trailing window in days.")

@@ -13,6 +13,9 @@ Failure modes:
   cached pairing code from env so we don't crash-loop on a dead
   code. Wave A2's behaviour is "log loud + idle"; Wave B+'s console
   dashboard will surface a recover-from-failed-pair affordance.
+* Appliance revoked (403 + ``X-Spatium-Revocation: revoked``, #6738) → the
+  code was not used; keep it and the identity, and retry with backoff. Only a
+  Re-authorize or a permanent delete on the Fleet page ends it.
 * Registration proof refused (403 + ``X-Register-Refusal``, #4433) for clock
   skew or a bad signature → keep the code, retry with backoff.
 * Attempt budget spent (429, #1356) → stop this round and let the main
@@ -36,6 +39,7 @@ import httpx
 import structlog
 
 from .cert_auth import register_proof_fields
+from .heartbeat import revocation_reason
 from .identity import Identity
 
 log = structlog.get_logger()
@@ -96,6 +100,17 @@ def _proof_refusal_reason(resp: httpx.Response) -> str | None:
         except (ValueError, AttributeError):
             reason = None
     return reason if reason in PROOF_REFUSAL_REASONS else None
+
+
+class RegisterRevoked(Exception):
+    """Control plane returned 403 ``revoked`` (#6738): this key's appliance is
+    revoked. The pairing code was not looked at."""
+
+
+REVOKED_HINT = (
+    "This appliance is revoked on the control plane, which will not register it. "
+    "Re-authorize it on the Fleet page, or delete it there for good and pair it again."
+)
 
 
 class RegisterDisabled(Exception):
@@ -204,6 +219,8 @@ def register(
             raise RegisterFatal(
                 f"control plane rejected our register payload as malformed: {resp.text}"
             )
+        if revocation_reason(resp) == "revoked":
+            raise RegisterRevoked(REVOKED_HINT)
         if resp.status_code == 403:
             proof_reason = _proof_refusal_reason(resp)
             if proof_reason is not None:

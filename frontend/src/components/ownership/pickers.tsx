@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { useFieldControl } from "@/components/ui/field";
 import {
   customersApi,
@@ -9,6 +10,8 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
+import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { missingCustomerLabel, useReadsEveryCustomer } from "./missingCustomer";
 
 interface PickerProps {
@@ -18,6 +21,23 @@ interface PickerProps {
   disabled?: boolean;
   /** When set, only providers of this kind are listed (e.g. "registrar"). */
   kind?: string;
+}
+
+/** What a list held back for want of a grant reports: the server's 403. */
+const WITHHELD = { response: { status: 403 } };
+
+/** Whether to send one of the three lists (#6365). Each refusal writes a
+ *  `denied` audit row, so a tenant user, whom the API refuses whatever their
+ *  roles grant (#6027), and a role with no read on the type are not asked. A
+ *  grant on a single row is enough: the list answers it, narrowed (#3039). A
+ *  failed permissions read says nothing about the role, so then the server is
+ *  asked. ``checking`` is true while the permissions are still being read. */
+function useMayList(type: "customer" | "site" | "provider") {
+  const tenantUser = useTenantUser();
+  const perms = usePermissions();
+  const may =
+    !tenantUser && (perms.isError || perms.hasAnyGrantFor("read", type));
+  return { tenantUser, may, checking: !may && perms.isLoading };
 }
 
 // All three pickers use a 60s staleTime + a shared query key so multiple
@@ -40,7 +60,7 @@ export function MissingCustomerOption({
   list,
 }: {
   customerId: string | null | undefined;
-  list: { isSuccess: boolean; data?: CustomerListResponse };
+  list: { isSuccess: boolean; data?: CustomerListResponse; error?: unknown };
 }) {
   const readsEvery = useReadsEveryCustomer();
   const label = missingCustomerLabel(customerId, list, readsEvery);
@@ -55,13 +75,16 @@ export function CustomerPicker({
 }: PickerProps) {
   const fieldControl = useFieldControl();
   const show = useOwnershipModules().customer;
+  const { tenantUser, may, checking } = useMayList("customer");
   const list = useQuery({
     queryKey: ["customers-picker"],
     queryFn: () => customersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show,
+    enabled: show && may,
   });
   if (!show) return null;
+  if (tenantUser)
+    return <TenantRefusedSelect className={className} linked={!!value} />;
   const items = list.data?.items ?? [];
   return (
     <select
@@ -72,7 +95,12 @@ export function CustomerPicker({
       disabled={disabled}
     >
       <option value="">— None —</option>
-      <MissingCustomerOption customerId={value} list={list} />
+      <MissingCustomerOption
+        customerId={value}
+        // Not asked: the stored customer is still named, as after a
+        // refusal (#3527).
+        list={may || checking ? list : { isSuccess: false, error: WITHHELD }}
+      />
       {items.map((c) => (
         <option key={c.id} value={c.id}>
           {c.name}
@@ -91,19 +119,23 @@ export function SitePicker({
 }: PickerProps) {
   const fieldControl = useFieldControl();
   const show = useOwnershipModules().site;
+  const { tenantUser, may, checking } = useMayList("site");
   const { data, isLoading } = useQuery({
     queryKey: ["sites-picker"],
     queryFn: () => sitesApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show,
+    enabled: show && may,
   });
   if (!show) return null;
+  if (tenantUser)
+    return <TenantRefusedSelect className={className} linked={!!value} />;
   const items = data?.items ?? [];
   // A site the list cannot hold (the caller may not read sites, #3904, or it
   // sits past the first page) keeps its value, named as the current site,
   // instead of the select drawing "None" over a link the record has. Nothing
   // is shown while the list is still loading.
-  const missing = !!value && !isLoading && !items.some((s) => s.id === value);
+  const missing =
+    !!value && !isLoading && !checking && !items.some((s) => s.id === value);
   return (
     <select
       {...fieldControl}
@@ -133,13 +165,16 @@ export function ProviderPicker({
 }: PickerProps) {
   const fieldControl = useFieldControl();
   const show = useOwnershipModules().provider;
+  const { tenantUser, may } = useMayList("provider");
   const { data } = useQuery({
     queryKey: ["providers-picker"],
     queryFn: () => providersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show,
+    enabled: show && may,
   });
   if (!show) return null;
+  if (tenantUser)
+    return <TenantRefusedSelect className={className} linked={!!value} />;
   const items = (data?.items ?? []).filter((p) => !kind || p.kind === kind);
   return (
     <select
@@ -187,11 +222,12 @@ export function CustomerChip({
   className?: string;
 }) {
   const show = useOwnershipModules().customer;
+  const { may } = useMayList("customer");
   const list = useQuery({
     queryKey: ["customers-picker"],
     queryFn: () => customersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show && !!customerId,
+    enabled: show && !!customerId && may,
   });
   const readsEvery = useReadsEveryCustomer();
   if (!customerId || !show) return null;
@@ -239,11 +275,12 @@ export function SiteChip({
   className?: string;
 }) {
   const show = useOwnershipModules().site;
+  const { may } = useMayList("site");
   const { data } = useQuery({
     queryKey: ["sites-picker"],
     queryFn: () => sitesApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show && !!siteId,
+    enabled: show && !!siteId && may,
   });
   if (!siteId || !show) return null;
   const s = (data?.items ?? []).find((x) => x.id === siteId);
@@ -271,11 +308,12 @@ export function ProviderChip({
   className?: string;
 }) {
   const show = useOwnershipModules().provider;
+  const { may } = useMayList("provider");
   const { data } = useQuery({
     queryKey: ["providers-picker"],
     queryFn: () => providersApi.list({ limit: 500 }),
     staleTime: 60_000,
-    enabled: show && !!providerId,
+    enabled: show && !!providerId && may,
   });
   if (!providerId || !show) return null;
   const p = (data?.items ?? []).find((x) => x.id === providerId);

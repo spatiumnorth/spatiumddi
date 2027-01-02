@@ -25,11 +25,13 @@ from typing import Any
 import httpx
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.backup import targets as targets_route
 from app.core.crypto import encrypt_str
 from app.core.security import create_access_token, hash_password
+from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.backup import BackupTarget
 from app.services.backup.archive import MAX_ARCHIVE_BYTES
@@ -49,6 +51,9 @@ from app.services.backup.targets.s3 import S3Destination
 from app.services.backup.targets.scp import ScpDestination
 from app.services.backup.targets.smb import SmbDestination
 from app.services.backup.targets.webdav import WebDAVDestination
+
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
 
 NAME = "spatiumddi-backup-20261023-120000.zip"
 CAP = 10
@@ -545,7 +550,7 @@ async def test_download_by_name_returns_the_archive(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"PK-archive")
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 200, res.text
@@ -565,7 +570,7 @@ async def test_download_by_name_past_the_cap_is_refused_before_reading(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"x" * (CAP + 1))
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 413, res.text
@@ -589,7 +594,7 @@ async def test_download_by_name_past_the_cap_without_a_listing_entry_is_413(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"x" * (CAP + 1))
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/{NAME}/download", headers=hdr
     )
     assert res.status_code == 413, res.text
@@ -602,7 +607,7 @@ async def test_latest_download_passes_the_cap(
     hdr = await _superadmin(db_session)
     target = await _target(db_session, tmp_path)
     (tmp_path / NAME).write_bytes(b"PK-latest")
-    res = await client.get(
+    res = await client.post(
         f"/api/v1/backup/targets/{target.id}/archives/latest/download", headers=hdr
     )
     assert res.status_code == 200, res.text
@@ -703,3 +708,44 @@ async def test_restore_from_target_records_the_outcome_for_the_last_restore_read
     assert got.status_code == 200, got.text
     assert got.json()["secrets_payload_keys"] == ["acme_key"]
     assert "safety dump was NOT written" in got.json()["note"]
+
+
+@pytest.mark.usefixtures("plain_config")
+async def test_restore_from_target_audits_the_rows_taken_out_of_the_control_plane(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    download_spy: list,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The destination-based restore audits what POST /backup/restore does (#6269)."""
+    import app.db as app_db
+    import app.services.backup as backup_pkg
+    from app.services.backup.restore import RestoreOutcome
+
+    gone = [{"id": str(uuid.uuid4()), "hostname": "node2", "cluster_role": "member"}]
+
+    async def _fake_restore(_db: Any, **_k: Any) -> Any:
+        return RestoreOutcome(
+            manifest={"hostname": "src"},
+            pre_restore_path=None,
+            secrets_payload_keys=[],
+            duration_ms=5,
+            set_aside_appliances=gone,
+        )
+
+    monkeypatch.setattr(backup_pkg, "apply_backup_restore", _fake_restore)
+    monkeypatch.setattr(
+        app_db, "AsyncSessionLocal", async_sessionmaker(db_session.bind, expire_on_commit=False)
+    )
+    hdr = await _superadmin(db_session)
+    target = await _target(db_session, tmp_path)
+    (tmp_path / NAME).write_bytes(b"PK-restore")
+    res = await client.post(
+        f"/api/v1/backup/targets/{target.id}/archives/restore", json=_restore_body(), headers=hdr
+    )
+    assert res.status_code == 200, res.text
+    row = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "backup_restored"))
+    ).scalar_one()
+    assert row.new_value["set_aside_appliances"] == gone

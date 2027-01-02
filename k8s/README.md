@@ -163,6 +163,10 @@ Cluster (`postgres`):
 
 `DATABASE_URL` in `k8s/base/` uses `postgres-rw`.
 
+The Cluster's `managed.roles` gives the `spatiumddi` role `CREATEDB` and
+`CREATEROLE`, which restore drills need. Re-apply the file to an existing
+cluster to add them.
+
 The Cluster sets `primaryUpdateMethod: switchover` (#2831): a rolling update
 promotes an already-updated replica before it touches the primary, so new
 connections wait seconds. CNPG's default, `restart`, restarts the primary
@@ -221,11 +225,47 @@ kubectl apply -f k8s/ha/redis-sentinel.yaml
 
 Three Redis nodes with Sentinel provides automatic failover with quorum of 2.
 
+**Which pod is the master (#6981).** Each pod asks the Sentinels before its
+Redis starts, and follows the master that they name. When none answers for a
+minute, `redis-0` is the master. That is so at the first start, and after a power
+cut. The first start takes about two and a half minutes: `redis-0` waits for that
+minute, and each of the others until the one before it has been up for 30
+seconds. A pod that waits for an answer is in `Init:0/1`. Which master it took,
+and what it waits for when it takes longer, is in its log:
+
+```bash
+kubectl -n spatiumddi logs redis-0 -c render-config
+```
+
+The manifest has the start script of the Helm chart, word for word. What it does
+when a master is lost, and how long a pod waits, is in
+[KUBERNETES.md](../docs/deployment/KUBERNETES.md#redis--sentinel). When a pod
+stays in `Init` for more than three minutes, see
+[Troubleshooting](../docs/TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
+
+**An older one of these files** (before 1.1.2) started `redis-0` as the master
+every time, also when another pod had been made the master since. There were two
+for ten seconds and more then, and what was written to `redis-0` was lost. Apply
+this one over it. If you changed yours, the size of the volumes for instance,
+change this one the same way first. The pods are replaced one after the other,
+which takes about a minute and a half, and keep their data. The ConfigMap of the
+older file is left over, and can go when that is done:
+
+```bash
+kubectl apply -f k8s/ha/redis-sentinel.yaml
+kubectl -n spatiumddi rollout status statefulset/redis
+kubectl -n spatiumddi delete configmap redis-config
+```
+
+The pods read their ConfigMap when they start. So after a change of your own in
+it, do a rolling restart: `kubectl -n spatiumddi rollout restart statefulset/redis`.
+
 The control plane finds the current master through Sentinel (#1547):
-the api / worker / beat env in `k8s/base/` builds `sentinel://` URLs —
-`REDIS_URL` lists every Sentinel by its per-pod headless DNS name, the
-Celery URLs go through the `redis-sentinel` Service the manifest
-creates, and the password in the URLs is interpolated from the
+the api / worker / beat env in `k8s/base/` builds `sentinel://` URLs
+that list every Sentinel by its per-pod headless DNS name, so another
+one is asked when one does not answer. `REDIS_URL` has them in one URL,
+with commas. Celery wants a whole URL for each, joined with `;` (#7103).
+The password in the URLs is interpolated from the
 `redis-password` key of the `spatiumddi-secrets` Secret — the same
 key the manifest's init container renders into `redis.conf` as the
 `requirepass`, so there is exactly one place to rotate. A plain
@@ -254,8 +294,12 @@ load-bearing, and all three were learned the hard way:
   **all known** sentinels, and ghosts sit in the denominator without ever
   voting — so with three live pods, the third accumulated ghost makes
   failover impossible (6 known, 4 needed, 3 usable) and the master is
-  stranded for good. One ghost per node loss. Verify with
-  `redis-cli -p 26379 sentinel ckquorum mymaster`.
+  stranded for good. One ghost per node loss. Verify with:
+
+  ```bash
+  kubectl -n spatiumddi exec redis-0 -c redis -- \
+    sh -c 'redis-cli -a "$REDIS_PASSWORD" -p 26379 sentinel ckquorum mymaster'
+  ```
 
   Note this is **not** the same as `aof-load-truncated` (default `yes`),
   which only covers a tail that *ends* mid-record. A power cut usually
@@ -273,11 +317,11 @@ kubectl -n spatiumddi delete pvc data-redis-<ordinal>
 kubectl -n spatiumddi delete pod redis-<ordinal>
 ```
 
-**Recommended alternative:** Use the Bitnami Redis Helm chart with `sentinel.enabled=true` for production — it handles Sentinel configuration correctly and includes proper password injection.
+**With Helm, use the project's own chart instead** (`charts/spatiumddi` with `redis.kind: sentinel`). It has the same three pods, and an upgrade of the chart brings its changes.
 
 ### Redis HA — Docker Compose
 
-For Redis HA in Docker Compose, use the Redis Sentinel pattern (see `k8s/ha/redis-sentinel.yaml` comments) or consider [Valkey](https://valkey.io/) with cluster mode.
+There is none ready to use. `k8s/ha/redis-sentinel.yaml` is a pattern for one with Sentinel, see [DOCKER.md](../docs/deployment/DOCKER.md#7-redis-high-availability-docker-compose) for what to take over.
 
 ### Celery Workers — HA
 
@@ -497,6 +541,8 @@ All manifests default to `:latest`. Pin to a specific version tag (e.g., `2026.0
 
 ```bash
 kubectl set image deployment/api api=ghcr.io/spatiumnorth/spatiumddi-api:2026.04.13-1 -n spatiumddi
+kubectl set image deployment/worker worker=ghcr.io/spatiumnorth/spatiumddi-api:2026.04.13-1 -n spatiumddi
+kubectl set image deployment/beat beat=ghcr.io/spatiumnorth/spatiumddi-api:2026.04.13-1 -n spatiumddi
 kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-frontend:2026.04.13-1 -n spatiumddi
 ```
 
@@ -505,19 +551,39 @@ kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-f
 > **Take a backup before upgrading.** Sign in as a superadmin → **System Admin → Backup → Manual → Build + download**, supply a passphrase you'll remember (or pick a configured destination's **Run now** button). The archive is the single rollback artifact if the upgrade goes sideways. See [`docs/features/SYSTEM_ADMIN.md`](../docs/features/SYSTEM_ADMIN.md#29-backup-and-restore) for the full operator reference.
 
 ```bash
-# Pin the new tag on every deployment
-NEW_TAG=2026.05.11-1
-for d in api worker beat frontend; do
-  kubectl set image deployment/$d $d=ghcr.io/spatiumnorth/spatiumddi-$d:$NEW_TAG -n spatiumddi
-done
+NEW_TAG=<NEW_RELEASE>
+API=ghcr.io/spatiumnorth/spatiumddi-api:$NEW_TAG
 
-# Run the migration job — Alembic is idempotent, safe to re-run
+# Migrate with the new release's image, then switch the images. Safe to re-run.
+# The && stop everything when the migration did not finish.
+# api, worker and beat run the same image.
 kubectl delete job/spatiumddi-migrate -n spatiumddi --ignore-not-found
-kubectl apply -f base/migrate-job.yaml -n spatiumddi
-kubectl wait --for=condition=complete job/spatiumddi-migrate -n spatiumddi --timeout=10m
+sed "s#image: ghcr.io/spatiumnorth/spatiumddi-api:latest#image: $API#" k8s/base/migrate-job.yaml \
+  | kubectl apply -n spatiumddi -f - &&
+kubectl wait --for=condition=complete job/spatiumddi-migrate -n spatiumddi --timeout=10m &&
+kubectl set image deployment/api api=$API -n spatiumddi &&
+kubectl set image deployment/worker worker=$API -n spatiumddi &&
+kubectl set image deployment/beat beat=$API -n spatiumddi &&
+kubectl set image deployment/frontend frontend=ghcr.io/spatiumnorth/spatiumddi-frontend:$NEW_TAG -n spatiumddi
 ```
 
-Helm chart users: `helm upgrade <release> charts/spatiumddi -n <namespace> --set image.tag=$NEW_TAG`. The chart renders a new migrate Job per Helm revision (`<release>-migrate-r<revision>`, a regular Job, not a hook), and the api / worker / beat pods wait for it in their `wait-for-migrate` init containers.
+Run it from the root of a checkout of the new release.
+
+**The block changes the images only.** What a release changed in the manifests themselves has to go into your copies of them. `git diff 1.1.0 1.1.1 -- k8s/base` (your old release, then the new one) lists it. Coming from 1.1.0 or older, two things matter:
+
+- The console stays on "SpatiumDDI is initialising" until the frontend knows the full name of the API ([#6664](https://github.com/spatiumnorth/spatiumddi/issues/6664)):
+
+  ```bash
+  kubectl -n spatiumddi set env deployment/frontend API_UPSTREAM_HOST=api.spatiumddi.svc.cluster.local
+  ```
+
+- The health checks that no longer restart a busy API and worker (#6289, #6263) are in `api.yaml` and `worker.yaml`.
+
+Applying a file of `k8s/base/` as it is sets its images back to `:latest` and can undo your own changes, such as the host in the Ingress.
+
+**Helm chart users: the block above is not for you.** Upgrade with the published chart and the values of your release, as ["Upgrading" in KUBERNETES.md](../docs/deployment/KUBERNETES.md#8-upgrading) prints it. A `helm upgrade` that only sets `image.tag` drops all your other values: your DNS and DHCP servers and the Ingress are removed, and an install with an external PostgreSQL starts on a new, empty database.
+
+The chart renders a new migrate Job per Helm revision (`<release>-migrate-r<revision>`, a regular Job, not a hook), and the api / worker / beat pods wait for it in their `wait-for-migrate` init containers.
 
 **GitOps over these manifests.** `base/migrate-job.yaml` has a fixed name, and a Job's pod template is immutable. The `kubectl delete` above is what makes a re-apply work. A controller that only applies (Argo CD, Flux's `Kustomization`) cannot do that step, so the first image bump fails with `spec.template: field is immutable`. Patch the Job into a sync hook in your overlay instead of editing the base, e.g. for Argo CD:
 

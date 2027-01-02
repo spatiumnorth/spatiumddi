@@ -45,6 +45,7 @@ class FindIconsArgs(BaseModel):
     ),
     args_model=FindIconsArgs,
     category="ipam",
+    tells_when_cut=True,  # ``total``
 )
 async def find_icons(db: AsyncSession, user: User, args: FindIconsArgs) -> dict[str, Any]:
     hits = icon_svc.search_catalog(args.q)
@@ -76,7 +77,7 @@ class ProposeSetIconArgs(BaseModel):
     permission=("write", ("subnet", "dns_record")),
     description=(
         "Prepare a proposal to set or clear the built-in icon on one IP address "
-        "or DNS record. The operator must click Apply; the change is cosmetic "
+        "or DNS record. The operator must click Approve; the change is cosmetic "
         "(no DNS change). Get a valid name from find_icons first. Returns a "
         "kind='proposal' card; never call twice for the same change."
     ),

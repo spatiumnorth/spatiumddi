@@ -33,6 +33,9 @@ vi.mock("@/hooks/usePublicSettings", async () => ({
 vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ enabled: () => true }),
 }));
+vi.mock("@/hooks/useTenantUser", () => ({
+  useTenantUserState: () => ({ tenantUser: false, ready: true }),
+}));
 vi.mock("@/hooks/usePermissions", () => ({
   usePermissions: () => ({ can: () => true }),
 }));

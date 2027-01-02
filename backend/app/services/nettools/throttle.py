@@ -30,7 +30,7 @@ from fastapi import Depends, HTTPException, status
 from app.api.deps import CurrentUser
 from app.config import settings
 from app.core.auth_throttle import incr_with_window
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 from app.models.auth import User
 from app.services.nettools.budgets import (
     BUDGETS as _BUDGETS,
@@ -52,7 +52,9 @@ async def _consume(user_id: str, bucket: str) -> bool:
     budget = _BUDGETS.get(bucket, _BUDGETS["default"])
     key = budget_key(bucket, user_id)
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             count = await incr_with_window(r, key, _WINDOW_SECONDS)
             return int(count) > budget

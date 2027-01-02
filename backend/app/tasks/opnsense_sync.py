@@ -59,8 +59,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for router_id in router_ids:
-                router = await db.get(OPNsenseRouter, router_id)
-                if router is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                router = await db.get(OPNsenseRouter, router_id, populate_existing=True)
+                if router is None or not router.enabled:
                     continue
                 if router.last_synced_at is not None:
                     elapsed = now - router.last_synced_at

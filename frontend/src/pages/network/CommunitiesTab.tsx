@@ -1,4 +1,3 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -11,6 +10,8 @@ import {
   type BGPCommunityCreate,
   type BGPCommunityKind,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -342,6 +343,7 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
     undefined,
   );
 
+  const confirmDelete = useConfirmAction<BGPCommunity>();
   const deleteMut = useMutation({
     mutationFn: (id: string) => asnsApi.deleteCommunity(id),
     onSuccess: () =>
@@ -442,12 +444,6 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
         )}
       </div>
 
-      <FormError className="text-sm">
-        {deleteMut.error
-          ? formatApiError(deleteMut.error, "Delete failed")
-          : null}
-      </FormError>
-
       {/* Per-ASN communities. */}
       {communities.length === 0 ? (
         <p className="rounded-lg border p-8 text-center text-sm text-muted-foreground">
@@ -515,17 +511,8 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
                           <button
                             type="button"
                             onClick={() => {
-                              deleteMut.reset();
-                              if (
-                                confirm(
-                                  `Delete community "${c.value}"? This cannot be undone.`,
-                                )
-                              ) {
-                                armRemovalFocus();
-                                deleteMut.mutate(c.id);
-                              }
+                              confirmDelete.ask(c);
                             }}
-                            disabled={deleteMut.isPending}
                             title="Delete"
                             aria-label="Delete"
                             className="rounded p-1 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
@@ -579,6 +566,22 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
           )}
         </FreshEdit>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete BGP community"
+        message={`Delete community "${confirmDelete.target?.value}"? This cannot be undone.`}
+        confirmLabel={"Delete community"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() => confirmDelete.run((c) => deleteMut.mutateAsync(c.id))}
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }

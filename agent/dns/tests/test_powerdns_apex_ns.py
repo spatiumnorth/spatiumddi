@@ -175,6 +175,7 @@ def test_reconciling_the_ns_again_moves_no_serial_and_sends_no_notify(
     fake.calls.clear()
     drv._reconcile_zones("k", payload)
     drv._reconcile_zones("k", payload)
+    drv.send_due_notifies()
     assert fake.serial("example.com.") == 7
     assert not [c for c in fake.calls if c[1].endswith("/notify")]
 

@@ -16,6 +16,10 @@ from app.models.audit import AuditLog
 from tests.test_settings_audit_3640 import _superadmin
 from tests.test_settings_ssh import _ED
 
+# The step-up in front of host settings is covered by
+# test_host_settings_confirmation.py.
+pytestmark = pytest.mark.usefixtures("host_change_confirmed")
+
 PEM = "-----BEGIN CERTIFICATE-----\nMIIBsecretCAbody3995\n-----END CERTIFICATE-----\n"
 ARMOUR = (
     "-----BEGIN PGP PUBLIC KEY BLOCK-----\nSECRETKEYBODY3995\n-----END PGP PUBLIC KEY BLOCK-----"

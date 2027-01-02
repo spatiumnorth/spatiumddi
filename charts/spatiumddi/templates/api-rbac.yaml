@@ -30,6 +30,20 @@
        pods can be deleted only with ``api.serviceControlRBAC.enabled``
        (#4232). No other writes to pods / deployments beyond annotation
        patches. */}}
+{{- if .Values.api.tlsListener.enabled }}
+{{- /* #7255 — a control-plane node's supervisor reads the served certificates
+       here when it cannot verify them with the appliance CA (unreadable key,
+       regenerated CA, restored backup). The api writes it. Rendered WITHOUT
+       ``data`` so an upgrade's three-way merge leaves what the api wrote. */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spatium-appliance-served-certs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "spatiumddi.componentLabels" (merge (dict "component" "api") .) | nindent 4 }}
+---
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -59,6 +73,14 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "patch"]
+  {{- if .Values.api.tlsListener.enabled }}
+  # #7255 — the served certificates (public), for the supervisors of this
+  # cluster's nodes. No ``create``: the chart renders the object below.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["spatium-appliance-served-certs"]
+    verbs: ["get", "patch"]
+  {{- end }}
   {{- if .Values.api.serviceControlRBAC.enabled }}
   # #890 — service lifecycle control. ``list`` so the Services screen can
   # enumerate the chart's own workloads, ``patch`` so a rollout restart can

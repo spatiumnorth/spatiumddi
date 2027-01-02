@@ -53,6 +53,9 @@ async def test_bgp_route_containment_uses_gist(db_session: AsyncSession) -> None
 
 @pytest.mark.asyncio
 async def test_bgp_covering_exists_uses_gist(db_session: AsyncSession) -> None:
+    # As above: on an empty table the planner can pick an index-only scan of
+    # the rival partial index, whose cost ties with the GiST index's.
+    await db_session.execute(text("DROP INDEX ix_bgp_lg_route_active"))
     covering = (
         select(BGPLGRoute.id)
         .where(BGPLGRoute.withdrawn_at.is_(None), BGPLGRoute.prefix.op(">>=")(Subnet.network))

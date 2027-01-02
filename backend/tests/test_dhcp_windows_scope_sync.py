@@ -541,8 +541,13 @@ async def test_pools_merge_in_place_and_absence_delete(
         pool_type="dynamic",
         name="",
     )
+    # Inside the range: one outside it cannot be on Windows, so it stays (#7442).
     drop = DHCPPool(
-        scope_id=scope.id, start_ip="10.20.0.5", end_ip="10.20.0.6", pool_type="excluded", name=""
+        scope_id=scope.id,
+        start_ip="10.20.0.150",
+        end_ip="10.20.0.160",
+        pool_type="excluded",
+        name="",
     )
     db_session.add_all([keep, drop])
     await db_session.flush()

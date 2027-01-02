@@ -3,7 +3,14 @@ import re
 import time
 
 import structlog
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    REGISTRY,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+)
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -242,13 +249,23 @@ async def metrics_endpoint(request: Request) -> Response:
     #1051 — rendered in a worker thread, not on the event loop.
     ``generate_latest`` is pure Python and walks every series in the
     registry. The appliance scrapes this endpoint from its own console every
-    ~13 s (``spatium-console``); with the label leak above, each scrape came
+    few seconds (``spatium-console``); with the label leak above, each scrape came
     to hold the single uvicorn event loop for 3-8 s — measured live on
     2026-09-10, 81-83 % of the loop's samples inside this handler while
     ``/health/live`` sat unanswered past the kubelet's 5 s budget. Off the
     loop the render still costs the same CPU, but the loop keeps serving the
     probes and the requests between GIL slices instead of going dark for the
     duration.
+
+    #6716 — ``?business=false`` answers with the process metrics only and
+    builds no business series.
+
+    #7327 — ``?name[]=<sample name>``, repeated, answers with those process
+    samples alone (the parameter other exporters take), and no business
+    series. The appliance console asks for the two it shows: the whole text
+    grows with every route used, and reached 3.3 MB.
+
+    Both narrow the answer, never the token check.
     """
     sections: frozenset[str] = frozenset()
     if settings.prometheus_metrics_require_auth:
@@ -261,12 +278,16 @@ async def metrics_endpoint(request: Request) -> Response:
                 headers={"WWW-Authenticate": 'Bearer realm="metrics"'},
             )
         sections = granted
-    data = await run_in_threadpool(generate_latest)
+    names = request.query_params.getlist("name[]")
+    registry = REGISTRY.restricted_registry(names) if names else REGISTRY
+    data = await run_in_threadpool(generate_latest, registry)
     # #2146 — business series carry subnet CIDRs and space / group / scope /
     # server names, so they are served only to an authenticated scrape, and
     # only the sections the caller may read: with
     # PROMETHEUS_METRICS_REQUIRE_AUTH=false they are left out entirely.
-    if sections and settings.prometheus_business_metrics_enabled:
+    business = request.query_params.get("business", "").lower()
+    wanted = not names and business not in ("false", "0")
+    if wanted and sections and settings.prometheus_business_metrics_enabled:
         data += await _business_block(sections)
     return Response(content=data, media_type=CONTENT_TYPE_LATEST)
 

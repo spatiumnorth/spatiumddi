@@ -29,6 +29,9 @@ export function whoisNaText(domain: Domain): string | null {
       return "Reserved special-use name — those are not registered with anyone, so no lookup is made.";
     case "reverse":
       return "Reverse-lookup name — delegated with an address block rather than registered as a domain, so no lookup is made.";
+    case "undelegated":
+      // Our TLD list is a snapshot: a newer TLD reads the same way.
+      return `.${tldOf(domain)} is not in SpatiumDDI's list of top-level domains and IANA names no RDAP server for it, so there is nothing to query.`;
     case "whois_terms_forbid":
       return `Not available for .${tldOf(domain)}: the registry's terms do not allow SpatiumDDI to store its registration data, so no lookup is made.${kept}`;
     case "whois_unsupported_format":
@@ -36,7 +39,7 @@ export function whoisNaText(domain: Domain): string | null {
     case "no_rdap_service":
       return `The registry for .${tldOf(domain)} offers neither an RDAP nor a WHOIS service.${kept}`;
     default:
-      return "Not under a delegated top-level domain — there is no registry to query.";
+      return null;
   }
 }
 
@@ -127,4 +130,17 @@ export function formatRegistryDate(
 /** "RDAP" / "WHOIS", or null before any lookup has answered. */
 export function dataSourceLabel(domain: Domain): string | null {
   return domain.data_source ? domain.data_source.toUpperCase() : null;
+}
+
+/**
+ * False until a registry has answered for this domain (#6255). Until then no
+ * registration value on the row says anything, so show "Not checked". A later
+ * failed lookup keeps the earlier answer.
+ */
+export function registryAnswered(domain: Domain): boolean {
+  return (
+    domain.whois_data != null ||
+    domain.data_source != null ||
+    domain.dnssec_status !== "unknown"
+  );
 }

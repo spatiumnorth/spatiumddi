@@ -47,14 +47,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.crypto import encrypt_str
 from app.core.permissions import require_any_resource_permission, user_has_permission
 from app.core.stored_secret_guard import require_secret_with_destination_change
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.ipam import Subnet
 from app.models.wol_schedule import (
     WolCalendar,
@@ -65,9 +64,12 @@ from app.models.wol_schedule import (
 )
 from app.services import wol
 from app.services.api_token_scopes import read_only_post
+from app.services.forward_secrets import redact, url_display
+from app.services.time_bound_grants import load_user_with_grants
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
 from app.services.wol_scheduler.resolver import (
     SKIP_NO_MAC,
+    SKIP_NO_PERMISSION,
     InvalidSelector,
     ResolvedTargets,
     _readable_subnet_ids,
@@ -281,15 +283,26 @@ def _resolved_to_preview(
             return True
         return subnet_id is not None and subnet_id in visible_subnet_ids
 
+    # A host left out for the missing grant is counted only for a caller who
+    # may read it (#6868).
+    skipped = [
+        s
+        for s in resolved.skipped
+        if s.reason != SKIP_NO_PERMISSION or s.ip_address_id is None or _visible(s.subnet_id)
+    ]
     wake_sample = [w for w in resolved.wakes if _visible(w.subnet_id)][:_SAMPLE_CAP]
-    skipped_sample = [s for s in resolved.skipped if _visible(s.subnet_id)][:_SAMPLE_CAP]
+    skipped_sample = [s for s in skipped if _visible(s.subnet_id)][:_SAMPLE_CAP]
 
-    mac_less = sum(1 for s in resolved.skipped if s.reason == SKIP_NO_MAC)
+    mac_less = sum(1 for s in skipped if s.reason == SKIP_NO_MAC)
     return TargetPreviewRead(
-        matched_count=len(resolved.wakes) + len(resolved.skipped),
+        matched_count=len(resolved.wakes) + len(skipped),
         wake_count=len(resolved.wakes),
-        skipped_count=len(resolved.skipped),
+        skipped_count=len(skipped),
         mac_less_count=mac_less,
+        missing_permission=resolved.missing_permission,
+        no_permission_count=sum(
+            1 for s in skipped if s.reason == SKIP_NO_PERMISSION and s.ip_address_id is not None
+        ),
         # Auto-tune suggestion for the resolved wake count (override=0 → raw
         # suggestion). 0 for a small set == "no artificial delay needed".
         suggested_stagger_ms=auto_stagger_ms(len(resolved.wakes), 0),
@@ -320,24 +333,6 @@ def _resolved_to_preview(
 
 
 # ── Internal helpers ─────────────────────────────────────────────────
-
-
-async def _load_scoped_user(db: AsyncSession, user_id: uuid.UUID) -> User | None:
-    """Load a user with groups → roles eager-loaded.
-
-    The resolver's resolve-time permission gate (non-negotiable #3) runs the
-    synchronous ``user_has_permission`` RBAC walk, which touches
-    ``user.groups`` / ``group.roles`` — those must be eager-loaded or the walk
-    trips an async lazy-load. Used to scope both the run-now fire and the
-    preview against the correct principal.
-    """
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
 
 
 async def _caller_visible_subnet_ids(db: AsyncSession, user: User) -> set[uuid.UUID] | None:
@@ -610,7 +605,7 @@ async def run_now(schedule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
         raise HTTPException(status_code=404, detail="Schedule not found")
 
     # Eager-load the caller's groups/roles for the resolver's sync RBAC walk.
-    principal = await _load_scoped_user(db, current_user.id)
+    principal = await load_user_with_grants(db, current_user.id)
 
     # Lazy import — keep the task module (celery bootstrap) off the router's
     # import-time graph (pcap uses the same lazy-import pattern).
@@ -625,6 +620,7 @@ async def run_now(schedule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
             trigger="manual",
             actor_id=current_user.id,
             actor_display=current_user.display_name,
+            actor_source=current_user.auth_source,
             apply_gate=False,
             resolve_user=principal,
             db=db,
@@ -690,8 +686,8 @@ async def preview_schedule_targets(
     # unowned / the owner was deleted) so the count matches fire-time scoping.
     principal: User | None = None
     if row.created_by_user_id is not None:
-        principal = await _load_scoped_user(db, row.created_by_user_id)
-    caller = await _load_scoped_user(db, current_user.id)
+        principal = await load_user_with_grants(db, row.created_by_user_id)
+    caller = await load_user_with_grants(db, current_user.id)
     if principal is None:
         principal = caller
     if principal is None or caller is None:  # pragma: no cover — caller always exists
@@ -729,7 +725,7 @@ async def preview_selector(
     """Resolve an *unsaved* selector against the caller's read scope — the
     create/edit modal's live "N hosts · M no-MAC" match count. No gate /
     next-fire (the schedule isn't persisted yet)."""
-    principal = await _load_scoped_user(db, current_user.id)
+    principal = await load_user_with_grants(db, current_user.id)
     if principal is None:  # pragma: no cover — caller always exists
         raise HTTPException(status_code=422, detail="no principal to scope target resolution")
     resolved = await _resolve_for_preview(db, principal, body.target_selector.to_jsonb())
@@ -792,7 +788,7 @@ async def get_run(run_id: uuid.UUID, db: DB, current_user: CurrentUser) -> WakeR
     # Clamp per-host detail to the caller's readable subnets (None == effective
     # superadmin → no restriction). Rows with a NULL subnet_id (owner-less /
     # legacy) are only shown to an unrestricted caller.
-    caller = await _load_scoped_user(db, current_user.id)
+    caller = await load_user_with_grants(db, current_user.id)
     visible = await _caller_visible_subnet_ids(db, caller) if caller is not None else set()
     if visible is not None:
         targets = [t for t in targets if t.subnet_id is not None and t.subnet_id in visible]
@@ -866,7 +862,8 @@ async def create_calendar(
         new_value={
             "name": row.name,
             "kind": row.kind,
-            "url": row.url,
+            # The address can carry the feed's token: scheme and host only.
+            "url": url_display(row.url),
             "enabled": row.enabled,
             "refresh_interval_minutes": row.refresh_interval_minutes,
         },
@@ -938,6 +935,11 @@ async def update_calendar(
         if "password" not in changed:
             changed.append("password")
 
+    audit_value = {k: fields[k] for k in changed if k in fields and k != "password"}
+    if "url" in audit_value:
+        # The displayed URL drops the path, so flag a repoint within one host.
+        audit_value["url"] = url_display(audit_value["url"])
+        audit_value["url_changed"] = True
     write_audit(
         db,
         user=current_user,
@@ -947,7 +949,7 @@ async def update_calendar(
         resource_display=row.name,
         changed_fields=changed,
         # Never echo the password back into the audit trail.
-        new_value={k: fields[k] for k in changed if k in fields and k != "password"},
+        new_value=audit_value,
     )
     await db.commit()
     await db.refresh(row)
@@ -978,6 +980,11 @@ async def delete_calendar(calendar_id: uuid.UUID, db: DB, current_user: CurrentU
     await db.commit()
 
 
+# The web server ends a request after 60 s, so Sync now gives the calendar's
+# server less than that, or its answer is never seen (#6946).
+SYNC_NOW_FETCH_SECONDS = 20.0
+
+
 @router.post(
     "/calendars/{calendar_id}/sync-now",
     response_model=CalendarSyncResult,
@@ -990,7 +997,7 @@ async def sync_calendar_now(
     operator feedback) reusing the shared reconciler. A transient fetch failure
     surfaces as a generic 502 (the specific error is persisted on the row's
     ``last_sync_error`` and the audit log, never echoed to the caller); a parse
-    failure returns a ``status='error'`` result (the row's error state is
+    failure or a refused address returns a ``status='error'`` result (the row's error state is
     persisted either way)."""
     row = await db.get(WolCalendar, calendar_id)
     if row is None:
@@ -1003,7 +1010,7 @@ async def sync_calendar_now(
     try:
         # force=True: an explicit operator click may legitimately empty a
         # cleared calendar (the beat sweep keeps the zero-result guard).
-        summary = await sync_calendar(db, row, force=True)
+        summary = await sync_calendar(db, row, force=True, fetch_deadline=SYNC_NOW_FETCH_SECONDS)
     except Exception as exc:  # noqa: BLE001 — transient re-raise from the reconciler
         await db.refresh(row)
         write_audit(
@@ -1014,7 +1021,8 @@ async def sync_calendar_now(
             resource_id=str(row.id),
             resource_display=row.name,
             result="failure",
-            new_value={"error": str(exc)[:2000]},
+            # A CalDAV library error can quote the address.
+            new_value={"error": redact(str(exc), row.url)[:2000]},
         )
         await db.commit()
         raise HTTPException(

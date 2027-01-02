@@ -41,7 +41,9 @@ back (#5101) is a legitimate plan.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -305,6 +307,37 @@ def enforce(check: SchemaRollbackCheck, *, acknowledged: bool) -> None:
         raise HTTPException(status.HTTP_409_CONFLICT, detail)
 
 
+async def explain_not_converged(
+    db: AsyncSession, cluster_health: dict[str, Any], installed_version: str | None
+) -> dict[str, Any]:
+    """Say why, when a node's "not converged" record is a rollback (#6321).
+
+    The firstboot of a slot that was rolled back to is the OLDER release's,
+    and one before 1.1.2 words the record as for an upgrade: "a revert would
+    put the old api on a newer schema". Here it is the other way round, and
+    only the newer release, which serves this, can tell. The record is left
+    alone unless it names the release the node is running and that release
+    cannot run on the database.
+    """
+    record = cluster_health.get("control_plane_not_converged")
+    if not isinstance(record, dict):
+        return cluster_health
+    version = str(record.get("version") or "").strip()
+    if not version or not _slot_is_this_build((installed_version or "").strip(), version):
+        return cluster_health
+    check = await check_release_can_run(db, version)
+    if check.verdict != "incompatible":
+        return cluster_health
+    snapshot = matching_pre_upgrade_snapshot(check)
+    named = f" ({snapshot['filename']})" if snapshot else ""
+    detail = (
+        f"{version} cannot run on this database, which a newer release migrated. "
+        f"Put the pre-upgrade snapshot back{named}, or boot the other slot again. "
+        "See 'Rolling back' in docs/deployment/APPLIANCE.md."
+    )
+    return {**cluster_health, "control_plane_not_converged": {**record, "detail": detail}}
+
+
 async def record_running_release(db: AsyncSession, versions: Iterable[str | None]) -> list[str]:
     """Record that these version strings run at this build's head.
 
@@ -396,6 +429,17 @@ async def record_this_release() -> None:
 RESTORE_REFUSAL_CODE = "restore_refused_mixed_release"
 
 
+async def _print_check(version: str) -> None:
+    """One ``SCHEMA_CHECK {json}`` line, which the appliance console reads."""
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as db:
+        check = await check_release_can_run(db, version)
+    snapshot = matching_pre_upgrade_snapshot(check) if check.verdict == "incompatible" else None
+    answer = {"verdict": check.verdict, "snapshot": snapshot["filename"] if snapshot else None}
+    print(f"SCHEMA_CHECK {json.dumps(answer)}", flush=True)
+
+
 def mixed_release_state(booted: str | None, version: str | None) -> bool:
     """True when the booted slot's release is not the release serving this api.
 
@@ -455,3 +499,9 @@ def assert_restore_allowed_for_release() -> None:
             ),
         },
     )
+
+
+if __name__ == "__main__":
+    # #6321 — the console's slot switch has no API credential; it runs this in
+    # a running api or worker pod: ``python -m ... <version>``.
+    asyncio.run(_print_check(sys.argv[1]))

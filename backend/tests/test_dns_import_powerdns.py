@@ -533,3 +533,17 @@ def test_secondary_keeps_masters_and_no_records_4259() -> None:
     )
     out: list[str] = []
     assert settle_replica_zones([bare], out) == [] and "no primary server" in out[0]
+
+
+@pytest.mark.asyncio
+async def test_preview_names_a_signed_powerdns_zone(
+    patched_httpx: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6670 — PowerDNS says ``dnssec`` on the zone; its rrsets do not show it."""
+    from app.services.dns_import import parse_powerdns_server
+
+    monkeypatch.setitem(_ZONES_SUMMARY[0], "dnssec", True)
+    preview = await parse_powerdns_server(api_url="http://pdns.example.com:8081", api_key="k")
+
+    signed = {z.name for z in preview.zones if any("DNSSEC-signed" in w for w in z.parse_warnings)}
+    assert signed == {"example.com."}

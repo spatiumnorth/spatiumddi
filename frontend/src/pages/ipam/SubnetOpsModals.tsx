@@ -25,6 +25,7 @@ import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
 } from "@/components/ui/use-draggable-modal";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { permissionGate } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 import { formatCount } from "@/lib/format-count";
@@ -39,6 +40,7 @@ import {
   type SplitSubnetPreviewResponse,
   type Subnet,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { FormError } from "@/components/ui/form-error";
 
 // ── Shared bits ───────────────────────────────────────────────────────────
@@ -396,6 +398,9 @@ export function FindFreeModal({
   );
 }
 
+/** The most subnets one split makes (`subnet_split.MAX_SPLIT_CHILDREN`). */
+const MAX_SPLIT_CHILDREN = 1024;
+
 // ── SplitSubnetModal ──────────────────────────────────────────────────────
 
 export function SplitSubnetModal({
@@ -412,31 +417,62 @@ export function SplitSubnetModal({
     () => Number(subnet.network.split("/")[1] ?? 32),
     [subnet.network],
   );
-  const [newPrefix, setNewPrefix] = useState(
-    Math.min(currentPrefix + 1, subnet.network.includes(":") ? 126 : 30),
+  // As the server's ``longest_split_prefix``: a split makes no /31, /32,
+  // /127 or /128 (#7613).
+  const familyLongest = subnet.network.includes(":") ? 126 : 30;
+  // Kept as typed, so the field can be emptied and typed anew.
+  const [prefixText, setPrefixText] = useState(
+    String(Math.min(currentPrefix + 1, familyLongest)),
   );
-  const [preview, setPreview] = useState<SplitSubnetPreviewResponse | null>(
-    null,
-  );
+  const newPrefix = Number(prefixText);
+  const isLength =
+    Number.isInteger(newPrefix) &&
+    newPrefix > currentPrefix &&
+    newPrefix <= familyLongest;
   const [confirmText, setConfirmText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  // #7444 — the server refuses more than MAX_SPLIT_CHILDREN new subnets; say
+  // so before Preview can be pressed. Counted as a BigInt: 2^62 is past what
+  // a number holds exactly.
+  const longestPrefix = Math.min(
+    familyLongest,
+    currentPrefix + Math.log2(MAX_SPLIT_CHILDREN),
+  );
+  // Only for a length the family has: a mistyped one would be a number too
+  // large to write out.
+  const childCount = isLength
+    ? BigInt(1) << BigInt(newPrefix - currentPrefix)
+    : BigInt(0);
+  const tooMany = childCount > BigInt(MAX_SPLIT_CHILDREN);
+
+  // #6913 — the preview lasts only while the prefix length stays as it was.
+  const settings = { new_prefix_length: newPrefix };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    SplitSubnetPreviewResponse
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () =>
-      ipamApi.splitSubnetPreview(subnet.id, { new_prefix_length: newPrefix }),
-    onSuccess: (d) => {
-      setPreview(d);
-      setError(null);
+    mutationFn: (
+      req: PreviewRequest<typeof settings, SplitSubnetPreviewResponse>,
+    ) => ipamApi.splitSubnetPreview(subnet.id, req.settings),
+    onSuccess: (d, req) => {
+      if (req.accept(d)) setError(null);
     },
-    onError: (e) => setError(formatApiError(e)),
+    onError: (e, req) => {
+      if (req.current()) setError(formatApiError(e));
+    },
   });
 
   const commitMut = useMutation({
-    mutationFn: () =>
-      ipamApi.splitSubnetCommit(subnet.id, {
-        new_prefix_length: newPrefix,
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return ipamApi.splitSubnetCommit(subnet.id, {
+        ...preview.settings,
         confirm_cidr: subnet.network,
-      }),
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
@@ -447,7 +483,7 @@ export function SplitSubnetModal({
     onError: (e) => setError(formatApiError(e)),
   });
 
-  const blocked = !!preview && preview.conflicts.length > 0;
+  const blocked = !!preview && preview.value.conflicts.length > 0;
   const canCommit =
     !!preview &&
     !blocked &&
@@ -469,8 +505,8 @@ export function SplitSubnetModal({
           </button>
           <button
             type="button"
-            onClick={() => previewMut.mutate()}
-            disabled={previewMut.isPending}
+            onClick={() => previewMut.mutate(beginPreview())}
+            disabled={previewMut.isPending || tooMany || !isLength}
             className="rounded border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}
@@ -505,22 +541,39 @@ export function SplitSubnetModal({
             id="subnet-ops-modals-new-child-prefix-length"
             type="number"
             min={currentPrefix + 1}
-            max={subnet.network.includes(":") ? 126 : 30}
-            value={newPrefix}
-            onChange={(e) => {
-              setNewPrefix(Number(e.target.value) || currentPrefix + 1);
-              setPreview(null);
-            }}
+            max={longestPrefix}
+            value={prefixText}
+            onChange={(e) => setPrefixText(e.target.value)}
             className="w-full rounded border bg-background px-2 py-1 text-sm font-mono"
           />
         </div>
         <div className="space-y-1 text-xs text-muted-foreground">
           <p>
-            Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
-            {2 ** (newPrefix - currentPrefix)}
+            {isLength && (
+              <>
+                Children: 2<sup>{newPrefix - currentPrefix}</sup> ={" "}
+                {childCount.toLocaleString("en-US")}
+              </>
+            )}
           </p>
         </div>
       </div>
+
+      {!isLength && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          {longestPrefix > currentPrefix
+            ? `Enter a prefix length from /${currentPrefix + 1} to /${longestPrefix}.`
+            : `A /${currentPrefix} cannot be split.`}
+        </p>
+      )}
+      {tooMany && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          Splitting a /{currentPrefix} into /{newPrefix} parts would make too
+          many subnets: {childCount.toLocaleString("en-US")}. One split makes at
+          most {MAX_SPLIT_CHILDREN.toLocaleString("en-US")}. The longest new
+          prefix length for this subnet is /{longestPrefix}.
+        </p>
+      )}
 
       {error && (
         <FormError className="rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">
@@ -530,9 +583,9 @@ export function SplitSubnetModal({
 
       {preview && (
         <>
-          <ConflictList conflicts={preview.conflicts} />
-          <WarningList warnings={preview.warnings} />
-          {preview.children.length > 0 && (
+          <ConflictList conflicts={preview.value.conflicts} />
+          <WarningList warnings={preview.value.warnings} />
+          {preview.value.children.length > 0 && (
             <div className="overflow-hidden rounded border">
               <table className="w-full text-sm">
                 <thead className="bg-muted/40 text-xs">
@@ -545,7 +598,7 @@ export function SplitSubnetModal({
                   </tr>
                 </thead>
                 <tbody>
-                  {preview.children.map((c) => (
+                  {preview.value.children.map((c) => (
                     <tr key={c.cidr} className="border-t">
                       <td className="px-2 py-1.5 font-mono">{c.cidr}</td>
                       <td className="px-2 py-1.5 text-right">
@@ -614,9 +667,6 @@ export function MergeSubnetModal({
 }) {
   const qc = useQueryClient();
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [preview, setPreview] = useState<MergeSubnetPreviewResponse | null>(
-    null,
-  );
   const [confirmText, setConfirmText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -633,27 +683,35 @@ export function MergeSubnetModal({
       else next.add(id);
       return next;
     });
-    setPreview(null);
   };
 
+  // #6913 — the preview lasts only while the same siblings are ticked.
+  const settings = { sibling_subnet_ids: Array.from(picked).sort() };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    MergeSubnetPreviewResponse
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () =>
-      ipamApi.mergeSubnetPreview(subnet.id, {
-        sibling_subnet_ids: Array.from(picked),
-      }),
-    onSuccess: (d) => {
-      setPreview(d);
-      setError(null);
+    mutationFn: (
+      req: PreviewRequest<typeof settings, MergeSubnetPreviewResponse>,
+    ) => ipamApi.mergeSubnetPreview(subnet.id, req.settings),
+    onSuccess: (d, req) => {
+      if (req.accept(d)) setError(null);
     },
-    onError: (e) => setError(formatApiError(e)),
+    onError: (e, req) => {
+      if (req.current()) setError(formatApiError(e));
+    },
   });
 
   const commitMut = useMutation({
-    mutationFn: () =>
-      ipamApi.mergeSubnetCommit(subnet.id, {
-        sibling_subnet_ids: Array.from(picked),
-        confirm_cidr: preview?.merged_cidr ?? "",
-      }),
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return ipamApi.mergeSubnetCommit(subnet.id, {
+        ...preview.settings,
+        confirm_cidr: preview.value.merged_cidr ?? "",
+      });
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
@@ -664,12 +722,13 @@ export function MergeSubnetModal({
   });
 
   const blocked =
-    !!preview && (preview.conflicts.length > 0 || !preview.merged_cidr);
+    !!preview &&
+    (preview.value.conflicts.length > 0 || !preview.value.merged_cidr);
   const canCommit =
     !!preview &&
     !blocked &&
-    !!preview.merged_cidr &&
-    confirmText.trim() === preview.merged_cidr.trim() &&
+    !!preview.value.merged_cidr &&
+    confirmText.trim() === preview.value.merged_cidr.trim() &&
     !commitMut.isPending;
 
   return (
@@ -687,7 +746,7 @@ export function MergeSubnetModal({
           </button>
           <button
             type="button"
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             disabled={picked.size === 0 || previewMut.isPending}
             className="rounded border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
@@ -757,37 +816,39 @@ export function MergeSubnetModal({
           <div className="rounded border bg-muted/30 p-3 text-xs">
             <div>
               <span className="text-muted-foreground">Merged CIDR: </span>
-              <span className="font-mono">{preview.merged_cidr ?? "—"}</span>
+              <span className="font-mono">
+                {preview.value.merged_cidr ?? "—"}
+              </span>
             </div>
             <div className="mt-1 text-muted-foreground">
-              {preview.source_subnets.length} source subnets (target +{" "}
-              {preview.source_subnets.length - 1} sibling
-              {preview.source_subnets.length === 2 ? "" : "s"})
+              {preview.value.source_subnets.length} source subnets (target +{" "}
+              {preview.value.source_subnets.length - 1} sibling
+              {preview.value.source_subnets.length === 2 ? "" : "s"})
             </div>
-            {preview.surviving_dhcp_scope_id && (
+            {preview.value.surviving_dhcp_scope_id && (
               <div className="mt-1 text-emerald-700 dark:text-emerald-300">
                 DHCP scope will be re-bound to the merged subnet.
               </div>
             )}
           </div>
-          <ConflictList conflicts={preview.conflicts} />
-          <WarningList warnings={preview.warnings} />
+          <ConflictList conflicts={preview.value.conflicts} />
+          <WarningList warnings={preview.value.warnings} />
 
-          {!blocked && preview.merged_cidr && (
+          {!blocked && preview.value.merged_cidr && (
             <div className="space-y-1">
               <label
                 htmlFor="subnet-ops-modals-type-the-merged-cidr-to-confir"
                 className="text-xs font-medium"
               >
                 Type the merged CIDR to confirm:{" "}
-                <span className="font-mono">{preview.merged_cidr}</span>
+                <span className="font-mono">{preview.value.merged_cidr}</span>
               </label>
               <input
                 id="subnet-ops-modals-type-the-merged-cidr-to-confir"
                 type="text"
                 value={confirmText}
                 onChange={(e) => setConfirmText(e.target.value)}
-                placeholder={preview.merged_cidr}
+                placeholder={preview.value.merged_cidr}
                 spellCheck={false}
                 autoComplete="off"
                 className="w-full rounded border bg-background px-2 py-1 text-sm font-mono focus:ring-inset"
@@ -817,7 +878,7 @@ export function MergeSubnetSiblingPicker({
   onClose: () => void;
   onCommitted?: () => void;
 }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["merge-siblings", subnet.block_id],
     queryFn: () =>
       ipamApi.listSubnets({
@@ -856,7 +917,7 @@ export function MergeSubnetSiblingPicker({
         }
       >
         <p className="text-xs text-red-700">
-          Failed to load sibling subnets — try again later.
+          <ListReadError error={error} what="sibling subnets" />
         </p>
       </ModalShell>
     );

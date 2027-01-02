@@ -33,7 +33,7 @@ from onelogin.saml2.xml_utils import OneLogin_Saml2_XML
 from app.config import settings as app_settings
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 from app.models.auth_provider import AuthProvider
 
 logger = structlog.get_logger(__name__)
@@ -77,6 +77,18 @@ class SAMLServiceError(Exception):
         super().__init__(message)
         self.login_error = login_error
         self.idp_status = idp_status
+
+
+class SAMLAutomaticSignInError(SAMLServiceError):
+    """A step-up answered by an automatic sign-in (``AUTOMATIC_SIGN_IN_CLASSES``).
+    ``authn_context`` is that class."""
+
+    def __init__(self, authn_context: str) -> None:
+        super().__init__(
+            "SAML response rejected: the identity provider signed the user in "
+            f"automatically (authentication context {authn_context})"
+        )
+        self.authn_context = authn_context
 
 
 @dataclass
@@ -377,6 +389,34 @@ def is_no_authn_context(exc: SAMLServiceError) -> bool:
     return _STATUS_NO_AUTHN_CONTEXT in exc.idp_status
 
 
+#: Authentication context classes that say the user did nothing at this
+#: sign-in, so they cannot answer the MFA-enrolment step-up. Compared exactly.
+#: A class that does not say (absent, ``unspecified``, an IdP's own URI) and the
+#: certificate and smart-card classes (which may take a PIN) are accepted.
+AUTOMATIC_SIGN_IN_CLASSES = frozenset(
+    {
+        # A ticket from signing in to the machine (SAML authn context 3.4.3),
+        # and what AD FS and Entra ID name for Windows integrated sign-in.
+        OneLogin_Saml2_Constants.AC_KERBEROS,
+        "urn:federation:authentication:windows",
+        # A session from earlier, and the client's address alone.
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:PreviousSession",
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:InternetProtocol",
+    }
+)
+
+
+def _automatic_class(saml_auth: OneLogin_Saml2_Auth) -> str | None:
+    """The first of ``AUTOMATIC_SIGN_IN_CLASSES`` that any AuthnStatement of
+    the Assertion names, or None. python3-saml collects these from the Assertion
+    it validated as signed, after decrypting it when it was encrypted."""
+    for value in saml_auth.get_last_authn_contexts():
+        class_ref = str(value or "").strip()
+        if class_ref in AUTOMATIC_SIGN_IN_CLASSES:
+            return class_ref
+    return None
+
+
 def _authn_instant(saml_auth: OneLogin_Saml2_Auth) -> int | None:
     """The signed Assertion's ``AuthnStatement/@AuthnInstant`` as epoch
     seconds. Read from the Response's own direct-child Assertion, which
@@ -436,7 +476,9 @@ def consume_assertion(
     of the MFA-enrolment step-up (#1354): the Assertion's ``AuthnInstant`` must
     be no earlier than that instant (less the skew leeway) and not in the
     future, and one with no ``AuthnInstant`` is refused. An IdP that ignored
-    ``ForceAuthn`` and vouched for its old session proves nothing new.
+    ``ForceAuthn`` and vouched for its old session proves nothing new. Nor does
+    one that signed the user in without their doing anything: such a class
+    raises ``SAMLAutomaticSignInError``.
     """
     # Validate the Response as received at ``cfg.sp_acs_url`` (#1335): the ACS
     # the metadata and every AuthnRequest advertise, and the route the IdP
@@ -501,6 +543,9 @@ def consume_assertion(
             raise SAMLServiceError(
                 "SAML response rejected: the assertion's AuthnInstant is in the future"
             )
+        automatic = _automatic_class(saml_auth)
+        if automatic is not None:
+            raise SAMLAutomaticSignInError(automatic)
 
     attrs = saml_auth.get_attributes() or {}
     name_id = saml_auth.get_nameid() or ""
@@ -579,7 +624,9 @@ async def claim_assertion(consumed: SAMLConsumeResult) -> bool:
         return False  # the schema requires an ID; a strict parse never gets here
     key = f"saml_assertion:{consumed.assertion_id}:used"
     try:
-        r = make_async_redis(app_settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            app_settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             return bool(await r.set(key, "1", ex=consumed.replay_window_seconds(), nx=True))
         finally:
@@ -713,19 +760,20 @@ async def probe_metadata(provider: AuthProvider, base_url: str) -> dict[str, Any
         OneLogin_Saml2_Settings(_settings_dict(cfg), sp_validation_only=False)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": f"settings invalid: {exc}", "details": {}}
-    return {
-        "ok": True,
-        "message": "manual config parses",
-        "details": {
-            "idp_entity_id": cfg.idp_entity_id,
-            "idp_sso_url": cfg.idp_sso_url,
-            "sp_acs_url": cfg.sp_acs_url,
-            "sp_entity_id": cfg.sp_entity_id,
-            "idp_signing_cert_sha256": [
-                _fingerprint(c.public_bytes(serialization.Encoding.DER)) for c in certs
-            ],
-        },
+    details = {
+        "idp_entity_id": cfg.idp_entity_id,
+        "idp_sso_url": cfg.idp_sso_url,
+        "idp_signing_cert_sha256": [
+            _fingerprint(c.public_bytes(serialization.Encoding.DER)) for c in certs
+        ],
     }
+    # Our two addresses carry the provider's id, which one that is not saved
+    # yet does not have (#6772): name none, apart from an entity ID typed in.
+    if provider.id is not None:
+        details["sp_acs_url"] = cfg.sp_acs_url
+    if provider.id is not None or str(cfg_src.get("sp_entity_id") or "").strip():
+        details["sp_entity_id"] = cfg.sp_entity_id
+    return {"ok": True, "message": "manual config parses", "details": details}
 
 
 def decode_saml_response_for_debug(raw: str) -> str:

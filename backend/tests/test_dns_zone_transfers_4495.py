@@ -574,6 +574,7 @@ async def test_find_zone_transfers_tool(db_session: AsyncSession) -> None:
     await _event(db_session, server, zone, result="completed", ip="192.0.2.6")
     user = User(
         username="u4495-tool",
+        is_active=True,
         email="t@example.test",
         display_name="t",
         hashed_password=hash_password("x"),

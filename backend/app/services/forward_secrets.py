@@ -33,10 +33,14 @@ import httpx
 import structlog
 
 from app.core.crypto import decrypt_str, encrypt_str
+from app.core.safe_fetch import CREDENTIAL_MASK, has_masked_credentials
 
 logger = structlog.get_logger(__name__)
 
 REDACTED = "[redacted]"
+
+#: What a sender records for a target whose address a restore left masked.
+MASKED_ADDRESS_MESSAGE = "the address was masked in an exclude-secrets backup; enter it again"
 
 
 def apply_write_only(current: bytes | None, incoming: str | None) -> bytes | None:
@@ -93,6 +97,16 @@ def url_display(url: str) -> str:
     if parts.path not in ("", "/") or parts.query or parts.fragment or parts.username:
         shown += "/…"
     return shown
+
+
+def is_masked_address(url: str) -> bool:
+    """True when ``url`` is a masked stand-in (:func:`url_display`, or the
+    ``***`` of :func:`app.core.safe_fetch.mask_url_credentials`), as a restore
+    from an "exclude secrets" archive leaves it. Nothing may be fetched from or
+    posted to it."""
+    if not url:
+        return False
+    return url in ("…", CREDENTIAL_MASK) or url.endswith("/…") or has_masked_credentials(url)
 
 
 def redact(text: str, *secrets: str) -> str:
@@ -211,12 +225,13 @@ def _encoding_tolerant_pattern(plain: str) -> str:
 # ── httpx request log line ─────────────────────────────────────────────────
 #
 # httpx logs ``HTTP Request: POST <full URL> "HTTP/1.1 200 OK"`` at INFO on
-# every request, and ``configure_logging`` renders stdlib INFO records, so
-# every webhook delivery used to write the incoming-webhook URL into the api
-# and worker logs. The filter below rewrites the URL argument of records
-# emitted while a secret-bearing request is in flight; every other httpx
-# line is left alone. Any sender whose URL carries a credential can wrap
-# its request in ``secret_url_in_flight``. Other filters on the httpx
+# every request, so every webhook delivery used to write the incoming-webhook
+# URL into the api and worker logs. ``configure_logging`` now holds the httpx
+# logger at WARNING, so those lines are not written there. The filter below
+# still covers a process where that level does not apply: it rewrites the URL
+# argument of records emitted while a secret-bearing request is in flight and
+# leaves every other httpx line alone. Any sender whose URL carries a
+# credential can wrap its request in ``secret_url_in_flight``. Other filters on the httpx
 # logger (a token-shape filter, say) compose with this one in any order:
 # each only rewrites record arguments.
 
@@ -259,8 +274,10 @@ def secret_url_in_flight(url: str) -> Iterator[None]:
 
 
 __all__ = [
+    "MASKED_ADDRESS_MESSAGE",
     "REDACTED",
     "apply_write_only",
+    "is_masked_address",
     "redact",
     "reveal",
     "secret_url_in_flight",

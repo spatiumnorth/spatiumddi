@@ -36,6 +36,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.denial_audit import AgentAuthRefused
 from app.db import AsyncSessionLocal
 from app.models.agent_psk import AgentPskOverlap
 from app.models.bgp_looking_glass import LookingGlassCollector
@@ -105,7 +106,12 @@ async def require_bootstrap_key(db: AsyncSession, kind: AgentKind, presented: st
             key_hash(presented), overlap.previous_key_hash
         ):
             return presented
-    raise HTTPException(status_code=401, detail="Invalid bootstrap key")
+    raise AgentAuthRefused(
+        401,
+        "Invalid bootstrap key",
+        agent="looking_glass" if kind == "lg" else kind,
+        reason="bad_bootstrap_key",
+    )
 
 
 @dataclass(frozen=True)

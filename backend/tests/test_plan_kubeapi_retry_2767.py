@@ -110,13 +110,13 @@ async def test_a_permanent_answer_is_not_retried() -> None:
 
     def _list_nodes(label_selector: str | None = None) -> tuple[int, list[dict[str, Any]]]:
         calls.append(1)
-        return 403, []
+        return 404, []  # a 403 is tried again, twice (#7149)
 
     with (
         patch.object(orchestrator.preflight, "run_all", AsyncMock(return_value=_ok_preflight())),
         patch.object(orchestrator.k8s, "list_nodes", _list_nodes),
     ):
-        with pytest.raises(orchestrator.OrchestratorError, match="node list returned 403"):
+        with pytest.raises(orchestrator.OrchestratorError, match="node list returned 404"):
             await _plan(db)
     assert calls == [1]
 

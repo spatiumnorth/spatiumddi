@@ -118,10 +118,11 @@
       "version": "v3.1.6",
       "pinned_in": [
         { "path": ".github/actions/sign-image/action.yml", "match": "cosign-release: '{version}'", "count": 1 },
+        { "path": ".github/actions/sign-files/action.yml", "match": "cosign-release: '{version}'", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "cosign {version}, installed in CI", "count": 1 }
       ],
       "upstream": { "kind": "github-release", "repo": "sigstore/cosign" },
-      "note": "Release signing (#1251): keyless signatures and attestations in .github/actions/sign-image. Build-time CI tool only; nothing ships it. The installer action's own SHA pin is Dependabot's."
+      "note": "Release signing (#1251): keyless signatures and attestations in .github/actions/sign-image and sign-files. Build-time CI tool only; nothing ships it. The installer action's own SHA pin is Dependabot's."
     },
 
     "syft": {
@@ -165,10 +166,10 @@
           "match": "KUBECONFORM_VERSION:-{version}",
           "count": 1
         },
-        { "path": ".github/workflows/ci.yml", "match": "kubeconform-schemas-{version}-", "count": 1 }
+        { "path": ".github/workflows/ci.yml", "match": "kubeconform-schemas-{version}-", "count": 2 }
       ],
       "upstream": { "kind": "github-release", "repo": "yannh/kubeconform" },
-      "note": "The ci.yml occurrence is the schema cache key, which embeds both this version and kubeconform-k8s-target. Bumping either without the key is a stale-cache bug, so both are asserted against it."
+      "note": "The ci.yml occurrences are the schema cache key and its restore prefix, which embed both this version and kubeconform-k8s-target. Bumping either without the key is a stale-cache bug, so both are asserted against it."
     },
 
     "kubeconform-k8s-target": {
@@ -179,7 +180,7 @@
           "match": "K8S_VERSION:-{version}",
           "count": 1
         },
-        { "path": ".github/workflows/ci.yml", "match": "-k8s-{version}-", "count": 1 }
+        { "path": ".github/workflows/ci.yml", "match": "-k8s-{version}-", "count": 2 }
       ],
       "upstream": { "kind": "none" },
       "note": "The Kubernetes API version `make charts-lint` validates against. Lock-stepped to k3s above -- validating against a Kubernetes the appliance does not run is how a chart that renders in CI fails on the box (#974)."
@@ -319,6 +320,7 @@
     },
 
     "nginx": {
+      "network_facing": true,
       "version": "1.31.11-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },
@@ -359,6 +361,7 @@
     },
 
     "postgres": {
+      "network_facing": true,
       "version": "16-alpine",
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: postgres:{version}", "count": 1 },
@@ -580,7 +583,8 @@
       "note": "Bumped 3.23 -> 3.24 in #1037, which discharged the hold #975 corrected. It carried the agents Python 3.12 -> 3.14.7 (NOT 3.13, which the dependabot.yml comment claimed for a year) plus pdns 5.0.5 -> 5.0.7, dnsdist -> 2.0.8 and bind -> 9.20.27; Kea stays 3.0.3. The Python move is the sharp part: the agent is installed into /usr/local/lib/python<X.Y>/site-packages and found only via PYTHONPATH, so a base bump without a matching PYTHONPATH builds a clean image that CrashLoopBackOffs with ModuleNotFoundError (#672). PYTHONPATH now interpolates the PYTHON_VERSION arg -- which was declared and referenced by NOTHING in four of these images until #1037 -- and each image asserts `import <agent>` at build time, so a mismatch is a failed build rather than a failed pod. Dependabot still ignores Alpine minors: the next move is a deliberate task for the same reason, not a bot bump."
     },
     "bind": {
-      "version": "9.20.29-r0",
+      "network_facing": true,
+      "version": "9.20.30-r0",
       "pinned_in": [
         { "path": "agent/dns/images/bind9/Dockerfile", "match": "'bind>={version}' 'bind-tools>={version}'", "count": 1 },
         { "path": "agent/dns/images/powerdns/Dockerfile", "match": "'bind-tools>={version}'", "count": 1 },
@@ -590,7 +594,8 @@
       "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild. Raised 9.20.26-r0 -> 9.20.29-r0 for seven HIGH remote-DoS CVEs (#1218); the released 2026.09.04-1 image carried 9.20.26 because nothing reported the drift."
     },
     "pdns": {
-      "version": "5.0.7-r0",
+      "network_facing": true,
+      "version": "5.0.10-r0",
       "pinned_in": [
         { "path": "agent/dns/images/powerdns/Dockerfile", "match": "'pdns>={version}'", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "[PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= {version}` (Alpine)", "count": 1 }
@@ -599,7 +604,7 @@
       "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
     },
     "dnsdist": {
-      "version": "2.0.8-r0",
+      "version": "2.0.12-r0",
       "pinned_in": [
         { "path": "agent/dns/images/dnsdist/Dockerfile", "match": "'dnsdist>={version}'", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "[PowerDNS dnsdist](https://dnsdist.org/) | `>= {version}` (Alpine)", "count": 1 }
@@ -608,6 +613,7 @@
       "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
     },
     "kea": {
+      "network_facing": true,
       "version": "3.2.1-r1",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea={version}'", "count": 1 },

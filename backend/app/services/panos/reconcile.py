@@ -30,6 +30,7 @@ from app.services.firewall_mirror import (
     apply_nat,
     apply_objects,
     apply_subnets,
+    plan_resized_subnets,
 )
 from app.services.integration_ownership import refuse_sync_into_trashed_space
 from app.services.panos.client import (
@@ -163,6 +164,9 @@ async def reconcile_firewall(db: AsyncSession, fw: PANOSFirewall) -> MirrorSumma
 
     # Always apply (even for a disabled mirror toggle, the desired set is empty
     # so the apply sweeps rows a prior enabled sync created).
+    subnets = [_to_subnet(fw, i) for i in interfaces]
+    # #6830 — before anything is written, so a resize locks as a hand-made one.
+    plan = await plan_resized_subnets(db, PALOALTO_OWNER, fw.id, fw.ipam_space_id, subnets, summary)
     await apply_objects(
         db, PALOALTO_OWNER, fw.id, fw.ipam_space_id, [_to_object(o) for o in objects], summary
     )
@@ -175,8 +179,9 @@ async def reconcile_firewall(db: AsyncSession, fw: PANOSFirewall) -> MirrorSumma
         fw.id,
         fw.ipam_space_id,
         fw.name,
-        [_to_subnet(fw, i) for i in interfaces],
+        subnets,
         summary,
+        plan,
     )
     await apply_addresses(
         db, PALOALTO_OWNER, fw.id, fw.ipam_space_id, [_to_address(ls) for ls in leases], summary
@@ -221,6 +226,8 @@ async def reconcile_firewall(db: AsyncSession, fw: PANOSFirewall) -> MirrorSumma
                     "updated": summary.addresses_updated,
                     "deleted": summary.addresses_deleted,
                 },
+                # #6952 — the sync's warnings, to be read after it ran.
+                "warnings": summary.warnings,
             },
         )
     )

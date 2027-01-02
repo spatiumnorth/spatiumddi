@@ -235,7 +235,7 @@ async def _annotate_permissions(db: AsyncSession, user: Any, fp: Footprint) -> N
                 )
             elif item.kind == KIND_RECORD:
                 try:
-                    _enforce_zone_token_scope(user, uuid.UUID(item.context["zone_id"]))
+                    _enforce_zone_token_scope(user, uuid.UUID(item.context["zone_id"]), "delete")
                 except HTTPException as exc:
                     _refuse(item, "permission", str(exc.detail))
 

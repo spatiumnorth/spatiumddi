@@ -2,10 +2,12 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
+import { useAuth } from "@/hooks/useAuth";
 import { apiTokensApi, authApi, formatApiError } from "@/lib/api";
 import { setMustChangePassword } from "@/lib/authToken";
 import { evaluatePolicy, parsePasswordError } from "@/lib/password-policy";
 import { cn } from "@/lib/utils";
+import { EnvironmentBanner } from "@/components/layout/EnvironmentBanner";
 import { FormError } from "@/components/ui/form-error";
 import { PasswordInput } from "@/components/ui/password-input";
 
@@ -13,6 +15,7 @@ const GENERIC_FAILURE = "Failed to change password — try again.";
 
 export function ChangePasswordPage() {
   const navigate = useNavigate();
+  const { logout } = useAuth();
   // Account's "Change password…" link says the change is the user's own
   // choice; a forced change arrives by redirect with no such state (#2441).
   const voluntary =
@@ -109,6 +112,17 @@ export function ChangePasswordPage() {
     }
   }
 
+  // The forced screen has no app frame, so no header to sign out from (#6526).
+  async function signOut() {
+    try {
+      await logout();
+    } catch {
+      // The session is over in this browser, whatever the server answered.
+    }
+    // Replaced, so Back does not show this screen again without a session.
+    navigate("/login", { replace: true });
+  }
+
   async function revokeLeft() {
     setRevokeError("");
     try {
@@ -121,7 +135,7 @@ export function ChangePasswordPage() {
 
   if (tokensLeft !== null) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
+      <Frame>
         <div className="w-full max-w-sm space-y-4 rounded-lg border bg-card p-8 shadow-sm">
           <h1
             ref={doneHeading}
@@ -152,12 +166,12 @@ export function ChangePasswordPage() {
             Continue
           </button>
         </div>
-      </div>
+      </Frame>
     );
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background">
+    <Frame>
       <div className="w-full max-w-sm space-y-6 rounded-lg border bg-card p-8 shadow-sm">
         <div className="space-y-1 text-center">
           <h1 className="text-2xl font-bold tracking-tight">Change Password</h1>
@@ -246,16 +260,38 @@ export function ChangePasswordPage() {
           >
             {loading ? "Updating…" : "Set New Password"}
           </button>
-          {voluntary && (
+          {voluntary ? (
             <Link
               to="/account"
               className="block w-full rounded-md border px-4 py-2 text-center text-sm hover:bg-muted"
             >
               Cancel
             </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={signOut}
+              className="block w-full rounded-md border px-4 py-2 text-center text-sm hover:bg-muted"
+            >
+              Sign out
+            </button>
           )}
         </form>
       </div>
+    </Frame>
+  );
+}
+
+/** The screen stands outside the app frame, so it draws the environment
+ *  strip itself, as the sign-in page does (#6592). */
+function Frame({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex min-h-screen flex-col bg-background">
+      <EnvironmentBanner edge="top" />
+      <div className="flex flex-1 items-center justify-center p-4">
+        {children}
+      </div>
+      <EnvironmentBanner edge="bottom" />
     </div>
   );
 }

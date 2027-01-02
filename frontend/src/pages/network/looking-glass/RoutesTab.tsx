@@ -11,6 +11,7 @@ import {
   type BGPLGRouteQuery,
   type BGPLGRpkiStatus,
 } from "@/lib/api";
+import { compareNetwork } from "@/lib/cidr";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Field, errMsg, inputCls } from "../_shared";
 import { RouteDetailModal } from "./RouteDetailModal";
@@ -60,7 +61,7 @@ function compareRoutes(
 ): number {
   switch (key) {
     case "prefix":
-      return a.prefix.localeCompare(b.prefix);
+      return compareNetwork(a.prefix, b.prefix);
     case "origin_asn":
       return (a.origin_asn ?? -1) - (b.origin_asn ?? -1);
     case "local_pref":
@@ -560,6 +561,7 @@ export function RoutesTab({
           prePolicy={
             applied.ribView === "pre_policy" || applied.ribView === "all"
           }
+          withdrawn={applied.withdrawn}
           onClose={() => setViewingPrefix(null)}
         />
       )}

@@ -25,6 +25,7 @@ Sources for the shapes used here:
 * ``dnsmasq/leases/search`` + ``dnsmasq/settings/searchHost`` — Dnsmasq
   LeasesController / SettingsController
 * ``dhcpv4/*`` — legacy ISC dhcpd (core ≤25.1, plugin on 25.7+)
+* ``firewall/alias/getAliasUUID`` — Firewall AliasController (19.1 to 26.1)
 """
 
 from __future__ import annotations
@@ -921,3 +922,69 @@ def test_malformed_embedded_prefix_is_skipped_5678(bad: str) -> None:
 def test_797_guard_still_raises_without_address_container_5678() -> None:
     with pytest.raises(OPNsenseClientError):
         _interfaces_from_overview([{"identifier": "lan", "device": "igc0"}])
+
+
+@pytest.mark.asyncio
+async def test_alias_exists_tells_a_gone_alias_from_an_empty_one() -> None:
+    """Both list as empty, so the reconciler has to ask for the name (#6990)."""
+    path = "/api/firewall/alias/getAliasUUID/"
+    known = {"uuid": "4f1d7a52-6c1e-4d0c-9a55-0f1f4e0c7b11"}
+    client = _client_with_handler(_routes({f"{path}blocked": known, f"{path}trial": []}))
+    assert await client.alias_exists("blocked") is True
+    assert await client.alias_exists("trial") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "code"), [({"result": "failed"}, 200), ({}, 404), (None, 200)])
+async def test_alias_exists_takes_no_other_answer_for_a_gone_alias(answer: Any, code: int) -> None:
+    path = "/api/firewall/alias/getAliasUUID/trial"
+    client = _client_with_handler(_routes({path: answer}, status={path: code}))
+    with pytest.raises(OPNsenseClientError):
+        await client.alias_exists("trial")
+
+
+_ITEM = "4f1d7a52-6c1e-4d0c-9a55-0f1f4e0c7b11"
+
+
+def _alias_routes(content: Any) -> Any:
+    """An alias ``blocked`` with this content, and none called ``trial``."""
+    return _routes(
+        {
+            "/api/firewall/alias/getAliasUUID/blocked": {"uuid": _ITEM},
+            "/api/firewall/alias/getAliasUUID/trial": [],
+            f"/api/firewall/alias/getItem/{_ITEM}": {"alias": {"enabled": "0", "content": content}},
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_alias_content_is_what_the_settings_of_the_alias_hold() -> None:
+    """An option list: every entry is selected, and the other aliases are on offer. An
+    alias of networks keeps one address with its mask, and its table lists it without. A
+    host name is no address, and what is only on offer is not in the alias."""
+    kept = ["192.0.2.5", "192.0.2.6/32", "2001:DB8::5/128", "198.51.100.0/24", "fw.example.test"]
+    content = {text: {"value": text, "selected": 1} for text in kept}
+    content["bogons"] = {"value": "bogons", "selected": 0, "description": "Bogon networks"}
+    content["192.0.2.7"] = {"value": "192.0.2.7", "selected": 0}
+    client = _client_with_handler(_alias_routes(content))
+    assert await client.alias_content("blocked") == {
+        "192.0.2.5",
+        "192.0.2.6",
+        "2001:db8::5",
+        "198.51.100.0/24",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"": {"value": "", "selected": 1}, "bogons": {"value": "bogons", "selected": 0}},
+        {"https://example.test/blocked.txt": {"value": "", "selected": 1}},
+        [],
+    ],
+)
+async def test_alias_content_tells_an_empty_alias_from_none(content: Any) -> None:
+    client = _client_with_handler(_alias_routes(content))
+    assert await client.alias_content("blocked") == set()
+    assert await client.alias_content("trial") is None

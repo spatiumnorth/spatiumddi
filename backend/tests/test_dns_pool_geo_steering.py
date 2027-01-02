@@ -19,9 +19,12 @@ covers the new client-location awareness:
 
 from __future__ import annotations
 
+import gzip
+import json
 import uuid
 
 import pytest
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dns.pool_router import PoolMemberUpdate, update_member
@@ -31,6 +34,9 @@ from app.drivers.dns.base import ServerOptions
 from app.drivers.dns.bind9 import BIND9Driver
 from app.models.auth import User
 from app.models.dns import (
+    DNSBlockList,
+    DNSBlockListEntry,
+    DNSBlockListException,
     DNSPool,
     DNSPoolMember,
     DNSServer,
@@ -38,11 +44,15 @@ from app.models.dns import (
     DNSServerOptions,
     DNSView,
     DNSZone,
+    dns_blocklist_group_assoc,
+    dns_blocklist_view_assoc,
 )
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.ownership import Site
 from app.services.dns.agent_config import build_config_bundle as build_agent_bundle
+from app.services.dns.agent_config import encode_bundle_body, render_bundle_body
 from app.services.dns.config_bundle import build_config_bundle as build_dataclass_bundle
+from app.services.dns.memory_estimate import group_memory_estimate
 from app.services.dns.pool_apply import apply_pool_state
 from app.services.dns.pool_geo import GEO_DEFAULT_VIEW, build_geo_steering
 
@@ -708,3 +718,119 @@ async def test_server_option_recursion_off_turns_views_off_with_group_on(
         .values(recursion_enabled=False)
     )
     assert set((await _recursion_of_views(db_session, grp, server)).values()) == {False}
+
+
+# ── blocking lists in geo views (#6081) ───────────────────────────────
+
+
+async def _blocklist(
+    db: AsyncSession,
+    domain: str,
+    *,
+    group: DNSServerGroup | None = None,
+    view: DNSView | None = None,
+    exception: str | None = None,
+) -> None:
+    bl = DNSBlockList(name=f"bl-{uuid.uuid4().hex[:8]}")
+    db.add(bl)
+    await db.flush()
+    db.add(DNSBlockListEntry(list_id=bl.id, domain=domain, entry_type="block", source="manual"))
+    if exception is not None:
+        db.add(DNSBlockListException(list_id=bl.id, domain=exception))
+    if group is not None:
+        await db.execute(
+            insert(dns_blocklist_group_assoc).values(blocklist_id=bl.id, group_id=group.id)
+        )
+    if view is not None:
+        await db.execute(
+            insert(dns_blocklist_view_assoc).values(blocklist_id=bl.id, view_id=view.id)
+        )
+    await db.flush()
+
+
+async def _geo_group_with_operator_view(
+    db: AsyncSession, *, group_list: bool = True
+) -> tuple[DNSServerGroup, DNSServer]:
+    """A geo pool beside one operator view, which has a list of its own."""
+    grp, zone, server = await _bind9_group(db)
+    view = DNSView(group_id=grp.id, name="internal", match_clients=["10.0.0.0/8"], order=0)
+    db.add(view)
+    await db.flush()
+    await _pool_with_members(
+        db,
+        grp,
+        zone,
+        [
+            {"address": "10.0.0.1"},
+            {"address": "10.0.0.2", "serving_cidrs": ["203.0.113.0/24"]},
+        ],
+    )
+    if group_list:
+        await _blocklist(db, "group.example", group=grp, exception="ok.group.example")
+    await _blocklist(db, "view.example", view=view)
+    return grp, server
+
+
+def _rpz(blocklists: list[dict]) -> dict[str | None, set[str]]:
+    return {b["view_name"]: {e["domain"] for e in b["entries"]} for b in blocklists}
+
+
+_EXPECTED_RPZ = {"internal": {"view.example", "group.example"}, None: {"group.example"}}
+
+
+async def test_geo_views_and_catch_all_get_the_group_lists_6081(db_session: AsyncSession) -> None:
+    """Every operator view has a zone of its own, so the group zone used to
+    be left out and the geo views + catch-all filtered nothing."""
+    _grp, server = await _geo_group_with_operator_view(db_session)
+    bundle = await build_agent_bundle(db_session, server)
+
+    assert _rpz(bundle["blocklists"]) == _EXPECTED_RPZ
+    fallback = next(b for b in bundle["blocklists"] if b["view_name"] is None)
+    assert fallback["rpz_zone_name"] == "spatium-blocklist.rpz."
+    assert fallback["exceptions"] == ["ok.group.example"]
+
+
+async def test_the_streamed_render_ships_the_group_zone_too_6081(
+    db_session: AsyncSession,
+) -> None:
+    """The worker's render (#1662) takes its own branch for the group zone."""
+    _grp, server = await _geo_group_with_operator_view(db_session)
+    encoded = await encode_bundle_body(db_session, server)
+    reference = await render_bundle_body(db_session, server)
+
+    stored = json.loads(gzip.decompress(encoded.body_gz))
+    assert _rpz(stored["blocklists"]) == _EXPECTED_RPZ
+    assert encoded.etag == reference.etag
+
+
+async def test_the_preview_shows_the_group_lists_in_geo_views_6081(
+    db_session: AsyncSession,
+) -> None:
+    _grp, server = await _geo_group_with_operator_view(db_session)
+    bundle = await build_dataclass_bundle(db_session, server)
+    assert {b.view_name for b in bundle.blocklists} == {"internal", None}
+
+    conf = BIND9Driver().render_server_config(server, ServerOptions(), bundle=bundle)
+    blocks = {b.split('"', 1)[0]: b for b in conf.split('\nview "')[1:]}
+    for name in ("spatium-geo-1", GEO_DEFAULT_VIEW):
+        assert 'response-policy { zone "spatium-blocklist.rpz."; }' in blocks[name]
+    assert 'zone "spatium-blocklist.rpz."' not in blocks["internal"]
+
+
+async def test_a_view_list_alone_adds_no_group_zone_6081(db_session: AsyncSession) -> None:
+    """A geo view serves none of an operator view's records, nor its lists."""
+    _grp, server = await _geo_group_with_operator_view(db_session, group_list=False)
+    bundle = await build_agent_bundle(db_session, server)
+    assert _rpz(bundle["blocklists"]) == {"internal": {"view.example"}}
+
+
+async def test_memory_estimate_counts_the_geo_views_copies_6081(
+    db_session: AsyncSession,
+) -> None:
+    grp, _server = await _geo_group_with_operator_view(db_session)
+    est = await group_memory_estimate(db_session, grp.id)
+    assert est is not None
+    assert [(r.zone, r.views) for r in est.rpz] == [
+        ("spatium-blocklist-internal.rpz.", ("internal",)),
+        ("spatium-blocklist.rpz.", ("spatium-geo-1", GEO_DEFAULT_VIEW)),
+    ]

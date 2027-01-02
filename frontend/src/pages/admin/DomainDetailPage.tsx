@@ -29,6 +29,7 @@ import {
   lookupErrorText,
   manualRefreshText,
   notPublished,
+  registryAnswered,
   whoisNaText,
 } from "@/lib/domainWhois";
 import { CertsCompactTable } from "@/pages/network/CertificatesPage";
@@ -36,6 +37,7 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
+import { RecordReadError } from "@/components/ui/list-read-error";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -56,7 +58,9 @@ function fmt(iso: string | null | undefined): string {
 /** A registration fact, or why there is none. */
 function fact(domain: Domain, field: string, value: string | null): string {
   if (value) return value;
-  return notPublished(domain, field) ? NOT_PUBLISHED : "—";
+  if (notPublished(domain, field)) return NOT_PUBLISHED;
+  // #6255 — a dash would read as "the registry has none".
+  return registryAnswered(domain) ? "—" : "Not checked";
 }
 
 function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
@@ -183,12 +187,21 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
     domain.expected_nameservers.map((ns) => ns.toLowerCase()),
   );
   const actual = domain.actual_nameservers ?? [];
+  // #6189, #6255 — with no lookup, or none answered yet, there is nothing to
+  // compare, so neither verdict.
+  const noService = domain.whois_state === "n/a";
+  const unobservable =
+    actual.length === 0 && (noService || !registryAnswered(domain));
 
   return (
     <div className="rounded-lg border bg-card p-5">
       <div className="mb-4 flex items-center gap-2">
         <h2 className="text-sm font-semibold">Nameserver Configuration</h2>
-        {domain.nameserver_drift ? (
+        {unobservable ? (
+          <span className="rounded bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            Not checked
+          </span>
+        ) : domain.nameserver_drift ? (
           <span className="inline-flex items-center gap-1 rounded bg-red-100 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/30 dark:text-red-400">
             <AlertTriangle className="h-3 w-3" />
             Drift detected
@@ -222,7 +235,9 @@ function NameserverDiffPanel({ domain }: { domain: Domain }) {
           </p>
           {actual.length === 0 ? (
             <p className="text-xs text-muted-foreground/70">
-              Not yet observed — refresh WHOIS to populate.
+              {noService
+                ? "Not available — there is no RDAP lookup for this name."
+                : "Not yet observed — refresh WHOIS to populate."}
             </p>
           ) : (
             <div className="flex flex-wrap gap-1.5">
@@ -415,15 +430,16 @@ function CertificatesTab({ domainId }: { domainId: string }) {
 // ── Alert history tab ────────────────────────────────────────────────────────
 
 function AlertHistoryTab({ domainId }: { domainId: string }) {
-  const { data: allEvents = [], isLoading } = useQuery({
-    queryKey: ["alert-events-all"],
-    queryFn: () => alertsApi.listEvents({ limit: 500 }),
+  const { data: events = [], isLoading } = useQuery({
+    queryKey: ["alert-events", { subject: "domain", id: domainId }],
+    // Asked for by subject: newer alerts of other kinds hide none (#6811).
+    queryFn: () =>
+      alertsApi.listEvents({
+        subject_type: "domain",
+        subject_id: domainId,
+        limit: 500,
+      }),
   });
-
-  // Filter client-side to events for this domain.
-  const events = allEvents.filter(
-    (e) => e.subject_type === "domain" && e.subject_id === domainId,
-  );
 
   return (
     <div className="rounded-lg border bg-card">
@@ -508,6 +524,7 @@ export function DomainDetailPage() {
     data: domain,
     isLoading,
     isError,
+    error,
   } = useQuery({
     queryKey: ["domain", id],
     queryFn: () => domainsApi.get(id),
@@ -541,7 +558,13 @@ export function DomainDetailPage() {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
         <AlertTriangle className="h-8 w-8" />
-        <p className="text-sm">Domain not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this domain"
+            notFound="Domain not found."
+          />
+        </p>
         <Link
           to="/admin/domains"
           className="text-sm text-primary hover:underline"
@@ -642,7 +665,7 @@ export function DomainDetailPage() {
             <InfoRow
               label="DNSSEC"
               value={
-                domain.dnssec_signed ? (
+                domain.dnssec_status === "signed" ? (
                   <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     Signed
@@ -650,12 +673,12 @@ export function DomainDetailPage() {
                 ) : (
                   <span className="text-muted-foreground">
                     {/* Before any registry has answered, "Unsigned" would
-                        be a claim nobody has checked (#6190). */}
+                        be a claim nobody has checked (#6190, #6255). */}
                     {notPublished(domain, "dnssec_signed")
                       ? NOT_PUBLISHED
-                      : domain.data_source
+                      : domain.dnssec_status === "unsigned"
                         ? "Unsigned"
-                        : "—"}
+                        : "Not checked"}
                   </span>
                 )
               }

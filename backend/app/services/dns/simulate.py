@@ -1080,21 +1080,10 @@ async def simulate_query(
     rpz_on = rec_ok and cache_ok
 
     # 4. response policy
-    if chosen is None:
+    if chosen is None or chosen.get("id") is None:
+        # A geo view has no lists of its own: the bundle ships the group's
+        # policy zone for it even when every operator view has one (#6081).
         lists = await effective_lists_for_group(db, group.id)
-    elif chosen.get("id") is None:
-        # A geo view has no lists of its own, and the bundle ships the group's
-        # policy zone only when some operator view has no zone of its own. Every
-        # view's zone folds the group's lists in, so with operator views a geo
-        # view gets no policy at all.
-        lists = [] if view_rows else await effective_lists_for_group(db, group.id)
-        if view_rows and any(
-            bl.enabled for bl in await effective_lists_for_group(db, group.id) or []
-        ):
-            ctx.note(
-                f"The geo view `{view_name}` gets no blocking list: with operator views in "
-                "the group, the group's lists are not rendered for geo views."
-            )
     else:
         lists = await effective_lists_for_view(db, chosen["id"])
     # The zone options of the merged policy zone, as the bundle ships them.

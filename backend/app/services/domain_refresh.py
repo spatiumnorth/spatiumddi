@@ -30,10 +30,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
+from app.db import task_connect_args
 from app.models.domain import Domain
 from app.services import registry_rdap, whois
 from app.services.dns.name_scope import classify_zone_name
@@ -99,6 +103,46 @@ def unpublished_fields(data_source: str | None, whois_data: Any) -> list[str]:
     return [f for f in fields if isinstance(f, str)] if isinstance(fields, list) else []
 
 
+DnssecStatus = Literal["signed", "unsigned", "unknown"]
+
+
+async def forget_unanswered_dnssec(db_url: str) -> None:
+    """After a backup restore: an archive from before #6255 stores ``false``
+    for domains no registry had answered for. Put them back to NULL and drop
+    the alert baselines recorded from that ``false``.
+
+    Migration ``7c4031f46ffc`` does the same on an upgrade. It cannot be relied on here:
+    a selective restore loads old rows into the current schema.
+    """
+    engine = create_async_engine(db_url, poolclass=NullPool, connect_args=task_connect_args())
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE domain SET dnssec_signed = NULL WHERE NOT dnssec_signed "
+                    "AND (whois_data IS NULL OR jsonb_typeof(whois_data) = 'null')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "DELETE FROM alert_event e USING alert_rule r, domain d "
+                    "WHERE r.id = e.rule_id AND r.rule_type = 'domain_dnssec_status_changed' "
+                    "AND e.subject_id = d.id::text AND d.dnssec_signed IS NULL "
+                    "AND e.last_observed_value->>'from' IS NULL"
+                )
+            )
+    finally:
+        await engine.dispose()
+
+
+def dnssec_status(dnssec_signed: bool | None) -> DnssecStatus:
+    """The column as API clients and the Copilot read it. ``unknown`` until a
+    registry has answered (#6255)."""
+    if dnssec_signed is None:
+        return "unknown"
+    return "signed" if dnssec_signed else "unsigned"
+
+
 @dataclass(frozen=True)
 class DomainRefreshResult:
     """Outcome of a single :func:`refresh_one_domain` call.
@@ -124,8 +168,9 @@ class DomainRefreshResult:
     nameserver_drift_before: bool
     nameserver_drift_after: bool
     nameserver_drift_changed: bool
-    dnssec_signed_before: bool
-    dnssec_signed_after: bool
+    # None until a registry has answered (#6255).
+    dnssec_signed_before: bool | None
+    dnssec_signed_after: bool | None
     dnssec_signed_changed: bool
     # #6190 — a registry IANA's RDAP list does not name. ``lookup_error`` is why
     # it produced nothing; ``registry_lookup`` is True when its limits apply.
@@ -258,7 +303,7 @@ def _leave_to_a_person(
         # Left by a release with no WHOIS lookup. Nothing is unreachable.
         domain.whois_state = "unknown"
     drift = bool(domain.nameserver_drift)
-    signed = bool(domain.dnssec_signed)
+    signed = domain.dnssec_signed
     return DomainRefreshResult(
         rdap_reachable=False,
         skipped_reason=(
@@ -311,7 +356,7 @@ async def refresh_one_domain(
     state_before = domain.whois_state
     registrar_before = domain.registrar
     drift_before = bool(domain.nameserver_drift)
-    dnssec_before = bool(domain.dnssec_signed)
+    dnssec_before = domain.dnssec_signed
 
     # #986 — a name with no registry behind it can never have RDAP data.
     # Skip the call rather than making it and reporting "no RDAP server"
@@ -326,16 +371,20 @@ async def refresh_one_domain(
     # special-use namespaces and in-addr.arpa, which no registry has ever
     # served and none ever will, so no outbound call is made at all.
     #
-    # ``undelegated`` is NOT settled locally, because our TLD list is the
+    # Everything else is NOT settled locally, because our TLD list is the
     # one bundled with this release plus whatever the operator last
     # refreshed — a snapshot, not the truth. A TLD delegated since that
     # snapshot classifies ``undelegated`` here while RDAP would answer
     # perfectly well, and skipping it would freeze ``expires_at`` forever
     # with ``domain_expiring`` alerts sitting on data that never updates.
     # So the decision is handed to the LIVE bootstrap registry, which is
-    # authoritative and self-heals. ``unknown`` (IANA unreachable) falls
-    # through to the lookup deliberately: it must never be read as "no
-    # registry exists", which would mark the whole estate n/a in one tick.
+    # authoritative and self-heals: a TLD that gains RDAP is picked up at the
+    # next refresh. ``unknown`` (IANA unreachable) is stored as
+    # ``unreachable``: it must never be read as "no registry exists", which
+    # would mark the whole estate n/a in one tick.
+    #
+    # A skip leaves the registration facts alone, so a row whose TLD drops
+    # out of the bootstrap keeps its last known expiry date.
     #
     # The privacy win survives — a `.lan` name still reaches no registry,
     # since the bootstrap is a cached GET of one static public file that
@@ -346,10 +395,15 @@ async def refresh_one_domain(
     # undelegated one.
     scope = classify_zone_name(domain.name, tlds=tlds)
     skip_scope: str | None = None
+    service: str | None = None
     if scope.scope in ("reserved", "reverse"):
         skip_scope = scope.scope
-    elif scope.scope == "undelegated" and await rdap_service_state(domain.name) == "absent":
-        skip_scope = scope.scope
+    else:
+        service = await rdap_service_state(domain.name)
+        # A public TLD with no RDAP service is not skipped: the WHOIS
+        # fallback below asks it (#6190).
+        if service == "absent" and scope.scope != "public":
+            skip_scope = scope.scope
 
     if skip_scope is not None:
         domain.whois_last_checked_at = when
@@ -357,7 +411,10 @@ async def refresh_one_domain(
         domain.whois_state = "n/a"
         domain.lookup_error = None
         domain.lookup_server = None
-        # One reason per scope. "not under a delegated top-level domain" is
+        # A row that was never looked up has nothing to drift from.
+        if not domain.actual_nameservers:
+            domain.nameserver_drift = False
+        # One reason per scope. "not in the list of top-level domains" is
         # true of `.lan` and FALSE of the other two: `example.com` is under
         # `.com` and `10.in-addr.arpa` under `.arpa`, both delegated. They
         # are skipped because nothing *registers* them, which is a different
@@ -381,9 +438,12 @@ async def refresh_one_domain(
                 "is no registration to look up."
             )
         else:
+            # Our TLD list is a snapshot, so say only what it and IANA show.
+            tld = domain.name.rstrip(".").rsplit(".", 1)[-1]
             reason = (
-                f"{domain.name} is not under a delegated top-level domain — "
-                "there is no registry to query."
+                f"{domain.name}: .{tld} is not in SpatiumDDI's list of top-level "
+                "domains and IANA names no RDAP server for it, so there is nothing "
+                "to query."
             )
         logger.info("domain_rdap_skipped", domain=domain.name, name_scope=skip_scope)
         return DomainRefreshResult(
@@ -397,15 +457,16 @@ async def refresh_one_domain(
             registrar_changed=False,
             nameserver_drift_before=drift_before,
             nameserver_drift_after=bool(domain.nameserver_drift),
-            nameserver_drift_changed=False,
+            nameserver_drift_changed=(drift_before != bool(domain.nameserver_drift)),
             dnssec_signed_before=dnssec_before,
-            dnssec_signed_after=bool(domain.dnssec_signed),
+            dnssec_signed_after=domain.dnssec_signed,
             dnssec_signed_changed=False,
         )
 
-    outcome = Outcome(parsed=await lookup_domain(domain.name))
+    # No bootstrap, or no server in it: nothing for the RDAP lookup to ask.
+    no_server = service in ("unknown", "absent")
+    outcome = Outcome(parsed=None if no_server else await lookup_domain(domain.name))
     if outcome.parsed is None and scope.scope == "public":
-        service = await rdap_service_state(domain.name)
         if not requested_by_person and service != "present" and whois.is_manual_only(domain.name):
             return _leave_to_a_person(domain, interval_hours=interval_hours, when=when)
         if service == "absent":
@@ -445,6 +506,9 @@ async def refresh_one_domain(
 
     if outcome.skipped is not None:
         domain.whois_state = "n/a"
+        # A row that was never looked up has nothing to drift from.
+        if not domain.actual_nameservers:
+            domain.nameserver_drift = False
         logger.info("domain_whois_skipped", domain=domain.name, reason=outcome.error)
     elif outcome.error == "deferred":
         # The per-server queue was full. Nothing was asked, so the row keeps
@@ -492,7 +556,7 @@ async def refresh_one_domain(
     state_after = domain.whois_state
     registrar_after = domain.registrar
     drift_after = bool(domain.nameserver_drift)
-    dnssec_after = bool(domain.dnssec_signed)
+    dnssec_after = domain.dnssec_signed
 
     return DomainRefreshResult(
         rdap_reachable=parsed is not None,
@@ -514,7 +578,8 @@ async def refresh_one_domain(
         nameserver_drift_changed=(drift_before != drift_after),
         dnssec_signed_before=dnssec_before,
         dnssec_signed_after=dnssec_after,
-        dnssec_signed_changed=(parsed is not None and dnssec_before != dnssec_after),
+        # The first answer is not a change: there was nothing to change from.
+        dnssec_signed_changed=(dnssec_before is not None and dnssec_before != dnssec_after),
     )
 
 
@@ -549,7 +614,10 @@ __all__ = [
     "whois_na_reason",
     "manual_refresh_only",
     "unpublished_fields",
+    "DnssecStatus",
     "DomainRefreshResult",
+    "dnssec_status",
+    "forget_unanswered_dnssec",
     "refresh_one_domain",
     "build_refresh_audit_payload",
 ]

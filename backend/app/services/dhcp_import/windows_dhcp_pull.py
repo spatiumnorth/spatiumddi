@@ -7,6 +7,10 @@ methods — the driver already speaks ``Get-DhcpServerv4Scope`` +
 the importer just iterates ``get_scopes()`` and reshapes the neutral
 dicts into the canonical IR.
 
+The server's own options (Server Options) are a second read, once per server
+(#6987): each scope gets those it does not set itself, as its clients do on
+Windows.
+
 Windows DHCP is IPv4-only in our driver, so every imported scope is
 ``ipv4``. Option names already arrive in SpatiumDDI's canonical
 vocabulary (the driver's ``_translate_options`` did the option-id →
@@ -17,9 +21,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.dns_names import reported_reservation_name
 from app.drivers.dhcp.windows import WindowsDHCPReadOnlyDriver
+from app.services.dhcp.normalize import distinct_client_id
 
 from .canonical import (
+    SERVER_OPTIONS_NOTE,
     ImportedPool,
     ImportedReservation,
     ImportedScope,
@@ -33,7 +40,9 @@ class WindowsDHCPImportError(RuntimeError):
     (WinRM transport, auth, or PowerShell error)."""
 
 
-def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
+def _scope_from_dict(
+    raw: dict[str, Any], server_options: dict[str, Any] | None = None
+) -> ImportedScope | None:
     cidr = raw.get("subnet_cidr")
     if not cidr:
         return None
@@ -54,6 +63,11 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
                 f"Range {p.get('start_ip')!r}-{p.get('end_ip')!r} not imported: "
                 "the server reported no start or end address."
             )
+    own = dict(raw.get("options") or {})
+    inherited = {k: v for k, v in (server_options or {}).items() if k not in own}
+    options = {**inherited, **own}
+    if inherited:
+        parse_warnings.append(f"{SERVER_OPTIONS_NOTE}{', '.join(sorted(inherited))}.")
     reservations: list[ImportedReservation] = []
     for s in raw.get("statics") or []:
         mac = normalise_mac(s.get("mac_address"))
@@ -63,9 +77,17 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
             ImportedReservation(
                 ip_address=str(s["ip_address"]),
                 mac_address=mac,
-                hostname=str(s.get("hostname") or ""),
-                client_id=s.get("client_id"),
+                # #6196 — without the scope's domain, which Windows appends.
+                hostname=reported_reservation_name(
+                    s.get("hostname"), None, [options.get("domain-name")]
+                ),
+                client_id=distinct_client_id(mac, s.get("client_id")),
             )
+        )
+    if not raw.get("lease_time", 86400):
+        found = "an unlimited lease" if raw.get("lease_unlimited") else "no lease time"
+        parse_warnings.append(
+            f"The server has {found} for this scope; it is imported with 86400 seconds."
         )
     return ImportedScope(
         subnet_cidr=str(cidr),
@@ -74,7 +96,8 @@ def _scope_from_dict(raw: dict[str, Any]) -> ImportedScope | None:
         description=str(raw.get("description") or ""),
         lease_time=int(raw.get("lease_time") or 86400),
         is_active=bool(raw.get("is_active", True)),
-        options=dict(raw.get("options") or {}),
+        options=options,
+        server_options=sorted(inherited),
         pools=pools,
         reservations=reservations,
         parse_warnings=parse_warnings,
@@ -95,10 +118,12 @@ async def parse_windows_dhcp_server(server: Any) -> ImportPreview:
     except Exception as exc:  # noqa: BLE001 — surface any WinRM/PS error
         raise WindowsDHCPImportError(f"Windows DHCP pull failed: {exc}") from exc
 
+    server_read = await driver.get_server_options(server)
+
     scopes: list[ImportedScope] = []
     warnings: list[str] = []
     for raw in raw_scopes:
-        scope = _scope_from_dict(raw)
+        scope = _scope_from_dict(raw, server_read["options"])
         if scope is not None:
             scopes.append(scope)
 
@@ -109,6 +134,18 @@ async def parse_windows_dhcp_server(server: Any) -> ImportPreview:
         warnings.append(
             f"{raw_option_scopes} scope(s) carry non-standard DHCP options preserved as "
             "raw 'opt-<id>' values — review them after import."
+        )
+
+    if not server_read["ok"]:
+        warnings.append(
+            "The server's own options (Server Options) could not be read, so the scopes "
+            "carry only their scope options. Options set for the whole server, such as DNS "
+            f"servers, are missing: {server_read['error']}"
+        )
+    if scopes:
+        warnings.append(
+            "Options set in Windows DHCP policies, on reservations, or for a vendor or user "
+            "class are not read."
         )
 
     af_hist = {"ipv4": len(scopes)} if scopes else {}
@@ -122,4 +159,5 @@ async def parse_windows_dhcp_server(server: Any) -> ImportPreview:
         total_pools=sum(len(s.pools) for s in scopes),
         total_reservations=sum(len(s.reservations) for s in scopes),
         address_family_histogram=af_hist,
+        source_server_id=server.id,
     )

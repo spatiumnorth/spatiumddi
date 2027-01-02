@@ -26,10 +26,44 @@ import { useEffect, useRef } from "react";
  *     // placeholder: mustEnter ? reask.placeholder : "(stored)"
  *     // Save disabled when mustEnter && !secret.trim()
  *
+ * Checking the server's certificate less strictly asks the same way: pass
+ * ``tls`` with what the row holds and what the form says. That path only
+ * marks the credential required; it does not call ``onChange``, so a
+ * credential already typed is kept.
+ *
  * The server's 422 stays the backstop.
  */
 export const REASK_HINT = "Re-enter the credential for the new address.";
 export const REASK_PLACEHOLDER = "re-enter for the new address";
+export const REASK_TLS_HINT =
+  "Re-enter the credential: the certificate will be checked less strictly.";
+export const REASK_TLS_PLACEHOLDER = "re-enter to change TLS checking";
+
+/** The TLS settings of an edit form. Leave out what the form does not have. */
+export interface TlsEdit {
+  stored: { useTls?: boolean; verifyTls?: boolean; transport?: string };
+  useTls?: boolean;
+  verifyTls?: boolean;
+  /** A newly pasted CA bundle; blank keeps the stored one. */
+  caBundle?: string;
+  transport?: string;
+}
+
+/** Mirrors ``weakened_tls`` in the API's stored-credential guard. */
+export function weakensTls(tls: TlsEdit): boolean {
+  const storedUse = tls.stored.useTls ?? true;
+  const storedVerify = tls.stored.verifyTls ?? true;
+  const use = tls.useTls ?? storedUse;
+  const verify = tls.verifyTls ?? storedVerify;
+  if (storedUse && !use) return true;
+  if (storedUse && storedVerify && (!verify || !!tls.caBundle?.trim()))
+    return true;
+  return (
+    tls.transport === "basic" &&
+    tls.stored.transport !== "basic" &&
+    !(use && verify)
+  );
+}
 
 export interface CredentialReask {
   /** A destination field differs from the value the row was opened with. */
@@ -43,28 +77,32 @@ export interface CredentialReask {
 export function useCredentialReask(
   destination: Record<string, unknown>,
   baseline: Record<string, unknown> | null | undefined,
-  onChange?: (reask: boolean) => void,
+  onChange?: (moved: boolean) => void,
+  tls?: TlsEdit | null,
 ): CredentialReask {
-  const reask =
+  const moved =
     !!baseline &&
     Object.keys(baseline).some(
       (k) => String(destination[k] ?? "") !== String(baseline[k] ?? ""),
     );
 
-  const prev = useRef(reask);
+  const weaker = !!baseline && !!tls && weakensTls(tls);
+  const reask = moved || weaker;
+
+  const prev = useRef(moved);
   const cb = useRef(onChange);
   cb.current = onChange;
   useEffect(() => {
-    if (prev.current !== reask) {
-      prev.current = reask;
-      cb.current?.(reask);
+    if (prev.current !== moved) {
+      prev.current = moved;
+      cb.current?.(moved);
     }
-  }, [reask]);
+  }, [moved]);
 
   return {
     reask,
     asks: (stored) => reask && !!stored,
-    hint: REASK_HINT,
-    placeholder: REASK_PLACEHOLDER,
+    hint: moved || !weaker ? REASK_HINT : REASK_TLS_HINT,
+    placeholder: moved || !weaker ? REASK_PLACEHOLDER : REASK_TLS_PLACEHOLDER,
   };
 }

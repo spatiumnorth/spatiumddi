@@ -119,14 +119,14 @@ def register(cfg: AgentConfig, *, max_attempts: int | None = None) -> tuple[str,
                 log.error(
                     "register_duplicate_agent_instance",
                     instance=AGENT_INSTANCE,
-                    body=resp.text[:400],
+                    body=resp.text[:1000],
                     retry_in_seconds=DUPLICATE_INSTANCE_BACKOFF,
                 )
                 if max_attempts is not None and attempts >= max_attempts:
                     raise RegisterFailed("duplicate agent instance")
                 time.sleep(DUPLICATE_INSTANCE_BACKOFF + random.uniform(0, 2))
                 continue
-            log.warning("register_failed", status=resp.status_code, body=resp.text[:400])
+            log.warning("register_failed", status=resp.status_code, body=resp.text[:1000])
         except httpx.HTTPError as e:
             log.warning("register_http_error", error=str(e))
         if max_attempts is not None and attempts >= max_attempts:

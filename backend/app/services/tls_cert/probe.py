@@ -47,6 +47,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
 from OpenSSL import SSL, crypto
+from sqlalchemy import select as sa_select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exc_text import describe_exc
@@ -132,6 +133,9 @@ class ProbeResult:
     fingerprint_changed: bool
     state_changed: bool
     chain_valid_changed: bool
+    #: The target was pointed elsewhere (or deleted) while it was checked, so
+    #: nothing was written.
+    discarded: bool = False
 
     @property
     def any_meaningful_change(self) -> bool:
@@ -409,6 +413,16 @@ def fetch_endpoint(
 ) -> ProbeOutcome:
     """Synchronous two-pass probe. Run under ``asyncio.to_thread``."""
     sni = server_name or host
+    # A name with an empty or over-long label makes the resolver and the ssl
+    # module raise instead of failing, so say so as this target's result (#6996).
+    for label, name in (("Host", host), ("Server name", sni)):
+        try:
+            name.encode("idna")
+            valid = not name.startswith(".")
+        except UnicodeError:
+            valid = False
+        if not valid:
+            return _failure(f"{label} {name!r} is not a valid host name; correct it on the target")
 
     # Resolve ONCE and pin the IP we connect to (DNS-rebinding-safe).
     connect_ip, resolve_err = _resolve_safe_ip(host)
@@ -478,15 +492,38 @@ async def probe_one(
     default_interval_hours: int,
     now: datetime | None = None,
 ) -> ProbeResult:
-    """Probe one target, write a probe row + update the target. No commit."""
+    """Probe one target, write a probe row + update the target. No commit.
+
+    The row is locked from after the network I/O until the caller commits, and
+    the result is discarded if the endpoint changed meanwhile (#7023)."""
     import asyncio  # noqa: PLC0415 — local import keeps module import cheap
 
     when = now or datetime.now(UTC)
+    endpoint = (target.host, target.port, target.server_name)
+
+    outcome = await asyncio.to_thread(fetch_endpoint, *endpoint)
+
+    current = await db.scalar(
+        sa_select(TLSCertTarget)
+        .where(TLSCertTarget.id == target.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if current is None or (current.host, current.port, current.server_name) != endpoint:
+        return ProbeResult(
+            target_id=target.id,
+            ok=False,
+            state=STATE_UNKNOWN if current is None else current.state,
+            error="the target was changed while it was being checked; the result was discarded",
+            fingerprint_changed=False,
+            state_changed=False,
+            chain_valid_changed=False,
+            discarded=True,
+        )
+
     prev_fp = target.fingerprint_sha256
     prev_state = target.state
     prev_chain_valid = target.chain_valid
-
-    outcome = await asyncio.to_thread(fetch_endpoint, target.host, target.port, target.server_name)
 
     hours = target.interval_hours or default_interval_hours
     hours = max(1, min(168, hours))
