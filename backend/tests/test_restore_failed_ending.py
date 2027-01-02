@@ -8,6 +8,7 @@ its transaction that the database agrees with."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shutil
 import uuid
 from typing import Any
@@ -42,7 +43,17 @@ async def _sleeping() -> int:
 
 async def _until_asleep() -> None:
     async with asyncio.timeout(20):
-        while not await _sleeping():
+        while True:
+            # A replay begins by ending every other session of the database,
+            # which can be the one that asks here.
+            with contextlib.suppress(
+                asyncpg.PostgresConnectionError,
+                asyncpg.AdminShutdownError,
+                asyncpg.InterfaceError,
+                OSError,
+            ):
+                if await _sleeping():
+                    return
             await asyncio.sleep(0.1)
 
 

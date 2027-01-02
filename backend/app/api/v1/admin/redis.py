@@ -24,7 +24,7 @@ from pydantic import BaseModel
 from app.api.deps import SuperAdmin
 from app.config import settings
 from app.core.agent_wake import get_wake_metrics
-from app.core.redis_client import is_sentinel_url, make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, is_sentinel_url, make_async_redis
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -112,7 +112,11 @@ async def redis_overview(_: SuperAdmin) -> RedisOverview:
     clients, throughput, replication. Degrade-friendly."""
     client = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=_CONNECT_TIMEOUT)
+        client = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=_CONNECT_TIMEOUT,
+            socket_timeout=ANSWER_TIMEOUT_SECONDS,
+        )
         info: dict[str, Any] = await client.info()
         replicas: list[ReplicaRow] = []
         connected_replicas = _to_int(info.get("connected_slaves"))
@@ -160,7 +164,11 @@ async def redis_keyspace(_: SuperAdmin) -> KeyspaceResponse:
     """Per-db key + volatile-key counts from ``INFO keyspace``."""
     client = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=_CONNECT_TIMEOUT)
+        client = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=_CONNECT_TIMEOUT,
+            socket_timeout=ANSWER_TIMEOUT_SECONDS,
+        )
         info: dict[str, Any] = await client.info("keyspace")
         dbs = [
             KeyspaceDb(

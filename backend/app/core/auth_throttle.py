@@ -68,6 +68,8 @@ import hashlib
 import ipaddress
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,7 +77,11 @@ import structlog
 
 from app.config import settings
 from app.core.auth.name_fold import taken_key
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import (
+    ANSWER_TIMEOUT_SECONDS,
+    OPERATION_TIMEOUT_SECONDS,
+    make_async_redis,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -181,6 +187,24 @@ return n
 """
 
 
+@asynccontextmanager
+async def _throttle_redis(*, bounded: bool = True) -> AsyncIterator[Any]:
+    """The Redis client every throttle here uses, and closes on the way out.
+
+    A Redis that accepts the connection and does not answer counts as down: the
+    block raises, and the throttle's own ``except`` lets through or refuses as
+    it does then. ``OPERATION_TIMEOUT_SECONDS`` is for the whole block; a caller
+    that waits between commands passes ``bounded=False`` and limits each one."""
+    async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS if bounded else None):
+        r = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
+        try:
+            yield r
+        finally:
+            await r.aclose()
+
+
 async def incr_with_window(r: Any, key: str, window_seconds: int) -> int:
     """Count one hit against ``key`` in a fixed ``window_seconds`` window and
     return the new count. Atomic; never leaves ``key`` without an expiry.
@@ -216,12 +240,9 @@ async def login_rate_limited(ip: str | None) -> bool:
         return False
     key = f"login_rl:{login_throttle_key(ip)}"
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             count = await incr_with_window(r, key, _LOGIN_RL_WINDOW_SECONDS)
             return int(count) > _LOGIN_RL_MAX
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — throttle must never break login
         logger.warning("login_rate_limit_redis_unavailable", error=str(exc))
         return False
@@ -234,6 +255,8 @@ async def login_rate_limited(ip: str | None) -> bool:
 # own budget is not charged to the install-wide one, so hammering one name
 # cannot spend everyone's budget on its own; a request the install-wide
 # budget refuses gives the username its attempt back.
+# An admitted attempt also leaves KEYS[3], for a caller that stopped waiting
+# for the answer (``_LOGIN_REFUND_UNANSWERED_LUA``).
 # Returns {allowed, username_charged, global_charged, retry_after_ms}: the
 # refusing key's PTTL in MILLISECONDS, rounded up to a header by
 # ``retry_after_from_pttl_ms`` (#3633).
@@ -261,10 +284,38 @@ if mg > 0 then
     end
     return {0, 0, 0, redis.call('PTTL', KEYS[2])}
   end
+  redis.call('SET', KEYS[3], uc .. '1', 'EX', ARGV[4])
   return {1, uc, 1, 0}
 end
+redis.call('SET', KEYS[3], uc .. '0', 'EX', ARGV[4])
 return {1, uc, 0, 0}
 """
+
+# Give back an attempt whose claim went unanswered, if Redis did take it.
+# KEYS = {username, global, marker}.
+_LOGIN_REFUND_UNANSWERED_LUA = """
+local charged = redis.call('GET', KEYS[3])
+if not charged then
+  return 0
+end
+redis.call('DEL', KEYS[3])
+for i = 1, 2 do
+  if string.sub(charged, i, i) == '1' then
+    local v = redis.call('GET', KEYS[i])
+    if v and tonumber(v) > 0 then
+      redis.call('DECR', KEYS[i])
+    end
+  end
+end
+return 1
+"""
+
+# How long that marker is kept: longer than any sign-in takes.
+_LOGIN_CLAIM_MARKER_SECONDS = 120
+
+
+def _login_claim_key(attempt_id: str) -> str:
+    return f"login_claim:{attempt_id}"
 
 
 def retry_after_from_pttl_ms(pttl_ms: int, fallback: int) -> int:
@@ -284,12 +335,14 @@ def retry_after_from_pttl_ms(pttl_ms: int, fallback: int) -> int:
 class LoginClaim:
     """The outcome of ``claim_login_attempt``. ``allowed`` False carries the
     seconds until the refusing window ends; the ``*_charged`` flags say what
-    ``refund_login_attempt`` has to give back."""
+    ``refund_login_attempt`` has to give back. ``unanswered`` is the id of a
+    claim that was sent and not answered, which Redis may still count."""
 
     allowed: bool
     retry_after: int = 0
     username_charged: bool = False
     global_charged: bool = False
+    unanswered: str | None = None
 
 
 _LOGIN_CLAIM_OPEN = LoginClaim(allowed=True)
@@ -321,23 +374,27 @@ async def claim_login_attempt(username: str) -> LoginClaim:
     if max_user <= 0 and max_global <= 0:
         return _LOGIN_CLAIM_OPEN
     user_key, global_key = _login_fail_keys(username)
+    attempt_id = uuid.uuid4().hex
+    sent = False
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
+            # Ask first: a Redis that is silent is then sent no claim.
+            await r.ping()
+            sent = True
             allowed, user_charged, global_charged, ttl = await r.eval(
                 _LOGIN_CLAIM_LUA,
-                2,
+                3,
                 user_key,
                 global_key,
+                _login_claim_key(attempt_id),
                 LOGIN_FAIL_WINDOW_SECONDS,
                 max_user,
                 max_global,
+                _LOGIN_CLAIM_MARKER_SECONDS,
             )
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — throttle must never break login
         logger.warning("login_fail_ceiling_redis_unavailable", error=str(exc))
-        return _LOGIN_CLAIM_OPEN
+        return LoginClaim(allowed=True, unanswered=attempt_id) if sent else _LOGIN_CLAIM_OPEN
     if int(allowed):
         return LoginClaim(
             allowed=True,
@@ -359,15 +416,20 @@ async def refund_login_attempt(username: str, claim: LoginClaim) -> None:
         for k, charged in ((user_key, claim.username_charged), (global_key, claim.global_charged))
         if charged
     ]
-    if not keys:
+    if not keys and claim.unanswered is None:
         return
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
+            if claim.unanswered is not None:
+                await r.eval(
+                    _LOGIN_REFUND_UNANSWERED_LUA,
+                    3,
+                    user_key,
+                    global_key,
+                    _login_claim_key(claim.unanswered),
+                )
             for key in keys:
                 await r.eval(_REFUND_LUA, 1, key)
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — a lost refund only costs one attempt
         logger.warning("login_fail_ceiling_redis_unavailable", error=str(exc))
 
@@ -381,7 +443,9 @@ async def clear_login_throttle(username: str) -> None:
     Best-effort: with Redis down nothing is counted against anybody."""
     user_key, _global_key = _login_fail_keys(username)
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r: Any = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             # A Redis that accepts and never answers must not hold the command
             # (#7537); one limit over the client's own retries and Sentinel.
@@ -410,12 +474,9 @@ async def e911_self_query_rate_limited(ip: str | None) -> bool:
         return True
     key = f"e911_self_rl:{ip}"
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             count = await incr_with_window(r, key, _E911_SELF_RL_WINDOW_SECONDS)
             return int(count) > _E911_SELF_RL_MAX
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — see the fail-closed note above
         logger.warning("e911_self_query_rate_limit_redis_unavailable", error=str(exc))
         return True
@@ -438,12 +499,9 @@ async def e911_lookup_log_rate_limited(actor: str, budget: int) -> bool:
     """
     key = f"e911_log_rl:{actor}"
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             count = await incr_with_window(r, key, _E911_LOG_RL_WINDOW_SECONDS)
             return int(count) > budget
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — fail open, see above
         logger.warning("e911_lookup_log_rate_limit_redis_unavailable", error=str(exc))
         return False
@@ -454,11 +512,8 @@ async def e911_lookup_retry_after(actor: str) -> int:
     ``Retry-After`` header. Falls back to the full window when it cannot be
     read: a client told to wait a bit too long is better than one told 0."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             pttl = int(await r.pttl(f"e911_log_rl:{actor}"))
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — see above
         logger.warning("e911_lookup_retry_after_redis_unavailable", error=str(exc))
         return _E911_LOG_RL_WINDOW_SECONDS
@@ -477,14 +532,11 @@ async def mfa_challenge_consume(jti: str | None) -> bool:
         return True
     key = _mfa_challenge_used_key(jti)
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             # SET key 1 EX ttl NX — returns truthy only when the key did
             # not already exist, i.e. this is the first (winning) claim.
             ok = await r.set(key, "1", ex=_MFA_USED_TTL_SECONDS, nx=True)
             return bool(ok)
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — never block MFA on a Redis blip
         logger.warning("mfa_replay_guard_redis_unavailable", error=str(exc))
         return True
@@ -508,14 +560,11 @@ async def mfa_challenge_spent(jti: str | None) -> bool:
     if not jti:
         return False
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             if await r.exists(_mfa_challenge_used_key(jti)):
                 return True
             fails = await r.get(_mfa_challenge_fail_key(jti))
             return fails is not None and int(fails) >= MFA_CHALLENGE_FAIL_MAX
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — the DB-side budget is the hard bound
         logger.warning("mfa_challenge_budget_redis_unavailable", error=str(exc))
         return False
@@ -529,8 +578,7 @@ async def record_mfa_challenge_failure(jti: str | None) -> bool:
         return False
     key = _mfa_challenge_fail_key(jti)
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             # Open the window before the INCR (which keeps the TTL) so the
             # counter can never be left without an expiry.
             await r.set(key, 0, ex=_MFA_USED_TTL_SECONDS, nx=True)
@@ -539,8 +587,6 @@ async def record_mfa_challenge_failure(jti: str | None) -> bool:
                 await r.set(_mfa_challenge_used_key(jti), "1", ex=_MFA_USED_TTL_SECONDS)
                 return True
             return False
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — the DB-side budget is the hard bound
         logger.warning("mfa_challenge_budget_redis_unavailable", error=str(exc))
         return False
@@ -562,12 +608,9 @@ async def stepup_password_blocked(user_id: object) -> bool:
     Fails CLOSED: raises ``StepupThrottleUnavailable`` when Redis cannot
     answer, unlike the login throttle."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             count = await r.get(_stepup_key(user_id))
             return count is not None and int(count) >= _STEPUP_FAIL_MAX
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — any Redis failure means "no budget to read"
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
         raise StepupThrottleUnavailable from exc
@@ -656,24 +699,29 @@ async def claim_stepup_attempt(user_id: object) -> str | None:
     deadline = time.monotonic() + _STEPUP_CLAIM_WAIT_SECONDS
     delay = 0.02
     holds_stalled_place = False
+    sent = False
     try:
-        # ``Any``: redis-py types ``eval`` as sync-or-async.
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis(bounded=False) as r:
+            # Ask first: a Redis that is silent is then sent no claim.
+            async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
+                await r.ping()
             while True:
-                answer = int(
-                    await r.eval(
-                        _STEPUP_CLAIM_LUA,
-                        2,
-                        _stepup_key(user_id),
-                        _stepup_pending_key(user_id),
-                        _STEPUP_FAIL_MAX,
-                        _STEPUP_CLAIM_LEASE_MS,
-                        attempt_id,
-                        _STEPUP_FAIL_WINDOW_SECONDS,
-                        _STEPUP_STALL_MS,
+                sent = True
+                async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
+                    answer = int(
+                        await r.eval(
+                            _STEPUP_CLAIM_LUA,
+                            2,
+                            _stepup_key(user_id),
+                            _stepup_pending_key(user_id),
+                            _STEPUP_FAIL_MAX,
+                            _STEPUP_CLAIM_LEASE_MS,
+                            attempt_id,
+                            _STEPUP_FAIL_WINDOW_SECONDS,
+                            _STEPUP_STALL_MS,
+                        )
                     )
-                )
+                sent = False
                 if answer == 1:
                     return attempt_id
                 if answer == -1:
@@ -687,10 +735,12 @@ async def claim_stepup_attempt(user_id: object) -> str | None:
                     break
                 await asyncio.sleep(delay)
                 delay = min(delay * 1.5, 0.25)
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — any Redis failure means "no budget to spend"
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
+        if sent:
+            # The claim went out unanswered and may still be taken. Withdraw it,
+            # or it lapses into a wrong answer nobody gave.
+            await settle_stepup_attempt(user_id, attempt_id, wrong=False)
         raise StepupThrottleUnavailable from exc
     finally:
         if holds_stalled_place:
@@ -703,8 +753,7 @@ async def settle_stepup_attempt(user_id: object, attempt_id: str, *, wrong: bool
 
     Best-effort: a claim that cannot be closed lapses into a counted one."""
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             await r.eval(
                 _STEPUP_SETTLE_LUA,
                 2,
@@ -714,8 +763,6 @@ async def settle_stepup_attempt(user_id: object, attempt_id: str, *, wrong: bool
                 "1" if wrong else "0",
                 _STEPUP_FAIL_WINDOW_SECONDS,
             )
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — the lapse covers a lost settle
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
 
@@ -727,11 +774,8 @@ async def stepup_block_seconds_left(user_id: object) -> int:
     TTL: a ``Retry-After`` that is too long only delays a retry, while one
     that is too short sends the client back while it is still blocked."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             pttl = int(await r.pttl(_stepup_key(user_id)))
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — only the header depends on it
         logger.warning("stepup_throttle_redis_unavailable", error=str(exc))
         return _STEPUP_FAIL_WINDOW_SECONDS
@@ -762,8 +806,7 @@ async def claim_pairing_attempt(ip: str | None) -> tuple[bool, int, int]:
     """
     ip_key, global_key = _pairing_keys(ip)
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             ip_count, global_count = await r.eval(
                 _CLAIM_LUA,
                 2,
@@ -773,8 +816,6 @@ async def claim_pairing_attempt(ip: str | None) -> tuple[bool, int, int]:
                 PAIRING_FAIL_MAX_PER_IP,
                 PAIRING_FAIL_MAX_GLOBAL,
             )
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — any Redis failure means "no budget to spend"
         logger.warning("pairing_throttle_redis_unavailable", error=str(exc))
         raise PairingThrottleUnavailable from exc
@@ -786,11 +827,8 @@ async def claim_pairing_attempt(ip: str | None) -> tuple[bool, int, int]:
 async def refund_pairing_attempt(ip: str | None) -> None:
     """Give back the attempt a successful registration spent. Best-effort."""
     try:
-        r: Any = make_async_redis(settings.redis_url, socket_connect_timeout=2)
-        try:
+        async with _throttle_redis() as r:
             for key in _pairing_keys(ip):
                 await r.eval(_REFUND_LUA, 1, key)
-        finally:
-            await r.aclose()
     except Exception as exc:  # noqa: BLE001 — a lost refund only costs one attempt
         logger.warning("pairing_throttle_redis_unavailable", error=str(exc))

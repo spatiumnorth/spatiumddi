@@ -447,8 +447,8 @@ _RESTORE_LOCK_PATH = os.path.join(
 
 @pytest.fixture(scope="session", autouse=True)
 def _patient_throttle_redis() -> Iterator[None]:
-    """The login, password and tool limits give Redis 2 s to connect and go on
-    without it when that is missed. A loaded CI runner misses it now and then:
+    """The login, password and tool limits give Redis 2 s to connect and to
+    answer, and go on without it when that is missed. A loaded CI runner misses it now and then:
     the attempt is not counted and the test sees the wrong status. Waiting
     longer changes nothing for a Redis that answers. A test that swaps the
     client for its own still does."""
@@ -461,9 +461,13 @@ def _patient_throttle_redis() -> Iterator[None]:
             make = module.make_async_redis
 
             def _patient(url: str, *, _make: Any = make, **kwargs: Any) -> Any:
-                return _make(url, **{**kwargs, "socket_connect_timeout": 20})
+                patient = {"socket_connect_timeout": 20, "socket_timeout": 20}
+                return _make(url, **{**kwargs, **patient})
 
             patch.setattr(module, "make_async_redis", _patient)
+        patch.setattr(
+            importlib.import_module("app.core.auth_throttle"), "OPERATION_TIMEOUT_SECONDS", 30.0
+        )
         yield
 
 

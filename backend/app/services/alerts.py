@@ -5309,10 +5309,15 @@ async def _held_for_dhcp_pair_grace(holding: dict[str, bool], now: datetime) -> 
     from redis.exceptions import RedisError  # noqa: PLC0415
 
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import (  # noqa: PLC0415
+        ANSWER_TIMEOUT_SECONDS,
+        make_async_redis,
+    )
 
     held: set[str] = set()
-    client = make_async_redis(settings.redis_url, decode_responses=True)
+    client = make_async_redis(
+        settings.redis_url, decode_responses=True, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     try:
         for subject, holds in holding.items():
             key = f"spatium:alerts:dhcp-pair:{subject}"

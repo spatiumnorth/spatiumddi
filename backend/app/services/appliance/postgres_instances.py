@@ -343,9 +343,11 @@ async def load_unhealthy_since() -> dict[str, datetime]:
     """Instance name -> when it was first seen unhealthy. Raises on a Redis
     failure; the caller treats that as "unknown", not as "recovered"."""
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis  # noqa: PLC0415
 
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     try:
         raw = await r.get(UNHEALTHY_SINCE_KEY)
     finally:
@@ -365,9 +367,11 @@ async def load_unhealthy_since() -> dict[str, datetime]:
 async def save_unhealthy_since(clocks: dict[str, datetime]) -> None:
     """Replace the stored clocks (an instance that recovered is dropped)."""
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis  # noqa: PLC0415
 
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     try:
         if clocks:
             payload = json.dumps({k: v.isoformat() for k, v in clocks.items()})
