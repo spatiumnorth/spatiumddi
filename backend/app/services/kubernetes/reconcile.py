@@ -71,6 +71,7 @@ from app.services.integration_ownership import (
     drop_wrapper_block,
     follow_resized_networks,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -84,7 +85,6 @@ from app.services.kubernetes.client import (
     KubernetesClient,
     KubernetesClientError,
 )
-from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -418,8 +418,15 @@ async def _apply_blocks_and_subnets(
         summary=summary,
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, cluster.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "kubernetes_cluster_id",
+        cluster.id,
+        cluster.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
+        plan.hold,
     )
     # Load every block in the space so we can do enclosing lookups.
     block_rows = (

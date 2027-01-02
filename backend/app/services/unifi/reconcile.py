@@ -56,6 +56,7 @@ from app.services.integration_ownership import (
     follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -68,7 +69,6 @@ from app.services.integration_ownership import (
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import claim_mirror_subnets
 from app.services.router_naming import pick_unique_router_name
 from app.services.unifi.client import (
     UnifiClient,
@@ -603,8 +603,15 @@ async def _apply_blocks_and_subnets(
 ) -> None:
     plan = plan or ResizePlan()
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, controller.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "unifi_controller_id",
+        controller.id,
+        controller.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
+        plan.hold,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == controller.ipam_space_id)))

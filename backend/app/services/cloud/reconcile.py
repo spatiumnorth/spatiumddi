@@ -68,10 +68,12 @@ from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
+    blocks_waited_for,
     drop_wrapper_block,
     follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -80,7 +82,6 @@ from app.services.integration_ownership import (
     retire_vanished_subnet,
 )
 from app.services.ipam.utilization import counts_toward_utilization
-from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -428,8 +429,15 @@ async def _apply_blocks_and_subnets(
         resize=allow_delete,
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, endpoint.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "cloud_endpoint_id",
+        endpoint.id,
+        endpoint.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
+        plan.hold,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == endpoint.ipam_space_id)))
@@ -445,6 +453,8 @@ async def _apply_blocks_and_subnets(
     # If an enclosing block exists we nest beneath it rather than creating
     # a same-CIDR duplicate.
     desired_block_cidrs: set[str] = set()
+    missing = [_parse_net(d.network) for d in desired_blocks if d.network not in existing_networks]
+    waiting = await blocks_waited_for(db, endpoint.ipam_space_id, [n for n in missing if n])
     for d in desired_blocks:
         if d.network in existing_networks:
             # Already present (operator-curated, foreign, or ours). If it's
@@ -461,6 +471,8 @@ async def _apply_blocks_and_subnets(
         if enclosing is not None:
             # An operator / foreign block already encloses this CIDR — we
             # don't need our own block; subnets nest under the enclosing one.
+            continue
+        if _parse_net(d.network) in waiting:  # #6963
             continue
         new_block = IPBlock(
             space_id=endpoint.ipam_space_id,

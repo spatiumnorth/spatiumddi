@@ -56,6 +56,7 @@ from app.services.integration_ownership import (
     follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owning_integration,
@@ -64,7 +65,6 @@ from app.services.integration_ownership import (
 )
 from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.utilization import counts_toward_utilization
-from app.services.lock_order import claim_mirror_subnets
 from app.services.proxmox.client import (
     SDN_VNET_LIST,
     ProxmoxClient,
@@ -74,6 +74,14 @@ from app.services.proxmox.client import (
     _ProxmoxSDNVnet,
 )
 from app.services.proxmox.held import Held, hold_unread, remembered_vnets
+from app.services.withdrawn_names import (
+    labels,
+    publish_again,
+    published_names,
+    remembered,
+    sort_out,
+    withdrawn,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -577,8 +585,15 @@ async def _apply_blocks_and_subnets(
         ],
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, node.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "proxmox_node_id",
+        node.id,
+        node.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
+        plan.hold,
     )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == node.ipam_space_id)))
@@ -1274,6 +1289,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
             "mirrored from it before is kept"
         )
 
+    published = await published_names(db, "proxmox_node_id", node.id)
     await _apply_blocks_and_subnets(db, node, desired_subnets, summary, sdn_vnets, held)
     # #1559 — a guest whose configuration could not be read this pass is
     # indistinguishable from "guest gone" in the desired set, and its
@@ -1296,15 +1312,20 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
     else:
         await _apply_addresses(db, node, desired_addresses + offline_hosts, summary, held.addresses)
 
+    discovery = _build_discovery_payload(
+        all_guests, desired_subnets, desired_addresses, sdn_vnets, sdn_subnets
+    )
+    # #7045: a machine that was away for a sync gets its name back.
+    gone = await withdrawn(db, published)
+    known = {**await remembered(db, ProxmoxNode, node.id), **gone}
+    names, back = await sort_out(db, "proxmox_node_id", node.id, known)
+
     node.last_synced_at = datetime.now(UTC)
     node.last_sync_error = None
     node.pve_version = summary.pve_version
     node.cluster_name = summary.cluster_name
     node.node_count = summary.node_count
-    node.last_discovery = _build_discovery_payload(
-        all_guests, desired_subnets, desired_addresses, sdn_vnets, sdn_subnets
-    )
-    node.last_discovery["read"] = held.read
+    node.last_discovery = {**discovery, "read": {**held.read, "names": names}}
 
     db.add(
         AuditLog(
@@ -1336,6 +1357,7 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
                     "unreadable_nodes": summary.unreadable_nodes,
                     "silent_guests": summary.silent_guests,
                 },
+                "names_withdrawn": labels(gone),
                 "warnings": summary.warnings,
             },
         )
@@ -1358,7 +1380,9 @@ async def reconcile_node(db: AsyncSession, node: ProxmoxNode) -> ReconcileSummar
         addresses_created=summary.addresses_created,
         addresses_updated=summary.addresses_updated,
         addresses_deleted=summary.addresses_deleted,
+        names_withdrawn=len(gone),
     )
+    await publish_again(db, node, resource_type="proxmox_node", memory=names, back=back)
     return summary
 
 

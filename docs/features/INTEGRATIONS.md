@@ -44,6 +44,9 @@ Every integration follows the same reconciler pattern:
 
     When a host leaves, a row that was never locked is deleted. One exception: a row that already carried tags, custom fields, a role, an owner, a manager, a decommission date, an icon, or an OT, BACnet, DICOM, multicast or E911 record when it was claimed is kept instead, freed and left to no integration (an E911 binding is switched off). Deleting the integration keeps such a row too, and so does moving it to another IP space, both as it stands.
 13. **A network that changes size stays one subnet** (#6830) — a mirror knows a network by its CIDR, so before it retires or creates anything it asks `follow_resized_networks` (same module). A network made **larger** is resized in place, exactly as **Tools → Resize** does, when its subnet holds something of the operator's: same subnet, same addresses, notes, tags and DHCP scope. The sync says so once, since name, VLAN and gateway then follow the source too (this also happens when the source dropped one network and added a larger one over its range: to a mirror the range is the network). A network made **smaller**, split or joined, or a resize that Tools would refuse, is **not** acted on: the old subnet is kept, the new one is not created, and the sync warns what differs and what to do, also when a subnet of yours is in the way beside the kept one. Addresses that fit no subnet are not mirrored until then. A new network that overlaps **only** subnets the integration does not own (made by hand, another integration's, or one released by an earlier version) is **created all the same**, and the sync warns once, naming both: an address may be offered twice until one of them is deleted or resized. These warnings are reconciler warnings on the Integrations dashboard. Nothing is resized on a pull that could not read all of the source, or to a Proxmox VNet range that is only guessed from guest addresses. Ranges the source itself nests inside each other are unaffected, and a subnet holding nothing of the operator's is replaced as before.
+14. **A network whose subnet is in the Trash waits** (#6963): a Restore is refused while a live subnet has the same CIDR or overlaps it, so a sync makes no new subnet for a network whose subnet is in the Trash, whoever had made that one. It leaves the network out, its addresses included, and says so in the target's `last_sync_error` (for an OPNsense router in `last_sync_warning`). Restore the subnet under **Administration → Trash** and the next sync goes on in it. Delete it there for good and the next sync makes a new one, as it does when the Trash is emptied (30 days by default). Where the Trash is set to never be emptied, the network stays out until somebody acts. A network that overlaps such a subnet, or one in the Trash that the integration itself had made, waits too, for example when its size changed at the source meanwhile. It does not wait when a warning of rule 13 had asked for the delete, or when it is the new size of a live subnet of the integration. A subnet that cannot be restored, because a live one is in its place, keeps nothing out.
+
+    **A new network waits for its block in the same way.** That is the case when the block it would go into is in the Trash with a subnet in it that can still be restored: the private block that an integration makes, the block of a VPC, or one made by hand. A new block in that range would stop the Restore of the block and of every subnet that went with it. The message names the block: restore it and the next sync makes the network there, or delete it there for good and the next sync makes a new one. A block with nothing in it to restore keeps nothing out, and a network with a live block around it does not wait. That holds for a private block too (rule 9): while the old one is in the Trash with a subnet to restore, no new one is made, and a network in a block made by hand needs none. Restore of the old one is refused while a block made by hand stands in its range at the top level, and the answer names that block. Delete the old one there for good then: the next sync makes a new one, with that block in it. A private block that comes later does not stop the Restore of a block in the Trash either, as it takes that one in too. As for any block, Restore refuses one at the top level while another block stands around it, such as a private block that has settings of its own. The answer names the block to move, resize or delete first, and the networks wait until then.
 
 ---
 
@@ -139,7 +142,7 @@ Per-endpoint config (`ProxmoxNode` rows):
 | `dns_group_id` | Optional. |
 | `mirror_vms` | Default `true`. Turn off to mirror bridges only. |
 | `mirror_lxc` | Default `true`. |
-| `include_stopped` | Default `false`. |
+| `include_stopped` | Default `false`: the addresses of a stopped machine leave IPAM, and come back with it. See [A machine that was away](#a-machine-that-was-away). |
 | `infer_vnet_subnets` | Default `false`. When on, infer SDN VNet CIDRs from guest NICs for VNets that have no declared subnet — exact from `static_cidr`, speculative /24 from runtime IPs. |
 
 ### Mirror semantics
@@ -160,6 +163,21 @@ A sync that could not read part of the cluster still succeeds and syncs the rest
 - **An SDN question that fails** (anything but 404 or 501) keeps the VNet subnets and their gateway rows. Proxmox does not refuse a token without `SDN.Audit` the VNet list, it leaves out the VNets the token may not see. So when a VNet mirrored before is not listed, the sync asks for the token's own permissions on it (`/access/permissions`), and removes it only if the token may still see it. If the token loses `SDN.Audit` for good, the rows stay until the role is restored or you delete them.
 
 The sync's `proxmox.reconcile` audit entry lists what was not read under `warnings`.
+
+### A machine that was away
+
+With **Include stopped** off, the addresses of a stopped machine leave IPAM at the next sync, and so do those of the machines on a node that is offline. With it on, a stopped machine still loses the addresses that only its guest agent knows. The DNS records IPAM had published for such an address are withdrawn with it.
+
+When the machine is back at the same address, with the same name and MAC, the sync publishes the records again that it had withdrawn (#7045), and only those: a name that nobody had published stays out of DNS. It does not publish them again when
+
+- a record of that name was made in the meantime, or the address publishes into another zone by then,
+- IPAM has another name for the address than the one that was withdrawn, for example because the machine was renamed in Proxmox and DNS still had its old name,
+- another machine had the address in between, or
+- the machine was away for more than 30 days.
+
+The address then reads "out of sync", and **Sync DNS** publishes its name. An alias that somebody gave the address goes with it for good.
+
+The audit log has both steps. `names_withdrawn` in the sync's `proxmox.reconcile` entry lists the names it took out of DNS. A `dns-sync` entry of the endpoint lists the names that were published again, and those that were refused when the machine was back, each with the reason. A name that is only forgotten is not listed: another machine or another name has the address by then, or 30 days are over.
 
 ### Setup — minimum-privilege token
 
