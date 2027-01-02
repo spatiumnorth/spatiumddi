@@ -74,6 +74,8 @@ describe("#1261 database replication card", () => {
     mount();
     fireEvent.click(await screen.findByRole("checkbox"));
     expect(screen.getByText(/stops accepting writes/)).toBeTruthy();
+    // #7107 — not before there is a replica to wait for.
+    expect(screen.getByText(/starts once the replicas are ready/)).toBeTruthy();
     expect(screen.getByText(/degrades to/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText(/Saved/);

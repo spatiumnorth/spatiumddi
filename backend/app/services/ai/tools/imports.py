@@ -117,6 +117,9 @@ async def find_dhcp_import_preview(
         preview = await _dhcp_import_pull(db, args)
     except ValueError as exc:
         return {"error": str(exc)}
+    from app.services.dhcp_import import windows_group_keeps_state  # noqa: PLC0415
+
+    keeps_state = await windows_group_keeps_state(db, args.target_group_id, args.server_id)
     return {
         "source": preview.source,
         "scope_count": len(preview.scopes),
@@ -133,6 +136,12 @@ async def find_dhcp_import_preview(
             for s in preview.scopes[:100]
         ],
         "warnings": list(preview.warnings)[:20],
+        # #6197 — what a commit does to the scopes' enabled state.
+        "activation": (
+            "Scopes are imported enabled or disabled as Windows has them."
+            if keeps_state
+            else "New scopes are imported disabled."
+        ),
     }
 
 

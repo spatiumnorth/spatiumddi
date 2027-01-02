@@ -39,13 +39,15 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { poolHealthCheckFields } from "@/lib/formPayloads";
-import { parseTtlInput, POOL_TTL_BOUNDS } from "@/lib/dnsNames";
+import { defaultPoolTtl, parseTtlInput, POOL_TTL_BOUNDS } from "@/lib/dnsNames";
 import {
   POOL_HC_INTERVAL_BOUNDS,
   POOL_HC_TIMEOUT_BOUNDS,
   secondsFieldError,
 } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
+import { formatStatusCodes, parseStatusCodes } from "@/lib/statusCodes";
 
 /**
  * Pools view — manages health-checked A / AAAA pools for one zone.
@@ -57,7 +59,8 @@ import { FormError } from "@/components/ui/form-error";
  *
  * Caveat (also surfaced in the create modal): DNS is cached
  * client-side, so a member dropping out doesn't take effect until
- * the pool's TTL expires. Default 30s. This is **not** a real
+ * the pool's TTL expires. Default 30s, or 60s where a provider takes no
+ * less (#7074). This is **not** a real
  * L4/L7 load balancer; for real LB see the LBMapping roadmap.
  */
 export function PoolsView({
@@ -86,7 +89,7 @@ export function PoolsView({
   } = useQuery({
     queryKey: ["dns-pools", group.id, zone.id],
     queryFn: () => dnsApi.listPools(group.id, zone.id),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   const pools = poolsData ?? [];
 
@@ -242,9 +245,7 @@ function PoolCard({
     },
     { healthy: 0, unhealthy: 0, unknown: 0 } as Record<string, number>,
   );
-  const live = pool.members.filter(
-    (m) => m.enabled && m.last_check_state === "healthy" && !m.family_mismatch,
-  ).length;
+  const live = pool.members.filter(isLive).length;
   return (
     <div className="rounded-md border bg-card">
       <div className="flex items-start justify-between border-b px-4 py-2.5">
@@ -301,6 +302,11 @@ function PoolCard({
           </button>
         </div>
       </div>
+      {pool.ttl_warning && (
+        <p className="border-b bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+          {pool.ttl_warning}
+        </p>
+      )}
       <div className="px-4 py-2">
         {pool.members.length === 0 ? (
           <p className="text-xs italic text-muted-foreground">
@@ -339,6 +345,16 @@ function PoolCard({
         </div>
       </div>
     </div>
+  );
+}
+
+// In the DNS: what the pool card counts and Delete Pool says it publishes.
+function isLive(m: DNSPoolMember): boolean {
+  return (
+    m.enabled &&
+    m.last_check_state === "healthy" &&
+    !m.family_mismatch &&
+    !m.publish_error
   );
 }
 
@@ -386,6 +402,14 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
               geo
             </span>
           )}
+          {member.publish_error && (
+            <span
+              title={member.publish_error}
+              className="rounded bg-red-500/15 px-1 py-0.5 text-[9px] font-medium uppercase tracking-wider text-red-600 dark:text-red-400"
+            >
+              not published · not served
+            </span>
+          )}
           {member.family_mismatch && (
             <span
               title={familyMismatchTitle(member.address)}
@@ -417,10 +441,15 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
         )}
       </td>
       <td
-        className="max-w-md truncate py-1.5 text-muted-foreground"
-        title={member.last_check_error ?? ""}
+        className={
+          "max-w-md truncate py-1.5 " +
+          (member.publish_error
+            ? "text-red-600 dark:text-red-400"
+            : "text-muted-foreground")
+        }
+        title={member.publish_error ?? member.last_check_error ?? ""}
       >
-        {member.last_check_error ?? "—"}
+        {member.publish_error ?? member.last_check_error ?? "—"}
       </td>
       <td className="py-1.5 text-right">
         <button
@@ -508,7 +537,8 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
   const [recordType, setRecordType] = useState<"A" | "AAAA">(
     pool?.record_type ?? "A",
   );
-  const [ttlText, setTtlText] = useState(String(pool?.ttl ?? 30));
+  const startTtl = defaultPoolTtl(group.server_drivers ?? []);
+  const [ttlText, setTtlText] = useState(String(pool?.ttl ?? startTtl));
   const [enabled, setEnabled] = useState(pool?.enabled ?? true);
   const [hcType, setHcType] = useState<DNSPoolWrite["hc_type"]>(
     pool?.hc_type ?? "tcp",
@@ -523,7 +553,9 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
   const [hcMethod, setHcMethod] = useState(pool?.hc_method ?? "GET");
   const [hcVerifyTls, setHcVerifyTls] = useState(pool?.hc_verify_tls ?? false);
   const [hcCodes, setHcCodes] = useState<string>(
-    (pool?.hc_expected_status_codes ?? [200]).join(","),
+    formatStatusCodes(
+      pool?.hc_expected_status_codes ?? DEFAULT_HC_STATUS_CODES,
+    ),
   );
   const [hcInterval, setHcInterval] = useState(
     String(pool?.hc_interval_seconds ?? 30),
@@ -556,10 +588,10 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
 
   const mut = useMutation({
     mutationFn: async () => {
-      const codes = hcCodes
-        .split(/[,\s]+/)
-        .map((s) => parseInt(s, 10))
-        .filter((n) => !Number.isNaN(n) && n >= 100 && n <= 599);
+      // An HTTP(S) check refused unreadable text at submit (#6752); for the
+      // other types the box is hidden and the default below stands in.
+      const parsedCodes = parseStatusCodes(hcCodes);
+      const codes = "codes" in parsedCodes ? parsedCodes.codes : [];
       // #2086 — the ttl was checked at submit; this narrows it for the types.
       const ttl = parseTtlInput(ttlText, POOL_TTL_BOUNDS);
       if (typeof ttl !== "number") throw new Error("invalid pool TTL");
@@ -575,7 +607,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
         hc_method: hcMethod,
         ...poolHealthCheckFields({ hcType, hcPort, hcVerifyTls }, editing),
         hc_expected_status_codes:
-          codes.length > 0 ? codes : [200, 201, 202, 204, 301, 302, 304],
+          codes.length > 0 ? codes : DEFAULT_HC_STATUS_CODES,
         hc_interval_seconds: Number(hcInterval.trim()),
         hc_timeout_seconds: Number(hcTimeout.trim()),
         hc_unhealthy_threshold: hcUnhealthy,
@@ -783,7 +815,11 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
             setError(`TTL ${parsed ?? "is required"}.`);
             return;
           }
+          const codesRead = parseStatusCodes(hcCodes);
           const hcError =
+            ((hcType === "http" || hcType === "https") && "error" in codesRead
+              ? codesRead.error
+              : null) ??
             (hcType === "tcp" && !hcPort
               ? "A TCP health check needs a target port."
               : null) ??
@@ -808,8 +844,8 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
         <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-[11px] text-amber-700 dark:text-amber-400">
           <strong>Heads up:</strong> DNS is cached client-side. A member
           dropping out doesn&apos;t take effect until the pool&apos;s TTL
-          expires. Use a short TTL (default 30s). This is <em>not</em> a real
-          load balancer — see the LBMapping roadmap entry for that.
+          expires. Use a short TTL (default {startTtl}s). This is <em>not</em> a
+          real load balancer — see the LBMapping roadmap entry for that.
         </div>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Name" hint="Operator-facing label.">
@@ -850,7 +886,14 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
               <option value="AAAA">AAAA (IPv6)</option>
             </select>
           </Field>
-          <Field label="TTL (seconds)">
+          <Field
+            label="TTL (seconds)"
+            hint={
+              startTtl > 30
+                ? "This group's DNS provider takes 60 or more (Cloudflare takes 30 on Enterprise zones only)."
+                : undefined
+            }
+          >
             <input
               type="text"
               inputMode="numeric"
@@ -940,7 +983,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                 </Field>
                 <Field
                   label="Expected status codes"
-                  hint="Comma-separated. Defaults to 2xx + common 3xx."
+                  hint="Comma-separated codes, ranges (200-299) or classes (2xx). Empty means 2xx + common 3xx."
                 >
                   <input
                     value={hcCodes}
@@ -1204,11 +1247,7 @@ export function ConfirmDelete({
           recordType: pool.record_type,
           poolEnabled: pool.enabled,
           memberCount: pool.members.length,
-          publishedCount: pool.enabled
-            ? pool.members.filter(
-                (m) => m.enabled && m.last_check_state === "healthy",
-              ).length
-            : 0,
+          publishedCount: pool.enabled ? pool.members.filter(isLive).length : 0,
         })}
       </p>
       <FormError className="mt-2 text-sm">{error}</FormError>
@@ -1234,6 +1273,11 @@ export function ConfirmDelete({
 }
 
 // ── Local UI helpers (kept inline to avoid expanding the shared bundle) ──
+
+// The API's own default for a pool that names no codes (PoolWrite /
+// DNSPool.hc_expected_status_codes). A new pool's box opens holding it, so what
+// the dialog shows is what Save stores (#5951).
+const DEFAULT_HC_STATUS_CODES = [200, 201, 202, 204, 301, 302, 304];
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";

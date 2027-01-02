@@ -210,6 +210,40 @@ async def _existing_txt_records(db: AsyncSession, zone_id: uuid.UUID, name: str)
     return list((await db.execute(stmt)).scalars().all())
 
 
+async def _unapplied_txt_op(
+    db: AsyncSession, zone: DNSZone, name: str, txt: str
+) -> DNSRecordOp | None:
+    """The change that still has to bring ``txt`` to the zone's primary server,
+    or None when it is live there: applied, or no change left (#7152).
+
+    Why it has not arrived makes no difference. The primary alone is asked
+    because the first call waits for that one too: a secondary that is away
+    must not turn its 200 into a 504. The newest change of this value counts,
+    and a superseded one is followed to the change that carries it (#1232)."""
+    from app.services.dns.record_ops import resolve_primary_server
+
+    primary = await resolve_primary_server(db, zone)
+    if primary is None:
+        return None
+    op = await db.scalar(
+        select(DNSRecordOp)
+        .where(
+            DNSRecordOp.zone_id == zone.id,
+            DNSRecordOp.server_id == primary.id,
+            DNSRecordOp.op != "delete",
+            DNSRecordOp.record["name"].astext == name,
+            DNSRecordOp.record["type"].astext == "TXT",
+            DNSRecordOp.record["value"].astext == txt,
+        )
+        .order_by(DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc().nulls_last())
+        .limit(1)
+    )
+    # "superseded" is left over only where nothing took the change over.
+    if op is None or await _effective_op_state(db, op) in ("applied", "superseded"):
+        return None
+    return op
+
+
 async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> DNSRecordOp | None:
     """Upsert a TXT record at the account's subdomain.
 
@@ -218,14 +252,28 @@ async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> 
     tokens at the same FQDN) works.
 
     Returns the enqueued ``DNSRecordOp`` so the caller can wait for
-    the agent to apply it. ``None`` means the zone has no primary
-    server configured and the caller should surface a 503.
+    the agent to apply it. ``None`` means there is nothing to wait for.
     """
     from app.services.dns.record_ops import enqueue_record_op
     from app.services.dns.serial import bump_zone_serial
 
     zone = account.zone
     existing = await _existing_txt_records(db, zone.id, account.subdomain)
+
+    # Idempotency: if the same (subdomain, txt) already exists, don't
+    # create a duplicate — certbot / lego retries can produce
+    # identical /update calls on network blips. Looked at before any room is
+    # made, which a value that is there needs none of (#7230).
+    for rec in existing:
+        if rec.value == txt:
+            # Sent again is newest again: a renewal that repeats a value must
+            # not lose it to its own other value, nor to the stale sweep.
+            rec.created_at = account.last_used_at = datetime.now(UTC)
+            await db.flush()
+            # Listed is not the same as served: a change that has not reached
+            # the server is waited on, or a retry after the first call timed
+            # out would report it live (#7084, #7152).
+            return await _unapplied_txt_op(db, zone, account.subdomain, txt)
 
     # Evict the oldest if we're at the cap, so the new value fits
     # under the 2-value rolling window.
@@ -245,13 +293,6 @@ async def apply_txt_update(db: AsyncSession, account: ACMEAccount, txt: str) -> 
             },
             target_serial=target_serial,
         )
-
-    # Idempotency: if the same (subdomain, txt) already exists, don't
-    # create a duplicate — certbot / lego retries can produce
-    # identical /update calls on network blips.
-    for rec in existing:
-        if rec.value == txt:
-            return None  # nothing to do; already live
 
     zone_domain = zone.name.rstrip(".")
     new_rec = DNSRecord(

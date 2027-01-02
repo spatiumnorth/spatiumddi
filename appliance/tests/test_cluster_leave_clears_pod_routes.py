@@ -26,6 +26,7 @@ SCRIPT = (
     Path(__file__).parent.parent / "mkosi.extra" / "usr" / "local" / "bin" / "spatium-cluster-join"
 )
 LEAVE_CONFIRM = "SPATIUMDDI-CLUSTER-LEAVE-CONFIRM-V1"
+JOIN_CONFIRM = "SPATIUMDDI-CLUSTER-JOIN-CONFIRM-V1"
 
 # What `ip -4 route show root <pod network>` answers on a member of a
 # three-node host-gw cluster: its own cni0 subnet, and one route per peer.
@@ -47,10 +48,12 @@ def _leave(
     *,
     subnet_env: str | None,
     cidr_dropin: str | None = None,
+    mode: str = "leave",
 ) -> tuple[int, list[str], str]:
     rs = tmp_path / "release-state"
     rs.mkdir()
     (rs / "cluster-leave-pending").write_text(f"{LEAVE_CONFIRM}\n")
+    (rs / "cluster-join-pending").write_text(f"{JOIN_CONFIRM}\nhttps://192.0.2.99:6443\nx\n")
     k3s_config = tmp_path / "config.yaml"
     k3s_config.write_text("cluster-init: true\n")
     dropin = tmp_path / "dropin"
@@ -78,7 +81,7 @@ def _leave(
                 "-6 route show root fd52::/56") printf '%s' "{V6_ROUTES}" ;;
             esac
         }}
-        do_leave
+        do_{mode}
     """
     env = {
         **os.environ,
@@ -174,3 +177,23 @@ def test_a_dual_stack_cluster_cidr_is_split_when_subnet_env_is_gone(tmp_path: Pa
     assert rc == 0, calls
     assert "ip -4 route show root 10.52.0.0/16" in calls
     assert "ip -6 route show root fd52::/56" in calls
+
+
+def test_a_join_that_wipes_an_old_membership_removes_its_routes_too(tmp_path: Path) -> None:
+    """#6859: a member that Replace took out and that is promoted into a cluster with another
+    seed starts over with a wipe. The routes of its old cluster are still there, and one of
+    them can name the subnet it gets."""
+    rc, calls, state = _leave(
+        tmp_path,
+        subnet_env="FLANNEL_NETWORK=10.52.0.0/16\nFLANNEL_SUBNET=10.52.1.1/24\n",
+        mode="join",
+    )
+    assert rc == 0, calls
+    assert state.startswith("ready")
+    deleted = [c for c in calls if " route del " in c]
+    assert deleted == [
+        "ip -4 route del 10.52.0.0/24 via 192.0.2.10",
+        "ip -4 route del 10.52.2.0/24 via 192.0.2.12",
+    ], calls
+    assert calls.index("systemctl stop k3s") < calls.index(deleted[0])
+    assert calls.index(deleted[-1]) < calls.index("systemctl start k3s")

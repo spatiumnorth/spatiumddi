@@ -54,7 +54,7 @@ vi.mock("@/lib/api", async () => {
         frameworks: [],
       }),
       listCheckKinds: async () => [],
-      listResults: async () => [],
+      listResults: async () => ({ items: [], total: 0 }),
       getPolicy: async () => copy,
       clonePolicy: (...a: unknown[]) => clonePolicy(...(a as [])),
     },

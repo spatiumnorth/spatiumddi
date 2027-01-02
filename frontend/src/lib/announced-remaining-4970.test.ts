@@ -24,11 +24,11 @@ const BOXES: Record<string, string[]> = {
   ],
   "components/SyslogSection.tsx": ["Failed to save: {saveErr}"],
   "pages/DashboardPage.tsx": ["{pdfError}", "{e.error_detail}"],
-  "pages/ReportsPage.tsx": ["Failed to load this report."],
+  "pages/ReportsPage.tsx": ['what="this report"'],
   "pages/admin/AuditPage.tsx": ["PDF export failed:"],
   "pages/admin/DiagnosticsErrorsPage.tsx": [
     "Failed to load errors.",
-    "Failed to load detail.",
+    'what="this error\'s detail"',
   ],
   "pages/appliance/LogsTab.tsx": ["formatApiError(run.error)"],
   "pages/appliance/SetupWizardPage.tsx": ["formatApiError(finish.error)"],
@@ -40,9 +40,7 @@ const BOXES: Record<string, string[]> = {
     "WHOIS refresh failed",
     "RPKI refresh failed",
   ],
-  "pages/network/MulticastReachabilityTab.tsx": [
-    "Failed to load reachability.",
-  ],
+  "pages/network/MulticastReachabilityTab.tsx": ['what="reachability"'],
   "pages/network/looking-glass/QueryTab.tsx": [
     "{submitted.message}",
     "Query failed.",

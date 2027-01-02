@@ -13,8 +13,9 @@ vocabulary is shared and must stay in sync.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import structlog
 
@@ -45,6 +46,31 @@ PARTIAL_APPLY_PREFIX = "partial apply: "
 def is_partial_apply(status: str | None, error: str | None) -> bool:
     """True for a ``reverted`` verdict that is really a partial apply."""
     return status == STATUS_REVERTED and (error or "").startswith(PARTIAL_APPLY_PREFIX)
+
+
+def held_zone_state(
+    status: str | None, error: str | None, zone_name: str
+) -> Literal["last_good", "not_served", "unknown"] | None:
+    """What a BIND9 server's partial apply says of ``zone_name``: held on its
+    last good copy, or not served at all, else None (#6242).
+
+    Reads the DNS agent's ``sync._partial_apply_error``, which names each held
+    zone with its reason and one of the two outcomes. An error cut at its
+    length limit (it ends with "…") names fewer zones, so one it does not
+    name is ``unknown``, not "not held".
+    """
+    if not is_partial_apply(status, error):
+        return None
+    zone = re.escape(zone_name.rstrip("."))
+    found = re.search(
+        rf"(?:: |; ){zone}\.?(?: \(view [^)]*\))?: .*?"
+        r"\((still served from its last good copy|not served)\)",
+        error or "",
+        re.IGNORECASE,
+    )
+    if found is None:
+        return "unknown" if (error or "").endswith("…") else None
+    return "not_served" if found.group(1) == "not served" else "last_good"
 
 
 #: Severity per status. A revert is a warning: the daemon is healthy and

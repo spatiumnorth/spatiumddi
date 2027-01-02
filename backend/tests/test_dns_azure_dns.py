@@ -58,6 +58,17 @@ def _patch_client(monkeypatch: pytest.MonkeyPatch, driver: AzureDNSDriver, clien
     monkeypatch.setattr(driver, "_client", lambda creds: client)
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(AzureDNSDriver, "_live_records", _no_records)
+
+
 # ── Registry / capabilities ────────────────────────────────────────────────
 
 
@@ -244,7 +255,8 @@ async def test_list_zone_records_expands_multiple_types(
         RecordData(name="www", record_type="A", value="10.0.0.1", ttl=300),
         RecordData(name="www", record_type="A", value="10.0.0.2", ttl=300),
         RecordData(name="@", record_type="MX", value="mail.example.com", ttl=3600, priority=10),
-        RecordData(name="@", record_type="TXT", value="v=spf1 -all", ttl=3600),
+        # Strings cut elsewhere than at 255 bytes are kept as they are (#7076).
+        RecordData(name="@", record_type="TXT", value='"v=spf1 " "-all"', ttl=3600),
     ]
 
 
@@ -394,11 +406,12 @@ async def test_apply_record_create_falls_back_to_existing_ttl(
     assert params["ttl"] == 900
 
 
-async def test_apply_record_create_cname_uses_replace_no_get(
+async def test_apply_record_create_cname_uses_replace(
     monkeypatch: pytest.MonkeyPatch, driver: AzureDNSDriver, server: SimpleNamespace
 ) -> None:
     """CNAME is single-valued (``cname_record``) — replace, never read-merge."""
     client = Mock()
+    client.record_sets.get.return_value = None
     _patch_client(monkeypatch, driver, client)
 
     change = RecordChange(
@@ -409,7 +422,6 @@ async def test_apply_record_create_cname_uses_replace_no_get(
     )
     await driver._apply_record(server, dict(_CREDS), change)
 
-    client.record_sets.get.assert_not_called()
     client.record_sets.create_or_update.assert_called_once_with(
         "rg",
         "example.com",
@@ -424,6 +436,7 @@ async def test_apply_record_update_replaces_rrset(
 ) -> None:
     """update keeps single-value replace — it never read-merges (see #29)."""
     client = Mock()
+    client.record_sets.get.return_value = None
     _patch_client(monkeypatch, driver, client)
 
     change = RecordChange(
@@ -436,7 +449,6 @@ async def test_apply_record_update_replaces_rrset(
     )
     await driver._apply_record(server, dict(_CREDS), change)
 
-    client.record_sets.get.assert_not_called()
     _, _, _, rtype, params = client.record_sets.create_or_update.call_args.args
     assert rtype == "MX"
     assert params == {

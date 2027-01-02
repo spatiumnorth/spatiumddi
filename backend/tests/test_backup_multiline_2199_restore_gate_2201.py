@@ -46,6 +46,9 @@ from app.services.backup.targets.scp import (
 )
 from app.services.backup.targets.secrets_config import decrypt_config_secrets
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _PASS = "correct horse battery"
 
 
@@ -102,6 +105,7 @@ def test_every_field_whose_value_is_lines_is_multiline() -> None:
         ("gcs", "service_account_json"),
         ("git", "ssh_private_key"),
         ("git", "known_hosts"),
+        ("git", "ca_bundle"),
     }
 
 

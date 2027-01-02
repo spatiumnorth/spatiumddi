@@ -44,6 +44,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // One-shot snippet operators can paste into a root shell on any PVE
@@ -142,7 +143,7 @@ export function ProxmoxPage() {
               <HardDrive className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Proxmox Endpoints</h1>
               <span className="text-xs text-muted-foreground">
-                {nodes.length} configured
+                {listError ? "count unavailable" : `${nodes.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -773,6 +774,11 @@ function NodeModal({
     { host, port },
     node && { host: node.host, port: node.port },
     () => setTokenSecret(""),
+    node && {
+      stored: { verifyTls: node.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(node?.token_secret_present);
   const [spaceId, setSpaceId] = useState(node?.ipam_space_id ?? "");
@@ -791,20 +797,21 @@ function NodeModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<ProxmoxTestResult | null>(null);
+  const testBody = {
+    node_id: node?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    token_id: tokenId || undefined,
+    token_secret: tokenSecret || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<ProxmoxTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      proxmoxApi.testConnection({
-        node_id: node?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        token_id: tokenId || undefined,
-        token_secret: tokenSecret || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => proxmoxApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -987,6 +994,7 @@ function NodeModal({
           </Field>
           <Field label="Token Secret" hint={mustEnter ? reask.hint : undefined}>
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={tokenSecret}

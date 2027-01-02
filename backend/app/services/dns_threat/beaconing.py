@@ -52,6 +52,11 @@ _CV_FLOOR = 0.40  # at or above → no signal at all
 _MIN_PERIOD_SECONDS = 2.0
 _MAX_PERIOD_SECONDS = 3600.0
 
+# A name with more different arrival times than this in its hour repeats
+# faster than _MIN_PERIOD_SECONDS on average. It cannot score, so its
+# times need not be kept (#6978).
+_MAX_STAMPS = int(_MAX_PERIOD_SECONDS / _MIN_PERIOD_SECONDS)
+
 # Weights sum to 100, mirroring the tunneling scorer so the two produce
 # comparable numbers on the same 0-100 scale.
 _W_REGULARITY = 70.0
@@ -62,6 +67,11 @@ _W_PERSISTENCE = 30.0
 # seconds does not.
 _PERSISTENCE_FLOOR = 6
 _PERSISTENCE_CEIL = 60
+
+# Names an evidence blob carries, worst first: it is for an operator
+# triaging one finding, not an export of every periodic lookup a busy
+# host makes.
+_MAX_EVIDENCE = 5
 
 
 def _ramp(value: float, floor: float, ceil: float) -> float:
@@ -108,15 +118,96 @@ class BeaconCandidate:
 @dataclass
 class BeaconVerdict:
     score: float = 0.0
+    # The _MAX_EVIDENCE worst, worst first.
     candidates: list[BeaconCandidate] = field(default_factory=list)
     detail: str = ""
 
     def candidates_json(self) -> list[dict[str, Any]]:
-        # Worst first, capped: the evidence blob is for an operator
-        # triaging one finding, not an export of every periodic lookup
-        # a busy host makes.
-        ranked = sorted(self.candidates, key=lambda c: c.score, reverse=True)
-        return [c.as_dict() for c in ranked[:5]]
+        return [c.as_dict() for c in self.candidates]
+
+
+class BeaconScan:
+    """:func:`score_beaconing` for queries that go by one at a time.
+
+    The queries for one name must come together, and in the order of
+    time. The scan keeps the times of the name it is at, and of the names
+    before it only the worst few: one client can ask for a million names
+    in an hour, and a map of all their times got the worker OOM-killed
+    (#6978).
+    """
+
+    def __init__(self, *, min_samples: int = MIN_SAMPLES) -> None:
+        self._min_samples = min_samples
+        self._worst: list[BeaconCandidate] = []
+        self._qname: str | None = None
+        self._samples = 0
+        self._stamps: list[datetime] = []
+
+    def add(self, qname: str, ts: datetime) -> None:
+        if qname != self._qname:
+            self._close_name()
+            self._qname = qname
+        self._samples += 1
+        # Queries at the same instant have no interval between them: each
+        # is a sample, but one time stands for them all.
+        stamps = self._stamps
+        if len(stamps) <= _MAX_STAMPS and (not stamps or ts != stamps[-1]):
+            stamps.append(ts)
+
+    def verdict(self) -> BeaconVerdict:
+        self._close_name()
+        if not self._worst:
+            return BeaconVerdict(score=0.0, detail="no name repeated on a regular cadence")
+
+        worst = self._worst[0]
+        return BeaconVerdict(
+            score=worst.score,
+            candidates=self._worst,
+            detail=(
+                f"{worst.qname} queried {worst.samples}× at a steady "
+                f"{_humanise_period(worst.period_seconds)} interval "
+                f"(variation {worst.cv:.0%}) — periodic callbacks look like this; "
+                f"so do monitoring agents and update checkers, so confirm what the "
+                f"host runs before treating it as malicious"
+            ),
+        )
+
+    def _close_name(self) -> None:
+        """Score the name the scan is at, and forget its times."""
+        qname, samples, stamps = self._qname, self._samples, self._stamps
+        self._qname, self._samples, self._stamps = None, 0, []
+        if qname is None or samples < self._min_samples or len(stamps) > _MAX_STAMPS:
+            return
+        if not _is_beaconable_name(qname):
+            return
+        intervals = [(b - a).total_seconds() for a, b in zip(stamps, stamps[1:], strict=False)]
+        if len(intervals) < self._min_samples - 1:
+            return
+
+        period = statistics.fmean(intervals)
+        if not (_MIN_PERIOD_SECONDS <= period <= _MAX_PERIOD_SECONDS):
+            return
+
+        cv = coefficient_of_variation(intervals)
+        # Inverted ramp: LOW variation is the signal, so a CV at or
+        # below _CV_PERFECT scores 1.0 and one at _CV_FLOOR scores 0.
+        regularity = 1.0 - _ramp(cv, _CV_PERFECT, _CV_FLOOR)
+        if regularity <= 0:
+            return
+        persistence = _ramp(samples, _PERSISTENCE_FLOOR, _PERSISTENCE_CEIL)
+        score = regularity * _W_REGULARITY + persistence * _W_PERSISTENCE
+        self._worst.append(
+            BeaconCandidate(
+                qname=qname,
+                samples=samples,
+                period_seconds=period,
+                cv=cv,
+                score=score,
+            )
+        )
+        # Stable: of two equal scores, the name that came first stays first.
+        self._worst.sort(key=lambda c: c.score, reverse=True)
+        del self._worst[_MAX_EVIDENCE:]
 
 
 def score_beaconing(
@@ -131,57 +222,15 @@ def score_beaconing(
     not an average: one metronomic callback among a thousand ordinary
     lookups is exactly the thing worth surfacing, and averaging would
     bury it.
+
+    The rollup feeds a :class:`BeaconScan` row by row instead, and so
+    never has such a map.
     """
-    candidates: list[BeaconCandidate] = []
-
+    scan = BeaconScan(min_samples=min_samples)
     for qname, stamps in timings.items():
-        if not _is_beaconable_name(qname):
-            continue
-        if len(stamps) < min_samples:
-            continue
-        ordered = sorted(stamps)
-        intervals = [(b - a).total_seconds() for a, b in zip(ordered, ordered[1:], strict=False)]
-        intervals = [i for i in intervals if i > 0]
-        if len(intervals) < min_samples - 1:
-            continue
-
-        period = statistics.fmean(intervals)
-        if not (_MIN_PERIOD_SECONDS <= period <= _MAX_PERIOD_SECONDS):
-            continue
-
-        cv = coefficient_of_variation(intervals)
-        # Inverted ramp: LOW variation is the signal, so a CV at or
-        # below _CV_PERFECT scores 1.0 and one at _CV_FLOOR scores 0.
-        regularity = 1.0 - _ramp(cv, _CV_PERFECT, _CV_FLOOR)
-        if regularity <= 0:
-            continue
-        persistence = _ramp(len(ordered), _PERSISTENCE_FLOOR, _PERSISTENCE_CEIL)
-        score = regularity * _W_REGULARITY + persistence * _W_PERSISTENCE
-        candidates.append(
-            BeaconCandidate(
-                qname=qname,
-                samples=len(ordered),
-                period_seconds=period,
-                cv=cv,
-                score=score,
-            )
-        )
-
-    if not candidates:
-        return BeaconVerdict(score=0.0, detail="no name repeated on a regular cadence")
-
-    worst = max(candidates, key=lambda c: c.score)
-    return BeaconVerdict(
-        score=worst.score,
-        candidates=candidates,
-        detail=(
-            f"{worst.qname} queried {worst.samples}× at a steady "
-            f"{_humanise_period(worst.period_seconds)} interval "
-            f"(variation {worst.cv:.0%}) — periodic callbacks look like this; "
-            f"so do monitoring agents and update checkers, so confirm what the "
-            f"host runs before treating it as malicious"
-        ),
-    )
+        for ts in sorted(stamps):
+            scan.add(qname, ts)
+    return scan.verdict()
 
 
 def _is_beaconable_name(qname: str) -> bool:

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -98,7 +99,12 @@ class CPPoster:
             return c.post(
                 self.path,
                 json=body,
-                headers={"Authorization": f"Bearer {self.token_ref[0]}"},
+                headers={
+                    "Authorization": f"Bearer {self.token_ref[0]}",
+                    # #6144 — this host's clock as the request is sent, so the
+                    # control plane can place a time Kea stamped in its own.
+                    "X-Agent-Time": datetime.now(UTC).isoformat(),
+                },
             )
 
     def __call__(self, payload: dict[str, Any]) -> int:

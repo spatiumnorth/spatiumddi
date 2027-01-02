@@ -146,6 +146,8 @@ class _FakeProxmox:
             runtime_ips_by_mac={"bc:24:11:00:00:01": ["10.0.0.50"]},
         )
         self.unreadable_guests: list[str] = []
+        self.unreadable_sdn: set[str] = set()
+        self.no_sdn = False
 
     async def __aenter__(self) -> _FakeProxmox:
         return self

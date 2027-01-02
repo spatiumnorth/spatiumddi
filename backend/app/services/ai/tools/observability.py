@@ -48,7 +48,9 @@ from app.models.auth import User
 from app.models.influxdb import InfluxDBTarget
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.services.agents.metric_samples import counted_minute
 from app.services.ai.tools.base import register_tool, tool_permission_allows
+from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.logs.agent_logs import (
     InvalidLogFilter,
     LogScopeError,
@@ -277,7 +279,10 @@ async def query_logs(db: AsyncSession, user: User, args: QueryLogsArgs) -> dict[
     cutoff = datetime.now(UTC) - timedelta(hours=args.since_hours)
     dns_count = (
         await db.execute(
-            select(func.count()).select_from(DNSQueryLogEntry).where(DNSQueryLogEntry.ts >= cutoff)
+            # Weighted: a sampled log (#4730) stores one query in N.
+            select(func.coalesce(func.sum(DNSQueryLogEntry.sample_weight), 0)).where(
+                DNSQueryLogEntry.ts >= cutoff
+            )
         )
     ).scalar_one()
     dhcp_count = (
@@ -314,7 +319,7 @@ async def query_logs(db: AsyncSession, user: User, args: QueryLogsArgs) -> dict[
 
 
 class GetDNSQueryRateArgs(BaseModel):
-    server_id: str | None = Field(
+    server_id: OptionalUuidArg = Field(
         default=None,
         description="Optional UUID of a specific DNS server. Default sums across all servers.",
     )
@@ -356,7 +361,7 @@ async def get_dns_query_rate(
             func.sum(DNSMetricSample.servfail).label("servfail"),
             func.sum(DNSMetricSample.recursion).label("recursion"),
         )
-        .where(DNSMetricSample.bucket_at >= cutoff)
+        .where(DNSMetricSample.bucket_at >= cutoff, counted_minute(DNSMetricSample))
         .group_by(DNSMetricSample.bucket_at)
         .order_by(desc(DNSMetricSample.bucket_at))
         .limit(args.limit)
@@ -381,7 +386,7 @@ async def get_dns_query_rate(
 
 
 class GetDHCPLeaseRateArgs(BaseModel):
-    server_id: str | None = Field(
+    server_id: OptionalUuidArg = Field(
         default=None,
         description="Optional UUID of a specific DHCP server. Default sums across all servers.",
     )
@@ -418,7 +423,7 @@ async def get_dhcp_lease_rate(
             func.sum(DHCPMetricSample.release).label("release"),
             func.sum(DHCPMetricSample.inform).label("inform"),
         )
-        .where(DHCPMetricSample.bucket_at >= cutoff)
+        .where(DHCPMetricSample.bucket_at >= cutoff, counted_minute(DHCPMetricSample))
         .group_by(DHCPMetricSample.bucket_at)
         .order_by(desc(DHCPMetricSample.bucket_at))
         .limit(args.limit)

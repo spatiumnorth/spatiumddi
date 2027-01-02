@@ -25,7 +25,9 @@ prefix isn't baked into the collectors.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -36,6 +38,7 @@ from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer
 from app.models.ipam import IPSpace, Subnet
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.services.agents.metric_samples import counted_minute
 from app.services.influxdb.line_protocol import Point
 
 # Per-source cap on rows drained in a single push. A newly-enabled target
@@ -96,6 +99,7 @@ async def _fetch_samples(
     forward_stmt = (
         select(sample_model, server_model.name)
         .join(server_model, join_on)
+        .where(counted_minute(sample_model))
         .order_by(sample_model.bucket_at.asc())
         .limit(MAX_ROWS_PER_PUSH)
     )
@@ -112,6 +116,7 @@ async def _fetch_samples(
         .join(server_model, join_on)
         .where(sample_model.bucket_at > mark - timedelta(seconds=REPUSH_OVERLAP_SECONDS))
         .where(sample_model.bucket_at <= mark)
+        .where(counted_minute(sample_model))
         .order_by(sample_model.bucket_at.asc())
         .limit(MAX_ROWS_PER_PUSH)
     )
@@ -205,32 +210,52 @@ async def collect_dhcp_points(
     return points, newest
 
 
-async def collect_subnet_utilization_points(db: AsyncSession, now: datetime) -> list[Point]:
-    """Point-in-time utilization gauge per live subnet.
+async def collect_subnet_utilization_points(
+    db: AsyncSession, now: datetime, limit: int | None = None
+) -> list[Point]:
+    """Point-in-time utilization gauge per live subnet, oldest first.
 
     Reads the already-maintained ``allocated_ips`` / ``total_ips``
     counters — the same numbers the IPAM grid and the #44 daily history
     show — so this adds a query, not a scan. ``percent`` is recomputed
     here rather than read from ``utilization_percent`` so the three
     fields on a point can never disagree with each other.
+
+    ``limit`` caps the rows read (``/metrics`` has a series cap, the push
+    has none). The order is stable, so a capped reader keeps the same
+    subnets from one read to the next.
     """
+    # Only the columns a point carries, not whole rows (#6716).
     stmt = (
-        select(Subnet, IPSpace.name)
+        select(
+            Subnet.id,
+            Subnet.network,
+            Subnet.total_ips,
+            Subnet.allocated_ips,
+            IPSpace.name,
+        )
         .join(IPSpace, IPSpace.id == Subnet.space_id)
         .where(Subnet.deleted_at.is_(None))
+        .order_by(Subnet.created_at, Subnet.id)
+        .limit(limit)
     )
-    ts = _epoch(now)
+    rows = (await db.execute(stmt)).all()
+    # Thousands of rows: built off the event loop the API shares (#6716).
+    return await asyncio.to_thread(_subnet_points, rows, _epoch(now))
+
+
+def _subnet_points(rows: Sequence[Any], ts: int) -> list[Point]:
     points: list[Point] = []
-    for subnet, space_name in (await db.execute(stmt)).all():
-        total = int(subnet.total_ips or 0)
-        allocated = int(subnet.allocated_ips or 0)
+    for subnet_id, network, total_ips, allocated_ips, space_name in rows:
+        total = int(total_ips or 0)
+        allocated = int(allocated_ips or 0)
         percent = (allocated / total * 100.0) if total > 0 else 0.0
         points.append(
             Point(
                 measurement=MEASUREMENT_SUBNET,
                 tags={
-                    "subnet": str(subnet.network),
-                    "subnet_id": str(subnet.id),
+                    "subnet": str(network),
+                    "subnet_id": str(subnet_id),
                     "space": space_name or "",
                 },
                 fields={
@@ -244,13 +269,15 @@ async def collect_subnet_utilization_points(db: AsyncSession, now: datetime) -> 
     return points
 
 
-async def collect_dhcp_scope_lease_points(db: AsyncSession, now: datetime) -> list[Point]:
-    """Active-lease count per live DHCP scope.
+async def collect_dhcp_scope_lease_points(
+    db: AsyncSession, now: datetime, limit: int | None = None
+) -> list[Point]:
+    """Active-lease count per live DHCP scope, oldest scope first.
 
     Scopes with zero active leases are emitted as ``0`` rather than
     omitted: an absent series and an empty scope look identical on a
     graph, and "the scope went quiet" is exactly what an operator wants
-    to see.
+    to see. ``limit`` caps the scopes read, as for the subnets.
     """
     # DISTINCT on the address, not COUNT(*): ``dhcp_lease`` is per-server,
     # and under Kea HA the partners both mirror the same lease — so a bare
@@ -266,27 +293,41 @@ async def collect_dhcp_scope_lease_points(db: AsyncSession, now: datetime) -> li
         row[0]: int(row[1]) for row in (await db.execute(counts_stmt)).all()
     }
 
+    # Only the columns a point carries: selecting the scope entity would
+    # also load every scope's pools and reservations (#6716).
     scopes_stmt = (
-        select(DHCPScope, Subnet.network, DHCPServerGroup.name)
+        select(
+            DHCPScope.id,
+            DHCPScope.name,
+            DHCPScope.is_active,
+            Subnet.network,
+            DHCPServerGroup.name,
+        )
         .join(Subnet, Subnet.id == DHCPScope.subnet_id)
         .join(DHCPServerGroup, DHCPServerGroup.id == DHCPScope.group_id)
         .where(DHCPScope.deleted_at.is_(None))
+        .order_by(DHCPScope.created_at, DHCPScope.id)
+        .limit(limit)
     )
-    ts = _epoch(now)
+    rows = (await db.execute(scopes_stmt)).all()
+    return await asyncio.to_thread(_scope_lease_points, rows, counts, _epoch(now))
+
+
+def _scope_lease_points(rows: Sequence[Any], counts: dict[uuid.UUID, int], ts: int) -> list[Point]:
     points: list[Point] = []
-    for scope, network, group_name in (await db.execute(scopes_stmt)).all():
+    for scope_id, scope_name, is_active, network, group_name in rows:
         points.append(
             Point(
                 measurement=MEASUREMENT_SCOPE_LEASES,
                 tags={
-                    "scope": scope.name or str(network),
-                    "scope_id": str(scope.id),
+                    "scope": scope_name or str(network),
+                    "scope_id": str(scope_id),
                     "group": group_name or "",
                     "subnet": str(network),
                 },
                 fields={
-                    "active_leases": counts.get(scope.id, 0),
-                    "is_active": bool(scope.is_active),
+                    "active_leases": counts.get(scope_id, 0),
+                    "is_active": bool(is_active),
                 },
                 timestamp=ts,
             )

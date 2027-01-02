@@ -9,14 +9,10 @@ import {
   type DNSServerGroup,
   type DNSSimulation,
 } from "@/lib/api";
+import { LiveCompare } from "./LiveCompare";
 
 const TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "PTR", "SOA"];
 
-/**
- * "What does this client see?" (#4726). Computed from the control plane's
- * configuration — the view the client matches, the blocking rule that acts
- * first, the answer — and sends no query, so it is safe on production.
- */
 export function SimulateModal({
   group,
   onClose,
@@ -24,6 +20,23 @@ export function SimulateModal({
   group: DNSServerGroup;
   onClose: () => void;
 }) {
+  return (
+    <Modal
+      title={`What does this client see? — ${group.name}`}
+      onClose={onClose}
+    >
+      <SimulateForm group={group} />
+    </Modal>
+  );
+}
+
+/**
+ * "What does this client see?" (#4726). Computed from the control plane's
+ * configuration — the view the client matches, the blocking rule that acts
+ * first, the answer — and sends no query unless the operator asks for the
+ * live comparison. Used by the group page's modal and the Tools page.
+ */
+export function SimulateForm({ group }: { group: DNSServerGroup }) {
   const [clientIp, setClientIp] = useState("");
   const [name, setName] = useState("");
   const [rtype, setRtype] = useState("A");
@@ -45,18 +58,20 @@ export function SimulateModal({
   const ready = clientIp.trim() !== "" && name.trim() !== "";
 
   return (
-    <Modal
-      title={`What does this client see? — ${group.name}`}
-      onClose={onClose}
-    >
+    <div className="space-y-3 text-sm">
+      <p className="text-xs text-muted-foreground">
+        The simulation cannot know DNSSEC validation, what the server has in its
+        cache (negative answers included), which networks <code>localnets</code>{" "}
+        stands for, or what another server answers for a name not held here.
+      </p>
       <form
-        className="space-y-3 text-sm"
+        className="space-y-3"
         onSubmit={(e) => {
           e.preventDefault();
           if (ready) run.mutate();
         }}
       >
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="space-y-1 text-xs">
             <span className="text-muted-foreground">Client IP</span>
             <input
@@ -99,7 +114,7 @@ export function SimulateModal({
               onChange={(e) => setKey(e.target.value)}
             />
           </label>
-          <label className="col-span-2 space-y-1 text-xs">
+          <label className="space-y-1 text-xs sm:col-span-2">
             <span className="text-muted-foreground">
               Server address queried (optional, for views with
               match-destinations)
@@ -125,9 +140,10 @@ export function SimulateModal({
           Simulate
         </button>
         <FormError>{run.isError ? formatApiError(run.error) : null}</FormError>
-        {run.data && <SimulationResult sim={run.data} />}
       </form>
-    </Modal>
+      {run.data && <SimulationResult sim={run.data} />}
+      {run.data && <LiveCompare key={run.submittedAt} sim={run.data} />}
+    </div>
   );
 }
 

@@ -50,6 +50,7 @@ Always read the relevant spec doc(s) before writing code for a feature area.
 | `docs/features/LOOKING_GLASS.md` | BGP Looking Glass — receive-only GoBGP collector peering with operator routers; Sessions + Routes grid, IPAM/ASN/VRF linkage at ingest, `bgp_lg_*` alerts, as-path Query tab + collector-vantage tools; distinct from the #527 public-table hijack monitor. The MetalLB BGP-mode VIP advertiser (#566 D1) ships alongside it, opt-in (`bgp.enabled=false`, `frrk8s.external=false` by default; enabling pulls in FRRouting / GPL-2.0) |
 | `docs/features/VERTICALS.md` | Vertical network awareness — AV-over-IP (Dante / AES67 / SMPTE 2110) flow descriptors + reserved multicast ranges, BACnet/IP device-instance registry + BBMD conformity, Industrial-OT device inventory + Purdue zoning, DICOM AE Title registry + peer-association map. Four default-on Network feature modules (`network.av` / `network.bacnet` / `network.ot` / `network.dicom`); registry + conformity only, no network probing (and why each discovery phase is deferred). Also the un-gated fragile-device `do_not_probe` flag (#722) that suppresses SpatiumDDI's own active probes |
 | `docs/features/E911.md` | E911 dispatchable location — SpatiumDDI as a Location Information Server. Emergency Response Locations as the 31 separate RFC 5139 civic elements, bindings from switch port / subnet / VLAN / device to an ERL at a **fixed** precedence, and a resolver whose load-bearing rule is that a stale precise answer is worse than a fresh coarse one. RAY BAUM'S Act §506 puts the duty on the enterprise; this is a location *source* only — no call routing, no ALI upload, no PSAP, and it never asserts an address is valid on its own say-so |
+| `docs/features/HANDBOOK.md` | Network handbook ([#6031](https://github.com/spatiumnorth/spatiumddi/issues/6031)) — a document of this network made from live data: chapters as neutral blocks with a Markdown and a PDF renderer, per-chapter permission checks that name what was left out, and the three layers that keep secrets out (column allow-list, `redact_secrets`, canary test) |
 | `docs/features/COPILOT.md` | Operator Copilot reference — provider failover, per-provider system prompt + tool allowlist, the tool registry by category, MCP HTTP endpoint, chat surface, reliability guards (dedup loop guard, tool-not-found correction), token / cost caps, Ollama self-host |
 | `docs/PERMISSIONS.md` | RBAC permission grammar (`{action, resource_type, resource_id?}`), builtin roles, wildcards |
 | `docs/features/SYSTEM_ADMIN.md` | System config, health dashboard, notifications, backup/restore, service control |
@@ -57,6 +58,7 @@ Always read the relevant spec doc(s) before writing code for a feature area.
 | `docs/deployment/DNS_AGENT.md` | DNS agent/container architecture — image layout, auto-registration, config sync, K8s shape |
 | `docs/deployment/DOCKER.md` | Docker Compose setup, ports, first-time setup, TLS, HA, password reset |
 | `docs/deployment/TOPOLOGIES.md` | Six reference deployment topologies — single VM, separated agents, DNS+DHCP HA, HA control plane (Patroni / Redis Sentinel), hybrid cloud, K8s — with SVG diagrams + sizing notes |
+| `docs/deployment/AIRGAP.md` | Air-gapped install — carrying Compose images in with `docker save`, the appliance (default route, time source, APT, slot-image upgrades), the Kubernetes chart image values an internal-registry mirror must set (UBI profile included), what to turn off (release check, OUI, TLD refresh, blocklists, Copilot), DNS forwarders or recursion off, and the messages an isolated install still shows |
 | `docs/deployment/REVERSE_PROXY.md` | Running behind your own reverse proxy — supported topology (root of its own hostname, no sub-paths), External URL + `FRONTEND_TRUSTED_PROXY_CIDRS` + `TRUSTED_HOSTS`, required headers, SSE settings, nginx / Caddy / Traefik / HAProxy / NPM / K8s Ingress examples, troubleshooting table |
 | `docs/deployment/KUBERNETES.md` | Umbrella Helm chart walkthrough — HPA, Ingress / LoadBalancer, CloudNativePG + Redis Sentinel HA (see also `k8s/README.md` + `charts/spatiumddi/README.md`) |
 | `docs/deployment/BAREMETAL.md` | Bare-metal/VM paths — Docker Compose on a host, OS appliance; the Compose Patroni overlay is documented as non-functional in 1.0 (#1236, real Compose HA is #137). No Ansible playbooks; that path is planned, not implemented |
@@ -476,6 +478,7 @@ SpatiumDDI uses **CalVer**: `YYYY.MM.DD-N` where N is the release number for tha
 - Git tags and Docker image tags follow this scheme exactly
 - Release is triggered by pushing a tag (see `.github/workflows/release.yml`). It publishes nothing until three gates pass ([#1226](https://github.com/spatiumnorth/spatiumddi/issues/1226)): the tag is a release tag on `main` and `ci.yml` passed on that commit (it waits up to an hour for a running CI); every image is built once, pushed by digest, and both architectures pass Trivy + `trivy-gate.sh` before that digest is tagged; and `:latest` moves last, all images or none, only after the GitHub release exists. The tag decisions (validity, previous release, whether it becomes latest) live in `scripts/release_version.py`, on top of `backend/app/core/versions.py`'s ordering, and rank only tags on `main` with a published release (`.github/scripts/release-tags.sh`). The shipped image list is `.github/images.json`, shared by `release.yml`, `nightly.yml` and `scripts/lint_image_upgrades.py`
 - Every new UI feature in the release notes gets a screenshot ([#5623](https://github.com/spatiumnorth/spatiumddi/issues/5623)): each `### Added` bullet of a fragment carries an indented `Screenshot: <route-id>` line (an id from `scripts/screenshots/routes.mjs`) or `Screenshot: none — <why>`. CI's "Changelog — Release-note screenshots" job requires it on a PR that changes `frontend/src/pages/` and adds a fragment; release prep runs `make release-screenshots VERSION=X` against a seeded demo stack and commits the PNGs, which `release.yml` embeds in the release body
+- **Every release section of `CHANGELOG.md` opens with `### Highlights`**: three to eight changes a reader should not miss (a big speed-up, a wait that is gone, a new capability), in plain words, with figures only when measured. A PR that makes such a change puts a `### Highlights` bullet in its own fragment, beside the normal entry; release prep goes through all the changes for more, then picks and orders. `release.yml` refuses a final tag without the section. Details in `changelog.d/README.md`
 - PRs add a `changelog.d/<issue>-<slug>.md` fragment, never an edit to `CHANGELOG.md` ([#2431](https://github.com/spatiumnorth/spatiumddi/issues/2431)): every PR used to insert at the same `## Unreleased` spot, so open PRs conflicted pairwise and a merge queue drops a conflicting entry. **Release prep runs `make changelog` first** (folds the fragments into `## Unreleased` and deletes them), then renames the section; `release.yml` refuses a tag whose tree still has a fragment
 
 **Switching to SemVer at 1.0.0** ([#1182](https://github.com/spatiumnorth/spatiumddi/issues/1182)). Releases stay CalVer up to and including the **bridge** (the last CalVer release); from 1.0.0 they are `MAJOR.MINOR.PATCH`, with candidates tagged `1.0.0-rc.N` and published as GitHub pre-releases. Every SemVer release is newer than every CalVer one (`1.0.0` > `2026.09.04-1`), so **never compare versions as strings**: use `backend/app/core/versions.py` (`parse_release`, `includes_release`, `upgrade_direction`), its frontend mirror `frontend/src/lib/versions.ts` (keep the two in step; `versions.test.ts` runs the same cases), and, for tag decisions in CI, `scripts/release_version.py`. A build that is not a release (`dev`, `latest`, a nightly's `0.0.0-nightly-YYYYMMDD+sha`, a `0.x` placeholder) is an *unknown* version, never an old one. The bridge must ship before `1.0.0` is tagged: every "is this newer?" decision runs in the version being upgraded *from*, so only the bridge and later can see that 1.0.0 is newer. Every CalVer Helm chart is a SemVer pre-release, so a helm command for one needs an explicit `--version`.
@@ -488,11 +491,12 @@ Every open issue is on the public org project **[SpatiumDDI](https://github.com/
 
 | What | Where | Values |
 |---|---|---|
-| Release scope | milestone | 1.0.0 ships in drops: `1.0.0-beta.4` (4 Nov), `1.0.0-beta.5` (7 Nov, feature freeze), `1.0.0-rc.1` (10 Nov, code freeze), then `rc.N` until a clean soak. Until rc.1 every new bug and QA / Academy finding, P0 to P3, goes on the open drop with the earliest due date; from rc.1, P0 and P1 go on the current rc and P2 and P3 on `1.0.1`. The plain `1.0.0` milestone holds only the tracking issues. A feature is in only when a maintainer adds a milestone. The ship criteria are in [#1181](https://github.com/spatiumnorth/spatiumddi/issues/1181) |
+| Release scope | milestone | 1.0.0 shipped 20 Nov. While 1.1.0 is in its release candidates, a new **P0 or P1** bug goes on `1.1.0`, a new **P2 or P3** bug on `1.1.1` (branch `release/1.1.1`), and a **feature** on `1.2.0`; once 1.1.0 ships, P0 and P1 go on `1.1.1` as well. When the priority is not clear, leave the milestone unset and triage sets it. A feature is in only when a maintainer adds a milestone. Each release's work is on its `release/X.Y.Z` branch (see Release branches below) |
 | Urgency | project field **Priority** | **P0** data loss, a security hole, wrong DNS / DHCP / IPAM answers, or an install or upgrade that never converges · **P1** fix before the release, or move it out with a reason · **P2** may slip to a patch release · **P3** polish |
 | Where it was found | label | `source:qa` (the ddi-pg proving ground) · `source:academy` (building the Academy course) · `source:community` |
 | State | project field **Status** | Triage → Backlog or Todo → In progress → In review → Done. The project's workflows move most of these |
 | Kind and area | issue type and `area:*` / `theme:*` labels | the existing taxonomy |
+| Size of the fix | label `effort:*` (bugs and tasks) | `effort:xs` one file, fix named or obvious · `effort:s` a few files in one area plus a test · `effort:m` backend and frontend, several modules, a migration or a design choice · `effort:l` appliance / HA / upgrade path / agent wire format, needs a walk or a rig, or the root cause is unknown. An estimate made at triage from the issue's text; pick the larger when in doubt |
 
 **PR milestones are automatic.** `.github/workflows/pr-milestone.yml` gives a PR the milestone its closing issues share, and at merge falls back to the next release (the lowest-versioned open milestone); it never changes one already set. A PR whose issues disagree, or one stacked on another branch (GitHub does not link its `Fixes #N`), gets the fallback.
 
@@ -506,7 +510,7 @@ The QA loop (`spatiumnorth/ddi-pg`) reads two things from issues, and both are e
 **Release branches ([#3948](https://github.com/spatiumnorth/spatiumddi/issues/3948)).** While `main` is frozen for a release candidate, the next releases' work goes on long-lived `release/X.Y.Z` branches (`release/1.0.1`, `release/1.1.0`): an issue on milestone X.Y.Z gets its `issue-NNN` branch and its PR off `release/X.Y.Z`, CI runs as for `main`, and the PR takes milestone X.Y.Z by itself. Tags stay on `main`: a release branch is squash-merged into `main` through a PR (`protect-main` requires linear history) once the release before it ships, and the release is tagged on that commit. Merge `main` into the release branches after each rc fix, and `release/1.0.1` into `release/1.1.0`; re-point `down_revision` when a merge brings migrations from both sides. `docs/DEVELOPMENT.md` §12 has the details.
 
 ```bash
-gh issue list --milestone 1.0.0-beta.4                  # the current drop
+gh issue list --milestone 1.1.0                         # the release in candidates
 gh project item-list 2 --owner spatiumnorth --limit 500 --format json \
   --jq '.items[] | select(.priority=="P0" and .status!="Done") | "#\(.content.number) \(.status) \(.content.title)"'
 ```
@@ -604,23 +608,14 @@ docker compose logs -f dns-bind9-dev dhcp-kea   # requires the profile to be on
 # Frontend-only dev loop (outside Docker — Node 20+)
 cd frontend && npm install && npm run dev
 
-# Reset admin password (if locked out)
-docker compose exec api python - <<'EOF'
-import asyncio
-from sqlalchemy import update
-from app.core.security import hash_password
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(update(User).where(User.username == "admin")
-            .values(hashed_password=hash_password("NewPass!"), force_password_change=True))
-        await db.commit()
-asyncio.run(reset())
-EOF
+# Reset admin password (if locked out) — docs/TROUBLESHOOTING.md has the other
+# options (--create, --generate-password with `exec -T`, k8s, appliance)
+docker compose exec api python -m app.core.recover_admin --username admin
 ```
 
 Frontend theme: dark/light/system toggle; CSS vars in `frontend/src/index.css`; toggle in Header component.
+
+Frontend dialogs: never the browser's own `confirm()` / `alert()` / `prompt()`. Use `ConfirmModal` or `Modal` from `frontend/src/components/ui/`, and an inline error for a failure (`docs/DEVELOPMENT.md` §3).
 
 ---
 *See individual docs for full specifications.*

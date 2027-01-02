@@ -608,7 +608,7 @@ async def test_rdap_is_skipped_for_a_name_with_no_registry(
     assert d.whois_state == "n/a"
     assert result.rdap_reachable is False
     assert result.skipped_reason is not None
-    assert "delegated" in result.skipped_reason
+    assert "list of top-level domains" in result.skipped_reason
     # The attempt is still stamped so the beat sweep paces itself instead of
     # re-selecting the row every tick.
     assert d.whois_last_checked_at is not None
@@ -733,10 +733,10 @@ async def test_rdap_service_state_distinguishes_absent_from_unknown(
     [
         # example.com IS under .com, a delegated TLD. Saying otherwise is
         # simply false, and it is the message the operator reads.
-        ("example.com", "reserved special-use", "not under a delegated"),
-        ("10.in-addr.arpa", "reverse-lookup", "not under a delegated"),
-        # Only the genuinely-undelegated case gets that sentence.
-        ("corp.lan", "not under a delegated", "reserved special-use"),
+        ("example.com", "reserved special-use", "list of top-level domains"),
+        ("10.in-addr.arpa", "reverse-lookup", "list of top-level domains"),
+        # Only a name whose TLD we do not list gets that sentence.
+        ("corp.lan", "list of top-level domains", "reserved special-use"),
     ],
 )
 async def test_the_skip_reason_names_the_right_cause(
@@ -783,7 +783,11 @@ async def test_rdap_still_runs_for_a_public_name(
         called.append(name)
         return {"registrar": "Example Registrar", "nameservers": [], "raw": {}}
 
+    async def _available(name: str) -> str:
+        return "available"
+
     monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _fake)
+    monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _available)
 
     d = Domain(name="example.io")
     db_session.add(d)
@@ -804,15 +808,22 @@ async def test_sweep_counts_a_skip_separately_from_an_unreachable_registry(
     every tick — the exact mislabelling #986 exists to remove."""
     from app.models.domain import Domain
     from app.services.domain_refresh import refresh_one_domain
+    from app.services.whois import WhoisError
 
     async def _lookup_fails(name: str) -> None:
         return None
 
-    async def _absent(name: str) -> str:
-        return "absent"
+    async def _service(name: str) -> str:
+        return "absent" if name.endswith(".lan") else "available"
 
     monkeypatch.setattr("app.services.domain_refresh.lookup_domain", _lookup_fails)
-    monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _absent)
+    monkeypatch.setattr("app.services.domain_refresh.rdap_service_state", _service)
+
+    # #6190 — a public name without RDAP goes on to port-43 WHOIS.
+    async def _no_whois(tld: str) -> str:
+        raise WhoisError("connect_timeout", "whois.iana.org")
+
+    monkeypatch.setattr("app.services.whois.server_for", _no_whois)
 
     skipped = Domain(name="corp.lan")
     broken = Domain(name="example.io")

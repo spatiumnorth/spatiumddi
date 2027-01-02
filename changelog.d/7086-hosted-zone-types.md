@@ -1,0 +1,3 @@
+### Fixed
+
+- **DNS: a forward, stub or secondary zone is refused in a hosted provider's group** ([#7086](https://github.com/spatiumnorth/spatiumddi/issues/7086)). It was taken, and an ordinary, empty, public zone was made at Cloudflare, Route 53 and the others. Create, edit, import, move, restore from the Trash, the Copilot and adding a provider to a group now refuse it. A zone already stored that way can still be edited and deleted, nothing at the provider is changed on upgrade, and Sync with Servers reports an error for it where it is missing there. Check the provider before deleting it: it may be a zone that was live there before.

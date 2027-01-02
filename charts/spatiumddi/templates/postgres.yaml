@@ -88,6 +88,11 @@ spec:
             - tcp_keepalives_interval=10
             - -c
             - tcp_keepalives_count=6
+            {{- /* #7648 — a full restore locks every table and index in one
+                   transaction, and the lock table holds this many per
+                   connection: few, at a small install's max_connections. */}}
+            - -c
+            - max_locks_per_transaction=256
           ports:
             - name: postgres
               containerPort: 5432

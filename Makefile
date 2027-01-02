@@ -1,10 +1,10 @@
-.PHONY: charts-lint perf-test versions-check versions-upstream docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
+.PHONY: mibs-check charts-lint perf-test versions-check versions-upstream nginx-fixed-check docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
         openapi \
         lint-untyped-routes \
         lint-untyped-routes-baseline \
         ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots release-screenshots \
         docs docs-down docs-verify \
-        trivy kea-config-check \
+        trivy kea-config-check kea-link-down-check \
         appliance appliance-builder appliance-iso appliance-clean \
         appliance-bake-images appliance-clean-baked-images appliance-dev-iso \
         appliance-baked-iso appliance-baked-iso-cross appliance-verify-arch \
@@ -82,9 +82,11 @@ help:
 	@echo "  make docs        Serve the documentation site locally on :4000 (Jekyll)"
 	@echo "  make docs-down   Stop the local documentation site"
 	@echo "  make docs-verify Check every docs SVG diagram for overflow / clipping"
+	@echo "  make mibs-check         Validate mibs/*.mib: smilint -l 6, snmptranslate, pysmi (part of make ci)"
 	@echo "  make versions-check     Assert every pin matches versions.json (part of make ci)"
 	@echo "  make docs-drift         Weekly docs-vs-code drift check (not part of make ci)"
 	@echo "  make versions-upstream  Current-vs-latest table for every pinned component"
+	@echo "  make nginx-fixed-check  Is the pinned nginx in a range nginx.org lists as affected? (needs network)"
 	@echo "  make workflow-shell-check  Refuse \$$? captured after a bare command under set -e"
 	@echo "  make action-pins-check     Refuse a third-party action referenced by tag, not commit"
 	@echo "  make image-upgrade-check   Refuse a shipped image that never upgrades its packages"
@@ -330,6 +332,16 @@ kea-config-check:
 	fi; \
 	bash scripts/kea-config-check.sh "$$image"
 
+# #6224 — take a Kea interface down in the image and check kea-dhcp4 stays
+# idle. Same KEA_IMAGE as above.
+kea-link-down-check:
+	@image="$(KEA_IMAGE)"; \
+	if [ -z "$$image" ]; then \
+	  image=spatiumddi-dhcp-kea:config-check; \
+	  docker build -q -f agent/dhcp/images/kea/Dockerfile -t "$$image" . >/dev/null || exit 2; \
+	fi; \
+	bash scripts/kea-link-down-check.sh "$$image"
+
 # ── OpenAPI contract export (#903) ──────────────────────────────────────────
 #
 # Produces the same openapi.json the release workflow attaches to every release
@@ -421,7 +433,7 @@ lint-untyped-routes-baseline: $(UNTYPED_LIST)
 
 FORCE:
 
-ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test versions-check workflow-shell-check action-pins-check image-upgrade-check changelog-check
+ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test mibs-check versions-check workflow-shell-check action-pins-check image-upgrade-check changelog-check
 	@echo ""
 	@echo "✓ All CI checks passed — safe to push."
 
@@ -461,6 +473,19 @@ charts-lint:
 	    && .github/scripts/install-kubeconform.sh \
 	    && .github/scripts/charts-render-check.sh'
 
+# MIB validation (#2149): the same script CI's "MIBs — Validate" job runs, in
+# an Alpine container because libsmi's package there carries the IETF / IANA
+# MIBs the modules import. smilint -l 6 with zero output, Net-SNMP
+# snmptranslate, and pysmi's mibdump must all accept mibs/*.mib. The image and
+# the pysmi pin live in versions.json.
+MIBS_IMAGE ?= python:3.12-alpine3.24
+mibs-check:
+	@echo "→ MIBs — Validate (matches .github/workflows/ci.yml)"
+	docker run --rm -v "$(PWD):/repo:ro" -w /repo $(MIBS_IMAGE) sh -c \
+	  'apk add -q --no-cache net-snmp net-snmp-tools libsmi \
+	    && pip install -q --root-user-action=ignore --disable-pip-version-check pysmi==2.0.1 \
+	    && sh scripts/mibs_check.sh /repo'
+
 # Version-pin manifest (#975). Asserts that every pin declared in the root
 # versions.json still appears, at that version, in each file that carries a
 # copy of it — Helm's five literals, chart values, Dockerfile ARGs, the
@@ -477,6 +502,14 @@ versions-check:
 
 versions-upstream:
 	@python3 scripts/lint_versions.py --check-upstream
+
+# nginx's own list of affected and fixed versions (#4816). Trivy cannot see
+# nginx.org's Alpine packages, so this is the only check against that list.
+# Exit 1 = the pin is in an affected range, 3 = the page could not be read.
+# Network-bound, so NOT part of `make ci`; the weekly trivy-scheduled workflow
+# runs it.
+nginx-fixed-check:
+	@python3 scripts/check_nginx_fixed_versions.py
 
 # Docs drift (#3414). Do the docs diagrams and pages still match the code:
 # version labels vs versions.json, shipped workloads vs architecture.svg,

@@ -29,6 +29,7 @@ from app.models.auth import User
 from app.models.ipam import IPBlock, IPSpace
 from app.models.subnet_hold import SubnetHold
 from app.services.api_token_scopes import token_write
+from app.services.lock_order import lock_ipam_spaces, require_live_target
 
 router = APIRouter()
 
@@ -142,7 +143,7 @@ def _need(user: User, action: str) -> None:
     # A hold is a space-level object, so a token bound to specific subnets
     # (or to another resource type) is refused; only a wildcard ``subnet``
     # grant, a plain token or a session passes.
-    if not token_scope_allows(user, "subnet", None):
+    if not token_scope_allows(user, "subnet", None, action):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is bound to specific resources; holds are space-level",
@@ -159,7 +160,7 @@ async def _require_block_write(db: DB, user: User, block: IPBlock | None) -> Non
     needs ``write`` on that block, resource-scoped, beside the ``subnet``
     grant (#3425). Without it a subnet-only writer could hold, edit or
     release space in a block they cannot write and so block everyone else's
-    subnet creates there. A hold whose block is gone has nothing to check."""
+    subnet creates there. A hold whose block was purged has nothing to check."""
     if block is None:
         return
     from app.api.v1.ipam.router import require_target_block_write  # noqa: PLC0415
@@ -168,7 +169,10 @@ async def _require_block_write(db: DB, user: User, block: IPBlock | None) -> Non
 
 
 async def _hold_block(db: DB, row: SubnetHold) -> IPBlock | None:
-    return await db.get(IPBlock, row.block_id) if row.block_id is not None else None
+    # A block in the Trash is still the hold's block: a restore brings both back.
+    if row.block_id is None:
+        return None
+    return await db.get(IPBlock, row.block_id, execution_options={"include_deleted": True})
 
 
 async def _get(db: DB, hold_id: uuid.UUID) -> SubnetHold:
@@ -276,6 +280,8 @@ async def create_hold(body: HoldCreate, current_user: CurrentUser, db: DB) -> Ho
     await _require_block_write(db, current_user, block)
     from app.api.v1.ipam.router import _assert_no_overlap  # noqa: PLC0415
 
+    await lock_ipam_spaces(db, [body.space_id])  # #6273
+    await require_live_target(db, body.space_id, block.id)
     await _assert_no_overlap(db, body.space_id, canonical)  # subnets + holds
     row = SubnetHold(
         space_id=body.space_id,
@@ -392,6 +398,12 @@ async def convert_hold(
             detail="The hold's block no longer exists; release it and create the subnet by hand",
         )
     from app.api.v1.ipam.router import SubnetCreate, create_subnet  # noqa: PLC0415
+
+    # #6273 — the space's lock comes before the hold's row lock below, and a
+    # second convert that waited for it reads the hold as already converted.
+    await lock_ipam_spaces(db, [row.space_id])
+    await db.refresh(row)
+    _require_active(row)
 
     old = _snapshot(row)
     row.status = "converted"

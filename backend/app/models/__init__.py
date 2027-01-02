@@ -2,6 +2,7 @@ from app.models.acme import ACMEAccount
 from app.models.acme_client import ACMEClientAccount, ACMEHTTPChallenge, ACMEOrder
 from app.models.address_set import ADDRESS_SET_RANGE_KINDS, AddressSet
 from app.models.agent_ingest import AgentIngestReceipt
+from app.models.agent_psk import AgentPskOverlap
 from app.models.ai import AIChatMessage, AIChatSession, AIProvider
 from app.models.ai_watch import (
     AIFinding,
@@ -31,13 +32,19 @@ from app.models.av import AVFlowProfile, AVReservedRange
 from app.models.backup import BackupTarget, RestoreDrill
 from app.models.bacnet import BACnetDevice
 from app.models.base import Base
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.block_sync import NetworkBlock, NetworkBlockPush
 from app.models.change_request import ApprovalPolicy, ChangeRequest
 from app.models.circuit import Circuit
 from app.models.cloud import CloudEndpoint
 from app.models.conformity import ConformityPolicy, ConformityResult
+from app.models.ct_watch import CTWatchAllowedIssuer, CTWatchCertificate, CTWatchDomain
 from app.models.cutover import (
     CutoverChecklistItem,
     CutoverEvent,
@@ -72,6 +79,7 @@ from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSBlockListRevision,
     DNSDelegationCheck,
     DNSIngestSnapshot,
     DNSRecord,
@@ -87,6 +95,7 @@ from app.models.dns import (
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.dns_threat import DNSClientWindow
 from app.models.dns_threat_mute import DNSThreatMute
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.dnsbl import DNSBLList, DNSBLListing, DNSBLPinnedIP
 from app.models.docker import DockerHost
 from app.models.domain import Domain
@@ -126,7 +135,7 @@ from app.models.ipam import (
     VLANMapping,
 )
 from app.models.kubernetes import KubernetesCluster
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
 from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
@@ -236,6 +245,7 @@ __all__ = [
     "NetworkBlock",
     "NetworkBlockPush",
     "LookingGlassCollector",
+    "BGPLGBMPRouter",
     "BGPLGPeer",
     "BGPLGRoute",
     "User",
@@ -278,6 +288,7 @@ __all__ = [
     "DNSBlockList",
     "DNSBlockListEntry",
     "DNSBlockListException",
+    "DNSBlockListRevision",
     "Router",
     "VLAN",
     "VRF",
@@ -299,11 +310,13 @@ __all__ = [
     "DHCPRecordOp",
     "NATMapping",
     "AgentIngestReceipt",
+    "AgentPskOverlap",
     "DNSMetricSample",
     "DHCPMetricSample",
     "DNSClientWindow",
     "DNSThreatMute",
     "DNSQueryLogEntry",
+    "DNSQueryLogCounter",
     "DHCPLogEntry",
     "CloudEndpoint",
     "DockerHost",
@@ -343,6 +356,9 @@ __all__ = [
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
+    "CTWatchAllowedIssuer",
+    "CTWatchCertificate",
+    "CTWatchDomain",
     "EventSubscription",
     "EventOutbox",
     "Customer",
@@ -377,6 +393,7 @@ __all__ = [
     "WolCalendar",
     "WolCalendarEvent",
     "DNSRPZHit",
+    "DNSZoneTransferEvent",
     "CutoverPlan",
     "CutoverItem",
     "CutoverChecklistItem",

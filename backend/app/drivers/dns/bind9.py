@@ -22,6 +22,8 @@ from typing import Any
 import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
+from app.core.address_text import parse_address
+from app.core.blocklist_names import exception_name, max_rendered_length, render_name
 from app.core.dns_names import strip_control_chars
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
 from app.drivers.dns._caa import caa_presentation
@@ -142,11 +144,15 @@ def _redirect_rdata(target: str) -> str | None:
     different policy from the same rows.
     """
     text = str(target).strip()
+    if "%" in text:
+        # A zone index: neither an address nor a name a zone file can hold.
+        return None
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
-        name = strip_control_chars(text.rstrip("."))
-        if not name or any(c.isspace() for c in name) or ".." in name:
+        # The rendered form, not the text: the A-label of a non-ASCII target.
+        name = render_name(strip_control_chars(text.rstrip(".")))
+        if name is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
@@ -173,7 +179,7 @@ def _sinkhole_rdatas(sinkhole_ip: str | None) -> tuple[str, ...]:
     text = str(sinkhole_ip).strip() if sinkhole_ip is not None else ""
     if text:
         try:
-            ip = ipaddress.ip_address(text)
+            ip = parse_address(text)
         except ValueError:
             pass  # unusable: answer with the defaults, as the agent does
         else:
@@ -436,7 +442,12 @@ class BIND9Driver(DNSDriver):
         tmpl = env.get_template("rpz.zone.j2")
 
         rendered: list[str] = []
-        excluded = {d.lower() for d in blocklist.exceptions}
+        max_len = max_rendered_length(blocklist.rpz_zone_name)
+        excluded = {
+            name
+            for d in blocklist.exceptions
+            if (name := render_name(exception_name(d.lower()), max_len)) is not None
+        }
         # One record per owner name, first writer wins. Two CNAMEs at one
         # owner is "multiple RRs of singleton type" and BIND then refuses
         # the ENTIRE zone, so a single collision disables every other
@@ -447,7 +458,11 @@ class BIND9Driver(DNSDriver):
         for e in blocklist.entries:
             # Feed-sourced domains are untrusted; neutralize control chars
             # so a malformed feed entry can't inject a zone-file line (#597).
-            dom = strip_control_chars(e.domain.lower().rstrip("."))
+            raw = strip_control_chars(e.domain.lower().rstrip("."))
+            # #6418 — one owner named cannot parse refuses the whole zone.
+            dom = render_name(raw, max_len)
+            if dom is None:
+                continue
             # An exception emits ``N`` and ``*.N`` as passthru, so a subdomains-
             # only entry ``*.N`` (adblock ``.N^``, #4037) is the same owner.
             if dom in excluded or dom in seen or dom.removeprefix("*.") in excluded:
@@ -553,7 +568,8 @@ class BIND9Driver(DNSDriver):
                 update.delete(rel_name, rdtype)
             rdata = rr.value
             if rr.record_type.upper() == "MX":
-                rdata = f"{rr.priority or 10} {rr.value}"
+                prio = rr.priority if rr.priority is not None else 10
+                rdata = f"{prio} {rr.value}"
             elif rr.record_type.upper() == "SRV":
                 rdata = f"{rr.priority or 0} {rr.weight or 0} {rr.port or 0} {rr.value}"
             elif rr.record_type.upper() == "TXT":
@@ -672,6 +688,9 @@ class BIND9Driver(DNSDriver):
             # name so the query-log ingest never has to know which
             # daemon wrote a line (non-negotiable #10).
             "response_log": True,
+            # ``xfer-out`` / ``security`` zone-transfer log lines, shipped
+            # on the query-log stream and stored per zone (#4495).
+            "xfer_log": True,
             "dnssec_inline_signing": True,
             "incremental_updates": "rfc2136",
             "zone_types": ["primary", "secondary", "stub", "forward"],

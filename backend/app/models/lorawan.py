@@ -120,9 +120,9 @@ LORAWAN_NETID_TYPE_BITS: dict[int, tuple[int, int, int]] = {
     7: (8, 17, 7),
 }
 
-# How a row got here. ``import`` is reserved for a future CSV ingest of
-# an estate's existing gateway inventory (not built in this phase);
-# defined now so adding it later needs no data migration.
+# How a row got here. ``import`` is the CSV ingest of an estate's gateway
+# inventory (``app.services.lorawan.importer``). The column is a plain
+# string, so a mirror (#4748) can add its own value without a migration.
 LORAWAN_GATEWAY_SOURCES: frozenset[str] = frozenset({"manual", "import"})
 
 # ISM bands LoRaWAN Regional Parameters defines. Advisory metadata only
@@ -134,6 +134,12 @@ LORAWAN_CHANNEL_PLANS: frozenset[str] = frozenset(
         "CN470",
         "AU915",
         "AS923",
+        # The four AS923 frequency-offset groups; plain "AS923" stays for a
+        # gateway whose group nobody recorded.
+        "AS923-1",
+        "AS923-2",
+        "AS923-3",
+        "AS923-4",
         "KR920",
         "IN865",
         "RU864",

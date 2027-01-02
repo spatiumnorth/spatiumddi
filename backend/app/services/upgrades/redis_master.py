@@ -5,7 +5,8 @@ the master is whichever pod Sentinel last promoted. Draining the node that
 holds it used to leave the failover to Sentinel's own election, and on a
 three-node cluster that election can split: the two surviving Sentinels each
 vote for themselves, the attempt aborts with ``-failover-abort-not-elected``,
-and Sentinel waits twice ``failover-timeout`` (2 x 60 s) before trying again.
+and Sentinel waits twice ``failover-timeout`` before trying again. That was
+2 x 60 s then, and is 2 x 20 s since #6941.
 The broker had no master for ~128 s on the walk that found it, and the worker
 driving the upgrade failed its broker-round-trip liveness probe and was
 restarted with the drive inside it.
@@ -14,7 +15,8 @@ restarted with the drive inside it.
 promotes a replica on its own authority, without asking the others for
 agreement, so there is no vote to split. Issued while the master is still
 healthy, the switch takes a few seconds and the drain that follows evicts a
-replica, which costs the broker nothing.
+replica, which costs the broker nothing. Writes wait for those seconds, or the
+old master would confirm them and lose them (#7033, ``app/core/redis_hold.py``).
 
 Sentinel picks the replica, but it can be steered (#2870): it prefers the
 replica with the lowest non-zero ``replica-priority``. Left alone it may pick
@@ -50,6 +52,7 @@ import asyncio
 import ipaddress
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,6 +61,7 @@ import structlog
 
 from app.config import settings
 from app.core.redis_client import _parse_sentinel_url, is_sentinel_url, make_async_redis
+from app.core.redis_hold import WriteHold
 from app.services.appliance import k8s
 
 logger = structlog.get_logger(__name__)
@@ -165,10 +169,14 @@ async def _sentinel_healthy_replicas(url: str, master_name: str) -> int | None:
     return None
 
 
-async def _sentinel_failover(url: str, master_name: str) -> str | None:
-    """Ask one Sentinel to fail the master over. None on success (or a failover
-    already in progress, which is what we wanted); otherwise the last error."""
+async def _sentinel_failover(
+    url: str, master_name: str, first: Sequence[tuple[str, int]]
+) -> str | None:
+    """Ask one Sentinel to fail the master over, those in ``first`` before the
+    others. None on success (or a failover already in progress, which is what we
+    wanted); otherwise the last error."""
     hosts, password = _endpoints(url)
+    hosts.sort(key=lambda at: at not in first)
     last_error = "no Sentinel answered"
     for host, port in hosts:
         try:
@@ -557,21 +565,28 @@ async def _move_loop(
                     out.skipped = True
                     out.reason = "the Redis master has no healthy replica to fail over to"
                     return out
+                started = time.monotonic()
                 if remaining_nodes and (replicas is None or replicas > 1):
-                    steer_started = time.monotonic()
                     await _steer_replicas(
                         url, master_name, node_name, list(remaining_nodes), namespace, out, steering
                     )
-                    # The wait for Sentinel to read the priority is not time
-                    # the failover had: ``timeout_s`` stays the switch's own.
-                    deadline += time.monotonic() - steer_started
-                error = await _sentinel_failover(url, master_name)
+                # Nobody's write is lost from here on (#7033).
+                hold = WriteHold(url, master_name)
+                await asyncio.to_thread(hold.hold, master)
+                # The wait for Sentinel to read the priority, and for the copies
+                # to have everything, is not time the failover had: ``timeout_s``
+                # stays the switch's own.
+                deadline += time.monotonic() - started
+                error = await _sentinel_failover(url, master_name, hold.answering)
                 if error is not None:
+                    await asyncio.to_thread(hold.release)
                     out.warning = f"SENTINEL FAILOVER refused: {error}"
                     return out
                 failover_requested = True
                 out.detail["failover_requested"] = True
                 logger.info("upgrade_redis_failover_requested", node=node_name, master=master)
+                await asyncio.to_thread(hold.finish, deadline - time.monotonic())
+                continue
         elif not reported and not failover_requested:
             out.warning = "no Redis Sentinel answered"
             return out

@@ -22,7 +22,7 @@ _PATH = (
 
 @pytest.mark.asyncio
 async def test_migration_normalises_case_and_empty_leaves_unknown(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     space = IPSpace(name="s5526", description="")
     db_session.add(space)
@@ -53,8 +53,10 @@ async def test_migration_normalises_case_and_empty_leaves_unknown(
     spec.loader.exec_module(mod)
 
     # Run the migration's statements through op.execute against this session.
+    # ``mod.op`` is the one global alembic.op module: monkeypatch puts execute
+    # back, or every migration a later test runs would do nothing.
     stmts: list[str] = []
-    mod.op.execute = stmts.append  # type: ignore[attr-defined]
+    monkeypatch.setattr(mod.op, "execute", stmts.append)
     mod.upgrade()
     for s in stmts:
         await db_session.execute(text(s))

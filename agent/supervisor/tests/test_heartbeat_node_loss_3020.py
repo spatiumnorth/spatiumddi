@@ -260,6 +260,7 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "ensure_cnpg_operator_spread",
     ):
         monkeypatch.setattr(k8s_api, name, lambda *a, **k: (False, None))
+    monkeypatch.setattr(k8s_api, "publish_cluster_peers", lambda *a: (True, None))
     monkeypatch.setattr(
         k8s_api, "reclaim_stranded_mirror_storage", lambda *a, **k: ({}, None)
     )
@@ -273,7 +274,7 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(
         hb,
         "_etcd_evictions",
-        types.SimpleNamespace(tick=lambda asked, wanted=(): ([], {})),
+        types.SimpleNamespace(tick=lambda asked, wanted=(): ([], {}), no_member=set()),
     )
     for name in ("_nodes_deleted", "_evicted_pending", "_stranded_pending"):
         monkeypatch.setattr(hb, name, set())
@@ -283,7 +284,6 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(hb, "_demote_shrink", hb._DemoteShrink())
     keeper = hb._Housekeeper()
     monkeypatch.setattr(hb, "_housekeeper", keeper)
-    monkeypatch.setattr(hb, "HOUSEKEEPING_WAIT_S", 0.3)
     cfg = types.SimpleNamespace(heartbeat_interval_seconds=0, state_dir=tmp_path)
     answer = {"control_plane_size": 3, "long_poll": True}
 
@@ -291,6 +291,11 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         def backend(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json=answer)
 
+        # The short wait is for the tick that is to give up on a stalled call. Every
+        # other one asserts what the housekeeping did as soon as it returns, and on a
+        # busy runner that work does not fit 0.3 s: the tick returned before it.
+        stalled = state.slow and not state.release.is_set()
+        monkeypatch.setattr(hb, "HOUSEKEEPING_WAIT_S", 0.3 if stalled else 30.0)
         with httpx.Client(transport=httpx.MockTransport(backend)) as client:
             return hb.heartbeat_once(
                 cfg, uuid.uuid4(), "tok", None, client, structlog.get_logger()  # type: ignore[arg-type]

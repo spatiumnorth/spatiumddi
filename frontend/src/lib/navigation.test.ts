@@ -138,3 +138,18 @@ describe("Certificates nav entry (#5071)", () => {
     ).toHaveLength(0);
   });
 });
+
+describe("Dangling Records needs both reads its API asks for (#4723)", () => {
+  const visible = (grants: string[]) =>
+    filterNav(
+      dnsSectionNav,
+      () => true,
+      (_a, resource) => grants.includes(resource),
+    ).some((i) => i.to === "/dns/dangling");
+
+  it("is hidden from a caller holding only one of them", () => {
+    expect(visible(["dns_record"])).toBe(false);
+    expect(visible(["dns_zone"])).toBe(false);
+    expect(visible(["dns_zone", "dns_record"])).toBe(true);
+  });
+});

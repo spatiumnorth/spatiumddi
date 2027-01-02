@@ -1,4 +1,3 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
@@ -30,6 +29,8 @@ import {
   type ConformityTargetKind,
   formatApiError,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -38,6 +39,10 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { exportErrorMessage, isRefused } from "@/lib/refusal";
 import { FormError } from "@/components/ui/form-error";
+import { passRate, passRateText } from "@/lib/conformity";
+
+/** The rows one list draws; a list that is cut there says so. */
+const RESULTS_SHOWN = 500;
 
 /**
  * Conformity admin page (issue #106).
@@ -47,7 +52,9 @@ import { FormError } from "@/components/ui/form-error";
  *   - Per-framework summary card row (totals + pass / warn / fail).
  *   - Policies table with inline toggle / re-evaluate / edit / delete.
  *   - Latest results panel filterable by policy / status — clicking a
- *     row reveals the diagnostic JSON.
+ *     row reveals the diagnostic JSON. It lists what the cards count, each
+ *     enabled policy's most recent evaluation; the results of every
+ *     evaluation are one choice away (#6794).
  *
  * Built-in policies (``is_builtin=true``) cannot be deleted and only
  * accept a narrow set of edits — the form auto-locks the identity
@@ -68,6 +75,7 @@ export function ConformityPage() {
     "fail",
   );
   const [policyFilter, setPolicyFilter] = useState<string>("");
+  const [everyEvaluation, setEveryEvaluation] = useState(false);
 
   const policiesQ = useQuery({
     queryKey: ["conformity-policies"],
@@ -82,12 +90,18 @@ export function ConformityPage() {
     queryFn: () => conformityApi.listCheckKinds(),
   });
   const resultsQ = useQuery({
-    queryKey: ["conformity-results", statusFilter, policyFilter],
+    queryKey: [
+      "conformity-results",
+      statusFilter,
+      policyFilter,
+      everyEvaluation,
+    ],
     queryFn: () =>
       conformityApi.listResults({
         status: statusFilter || undefined,
         policy_id: policyFilter || undefined,
-        limit: 500,
+        current: everyEvaluation ? undefined : true,
+        limit: RESULTS_SHOWN,
       }),
   });
 
@@ -97,6 +111,8 @@ export function ConformityPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["conformity-policies"] });
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      // A policy that is off has no latest results (#6794).
+      qc.invalidateQueries({ queryKey: ["conformity-results"] });
     },
   });
 
@@ -109,6 +125,7 @@ export function ConformityPage() {
     },
   });
 
+  const confirmDelete = useConfirmAction<ConformityPolicy>();
   const deletePolicyMut = useMutation({
     mutationFn: (id: string) => conformityApi.deletePolicy(id),
     onSuccess: () => {
@@ -125,17 +142,11 @@ export function ConformityPage() {
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
       setEditing(copy);
     },
-    onError: (e: unknown) => {
-      alert(formatApiError(e, "Clone failed"));
-    },
   });
 
   const exportPdfMut = useMutation({
     mutationFn: (framework: string | undefined) =>
       conformityApi.exportPdf(framework),
-    onError: (e: unknown) => {
-      alert(exportErrorMessage(e, "the conformity report"));
-    },
   });
 
   const policies = policiesQ.data ?? [];
@@ -186,6 +197,11 @@ export function ConformityPage() {
       </div>
 
       <div className="flex-1 overflow-auto p-6 space-y-6">
+        {exportPdfMut.error && (
+          <FormError className="text-sm">
+            {exportErrorMessage(exportPdfMut.error, "the conformity report")}
+          </FormError>
+        )}
         {/* Summary cards */}
         <SummaryRibbon
           summary={summary}
@@ -198,8 +214,8 @@ export function ConformityPage() {
         <section className="space-y-2">
           <h2 className="text-sm font-semibold">Policies</h2>
           <FormError className="text-sm">
-            {deletePolicyMut.error
-              ? formatApiError(deletePolicyMut.error, "Delete failed")
+            {cloneMut.error
+              ? formatApiError(cloneMut.error, "Clone failed")
               : null}
           </FormError>
           <div className="overflow-hidden rounded-lg border bg-card">
@@ -345,15 +361,7 @@ export function ConformityPage() {
                             title="Delete"
                             aria-label="Delete"
                             onClick={() => {
-                              deletePolicyMut.reset();
-                              if (
-                                confirm(
-                                  `Delete policy "${p.name}"? This removes the policy and every evaluation result it produced.`,
-                                )
-                              ) {
-                                armRemovalFocus();
-                                deletePolicyMut.mutate(p.id);
-                              }
+                              confirmDelete.ask(p);
                             }}
                             className="rounded p-1 hover:bg-accent text-destructive disabled:cursor-not-allowed disabled:opacity-50"
                             {...adminGate}
@@ -373,8 +381,28 @@ export function ConformityPage() {
         {/* Results */}
         <section className="space-y-2">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Latest results</h2>
+            <div>
+              <h2 className="text-sm font-semibold">
+                {everyEvaluation
+                  ? "Results of every evaluation"
+                  : "Latest results"}
+              </h2>
+              <p className="text-[11px] text-muted-foreground">
+                {everyEvaluation
+                  ? "Newest first. A failure stays in this list after it is put right."
+                  : "From the most recent evaluation of each enabled policy."}
+              </p>
+            </div>
             <div className="flex items-center gap-2 text-xs">
+              <select
+                aria-label="Evaluations to list"
+                value={everyEvaluation ? "every" : "latest"}
+                onChange={(e) => setEveryEvaluation(e.target.value === "every")}
+                className="rounded-md border bg-background px-2 py-1 text-xs"
+              >
+                <option value="latest">Latest evaluation</option>
+                <option value="every">Every evaluation</option>
+              </select>
               <select
                 value={policyFilter}
                 onChange={(e) => setPolicyFilter(e.target.value)}
@@ -403,10 +431,20 @@ export function ConformityPage() {
             </div>
           </div>
           <ResultsList
-            results={resultsQ.data ?? []}
+            results={resultsQ.data?.items ?? []}
+            total={resultsQ.data?.total ?? null}
             loading={resultsQ.isLoading}
             error={resultsQ.error}
             policies={policies}
+            offPolicyChosen={
+              !everyEvaluation &&
+              policies.some((p) => p.id === policyFilter && !p.enabled)
+            }
+            somePolicyOff={
+              !everyEvaluation &&
+              !policyFilter &&
+              policies.some((p) => !p.enabled && p.last_evaluated_at !== null)
+            }
           />
         </section>
       </div>
@@ -436,6 +474,24 @@ export function ConformityPage() {
           )}
         </FreshEdit>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete conformity policy"
+        message={`Delete policy "${confirmDelete.target?.name}"? This removes the policy and every evaluation result it produced.`}
+        confirmLabel={"Delete policy"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((p) => deletePolicyMut.mutateAsync(p.id))
+        }
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }
@@ -555,15 +611,6 @@ function FrameworkCard({
   framework: import("@/lib/api").ConformityFrameworkRollup;
   onExport: () => void;
 }) {
-  const totalResults =
-    framework.pass_count +
-    framework.warn_count +
-    framework.fail_count +
-    framework.not_applicable_count;
-  const passPct =
-    totalResults > 0
-      ? Math.round((framework.pass_count / totalResults) * 100)
-      : 0;
   return (
     <div className="rounded-lg border bg-card p-3">
       <div className="flex items-start justify-between">
@@ -584,7 +631,9 @@ function FrameworkCard({
         </button>
       </div>
       <div className="mt-2 flex items-end gap-3">
-        <p className="text-xl font-bold tabular-nums">{passPct}%</p>
+        <p className="text-xl font-bold tabular-nums">
+          {passRateText(passRate(framework))}
+        </p>
         <div className="flex flex-1 gap-2 text-[11px] text-muted-foreground">
           <span className="text-emerald-600 dark:text-emerald-400">
             {framework.pass_count}p
@@ -604,15 +653,24 @@ function FrameworkCard({
 
 function ResultsList({
   results,
+  total,
   loading,
   error,
   policies,
+  offPolicyChosen,
+  somePolicyOff,
 }: {
   results: ConformityResult[];
+  /** How many match in all; null for the history, which is not counted. */
+  total: number | null;
   loading: boolean;
   /** The results query's error: a failed read is not "No results match". */
   error?: unknown;
   policies: ConformityPolicy[];
+  /** The latest results are asked of a policy that is off: it has none. */
+  offPolicyChosen: boolean;
+  /** All policies are asked for, and one that is off has been evaluated. */
+  somePolicyOff: boolean;
 }) {
   const policyById = useMemo(
     () => new Map(policies.map((p) => [p.id, p])),
@@ -633,10 +691,26 @@ function ResultsList({
     return (
       <div className="rounded-lg border bg-card p-6 text-center text-xs text-muted-foreground">
         <ListEmpty error={error} what="the conformity results">
-          No results match the current filter.{" "}
-          {canAdmin
-            ? "Re-evaluate a policy or relax the filter."
-            : "Relax the filter."}
+          {offPolicyChosen ? (
+            <>
+              This policy is disabled, so it has no latest results. Choose
+              &ldquo;Every evaluation&rdquo; to see what it found before.
+            </>
+          ) : (
+            <>
+              No results match the current filter.{" "}
+              {canAdmin
+                ? "Re-evaluate a policy or relax the filter."
+                : "Relax the filter."}
+              {somePolicyOff && (
+                <>
+                  {" "}
+                  What a disabled policy found is under &ldquo;Every
+                  evaluation&rdquo;.
+                </>
+              )}
+            </>
+          )}
         </ListEmpty>
       </div>
     );
@@ -706,6 +780,17 @@ function ResultsList({
           })}
         </tbody>
       </table>
+      {total !== null && total > results.length ? (
+        <p className="border-t px-3 py-2 text-[11px] text-muted-foreground">
+          Showing {results.length.toLocaleString()} of {total.toLocaleString()}{" "}
+          results. Choose a policy or a status to see the others.
+        </p>
+      ) : total === null && results.length >= RESULTS_SHOWN ? (
+        <p className="border-t px-3 py-2 text-[11px] text-muted-foreground">
+          Showing the newest {results.length.toLocaleString()} results. Choose a
+          policy or a status to see older ones.
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -874,6 +959,8 @@ function PolicyEditorModal({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["conformity-policies"] });
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      // Another scope or check retires the last evaluation's results.
+      qc.invalidateQueries({ queryKey: ["conformity-results"] });
       onClose();
     },
     onError: (e: unknown) => {

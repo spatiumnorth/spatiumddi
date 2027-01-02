@@ -34,6 +34,7 @@ but we don't filter them out blindly — some shops do replicate
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from app.drivers.dns.windows import WindowsDNSDriver
@@ -44,6 +45,7 @@ from .canonical import (
     ImportedZone,
     ImportPreview,
     settle_replica_zones,
+    signed_at_source_note,
 )
 
 
@@ -181,6 +183,8 @@ async def parse_windows_dns_server(server: Any) -> ImportPreview:
         per_zone_warnings: list[str] = [
             "SOA defaults applied; edit primary_ns / admin_email / serial via the zone editor post-import"
         ]
+        if meta.get("is_signed"):
+            per_zone_warnings.append(signed_at_source_note(fqdn, "on the Windows server"))
         if is_system:
             per_zone_warnings.append(
                 f"{raw_name!r} looks like a Windows-internal zone — pick 'skip' "
@@ -190,8 +194,31 @@ async def parse_windows_dns_server(server: Any) -> ImportPreview:
         # Per-zone record pull. Failures here are non-fatal — we
         # surface them as warnings on the zone and move on.
         records: list[ImportedRecord] = []
+        skipped: Counter[str] = Counter()
+        forwarders: list[str] = []
+        if zone_type == "forward":
+            # #6161 — a conditional forwarder holds no records, only the
+            # servers it forwards to; without them it would answer nothing.
+            forwarders = list(meta.get("masters") or [])
+            if not forwarders:
+                overall_warnings.append(
+                    f"Zone {fqdn!r} skipped: it is a conditional forwarder and its "
+                    "forwarders could not be read. Add it by hand."
+                )
+                continue
         try:
-            pulled = await driver.pull_zone_records(server, raw_name)
+            pulled = [] if forwarders else await driver.pull_zone_records(server, raw_name)
+            # #6160 — name what the read could not carry.
+            unread = getattr(pulled, "unread", [])
+            skipped.update(rtype for _, rtype in unread)
+            if unread:
+                names = sorted({f"{n} {t}" for n, t in unread})
+                text = (
+                    f"Zone {fqdn!r}: {len(unread)} record(s) SpatiumDDI cannot read were "
+                    f"not imported: {', '.join(names[:10])}" + (" …" if len(names) > 10 else "")
+                )
+                per_zone_warnings.append(text)
+                overall_warnings.append(text)
             for r in pulled:
                 records.append(
                     ImportedRecord(
@@ -215,8 +242,8 @@ async def parse_windows_dns_server(server: Any) -> ImportPreview:
                 soa=soa,
                 records=records,
                 view_name=None,  # Windows DNS has no view concept
-                forwarders=[],
-                skipped_record_types={},
+                forwarders=forwarders,
+                skipped_record_types=dict(skipped),
                 parse_warnings=per_zone_warnings,
             )
         )

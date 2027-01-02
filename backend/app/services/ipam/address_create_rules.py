@@ -12,11 +12,13 @@ import uuid
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import ColumnElement, func, or_, select
+from sqlalchemy import ColumnElement, Select, func, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.normalize import norm_duid, norm_mac
 from app.services.ipam.subnet_boundary import boundary_addresses
 
 
@@ -101,12 +103,67 @@ def assert_not_boundary_address(subnet: Subnet, address: str) -> None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
 
 
-async def assert_address_unallocated(db: AsyncSession, subnet_id: uuid.UUID, address: str) -> None:
+def reserved_addresses(subnet_id: uuid.UUID) -> Select[Any]:
+    """The addresses that live DHCP reservations hold on the subnet's scopes.
+
+    A reservation holds its address whether or not IPAM has a row for it
+    (#6078: the DHCP import used to store reservations with none). A scope or
+    reservation in the Trash holds nothing (the global soft-delete filter).
+    """
+    return (
+        select(DHCPStaticAssignment.ip_address)
+        .join(DHCPScope, DHCPScope.id == DHCPStaticAssignment.scope_id)
+        .where(DHCPScope.subnet_id == subnet_id)
+    )
+
+
+async def reservation_hold_refusal(
+    db: AsyncSession,
+    subnet_id: uuid.UUID,
+    address: str,
+    mac_address: str | None = None,
+    duid: str | None = None,
+) -> str | None:
+    """Why a live DHCP reservation keeps a new row off ``address``, or ``None``.
+
+    A row carrying the reservation's own MAC (or DUID) is that reservation's
+    row, so it may be made by hand. The words name no MAC or host name: a
+    portal requester may not be able to read the reservation.
+    """
+    res = await db.execute(
+        select(DHCPStaticAssignment.mac_address, DHCPStaticAssignment.duid)
+        .join(DHCPScope, DHCPScope.id == DHCPStaticAssignment.scope_id)
+        .where(DHCPScope.subnet_id == subnet_id, DHCPStaticAssignment.ip_address == address)
+    )
+    held = res.all()
+    if not held:
+        return None
+    for res_mac, res_duid in held:
+        if mac_address and res_mac and norm_mac(str(res_mac)) == norm_mac(mac_address):
+            return None
+        if duid and res_duid and norm_duid(res_duid) == norm_duid(duid):
+            return None
+    return (
+        f"Address {address} is held by a DHCP reservation in this subnet. To record it in "
+        "IPAM, create it with the reservation's MAC address (or DUID), or edit the reservation."
+    )
+
+
+async def assert_address_unallocated(
+    db: AsyncSession,
+    subnet_id: uuid.UUID,
+    address: str,
+    *,
+    mac_address: str | None = None,
+    duid: str | None = None,
+) -> None:
     """The address must not already be held in the subnet (409).
 
     A row with status ``available`` is a free slot the counters already call
     free (#2980), so it does not hold the address; the create reclaims it with
-    ``reclaim_available_row``.
+    ``reclaim_available_row``. A live DHCP reservation holds the address with
+    or without a row, except for a create that carries its MAC or DUID
+    (``reservation_hold_refusal``).
     """
     existing = await db.scalar(
         select(func.count())
@@ -120,6 +177,9 @@ async def assert_address_unallocated(db: AsyncSession, subnet_id: uuid.UUID, add
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Address {address} is already allocated in this subnet",
         )
+    held = await reservation_hold_refusal(db, subnet_id, address, mac_address, duid)
+    if held is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
 
 
 # Columns a reclaimed row keeps: its identity. Everything else is reset to the
@@ -143,7 +203,7 @@ def _fresh_value(column: Any) -> Any:
 
 
 async def reclaim_available_row(
-    db: AsyncSession, subnet: Subnet, address: str, user: Any
+    db: AsyncSession, subnet: Subnet, address: str, user: Any, *, defer_audits: bool = False
 ) -> IPAddress | None:
     """Take over the ``available`` row at ``address`` for a create (#2980).
 
@@ -160,6 +220,9 @@ async def reclaim_available_row(
     new row's value, and the reclaim is audited with what it replaced. The
     caller then writes the new allocation's fields onto the returned row.
 
+    ``defer_audits`` holds the audit row to the commit, for a caller taking
+    many rows that must not hold the audit-chain lock meanwhile (#6334).
+
     A row still linked to a DHCP reservation is not a free slot whatever its
     status says (409). Returns ``None`` when the address has no
     ``available`` row. ``user`` may be ``None`` for a system caller (an
@@ -171,7 +234,7 @@ async def reclaim_available_row(
         _sync_dns_record,
     )
     from app.models.audit import AuditLog  # noqa: PLC0415
-    from app.models.dhcp import DHCPStaticAssignment  # noqa: PLC0415
+    from app.services.integration_ownership import defer_audit  # noqa: PLC0415
 
     row = (
         await db.execute(
@@ -221,31 +284,39 @@ async def reclaim_available_row(
             continue
         setattr(row, attr.key, _fresh_value(column))
 
-    db.add(
-        AuditLog(
-            user_id=getattr(user, "id", None),
-            user_display_name=getattr(user, "display_name", None) or "system",
-            auth_source=getattr(user, "auth_source", None) or "system",
-            action="update",
-            resource_type="ip_address",
-            resource_id=str(row.id),
-            resource_display=str(address),
-            old_value=old_value,
-            new_value={"status": "reclaimed", "reason": "reclaimed_available_row"},
-            result="success",
-        )
+    audit = AuditLog(
+        user_id=getattr(user, "id", None),
+        user_display_name=getattr(user, "display_name", None) or "system",
+        auth_source=getattr(user, "auth_source", None) or "system",
+        action="update",
+        resource_type="ip_address",
+        resource_id=str(row.id),
+        resource_display=str(address),
+        old_value=old_value,
+        new_value={"status": "reclaimed", "reason": "reclaimed_available_row"},
+        result="success",
     )
+    if defer_audits:
+        defer_audit(db, audit)
+    else:
+        db.add(audit)
     await db.flush()
     return row
 
 
 async def take_address_row(
-    db: AsyncSession, subnet: Subnet, address: str, user: Any, **fields: Any
+    db: AsyncSession,
+    subnet: Subnet,
+    address: str,
+    user: Any,
+    *,
+    defer_audits: bool = False,
+    **fields: Any,
 ) -> IPAddress:
     """The row a create writes ``address`` into: the reclaimed ``available``
     row (``reclaim_available_row``) with ``fields`` set on it, or a new row.
-    Flushes."""
-    row = await reclaim_available_row(db, subnet, address, user)
+    Flushes. ``defer_audits`` is ``reclaim_available_row``'s."""
+    row = await reclaim_available_row(db, subnet, address, user, defer_audits=defer_audits)
     if row is None:
         row = IPAddress(subnet_id=subnet.id, address=address, **fields)
         db.add(row)

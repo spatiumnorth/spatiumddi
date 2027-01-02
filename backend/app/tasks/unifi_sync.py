@@ -70,8 +70,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for controller_id in controller_ids:
-                controller = await db.get(UnifiController, controller_id)
-                if controller is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                controller = await db.get(UnifiController, controller_id, populate_existing=True)
+                if controller is None or not controller.enabled:
                     continue
                 interval = _effective_interval(controller)
                 if controller.last_synced_at is not None:

@@ -59,8 +59,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for endpoint_id in endpoint_ids:
-                endpoint = await db.get(CloudEndpoint, endpoint_id)
-                if endpoint is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                endpoint = await db.get(CloudEndpoint, endpoint_id, populate_existing=True)
+                if endpoint is None or not endpoint.enabled:
                     continue
                 if endpoint.last_synced_at is not None:
                     elapsed = now - endpoint.last_synced_at

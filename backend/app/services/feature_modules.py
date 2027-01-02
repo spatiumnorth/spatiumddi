@@ -155,7 +155,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.domains",
         label="Domains",
         group="Network",
-        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from public RDAP registries (an off-prem lookup of the domain name) on creation and every 24 h. Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
+        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from the public registry (RDAP, or port-43 WHOIS where the TLD has no usable RDAP service: an off-prem lookup of the domain name) on creation and every 24 h (.edu only when you press Refresh WHOIS). Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
         default_enabled=False,
         default_on_if_rows_in="domain",
     ),
@@ -268,7 +268,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.looking_glass",
         label="BGP Looking Glass",
         group="Network",
-        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer.",
+        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table, also from routers reporting over BMP — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer or a BMP router.",
         default_enabled=False,
     ),
     ModuleSpec(
@@ -329,6 +329,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         label="Top-N Reports",
         group="Compliance",
         description="Fixed Top-N reports (subnet utilization, owner IP counts, most-modified resources, noisiest DNS clients) derived from existing tables.",
+    ),
+    # Read-only and started by hand, like the reports above (#6031).
+    ModuleSpec(
+        id="reports.handbook",
+        label="Network Handbook",
+        group="Compliance",
+        description="A readable description of this network (sites, subnets, DNS, DHCP, contacts) as PDF or Markdown, made from live data.",
     ),
     # Tools. ``tools.network`` (ping / traceroute / dig / port test) stays ON:
     # it is the everyday read-only diagnostic, invoked by hand, and it is the
@@ -751,13 +758,24 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Watch external TLS endpoints for expiry / chain validity / SAN drift; auto-discover probe targets from DNS A/AAAA records; alert on approaching expiry, broken chains, unreachable endpoints, and unexpected cert changes. Read-only monitoring — distinct from the ACME client that issues the appliance's own cert.",
         default_enabled=False,
     ),
+    # Default-OFF (#1069, #4735): armed, this sends the operator's watched
+    # domain names to a third-party CT search service (crt.sh) on a schedule,
+    # which discloses them. Nothing is sent until the operator both turns the
+    # module on and adds a domain to watch; no zone is ever sent automatically.
+    ModuleSpec(
+        id="security.ct_watch",
+        label="Certificate Transparency watch",
+        group="Security",
+        description="Scheduled lookup of your chosen domains in public Certificate Transparency logs (via crt.sh), alerting on a certificate newly logged by an issuer you did not expect — including certificates issued but never deployed, which the endpoint probe cannot see. OFF-PREM: every lookup sends the watched domain name to crt.sh. Nothing is looked up until you add a domain.",
+        default_enabled=False,
+    ),
     # Governance — change-gating + approval workflows. Default-off so
     # existing installs see zero behaviour change until opted in (#62).
     ModuleSpec(
         id="governance.approvals",
         label="Approval workflows",
         group="Security",
-        description="Two-person approval gating for high-blast-radius operations (deletes, bulk ops, factory reset, large imports). A risky action submitted by one operator is queued as a change request and only executes after a *different* eligible approver accepts it — the operation then runs under the approver's identity with the audit log carrying both user IDs. Default-off: when disabled (or no policy matches) every covered handler executes inline exactly as today.",
+        description="Two-person approval gating for high-blast-radius operations (deletes and block sync; bulk changes, a factory reset and imports cannot be put under a policy yet). A risky action submitted by one operator is queued as a change request and only executes after a *different* eligible approver accepts it — the operation then runs under the approver's identity with the audit log carrying both user IDs. Default-off: when disabled (or no policy matches) every covered handler executes inline exactly as today.",
         default_enabled=False,
     ),
     ModuleSpec(

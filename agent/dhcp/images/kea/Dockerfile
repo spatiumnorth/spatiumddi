@@ -150,6 +150,11 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
         | sed 's/^\([a-z0-9-]*\)-\([0-9].*\)$/\1=\2/'; \
     } > /etc/spatiumddi-versions
 
+# #6224 — the entrypoint has Kea wait with poll() through this variable, which
+# Kea does not document. Fail the build if a Kea bump no longer reads it,
+# instead of shipping an image that can lose a CPU core to a down interface.
+RUN grep -q KEA_EVENT_HANDLER_TYPE /usr/lib/libkea-util.so.*
+
 COPY --from=agent-build /install /usr/local
 COPY agent/dhcp/images/kea/kea-dhcp4.conf /etc/kea/kea-dhcp4.conf
 COPY agent/dhcp/images/kea/kea-dhcp6.conf /etc/kea/kea-dhcp6.conf

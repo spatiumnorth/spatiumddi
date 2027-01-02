@@ -171,9 +171,15 @@ DELEGATE_VALUES: dict[str, Any] = {
     "vrf_strict_rd_validation": True,
 }
 
-# Not plain fields: acknowledgements, and integration switches (a delegate
-# is refused only a real flip; tests/test_integration_module_gates.py).
-_NOT_FIELDS = {"ssh_lockdown_force", "acknowledge_console_only"}
+# Not plain fields: acknowledgements, the operator's confirmation, and
+# integration switches (a delegate is refused only a real flip;
+# tests/test_integration_module_gates.py).
+_NOT_FIELDS = {
+    "ssh_lockdown_force",
+    "acknowledge_console_only",
+    "stepup_password",
+    "stepup_totp_code",
+}
 
 
 async def _settings_editor(db: AsyncSession) -> dict[str, str]:

@@ -503,19 +503,20 @@ async def test_wrapper_block_holding_only_a_trashed_subnet_is_kept_not_deleted(
 
 
 @pytest.mark.asyncio
-async def test_kept_wrapper_is_reused_when_the_network_returns_and_goes_after_purge(
+async def test_kept_wrapper_stays_when_the_network_returns_and_goes_after_purge(
     db_session: AsyncSession,
 ) -> None:
     """#3556: a released (un-owned) wrapper would be mirrored into as an
     operator block when the network returned, and never be deleted again: an
     orphaned "Auto-created" block once the Trash entry was purged. Kept owned,
-    it is the host's wrapper again, and goes once nothing is under it."""
+    it is still the host's wrapper, and goes once nothing is under it."""
     cidr = "203.0.113.0/24"
     space_id, host, sid, wrapper_id, _b, summary = await _trashed_wrapper(db_session, cidr)
     assert summary.ok, summary.error
     host_id = host.id
 
-    # The network comes back: mirrored into the same wrapper, no second block.
+    # The network comes back: no second block, and no second subnet while its own
+    # one can be restored (#6963).
     for _ in range(2):
         await db_session.refresh(host)
         with _patch_client(_engine([("n0", cidr, "203.0.113.1")], [])):
@@ -528,10 +529,7 @@ async def test_kept_wrapper_is_reused_when_the_network_returns_and_goes_after_pu
             select(IPBlock.id, IPBlock.docker_host_id).where(IPBlock.space_id == space_id)
         )
     ).all() == [(wrapper_id, host_id)]
-    live = await db_session.scalar(
-        select(Subnet.block_id).where(Subnet.space_id == space_id, Subnet.docker_host_id == host_id)
-    )
-    assert live == wrapper_id
+    assert not await db_session.scalar(select(Subnet.id).where(Subnet.space_id == space_id))
 
     # It goes again, and the trashed subnet is purged: the wrapper goes with it.
     await db_session.refresh(host)
@@ -548,6 +546,26 @@ async def test_kept_wrapper_is_reused_when_the_network_returns_and_goes_after_pu
     assert gone.ok, gone.error
     assert gone.blocks_deleted == 1
     assert await _block_row(db_session, wrapper_id) is None
+
+
+@pytest.mark.asyncio
+async def test_kept_wrapper_is_reused_when_the_network_returns_after_a_purge(
+    db_session: AsyncSession,
+) -> None:
+    cidr = "203.0.113.0/24"
+    space_id, host, sid, wrapper_id, _b, _s = await _trashed_wrapper(db_session, cidr)
+    trashed = await db_session.scalar(
+        select(Subnet).where(Subnet.id == sid).execution_options(**_INC)
+    )
+    await db_session.delete(trashed)
+    await db_session.commit()
+    await db_session.refresh(host)
+    with _patch_client(_engine([("n0", cidr, "203.0.113.1")], [])):
+        back = await reconcile_host(db_session, host)
+    assert back.ok, back.error
+    assert back.blocks_created == 0
+    live = await db_session.scalars(select(Subnet.block_id).where(Subnet.space_id == space_id))
+    assert live.all() == [wrapper_id]
 
 
 @pytest.mark.asyncio

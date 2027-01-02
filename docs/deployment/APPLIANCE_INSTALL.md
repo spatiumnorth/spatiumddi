@@ -18,9 +18,9 @@ the fleet firewall, control-plane HA internals — lives in
 [APPLIANCE.md](APPLIANCE.md). Prefer containers you manage yourself? See
 [Docker Compose](DOCKER.md) or [Kubernetes](KUBERNETES.md) instead.
 
-> **Beta.** The appliance is stable enough for labs, homelabs and pilots in
-> front of non-critical client populations. Pin to a tested release for
-> anything business-critical, and snapshot the VM before an OS upgrade.
+> **Stable.** The appliance is a supported install path as of 1.0.0. Pin to a
+> tested release for anything business-critical, and snapshot the VM before an
+> OS upgrade.
 
 ---
 
@@ -83,7 +83,7 @@ https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-a
 Every night that `main` moves, a `nightly-YYYY.MM.DD` pre-release ships the
 same artifacts, kept for seven days — useful for trying a fix before it is
 tagged, never for production. To build the ISO yourself, `make
-appliance-dev-iso` produces one in `appliance/build/`; see
+appliance-dev-iso` produces one in `appliance/build/`. Add `APPLIANCE_ARCH=linux/arm64` for the arm64 image: on an Apple Silicon Mac that is a native build, and the quickest way to test the appliance locally (UTM, Apple Virtualization backend). See
 [APPLIANCE.md](APPLIANCE.md#3-appliance-build-process) for prerequisites.
 
 ---
@@ -157,8 +157,10 @@ The screens, in order:
 
 The install itself takes a few minutes with a progress bar. The **Done**
 screen then shows where the web UI will be and asks you to **remove the
-install media before the reboot** — an eject is sent, but a VM with the ISO
-still attached boots straight back into the installer.
+install media**. **OK** restarts the machine at once, with no further prompt:
+unplug a USB stick as the screen goes blank. A DVD drive is told to eject,
+but a VM with the ISO still attached can boot straight back into the
+installer.
 
 ---
 
@@ -173,6 +175,9 @@ an auto-refreshing *"SpatiumDDI is initialising"* screen rather than errors.
 An **additional node** has no web UI of its own. It registers with the
 control plane on first boot and waits as *pending* until an admin approves
 it; its console shows a **Pairing** row that goes green once registered.
+While it waits it receives only its state: no host configuration, roles or
+upgrade orders. Those start with its first heartbeat after approval, and so
+does the import of the SSH key its installer was given.
 
 ---
 
@@ -216,9 +221,55 @@ the clients are — install **Additional node** on each service box:
    *pending*. **Approve** it — this signs the node's certificate — then
    assign its roles and server groups. The pod schedules within ~30 s.
 
+**Point agents at the VIP, not a node IP.** When the installer asks for the
+control plane URL and the control plane is, or will become, a multi-node
+cluster, use the MetalLB control-plane VIP rather than any single node's
+address. An agent pinned to one node's IP loses its control plane whenever
+that node is down, even though the cluster is healthy on the survivors.
+Control-plane cluster members need no such care: their supervisor
+heartbeats the in-cluster API Service rather than a fixed node IP.
+
+**Bootstrap key instead of a pairing code (advanced).** For re-installs,
+air-gapped sites with a saved key, or when a pairing code expired before you
+reached the installer, pick the key method at the installer's **Bootstrap
+method** prompt and paste the 64-character hex key. Reveal it on the control
+plane under **Settings → Security → Agent bootstrap keys** (password
+re-confirmation, audited). See
+[APPLIANCE.md](APPLIANCE.md#bootstrap-key-advanced) for when to use which.
+
+**Watching it register.** The agent appliance's console dashboard shows a
+**Pairing** row: green when registered, yellow while in progress, and red with
+a regenerate-the-code hint on failure. Once approved, pick the node's roles
+(`dns-bind9`, `dns-powerdns`, `dns-technitium` or `dhcp`; the DNS engines are
+mutually exclusive). The supervisor labels the k3s node
+(`spatium.io/role-<role>=true`) and the matching DaemonSet schedules the role
+pod, typically 25 to 35 seconds from the click.
+
 The agents cache their last-known-good configuration on disk and keep
 serving if the control plane is unreachable, so a control-plane restart is
 not a DNS or DHCP outage.
+
+---
+
+## What each node is
+
+Three separate choices decide what a node does:
+
+| Choice | Values | When it can change |
+|---|---|---|
+| What was installed | **First node** or **Additional node** | Only by installing again |
+| Member of the control-plane cluster | yes or no | Any time, with **Manage control plane cluster…** in Fleet. The first node is always a member |
+| The services it runs | one DNS engine, DHCP, Looking Glass | Any time, per node in Fleet |
+
+- An additional node is not a Kubernetes worker of the control plane. It
+  runs its own small k3s and talks to the control plane over HTTPS, so it
+  can stand at another site.
+- When it is promoted, it joins the control-plane cluster and gets a full
+  copy of it: api, worker, web tier, PostgreSQL and Redis. Its DNS and DHCP
+  services stay. Size it like the first node.
+- A cluster has 1, 3, 5 or 7 members, so members are added two at a time. A
+  fourth node by itself stays outside the cluster: it can serve DNS and
+  DHCP, but it adds nothing to the control plane.
 
 ---
 
@@ -257,7 +308,8 @@ from GitHub.
 
 - **It booted back into the installer.** The install media is still
   attached. Detach it (Proxmox: *Hardware → CD/DVD → Do not use*) and
-  reboot.
+  reboot. An unattended install says *STOPPED - nothing written* here: it
+  found the appliance it had installed and left it alone.
 - **The web UI never appears.** Give it five minutes on the first boot.
   Then, on the console, `F3` lists the pods; or SSH in as the admin user
   and run `kubectl get pods -A` — `kubectl` is on the PATH. The first-boot
@@ -278,7 +330,11 @@ The wizard's answers can be supplied as a YAML answer file — on the kernel
 command line as a URL, on the ISO, or as a cloud-init `CIDATA` volume — and
 the installer runs without a console. `spatium-install --check-preseed
 <file>` lints an answer file on any machine before you commit a box to it.
-See [APPLIANCE.md](APPLIANCE.md#4-appliance-first-boot-setup).
+
+Put the **disk before the DVD or USB stick** in the boot order, or remove the
+media once the install is done. An unattended install does not overwrite an
+existing SpatiumDDI install: `confirm_wipe: true` is not enough on such a
+disk, the answer file also needs `replace_existing: true`. See [APPLIANCE.md](APPLIANCE.md#4-appliance-first-boot-setup).
 
 ---
 

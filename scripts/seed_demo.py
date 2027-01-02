@@ -1844,6 +1844,7 @@ def seed_release_showcase(
     dns_zone_id: str | None,
     space_id: str | None,
     subnets: list[dict],
+    pw: str,
 ):
     """Rows the release-note screenshots (``make release-screenshots``) need
     to show a feature with something in it rather than an empty state.
@@ -2030,6 +2031,8 @@ def seed_release_showcase(
                 "username": "backup-bot",
                 "token": "demo-placeholder-not-a-token",
             },
+            # Adding a destination needs the caller's step-up.
+            "stepup_password": pw,
         },
     )
 
@@ -2125,6 +2128,7 @@ def main(base: str, user: str, pw: str, verify: bool = True):
         dns_zone_id=dns_fwd_zone_id,
         space_id=space_id,
         subnets=subnets,
+        pw=pw,
     )
 
     if a.failures:

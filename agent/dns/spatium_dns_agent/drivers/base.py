@@ -35,6 +35,15 @@ RRSET_OP_KINDS = frozenset({"create", "update", "delete"})
 SERIAL_UNREAD: object = object()
 
 
+def holds_render(tree: Path) -> bool:
+    """Whether ``tree`` is a rendered tree, not the empty ``rendered`` that
+    ``ensure_layout`` makes at every start (#6147)."""
+    try:
+        return any(tree.iterdir())
+    except OSError:
+        return False
+
+
 class HeldZone(NamedTuple):
     """A zone the last apply left off the new config, and why (#1403)."""
 
@@ -50,6 +59,9 @@ class HeldZone(NamedTuple):
     #: True: held for its NAME (too long for the agent's files, #3843), not for
     #: anything in its data, so named-checkzone never saw it.
     name_hold: bool = False
+    #: True: only the SIGNING is held (#6541). The zone is served from the new
+    #: file, unsigned, because a signed zone may not hold its TTLs.
+    unsigned: bool = False
 
 
 class DriverBase(ABC):
@@ -231,6 +243,14 @@ class DriverBase(ABC):
         deletes the zones the bundle dropped here (#4564). Called on the sync
         thread, possibly on every poll, so it must be cheap when idle.
         """
+        return None
+
+    def send_due_notifies(self) -> None:
+        """Tell the secondaries of what was written since the last call (#7319).
+
+        For a driver that has to ask its daemon for the NOTIFYs and may wait for the
+        answer (PowerDNS). The sync loop calls this between two polls, when the last one
+        is applied and reported. The other daemons send them by themselves."""
         return None
 
     def apply_config(self, bundle: dict[str, Any]) -> None:

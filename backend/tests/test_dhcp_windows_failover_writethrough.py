@@ -114,6 +114,25 @@ class FakeWindows:
     async def remove_reservation(self, server: Any, *, scope_id: str, mac_address: str) -> None:
         self.calls.append(("remove_reservation", server.name))
 
+    # What the write-through reads before a write it may have to undo (#6182).
+    async def read_scope_state(self, server: Any, scope_id: str) -> Any:
+        return dict(self._scopes(server).get(scope_id) or {})
+
+    async def restore_scope_state(self, server: Any, *, scope_id: str, state: Any, **kw) -> None:
+        self.calls.append(("restore_scope", server.name))
+
+    async def read_reservations(self, server: Any, *, scope_id: str, mac_addresses: Any) -> Any:
+        return None
+
+    async def restore_reservations(self, server: Any, **kw) -> None:
+        self.calls.append(("restore_reservations", server.name))
+
+    async def read_exclusions(self, server: Any, *, scope_id: str, ranges: Any) -> Any:
+        return None
+
+    async def restore_exclusions(self, server: Any, **kw) -> None:
+        self.calls.append(("restore_exclusions", server.name))
+
     async def apply_exclusion(self, server: Any, *, scope_id: str, **kw) -> bool:
         held = scope_id in self._scopes(server)
         self.calls.append(("apply_exclusion", server.name, held))
@@ -442,6 +461,7 @@ async def test_reservation_for_a_scope_no_member_holds_is_refused(db_session, fa
 @pytest.mark.asyncio
 async def test_exclusion_lands_on_holders_only(db_session, fake) -> None:
     _g, _s, scope = await _group(db_session)
+    db_session.add(DHCPPool(scope_id=scope.id, start_ip="10.30.0.10", end_ip="10.30.0.200"))
     drv = fake({"dhcp1": {}, "dhcp2": {"scopes": {SID: {"active": True}}}})
     pool = DHCPPool(
         scope_id=scope.id, start_ip="10.30.0.50", end_ip="10.30.0.60", pool_type="excluded"
@@ -649,6 +669,7 @@ async def test_a_range_that_would_overlap_split_halves_is_refused(db_session, fa
 async def test_removing_a_split_scopes_exclusion_is_refused(db_session, fake) -> None:
     """Pushed to both holders, it would widen dhcp1 into dhcp2's half."""
     _g, _s, scope = await _group(db_session)
+    db_session.add(DHCPPool(scope_id=scope.id, start_ip="10.30.0.10", end_ip="10.30.0.200"))
     pool = DHCPPool(
         scope_id=scope.id, start_ip="10.30.0.101", end_ip="10.30.0.200", pool_type="excluded"
     )
@@ -664,6 +685,7 @@ async def test_removing_a_split_scopes_exclusion_is_refused(db_session, fake) ->
 @pytest.mark.asyncio
 async def test_adding_an_exclusion_to_a_split_scope_needs_no_probe(db_session, fake) -> None:
     _g, _s, scope = await _group(db_session)
+    db_session.add(DHCPPool(scope_id=scope.id, start_ip="10.30.0.10", end_ip="10.30.0.200"))
     pool = DHCPPool(
         scope_id=scope.id, start_ip="10.30.0.50", end_ip="10.30.0.60", pool_type="excluded"
     )

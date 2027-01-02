@@ -150,6 +150,17 @@ staged_identity_json() {
     printf '%s' "$out"
 }
 
+# #6072 — seconds of uptime, so the apply's age survives a stepped clock.
+UPTIME_FILE="${SPATIUM_UPTIME_FILE:-/proc/uptime}"
+uptime_secs() {
+    local up
+    if read -r up _ 2>/dev/null < "$UPTIME_FILE"; then
+        printf '%s' "${up%.*}"
+    else
+        date +%s
+    fi
+}
+
 # #421 — keep the coarse in-flight stamp fresh while we work. Best-effort:
 # a transient write hiccup must not kill the ticker subshell under set -e
 # (a dead ticker would let the supervisor falsely reap a live apply).
@@ -184,6 +195,9 @@ stop_inflight_ticker() {
 }
 
 fail() {  # $1 = human reason
+    # systemd goes on signalling processes a stopping unit starts, and the
+    # helpers below write the result; they inherit the ignore.
+    trap '' TERM INT HUP
     stop_inflight_ticker  # before the terminal write so it can't be reverted
     echo
     echo "  ✗ $1"
@@ -203,6 +217,7 @@ fail() {  # $1 = human reason
 # a no-op then.
 on_exit() {
     local rc=$?
+    trap '' TERM INT HUP
     stop_inflight_ticker
     if [ -f "${TRIGGER}.state" ]; then
         local st
@@ -243,44 +258,56 @@ while IFS= read -r line; do
         sha256=*)              EXPECTED_SHA256=${line#sha256=} ;;
         insecure-tls)          INSECURE=1 ;;
         checksum=*)            CHECKSUM_SRC=${line#checksum=} ;;
-        https://*|http://*|/*) CHECKSUM_SRC=$line ;;   # legacy bare line 2
+        https://*|http://*|/*|[Ff][Ii][Ll][Ee]:///*) CHECKSUM_SRC=$line ;;   # legacy bare line 2
         *) echo "  WARN: ignoring unrecognised trigger line: $line" ;;
     esac
 done < <(tail -n +2 "$TRIGGER")
 
+# Every refusal below goes through fail(): it writes the ``failed`` state and
+# the reason the supervisor ships on its heartbeat. They used to rename the
+# trigger and exit with no state written, so Fleet kept showing ``ready`` with
+# the wanted version set and nothing ever followed (the supervisor fires a
+# given URL once) (#5724).
 if [ -z "$IMAGE_SRC" ]; then
-    echo "  ERROR: trigger file empty, aborting"
-    mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-    exit 1
+    fail "trigger file empty, nothing to upgrade to"
 fi
+
+# ``file:///abs/path`` is the documented form for an image already on the node
+# (docs/deployment/APPLIANCE.md); the runner works with the absolute path. Only
+# the empty-authority form is accepted: ``file://host/x`` names a host this
+# runner cannot read from, and ``file:/x`` / ``file://x`` are not file URLs.
+# The API applies the same rule (slot_image_target.slot_image_url_problem).
+file_url_to_path() {  # $1 = src; prints the path for file:///abs, else $1 unchanged
+    case "$1" in
+        [Ff][Ii][Ll][Ee]:///*) printf '%s' "${1#???????}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+# Percent-encoding is not decoded (the API and the supervisor refuse it too),
+# so a ``%20`` can never silently name a different file than the operator meant.
+for _u in "$IMAGE_SRC" "$CHECKSUM_SRC"; do
+    case "$_u" in
+        [Ff][Ii][Ll][Ee]://*%*) fail "file:// addresses may not contain percent-encoding (%): $_u" ;;
+    esac
+done
+IMAGE_SRC=$(file_url_to_path "$IMAGE_SRC")
+[ -z "$CHECKSUM_SRC" ] || CHECKSUM_SRC=$(file_url_to_path "$CHECKSUM_SRC")
 
 # Reject anything that doesn't look like a URL or absolute path — basic
 # guard against shell metachars.
 case "$IMAGE_SRC" in
     https://*|http://*|/*)  ;;
-    *)
-        echo "  ERROR: image src must be http(s):// or absolute path: $IMAGE_SRC"
-        mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-        exit 1
-        ;;
+    *)  fail "image src must be https://, http://, file:///absolute/path or an absolute path: $IMAGE_SRC" ;;
 esac
 if [ -n "$CHECKSUM_SRC" ]; then
     case "$CHECKSUM_SRC" in
         https://*|http://*|/*)  ;;
-        *)
-            echo "  ERROR: checksum src must be http(s):// or absolute path: $CHECKSUM_SRC"
-            mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-            exit 1
-            ;;
+        *)  fail "checksum src must be https://, http://, file:///absolute/path or an absolute path: $CHECKSUM_SRC" ;;
     esac
 fi
 if [ -n "$EXPECTED_SHA256" ]; then
     case "$EXPECTED_SHA256" in
-        *[!0-9a-fA-F]*)
-            echo "  ERROR: sha256 directive is not hex: $EXPECTED_SHA256"
-            mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-            exit 1
-            ;;
+        *[!0-9a-fA-F]*)  fail "sha256 directive is not hex: $EXPECTED_SHA256" ;;
     esac
 fi
 
@@ -296,11 +323,7 @@ echo
 # slot now rejects ``--insecure`` without ``--expected-sha256`` (exit 2);
 # catch it here with a clear message instead of a cryptic argparse abort.
 if [ -n "$INSECURE" ] && [ -z "$EXPECTED_SHA256" ]; then
-    echo "  ERROR: insecure-tls requires an out-of-band 'sha256=<hex>'"
-    echo "         directive — a 'checksum=' sidecar over the same"
-    echo "         unverified channel provides no real protection."
-    mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-    exit 1
+    fail "insecure-tls requires an out-of-band 'sha256=<hex>' directive — a 'checksum=' sidecar over the same unverified channel provides no real protection"
 fi
 
 # Mark trigger as in-flight so the UI can show "applying" state. We
@@ -312,6 +335,11 @@ fi
 # in-flight with nothing to record the failure. on_exit acts only on an
 # in-flight state, so arming it first changes no other path.
 trap on_exit EXIT
+# A unit stop or its time limit signals the whole cgroup. Left at its default,
+# the signal could kill bash with no terminal state written; a handler that does
+# nothing keeps bash waiting for the apply, which the same signal ends, and the
+# failure is then reported below. Children keep the default action.
+trap : TERM INT HUP
 mark_inflight
 write_progress "queued" "starting slot upgrade"
 start_inflight_ticker
@@ -326,8 +354,12 @@ APPLY_ARGS=("apply" "$IMAGE_SRC")
 # later; capture the rc without tripping set -e so we can branch on it.
 echo "  → $UPGRADE_SLOT_BIN ${APPLY_ARGS[*]} (timeout ${APPLY_TIMEOUT_SECONDS}s)"
 apply_rc=0
+apply_from=$(uptime_secs)
 timeout --kill-after=30 "$APPLY_TIMEOUT_SECONDS" \
     "$UPGRADE_SLOT_BIN" "${APPLY_ARGS[@]}" || apply_rc=$?
+# Before anything below forks: the signal that ended the apply may still be
+# going round the cgroup.
+[ "$apply_rc" -eq 0 ] || trap '' TERM INT HUP
 if [ "$apply_rc" -eq 0 ]; then
     echo
     echo "  apply succeeded — calling set-next-boot"
@@ -348,8 +380,16 @@ if [ "$apply_rc" -eq 0 ]; then
     else
         fail "set-next-boot failed (image is written but next-boot not armed)"
     fi
-elif [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; then
+elif { [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -eq 137 ]; } \
+        && [ $(($(uptime_secs) - apply_from)) -ge "$APPLY_TIMEOUT_SECONDS" ]; then
+    # 137 too: `timeout -k` reports it when the apply needed the SIGKILL.
     fail "apply timed out after ${APPLY_TIMEOUT_SECONDS}s (stalled download or dd) — see slot-upgrade.log"
+elif [ "$apply_rc" -eq 124 ] || [ "$apply_rc" -gt 128 ]; then
+    # 124 before the limit: some builds of `timeout` answer that, not 143,
+    # when they are told to stop themselves.
+    [ "$apply_rc" -ne 124 ] || apply_rc=143
+    # #6072 — killed by something else (kill, the OOM killer, a shutdown).
+    fail "the apply was killed after $(($(uptime_secs) - apply_from))s (signal $((apply_rc - 128))) — see slot-upgrade.log and the journal for what killed it"
 else
     # rc=5 is #1026's architecture refusal: the image was written to the
     # inactive slot and the bootloader deliberately NOT pointed at it.

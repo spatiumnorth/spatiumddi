@@ -315,7 +315,7 @@ async def test_apply_record_apex_and_default_ttl(monkeypatch: pytest.MonkeyPatch
     await driver._apply_record(_server(), CREDS, change)
 
     # Apex absolutized to the zone FQDN, default TTL 300 when None.
-    assert zone.built_rrsets == [("example.com.", "TXT", 300, ["v=spf1 -all"])]
+    assert zone.built_rrsets == [("example.com.", "TXT", 300, ['"v=spf1 -all"'])]
 
 
 @pytest.mark.asyncio
@@ -631,19 +631,19 @@ async def test_apply_zone_delete_empties_only_managed_records(
     client = _client_with_zones(target)
     _patch_client(monkeypatch, driver, client)
 
-    zone = SimpleNamespace(name="doomed.example.")
     managed = [
         RecordData(name="www", record_type="A", value="10.0.0.1", ttl=300),
         RecordData(name="sub", record_type="NS", value="ns.other.example.", ttl=300),
     ]
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=managed)
+    # The emptying itself: the delete refuses up front when it sees a foreign
+    # record (#7306), and this still spares one added after that check.
+    await driver._empty_zone(target, "doomed.example.", managed)
 
     ch = target.changes_obj
     assert ch.created is True
     # Only the managed rrsets were deleted — the foreign TXT survives.
     assert ch.deleted == [www, sub_ns]
     assert ch.added == []
-    assert target.deleted is True
 
 
 @pytest.mark.asyncio
@@ -658,9 +658,10 @@ async def test_apply_zone_delete_mixed_rrset_keeps_foreign_value(
     client = _client_with_zones(target)
     _patch_client(monkeypatch, driver, client)
 
-    zone = SimpleNamespace(name="doomed.example.")
     managed = [RecordData(name="rr", record_type="A", value="10.0.0.1", ttl=300)]
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=managed)
+    # The emptying itself: the delete refuses up front when it sees a foreign
+    # record (#7306), and this still spares one added after that check.
+    await driver._empty_zone(target, "doomed.example.", managed)
 
     ch = target.changes_obj
     assert ch.created is True
@@ -668,7 +669,6 @@ async def test_apply_zone_delete_mixed_rrset_keeps_foreign_value(
     # Reduced rrset re-added carrying ONLY the foreign value.
     assert target.built_rrsets == [("rr.doomed.example.", "A", 300, ["10.0.0.2"])]
     assert len(ch.added) == 1
-    assert target.deleted is True
 
 
 @pytest.mark.asyncio
@@ -684,12 +684,14 @@ async def test_apply_zone_delete_foreign_only_zone_deletes_no_records(
     _patch_client(monkeypatch, driver, client)
 
     zone = SimpleNamespace(name="doomed.example.")
-    await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=[])
+    with pytest.raises(CloudDNSError, match="does not manage"):
+        await driver._apply_zone(_server(), CREDS, zone, "delete", managed_records=[])
 
     ch = target.changes_obj
     assert ch.created is False
     assert ch.deleted == []
     assert ch.added == []
+    assert target.deleted is False
 
 
 @pytest.mark.asyncio
@@ -697,7 +699,7 @@ async def test_apply_zone_delete_without_scoping_deletes_no_records(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """managed_records=None (caller supplied no scoping): no record is
-    deleted on the way out — only the zone delete itself is attempted."""
+    deleted, and a zone that holds any is refused (#7306)."""
     driver = GoogleCloudDNSDriver()
     populated = _StubZone(
         "doomed-example",
@@ -708,10 +710,11 @@ async def test_apply_zone_delete_without_scoping_deletes_no_records(
     _patch_client(monkeypatch, driver, client)
 
     zone = SimpleNamespace(name="doomed.example.")
-    await driver._apply_zone(_server(), CREDS, zone, "delete")
+    with pytest.raises(CloudDNSError, match="does not manage"):
+        await driver._apply_zone(_server(), CREDS, zone, "delete")
 
     assert populated.changes_obj.created is False
-    assert populated.deleted is True
+    assert populated.deleted is False
 
 
 @pytest.mark.asyncio

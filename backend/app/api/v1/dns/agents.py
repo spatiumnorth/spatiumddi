@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
+import ipaddress
 import json
 import os
 import time
@@ -15,14 +15,14 @@ import uuid
 import zlib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB
@@ -37,10 +37,11 @@ from app.core.agent_wake import (
     publish_wake,
     wake_subscription,
 )
+from app.core.denial_audit import AgentAuthRefused
 from app.core.dns_names import validate_hostname
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 from app.core.versions import is_installed_target
 from app.drivers.dns import get_driver as get_dns_driver
 from app.drivers.dns import is_agentless
@@ -59,12 +60,21 @@ from app.models.dns import (
     DNSServerGroup,
     DNSServerRuntimeState,
     DNSServerZoneState,
+    DNSView,
     DNSZone,
 )
 from app.models.dns_rpz_hit import DNSRPZHit
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.logs import DNSQueryLogEntry
 from app.models.metrics import DNSMetricSample
 from app.services import log_stream_forward
+from app.services.agent_hold import held_for_approval
+from app.services.agent_psk import (
+    AGENT_KEY_ID_HEADER,
+    key_id,
+    reported_key_id,
+    require_bootstrap_key,
+)
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import (
     container_oom_kill,
@@ -73,18 +83,33 @@ from app.services.agents.container_oom import (
 )
 from app.services.agents.daemon_state import apply_reported_daemon_state
 from app.services.agents.ingest_receipt import (
+    QUERY_LOG_STREAM,
     BatchId,
     IngestAck,
     claim_batch,
     duplicate_response,
 )
+from app.services.agents.instance_ownership import (
+    end_duplicate_episode,
+    engine_switch_of,
+    forget_goodbye,
+    held_fingerprint,
+    lock_agent_name,
+    name_in_use_response,
+    note_goodbye,
+    refuse_name_takeover,
+    refused_elsewhere,
+    said_goodbye,
+)
 from app.services.agents.memory_status import apply_reported_memory
+from app.services.agents.metric_samples import add_counters
 from app.services.agents.server_gone import refresh_agent_server
 from app.services.agents.spool_status import apply_reported_spool
 from app.services.appliance.ownership import (
     owning_appliance_for_dns_agent,
     owning_appliance_for_dns_server,
 )
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns import agent_bundle_store as bundle_store
 from app.services.dns import dnssec_signers
 from app.services.dns.agent_bundle_render import render_and_store
@@ -104,7 +129,13 @@ from app.services.dns.agent_token import (
 )
 from app.services.dns.blocklist_pack import renders_packed_blocklists
 from app.services.dns.bundle_dirty import enqueue_renders, mark_bundles_dirty
+from app.services.dns.dnstap import lacks_dnstap
 from app.services.dns.new_object_defaults import add_group_with_defaults
+from app.services.dns.query_log_sampling import (
+    ALWAYS_KEPT_RCODES,
+    QueryLogCounters,
+    store_counters,
+)
 from app.services.dns.record_ops import (
     ack_op,
     apply_acks,
@@ -126,6 +157,7 @@ from app.services.dns.server_move import (
     group_view_names,
     views_unsupported_drivers,
 )
+from app.services.dns.server_resync import awaits_restored_zones, resync_stamp
 from app.services.dns.soa_timers import (
     AGENT_FEATURES_HEADER,
     reconcile_soa_timers,
@@ -134,9 +166,13 @@ from app.services.dns.soa_timers import (
 )
 from app.services.dns.tsig import ensure_group_tsig_key, transfer_view_name, zone_holding_views
 from app.services.dns.tsig_algorithms import UNSUPPORTED_TSIG_ALGORITHMS, group_key_refusal
+from app.services.dns.zone_statistics import record_zone_samples
 from app.services.feature_modules import is_module_enabled
 from app.services.lock_order import lock_zone_rows
 from app.tasks.prune_logs import log_retention_hours
+
+if TYPE_CHECKING:
+    from app.services.logs.bind9_parser import ParsedTransferLine
 
 logger = structlog.get_logger(__name__)
 
@@ -351,35 +387,47 @@ AGENT_INSTANCE_HEADER = "X-Spatium-Agent-Instance"
 # ── Auth dependencies ──────────────────────────────────────────────────────────
 
 
-async def _bootstrap_key_from_headers(request: Request) -> None:
+async def _bootstrap_key_from_headers(request: Request, db: DB) -> None:
     """:func:`_require_bootstrap_key`, run before the body is read."""
-    _require_bootstrap_key(request.headers.get("X-DNS-Agent-Key"))
+    await require_bootstrap_key(db, "dns", request.headers.get("X-DNS-Agent-Key"))
 
 
 @header_auth(_bootstrap_key_from_headers)
-def _require_bootstrap_key(
-    x_dns_agent_key: str | None = Header(default=None, alias="X-DNS-Agent-Key")
+async def _require_bootstrap_key(
+    db: DB,
+    x_dns_agent_key: str | None = Header(default=None, alias="X-DNS-Agent-Key"),
 ) -> str:
-    expected = os.environ.get("DNS_AGENT_KEY", "")
-    if not expected:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="DNS_AGENT_KEY is not configured on the control plane",
-        )
-    # Compare BYTES: hmac.compare_digest raises TypeError on a str with
-    # non-ASCII characters, so any client that sent one (fuzz: '\x80')
-    # got a 500 out of the auth gate instead of the 401 a wrong key is.
-    if not x_dns_agent_key or not hmac.compare_digest(
-        x_dns_agent_key.encode("utf-8", "surrogateescape"),
-        expected.encode("utf-8", "surrogateescape"),
-    ):
-        raise HTTPException(status_code=401, detail="Invalid bootstrap key")
-    return x_dns_agent_key
+    # #4738 — the configured key, or the previous one while an overlap is open.
+    return await require_bootstrap_key(db, "dns", x_dns_agent_key)
+
+
+async def _any_agent_from_headers(request: Request, db: DB) -> None:
+    """:func:`_auth_any_agent`, run before the body is read."""
+    await _agent_from_authorization(db, request.headers.get("authorization"))
+
+
+@header_auth(_any_agent_from_headers)
+async def _auth_any_agent(
+    db: DB,
+    authorization: str | None = Header(default=None),
+) -> tuple[DNSServer, dict[str, Any]]:
+    """Verify the Bearer agent_token, return (server, jwt_payload).
+
+    Takes a server still waiting for approval too: only for the config poll
+    and the heartbeat. Every other agent route uses :func:`_auth_agent`.
+    """
+    return await _agent_from_authorization(db, authorization)
+
+
+def _refuse_held(auth: tuple[DNSServer, dict[str, Any]]) -> tuple[DNSServer, dict[str, Any]]:
+    if auth[0].pending_approval:
+        raise held_for_approval()
+    return auth
 
 
 async def _agent_from_headers(request: Request, db: DB) -> None:
     """:func:`_auth_agent`, run before the body is read."""
-    await _agent_from_authorization(db, request.headers.get("authorization"))
+    _refuse_held(await _agent_from_authorization(db, request.headers.get("authorization")))
 
 
 @header_auth(_agent_from_headers)
@@ -387,32 +435,49 @@ async def _auth_agent(
     db: DB,
     authorization: str | None = Header(default=None),
 ) -> tuple[DNSServer, dict[str, Any]]:
-    """Verify the Bearer agent_token, return (server, jwt_payload)."""
-    return await _agent_from_authorization(db, authorization)
+    """:func:`_auth_any_agent`, and the server is approved
+    (:mod:`app.services.agent_hold`)."""
+    return _refuse_held(await _agent_from_authorization(db, authorization))
 
 
 async def _agent_from_authorization(
     db: AsyncSession, authorization: str | None
 ) -> tuple[DNSServer, dict[str, Any]]:
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
+        raise AgentAuthRefused(401, "Missing Bearer token", agent="dns", reason="missing_token")
     token = authorization.split(None, 1)[1].strip()
     try:
         payload = verify_agent_token(token)
     except JWTError as e:
-        raise HTTPException(status_code=401, detail=f"Invalid token: {e}") from e
+        raise AgentAuthRefused(
+            401, f"Invalid token: {e}", agent="dns", reason="invalid_token"
+        ) from e
     server_id = payload.get("sub")
     if not server_id:
-        raise HTTPException(status_code=401, detail="Token missing subject")
+        raise AgentAuthRefused(401, "Token missing subject", agent="dns", reason="no_subject")
     server = await db.get(DNSServer, uuid.UUID(server_id))
     if server is None or server.removing_at is not None:
         # A server being deleted (#4173) answers like a gone one: 404 is what
         # makes an agent discard its token, and its re-register is refused (409).
-        raise HTTPException(status_code=404, detail="Server not found")
+        raise AgentAuthRefused(
+            404,
+            "Server not found",
+            agent="dns",
+            reason="server_gone",
+            subject_id=server_id,
+            proven=True,
+        )
     # Defence-in-depth: verify hash match if we have one stored
     if server.agent_jwt_hash and server.agent_jwt_hash != hash_token(token):
         # Token rotated out — reject stale one
-        raise HTTPException(status_code=401, detail="Stale token")
+        raise AgentAuthRefused(
+            401,
+            "Stale token",
+            agent="dns",
+            reason="stale_token",
+            subject_id=server.id,
+            proven=True,
+        )
     return server, payload
 
 
@@ -501,8 +566,9 @@ async def _warn_if_second_signer(db: DB, group: DNSServerGroup, server: DNSServe
         409: {
             "description": (
                 "#2219 — another live agent process owns this server identity; "
-                "this one is its refused duplicate (header "
-                "X-Spatium-Duplicate-Agent-Instance). No token is minted."
+                "this one is its refused duplicate, or (#7220) another agent "
+                "under this server name was heard from within the last minute "
+                "(header X-Spatium-Duplicate-Agent-Instance). No token is minted."
             )
         }
     },
@@ -538,6 +604,16 @@ async def agent_register(
                 "agents cannot register. Enable it on the Features & Integrations page."
             ),
         )
+    # ``DNS_REQUIRE_AGENT_APPROVAL`` (env / settings) gates whether
+    # fingerprint changes lock the agent out pending operator approval.
+    # Default: false — wiping an agent's persistent volume + redeploying
+    # against the same PSK should "just work" because the agent is
+    # already authenticated by the bootstrap key. Operators running
+    # high-trust environments flip this to true, which engages the
+    # anti-hijack behaviour: any fingerprint mismatch on re-registration
+    # forces a manual approval step before the agent can pull config.
+    require_approval = os.environ.get("DNS_REQUIRE_AGENT_APPROVAL", "false").lower() == "true"
+    client_ip = request.client.host if request.client is not None else None
     # Find by agent_id first (stable across restarts, and never moved: a row
     # the operator moved stays where they put it, whatever AGENT_GROUP says —
     # #934), then by hostname within the group resolved below.
@@ -559,9 +635,30 @@ async def agent_register(
             db,
             server,
             _agent_instance(agent_instance),
-            client_ip=request.client.host if request.client is not None else None,
+            client_ip=client_ip,
         ):
             return _duplicate_instance_response(server)
+
+    # #7220 — a second machine under a server's name has its own identity.
+    # Refused while the row's agent is still heard from, or both would serve
+    # as it. The lock makes two registrations at once take turns.
+    await lock_agent_name(db, "dns", server.name if server is not None else body.hostname)
+    if server is not None:
+        await db.refresh(server)
+        # Before the group block below, which may create a group.
+        if (
+            server.removing_at is None
+            and not require_approval
+            and await refuse_name_takeover(
+                db,
+                server,
+                body.fingerprint,
+                server.last_seen_at,
+                kind="dns",
+                client_ip=client_ip,
+            )
+        ):
+            return name_in_use_response("DNS", server.name)
 
     # #2190 — an agent with no row yet that runs on an appliance lands in the
     # group the APPLIANCE is assigned, not the one its pod env names. The env
@@ -615,6 +712,46 @@ async def agent_register(
             select(DNSServer).where(DNSServer.group_id == group.id, DNSServer.name == body.hostname)
         )
         server = res.scalar_one_or_none()
+        # #7220 — found by name. An appliance's engine switch comes this way
+        # too (#1856, a new state directory). It is let in at once (#7313) once
+        # the old engine's agent has said it is stopping (#7429): the appliance
+        # runs this engine now, and the row is another one's or was marked for
+        # it by the Fleet save. Without that goodbye (an older agent, or the
+        # call was lost) it waits like any other identity.
+        engine_switch = (
+            server is not None
+            and appliance is not None
+            and server.appliance_id in (None, appliance.id)
+            and (
+                server.driver != body.driver
+                or (engine_switch_of(server) or ("",))[0] == body.driver
+            )
+            and said_goodbye(server)
+            and not refused_elsewhere(server, client_ip)
+        )
+        if (
+            server is not None
+            and not engine_switch
+            and server.removing_at is None
+            and not require_approval
+            and await refuse_name_takeover(
+                db,
+                server,
+                body.fingerprint,
+                server.last_seen_at,
+                kind="dns",
+                client_ip=client_ip,
+            )
+        ):
+            return name_in_use_response("DNS", server.name)
+
+    # #6855 — the audit row comes last, after queries that write the server's
+    # row, and a record change has the audit-chain lock when it asks for that
+    # row. So the lock first. Not for a row that gets another agent id: that
+    # write waits for every open change that queued an op for this server, and
+    # such a change may need this lock to finish.
+    if server is None or (body.agent_id and server.agent_id == uuid.UUID(body.agent_id)):
+        await lock_audit_chain(db)
 
     # Auto-generate group TSIG key on first registration if not set.
     # Used by the agent's RFC 2136 dynamic update path over loopback.
@@ -630,16 +767,6 @@ async def agent_register(
         .limit(1)
     )
     has_primary = primary_res.scalar_one_or_none() is not None
-
-    # ``DNS_REQUIRE_AGENT_APPROVAL`` (env / settings) gates whether
-    # fingerprint changes lock the agent out pending operator approval.
-    # Default: false — wiping an agent's persistent volume + redeploying
-    # against the same PSK should "just work" because the agent is
-    # already authenticated by the bootstrap key. Operators running
-    # high-trust environments flip this to true, which engages the
-    # anti-hijack behaviour: any fingerprint mismatch on re-registration
-    # forces a manual approval step before the agent can pull config.
-    require_approval = os.environ.get("DNS_REQUIRE_AGENT_APPROVAL", "false").lower() == "true"
 
     pending_approval = False
     reported_host = _agent_reported_host(body)
@@ -660,6 +787,9 @@ async def agent_register(
             is_primary=not has_primary,
             # ``notes`` is the operator's field; the agent never writes it.
             agent_version=_reported_agent_version(body.version),
+            # #7319 — the agent may hold zones from another row, one that a restore
+            # of an older backup took away. Its first bundle has to differ from them.
+            zone_resync_seq=resync_stamp(),
         )
         pending_approval = require_approval
         db.add(server)
@@ -680,12 +810,14 @@ async def agent_register(
         # don't want to lock the operator out of their own install.
         if (
             require_approval
-            and server.agent_fingerprint
-            and server.agent_fingerprint != body.fingerprint
+            and held_fingerprint(server)
+            and held_fingerprint(server) != body.fingerprint
         ):
             server.pending_approval = True
             pending_approval = True
             logger.warning("dns_agent_fingerprint_mismatch", server_id=str(server.id))
+        elif held_fingerprint(server) != body.fingerprint:
+            end_duplicate_episode(server)  # #7313
         server.agent_fingerprint = body.fingerprint
         server.driver = body.driver
         server.roles = body.roles
@@ -715,6 +847,7 @@ async def agent_register(
             server.agent_version = reported
         if server.agent_id is None:
             server.agent_id = uuid.UUID(body.agent_id) if body.agent_id else uuid.uuid4()
+            server.zone_resync_seq = resync_stamp()  # as for a new row
         elif (
             appliance is not None and body.agent_id and server.agent_id != uuid.UUID(body.agent_id)
         ):
@@ -803,6 +936,7 @@ async def agent_register(
             )
 
     # Mint token
+    server.agent_key_id = key_id(_psk)
     token, exp = mint_agent_token(
         server_id=str(server.id),
         agent_id=str(server.agent_id),
@@ -812,6 +946,7 @@ async def agent_register(
     server.last_seen_at = datetime.now(UTC)
     server.agent_renders_soa_timers = renders_soa_timers(agent_features)
     server.agent_reports_served_serials = reports_served_serials(agent_features)
+    server.agent_lacks_dnstap = lacks_dnstap(agent_features)
     await _set_packed_blocklists(db, server, agent_features)
 
     db.add(
@@ -1036,7 +1171,9 @@ async def _bounded_inline(db: AsyncSession, server: DNSServer) -> DNSAgentBundle
     # Any: the redis stubs type eval() as ``Awaitable[str] | str``.
     client: Any = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=2.0)
+        client = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2.0, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         if await client.exists(backoff_key) or not await client.set(
             lock_key, token, nx=True, ex=_INLINE_LOCK_SECONDS
         ):
@@ -1115,7 +1252,7 @@ async def agent_config_longpoll(
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
     ops_only: str | None = Header(default=None, alias=OPS_ONLY_HEADER),
-    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_any_agent),
 ) -> Any:
     """Long-poll for config changes.
 
@@ -1384,11 +1521,16 @@ async def agent_heartbeat(
     body: AgentHeartbeatRequest,
     db: DB,
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
-    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_any_agent),
+    agent_key_header: str | None = Header(default=None, alias=AGENT_KEY_ID_HEADER),
 ) -> AgentHeartbeatResponseV2:
-    """Heartbeat: updates last_seen_at, processes op ACKs, rotates token if near expiry."""
+    """Heartbeat: updates last_seen_at, processes op ACKs, rotates token if near expiry.
+
+    Accepted from a server waiting for approval, whose op ACKs are ignored.
+    """
     server, payload = auth
     now = datetime.now(UTC)
+    ops_ack = [] if server.pending_approval else body.ops_ack
     # #2044 — a process the owner displaced (the refused half of two live
     # agents on one identity) still heartbeats. Its liveness and acks count;
     # what it reports about its daemon, config and spool describes a process
@@ -1413,13 +1555,17 @@ async def agent_heartbeat(
         )
     ):
         displaced = True
+    # An agent that names no process (an older image, after a rollback) is
+    # alive again; the others withdraw a goodbye by taking over (#7429).
+    if instance is None:
+        forget_goodbye(server)
     # #1929 — the ops this heartbeat writes are locked before the server row
     # (``row_locks``): its first write to the server row is flushed by the
     # next statement, so the lock has to come before any of them.
     # #5367 — the stale set is bounded, so a backlog cannot stretch this one
     # transaction past the agent's HTTP timeout.
     stale_ids = await stale_in_flight_ids(db, server.id, now=now)
-    await lock_heartbeat_ops(db, server.id, body.ops_ack, now, stale_ids)
+    await lock_heartbeat_ops(db, server.id, ops_ack, now, stale_ids)
     server.last_seen_at = now
     server.last_health_check_at = now
     # #2853 — a disabled server stays ``disabled`` (the health task's verdict):
@@ -1432,6 +1578,10 @@ async def agent_heartbeat(
         # distributed deployments.
         if request.client is not None:
             server.last_seen_ip = request.client.host
+        # #4738 — which pre-shared key this agent has. An older agent sends
+        # none, and what its registration recorded stays.
+        if key_fp := reported_key_id(agent_key_header):
+            server.agent_key_id = key_fp
 
         # #638 — only overwrite when the agent actually reported a version. A probe
         # that failed answers None, and clobbering a known-good value with NULL
@@ -1451,6 +1601,7 @@ async def agent_heartbeat(
         server.agent_reports_served_serials = reports_served_serials(
             request.headers.get(AGENT_FEATURES_HEADER)
         )
+        server.agent_lacks_dnstap = lacks_dnstap(request.headers.get(AGENT_FEATURES_HEADER))
         await _set_packed_blocklists(db, server, request.headers.get(AGENT_FEATURES_HEADER))
 
         # Phase 8f-2 — persist whatever slot state the agent reported. Only
@@ -1555,7 +1706,7 @@ async def agent_heartbeat(
         )
 
     # Process op ACKs — batched, and scoped to this agent's own ops (#1232).
-    retried_deletes = await apply_acks(db, server.id, body.ops_ack)
+    retried_deletes = await apply_acks(db, server.id, ops_ack)
     # #1232 — then return any op this agent was sent and never acknowledged
     # (it restarted, or the long-poll response was lost) to the retry path.
     # After the acks, so an ack arriving now is not reset under it; here and
@@ -1571,7 +1722,7 @@ async def agent_heartbeat(
         rotated_token, rotated_exp = mint_agent_token(
             server_id=str(server.id),
             agent_id=str(server.agent_id),
-            fingerprint=server.agent_fingerprint or "",
+            fingerprint=held_fingerprint(server) or "",
         )
         server.agent_jwt_hash = hash_token(rotated_token)
 
@@ -1584,7 +1735,7 @@ async def agent_heartbeat(
         rotated_expires_at=rotated_exp,
     )
     group_id = server.group_id
-    if body.ops_ack:
+    if ops_ack:
         # #5366 — acks free room under the in-flight cap; wake this server's
         # long-poll so it ships the next page now, not at the next tick.
         await publish_wake(dns_server_channel(server.id))
@@ -1594,6 +1745,22 @@ async def agent_heartbeat(
     # switches the group and moves the serials.
     await _switch_soa_timers(db, group_id)
     return response
+
+
+@router.post("/goodbye", status_code=status.HTTP_204_NO_CONTENT)
+async def agent_goodbye(
+    db: DB,
+    authorization: str | None = Header(default=None),
+    agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+) -> None:
+    """The agent was told to stop (#7429). Noted on the server's row, where it
+    lets the new engine of an open Fleet engine switch register at once; with
+    no switch open it changes nothing."""
+    server, _payload = auth
+    token = (authorization or "").split(None, 1)[-1].strip()
+    if await note_goodbye(db, server, _agent_instance(agent_instance), hash_token(token)):
+        logger.info("dns_agent_goodbye", server_id=str(server.id), server=server.name)
 
 
 @router.get("/record-ops")
@@ -1728,9 +1895,15 @@ async def _bind9_group_floor(
         served = [serial]
         for p in peers:
             st = states.get((p.id, zone_id))
-            if st is None or zone.modified_at is None or st.reported_at <= zone.modified_at:
+            theirs = st.reported_serial if st is not None else None
+            if (
+                st is None
+                or theirs is None
+                or zone.modified_at is None
+                or st.reported_at <= zone.modified_at
+            ):
                 break
-            served.append(int(st.current_serial))
+            served.append(theirs)
         else:
             if all(_serial_ahead(s, ours) for s in served):
                 out[zone_id] = (ours + min((s - ours) % 2**32 for s in served)) % 2**32
@@ -1829,12 +2002,35 @@ async def agent_zone_state(
     # report reads that copy ``behind`` for good after its next change. Drop
     # it: with no stored serial the report falls back to the records.
     if ambiguous_zone_ids:
-        await db.execute(
-            sa_delete(DNSServerZoneState).where(
-                DNSServerZoneState.server_id == server.id,
-                DNSServerZoneState.zone_id.in_(ambiguous_zone_ids),
-            )
+        stale = sa_delete(DNSServerZoneState).where(
+            DNSServerZoneState.server_id == server.id,
+            DNSServerZoneState.zone_id.in_(ambiguous_zone_ids),
         )
+        if server.last_config_etag is None:
+            # #7319 — not yet sent the restored copies: they stay awaited (below).
+            stale = stale.where(not_(DNSServerZoneState.is_awaited()))
+        await db.execute(stale)
+
+    # #7319 — after a restore, what the server served before it wrote the restored
+    # zones says nothing about them: not that it is in sync, and not a serial to
+    # adopt. It has written one when it was sent the restored rows and serves the
+    # serial the restore awaits, or a later one.
+    awaited = await db.scalars(
+        select(DNSServerZoneState).where(
+            DNSServerZoneState.server_id == server.id, DNSServerZoneState.is_awaited()
+        )
+    )
+    early = [
+        st.zone_id
+        for st in awaited
+        if st.zone_id in serial_by_zone
+        and (
+            server.last_config_etag is None
+            or _serial_ahead(st.awaited_serial or 0, serial_by_zone[st.zone_id])
+        )
+    ]
+    for zone_id in early:
+        del serial_by_zone[zone_id]
 
     # #1968 — a PowerDNS server never serves a serial below the one it already
     # held (the agent floors it), so after the upgrade to a build that owns the
@@ -1963,15 +2159,19 @@ async def agent_zone_state(
             row.current_serial = serial
             row.reported_at = now
 
-    if unknown or ambiguous:
+    if unknown or ambiguous or early:
         logger.info(
             "dns_agent_zone_state_skipped",
             server=str(server.id),
             unknown=sorted(set(unknown))[:20],
             ambiguous=sorted(set(ambiguous))[:20],
+            from_before_a_restore=len(early),
         )
     await db.commit()
-    return {"updated": len(serial_by_zone), "skipped": len(unknown) + len(ambiguous)}
+    return {
+        "updated": len(serial_by_zone),
+        "skipped": len(unknown) + len(ambiguous) + len(early),
+    }
 
 
 class SecondaryStateEntry(BaseModel):
@@ -2215,6 +2415,10 @@ async def agent_ingested_records(
         return {"zone": zone_name, "skipped": skipped}
     if not zone.dynamic_update_enabled:
         return {"zone": zone_name, "skipped": "dynamic_update_disabled"}
+    if await awaits_restored_zones(db, server.id, zone.id):
+        # #7319 — it still serves the zone from before the restore, and would bring
+        # those records back. Its report after it wrote the restored one counts.
+        return {"zone": zone_name, "skipped": "awaiting_restored_zone"}
     report_view_id, stamp_view = await _ingest_report_view(db, server, zone, body.view_name)
 
     incoming = [
@@ -2504,6 +2708,17 @@ async def agent_dnssec_state(
     return {"updated": updated}
 
 
+class DNSZoneMetric(BaseModel):
+    """One selected zone's counter deltas within a metric report (#5974)."""
+
+    view: str = Field(default="", max_length=255)
+    zone: str = Field(min_length=1, max_length=255)
+    queries: int = 0
+    noerror: int = 0
+    nxdomain: int = 0
+    servfail: int = 0
+
+
 class DNSMetricReport(BaseModel):
     """One time-bucketed sample of BIND9 query counters.
 
@@ -2522,6 +2737,8 @@ class DNSMetricReport(BaseModel):
     recursion: int = 0
     rate_dropped: int = 0
     rate_slipped: int = 0
+    # Absent from an agent older than #5974, and while no zone is selected.
+    zones: list[DNSZoneMetric] = Field(default_factory=list, max_length=100_000)
     batch_id: BatchId = None
 
 
@@ -2555,7 +2772,7 @@ async def agent_metrics(
     server, _ = auth
     if not await claim_batch(db, server_id=server.id, batch_id=body.batch_id, stream="dns.metrics"):
         return duplicate_response()
-    values = {
+    counters: dict[str, int | None] = {
         "queries_total": max(0, body.queries_total),
         "noerror": max(0, body.noerror),
         "nxdomain": max(0, body.nxdomain),
@@ -2564,12 +2781,11 @@ async def agent_metrics(
         "rate_dropped": max(0, body.rate_dropped),
         "rate_slipped": max(0, body.rate_slipped),
     }
-    existing = await db.get(DNSMetricSample, (server.id, body.bucket_at))
-    if existing is None:
-        db.add(DNSMetricSample(server_id=server.id, bucket_at=body.bucket_at, **values))
-    else:
-        for k, v in values.items():
-            setattr(existing, k, (getattr(existing, k, 0) or 0) + v)
+    await add_counters(
+        db, DNSMetricSample, server_id=server.id, bucket_at=body.bucket_at, counters=counters
+    )
+    if body.zones:
+        await record_zone_samples(db, server, body.bucket_at, [z.model_dump() for z in body.zones])
     await db.commit()
     return {"status": "ok", "duplicate": False}
 
@@ -2598,6 +2814,14 @@ class QueryLogBatch(BaseModel):
 
     lines: list[str]
     batch_id: BatchId = None
+    #: Query-log sampling (#4730). ``sample_rate`` is the 1-in-N the agent
+    #: applied; ``exact`` lists the indices of ``lines`` it kept regardless
+    #: (errors), each standing for one query; ``counters`` are exact figures
+    #: for every query it saw, shipped or not. A pre-#4730 agent sends none of
+    #: the three, which reads as "every query was shipped".
+    sample_rate: int = Field(default=1, ge=1, le=100_000)
+    exact: list[int] = Field(default_factory=list, max_length=1000)
+    counters: QueryLogCounters | None = None
 
 
 class QueryLogAck(IngestAck):
@@ -2605,6 +2829,8 @@ class QueryLogAck(IngestAck):
 
     inserted: int = 0
     rpz_inserted: int = 0
+    #: Zone-transfer events stored from the ``xfer-out`` / ``security`` lines (#4495).
+    transfers_inserted: int = 0
     responses_matched: int = 0
     responses_unmatched: int = 0
     dropped: int = 0
@@ -2612,6 +2838,8 @@ class QueryLogAck(IngestAck):
     #: (``PlatformSettings.log_retention_hours``, #2273) — skipped rather than
     #: inserted into a table the nightly prune would empty straight away.
     expired: int = 0
+    #: Counter rows added or incremented from the batch's ``counters`` (#4730).
+    counters_stored: int = 0
 
 
 @router.post("/query-log-entries", response_model=QueryLogAck)
@@ -2650,7 +2878,7 @@ async def agent_query_log_entries(
 
     server, _ = auth
     if not await claim_batch(
-        db, server_id=server.id, batch_id=body.batch_id, stream="dns.query_log"
+        db, server_id=server.id, batch_id=body.batch_id, stream=QUERY_LOG_STREAM
     ):
         return duplicate_response(inserted=0)
     if server.driver == "powerdns":
@@ -2689,6 +2917,13 @@ async def agent_query_log_entries(
     with contextlib.suppress(Exception):
         response_capable = bool(get_dns_driver(server.driver).capabilities().get("response_log"))
 
+    # Zone-transfer lines (#4495): the capability, not the driver name,
+    # decides whether they are probed for, same as ``response_log``.
+    xfer_capable = False
+    with contextlib.suppress(Exception):
+        xfer_capable = bool(get_dns_driver(server.driver).capabilities().get("xfer_log"))
+    xfer_ctx = _TransferIngest(db, server) if xfer_capable else None
+
     capped = body.lines[:1000]
     dropped = max(0, len(body.lines) - len(capped))
     now = datetime.now(UTC)
@@ -2696,6 +2931,7 @@ async def agent_query_log_entries(
     inserted = 0
     expired = 0
     rpz_inserted = 0
+    transfers_inserted = 0
     responses_matched = 0
     # Query rows added in THIS batch, keyed for the response line that
     # follows them microseconds later. named writes the pair together, so
@@ -2709,7 +2945,8 @@ async def agent_query_log_entries(
     # when the 1000-line cap or the shipper's own batch boundary fell
     # between the two lines. Resolved against the DB after the loop.
     deferred: list[bind9_parser.ParsedResponseLine] = []
-    for raw in capped:
+    exact_idx = set(body.exact)
+    for idx, raw in enumerate(capped):
         # RPZ policy hits (issue #699) ride the same channel as queries —
         # named logs them under its own ``rpz`` category, which the
         # BIND9 template points at ``queries_channel`` so no second
@@ -2739,6 +2976,16 @@ async def agent_query_log_entries(
                     )
                 )
                 rpz_inserted += 1
+                continue
+        # Zone-transfer lines (issue #4495) ride the same channel too, from
+        # named's ``xfer-out`` and ``security`` categories. Probed before the
+        # query parser for the same reason RPZ is: they carry no
+        # ``: query: `` separator and would be dropped as noise.
+        if xfer_ctx is not None:
+            xfer = bind9_parser.parse_transfer_line(raw, fallback_ts=now)
+            if xfer is not None:
+                if await xfer_ctx.add(xfer):
+                    transfers_inserted += 1
                 continue
         # Response lines (issue #914) ride the same channel as queries when
         # the operator enabled ``response_log_enabled``. They are tried
@@ -2777,6 +3024,10 @@ async def agent_query_log_entries(
             flags=parsed.flags,
             view=parsed.view,
             raw=parsed.raw,
+            # #4730 — what the row stands for. Kept-regardless lines are one
+            # query; a sampled-in line stands for ``sample_rate`` of them.
+            sample_rate=body.sample_rate,
+            sample_weight=1 if idx in exact_idx else body.sample_rate,
             answer_source=getattr(parsed, "answer_source", None),
             answer_upstream=getattr(parsed, "answer_upstream", None),
         )
@@ -2790,7 +3041,18 @@ async def agent_query_log_entries(
             pending[_correlation_key(parsed)] = entry
         inserted += 1
 
+    # A sampled-in query whose response is an error is an always-kept row too
+    # (the agent kept every such query): weight 1, not ``sample_rate``, or
+    # errors would be counted twice over in the estimate.
+    for entry in new_entries:
+        if entry.rcode in ALWAYS_KEPT_RCODES:
+            entry.sample_weight = 1
     deferred_matched = await _stamp_deferred_responses(db, server.id, deferred)
+    counters_stored = (
+        await store_counters(db, server.id, body.counters, now=now, cutoff=expired_cutoff)
+        if body.counters is not None
+        else 0
+    )
     # Built before the commit (which expires the rows), after the in-batch
     # response correlation, so ``rcode`` is set where this batch knew it. A
     # response that arrives in a LATER batch stamps the stored row only: the
@@ -2806,6 +3068,7 @@ async def agent_query_log_entries(
         "status": "ok",
         "inserted": inserted,
         "rpz_inserted": rpz_inserted,
+        "transfers_inserted": transfers_inserted,
         "responses_matched": responses_matched + deferred_matched,
         # Reported rather than swallowed: a persistently non-zero count
         # means the correlation is failing, and the operator-visible
@@ -2813,7 +3076,90 @@ async def agent_query_log_entries(
         "responses_unmatched": len(deferred) - deferred_matched,
         "dropped": dropped,
         "expired": expired,
+        "counters_stored": counters_stored,
     }
+
+
+def _is_loopback(addr: str) -> bool:
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return False
+
+
+class _TransferIngest:
+    """Stores the zone-transfer lines of one query-log batch (#4495).
+
+    Resolves the zone once per (name, view) per batch: a transfer burst is
+    many lines for few zones. ``zone_id`` stays NULL for a name this group
+    does not hold, which is still evidence (a probe asks for zones nobody
+    configured). BIND 9.20 logs the TSIG key on both lines of a signed
+    transfer; the key seen on ``started`` is still remembered per client
+    connection for an ``ended`` line from a build that omits it.
+    """
+
+    def __init__(self, db: AsyncSession, server: DNSServer) -> None:
+        self.db = db
+        self.server = server
+        self._zones: dict[tuple[str, str | None], uuid.UUID | None] = {}
+        self._keys: dict[tuple[str | None, int | None, str], str] = {}
+
+    async def _zone_id(self, name: str, view: str | None) -> uuid.UUID | None:
+        key = (name, view)
+        if key in self._zones:
+            return self._zones[key]
+        rows = (
+            await self.db.execute(
+                select(DNSZone.id, DNSView.name)
+                .select_from(DNSZone)
+                .outerjoin(DNSView, DNSView.id == DNSZone.view_id)
+                .where(DNSZone.group_id == self.server.group_id)
+                .where(func.lower(DNSZone.name) == name)
+                .where(DNSZone.deleted_at.is_(None))
+                .order_by(DNSZone.created_at)
+            )
+        ).all()
+        zone_id: uuid.UUID | None = None
+        for zid, vname in rows:
+            if view is not None and vname == view:
+                zone_id = zid
+                break
+        if zone_id is None and rows and (view is None or len(rows) == 1):
+            zone_id = rows[0][0]
+        self._zones[key] = zone_id
+        return zone_id
+
+    async def add(self, x: ParsedTransferLine) -> bool:
+        # The agent's own ingest worker AXFRs dynamic zones over loopback
+        # (#641) on a timer; stored, those would bury every real transfer.
+        # A loopback REFUSAL is still kept: that is a misconfiguration.
+        if x.result != "refused" and x.client_ip and _is_loopback(x.client_ip):
+            return False
+        conn = (x.client_ip, x.client_port, x.zone_name)
+        tsig = x.tsig_key
+        if x.result == "started" and tsig:
+            self._keys[conn] = tsig
+        elif tsig is None:
+            tsig = self._keys.get(conn)
+        self.db.add(
+            DNSZoneTransferEvent(
+                server_id=self.server.id,
+                server_name=self.server.name,
+                zone_id=await self._zone_id(x.zone_name, x.view),
+                zone_name=x.zone_name,
+                view=x.view,
+                ts=x.ts,
+                client_ip=x.client_ip,
+                client_port=x.client_port,
+                transfer_type=x.transfer_type,
+                result=x.result,
+                tsig_key=tsig,
+                serial=x.serial,
+                bytes_sent=x.bytes_sent,
+                raw=x.raw,
+            )
+        )
+        return True
 
 
 # ── Response-line correlation (issue #914) ───────────────────────────
@@ -2882,6 +3228,8 @@ async def _stamp_deferred_responses(
             continue
         row.rcode = resp.rcode
         row.answer_count = resp.answer_count
+        if resp.rcode in ALWAYS_KEPT_RCODES:
+            row.sample_weight = 1
         matched += 1
     return matched
 

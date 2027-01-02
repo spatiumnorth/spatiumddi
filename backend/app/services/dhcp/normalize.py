@@ -19,12 +19,39 @@ import ipaddress
 
 from app.core.mac import canonicalize_mac
 
-__all__ = ["canonical_duid", "canonicalize_mac", "norm_duid", "norm_ip", "norm_mac"]
+__all__ = [
+    "canonical_duid",
+    "canonicalize_mac",
+    "distinct_client_id",
+    "norm_duid",
+    "norm_ip",
+    "norm_mac",
+]
 
 
 def norm_mac(mac: str) -> str:
     """Fold a MAC to bare lowercase hex, so ``00-15-5D-…`` == ``00:15:5d:…``."""
     return "".join(c for c in mac.lower() if c in "0123456789abcdef")
+
+
+def distinct_client_id(mac: str | None, client_id: str | None) -> str | None:
+    """``client_id``, or None when it only spells the reservation's MAC.
+
+    Every Windows DHCP reservation carries a ``ClientId``, and for an Ethernet
+    client it is the MAC itself (``aa-bb-cc-dd-ee-ff``, sometimes behind the
+    ``01`` hardware-type octet). It identifies nothing the MAC does not, so it
+    is not stored as a client identifier (#6199).
+    """
+    if not client_id:
+        return None
+    if mac:
+        bare = norm_mac(mac)
+        spelled = client_id.strip().lower()
+        for sep in ":-.":
+            spelled = spelled.replace(sep, "")
+        if bare and spelled in (bare, f"01{bare}"):
+            return None
+    return client_id
 
 
 def norm_ip(ip: str) -> str:
@@ -68,3 +95,15 @@ def canonical_duid(duid: str) -> str:
     if not _DUID_MIN_OCTETS <= octets <= _DUID_MAX_OCTETS:
         raise ValueError(f"DUID must be {_DUID_MIN_OCTETS}-{_DUID_MAX_OCTETS} octets")
     return ":".join(hexdigits[i : i + 2] for i in range(0, len(hexdigits), 2))
+
+
+def is_unidentified(mac: object, duid: str | None) -> bool:
+    """Does a lease report name no client? (#6096)
+
+    Kea clears the client's identity on a declined lease: a DHCPv4 row keeps
+    no hardware address (the agent sends all zeros), a DHCPv6 one the empty
+    DUID ``00:00:00``.
+    """
+    if duid:
+        return not duid.strip("0:- ")
+    return not str(mac or "").strip("0:-. ")

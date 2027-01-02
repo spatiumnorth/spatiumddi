@@ -20,6 +20,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Literal
 
+from app.core.dns_names import canonical_record_fields
+
 # ── Neutral record / zone data shapes ──────────────────────────────────────
 
 
@@ -51,6 +53,14 @@ class RecordData:
     # None = the source cannot say (AXFR).
     dynamic: bool | None = None
 
+    def __post_init__(self) -> None:
+        # #6749 — a row stored before the fix is still served right.
+        fields = canonical_record_fields(
+            self.record_type, self.value, self.priority, self.weight, self.port
+        )
+        for name, val in fields._asdict().items():
+            object.__setattr__(self, name, val)
+
 
 @dataclass(frozen=True)
 class ZoneData:
@@ -70,6 +80,7 @@ class ZoneData:
     allow_transfer: tuple[str, ...] | None = None
     also_notify: tuple[str, ...] | None = None
     notify_enabled: str | None = None
+    allow_update_forwarding: tuple[str, ...] | None = None
     view_name: str | None = None
     # Forward-zone fields. Only meaningful when ``zone_type == "forward"``;
     # ignored otherwise. ``forwarders`` is the upstream resolver list and
@@ -216,6 +227,7 @@ class ServerOptions:
         "fe80::/10",
     )
     dnssec_validation: str = "auto"
+    trust_anchor_telemetry: bool = False
     notify_enabled: str = "yes"
     also_notify: tuple[str, ...] = ()
     allow_notify: tuple[str, ...] = ()
@@ -225,12 +237,15 @@ class ServerOptions:
     # ``allow-transfer transport tls`` (XFR-over-TLS, #3568); needs ``dot_enabled``.
     allow_transfer_tls_only: bool = False
     blackhole: tuple[str, ...] = ()
+    allow_update_forwarding: tuple[str, ...] = ()
     trust_anchors: tuple[TrustAnchorData, ...] = ()
     query_log_enabled: bool = False
     # Per-query RCODE logging (#914). BIND9-only, and only meaningful
     # alongside ``query_log_enabled`` — the responses ride the same
     # channel the query-log shipper already tails.
     response_log_enabled: bool = False
+    # #4730 — keep one query in N at the agent (1 = every query).
+    query_log_sample_rate: int = 1
     query_log_channel: str = "file"
     query_log_file: str = "/var/log/named/queries.log"
     query_log_severity: str = "info"
@@ -257,6 +272,9 @@ class ServerOptions:
     ixfr_from_differences: str | None = None
     max_journal_size: int | None = None
     notify_defer: int | None = None
+    stale_refresh_time: int | None = None
+    max_recursion_queries: int | None = None
+    max_query_count: int | None = None
     # dnsdist front for PowerDNS (issue #146 Phase 2). Default-off no-op.
     dnsdist_enabled: bool = False
     dnsdist_max_qps_per_client: int | None = None
@@ -480,6 +498,13 @@ class RecordChangeResult:
     ok: bool
     change: RecordChange
     error: str | None = None
+    # The driver will not write this change as it stands: retrying it later
+    # could only put an old value back, so it is not retried.
+    refused: bool = False
+
+
+class RecordChangeRefused(RuntimeError):
+    """``apply_record_change``'s form of ``RecordChangeResult.refused``."""
 
 
 # ── Driver abstract base ──────────────────────────────────────────────────
@@ -495,6 +520,20 @@ class DNSDriver(ABC):
 
     name: str = "abstract"
 
+    #: Whether a zone create that finds the zone there answers ``False`` only
+    #: for one that is SpatiumDDI's, and refuses any other with an error. Where
+    #: it is not set, ``False`` says no more than "it was there already".
+    zone_create_tells_ours: bool = False
+
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        """The ids the provider gave the copy of ``zone_name`` that ``server``
+        reaches, empty when there is none (#7084).
+
+        Two servers whose ids overlap reach one copy, whatever their credentials
+        look like: two tokens of one account differ. ``None`` means the provider
+        gives no such ids, and ``provider_identity`` is all there is."""
+        return None
+
     def provider_identity(self, server: Any) -> str | None:
         """Identify the external system an AGENTLESS server drives (#3805).
 
@@ -508,6 +547,11 @@ class DNSDriver(ABC):
         provider to share, so the default is ``None``.
         """
         return None
+
+    def unnamed_destination(self, server: Any) -> str | None:
+        """What a request of ``server`` goes to where ``provider_identity`` cannot
+        name it (#7155): unchanged here means the same place is reached."""
+        return str(getattr(server, "host", "") or "").strip().lower() or None
 
     # ── Rendering ─────────────────────────────────────────────────────────
 
@@ -556,7 +600,8 @@ class DNSDriver(ABC):
                 await self.apply_record_change(server, change)
                 results.append(RecordChangeResult(ok=True, change=change))
             except Exception as exc:  # noqa: BLE001 — per-op isolation
-                results.append(RecordChangeResult(ok=False, change=change, error=str(exc)))
+                error = str(exc) or type(exc).__name__  # #7179
+                results.append(RecordChangeResult(ok=False, change=change, error=error))
         return results
 
     @abstractmethod

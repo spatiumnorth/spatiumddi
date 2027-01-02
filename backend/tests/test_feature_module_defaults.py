@@ -74,6 +74,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # ── Compliance ──────────────────────────────────────────────────
     "compliance.conformity": False,
     "reports.top_n": True,
+    "reports.handbook": True,
     # ── Tools ───────────────────────────────────────────────────────
     "tools.nmap": False,
     "tools.network": True,
@@ -115,6 +116,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # ── Security ────────────────────────────────────────────────────
     "security.certificates": True,
     "security.tls_certs": False,
+    "security.ct_watch": False,
     "governance.approvals": False,
     "governance.requests": False,
     # ── UI ──────────────────────────────────────────────────────────

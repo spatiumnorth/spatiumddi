@@ -27,8 +27,10 @@
 
 set -euo pipefail
 
-TRIGGER=/var/lib/spatiumddi/release-state/slot-rollback-pending
-LOG_DIR=/var/log/spatiumddi
+# Env-overridable so appliance/tests/test_slot_upgrade_runner.py can drive
+# this against a tmp tree, as it does for spatiumddi-slot-upgrade.
+TRIGGER="${SPATIUM_SLOT_ROLLBACK_TRIGGER:-/var/lib/spatiumddi/release-state/slot-rollback-pending}"
+LOG_DIR="${SPATIUM_SLOT_LOG_DIR:-/var/log/spatiumddi}"
 LOG="$LOG_DIR/slot-upgrade.log"
 
 # #1747 — a power loss right after a write must never leave a state file
@@ -85,7 +87,12 @@ case "$TARGET_SLOT" in
     ""|slot_a|slot_b|root_a|root_b|a|b|A|B)  ;;
     *)
         echo "  ERROR: target slot must be empty or one of slot_a/slot_b: $TARGET_SLOT"
-        mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
+        # Write the failed state before leaving, so the node's own record
+        # says the rollback was refused (#5724). Nothing reports this file to
+        # Fleet yet: the API only ever writes slot_a / slot_b here, so only a
+        # hand-written trigger can reach this branch.
+        atomic_write "${TRIGGER}.state" "failed $(date -Iseconds)" || true
+        mv -T "$TRIGGER" "${TRIGGER}.failed.$(date +%s)"
         exit 1
         ;;
 esac

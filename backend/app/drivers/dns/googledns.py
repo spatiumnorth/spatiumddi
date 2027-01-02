@@ -32,6 +32,8 @@ A few Cloud-DNS-specific wrinkles the hooks paper over:
   single-value op never drops the sibling values that share the rrset
   (see ``_apply_record``); an update replaces the rrset with its single
   new value (per-row→RRset value-edit limitation, tracked in #29).
+* **TXT** goes as quoted strings of at most 255 bytes: Cloud DNS reads rdata
+  as RFC 1035, where unquoted text ends at a blank (#7076).
 * **Changes are transactional + asynchronous.** A write builds a
   ``Changes`` object (additions + deletions), commits it with
   ``changes.create()``, and the change goes ``pending`` → ``done``. We
@@ -55,9 +57,13 @@ from app.drivers.dns._cloud_base import (
     compose_structured_rdata,
     managed_value_index,
     normalize_fqdn,
+    parse_txt_rdata,
+    record_key,
+    records_in_zone,
     split_structured_rdata,
-    value_is_managed,
+    unmanaged_records,
 )
+from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData, first_ttl
 
 logger = structlog.get_logger(__name__)
@@ -84,6 +90,34 @@ def _zone_slug(dns_name: str) -> str:
     return slug[:63].rstrip("-")
 
 
+def _zone_resource(zone: Any) -> dict[str, Any]:
+    """The API resource of a listed managed zone; the SDK has no accessor for
+    ``visibility``, ``forwardingConfig`` or ``peeringConfig``."""
+    return getattr(zone, "_properties", None) or {}
+
+
+def _is_private(zone: Any) -> bool:
+    return str(_zone_resource(zone).get("visibility") or "public").lower() == "private"
+
+
+def _choose_zone(zones: list[Any], apex: str) -> Any | None:
+    """The one of ``zones`` (all named ``apex``) SpatiumDDI works on (#7081).
+
+    Google allows a public zone and private ones of one DNS name and lists
+    them in no documented order. A forwarding or peering zone holds no records
+    and is never chosen. Otherwise: a public zone before a private one, then
+    the id SpatiumDDI gives a zone it makes, then the lowest id."""
+    ours = _zone_slug(apex)
+    candidates = [
+        z for z in zones if not ({"forwardingConfig", "peeringConfig"} & _zone_resource(z).keys())
+    ]
+    return min(
+        candidates,
+        key=lambda z: (_is_private(z), z.name != ours, z.name != f"{ours}-public", z.name),
+        default=None,
+    )
+
+
 def _cause_is(exc: BaseException, name: str) -> bool:
     """True when ``exc`` was raised from a ``google.api_core`` error class ``name``.
 
@@ -99,6 +133,11 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Google Cloud DNS managed zones."""
 
     name: str = "google_dns"
+    honours_adopt_existing = True
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        # The value went as typed, and Cloud DNS read it as zone-file text.
+        return [parse_txt_rdata(value.strip())]
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         project = str(creds.get("project_id") or "").strip().lower()
@@ -168,17 +207,30 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         managed_zones = await asyncio.to_thread(
             self._wrap_call, "list_zones", lambda: list(client.list_zones())
         )
-        zones: list[CloudDNSZone] = []
+        by_name: dict[str, list[Any]] = {}
         for z in managed_zones:
-            name = normalize_fqdn(z.dns_name)
+            by_name.setdefault(normalize_fqdn(z.dns_name), []).append(z)
+        zones: list[CloudDNSZone] = []
+        for name, same_name in by_name.items():
+            # One entry per DNS name, the zone every other call works on: the
+            # records are read by name, so a second entry would only repeat
+            # them (#7081).
+            z = _choose_zone(same_name, name)
+            if z is None:
+                continue
             zones.append(
                 CloudDNSZone(
                     name=name,
                     # ``z.name`` is the GCP managed-zone id (slug); calls
                     # scope by it, so keep it for the import provenance.
                     zone_id=z.name,
+                    private=_is_private(z),
                     is_reverse=name.rstrip(".").endswith("arpa"),
-                    dnssec_enabled=False,
+                    # ``dnssecConfig`` comes with the list itself (#6670).
+                    dnssec_enabled=(getattr(z, "_properties", {}).get("dnssecConfig") or {}).get(
+                        "state"
+                    )
+                    in ("on", "transfer"),
                 )
             )
         return zones
@@ -189,8 +241,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
     ) -> list[RecordData]:
         client = self._client(creds)
         apex = normalize_fqdn(zone_name)
-        zone = await self._resolve_zone(client, apex)
+        return await self._list_records_of(await self._resolve_zone(client, apex), apex)
 
+    async def _list_records_of(self, zone: Any, apex: str) -> list[RecordData]:
         rrsets = await asyncio.to_thread(
             self._wrap_call,
             "list_resource_record_sets",
@@ -210,6 +263,8 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 # — split it into the structured columns so the stored
                 # shape matches the record API's split contract (#1526).
                 bare, priority, weight, port = split_structured_rdata(rtype, str(rdata))
+                if rtype == "TXT":
+                    bare = txt_value(parse_txt_rdata(str(rdata)))
                 records.append(
                     RecordData(
                         name=name,
@@ -266,6 +321,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         # columns into the rdata string Cloud DNS stores (#1526). The live
         # rrset's rrdatas are already in that form.
         composed = compose_structured_rdata(rr)
+        wanted = record_key(rr, apex)
+        members = change.rrset.as_records(rr) if change.rrset else []
+        legacy = self._legacy_live_keys(rr, members, apex)
 
         # Cloud DNS groups every same-{name,type} value under a single
         # rrset (round-robin A, multiple MX/NS/TXT, …) but SpatiumDDI
@@ -279,7 +337,12 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
 
             if change.op == "create":
                 existing = self._find_rrset(zone, absolute, rtype)
-                merged, ttl = self._merge_create(existing, composed, rr.ttl)
+                values = [] if existing is None else self._rrdatas(existing)
+                kept = [v for v in values if self._live_key(rtype, v, apex) not in legacy]
+                present = wanted in {self._live_key(rtype, v, apex) for v in kept}
+                merged, ttl = self._merge_create(
+                    existing, kept, None if present else composed, rr.ttl
+                )
                 if existing is not None and self._rrdatas(existing) == merged:
                     # Value already present with an unchanged set — no-op.
                     return None
@@ -294,12 +357,14 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
 
             if change.op == "delete":
                 existing = self._find_rrset(zone, absolute, rtype)
-                if existing is None or composed not in self._rrdatas(existing):
+                values = [] if existing is None else self._rrdatas(existing)
+                doomed = self._doomed(rr, members, apex)
+                reduced = [v for v in values if not doomed(v)]
+                if existing is None or reduced == values:
                     # Value (or whole rrset) already gone — idempotent
                     # no-op. Skip the commit so we don't fire an empty
                     # change set (Cloud DNS rejects those).
                     return None
-                reduced = [v for v in self._rrdatas(existing) if v != composed]
                 changes.delete_record_set(existing)
                 if reduced:
                     # Siblings remain — re-add the reduced rrset rather
@@ -320,7 +385,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             # ``rrset_action``) the single-value replace is kept — right for
             # the common single-value rrset (CNAME, a host with one A/TXT).
             if change.rrset is not None and change.rrset.members:
-                values = [compose_structured_rdata(m) for m in change.rrset.as_records(rr)]
+                values = self._distinct_rdata(
+                    rtype, [compose_structured_rdata(m) for m in members], apex
+                )
                 ttl = first_ttl(change.rrset.ttl, rr.ttl, default=300)
             else:
                 values = [composed]
@@ -355,18 +422,15 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         return [str(v) for v in (getattr(rrset, "rrdatas", None) or [])]
 
     def _merge_create(
-        self, existing: Any | None, value: str, change_ttl: int | None
+        self, existing: Any | None, kept: list[str], value: str | None, change_ttl: int | None
     ) -> tuple[list[str], int]:
         """Compute the merged value set + ttl for a create.
 
-        New values = existing values ∪ {``value``}, order-preserving + de-
-        duped (an already-present value yields an unchanged set, which the
-        caller treats as a no-op). TTL is the change's ttl, falling back to
+        New values = ``kept`` (the existing values that stay) plus ``value``,
+        which is None when it is already among them. TTL is the change's ttl, falling back to
         the existing rrset's ttl, then the 300 s default.
         """
-        merged: list[str] = list(self._rrdatas(existing)) if existing is not None else []
-        if value not in merged:
-            merged.append(value)
+        merged = kept if value is None else [*kept, value]
         if change_ttl is not None:
             ttl = int(change_ttl)
         elif existing is not None and existing.ttl is not None:
@@ -419,6 +483,7 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
+        adopt_existing: bool = False,
     ) -> bool | None:
         client = self._client(creds)
         name = normalize_fqdn(getattr(zone, "name", "") or "")
@@ -426,39 +491,32 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             raise CloudDNSError("google_dns._apply_zone: zone name is required")
 
         if op == "create":
-            slug = _zone_slug(name)
-            managed = await asyncio.to_thread(
-                self._wrap_call,
-                "zone",
-                client.zone,
-                slug,
-                dns_name=name,
-            )
-            try:
-                await asyncio.to_thread(self._wrap_call, "create_zone", managed.create)
-            except CloudDNSError as exc:
-                # #1537 — HTTP 409 (``Conflict``, "already exists") is the
-                # converged signal, but only if a managed zone with THIS
-                # dns_name is really there: a 409 on the slug alone could
-                # be a different domain that took the same zone name.
-                if not _cause_is(exc, "Conflict"):
-                    raise
-                try:
-                    await self._resolve_zone(client, name)
-                except CloudDNSError as lookup_exc:
-                    if lookup_exc.__cause__ is not None:
-                        raise  # the lookup itself failed (auth, quota, …)
-                    # No zone with this dns_name: the slug is taken by some
-                    # other domain. Report the provider's own 409, not a
-                    # confusing "not found".
-                    raise exc from exc.__cause__
-                logger.info(
-                    "google_dns.apply_zone.create_already_exists",
-                    server=str(getattr(server, "id", "")),
-                    zone=name,
+            zones = await self._zones_named(client, name)
+            public = _choose_zone([z for z in zones if not _is_private(z)], name)
+            if public is None:
+                slug = _zone_slug(name)
+                if any(z.name == slug for z in zones):
+                    slug = f"{slug[:56].rstrip('-')}-public"
+                managed = await asyncio.to_thread(
+                    self._wrap_call, "zone", client.zone, slug, dns_name=name
                 )
-                return False
-            return True
+                try:
+                    await asyncio.to_thread(self._wrap_call, "create_zone", managed.create)
+                except CloudDNSError as exc:
+                    # #1537 — HTTP 409 (``Conflict``, "already exists") counts
+                    # only if a public zone with THIS dns_name is really there:
+                    # a 409 on the slug alone could be another domain's zone,
+                    # so report the provider's own answer then.
+                    if not _cause_is(exc, "Conflict"):
+                        raise
+                    zones = await self._zones_named(client, name)
+                    public = _choose_zone([z for z in zones if not _is_private(z)], name)
+                    if public is None:
+                        raise
+                else:
+                    return True
+            live = await self._list_records_of(public, name)
+            return self._take_existing_zone(server, name, live, adopt_existing)
 
         if op == "delete":
             try:
@@ -475,11 +533,37 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                     )
                     return False
                 raise
+            if _is_private(managed):
+                # #7081 — SpatiumDDI only ever makes public zones. A private
+                # one is deleted only when what is in it is SpatiumDDI's (it
+                # was imported); one holding none of it is somebody else's,
+                # left as it is when ours is gone.
+                live = records_in_zone(await self._list_records_of(managed, name), name)
+                ours = [
+                    r
+                    for r in live
+                    if not unmanaged_records(
+                        [r], name, managed_records or [], self.legacy_txt_strings
+                    )
+                ]
+                if not ours:
+                    logger.info(
+                        "google_dns.apply_zone.delete_left_private_zone",
+                        server=str(getattr(server, "id", "")),
+                        zone=name,
+                        managed_zone=managed.name,
+                    )
+                    return False
+            else:
+                live = await self._list_records_of(managed, name)
+            # #7306 — asked before anything is removed, so a refused delete
+            # leaves the zone as it was.
+            live = self._refuse_unmanaged_delete(name, live, managed_records)
+
             # #1528 — Cloud DNS refuses to delete a populated zone
             # (containerNotEmpty); empty OUR records first. Records the
             # provider holds that SpatiumDDI never managed are left in
-            # place — if they keep the zone non-empty, the delete below
-            # fails honestly instead of wiping them.
+            # place.
             await self._empty_zone(managed, name, managed_records)
             try:
                 await asyncio.to_thread(self._wrap_call, "delete_zone", managed.delete)
@@ -489,6 +573,8 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 # failure that happens to mention a 404.
                 if _cause_is(exc, "NotFound"):
                     return False
+                if live:
+                    raise CloudDNSError(f"{exc}. {self.records_gone_note}") from exc
                 raise
             return True
 
@@ -519,7 +605,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 zone=apex,
             )
             return
-        index = managed_value_index(managed_records, apex, self._absolutize)
+        index = managed_value_index(
+            managed_records, apex, self._absolutize, self.legacy_txt_strings
+        )
         apex_fqdn = normalize_fqdn(apex)
         rrsets = await asyncio.to_thread(
             self._wrap_call,
@@ -538,7 +626,7 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             if not candidates:
                 continue
             rrdatas = self._rrdatas(rrset)
-            kept = [v for v in rrdatas if not value_is_managed(v, candidates)]
+            kept = [v for v in rrdatas if self._live_key(rtype, v, apex) not in candidates]
             if len(kept) == len(rrdatas):
                 continue  # none of this rrset's values are ours
             ops.append((rrset, kept or None))
@@ -563,25 +651,34 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 changes.create()
                 return changes
 
-            committed = await asyncio.to_thread(self._wrap_call, "delete_zone_records", _commit)
-            await self._wait_for_change(committed)
+            try:
+                committed = await asyncio.to_thread(self._wrap_call, "delete_zone_records", _commit)
+                await self._wait_for_change(committed)
+            except CloudDNSError as exc:
+                if not start:
+                    raise
+                raise CloudDNSError(f"{exc}. {self.records_gone_note}") from exc
 
     # ── Managed-zone resolution ─────────────────────────────────────────
-    async def _resolve_zone(self, client: Any, zone_name: str) -> Any:
-        """Resolve a Cloud DNS managed-zone object from a zone FQDN.
-
-        Cloud DNS scopes record / delete calls by the managed-zone id
-        (``z.name`` slug), not by DNS name, so iterate ``list_zones()``
-        and match on ``dns_name``.
-        """
+    async def _zones_named(self, client: Any, zone_name: str) -> list[Any]:
         apex = normalize_fqdn(zone_name)
         managed_zones = await asyncio.to_thread(
             self._wrap_call, "list_zones", lambda: list(client.list_zones())
         )
-        for z in managed_zones:
-            if normalize_fqdn(z.dns_name) == apex:
-                return z
-        raise CloudDNSError(f"google_dns: managed zone {zone_name!r} not found")
+        return [z for z in managed_zones if normalize_fqdn(z.dns_name) == apex]
+
+    async def _resolve_zone(self, client: Any, zone_name: str) -> Any:
+        """Resolve a Cloud DNS managed-zone object from a zone FQDN.
+
+        Cloud DNS scopes record / delete calls by the managed-zone id
+        (``z.name`` slug), not by DNS name, so iterate ``list_zones()``,
+        match on ``dns_name`` and choose among them (:func:`_choose_zone`).
+        """
+        apex = normalize_fqdn(zone_name)
+        zone = _choose_zone(await self._zones_named(client, apex), apex)
+        if zone is None:
+            raise CloudDNSError(f"google_dns: managed zone {zone_name!r} not found")
+        return zone
 
     # ── Capabilities ────────────────────────────────────────────────────
     def capabilities(self) -> dict[str, Any]:

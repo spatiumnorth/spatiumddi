@@ -134,6 +134,9 @@ def slot_cli(tmp_path, monkeypatch):
     # (mounts the slot under /run, copies ~1 GB). These tests are about the
     # ESP commit, not that copy (test_upgrade_slot_image_copy.py covers it).
     monkeypatch.setattr(module, "_recopy_slot_images_for_switch", lambda target: None)
+    # #6071: the incomplete-write record has its own tests.
+    monkeypatch.setattr(module, "_slot_write_incomplete", lambda slot: False)
+    monkeypatch.setattr(module, "_set_slot_incomplete", lambda part, incomplete: True)
     return module
 
 
@@ -208,6 +211,9 @@ def host(slot_cli, monkeypatch):
         monkeypatch.setattr(slot_cli.subprocess, "run", h.run)
         monkeypatch.setattr(slot_cli.subprocess, "Popen", h.Popen)
         monkeypatch.setattr(slot_cli, "parse_cmdline_root_uuid", lambda: root_uuid)
+        # #5713: the ESP is "mounted" and the write trusted; the guard has its own tests.
+        monkeypatch.setattr(slot_cli, "_esp_mounted", lambda: True)
+        monkeypatch.setattr(slot_cli, "_verify_grubenv", lambda key, want: None)
         return h
     return install
 

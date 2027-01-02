@@ -135,7 +135,7 @@ pairing-code workflow.
 
 - **AgentID** — UUID generated once on first boot, persisted in `/var/lib/spatium-dns-agent/agent-id`. Survives restarts; stable across re-registrations.
 - **Fingerprint** — SHA-256 of a locally-generated ed25519 public key, sent with registration; pinned on the `DNSServer` row. A changed fingerprint on re-registration triggers `pending_approval=true` (anti-hijack).
-- **Bootstrap key** rotation: admin rotates `DNS_AGENT_KEY`; existing agents already hold a valid JWT and are unaffected until re-bootstrap.
+- **Bootstrap key** rotation: admin rotates `DNS_AGENT_KEY`; existing agents already hold a valid JWT and are unaffected until re-bootstrap. To keep the previous key registering agents while they are moved, open an overlap first ([AUTH.md](../features/AUTH.md#changing-an-agent-pre-shared-key-issue-4738)).
 
 ### Approval flow
 
@@ -143,6 +143,7 @@ The `DNS_REQUIRE_AGENT_APPROVAL` environment variable (default **false** for hom
 - Agent receives `200` and a token, but config polls answer `{"pending_approval": true, "etag": null}` with an `X-Spatium-Pending-Approval: 1` header.
 - No config is served.
 - Heartbeats still accepted (for telemetry).
+- Every other agent route answers `425 Too Early`: nothing the server reports is stored, and no record change is queued for it. The agent keeps what it could not send in its spool and sends it after the approval (within the spool's size and age limits). On approval the server renders every zone again from the database.
 
 The hold is cleared through the API with `POST /api/v1/dns/groups/{group_id}/servers/{server_id}/approve` (superadmin; the DNS twin of `POST /api/v1/dhcp/servers/{id}/approve`), which sets `pending_approval=false`, writes a `dns.server.approve` audit event and wakes the agent so its next config poll serves the bundle. The row keeps the fingerprint the agent re-registered with, so approving accepts that identity (spatiumddi#1121).
 
@@ -171,6 +172,25 @@ the row's daemon / config-apply / spool state. A persisting episode shows
 the **Duplicate agent** chip on the DHCP server and raises the default-on
 `dhcp_agent_duplicate_instance` alert. An agent that sends no id (older
 than these changes) is never judged and registers and polls as before.
+
+A **second machine under a server name already in use** has its own
+`agent_id` and reaches the server by name (DHCP: any group; DNS: the same
+group). Its registration is answered with the same `409` while the server's
+own agent was heard from within the last minute
+([#7220](https://github.com/spatiumnorth/spatiumddi/issues/7220)), and it is
+let in by itself once that agent has been silent for that long, which is also
+how a replaced machine or a lost state directory recovers. An appliance
+whose DNS engine is switched in Fleet does not wait that long: the control plane knows
+of the switch and lets the new engine in as soon as the old engine's agent
+has said it is stopping, or after about a minute when it says nothing (an
+agent from before this change, or one that was killed)
+([#7313](https://github.com/spatiumnorth/spatiumddi/issues/7313),
+[#7429](https://github.com/spatiumnorth/spatiumddi/issues/7429)). Being let
+in also clears the duplicate episode. With agent approval on, a new identity
+waits for approval instead, as before. Give every machine its own server name
+(`DNS_HOSTNAME` / `DHCP_HOSTNAME`). A machine that has already run as that
+server keeps its `agent_id` in the agent state directory and is refused under
+a new name too: clear the state directory (or volume) when renaming it.
 
 ### Alternatives considered
 
@@ -568,6 +588,18 @@ that the bundle drops counts as "all", so that zone is held too.
 To really empty the server, set `PDNS_ALLOW_EMPTY_RETIRE=1` in the PowerDNS
 agent's environment (`1`, `true`, `yes` or `on`). Default: unset.
 
+### A start from an older cache (issue #7311)
+
+A start renders the cached bundle, which can be older than what the server
+answered last: an appliance keeps one state directory per DNS engine, so an
+engine switched back in Fleet starts from the bundle it had when it last ran,
+and a rolled-back or restored state directory does the same. The record ops of
+the meantime are gone (the other engine's agent acknowledged them for the same
+server), and in a group without views records do not move `structural_etag`.
+So the first bundle whose `etag` differs from the cached one is rendered in
+full. A 304 or the same `etag` ends this, and so does one render, so a plain
+restart with nothing changed renders only the cache.
+
 ### Last-known-good revert (issue #882)
 
 Offline operation covers a *missing* control plane. It does not cover a
@@ -599,7 +631,7 @@ the recovery. BIND renders and validates into `rendered.new`, so a
 state a revert would produce, and re-rendering the previous bundle there would
 bounce a healthy server for nothing. Only a swap/reload failure, where the
 live config directory has already been replaced, re-renders the previous
-bundle. Kea is the mirror image — `kea-dhcp4 -t` rejects without disturbing the
+bundle. Kea is the mirror image — `kea-dhcp4 -T` rejects without disturbing the
 running server, but the refused document has already been written to
 `kea_config_path`, and that file is what Kea reads on its next start, so a
 rejection there always rewrites the files even though the daemon is fine.
@@ -747,7 +779,7 @@ before (and every in-memory buffer was lost on an agent restart besides).
 | Streams | DNS: `query_log`, `metrics`. (DHCP: `dhcp_log`, `lease_events`, `metrics`, `mac_sightings`, `fingerprints`, `ra_observations`, `discover_rates` — see [`DHCP.md`](../features/DHCP.md).) |
 | `AGENT_SPOOL_ENABLED` | Default `true`. `false` restores the pre-#1077 drop behaviour — kept for the negative control in tests, not as a tuning knob. |
 | `AGENT_SPOOL_MAX_BYTES` | Default `268435456` (256 MiB), shared across the agent's streams by fixed weights. At the cap the **oldest** batches are trimmed and counted. Keep it well under the agent state volume (the Helm chart's `storage.agentState` defaults to 1 Gi, and PowerDNS also keeps `pdns.log` in that directory). |
-| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. |
+| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. Raising it brings back no older log lines, as the control plane refuses lines past its own retention. Raised past that retention plus 2 days, or set to `0` (no limit), a batch replayed later than that can store its blocklist (RPZ) hits a second time. |
 
 **Ordering.** A live batch never overtakes the backlog: while anything is
 spooled, new batches queue behind it. Drain stops at the first failure so a
@@ -760,7 +792,8 @@ the batch in flight when the control plane went away — committed, but its
 response lost — is answered `{"status": "ok", "duplicate": true}` on replay
 and inserts nothing. This matters most for metrics, which accumulate per
 bucket: an undeduplicated replay would double a minute of traffic. Receipts
-are kept 35 days (pruned by the hourly log sweep). A body without `batch_id`
+are kept 35 days, those of log batches for the log retention (at least 24 h)
+plus 2 days (pruned by the hourly log sweep). A body without `batch_id`
 (a pre-#1077 agent) is ingested exactly as before. A 4xx that is not about
 auth or rate-limiting is a verdict on the batch, so that one batch is dropped
 rather than jamming everything queued behind it. A batch that keeps drawing a
@@ -863,6 +896,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 | Endpoint | Direction | Cadence |
 |---|---|---|
 | `POST /dns/agents/heartbeat` | agent → CP | every 30 s (jittered ±3 s) |
+| `POST /dns/agents/goodbye` | agent → CP | once, when the agent is told to stop (§2, engine switch) |
 | `GET  /dns/agents/config` | agent → CP | continuous long-poll |
 | `POST /dns/agents/ops/{op_id}/ack` | agent → CP | piggybacked on heartbeat; separate endpoint reserved for out-of-band recovery |
 | `POST /dns/agents/admin/rendered-config`, `POST /dns/agents/admin/rndc-status` | admin UI → CP → agent | pull-through for rendered config / `rndc status` |
@@ -871,7 +905,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 
 - Control plane marks `DNSServer.status = unreachable` if no heartbeat for **3 × heartbeat_interval** (90 s default).
 - UI: the existing server-group view shows colored status dots; a new "Last seen" column uses `last_health_check_at`.
-- A Celery beat job `dns_agent_stale_sweep` runs every 60 s, flips statuses, emits an audit entry, and triggers notifications (Phase 4).
+- A Celery beat job `dns_agent_stale_sweep` runs every 60 s, flips statuses, emits an audit entry, and triggers notifications (Phase 4). It also starts the removal of a deleted server again when that has not come to its end after five minutes (see [DNS.md](../features/DNS.md#designating-the-group-primary-934)).
 - Metrics: the control plane emits a per-server up series and a config-apply series (`spatiumddi_dns_server_up`, `spatiumddi_dns_server_config_apply_ok`, labelled `server_id, server, group`; [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)), but no config-lag, zone-serial or failed-op series; the heartbeat age, config apply status and per-server zone serials are on the server row in the console and the API. The agent does not expose a scrape endpoint, which keeps it egress-only. See [OBSERVABILITY.md](../OBSERVABILITY.md#dns-agent-telemetry).
 
 ---
@@ -1050,7 +1084,7 @@ them nor manages that transfer.
 | **TSIG keys** | Generated by control plane on zone bind, stored encrypted at rest (Fernet, `SECRET_KEY`-derived). Transmitted to agent inside the config bundle over TLS. Agent writes to `tsig/ddns.key` at 0600, referenced by `named.conf` via `include`. |
 | **TLS** | Agent↔CP is HTTPS-only. CP cert verified against the system CA bundle, or against `TLS_CA_PATH` for a private CA or self-signed cert (#1220); the hostname in the control-plane URL must be in the certificate's SANs, and an appliance's certificate can be downloaded from the Certificates page ([#4660](https://github.com/spatiumnorth/spatiumddi/issues/4660), see [Docker](DOCKER.md)). `TLS_PINNED_CERTS_PATH` trusts exactly the certificates in a file, with no hostname check; the appliance chart points it at the supervisor's pinned control-plane certificate (#1281). `SPATIUM_INSECURE_SKIP_TLS_VERIFY=1` turns verification off, lab only, with a warning on every start. Precedence: `TLS_PINNED_CERTS_PATH`, then `TLS_CA_PATH`, then the skip. |
 | **RBAC between agents** | An agent's JWT is scoped to its `server_id`. Config endpoint rejects requests for any other server. Record ops are likewise `server_id`-scoped; an agent cannot fetch another server's TSIG keys. |
-| **Audit** | Every config apply, op-apply, token rotation, and failed auth is audit-logged on the control plane. Agent-local audit is kept on disk for 7 days (rotated) and surfaced via `/agents/{id}/diagnostics`. |
+| **Audit** | A refused agent token or bootstrap key writes a `denied` audit row (`dns.agent.auth_refused`; DHCP agents, the Looking Glass collector and the appliance supervisor write `dhcp.` / `looking_glass.` / `supervisor.agent.auth_refused`), with the caller's address and a fixed reason, never the token or key. Repeats are folded: one row per address, reason and proven server in 15 minutes, at most 100 rows in 15 minutes per api process; the next row for the same caller counts the repeats folded before it (a caller first refused after the 100 is not counted). Registration is audited too; a config poll, a record-op acknowledgement and a token rotation are not. |
 
 ---
 

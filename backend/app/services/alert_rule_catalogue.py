@@ -468,6 +468,28 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         ],
     ),
     (
+        a.RULE_TYPE_DNS_TRANSFER_REFUSED,
+        "DNS zone transfer refused",
+        "DNS",
+        [
+            _count(
+                "Refused requests per hour",
+                3,
+                "Fires once one client address has had this many zone-transfer "
+                "requests for one zone refused within an hour, from the "
+                "primary's own xfer-out / security log. Default 3.",
+                min_=1,
+                max_=100000,
+            )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
+        "DNS zone transferred to an unexpected client",
+        "DNS",
+        [],
+    ),
+    (
         a.RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
         "DNS secondary zone stale",
         "DNS",
@@ -584,6 +606,20 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_FIREWALL_APPLY_STALLED, "Firewall apply stalled", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_CONFIG_REJECTED, "Agent rejected its configuration", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_SPOOL_TRIMMED, "Agent spool trimmed", "Infrastructure", []),
+    (
+        a.RULE_TYPE_AGENT_VERSION_SKEW,
+        "Agent on another release",
+        "Infrastructure",
+        [
+            _days(
+                "Different for longer than (days)",
+                a._AGENT_VERSION_SKEW_DAYS,
+                "Fires when a DNS or DHCP agent has run another release than the "
+                "control plane for this long. Dev and nightly builds, and agentless "
+                "servers, never match. Default 1.",
+            )
+        ],
+    ),
     (a.RULE_TYPE_DNS_MEMORY_PRESSURE, "DNS group near its memory limit", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_DAEMON_DEGRADED, "Agent daemon degraded", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED, "Agent bundle render failed", "Infrastructure", []),
@@ -767,6 +803,12 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         "Security",
         [],
     ),
+    (
+        a.RULE_TYPE_CT_UNEXPECTED_CERT,
+        "Unexpected certificate in Certificate Transparency logs",
+        "Security",
+        [],
+    ),
     (a.RULE_TYPE_ACME_MANUAL_RENEWAL, "ACME certificate needs manual renewal", "Security", []),
 ]
 
@@ -786,7 +828,9 @@ _DESCRIPTIONS: dict[str, str] = {
     a.RULE_TYPE_DOMAIN_DNSSEC_CHANGED: (
         "Fires once when a domain's dnssec_signed flag flips at the parent "
         "zone (DS records appearing or disappearing). Auto-resolves after 7 "
-        "days; can be marked resolved manually."
+        "days; can be marked resolved manually. The first registry answer for "
+        "a domain is recorded as a baseline without paging; a domain no "
+        "registry has answered for is skipped."
     ),
     a.RULE_TYPE_CIRCUIT_STATUS_CHANGED: (
         "Fires once when a circuit transitions into suspended or decom. "

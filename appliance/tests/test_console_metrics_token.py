@@ -21,6 +21,7 @@ import os
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -94,10 +95,12 @@ class _Api:
     def __init__(self, accepted: str | None) -> None:
         self.accepted = accepted
         self.seen: list[str | None] = []
+        self.urls: list[str] = []
 
     def __call__(self, request: urllib.request.Request, timeout: float = 0) -> io.BytesIO:
         auth = request.get_header("Authorization")
         self.seen.append(auth)
+        self.urls.append(request.full_url)
         if self.accepted is not None and auth != f"Bearer {self.accepted}":
             raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)  # type: ignore[arg-type]
         return io.BytesIO(_METRICS)
@@ -152,3 +155,18 @@ def test_a_refused_scrape_renders_as_unavailable(monkeypatch: pytest.MonkeyPatch
     kubectl, api = _Kubectl("wrong"), _Api(accepted="right")
     _wire(monkeypatch, kubectl, api)
     assert console["fetch_api_metrics"]("10.43.0.10") == {}
+
+
+def test_only_the_process_metrics_are_asked_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#7327 — the panel names the two samples it shows. #6716 —
+    ``business=false`` stays, for an api that predates ``name[]``."""
+    console = _console()
+    kubectl, api = _Kubectl("tok-1159"), _Api(accepted="tok-1159")
+    _wire(monkeypatch, kubectl, api)
+    assert console["fetch_api_metrics"]("10.43.0.10")["total"] == 5
+    url = urllib.parse.urlsplit(api.urls[0])
+    assert url.path == "/metrics"
+    assert urllib.parse.parse_qs(url.query) == {
+        "business": ["false"],
+        "name[]": ["spatiumddi_api_requests_total", "spatiumddi_api_active_requests"],
+    }

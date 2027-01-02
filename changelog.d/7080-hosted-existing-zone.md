@@ -1,0 +1,3 @@
+### Fixed
+
+- **A zone that is already at a hosted DNS provider is no longer taken over or deleted by accident** (#7080, #7081, #7114). Add Zone refuses a same-named zone that holds records at Azure DNS, Cloudflare, Google Cloud DNS, DigitalOcean, Linode, Vultr and Hetzner, and a zone delete at these providers is refused while the zone holds records SpatiumDDI does not have. At Google Cloud DNS the public zone is the one worked on when a private or forwarding zone has the same name. A zone brought in with Sync from provider now takes changes at once, and a reverse zone that already exists at DigitalOcean, Linode, Vultr or Hetzner gets its PTR records.

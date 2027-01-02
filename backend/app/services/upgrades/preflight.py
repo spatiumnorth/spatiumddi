@@ -15,6 +15,9 @@ Checks shipped in Phase A:
 
 * ``check_inflight_conflict`` — another upgrade in flight (lease state).
 * ``check_replication_lag`` — CNPG replicas caught up (queryable via SQL).
+* ``check_database_copies`` — every copy of the database the CNPG Cluster should
+  have is Ready and follows the primary. A stuck one is not connected, so
+  ``check_replication_lag`` cannot see it. See #7069.
 * ``check_disk_headroom`` — ``/var`` partition has room for the slot
   image + a safety margin.
 * ``check_version_path`` — target tag is a valid forward jump from
@@ -31,6 +34,8 @@ Checks shipped in Phase A:
   ``/var`` is the shared persistent partition. The agent snapshots the database
   automatically, but recovering means restoring that snapshot, not just
   redeploying the old image — so say so before Start. Warn-only. See #638.
+* ``check_stored_secrets`` — a stored secret no longer opens with this
+  install's key (the appliance CA key above all). Warn-only. See #7259.
 * ``check_pre_upgrade_backup`` — the upgrade migrates the database on the
   persistent ``/var``, and the release being left cannot start on it
   afterwards, so a slot rollback alone is not a way back. Warns when no
@@ -77,8 +82,10 @@ from app.models.appliance import (
 )
 from app.models.dhcp import HA_MODES, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer
+from app.services import secrets_health
 from app.services.appliance import var_disk
 from app.services.appliance.ownership import k8s_node_name, orchestrated_server_condition
+from app.services.encrypted_health import SAMPLE_LIMIT
 from app.services.upgrades import kubeapi_retry, mutex
 
 logger = structlog.get_logger(__name__)
@@ -290,6 +297,124 @@ async def check_replication_lag(*, threshold_bytes: int = 16 * 1024) -> Prefligh
         level="ok",
         message=f"{len(streaming)} replica(s) streaming + caught up",
         detail={"replicas": replicas},
+    )
+
+
+_DATABASE_COPIES = "database_copies"
+_DATABASE_COPIES_ADVICE = (
+    "Give it some minutes. If it stays like this, see “A Postgres standby is `lost` and never "
+    "rejoins” in the troubleshooting guide."
+)
+
+
+async def check_database_copies(
+    *, cluster_name: str = "", namespace: str | None = None
+) -> PreflightResult:
+    """Every copy of the database is Ready and follows the primary (#7069).
+
+    ``check_replication_lag`` judges the standbys that are connected to the
+    primary, and one that is stuck or down is not. So a cluster short of a copy
+    passed, and the run stopped half way, at the step of a node that waits for
+    the copies (``per_node._wait_cnpg_instances_ready``). This asks what that
+    step asks, before anything is touched, and says which copy it is: the count
+    is CNPG's (``readyInstances`` of ``spec.instances``), the verdict for each
+    copy is the Cluster screen's (``postgres_instances.evaluate``).
+
+    ``warn`` when it could not be looked at. An install without a CNPG Cluster,
+    or with a single instance, has no copy to wait for. Without ``cluster_name``
+    the Cluster is the one the database connection points at.
+    """
+    from app.services.appliance import (  # noqa: PLC0415 — avoid top-level
+        cluster_health,
+        k8s,
+        postgres_instances,
+    )
+    from app.services.upgrades.orchestrator import (  # noqa: PLC0415 — it imports this module
+        cnpg_cluster_of_the_database_url,
+    )
+
+    def result(level: PreflightLevel, message: str, **detail: Any) -> PreflightResult:
+        return PreflightResult(name=_DATABASE_COPIES, level=level, message=message, detail=detail)
+
+    def read() -> tuple[int, dict[str, Any] | None, list[dict[str, Any]]]:
+        name = cluster_name or cnpg_cluster_of_the_database_url()
+        if not name:
+            return 404, None, []
+        status, cluster = k8s.get_cnpg_cluster(name, namespace=namespace)
+        return status, cluster, k8s.list_pods(namespace) if cluster else []
+
+    try:
+        if k8s.get_config() is None:
+            return result("ok", "docker-compose / single-instance shape — no copies to check")
+        status, cluster, pods = await kubeapi_retry.read_with_retry(read, what=_DATABASE_COPIES)
+    except k8s.KubeapiUnavailableError as exc:
+        return result("warn", f"could not check the copies of the database: {exc}", error=str(exc))
+    if status == 404:
+        return result("ok", "no CNPG Cluster — no copies to check", status=404)
+    if cluster is None:
+        return result(
+            "warn",
+            f"could not check the copies of the database: the CNPG Cluster read answered {status}",
+            status=status,
+        )
+
+    wanted = int((cluster.get("spec") or {}).get("instances") or 0)
+    cstatus = cluster.get("status") or {}
+    ready = int(cstatus.get("readyInstances") or 0)
+    if wanted <= 1:
+        return result("ok", "a single database instance — no copies to check", wanted=wanted)
+
+    row = cluster_health.database_instances(cluster, pods)
+    try:
+        async with AsyncSessionLocal() as session:
+            walsenders = await postgres_instances.read_walsenders(session)
+            verdicts = await postgres_instances.read_supervisor_verdicts(session, datetime.now(UTC))
+    except Exception as exc:  # noqa: BLE001 — any DB error: the count still stands
+        logger.warning("preflight_database_copies_query_failed", error=str(exc))
+        walsenders, verdicts = None, {}
+    findings = postgres_instances.evaluate(row, walsenders, verdicts)
+    instances = row.get("instances") or []
+    named = {i["name"] for i in instances} | {f["instance"] for f in findings}
+    findings += [
+        {"instance": name, "node": None, "detail": "is not running"}
+        for name in cstatus.get("instanceNames") or []
+        if name not in named
+    ]
+    detail = {"wanted": wanted, "ready": ready, "instances": instances, "findings": findings}
+    if findings or ready < wanted:
+        reason = (
+            f"only {ready} of {wanted} database instances are Ready"
+            if ready < wanted
+            else "a copy of the database does not follow the primary"
+        )
+        if findings:
+            reason += ": " + "; ".join(
+                f"{f['instance']}{' on ' + f['node'] if f.get('node') else ''} {f['detail']}"
+                for f in findings
+            )
+        # A copy that is kept aside (#6609) comes with its own advice: it is not
+        # to be rebuilt before somebody has looked.
+        advice = dict.fromkeys(f.get("advice") or _DATABASE_COPIES_ADVICE for f in findings)
+        return result(
+            "fail",
+            f"{reason}. A rolling upgrade waits for every copy at each node, so it would stop "
+            f"half way. {' '.join(advice or [_DATABASE_COPIES_ADVICE])}",
+            reason=reason,
+            **detail,
+        )
+    if walsenders is None:
+        return result(
+            "warn",
+            f"{ready} of {wanted} database instances are Ready, but it could not be read whether "
+            "every copy follows the primary",
+            **detail,
+        )
+    streams = all(i["streaming"] for i in instances if i["role"] == "standby")
+    return result(
+        "ok",
+        f"{ready} of {wanted} database instances are Ready"
+        + (" and every copy streams from the primary" if instances and streams else ""),
+        **detail,
     )
 
 
@@ -919,6 +1044,58 @@ def check_quorum(retry_budget_s: float = 0.0) -> PreflightResult:
     )
 
 
+async def check_stored_secrets() -> PreflightResult:
+    """Warn when stored secrets cannot be read with this install's key (#7259).
+
+    Never ``fail``: the upgrade neither causes nor repairs it, and blocking
+    could strand an install on a release that cannot regenerate its CA.
+    ``detail`` carries counts only, because the preflight is readable without
+    superadmin; the names are in the console warning.
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            report = await secrets_health.run_check(db)
+    except Exception as e:  # noqa: BLE001 — a preflight row, not a 500
+        logger.warning("preflight_stored_secrets_failed", error_class=type(e).__name__)
+        report = secrets_health.SecretsHealth(state="failed")
+    partial = (
+        f" Only the first {SAMPLE_LIMIT} rows of {', '.join(report.truncated)} were checked."
+        if report.truncated
+        else ""
+    )
+    detail: dict[str, Any] = {
+        "affected": report.affected,
+        "appliance_ca": report.appliance_ca,
+        "truncated": report.truncated,
+    }
+    if report.state == "failed":
+        return PreflightResult(
+            name="stored_secrets",
+            level="warn",
+            message="Could not check whether the stored secrets can still be read.",
+            detail=detail,
+        )
+    if report.state == "affected":
+        count = f"{report.affected} stored secret(s) cannot be read with this install's key."
+        if report.appliance_ca:
+            count = (
+                "THE APPLIANCE CA KEY CANNOT BE READ: regenerate the appliance CA "
+                f"in Fleet before upgrading. {count}"
+            )
+        return PreflightResult(
+            name="stored_secrets",
+            level="warn",
+            message=f"{count} A superadmin sees which in the console warning.{partial}",
+            detail=detail,
+        )
+    return PreflightResult(
+        name="stored_secrets",
+        level="ok",
+        message=f"Every stored secret checked can be read.{partial}",
+        detail=detail,
+    )
+
+
 # ── Aggregator ─────────────────────────────────────────────────────────
 
 
@@ -989,6 +1166,8 @@ async def run_all(
     own_holder: str | None = None,
     slot_image_id: uuid.UUID | None = None,
     disk_nodes: list[str] | None = None,
+    cnpg_cluster_name: str = "",
+    cnpg_namespace: str | None = None,
 ) -> PreflightReport:
     """Run every check + return the aggregate report.
 
@@ -998,6 +1177,8 @@ async def run_all(
     (#1709, :func:`check_mirror_disk_headroom`). ``disk_nodes`` is a
     rolling run's nodes still to upgrade (:func:`check_node_disk_headroom`,
     which also leaves out every node already on ``target_version``).
+    ``cnpg_cluster_name`` / ``cnpg_namespace`` are the Plan's, for
+    :func:`check_database_copies`.
 
     Order doesn't matter (independent checks); we run them
     sequentially for now since none of them are slow. If any block
@@ -1011,6 +1192,8 @@ async def run_all(
             own_holder=own_holder,
             slot_image_id=slot_image_id,
             disk_nodes=disk_nodes,
+            cnpg_cluster_name=cnpg_cluster_name,
+            cnpg_namespace=cnpg_namespace,
         )
 
 
@@ -1021,6 +1204,8 @@ async def _run_all(
     own_holder: str | None,
     slot_image_id: uuid.UUID | None,
     disk_nodes: list[str] | None,
+    cnpg_cluster_name: str,
+    cnpg_namespace: str | None,
 ) -> PreflightReport:
     image_bytes = await _slot_image_size(slot_image_id)
     node_image_bytes = (
@@ -1036,6 +1221,14 @@ async def _run_all(
             retry_budget_s=kubeapi_retry.READ_RETRY_BUDGET_S,
         ),
         await check_replication_lag(),
+        # #7069 — a run (``own_holder``) waits for the copies itself, for up to 15
+        # minutes at each node: one that is still coming back after the node
+        # before must not end it here.
+        *(
+            [await check_database_copies(cluster_name=cnpg_cluster_name, namespace=cnpg_namespace)]
+            if own_holder is None
+            else []
+        ),
         await check_node_disk_headroom(
             nodes=disk_nodes,
             target_version=target_version,
@@ -1051,6 +1244,7 @@ async def _run_all(
         await check_powerdns_lmdb_migration(),
         await check_etcd_snapshot_freshness(),
         await check_pre_upgrade_backup(),
+        await check_stored_secrets(),
     ]
     levels = {r.level for r in results}
     if "fail" in levels:

@@ -84,6 +84,7 @@ SECTIONS: tuple[Section, ...] = (
             "group_role",
             "user_session",
             "api_token",
+            "agent_psk_overlap",
             "auth_provider",
             "auth_group_mapping",
         ),
@@ -286,6 +287,9 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_view_assoc",
             "dns_content_filter_catalog",
             "dns_content_filter_selection",
+            # #7245 — moves on every entry / exception write; travels with
+            # the entries it vouches for.
+            "dns_blocklist_revision",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",
@@ -318,6 +322,9 @@ SECTIONS: tuple[Section, ...] = (
             # (same placement as dns_server_zone_state in the DNS section).
             "dhcp_failover_relationship",
             "dhcp_server_scope_state",
+            # #7443 — the write-through counter a lease pull compares. No FK;
+            # listed so a restore of this section does not leave it behind.
+            "dhcp_windows_write_mark",
             "dhcp_scope",
             "dhcp_pool",
             "dhcp_static_assignment",
@@ -437,7 +444,7 @@ SECTIONS: tuple[Section, ...] = (
             "retention via prune sweep). Excluded from default "
             "backup; tick to include for a diagnostic snapshot."
         ),
-        tables=("dns_query_log_entry", "dhcp_log_entry"),
+        tables=("dns_query_log_entry", "dns_query_log_counter", "dhcp_log_entry"),
         volatile=True,
     ),
     Section(
@@ -453,7 +460,7 @@ SECTIONS: tuple[Section, ...] = (
             "restore would start paging about hosts an operator already "
             "reviewed and cleared."
         ),
-        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit"),
+        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit", "dns_zone_transfer_event"),
     ),
     Section(
         key="metrics",
@@ -464,7 +471,12 @@ SECTIONS: tuple[Section, ...] = (
             "backup; restoring this only matters when you need "
             "historical chart data after a disaster recovery."
         ),
-        tables=("dns_metric_sample", "dhcp_metric_sample", "dhcp_discover_rate"),
+        tables=(
+            "dns_metric_sample",
+            "dns_zone_metric_sample",
+            "dhcp_metric_sample",
+            "dhcp_discover_rate",
+        ),
         volatile=True,
     ),
     Section(
@@ -474,7 +486,7 @@ SECTIONS: tuple[Section, ...] = (
             "Replay-dedupe receipts for spooled agent pushes (issue #1077): "
             "which agent batches have already been ingested, so a batch "
             "replayed after a lost response inserts nothing. Volatile — "
-            "35-day retention, and only the batch in flight at the moment a "
+            "kept a few days (log batches) or 35 days, and only the batch in flight at the moment a "
             "response was lost ever consults it. Excluded from default "
             "backup: restoring receipts WITHOUT the log / metric / lease rows "
             "they vouch for would make a replay of those batches read as "

@@ -40,6 +40,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // Shown in the create modal so operators know what to run on their
@@ -174,7 +175,9 @@ export function KubernetesPage() {
               <Boxes className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Kubernetes Clusters</h1>
               <span className="text-xs text-muted-foreground">
-                {clusters.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${clusters.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -455,6 +458,7 @@ function ClusterModal({
     { apiServerUrl },
     cluster && { apiServerUrl: cluster.api_server_url },
     () => setToken(""),
+    cluster && { stored: {}, caBundle: caBundlePem },
   );
   const mustEnter = reask.asks(cluster?.token_present);
   const [spaceId, setSpaceId] = useState(cluster?.ipam_space_id ?? "");
@@ -468,21 +472,21 @@ function ClusterModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<KubernetesTestResult | null>(
-    null,
-  );
   const [detectResult, setDetectResult] =
     useState<KubernetesDetectCIDRsResult | null>(null);
 
+  const testBody = {
+    cluster_id: cluster?.id,
+    api_server_url: apiServerUrl || undefined,
+    ca_bundle_pem: caBundlePem || undefined,
+    token: token || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<KubernetesTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      kubernetesApi.testConnection({
-        cluster_id: cluster?.id,
-        api_server_url: apiServerUrl || undefined,
-        ca_bundle_pem: caBundlePem || undefined,
-        token: token || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => kubernetesApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

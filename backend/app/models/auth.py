@@ -74,8 +74,9 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __allow_unmapped__ = True
 
     # Per-request cache of live time-bound grants (issue #65), populated by
-    # the auth dependency and consulted by
-    # ``app.core.permissions.user_has_permission``. The class-level default is
+    # the auth dependency, and for any other user by
+    # ``app.services.time_bound_grants.load_user_with_grants`` (#6875), and
+    # consulted by ``app.core.permissions.user_has_permission``. The class-level default is
     # the immutable ``None`` sentinel — NEVER a ``[]`` literal, which a mutable
     # class attribute would share across every User instance and leak grants
     # between callers if mutated in place. The dependency assigns a fresh list

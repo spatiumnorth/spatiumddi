@@ -40,6 +40,7 @@ from app.services.ai.tools import (
     ToolNotFound,
     ToolPermissionDenied,
     is_rate_limit_refusal,
+    with_limit_note,
 )
 
 logger = structlog.get_logger(__name__)
@@ -277,6 +278,7 @@ async def dispatch_tool_call(
     db: AsyncSession,
     user: User,
     effective: set[str],
+    offered: set[str] | None = None,
     seen_calls: set[tuple[str, str]],
     log_event_prefix: str = "ai_chat",
     log_context: dict[str, Any] | None = None,
@@ -285,7 +287,10 @@ async def dispatch_tool_call(
 
     Never raises: every refusal (unknown tool, disabled, permission,
     bad arguments, the tool's own exception) becomes an error result the
-    model can act on. ``seen_calls`` is the caller's per-turn set of
+    model can act on. ``effective`` is what the operator has on, and
+    ``offered`` the part of it the model was shown (the tools ``user`` may
+    call), named to a model that asks for one that does not exist; the
+    registry checks the user's role itself (#6452). ``seen_calls`` is the caller's per-turn set of
     ``(name, canonical args)``; a repeat is answered with a stop-the-loop
     hint instead of running the tool again. Some smaller open-weight
     models loop on a successful call (qwen2.5:7b has called
@@ -324,10 +329,11 @@ async def dispatch_tool_call(
             user=user,
             effective=effective,
         )
-        return ToolOutcome(
-            result_text=json.dumps(result, default=str),
-            is_error=is_rate_limit_refusal(result),
-        )
+        is_error = is_rate_limit_refusal(result)
+        note = REGISTRY.limit_note(tc.name, raw_args, result)
+        if note is not None:
+            result = with_limit_note(result, note)
+        return ToolOutcome(result_text=json.dumps(result, default=str), is_error=is_error)
     except ToolNotFound:
         # Smaller open-weight models (gemma, llama-3-8b, etc.)
         # sometimes hallucinate a generic-sounding name like
@@ -338,7 +344,7 @@ async def dispatch_tool_call(
         result_text = json.dumps(
             {
                 "error": f"tool not found: {tc.name}",
-                "available_tools": sorted(effective),
+                "available_tools": sorted(effective if offered is None else offered),
                 "hint": (
                     "You may only call tools listed in available_tools. "
                     "Pick the closest match and try again."
@@ -347,7 +353,7 @@ async def dispatch_tool_call(
         )
     except ToolDisabled as exc:
         # The operator has disabled this tool in
-        # Settings → AI → Tool Catalog (or in the
+        # Administration → AI Tool Catalog (or in the
         # provider's allowlist). The model picked it
         # anyway — surface a clear message so it can
         # explain to the user how to enable it.

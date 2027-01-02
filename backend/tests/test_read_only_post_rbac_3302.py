@@ -184,6 +184,12 @@ async def test_viewer_is_still_refused_on_write_gated_previews(
     )
     assert r.status_code == 403, r.text
     r = await client.post(
+        "/api/v1/lorawan/gateways/import/preview",
+        json={"csv_text": "eui\nA\n", "column_map": {"gateway_eui": "eui"}},
+        headers=h,
+    )
+    assert r.status_code == 403, r.text
+    r = await client.post(
         "/api/v1/ot/devices/import/preview",
         json={"csv_text": "ip\n1.1.1.1\n", "column_map": {"address": "ip"}},
         headers=h,

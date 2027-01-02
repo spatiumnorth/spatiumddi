@@ -86,11 +86,12 @@ from .mapping import (
     map_vlan,
     map_vrf,
 )
-from .preview import preview_netbox_import
+from .preview import BadFilterError, preview_netbox_import
 
 __all__ = [
     "MAX_PAGE_SIZE",
     "PULL_CEILING",
+    "BadFilterError",
     "CommitEntityResult",
     "CommitResult",
     "ConflictAction",

@@ -55,6 +55,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: () => true,
+      hasAnyGrantFor: () => true,
       isSuperadmin: true,
       isLoading: false,
     }),
@@ -272,6 +273,7 @@ describe("Group Options tab (#5179)", () => {
     allow_transfer: ["none"],
     query_log_enabled: false,
     response_log_enabled: false,
+    query_log_sample_rate: 1,
     query_log_channel: "file",
     query_log_file: "/var/log/named/queries.log",
     query_log_severity: "info",

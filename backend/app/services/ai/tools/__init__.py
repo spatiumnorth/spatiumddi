@@ -26,6 +26,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     changes,
     conformity,
     copilot,
+    ct_watch,
     cutover,
     ddi_mirror,
     dhcp,
@@ -37,6 +38,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     dnsbl,
     e911,
     firewall,
+    handbook,
     icons,
     imports,
     integrations,
@@ -73,6 +75,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     syslog,
     tenants,
     tls_certs,
+    trusted_proxy,
     upgrades,
     vendor,
     webhooks,
@@ -90,6 +93,7 @@ from app.services.ai.tools.base import (
     effective_tool_names,
     is_rate_limit_refusal,
     register_tool,
+    with_limit_note,
 )
 
 __all__ = [
@@ -103,4 +107,5 @@ __all__ = [
     "register_tool",
     "effective_tool_names",
     "is_rate_limit_refusal",
+    "with_limit_note",
 ]

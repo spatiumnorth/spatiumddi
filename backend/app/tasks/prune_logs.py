@@ -22,8 +22,8 @@ delivered / dead ``event_outbox``, applied / superseded / failed
 ``dns_record_op``, and acked / failed ``dhcp_config_op``. The hash-chained, append-only log of
 mutations (#73, non-negotiable #4) is deliberately NOT pruned.
 
-Also retires agent ingest receipts (#1077) older than
-``RECEIPT_RETENTION_DAYS``. They are replay-dedupe state for the same
+Also retires agent ingest receipts (#1077): those of the log streams a few
+days after the log window, the others after ``RECEIPT_RETENTION_DAYS``. They are replay-dedupe state for the same
 agent pushes these logs arrive by, so their retention lives with the rest
 of agent-shipped data. Every delete here is a plain age cutoff, so the
 task is safe to retry (non-negotiable #9).
@@ -38,19 +38,25 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import Delete, and_, delete, or_, select
+from sqlalchemy import Delete, and_, delete, exists, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
 from app.models.dhcp import DHCPConfigOp
-from app.models.dns import DNSRecordOp
+from app.models.dns import DNSRecordOp, DNSZone
 from app.models.dns_rpz_hit import DNSRPZHit
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.event_subscription import EventOutbox
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
 from app.models.settings import PlatformSettings
-from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS, prune_receipts
+from app.services.agents.ingest_receipt import (
+    RECEIPT_RETENTION_DAYS,
+    expired_receipts_delete,
+    log_receipt_retention,
+)
+from app.services.dns.agentless_held import ZONE_CREATE
 
 logger = structlog.get_logger(__name__)
 
@@ -73,6 +79,13 @@ DEFAULT_RETENTION_HOURS = 24
 # Matches the threat rollup's WINDOW_RETENTION_DAYS deliberately: both
 # are behavioural evidence about clients and should age out together.
 RPZ_HIT_RETENTION_DAYS = 30
+
+# Zone-transfer events (#4495) get their own window, not the 24 h query-log
+# one: like an RPZ hit a transfer is a rare, summary-shaped event, and "who
+# transferred this zone last week" is unanswerable inside a day. They are an
+# record of who read the whole zone, so the window matches the
+# RPZ one rather than being a setting nobody will change.
+ZONE_TRANSFER_RETENTION_DAYS = 30
 
 #: Rows deleted per statement / transaction (#1254).
 BATCH_SIZE = 10_000
@@ -165,6 +178,7 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     now = datetime.now(UTC)
     cutoff = now - timedelta(hours=retention_hours)
     rpz_cutoff = now - timedelta(days=RPZ_HIT_RETENTION_DAYS)
+    transfer_cutoff = now - timedelta(days=ZONE_TRANSFER_RETENTION_DAYS)
     ok_cutoff = now - timedelta(days=TERMINAL_OK_RETENTION_DAYS)
     failed_cutoff = now - timedelta(days=TERMINAL_FAILED_RETENTION_DAYS)
 
@@ -174,6 +188,11 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     counts = {
         "dns_query_log_removed": await _prune_table(
             db, "dns_query_log_entry", chunk(DNSQueryLogEntry, DNSQueryLogEntry.ts < cutoff)
+        ),
+        "dns_query_log_counter_removed": await _prune_table(
+            db,
+            "dns_query_log_counter",
+            lambda: delete(DNSQueryLogCounter).where(DNSQueryLogCounter.bucket_at < cutoff),
         ),
         "dhcp_log_removed": await _prune_table(
             db, "dhcp_log_entry", chunk(DHCPLogEntry, DHCPLogEntry.ts < cutoff)
@@ -201,6 +220,17 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
                     and_(
                         DNSRecordOp.state.in_(("applied", "superseded")),
                         DNSRecordOp.updated_at < ok_cutoff,
+                        # The note of which servers have a zone that another
+                        # one is still owed (#7084).
+                        not_(
+                            and_(
+                                DNSRecordOp.op == ZONE_CREATE,
+                                exists().where(
+                                    DNSZone.id == DNSRecordOp.zone_id,
+                                    DNSZone.agentless_create_due_at.is_not(None),
+                                ),
+                            )
+                        ),
                     ),
                     and_(DNSRecordOp.state == "failed", DNSRecordOp.updated_at < failed_cutoff),
                 ),
@@ -217,22 +247,30 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
                 ),
             ),
         ),
+        "dns_zone_transfer_removed": await _prune_table(
+            db,
+            "dns_zone_transfer_event",
+            chunk(DNSZoneTransferEvent, DNSZoneTransferEvent.ts < transfer_cutoff),
+        ),
+        "agent_ingest_receipt_removed": await _prune_table(
+            db,
+            "agent_ingest_receipt",
+            lambda: expired_receipts_delete(
+                now=now, log_retention_hours=retention_hours, batch_size=BATCH_SIZE
+            ),
+        ),
     }
-    try:
-        receipts_removed = await prune_receipts(db)
-        await db.commit()
-    except Exception as exc:
-        await db.rollback()
-        logger.error("log_prune_table_failed", table="agent_ingest_receipt", error=repr(exc))
-        receipts_removed = FAILED
-    counts["agent_ingest_receipt_removed"] = receipts_removed
     failed = [k.removesuffix("_removed") for k, v in counts.items() if v == FAILED]
     return {
         **counts,
         "failed_tables": failed,
         "retention_hours": retention_hours,
         "rpz_retention_days": RPZ_HIT_RETENTION_DAYS,
+        "zone_transfer_retention_days": ZONE_TRANSFER_RETENTION_DAYS,
         "receipt_retention_days": RECEIPT_RETENTION_DAYS,
+        "log_receipt_retention_hours": int(
+            log_receipt_retention(retention_hours).total_seconds() // 3600
+        ),
         "terminal_ok_retention_days": TERMINAL_OK_RETENTION_DAYS,
         "terminal_failed_retention_days": TERMINAL_FAILED_RETENTION_DAYS,
     }

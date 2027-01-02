@@ -120,6 +120,14 @@ operator-settable lifecycle values
 (`IP_STATUSES_OPERATOR_SETTABLE`) from integration-owned ones
 (`IP_STATUSES_INTEGRATION_OWNED`); an operator override stamps
 `user_modified_at` and locks the row from future reconciler overwrites.
+An override is a change of the host name, description, status, MAC or DUID
+by a person, however it is made (#6870): Edit address, Bulk edit, an address
+import or a NetBox / phpIPAM import with Overwrite, Populate from DNS, Mark as
+Orphan and its Restore. A write that changes none of those values, or only tags,
+custom fields, role or icon, locks nothing. A DHCP reservation that takes over a
+mirrored address locks it too, and releasing the reservation hands the address
+back to the mirror. A locked address an integration still mirrors is never freed
+to `available` by releasing a reservation: it reads `allocated`.
 
 ---
 
@@ -279,7 +287,7 @@ memfile.
 | Model | Table | Key FKs / constraints |
 |---|---|---|
 | `DHCPServerGroup` | `dhcp_server_group` | unique `name` |
-| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
+| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name` and unique `agent_id` among the servers that are not being removed (`removing_at`, #6977) |
 | `DHCPScope` | `dhcp_scope` | `group_id` + `subnet_id` (`CASCADE`); unique `(group_id, subnet_id)`; optional `pxe_profile_id` (`SET NULL`) |
 | `DHCPPool` | `dhcp_pool` | `scope_id` (`CASCADE`) |
 | `DHCPStaticAssignment` | `dhcp_static_assignment` | `scope_id` (`CASCADE`); unique `(scope_id, mac_address)` and `(scope_id, ip_address)` |
@@ -592,6 +600,7 @@ OBSERVABILITY.md, not these tables.
 | `WolSchedule` / `WolRun` / `WolRunTarget` | `wol_schedule` / `wol_run` / `wol_run_target` | `wol_schedule.py` | Scheduled Wake-on-LAN (#586) — recurring cron/tag-targeted job + per-fire run history + per-host outcome. `wol_schedule.verify_method` picks the liveness source (`ping` / `tcp` / `seen` / `auto`, #596). `wol_run.verify_params` (JSONB, nullable) is the per-run verify+re-wake config snapshot for ad-hoc runs (`schedule_id IS NULL`, `trigger='adhoc'`), which have no parent schedule row to read it from; NULL on scheduled runs. `wol_schedule.verify_alert_enabled` mutes the `wol_wake_failed` alert per schedule; `wol_run_target.verify_evidence` (JSONB, nullable) is the ordered trail of every liveness source consulted on the final pass |
 | `WolCalendar` / `WolCalendarEvent` | `wol_calendar` / `wol_calendar_event` | `wol_schedule.py` | subscribed iCal/CalDAV calendar (Fernet password) whose flattened all-day spans gate scheduled wakes |
 | `TLSCertTarget` / `TLSCertProbe` | `tls_cert.py` | cert-expiry monitoring targets + probe results |
+| `CTWatchDomain` / `CTWatchCertificate` / `CTWatchAllowedIssuer` | `ct_watch.py` | scheduled Certificate Transparency watch (#4735): watched domains, logged certificates (unique per domain + issuer + serial), expected-issuer allow-list |
 | `FirewallPolicy` / `FirewallRule` / `FirewallAlias` / `FirewallApplyState` | `firewall.py` | per-appliance host firewall config |
 | `ACMEAccount` | `acme.py` | ACME DNS-01 *provider* account |
 | `ACMEClientAccount` / `ACMEOrder` / `ACMEHTTPChallenge` | `acme_client.py` | embedded ACME *client* (Let's Encrypt Web UI cert) |

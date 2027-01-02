@@ -2,6 +2,7 @@ import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Antenna,
   Building2,
   Copy,
   ExternalLink,
@@ -27,6 +28,7 @@ import {
   dnsblApi,
   ipamApi,
   lookingGlassApi,
+  lorawanApi,
   multicastApi,
   nmapApi,
   otApi,
@@ -55,6 +57,8 @@ import { SeenDot } from "./SeenDot";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
+import { TenantRefusedNote } from "@/components/tenant-refused";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { RpkiPill } from "@/components/network/bgp-route-table";
 import { FormError } from "@/components/ui/form-error";
@@ -177,7 +181,9 @@ export function IPDetailModal({
     useModalDialog(onClose);
   const dhcpOn = useModuleOn("core.dhcp");
   // #2100 — the NAT badge goes with the ``ipam.nat`` module.
-  const natOn = useModuleOn("ipam.nat");
+  // The NAT routes refuse every tenant user (#6027).
+  const natTenantRefusal = useTenantRefusal();
+  const natOn = useModuleOn("ipam.nat") && !natTenantRefusal;
   // #2135 — zones, the DNS linkage and the alias count are DNS state: hidden
   // while core.dns is off (the stored values are untouched).
   const dnsOn = useModuleOn("core.dns");
@@ -186,7 +192,11 @@ export function IPDetailModal({
   // read; a role holding only write would start one it cannot see (#3279).
   const nmapPerms = usePermissions();
   const nmapOn = useModuleOn("tools.nmap");
+  // The nmap, wake, profile and blocklist-check routes refuse every tenant
+  // user (#5977).
+  const tenantRefusal = useTenantRefusal();
   const canNmap =
+    !tenantRefusal &&
     nmapPerms.can("write", "manage_nmap_scans") &&
     nmapPerms.can("read", "manage_nmap_scans");
 
@@ -196,6 +206,7 @@ export function IPDetailModal({
   // the route (it names the address, not the subnet), so ``can`` is asked
   // without an id, exactly as the server asks it.
   const canWake =
+    !tenantRefusal &&
     nmapPerms.can("read", "use_network_tools") &&
     nmapPerms.can("write", "subnet");
 
@@ -283,6 +294,7 @@ export function IPDetailModal({
               <SeenDot
                 lastSeenAt={addr.last_seen_at}
                 lastSeenMethod={addr.last_seen_method}
+                unknownReason={addr.seen_unknown_reason}
                 size="md"
               />
               {addr.role && (
@@ -319,10 +331,14 @@ export function IPDetailModal({
                 `status: ${addr.status}`,
                 addr.role ? `role: ${addr.role}` : null,
                 addr.description ? `description: ${addr.description}` : null,
-                addr.last_seen_at
-                  ? `last seen: ${addr.last_seen_at}` +
-                    (addr.last_seen_method ? ` (${addr.last_seen_method})` : "")
-                  : null,
+                addr.seen_unknown_reason
+                  ? `presence: unknown (${addr.seen_unknown_reason})`
+                  : addr.last_seen_at
+                    ? `last seen: ${addr.last_seen_at}` +
+                      (addr.last_seen_method
+                        ? ` (${addr.last_seen_method})`
+                        : "")
+                    : null,
                 `subnet_id: ${addr.subnet_id}`,
                 `ip_address_id: ${addr.id}`,
               ]
@@ -339,7 +355,8 @@ export function IPDetailModal({
                 title="Run an nmap scan against this IP"
                 {...permissionGate(
                   canNmap,
-                  "Requires write and read permission on nmap scans (read shows the result)",
+                  tenantRefusal ??
+                    "Requires write and read permission on nmap scans (read shows the result)",
                 )}
               >
                 <Radar className="h-3.5 w-3.5" /> Scan with Nmap
@@ -358,7 +375,8 @@ export function IPDetailModal({
                   title="Send a Wake-on-LAN magic packet to this MAC"
                   {...permissionGate(
                     canWake,
-                    "Requires read on network tools and write on subnets",
+                    tenantRefusal ??
+                      "Requires read on network tools and write on subnets",
                   )}
                 >
                   {wake.isPending ? (
@@ -482,7 +500,14 @@ export function IPDetailModal({
             </Field>
             <Field label="Last seen">
               <span title={addr.last_seen_at ?? ""}>
-                {addr.last_seen_at ? (
+                {addr.seen_unknown_reason ? (
+                  <>
+                    Unknown
+                    <span className="block text-[11px] text-muted-foreground">
+                      {addr.seen_unknown_reason}
+                    </span>
+                  </>
+                ) : addr.last_seen_at ? (
                   <>
                     {fmtTs(addr.last_seen_at)}
                     {addr.last_seen_method && (
@@ -662,12 +687,14 @@ export function IPDetailModal({
               the network.multicast feature module is disabled. */}
           <MulticastMembershipsSection addressId={addr.id} />
 
-          {/* BACnet/IP device (issue #541), OT descriptor (issue #542)
-              and DICOM AE (issue #723). Each self-hides when its module
-              is off or the address carries no such sidecar. */}
+          {/* BACnet/IP device (issue #541), OT descriptor (issue #542),
+              DICOM AE (issue #723) and LoRaWAN gateway (#4747). Each
+              self-hides when its module is off or the address carries no
+              such sidecar. */}
           <BACnetDeviceSection addressId={addr.id} />
           <OTDeviceSection addressId={addr.id} />
           <DICOMAESection addressId={addr.id} />
+          <LoRaWANGatewaySection addressId={addr.id} />
 
           {/* Covering BGP route (issue #566 Phase 3). Hidden when the
               network.looking_glass module is off or nothing in the
@@ -698,9 +725,10 @@ export function ReputationSection({ address }: { address: string }) {
   // first, so gating on the address's canEdit offered a check the server
   // refused (#1879's sweep).
   const canWriteDnsbl = usePermissions().can("write", "dnsbl");
+  const tenantRefusal = useTenantRefusal();
   const checkGate = permissionGate(
-    canWriteDnsbl,
-    "Requires write permission on DNSBL",
+    !tenantRefusal && canWriteDnsbl,
+    tenantRefusal ?? "Requires write permission on DNSBL",
   );
   const { enabled } = useFeatureModules();
   const dnsblEnabled = enabled("security.dnsbl");
@@ -714,7 +742,7 @@ export function ReputationSection({ address }: { address: string }) {
   const q = useQuery({
     queryKey: ["dnsbl", "by-ip", bareIp],
     queryFn: () => dnsblApi.byIp(bareIp),
-    enabled: dnsblEnabled && isIPv4 && canReadDnsbl,
+    enabled: dnsblEnabled && isIPv4 && canReadDnsbl && !tenantRefusal,
     staleTime: 30_000,
   });
 
@@ -764,7 +792,9 @@ export function ReputationSection({ address }: { address: string }) {
         </p>
       )}
 
-      {q.error || !canReadDnsbl ? (
+      {tenantRefusal ? (
+        <TenantRefusedNote what="Blocklist status is" />
+      ) : q.error || !canReadDnsbl ? (
         <div className="rounded border border-dashed px-2 py-1.5 text-[11px] text-muted-foreground">
           {q.error ? (
             <ListReadError error={q.error} what="this IP's blocklist status" />
@@ -844,7 +874,10 @@ function CertsSection({ addressId }: { addressId: string }) {
   const { enabled } = useFeatureModules();
   // Read on 'tls_cert' (#2704): a user without it is not asked.
   const canRead = usePermissions().can("read", "tls_cert");
-  const certsEnabled = enabled("security.tls_certs") && canRead;
+  // /tls-certs refuses every tenant user: not "no certificates" (#6027).
+  const tenantRefusal = useTenantRefusal();
+  const certsEnabled =
+    enabled("security.tls_certs") && canRead && !tenantRefusal;
 
   const q = useQuery({
     queryKey: ["tls-certs", "by-ip", addressId],
@@ -853,6 +886,8 @@ function CertsSection({ addressId }: { addressId: string }) {
     staleTime: 30_000,
   });
 
+  if (tenantRefusal && enabled("security.tls_certs"))
+    return <TenantRefusedNote what="TLS certificates are" />;
   if (!certsEnabled) return null;
   const targets = q.data?.items ?? [];
   // Most IPs serve no monitored cert — hide the section entirely then.
@@ -870,7 +905,8 @@ function CertsSection({ addressId }: { addressId: string }) {
 
 function MulticastMembershipsSection({ addressId }: { addressId: string }) {
   const { enabled } = useFeatureModules();
-  const canRead = usePermissions().can("read", "multicast");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "multicast") && !tenantUser;
   const multicastEnabled = enabled("network.multicast") && canRead;
 
   const q = useQuery({
@@ -927,7 +963,8 @@ function BACnetDeviceSection({ addressId }: { addressId: string }) {
   // module list is still loading, so without it a hard page load fires
   // one request that 404s when the module is off.
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "bacnet_device");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "bacnet_device") && !tenantUser;
   const bacnetEnabled = ready && enabled("network.bacnet") && canRead;
 
   const q = useQuery({
@@ -1000,7 +1037,8 @@ function BACnetDeviceSection({ addressId }: { addressId: string }) {
 
 function DICOMAESection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "dicom_ae");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "dicom_ae") && !tenantUser;
   const dicomEnabled = ready && enabled("network.dicom") && canRead;
 
   const q = useQuery({
@@ -1056,6 +1094,52 @@ function DICOMAESection({ addressId }: { addressId: string }) {
   );
 }
 
+// ── LoRaWAN gateway (issue #4747) ─────────────────────────────────
+//
+// The gateway anchored to this address. 404 means "not a gateway".
+
+export function LoRaWANGatewaySection({ addressId }: { addressId: string }) {
+  const { enabled, ready } = useFeatureModules();
+  const canRead = usePermissions().can("read", "lorawan_gateway");
+  const lorawanEnabled = ready && enabled("network.lorawan") && canRead;
+
+  const q = useQuery({
+    queryKey: ["lorawan-gateway-by-ip", addressId],
+    queryFn: () => lorawanApi.byAddress(addressId),
+    enabled: lorawanEnabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  if (!lorawanEnabled) return null;
+  const gw = q.data;
+  if (!gw) return null;
+
+  return (
+    <div>
+      <div className="mb-1 flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+        <Antenna className="h-3 w-3" /> LoRaWAN gateway
+      </div>
+      <div className="space-y-1 rounded-md border px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-[13px] font-semibold">
+            {gw.gateway_eui}
+          </span>
+          {gw.name && <span>{gw.name}</span>}
+        </div>
+        <div className="text-muted-foreground">
+          {[gw.vendor, gw.model_name, gw.location]
+            .filter(Boolean)
+            .join(" · ") || "No vendor / location recorded"}
+        </div>
+        <div className="text-muted-foreground">
+          Port {gw.port} · {gw.channel_plan ?? "no channel plan"}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── OT / industrial descriptor (issue #542) ───────────────────────
 //
 // The industrial identity of this address plus the Purdue verdict from
@@ -1065,7 +1149,8 @@ function DICOMAESection({ addressId }: { addressId: string }) {
 
 function OTDeviceSection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "ot_device");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "ot_device") && !tenantUser;
   const otEnabled = ready && enabled("network.ot") && canRead;
 
   const q = useQuery({
@@ -1134,7 +1219,8 @@ function OTDeviceSection({ addressId }: { addressId: string }) {
  *  module is off or nothing in the active RIB covers the address. */
 function BgpRouteLookupSection({ address }: { address: string }) {
   const { enabled } = useFeatureModules();
-  const canRead = usePermissions().can("read", "bgp_lg_peer");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "bgp_lg_peer") && !tenantUser;
   const lgEnabled = enabled("network.looking_glass") && canRead;
 
   const q = useQuery({
@@ -1244,6 +1330,7 @@ export function DeviceProfileSection({
   // 'tools.nmap' is disabled.", so it closes the same door (#3271).
   const nmapOn = useModuleOn("tools.nmap");
   const scanPerms = usePermissions();
+  const tenantRefusal = useTenantRefusal();
   const canReadScans = scanPerms.can("read", "manage_nmap_scans") && nmapOn;
   // The dialog withholds edit (and so Re-profile now) from a network,
   // broadcast, orphan or lease-mirrored address whoever reads it
@@ -1274,7 +1361,7 @@ export function DeviceProfileSection({
   const [sessionScan, setSessionScan] = useState<NmapScanRead | null>(null);
 
   const scanQuery = useQuery({
-    enabled: !!addr.last_profile_scan_id && canReadScans,
+    enabled: !!addr.last_profile_scan_id && canReadScans && !tenantRefusal,
     queryKey: ["nmap-scan", addr.last_profile_scan_id],
     queryFn: () => nmapApi.getScan(addr.last_profile_scan_id as string),
     staleTime: 30_000,
@@ -1349,7 +1436,7 @@ export function DeviceProfileSection({
   // nothing to read, so neither the query nor the panel is shown.
   const dhcpOn = useModuleOn("core.dhcp");
   const fingerprintQuery = useQuery({
-    enabled: !!addr.mac_address && dhcpOn,
+    enabled: !!addr.mac_address && dhcpOn && !tenantRefusal,
     queryKey: ["dhcp-fingerprint", addr.id],
     queryFn: async () => {
       try {
@@ -1420,7 +1507,7 @@ export function DeviceProfileSection({
         <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
           <Radar className="h-3 w-3" /> Device profile
         </div>
-        {canEdit && canReadScans && (
+        {canEdit && canReadScans && !tenantRefusal && (
           <button
             type="button"
             onClick={() => reprofile.mutate()}
@@ -1446,6 +1533,10 @@ export function DeviceProfileSection({
         <FormError className="mb-2 rounded-md border border-destructive/40 bg-destructive/5 px-2 py-1 text-[11px] text-destructive">
           {error}
         </FormError>
+      )}
+
+      {tenantRefusal && !!addr.mac_address && dhcpOn && (
+        <TenantRefusedNote what="The DHCP fingerprint is" />
       )}
 
       {/* Passive layer — DHCP fingerprint via fingerbank. */}

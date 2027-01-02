@@ -47,6 +47,7 @@ import {
   type FirewallScopeKind,
   type FirewallSourceKind,
 } from "@/lib/api";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { WebUIAccessCard } from "@/components/WebUIAccessCard";
@@ -775,7 +776,9 @@ function PoliciesSection() {
                       type="button"
                       onClick={() => toggle.mutate(p)}
                       className={cn(
-                        "rounded px-1.5 py-0.5 text-xs",
+                        // Nothing else on the row says whether the policy is
+                        // on, so it stays readable when off (#7299).
+                        "rounded px-1.5 py-0.5 text-xs disabled:opacity-100",
                         p.enabled
                           ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                           : "bg-muted text-muted-foreground",
@@ -1071,16 +1074,18 @@ function emptyRow(seq: number): EditRow {
 
 function rowsToRules(rows: EditRow[]): FirewallRuleInput[] {
   return rows.map((r) => ({
-    seq: Number(r.seq) || 0,
+    seq: readWholeNumber("Seq", r.seq, 0) ?? 0,
     action: r.action,
     protocol: r.protocol,
     // A stored icmp row may still carry ports; the API refuses them.
     ports:
       r.protocol === "icmp" || r.protocol === "icmpv6"
         ? []
-        : parseList(r.ports)
-            .map((p) => Number(p))
-            .filter((n) => !Number.isNaN(n)),
+        : // A port that is no number is refused, never dropped: a rule left
+          // with no ports matches all of them (#6434).
+          parseList(r.ports).map(
+            (p) => readWholeNumber("Each port", p, 0, 65535) as number,
+          ),
     source_kind: r.source_kind,
     source_cidrs: r.source_kind === "cidr" ? parseList(r.source) : [],
     source_alias: r.source_kind === "alias" ? r.source.trim() || null : null,
@@ -1642,6 +1647,18 @@ function EffectiveSection() {
             )}
           </div>
 
+          {(eff.warnings ?? []).length > 0 && (
+            <div className="space-y-1">
+              {eff.warnings.map((w, i) => (
+                <div
+                  key={i}
+                  className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <span className="font-medium">{w.kind}</span> — {w.detail}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="space-y-2">
               <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -1759,7 +1776,7 @@ function PreviewSection() {
                   key={i}
                   className={cn(
                     "rounded px-2 py-1 text-xs",
-                    w.kind === "conflict"
+                    w.kind === "conflict" || w.kind === "unresolved_source"
                       ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                       : "bg-muted text-muted-foreground",
                   )}

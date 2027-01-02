@@ -12,7 +12,9 @@ it) is a documented future enhancement; v6 candidates are skipped.
 
 The engine never raises on a resolver error — a SERVFAIL / timeout is
 recorded as ``check_error`` on the row so a flaky list can't wedge the
-sweep or flip a listing off. Only a definitive NXDOMAIN means "not listed".
+sweep or flip a listing off. So is an answer in 127.255.255.0/24, which a
+list gives when it refuses the question (#7015). Only a definitive NXDOMAIN
+means "not listed".
 """
 
 from __future__ import annotations
@@ -59,6 +61,18 @@ _SOURCE_PRIORITY = {
     SOURCE_INTERNET_FACING: 1,
     SOURCE_IPAM: 0,
 }
+
+
+# Spamhaus answers a question it refuses (public resolver, over the limit,
+# mistyped zone) from this range. None of those says anything about the address.
+_REFUSAL_RANGE = ipaddress.ip_network("127.255.255.0/24")
+
+
+def _is_refusal(code: str) -> bool:
+    try:
+        return ipaddress.ip_address(code) in _REFUSAL_RANGE
+    except ValueError:
+        return False
 
 
 def is_ipv4(ip: str) -> bool:
@@ -153,17 +167,43 @@ async def derive_candidates(db: AsyncSession) -> dict[str, str]:
     return out
 
 
+def resolver_list_error(resolvers: list[str] | None) -> str | None:
+    """Why dnspython refuses a stored resolver list, or ``None`` if it takes it.
+
+    The settings accept IP addresses only, but a list stored before that (#6518)
+    must read as an error of the check, not as a server error.
+    """
+    if not resolvers:
+        return None
+    try:
+        import dns.resolver  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 — check_one reports the missing library
+        return None
+    rt = dns.resolver.Resolver(configure=False)
+    bad: list[str] = []
+    for entry in resolvers:
+        try:
+            rt.nameservers = [entry]
+        except ValueError:
+            bad.append(repr(entry))
+    if not bad:
+        return None
+    return f"DNSBL resolver list holds an entry that is not an IP address: {', '.join(bad)}"
+
+
 def build_resolver(resolvers: list[str] | None = None) -> Any:
     """Construct ONE ``dns.asyncresolver.Resolver`` for reuse across a sweep.
 
-    Returns ``None`` if dnspython is unavailable (``check_one`` then reports
-    the ``dnspython unavailable`` error). Built once per ``run_sweep`` /
+    Returns ``None`` if dnspython is unavailable or refuses the list
+    (``check_one`` then reports which). Built once per ``run_sweep`` /
     ``check_ip_now`` and threaded into every ``check_one`` so we don't pay
     ``configure=True`` (``/etc/resolv.conf`` parse) per (ip, list) lookup.
     """
     try:
         import dns.asyncresolver  # noqa: PLC0415
     except Exception:  # noqa: BLE001 — dnspython missing / import error
+        return None
+    if resolver_list_error(resolvers):
         return None
     rt = dns.asyncresolver.Resolver(configure=not resolvers)
     if resolvers:
@@ -193,6 +233,10 @@ async def check_one(
 
     qname = dnsbl_query_name(ip, list_row.zone_suffix)
 
+    bad_resolvers = resolver_list_error(resolvers)
+    if bad_resolvers:
+        return CheckResult(error=bad_resolvers)
+
     rt = resolver if resolver is not None else build_resolver(resolvers)
     if rt is None:
         return CheckResult(error="dnspython unavailable")
@@ -201,6 +245,9 @@ async def check_one(
     try:
         answer = await rt.resolve(qname, "A", raise_on_no_answer=False)
         codes = [str(rr) for rr in answer] if answer.rrset is not None else []
+        if codes and all(_is_refusal(c) for c in codes):
+            return CheckResult(error=f"the list refused the query: {', '.join(codes)}")
+        codes = [c for c in codes if not _is_refusal(c)]
         if codes:
             result.listed = True
             result.return_codes = codes
@@ -270,6 +317,10 @@ async def _apply_result(
     # listing off on a transient failure — that would spuriously auto-resolve
     # the alert). Only a clean answer moves the latch.
     if res.error is not None:
+        # A listing stored from a refusal by an earlier release never was one.
+        if row.listed and row.return_codes and all(map(_is_refusal, row.return_codes)):
+            row.listed = False
+            row.resolved_at = now
         return
 
     row.return_codes = res.return_codes
@@ -417,4 +468,8 @@ async def check_ip_now(
         if res.listed and res.error is None:
             listed += 1
     await db.commit()
+    bad_resolvers = resolver_list_error(resolvers)
+    if bad_resolvers:
+        # Each list's row holds the same text; nothing was asked.
+        return {"ip": ip, "checked": 0, "listed": 0, "source": source, "error": bad_resolvers}
     return {"ip": ip, "checked": checked, "listed": listed, "source": source}

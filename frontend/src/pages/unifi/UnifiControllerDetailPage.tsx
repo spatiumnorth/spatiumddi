@@ -23,6 +23,7 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 // Per-controller "what does the gateway see right now" page. Reads
 // the single-shot dashboard endpoint that joins subnets + vlans +
@@ -47,7 +48,7 @@ export function UnifiControllerDetailPage() {
     queryKey: ["unifi-dashboard", id],
     queryFn: () => unifiApi.getDashboard(id!),
     enabled: !!id,
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   const syncMut = useMutation({
@@ -345,8 +346,18 @@ function SubnetsTab({
 }: {
   subnets: import("@/lib/api").UnifiDashboardSubnet[];
 }) {
+  // Sync Now takes a superadmin, so only one is told to use it (#5929).
+  const { isSuperadmin } = usePermissions();
   if (subnets.length === 0)
-    return <EmptyTab message="No subnets mirrored yet — try Sync Now." />;
+    return (
+      <EmptyTab
+        message={
+          isSuperadmin
+            ? "No subnets mirrored yet — try Sync Now."
+            : "No subnets mirrored yet. A superadmin can run a sync."
+        }
+      />
+    );
   return (
     <div className="overflow-x-auto rounded-lg border bg-card">
       <table className="w-full min-w-[800px] text-xs">
