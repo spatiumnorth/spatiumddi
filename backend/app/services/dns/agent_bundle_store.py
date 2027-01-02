@@ -128,7 +128,10 @@ _MAX_ERROR = 2000
 #   ``none``. Unchanged for every group without one.
 # 24: an address in a list that matches clients ships without its zone index
 #   instead of being left out, so 23 is only for text that is no address.
-RENDERER_REVISION = 24
+# 25: a BIND9 or Technitium bundle says which key the control plane signs zone
+#   transfers with (``transfer_key_name``), and the agent grants no other key
+#   unless ``allow_transfer`` names it. The ETag moves once for those drivers.
+RENDERER_REVISION = 25
 
 
 def _serves(revision: int | None) -> bool:

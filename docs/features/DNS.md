@@ -400,10 +400,10 @@ older control plane ignores it and logs `bind9_catalog_consumer_ignored` (or
 The catalog exists for **BIND secondaries outside the group**, an operator's
 own servers that should pick up every zone SpatiumDDI adds without per-zone
 config. The catalog is the group's whole zone inventory, so on both BIND9 and
-PowerDNS it carries the same grant as its member zones (§3.6): the group's
-TSIG key plus whatever the operator put in the group's `allow_transfer`. A
-PowerDNS primary grants a key only when `allow_transfer` names it
-(`key <name>`), the group key included (#4568). On BIND9 the same list is also
+PowerDNS it carries the same grant as its member zones (§3.6): what the
+group's `allow_transfer` names, plus, on BIND9, the group key the control
+plane signs with. A key is otherwise granted only when `allow_transfer` names
+it (`key <name>`); on PowerDNS that includes the group key (#4568). On BIND9 the same list is also
 the catalog's `allow-query`, since a secondary's SOA refresh check is a query.
 The external secondary therefore signs with the group's TSIG key (shown under
 **Group TSIG key** in the group editor) or comes from a key or address the
@@ -2591,7 +2591,9 @@ Every DNS server group has a **Sync with Servers** button on its detail header. 
 
 > **TSIG key names are unique the way BIND reads them (#2295).** `foo`, `Foo` and `foo.` are one key, and the group's own generated key is `spatium-<label>`, so creating or renaming an operator key to a name that clashes with another key or the generated one is refused (409 / 422 naming the key), and the `spatium-` prefix is reserved. A clashing key stored earlier renders once (the group key first, then operator keys by name) and the skip is logged.
 
-> **AXFR against an agent-managed BIND9 or Technitium group is TSIG-signed** ([#734](https://github.com/spatiumnorth/spatiumddi/issues/734)). Both agents grant `allow-transfer` to the group's TSIG *key* rather than to a source address — behind an HA VIP the request can come from any control-plane node, and on the appliance the address isn't knowable at render time — so the control plane signs with the group key, resolved by `resolve_group_transfer_key`. A group with **no** TSIG key can't be transferred from at all; that surfaces as `unsupported` naming the missing key, not as a generic error pointing at an `allow-transfer` the agent owns and you can't edit. A refused transfer is always surfaced as an error rather than an empty diff — an empty diff would read as "in sync", which is the worst possible answer.
+> **AXFR against an agent-managed BIND9 or Technitium group is TSIG-signed** ([#734](https://github.com/spatiumnorth/spatiumddi/issues/734)). Both agents grant `allow-transfer` to one TSIG *key* rather than to a source address — behind an HA VIP the request can come from any control-plane node, and on the appliance the address isn't knowable at render time — so the control plane signs with the group key, resolved by `resolve_group_transfer_key`, and the bundle names that key to the agent (`transfer_key_name`). A group with **no** TSIG key can't be transferred from at all; that surfaces as `unsupported` naming the missing key, not as a generic error pointing at an `allow-transfer` the agent owns and you can't edit. A refused transfer is always surfaced as an error rather than an empty diff — an empty diff would read as "in sync", which is the worst possible answer.
+
+> **Which keys may transfer.** On BIND9 and Technitium, zone transfers are granted to the key the control plane signs with and to the keys that `allow-transfer` names (`key <name>`, in the group's options or in a zone's own list, directly or through an ACL); a split-horizon group also grants the view keys above. Any other key of the group, for example one made for dynamic updates, transfers nothing unless the list admits it. A key for a secondary is therefore named in `allow_transfer`, as on PowerDNS. A SpatiumDDI secondary that pulls from another group's primary with a key both groups hold needs that key named on the primary. On Technitium a list of addresses or `any` still asks for a signature by one of the group's keys.
 
 The UI surfaces per-server results with zones-imported / zones-pushed / errors, plus a table of the zones that failed.
 

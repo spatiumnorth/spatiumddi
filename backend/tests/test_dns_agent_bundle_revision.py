@@ -195,6 +195,12 @@ PINNED_DIGESTS: dict[int, dict[str, str]] = {
         "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
         "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
     },
+    # 25: a BIND9 bundle says which key signs zone transfers
+    # (``transfer_key_name``), null for these fixtures' groups without a key.
+    25: {
+        "plain": "80bdf2165189824d337504fc6f2601f414af5f59e0f6aad03ac69bbed0c8142d",
+        "views": "6881aa71e58fbec5035533c102a40feef90043a348d39c3f188f8399d06ca4fa",
+    },
 }
 
 

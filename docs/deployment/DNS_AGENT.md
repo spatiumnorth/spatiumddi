@@ -531,7 +531,8 @@ tsig/
   ddns.key                       # 0600, owned by agent user; read by named via include
                                  #   ALL bundle keys, not just the group key: an
                                  #   operator DNSTSIGKey can be named in a zone's
-                                 #   update ACL and in the allow-transfer grant,
+                                 #   update ACL and in allow-transfer (which
+                                 #   grants, unnamed, only transfer_key_name),
                                  #   and BIND rejects a config naming a key it has
                                  #   no definition for
 ops/

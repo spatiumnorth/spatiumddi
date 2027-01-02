@@ -1526,6 +1526,17 @@ def _tsig_key_names(bundle: dict[str, Any]) -> list[str]:
     return sorted({(k.get("name") or "").rstrip(".") for k in _usable_tsig_keys(bundle)})
 
 
+def _own_transfer_key_names(bundle: dict[str, Any], names: list[str]) -> list[str] | None:
+    """The installable key the control plane signs its own transfers with, as
+    the bundle's ``transfer_key_name`` says; None for a bundle without the
+    field (an older control plane, which relies on every key being granted).
+    """
+    if "transfer_key_name" not in bundle:
+        return None
+    wanted = str(bundle.get("transfer_key_name") or "").rstrip(".").lower()
+    return [n for n in names if n.lower() == wanted]
+
+
 def _bundle_acls(bundle: dict[str, Any]) -> dict[str, list[tuple[str, bool]]]:
     """The bundle's named ACLs (#899) as ``name -> [(value, negate)]``."""
     out: dict[str, list[tuple[str, bool]]] = {}
@@ -1758,26 +1769,32 @@ def _transfer_access(
     source: Any,
     names: list[str],
     acls: dict[str, list[tuple[str, bool]]] | None = None,
+    own: list[str] | None = None,
 ) -> tuple[str, list[str], list[str], list[str]] | None:
     """Translate an ``allow_transfer`` list into
     ``(zoneTransfer, zoneTransferNetworkACL, zoneTransferTsigKeyNames, missing)``.
 
-    ``names`` are the group's installable TSIG keys. Technitium ANDs the
-    network ACL with the key set (``DnsServer.cs``), so ``Allow`` + names is
-    "any source, but signed by one of these" (#734).
+    ``names`` are the group's installable TSIG keys, ``own`` those of them the
+    control plane signs with (:func:`_own_transfer_key_names`; None means all
+    of ``names``). Technitium ANDs the network ACL with the key set
+    (``DnsServer.cs``), so ``Allow`` + names is "any source, but signed by one
+    of these" (#734).
 
-    * empty / ``none``: the #734 posture, ``Allow`` + every key, or ``Deny``
-      when the group has none;
-    * ``key X``: only the named keys that are installed. ``missing`` lists
-      the ones that are not; when none are, the zone is denied rather than
-      left open to a signature nobody can make;
-    * an address list: the translated ACL, plus every group key as before.
+    * empty / ``none``, or a list that admits nobody: ``Allow`` + ``own``, or
+      ``Deny`` when there is none;
+    * ``key X``: ``own`` and the named keys that are installed. ``missing``
+      lists the ones that are not; with no key left, the zone is denied rather
+      than left open to a signature nobody can make;
+    * an address list or ``any``: the translated ACL, plus every group key.
+      The list itself admits those clients whatever they sign with; the
+      keys keep the signature Technitium is asked to require.
 
     ``None`` when the list cannot be expressed exactly.
     """
+    own_only = names if own is None else own
     elements = [str(a).strip() for a in (source or []) if str(a).strip()]
     if not elements or {e.lower() for e in elements} == {"none"}:
-        return ("Allow" if names else "Deny"), [], names, []
+        return ("Allow" if own_only else "Deny"), [], own_only, []
     try:
         acl, keys = translate_address_match(elements, acls, allow_keys=True)
     except AddressMatchError:
@@ -1787,9 +1804,11 @@ def _transfer_access(
         installed = {n.lower(): n for n in names}
         wanted = [installed[k.lower()] for k in keys if k.lower() in installed]
         missing = [k for k in keys if k.lower() not in installed]
-        if not wanted:
+        names = sorted(set(wanted) | set(own or []))
+        if not names:
             return "Deny", [], [], missing
-        names = sorted(set(wanted))
+    elif own and acl and all(a.startswith("!") for a in acl):
+        return "Allow", [], own, missing
     if not acl:
         return "Deny", [], [], missing
     if acl == _OPEN_ACL:
@@ -1918,8 +1937,9 @@ def _zone_options_payload(
     driver over.
 
     The list follows BIND's vocabulary and is translated by
-    ``_transfer_access`` (#1765): ``["none"]`` (or empty) denies, ``key X``
-    becomes the key set, ``localhost`` loopback, named ACLs are expanded, and
+    ``_transfer_access`` (#1765): ``["none"]`` (or empty) leaves only the
+    control plane's key, ``key X`` adds to it and becomes
+    the key set, ``localhost`` loopback, named ACLs are expanded, and
     ``!`` exclusions stay in order under ``UseSpecifiedNetworkACL``. A list
     with an element Technitium cannot express is left alone and reported in
     ``_unapplied`` — it used to be guessed at, which turned
@@ -1928,8 +1948,8 @@ def _zone_options_payload(
     Issue #734: ``none`` is the default, so honouring it literally left the
     control plane unable to read any zone — the drift report and
     sync-with-servers both AXFR, and both got REFUSED on every install
-    nobody had hand-configured. When the group has TSIG keys we therefore
-    fall back to ``Allow`` + ``zoneTransferTsigKeyNames``, which Technitium
+    nobody had hand-configured. We therefore fall back to ``Allow`` +
+    ``zoneTransferTsigKeyNames`` with the control plane's key, which Technitium
     reads as "from any source, but the transfer must be signed by one of
     these keys". That is the same posture the BIND9 agent renders as
     ``allow-transfer { key "…"; };`` and is narrower than an address ACL,
@@ -1977,7 +1997,8 @@ def _zone_options_payload(
     opts = bundle.get("options") or {}
     zone_acl = (zone or {}).get("allow_transfer")
     source = zone_acl if zone_acl is not None else opts.get("allow_transfer")
-    transfer = _transfer_access(source, _tsig_key_names(bundle), acls)
+    key_names = _tsig_key_names(bundle)
+    transfer = _transfer_access(source, key_names, acls, _own_transfer_key_names(bundle, key_names))
     if transfer is None:
         unapplied.append(
             {

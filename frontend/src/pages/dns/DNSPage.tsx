@@ -1623,8 +1623,9 @@ function GroupModalForm({
             </div>
             <p className="mt-1 text-[11px] text-muted-foreground">
               The key this group&apos;s agents sign dynamic updates with, and
-              that its BIND9 servers allow zone transfers to. Rotate it if a
-              database or backup copy may have been read.
+              that its BIND9 servers allow zone transfers to without being named
+              in allow-transfer. Rotate it if a database or backup copy may have
+              been read.
             </p>
             {rotated && (
               <p className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
@@ -9381,7 +9382,10 @@ export function TSIGKeysTab({ group }: { group: DNSServerGroup }) {
         to authenticate external <code>nsupdate</code> clients (allow-update) or
         downstream secondaries pulling AXFR (allow-transfer). Reference a key
         from a zone's allow-update / allow-transfer field as{" "}
-        <code>key {"<name>;"}</code>.
+        <code>key {"<name>;"}</code>. A key for a secondary must be named in
+        allow-transfer, in the group&apos;s options or the zone&apos;s own list:
+        only the key the control plane signs its own transfers with needs no
+        entry.
       </p>
 
       {/* A refused or failed read says so, and one not answered yet says
