@@ -65,11 +65,13 @@ def _render_over(
     held: str,
     *listed: str,
     rtype: str = "A",
+    before: tuple[str, ...] | None = None,
 ) -> str:
     """Render a bundle listing ``listed`` as learned over a named holding
     ``held``, and return the promoted zone file."""
     learned = [("dc01", rtype, v, True) for v in listed]
-    live_file = _previous_tree(drv, [WWW, *learned])
+    previous = [("dc01", rtype, v, True) for v in before] if before else learned
+    live_file = _previous_tree(drv, [WWW, *previous])
     monkeypatch.setattr(bind9.subprocess, "run", Named(state=held, staged_state=held))
     _boot(drv, monkeypatch)
     drv.render(_bundle([WWW, *learned]))
@@ -133,7 +135,7 @@ def test_a_value_named_never_served_replaces_what_named_holds(
 ) -> None:
     """A peer server learned it, or an operator changed it."""
     _saw(driver, V1)
-    text = _render_over(driver, monkeypatch, _state(V1), *listed)
+    text = _render_over(driver, monkeypatch, _state(V1), *listed, before=(V1,))
     assert _served(text) == {("300", v) for v in listed}
 
 
@@ -189,6 +191,7 @@ def test_the_spelling_of_the_two_readers_does_not_matter(
         _state("host.dyn.test.", name="dc01", rtype="CNAME"),
         "other.dyn.test.",
         rtype="CNAME",
+        before=("host.dyn.test.",),
     )
     assert _served(text, rtype="CNAME") == {("300", "other.dyn.test.")}
 
