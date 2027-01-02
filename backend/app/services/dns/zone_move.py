@@ -42,6 +42,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.drivers._winrm import ps_error_text
+from app.drivers.dns._damaged import holds_replacement
 from app.models.acme import ACMEAccount
 from app.models.dns import (
     DNSAcl,
@@ -61,10 +63,16 @@ from app.models.dns import (
 )
 from app.models.ipam import Subnet
 from app.services.dns import dnssec_policy_support, technitium_api_scope
-from app.services.dns.dnssec_signers import SIGNING_DRIVERS, lock_group, signing_server_count
+from app.services.dns.dnssec_signers import (
+    SIGNING_DRIVERS,
+    UNSIGN_ORDER,
+    lock_group,
+    signing_server_count,
+)
 from app.services.dns.named_conf_validation import is_name_reference, key_reference
 from app.services.dns.pool_geo import EXTERNAL_IMPORT_SOURCE, build_geo_steering
 from app.services.dns.record_ops import (
+    _agentless_zone_targets,
     clear_dnssec_key_state,
     count_queued_zone_ops,
     sweep_zone_ops,
@@ -72,18 +80,22 @@ from app.services.dns.record_ops import (
 from app.services.dns.reverse_zone import compute_reverse_zone_names
 from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.server_move import (
+    bind_names_refusal,
     classless_zone_refusal,
-    powerdns_zone_type_refusal,
     record_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
     zone_record_types,
 )
 from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
 from app.services.dns.tsig import (
+    RESERVED_TSIG_PREFIX,
     ensure_group_tsig_key,
+    group_key_material,
     group_key_names,
     normalize_tsig_name,
+    same_key_material,
     zone_master_key_names,
 )
 from app.services.dns.tsig_algorithms import key_refusal
@@ -104,6 +116,9 @@ _LOCK_NS_ZONE_MOVE = 0x5A4D  # "ZM"
 ACK_VIEW_WIDENING = "view_widening"
 ACK_DNSSEC_ROLLOVER = "dnssec_rollover"
 ACK_LOST_UPDATE_GRANTS = "lost_update_grants"
+#: #7392 — a key the zone uses exists in the target under its name with another
+#: secret or algorithm: its clients are refused after the move.
+ACK_TSIG_KEY_DIFFERS = "tsig_key_differs"
 
 #: Drivers whose agents can actually sign a zone: the same set as the router's
 #: ``_DRIVER_GATED_OPERATIONS["dnssec_sign"]`` gate (both read
@@ -277,6 +292,17 @@ class ZoneMovePlan:
     #: Acknowledgement keys the commit will demand.
     required_acknowledgements: list[str] = field(default_factory=list)
 
+    # ── TSIG keys (#7392). Names only, never key material. ────────────
+    #: Keys the zone uses that the target holds under the same name with
+    #: another secret or algorithm.
+    keys_differ: list[str] = field(default_factory=list)
+    #: Keys the zone uses that the target lacks and the move can copy.
+    keys_copyable: list[str] = field(default_factory=list)
+    #: The subset of those this plan copies (``copy_tsig_keys``).
+    keys_to_copy: list[str] = field(default_factory=list)
+    #: The rows the commit created, for the caller's audit: (id, name, algorithm).
+    copied_keys: list[tuple[uuid.UUID, str, str]] = field(default_factory=list)
+
 
 def _advisory_lock_key(zone_id: uuid.UUID) -> tuple[int, int]:
     key = zlib.crc32(str(zone_id).encode("utf-8"))
@@ -324,18 +350,28 @@ class SharedProviderResult:
 
 
 async def same_provider_target_ids(
-    db: AsyncSession, source_group_id: uuid.UUID, target_group_id: uuid.UUID
+    db: AsyncSession,
+    source_group_id: uuid.UUID,
+    target_group_id: uuid.UUID,
+    never_made_on: Collection[uuid.UUID] = (),
 ) -> set[uuid.UUID]:
     """Target agentless servers whose provider identity KNOWN-equals a source server's.
 
     Such a target's create finds the zone the source group already holds,
     through the same provider, with SpatiumDDI's own records in it. The driver
     may then adopt it without the foreign-records refusal (#3805). An unknown
-    identity on either side never qualifies: the refusal then still runs.
+    identity on either side never qualifies: the refusal then still runs. Nor
+    does a source server in ``never_made_on``, where the zone's create is still
+    owed (#7084): a zone of the name there is somebody else's.
     """
     from app.drivers.dns import get_driver  # noqa: PLC0415
 
-    sources = await _agentless_servers(db, source_group_id)
+    # One that is turned off is no evidence either (#3805).
+    sources = [
+        s
+        for s in await _agentless_servers(db, source_group_id)
+        if s.is_enabled and s.id not in never_made_on
+    ]
     targets = await _agentless_servers(db, target_group_id)
     known: set[tuple[str, str]] = set()
     for src in sources:
@@ -350,7 +386,89 @@ async def same_provider_target_ids(
     return out
 
 
+def _named(items: list[str]) -> str:
+    return ", ".join(items[:10]) + (f" and {len(items) - 10} more" if len(items) > 10 else "")
+
+
+async def _unread_source_refusal(
+    db: AsyncSession, zone: DNSZone, keep_ids: set[uuid.UUID]
+) -> str | None:
+    """Why this move would destroy records on a Windows source server (#6171).
+
+    The move pushes the saved records to the target and then deletes the zone
+    at the source. Whatever Windows holds that SpatiumDDI does not, a type it
+    cannot read or a record it has not synced yet, would be gone with it, so
+    the zone is read first and the move refused, naming them. A server whose
+    copy is kept (``keep_ids``) loses nothing and is not read.
+    """
+    from app.drivers.dns import get_driver  # noqa: PLC0415
+    from app.services.dns.pull_from_server import (  # noqa: PLC0415
+        _damaged_rows,
+        _key,
+        _not_importable,
+        targets_are_relative,
+    )
+
+    servers = [
+        s
+        for s in await _agentless_servers(db, zone.group_id)
+        if s.driver == "windows_dns" and s.id not in keep_ids
+    ]
+    if not servers:
+        return None
+    rows = list(
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
+    for server in servers:
+        driver: Any = get_driver(server.driver)
+        try:
+            on_wire = await driver.pull_zone_records(server, zone.name.rstrip("."))
+        except Exception as exc:  # noqa: BLE001 — unknown contents are not deleted
+            return (
+                f"The move deletes this zone from '{server.name}', and its records could "
+                f"not be read from there to check what would be lost: {ps_error_text(str(exc), 200)}"
+            )
+        rel = targets_are_relative(server)
+        known = {_key(r, zone.name, relative_targets=rel) for r in rows}
+        known |= _not_importable(server, rows, zone.name)
+        unread = sorted({f"{n} {t}" for n, t in getattr(on_wire, "unread", [])})
+        missing = sorted(
+            {
+                f"{r.name} {r.record_type}"
+                for r in on_wire
+                if _key(r, zone.name, relative_targets=rel) not in known
+            }
+        )
+        damage = _damaged_rows(server, rows, on_wire, zone.name)
+        stale = damage.row_ids()
+        damaged = sorted(
+            {
+                f"{r.name} {r.record_type}"
+                for r in rows
+                if r.id in stale or holds_replacement(r.name, r.value)
+            }
+        )
+        parts = []
+        if damaged:
+            parts.append(f"{_named(damaged)} (stored damaged: run Sync with Servers first)")
+        if missing:
+            parts.append(f"{_named(missing)} (not in SpatiumDDI yet: run Sync with Servers first)")
+        if unread:
+            parts.append(
+                f"{_named(unread)} (types SpatiumDDI cannot read: recreate them elsewhere "
+                "and delete them on the server first)"
+            )
+        if parts:
+            return (
+                f"The move deletes this zone from '{server.name}', which would destroy "
+                f"records held only there: {'; '.join(parts)}."
+            )
+    return None
+
+
 async def _agentless_servers(db: AsyncSession, group_id: uuid.UUID) -> list[DNSServer]:
+    """The group's agentless servers with credentials. One that is turned off
+    counts: it is sent what it is owed once it is on (#7084), a delete included."""
     from app.drivers.dns import is_agentless  # noqa: PLC0415
 
     rows = (
@@ -359,7 +477,6 @@ async def _agentless_servers(db: AsyncSession, group_id: uuid.UUID) -> list[DNSS
                 select(DNSServer).where(
                     DNSServer.group_id == group_id,
                     DNSServer.credentials_encrypted.isnot(None),
-                    DNSServer.is_enabled.is_(True),
                 )
             )
         )
@@ -466,7 +583,10 @@ def provider_copies_kept_header(notes: Collection[str]) -> str:
 
 
 async def shared_zone_copy_servers(
-    db: AsyncSession, zone: DNSZone, group_id: uuid.UUID | None = None
+    db: AsyncSession,
+    zone: DNSZone,
+    group_id: uuid.UUID | None = None,
+    ignore: Collection[uuid.UUID] = (),
 ) -> SharedProviderResult:
     """Servers of ``zone``'s group whose provider copy another zone still uses (#3812).
 
@@ -483,11 +603,19 @@ async def shared_zone_copy_servers(
       and the zone counts while in the Trash, because neither re-creates the
       copy on resume or restore.
 
+    One exception (#7237): a zone that never got a copy anywhere and still
+    waits to be made at a server uses nothing there, and its waiting create
+    makes it later. It is not left out where ``zone`` itself still waits to be
+    made and no server is known to have it: nothing then shows that the copy
+    there is SpatiumDDI's.
+
     Names compare without case or the trailing dot, as the provider compares
     them. Erring towards keeping is deliberate: a kept copy is named in the
     caller's audit row; a wrong delete removes a zone another group serves.
+    ``ignore`` are zones whose copy the caller looks for itself.
     """
     from app.drivers.dns import get_driver, is_agentless  # noqa: PLC0415
+    from app.services.dns import agentless_held  # noqa: PLC0415
 
     result = SharedProviderResult()
     source_group_id = group_id if group_id is not None else zone.group_id
@@ -495,29 +623,42 @@ async def shared_zone_copy_servers(
     if not sources:
         return result
     bare = zone.name.rstrip(".").lower()
-    other_group_ids = set(
-        (
-            await db.execute(
-                select(DNSZone.group_id)
-                .where(
-                    func.lower(func.rtrim(DNSZone.name, ".")) == bare,
-                    DNSZone.id != zone.id,
-                )
-                .execution_options(include_deleted=True)
+    same_name = (
+        await db.execute(
+            select(DNSZone)
+            .where(
+                func.lower(func.rtrim(DNSZone.name, ".")) == bare,
+                DNSZone.id.not_in([zone.id, *ignore]),
             )
+            .execution_options(include_deleted=True)
         )
-        .scalars()
-        .all()
-    )
-    if source_group_id in other_group_ids:
+    ).scalars()
+    held = await agentless_held.held_as_ours_by(db, zone)
+
+    def _ours(server_id: uuid.UUID) -> bool:
+        return zone.agentless_create_due_at is None or server_id in held
+
+    # Per group, each zone of the name with the servers it uses no copy at.
+    other_zones: dict[uuid.UUID, list[tuple[DNSZone, set[uuid.UUID]]]] = {}
+    for other in same_name.all():
+        unused = await agentless_held.uses_no_copy_at(db, other)
+        other_zones.setdefault(other.group_id, []).append((other, unused))
+
+    def _users(gid: uuid.UUID, server_id: uuid.UUID, ours_here: bool) -> list[DNSZone]:
+        return [z for z, unused in other_zones[gid] if not (ours_here and server_id in unused)]
+
+    if source_group_id in other_zones:
         for src in sources:
+            users = _users(source_group_id, src.id, _ours(src.id))
+            if not users:
+                continue
+            where = "in the Trash" if all(z.deleted_at for z in users) else "another view"
             result.keep_ids.add(src.id)
             result.notes.append(
                 f"Provider copy kept on '{src.name}': another zone '{zone.name}' in the "
-                "same server group (another view) uses the same provider copy."
+                f"same server group ({where}) uses the same provider copy."
             )
-        return result
-    for gid in other_group_ids:
+    for gid in other_zones.keys() - {source_group_id}:
         others = [
             r
             for r in (
@@ -537,7 +678,7 @@ async def shared_zone_copy_servers(
                 continue
             ident = get_driver(src.driver).provider_identity(src)
             for oth in others:
-                if oth.driver != src.driver:
+                if oth.driver != src.driver or not _users(gid, oth.id, _ours(src.id)):
                     continue
                 oident = get_driver(oth.driver).provider_identity(oth)
                 if ident is None or oident is None or ident == oident:
@@ -564,8 +705,106 @@ async def _drivers_of(db: AsyncSession, group_id: uuid.UUID) -> list[str]:
     return sorted(d for d in rows if d)
 
 
+async def _zone_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
+    """Normalised names of the TSIG keys the zone uses: its update grants, the
+    ``key <name>`` elements of its lists and its per-primary options."""
+    names = {
+        name
+        for values in (zone.allow_query, zone.allow_transfer, zone.also_notify)
+        for element in values or []
+        if (name := key_reference(str(element)))
+    }
+    names |= set(zone_master_key_names(zone.master_options))
+    names |= set(
+        (
+            await db.execute(
+                select(DNSTSIGKey.name)
+                .join(DNSZoneUpdateAcl, DNSZoneUpdateAcl.tsig_key_id == DNSTSIGKey.id)
+                .where(DNSZoneUpdateAcl.zone_id == zone.id)
+            )
+        ).scalars()
+    )
+    return {normalize_tsig_name(n) for n in names}
+
+
+async def _acl_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
+    """Normalised names of the TSIG keys cited by the named ACLs the zone's
+    lists refer to, ACLs inside ACLs included."""
+    todo = _acl_references(zone)
+    if not todo:
+        return set()
+    acls = await _acl_definitions(db, zone.group_id)
+    seen: set[str] = set()
+    names: set[str] = set()
+    while todo:
+        acl = todo.pop()
+        if acl in seen:
+            continue
+        seen.add(acl)
+        for value, _ in acls.get(acl, []):
+            if key := key_reference(value):
+                names.add(normalize_tsig_name(key))
+            elif nested := is_name_reference(value):
+                todo.add(nested)
+    return names
+
+
+async def _source_key_rows(db: AsyncSession, group_id: uuid.UUID) -> dict[str, DNSTSIGKey]:
+    rows = (
+        await db.execute(
+            select(DNSTSIGKey).where(DNSTSIGKey.group_id == group_id).order_by(DNSTSIGKey.name)
+        )
+    ).scalars()
+    out: dict[str, DNSTSIGKey] = {}
+    for row in rows:
+        out.setdefault(normalize_tsig_name(row.name), row)
+    return out
+
+
+async def _compare_keys(
+    db: AsyncSession,
+    plan: ZoneMovePlan,
+    zone: DNSZone,
+    target_group: DNSServerGroup,
+    copy_tsig_keys: bool,
+) -> None:
+    """Fill ``keys_differ`` / ``keys_copyable`` / ``keys_to_copy`` (#7392).
+
+    A key of the same name is the same key only with the same secret and
+    algorithm. Only an operator key that decrypts can be copied; the group's
+    generated key (``spatium-``) belongs to its group.
+
+    A key cited only by a named ACL is compared but never offered for a copy:
+    the target's ACL of that name decides which keys it takes.
+    """
+    used = await _zone_key_names(db, zone)
+    by_acl = await _acl_key_names(db, zone) - used
+    if not used and not by_acl:
+        return
+    source = await group_key_material(db, zone.group_id)
+    target = await group_key_material(db, target_group.id)
+    rows = await _source_key_rows(db, zone.group_id)
+    for name in sorted(used | by_acl):
+        mine = source.get(name)
+        # A source secret that does not decrypt is not rendered today either,
+        # so the move takes nothing from its clients.
+        if mine is None or mine[1] is None:
+            continue
+        if name in target:
+            if not same_key_material(mine, target[name]):
+                plan.keys_differ.append(name)
+        elif name in rows and name in used:
+            plan.keys_copyable.append(name)
+    if copy_tsig_keys:
+        plan.keys_to_copy = list(plan.keys_copyable)
+
+
 async def assemble_move_plan(
-    db: AsyncSession, zone: DNSZone, target_group: DNSServerGroup
+    db: AsyncSession,
+    zone: DNSZone,
+    target_group: DNSServerGroup,
+    *,
+    copy_tsig_keys: bool = False,
 ) -> ZoneMovePlan:
     """Work out exactly what moving ``zone`` into ``target_group`` does.
 
@@ -715,6 +954,9 @@ async def assemble_move_plan(
         plan.name_collision = plan.name_collision or bool(plan.name_collision_views)
 
     # ── Dynamic-update grants ─────────────────────────────────────────
+    await _compare_keys(db, plan, zone, target_group, copy_tsig_keys)
+    copied = set(plan.keys_to_copy)
+
     acl_rows = (
         (
             await db.execute(
@@ -737,7 +979,7 @@ async def assemble_move_plan(
             .all()
         }
         target_keys = {
-            k.name
+            normalize_tsig_name(k.name)
             for k in (
                 await db.execute(select(DNSTSIGKey).where(DNSTSIGKey.group_id == target_group.id))
             )
@@ -746,7 +988,7 @@ async def assemble_move_plan(
         }
         for row in acl_rows:
             name = source_keys.get(row.tsig_key_id) if row.tsig_key_id else None
-            if name is not None and name in target_keys:
+            if name is not None and normalize_tsig_name(name) in target_keys | copied:
                 plan.acl_rows_remapped += 1
             else:
                 plan.acl_keys_lost.append(name or "(unknown key)")
@@ -769,7 +1011,7 @@ async def assemble_move_plan(
         plan,
         zone,
         await group_key_names(db, zone.group_id),
-        await group_key_names(db, target_group.id),
+        await group_key_names(db, target_group.id) | copied,
     )
 
     # #1858 — the keys the zone uses, as they resolve in the target.
@@ -798,7 +1040,9 @@ async def assemble_move_plan(
                 )
             )
         ).all()
-        for kname, kalgo in sorted(target_algos):
+        source_rows = await _source_key_rows(db, zone.group_id) if copied else {}
+        incoming = [(source_rows[n].name, source_rows[n].algorithm) for n in copied]
+        for kname, kalgo in sorted([(r.name, r.algorithm) for r in target_algos] + incoming):
             msg = key_refusal(kalgo, plan.target_drivers, key=kname)
             if msg:
                 plan.tsig_algorithm_refusal = (
@@ -881,7 +1125,7 @@ async def assemble_move_plan(
         plan.classless_refusal = f"Group {target_group.name!r}: {plan.classless_refusal}"
 
     # ── A forward / stub zone a PowerDNS target cannot serve (#4570) ──
-    plan.powerdns_refusal = powerdns_zone_type_refusal(plan.target_drivers, zone.zone_type)
+    plan.powerdns_refusal = served_zone_type_refusal(plan.target_drivers, zone.zone_type)
     if plan.powerdns_refusal:
         plan.powerdns_refusal = f"Group {target_group.name!r}: {plan.powerdns_refusal}"
 
@@ -905,6 +1149,12 @@ async def assemble_move_plan(
     msg = record_type_refusal(plan.target_drivers, await zone_record_types(db, zone.id))
     if msg:
         plan.record_type_refusal = f"Group {target_group.name!r}: {msg}"
+
+    # ── Names a BIND9 target would refuse the whole zone over (#7387) ──
+    msg = await bind_names_refusal(db, plan.target_drivers, DNSZone.id == zone.id)
+    if msg:
+        msg = f"Group {target_group.name!r}: {msg}"
+        plan.record_type_refusal = " ".join(p for p in (plan.record_type_refusal, msg) if p)
 
     # ── Subnets bound to the zone (#5427, a refusal) ──
     bound = await _bound_subnets(db, zone)
@@ -947,6 +1197,22 @@ async def assemble_move_plan(
             notes = [n for n in notes if not n.startswith(f"Source copy on '{name}' is deleted")]
     plan.warnings.extend(notes)
     plan.warnings.extend(n for n in others.notes if n not in plan.warnings)
+
+    # ── A zone type a Windows target cannot create (#6170, a refusal) ──
+    # Only with WinRM credentials, as at commit: without them nothing is created.
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
+
+    cannot = zone_type_refusal(zone.zone_type)
+    if cannot and any(
+        t.driver == "windows_dns" for t in await _agentless_servers(db, target_group.id)
+    ):
+        cannot = f"Group {target_group.name!r}: {cannot}"
+        plan.record_type_refusal = " ".join(p for p in (plan.record_type_refusal, cannot) if p)
+
+    # ── Records on a Windows source that the move would destroy (#6171) ──
+    lost = await _unread_source_refusal(db, zone, shared.keep_ids | others.keep_ids)
+    if lost:
+        plan.record_type_refusal = " ".join(p for p in (plan.record_type_refusal, lost) if p)
     return plan
 
 
@@ -1093,11 +1359,9 @@ async def _reverse_zone_subnets_left_behind(
 async def _count_pending_ops(db: AsyncSession, zone: DNSZone) -> int:
     """Live record ops queued for this zone against the OLD group's servers.
 
-    Keyed by ``(server_id, zone_name)`` rather than by zone id — that is
-    how ``DNSRecordOp`` is shaped — so it is scoped to the source group's
-    servers. Within the group it is name-scoped, which under split-horizon
-    also counts a sibling view's same-named zone: see
-    ``record_ops.queued_zone_ops_where`` for why that is accepted (#964).
+    Scoped to the source group's servers and to this zone's own ops; another
+    view's same-named zone keeps its own (#7274, see
+    ``record_ops.queued_zone_ops_where``).
     """
     return await count_queued_zone_ops(db, zone, zone.group_id)
 
@@ -1157,7 +1421,7 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             plan.warnings.append(
                 f"The target group has {plan.dnssec_target_signers} DNS servers, each of which "
                 f"would sign this zone with its own keys. The move is refused until the zone "
-                f"is unsigned or the target has a single DNS server (#1762)."
+                f"is unsigned or the target has a single DNS server (#1762). {UNSIGN_ORDER}"
             )
 
     if plan.acl_keys_lost:
@@ -1165,7 +1429,8 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"{len(plan.acl_keys_lost)} dynamic-update grant(s) reference TSIG keys that do not "
             f"exist in the target group ({', '.join(sorted(set(plan.acl_keys_lost)))}). Those "
             f"grants will be DELETED — the clients using them lose the ability to update this "
-            f"zone. Create keys with the same names in the target first to keep them."
+            f"zone. To keep them, copy the keys with this move, or create keys in the target "
+            f"first with the same name, algorithm and secret."
         )
         plan.required_acknowledgements.append(ACK_LOST_UPDATE_GRANTS)
 
@@ -1184,7 +1449,24 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"not exist in the target group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
             f"target's named.conf would carry an undefined symbol — BIND rejects the file "
             f"whole, which stops the WHOLE target group converging, not just this zone. "
-            f"Create keys with the same names in the target first."
+            f"Copy the keys with this move, or create keys in the target first with the same "
+            f"name, algorithm and secret (the group's generated key cannot be copied)."
+        )
+
+    if plan.keys_differ:
+        plan.warnings.append(
+            f"TSIG key(s) {', '.join(plan.keys_differ)} exist in the target group with another "
+            f"secret or algorithm than here. After the move the target's servers accept only the "
+            f"target's key: update clients, secondaries and primaries that hold the current one "
+            f"are refused (BADSIG). The move never overwrites a key of the target group. To keep "
+            f"them working, give them the target's secret."
+        )
+        plan.required_acknowledgements.append(ACK_TSIG_KEY_DIFFERS)
+
+    if plan.keys_to_copy:
+        plan.warnings.append(
+            f"TSIG key(s) {', '.join(plan.keys_to_copy)} are copied into the target group with "
+            f"their secret and algorithm. The source group keeps its own."
         )
 
     if plan.acme_accounts:
@@ -1224,14 +1506,18 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
 
 
 async def preview_move(
-    db: AsyncSession, zone: DNSZone, target_group: DNSServerGroup
+    db: AsyncSession,
+    zone: DNSZone,
+    target_group: DNSServerGroup,
+    *,
+    copy_tsig_keys: bool = False,
 ) -> ZoneMovePlan:
     if zone.group_id == target_group.id:
         raise ZoneMoveError(
             f"Zone '{zone.name}' is already in group '{target_group.name}'.",
             status_code=422,
         )
-    return await assemble_move_plan(db, zone, target_group)
+    return await assemble_move_plan(db, zone, target_group, copy_tsig_keys=copy_tsig_keys)
 
 
 async def commit_move(
@@ -1241,6 +1527,7 @@ async def commit_move(
     *,
     confirmation_zone_name: str,
     acknowledgements: set[str],
+    copy_tsig_keys: bool = False,
 ) -> ZoneMovePlan:
     """Apply the move. The caller commits.
 
@@ -1269,7 +1556,7 @@ async def commit_move(
     if zone.dnssec_enabled:
         # #1762 — serialise with a concurrent server add to the target.
         await lock_group(db, target_group.id)
-    plan = await assemble_move_plan(db, zone, target_group)
+    plan = await assemble_move_plan(db, zone, target_group, copy_tsig_keys=copy_tsig_keys)
 
     # Hard refusals that no acknowledgement can waive, because none of them
     # produces a state the operator could inspect and fix afterwards.
@@ -1278,7 +1565,7 @@ async def commit_move(
             f"This zone is DNSSEC-signed and '{target_group.name}' runs "
             f"{plan.dnssec_unsupported_drivers}, which cannot sign. The zone would keep "
             f"reporting as signed while being served unsigned. Unsign it first, or pick a "
-            f"group running one of {sorted(DNSSEC_SIGN_DRIVERS)}.",
+            f"group running one of {sorted(DNSSEC_SIGN_DRIVERS)}. {UNSIGN_ORDER}",
             status_code=422,
         )
     if plan.tsig_algorithm_refusal:
@@ -1309,7 +1596,8 @@ async def commit_move(
             f"This zone is DNSSEC-signed and '{target_group.name}' has "
             f"{plan.dnssec_target_signers} DNS servers; each would sign it with its own "
             f"keys, so resolvers would see DNSKEYs the published DS does not match "
-            f"(#1762). Unsign it first, or pick a group with a single DNS server.",
+            f"(#1762). Unsign it first, or pick a group with a single DNS server. "
+            f"{UNSIGN_ORDER}",
             status_code=422,
         )
     if plan.acl_names_lost:
@@ -1322,12 +1610,25 @@ async def commit_move(
             status_code=422,
         )
     if plan.key_names_lost:
+        own = [
+            n
+            for n in plan.key_names_lost
+            if normalize_tsig_name(n).startswith(RESERVED_TSIG_PREFIX)
+        ]
+        # The group's generated key can be neither copied nor made by hand.
+        own_text = (
+            f" {', '.join(own)} is this group's own generated key, which cannot be copied "
+            f"or created: take it out of the zone's lists first."
+            if own
+            else ""
+        )
         raise ZoneMoveError(
             f"The zone names TSIG key(s) the target group does not define "
             f"({', '.join(plan.key_names_lost)}). Moving it would leave an undefined symbol in "
             f"the target's named.conf, which BIND rejects whole — the entire target group "
-            f"would stop converging, not just this zone. Create keys with those names in "
-            f"'{target_group.name}' first.",
+            f"would stop converging, not just this zone. Copy the keys with this move "
+            f"(copy_tsig_keys), or create keys with the same name, algorithm and secret in "
+            f"'{target_group.name}' first.{own_text}",
             status_code=422,
         )
     if plan.name_collision:
@@ -1428,6 +1729,25 @@ async def commit_move(
             # Reassigned whole: the JSON column does not track in-place edits.
             change.payload = {**payload, "view_id": str(new_view) if new_view else None}
 
+    # ── TSIG keys that travel with the zone (#7392) ───────────────────
+    # The stored ciphertext is copied as it is: nothing is decrypted.
+    if plan.keys_to_copy:
+        source_rows = await _source_key_rows(db, old_group_id)
+        for name in plan.keys_to_copy:
+            src = source_rows[name]
+            key = DNSTSIGKey(
+                group_id=target_group.id,
+                name=src.name,
+                algorithm=src.algorithm,
+                secret_encrypted=src.secret_encrypted,
+                purpose=src.purpose,
+                notes=src.notes,
+                last_rotated_at=src.last_rotated_at,
+            )
+            db.add(key)
+            await db.flush()
+            plan.copied_keys.append((key.id, key.name, key.algorithm))
+
     # ── Dynamic-update grants ─────────────────────────────────────────
     # Remap by key name where possible; delete what cannot be expressed.
     # The CHECK constraint forbids a row with neither identity column, so
@@ -1455,7 +1775,7 @@ async def commit_move(
             .all()
         }
         target_keys = {
-            k.name: k.id
+            normalize_tsig_name(k.name): k.id
             for k in (
                 await db.execute(select(DNSTSIGKey).where(DNSTSIGKey.group_id == target_group.id))
             )
@@ -1464,7 +1784,7 @@ async def commit_move(
         }
         for row in acl_rows:
             name = source_keys.get(row.tsig_key_id) if row.tsig_key_id else None
-            replacement = target_keys.get(name) if name else None
+            replacement = target_keys.get(normalize_tsig_name(name)) if name else None
             if replacement is not None:
                 row.tsig_key_id = replacement
             else:
@@ -1495,6 +1815,15 @@ async def commit_move(
     await clear_dnssec_key_state(db, zone)
 
     zone.group_id = target_group.id
+    # #6157 — a stored refusal is the OLD group's server's. A target with no
+    # agentless server is owed nothing; one whose servers are all enabled gets
+    # the zone from the move itself (or the move fails); a paused one is left to
+    # the retry sweep.
+    if zone.agentless_create_due_at is not None:
+        zone.agentless_create_error = None
+        targets = await _agentless_zone_targets(db, target_group.id)
+        if all(s.is_enabled and not s.maintenance_mode for s in targets):
+            zone.agentless_create_due_at = None
 
     # A group created in the UI may never have been through agent
     # registration, where the legacy group TSIG key is generated. Same

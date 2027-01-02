@@ -361,7 +361,7 @@ describe("a registry that forbids automated lookups (#6190)", () => {
     };
     mount("/admin/domains/dom-1");
     await screen.findByText("Data Source");
-    expect(value("DNSSEC")).toBe("—");
+    expect(value("DNSSEC")).toBe("Not checked");
   });
 
   it("announces no next check for a domain that is never looked up", async () => {

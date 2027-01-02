@@ -49,13 +49,15 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
-import socket
+import re
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import structlog
 
+from .ha_peers import PeerCache, resolve_peer_urls
 from .ha_tls import credential_from_failover, tls_paths
+from .lease_files import lease_file_v6 as derive_lease_file_v6
 
 _log = structlog.get_logger(__name__)
 
@@ -182,12 +184,65 @@ _DHCP4_ONLY_OPTION_NAMES: frozenset[str] = frozenset(
 )
 
 
+#: Kea option names whose data is a list of addresses.
+_ADDRESS_OPTION_NAMES = frozenset(
+    {"routers", "domain-name-servers", "ntp-servers", "dns-servers", "sntp-servers"}
+)
+
+
+def _without_zone_index(values: list[Any], where: str) -> list[str]:
+    """``values`` without any address that carries a zone index (``%...``).
+
+    Kea takes none here, and one it cannot read fails the whole config, so the
+    entry is left out and logged.
+    """
+    out: list[str] = []
+    for value in values:
+        if "%" in str(value):
+            _log.warning("kea_address_dropped_zone_index", where=where, value=str(value)[:80])
+            continue
+        out.append(str(value))
+    return out
+
+
+def _address_data(name: str, data: str) -> str:
+    if name not in _ADDRESS_OPTION_NAMES or "%" not in data:
+        return data
+    return ", ".join(_without_zone_index([v.strip() for v in data.split(",")], name))
+
+
+# #6538: the options whose value is one string. Kea splits ``data`` at every
+# comma and a string option keeps the first piece, so theirs are escaped (see
+# ``_escape_string``). In every other option the comma separates list items.
+# The codes are the ``string`` entries of the backend's
+# ``_KEA_VENDOR_OPTION_DEFS``; a test there pins the two equal.
+_STRING_OPTION_NAMES: frozenset[str] = frozenset(
+    {"tftp-server-name", "boot-file-name", "bootfile-url"}
+)
+_STRING_OPTION_CODES: frozenset[int] = frozenset({132, 160, 161, 176, 242})
+
+
+def _escape_string(value: str) -> str:
+    """``value`` as Kea ``data`` that reaches the client as it was typed (#6538).
+
+    Kea (``isc::util::str::tokens``) splits at an unescaped ``,``, and reads
+    ``\\,`` as a comma and ``\\\\`` as one backslash. A ``\\,`` already in the
+    value is an operator's hand escape, which has always meant a comma and
+    still does. Mirrors ``_escape_string`` in the backend driver.
+    """
+    value = value.replace("\\,", ",")
+    return value.replace("\\", "\\\\").replace(",", "\\,")
+
+
 def _opt(name: str, value: Any) -> dict[str, Any]:
     """Build one Kea option-data entry."""
     if isinstance(value, list):
         data = ", ".join(str(v) for v in value)
     else:
         data = str(value)
+    data = _address_data(name, data)
+    if name in _STRING_OPTION_NAMES:
+        data = _escape_string(data)
     entry: dict[str, Any] = {"name": name, "data": data}
     if name in _OPTION_CODES:
         entry["code"] = _OPTION_CODES[name]
@@ -231,7 +286,9 @@ def _options_from_mapping(options: dict[str, Any] | None) -> list[dict[str, Any]
         val = canon.get(name)
         if val in (None, "", []):
             continue
-        out.append(_opt(kea_name, val))
+        entry = _opt(kea_name, val)
+        if entry["data"]:
+            out.append(entry)
 
     # #858 — options addressed by raw code (``code:NN``), which is how phone
     # profiles and the importers carry a vendor option with no canonical name.
@@ -249,6 +306,8 @@ def _options_from_mapping(options: dict[str, Any] | None) -> list[dict[str, Any]
             _log.warning("kea_option_bad_code_key", option=key)
             continue
         data = ", ".join(str(x) for x in val) if isinstance(val, list) else str(val)
+        if code_int in _STRING_OPTION_CODES:
+            data = _escape_string(data)
         out.append({"code": code_int, "data": data})
 
     # Anything else outside the table is still dropped — emitting an option
@@ -358,7 +417,13 @@ def _options_from_mapping_v6(options: dict[str, Any] | None) -> list[dict[str, A
             data = ", ".join(str(v) for v in val)
         else:
             data = str(val)
-        out.append({"name": _KEA_OPTION_NAMES_V6[key], "data": data})
+        name = _KEA_OPTION_NAMES_V6[key]
+        data = _address_data(name, data)
+        if not data:
+            return
+        if name in _STRING_OPTION_NAMES:
+            data = _escape_string(data)
+        out.append({"name": name, "data": data})
 
     _put("dns-servers", options.get("dns_servers") or options.get("dns-servers"))
     _put("domain-search", options.get("domain_search") or options.get("domain-search"))
@@ -489,6 +554,11 @@ def _pxe_class(p: dict[str, Any], *, additional: bool = False) -> dict[str, Any]
 PXE_BOOT_CLASS_SUFFIX = "-boot"
 
 
+# #6539: true for iPXE and nothing else (it sends the four letters as its
+# user class, option 77, with no length byte). Mirrors the backend's.
+IPXE_USER_CLASS_TEST = "substring(option[77].hex,0,4) == 'iPXE'"
+
+
 def pxe_boot_class_name(name: str) -> str:
     """The name of the class that carries PXE rule ``name``'s boot fields (#3404)."""
     return f"{name}{PXE_BOOT_CLASS_SUFFIX}"
@@ -533,23 +603,54 @@ def _pxe_classes(p: dict[str, Any], *, additional: bool = False) -> list[dict[st
     boot["name"] = pxe_boot_class_name(name)
     if p.get("match_expression"):
         boot["test"] = f"member('{name}')"
+    # #6539: a first-stage rule of a profile that has a chain rule gives iPXE
+    # no boot fields. Only the boot class says so: the selector still matches
+    # iPXE, so a pool restricted to the rule keeps serving it.
+    if p.get("excludes_ipxe"):
+        boot["test"] = f"member('{name}') and not ({IPXE_USER_CLASS_TEST})"
     return [selector, boot]
 
 
-def _phone_class(c: dict[str, Any]) -> dict[str, Any]:
-    """Render a VoIP phone-profile client class.
+# #6420: the suffix of the class that carries the options of a phone profile
+# without a match. Mirrors ``PHONE_OPTIONS_CLASS_SUFFIX`` in
+# ``backend/app/drivers/dhcp/kea.py``.
+PHONE_OPTIONS_CLASS_SUFFIX = "-options"
+
+
+def phone_options_class_name(name: str) -> str:
+    """The name of the class that carries phone class ``name``'s options (#6420)."""
+    return f"{name}{PHONE_OPTIONS_CLASS_SUFFIX}"
+
+
+def _phone_classes(c: dict[str, Any], *, scoped: bool = False) -> list[dict[str, Any]]:
+    """Render a VoIP phone profile as its Kea client class(es).
 
     Mirrors ``_render_phone_class`` in the backend driver. Vendor options Kea
     does not know by name ride as ``code:NN`` keys, which
     ``_options_from_mapping`` emits in ``{"code": NN}`` form.
+
+    ``scoped`` (#6420): the bundle lists each scope's phone profiles without a
+    match. Such a profile is a selector (``member('ALL')``, no option, so a
+    pool can be restricted to it) and an ``only-in-additional-list`` options
+    class that those subnets list (``_scope_to_subnet``). A bundle from an
+    older control plane lists none, and the class renders as it did: with no
+    test, which Kea assigns to no client.
     """
     out: dict[str, Any] = {"name": c["name"]}
     if c.get("match_expression"):
         out["test"] = c["match_expression"]
     opts = _options_from_mapping(c.get("options"))
-    if opts:
-        out["option-data"] = opts
-    return out
+    body: dict[str, Any] = {"option-data": opts} if opts else {}
+    if c.get("match_expression") or not scoped:
+        return [{**out, **body}]
+    return [
+        {**out, "test": "member('ALL')"},
+        {
+            "name": phone_options_class_name(c["name"]),
+            "only-in-additional-list": True,
+            **body,
+        },
+    ]
 
 
 def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
@@ -567,10 +668,9 @@ def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
 
     Returns ``None`` — rather than a class with no ``test`` — when the
     expression is missing. The control plane already drops these, so
-    reaching here means a hand-crafted or truncated bundle; a testless Kea
-    class matches every packet, which would hand this policy's option set
-    and lease time to the whole network. Failing closed is the only safe
-    reading of a malformed device policy.
+    reaching here means a hand-crafted or truncated bundle. Failing closed
+    is the only safe reading of a malformed device policy: an always-true
+    stand-in would hand its option set and lease time to the whole network.
     """
     expr = c.get("match_expression") or c.get("test")
     if not expr:
@@ -584,6 +684,89 @@ def _device_policy_class(c: dict[str, Any]) -> dict[str, Any] | None:
     if opts:
         out["option-data"] = opts
     return out
+
+
+# Codes of the options emitted by name, so that one option given by name and by
+# code (``tftp-server-address`` / ``code:150``) is one option (#6540).
+_CODE_BY_OPTION_NAME: dict[str, int] = {
+    "time-offset": 2,
+    "routers": 3,
+    "domain-name-servers": 6,
+    "domain-name": 15,
+    "interface-mtu": 26,
+    "broadcast-address": 28,
+    "ntp-servers": 42,
+    "tftp-server-name": 66,
+    "boot-file-name": 67,
+    "domain-search": 119,
+    "tftp-server-address": 150,
+}
+
+
+def _option_ident(entry: dict[str, Any]) -> int | str | None:
+    """Which option an ``option-data`` entry sets."""
+    code = entry.get("code")
+    if isinstance(code, int):
+        return code
+    name = entry.get("name")
+    return _CODE_BY_OPTION_NAME.get(name, name) if isinstance(name, str) else None
+
+
+def _apply_device_policy_precedence(
+    subnets: list[dict[str, Any]], policy_classes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Give a device policy's options precedence over a scope's and pool's (#6540).
+
+    Kea takes an option from the pool and the subnet before it looks at any
+    class, so a class's ``option-data`` alone never reaches a client of a
+    subnet that sets the same option. Each subnet and pool that sets an option
+    some policy also sets therefore gets the policy's value too, tagged with
+    the policy's class (Kea "option class tagging"). An untagged entry, the
+    scope's own, is what every other client gets; a host reservation's option
+    still comes before both.
+
+    Where several policies set one option, the first of ``policy_classes``
+    (priority, then name) wins, as it does for the class options and the lease
+    time. Kea does not say in which order it tries tagged entries, so the tags
+    must not overlap: a later policy's entry is tagged with a class of its own,
+    ``member()`` of its policy and of none before it. Those classes depend on
+    the policies alone, so editing a scope does not change the class list.
+
+    Returns those extra classes; they must be declared after the policies'.
+    Mirrors ``_apply_device_policy_precedence`` in the backend driver.
+    """
+    tagged: dict[int | str, list[dict[str, Any]]] = {}
+    setters: dict[int | str, list[str]] = {}
+    extra: dict[str, dict[str, Any]] = {}
+    for cls in policy_classes:
+        name = cls["name"]
+        for entry in cls.get("option-data") or []:
+            ident = _option_ident(entry)
+            if ident is None:
+                continue
+            higher = setters.setdefault(ident, [])
+            if name in higher:
+                continue
+            tag = name
+            if higher:
+                digest = hashlib.sha256("\n".join(higher).encode()).hexdigest()[:8]
+                tag = f"{name}-over-{digest}"
+                test = [f"member('{name}')"] + [f"not member('{h}')" for h in higher]
+                extra[tag] = {"name": tag, "test": " and ".join(test)}
+            higher.append(name)
+            tagged.setdefault(ident, []).append({**entry, "client-classes": [tag]})
+
+    if tagged:
+        for subnet in subnets:
+            for node in [subnet, *(subnet.get("pools") or [])]:
+                own = node.get("option-data")
+                if not own:
+                    continue
+                idents = dict.fromkeys(_option_ident(e) for e in own)
+                first = [t for i in idents if i is not None for t in tagged.get(i, [])]
+                if first:
+                    node["option-data"] = first + own
+    return list(extra.values())
 
 
 def _dynamic_pool(p: dict[str, Any], *, address_family: str) -> dict[str, Any]:
@@ -607,6 +790,65 @@ def _dynamic_pool(p: dict[str, Any], *, address_family: str) -> dict[str, Any]:
     )
     if opts:
         out["option-data"] = opts
+    return out
+
+
+# Kea has no exclusion ranges, so the scope's ``excluded`` / ``reserved`` ones
+# are cut out of its dynamic pools here (#6198). Mirrors
+# ``_render_dynamic_pools`` in the backend driver and
+# ``app/services/dhcp/pool_ranges.py``.
+_WITHHELD_POOL_TYPES = ("excluded", "reserved")
+
+
+def _pool_bounds(p: dict[str, Any]) -> tuple[int, int] | None:
+    try:
+        a = int(ipaddress.ip_address(str(p["start_ip"])))
+        b = int(ipaddress.ip_address(str(p["end_ip"])))
+    except (KeyError, ValueError):
+        return None
+    return min(a, b), max(a, b)
+
+
+def _dynamic_pools(
+    pools: list[dict[str, Any]], *, address_family: str
+) -> list[dict[str, Any]]:
+    """Kea's ``pools`` for a scope. A pool that a withheld range overlaps is
+    rendered as the parts left of it, each with the pool's class and options;
+    one nothing overlaps renders as sent."""
+    withheld = sorted(
+        b
+        for p in pools
+        if p.get("pool_type") in _WITHHELD_POOL_TYPES
+        and (b := _pool_bounds(p)) is not None
+    )
+    out: list[dict[str, Any]] = []
+    for p in pools:
+        if (p.get("pool_type") or "dynamic") != "dynamic":
+            continue
+        rendered = _dynamic_pool(p, address_family=address_family)
+        bounds = _pool_bounds(p)
+        cuts = (
+            [(s, e) for s, e in withheld if s <= bounds[1] and e >= bounds[0]]
+            if bounds
+            else []
+        )
+        if bounds is None or not cuts:
+            out.append(rendered)
+            continue
+        low, end = bounds
+        segments: list[tuple[int, int]] = []
+        for s, e in cuts:
+            if e < low:
+                continue
+            if s > low:
+                segments.append((low, s - 1))
+            low = e + 1
+        if low <= end:
+            segments.append((low, end))
+        address = type(ipaddress.ip_address(str(p["start_ip"])))
+        out.extend(
+            {**rendered, "pool": f"{address(s)} - {address(e)}"} for s, e in segments
+        )
     return out
 
 
@@ -741,19 +983,15 @@ def _scope_to_subnet6(
     serve_options = mode in ("stateful", "stateless")
 
     out: dict[str, Any] = {
-        "id": _stable_subnet_id(cidr),
+        "id": _subnet_id(scope),
         "subnet": cidr,
     }
-    # Only dynamic pools become Kea lease pools; excluded/reserved ranges
-    # are IPAM-level bookkeeping. SLAAC / stateless subnets serve no pools.
+    # Only dynamic pools become Kea lease pools, less the excluded/reserved
+    # ranges inside them. SLAAC / stateless subnets serve no pools.
     if serve_addresses:
-        dyn = [
-            p
-            for p in (scope.get("pools") or [])
-            if (p.get("pool_type") or "dynamic") == "dynamic"
-        ]
-        if dyn:
-            out["pools"] = [_dynamic_pool(p, address_family="ipv6") for p in dyn]
+        pools = _dynamic_pools(scope.get("pools") or [], address_family="ipv6")
+        if pools:
+            out["pools"] = pools
         # Prefix-delegation pools (issue #368) — drop malformed rows.
         pd = [
             p
@@ -794,9 +1032,9 @@ def _scope_to_subnet6(
     if scope.get("max_lease_time"):
         out["max-valid-lifetime"] = int(scope["max_lease_time"])
     _apply_lease_cache(out, scope)
-    relay = scope.get("relay_addresses")
+    relay = _without_zone_index(scope.get("relay_addresses") or [], "relay_addresses")
     if relay:
-        out["relay"] = {"ip-addresses": list(relay)}
+        out["relay"] = {"ip-addresses": relay}
     # #5063 — a subnet on one of the host's own links is bound to that
     # interface so direct clients (no relay) get it. A scope WITH relay
     # addresses is bound too: Kea consults ``interface`` only for a message
@@ -921,15 +1159,21 @@ def _reservation(res: dict[str, Any]) -> dict[str, Any]:
         norm = _normalize_mac_for_kea(str(raw_hw))
         if norm is not None:
             out["hw-address"] = norm
+    # #6199 — Kea takes exactly ONE identifier per reservation and refuses the
+    # whole config otherwise ("'hw-address' and 'client-id' are mutually
+    # exclusive"). The MAC wins, as in the backend driver; the others only
+    # stand in for a reservation without a usable MAC.
+    #
     # Guard on a truthy value, not key presence: the wire ScopeDef path
     # (``_scope_to_subnet``) always injects ``client_id`` (``None`` when the
     # static has none), and emitting ``"client-id": null`` makes kea-dhcp4
     # REJECT the whole config on reload ("unexpected null, expecting constant
-    # string" — issue #537). Mirrors the backend driver's ``if s.client_id``.
-    if res.get("client_id"):
-        out["client-id"] = res["client_id"]
-    if res.get("duid"):
-        out["duid"] = res["duid"]
+    # string" — issue #537).
+    if "hw-address" not in out:
+        if res.get("client_id"):
+            out["client-id"] = res["client_id"]
+        elif res.get("duid"):
+            out["duid"] = res["duid"]
     if "ip_address" in res or "ip" in res:
         out["ip-address"] = res.get("ip_address") or res.get("ip")
     if res.get("hostname"):
@@ -976,13 +1220,27 @@ def _subnet(subnet: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _subnet_id(scope: dict[str, Any]) -> int:
+    """The Kea subnet-id of a wire scope.
+
+    Kea tracks leases by subnet-id and loses them if the id changes between
+    renders. The control plane stores it on the scope and sends it as
+    ``kea_subnet_id``, so it stays when the CIDR changes (#6867). A bundle
+    without it (an older control plane, or one cached from it) gets the number
+    made from the CIDR, which is what the stored one was filled with.
+    """
+    sent = scope.get("kea_subnet_id")
+    if isinstance(sent, int) and 0 < sent <= 4294967294:
+        return sent
+    return _stable_subnet_id(scope["subnet_cidr"])
+
+
 def _stable_subnet_id(cidr: str) -> int:
     """Derive a deterministic Kea subnet-id from the CIDR.
 
-    Kea tracks leases by subnet-id and loses them if the id changes
-    between renders. The control-plane wire format carries no numeric
-    id, so we hash the CIDR into a stable uint32. Never zero (Kea
-    treats 0 as "unassigned").
+    Hashes the CIDR into a stable uint32. Never zero (Kea treats 0 as
+    "unassigned"). The control plane makes the same number for a new scope
+    (``app.models.kea_subnet_id``).
     """
     digest = hashlib.sha256(cidr.encode("utf-8")).digest()
     n = int.from_bytes(digest[:4], "big")
@@ -998,18 +1256,14 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     """
     cidr = scope["subnet_cidr"]
     out: dict[str, Any] = {
-        "id": _stable_subnet_id(cidr),
+        "id": _subnet_id(scope),
         "subnet": cidr,
     }
-    # Only dynamic pools are Kea lease pools; excluded/reserved ranges
-    # are IPAM-level bookkeeping and must NOT be offered as pools.
-    dyn = [
-        p
-        for p in (scope.get("pools") or [])
-        if (p.get("pool_type") or "dynamic") == "dynamic"
-    ]
-    if dyn:
-        out["pools"] = [_dynamic_pool(p, address_family="ipv4") for p in dyn]
+    # Only dynamic pools are Kea lease pools; excluded/reserved ranges must
+    # NOT be offered, on their own or inside a dynamic pool (#6198).
+    pools = _dynamic_pools(scope.get("pools") or [], address_family="ipv4")
+    if pools:
+        out["pools"] = pools
     opts = _options_from_mapping(scope.get("options"))
     if opts:
         out["option-data"] = opts
@@ -1039,56 +1293,24 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     # Relay-agent matching (issue #337) — Kea selects this subnet for
     # packets whose giaddr is one of these relay IPs. Required for
     # subnets not directly attached to a centralized server.
-    relay = scope.get("relay_addresses")
+    relay = _without_zone_index(scope.get("relay_addresses") or [], "relay_addresses")
     if relay:
-        out["relay"] = {"ip-addresses": list(relay)}
+        out["relay"] = {"ip-addresses": relay}
     # #2731: the classes of the scope's own PXE profile, in the order the
     # control plane sent them. Rendered ``only-in-additional-list`` (see
     # ``render``), they are evaluated for the subnets that list them and no
     # other, so one scope's profile no longer boots every scope's clients.
     # #3404: the subnet lists each rule's boot class; the rule's own name is
     # its selector, an ordinary class that pools can be restricted to.
-    pxe = scope.get("pxe_class_names")
-    if pxe:
-        out["evaluate-additional-classes"] = [pxe_boot_class_name(n) for n in pxe]
+    # #6420: then the options of its phone profiles without a match.
+    additional = [
+        pxe_boot_class_name(n) for n in scope.get("pxe_class_names") or []
+    ] + [
+        phone_options_class_name(n) for n in scope.get("phone_class_names") or []
+    ]
+    if additional:
+        out["evaluate-additional-classes"] = additional
     return out
-
-
-def _resolve_peer_url(url: str) -> str:
-    """Kea's HA hook parses peer URLs with Boost asio directly, so
-    ``url`` must resolve to a literal IP address — hostnames aren't
-    looked up by Kea itself. We resolve agent-side via the container's
-    resolver (Docker DNS on compose, k8s DNS on Kubernetes) so operator-
-    friendly hostnames like ``http://dhcp-kea-2:8000/`` keep working.
-
-    Already-IP hosts are passed through unchanged. Resolution failures
-    return the original URL so Kea surfaces a readable error instead of
-    us silently swallowing a misconfig.
-    """
-    if not url:
-        return url
-    try:
-        p = urlparse(url)
-        host = p.hostname
-        if not host:
-            return url
-        # Already a valid IPv4/IPv6 literal — nothing to do.
-        try:
-            ipaddress.ip_address(host)
-            return url
-        except ValueError:
-            pass
-        ip = socket.gethostbyname(host)
-        port_part = f":{p.port}" if p.port else ""
-        netloc = f"{ip}{port_part}"
-        resolved = urlunparse(
-            (p.scheme, netloc, p.path or "/", p.params, p.query, p.fragment)
-        )
-        _log.info("ha_peer_url_resolved", hostname=host, ip=ip, url=resolved)
-        return resolved
-    except (OSError, ValueError) as exc:
-        _log.warning("ha_peer_url_resolve_failed", url=url, error=str(exc))
-        return url
 
 
 # Where ``sync`` writes the HA peer credential (``<state_dir>/ha-tls``) when
@@ -1117,7 +1339,11 @@ def _https(url: str) -> str:
     return urlunparse(("https", netloc, p.path or "/", p.params, p.query, p.fragment))
 
 
-def _ha_hook(failover: dict[str, Any], ha_tls_dir: str = DEFAULT_HA_TLS_DIR) -> dict[str, Any]:
+def _ha_hook(
+    failover: dict[str, Any],
+    ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
+    peer_cache: PeerCache | None = None,
+) -> dict[str, Any]:
     """Render the ``libdhcp_ha.so`` hook entry from a failover payload.
 
     Shape mirrors Kea's HA hook reference (ARM §14.3): the hook takes
@@ -1137,9 +1363,13 @@ def _ha_hook(failover: dict[str, Any], ha_tls_dir: str = DEFAULT_HA_TLS_DIR) -> 
     listener (``CmdResponseCreator::http_auth_config_`` is left unset).
     """
     use_tls = credential_from_failover(failover) is not None
+    # #7209 — Kea takes addresses only; see ``ha_peers``.
+    resolved = resolve_peer_urls(failover, peer_cache or PeerCache())
+    for host, address in resolved.unresolved.items():
+        _log.warning("ha_peer_unresolved", hostname=host, using=address)
     peers = []
     for p in failover["peers"]:
-        url = _resolve_peer_url(p["url"])
+        url = resolved.urls[str(p["name"])]
         peers.append(
             {
                 "name": p["name"],
@@ -1293,10 +1523,11 @@ _TEE_TIMES_V6: dict[str, Any] = {
 # #1283 — Kea's multi-threading packet queue, between the thread that reads
 # the sockets and the worker pool. Left unset it holds 64 packets, and when a
 # burst outruns the workers Kea evicts the OLDEST queued packet to make room
-# for the newest. Nothing counts that: ``pkt4-received`` is incremented by the
-# worker that processes a packet, so an evicted packet reaches no statistic,
-# and the only trace is a debug-level log line. The server reports answering
-# everything it received while clients wait out a retransmit (4 s) each.
+# for the newest. On Kea 3.0.x nothing counts that: ``pkt4-received`` is
+# incremented by the worker that processes a packet, so an evicted packet
+# reaches no statistic, and the only trace is a debug-level log line. The
+# server reports answering everything it received while clients wait out a
+# retransmit (4 s) each. Kea 3.2.1 counts it as ``pkt4-queue-full`` (#6297).
 #
 # The size bounds how long a request can sit in the queue: size divided by the
 # rate the pool serves at. It must hold an arrival burst, and a full queue must
@@ -1366,6 +1597,299 @@ def _multi_threading(server: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# #6262 — Kea's load balancing decides which server ANSWERS a client, from a
+# hash of its identifier (the class ``HA_<server name>``, added by the HA hook
+# before any other class is evaluated). It does not decide which addresses that
+# server may offer. With one shared pool both servers walk it from the same
+# place, and two new clients arriving together are offered the same address.
+# The HA manual requires each pool to be split between the two servers, so the
+# agent splits it.
+#
+# Not down the middle. A server with one shared pool hands addresses out from
+# the low end, so the leases of a running pair sit there: cut in two, the
+# primary's half would be full and the secondary's empty right after the
+# upgrade. The pool is cut into thin slices that go to the two servers in turn
+# (``_ha_pool_slices``), so both keep about the same number of free addresses
+# at any fill level.
+#
+# Excluded ranges cut a pool into parts first (#6198), and each part is divided
+# on its own. A part of one address cannot be: the single addresses take turns
+# between the two servers instead, within each block of ``HA_TURN_BLOCK``
+# addresses (#6410). A larger part of an odd size leaves one address over, which
+# goes to a server by the bits of the part's first address. Where that leaves one
+# server more than one address ahead over all the pools of the same restriction
+# in the subnet, the topmost such addresses change hands (``_ha_odd_owners``).
+# Both servers work all of it out from the configuration alone.
+#
+# The split alone would renumber about half of an existing pool: a lease lies in
+# the other server's share as often as not, and Kea NAKs a renewal of an
+# address the client's classes do not allow. A DHCPREQUEST names the address it
+# wants, and Kea grants it only when it is free or already this client's, so
+# every slice admits a DHCPREQUEST (``HA_REQUEST_CLASS``). Only a DHCPDISCOVER,
+# where the server chooses the address, is held to the client's own slices.
+HA_REQUEST_CLASS = "SPATIUM_HA_REQUEST"
+# The class for one server's slices of a class-restricted pool:
+# ``SPATIUM_HA1_<class>``.
+HA_SHARE_CLASS_PREFIX = "SPATIUM_HA"
+# A pool is cut into at most this many whole slices (one more when it does not
+# start on a slice boundary). More would follow a fill level a little closer,
+# but every slice is a pool to Kea: with 2,000 scopes, 32 slices took 2.6 s to
+# reload and 166 MB, 16 took 1.6 s and 107 MB.
+HA_MAX_SLICES = 16
+# Single-address parts take turns within aligned blocks of this many addresses
+# (#6410). A block starts afresh, so editing the exclusions moves single
+# addresses in that block only; a larger block keeps the two more even as a pool
+# fills from the low end, and moves more.
+HA_TURN_BLOCK = 16
+# Classes Kea defines itself, which ``member()`` accepts.
+_KEA_BUILTIN_CLASSES = ("ALL", "KNOWN", "UNKNOWN", "BOOTP")
+
+
+def _ha_active_names(failover: Any) -> tuple[str, str] | None:
+    """The two load-balancing servers' names, primary first, or ``None`` when
+    the pools are not to be split (any other mode, or no pair)."""
+    if not isinstance(failover, dict) or failover.get("mode") != "load-balancing":
+        return None
+    by_role = {p.get("role"): p.get("name") for p in failover.get("peers") or []}
+    first, second = by_role.get("primary"), by_role.get("secondary")
+    return (first, second) if first and second else None
+
+
+def _split_by_hand(
+    name: str, names: tuple[str, str], classes: dict[str, dict[str, Any]]
+) -> bool:
+    """True when a pool restricted to ``name`` already picks an HA server: the
+    class is ``HA_<server>``, or its test reaches one through ``member()``.
+    Only the pair's own names count: an operator's class that merely starts
+    with ``HA_`` (say ``HA_sensors``) is an ordinary restriction, and its pool
+    must still be split."""
+    own = {f"HA_{n}" for n in names}
+    pending, seen = [name], set()
+    while pending:
+        current = pending.pop()
+        if current in own:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        test = str((classes.get(current) or {}).get("test") or "")
+        pending.extend(re.findall(r"member\(\s*'([^']*)'\s*\)", test))
+    return False
+
+
+def _share_classes(
+    restriction: str | None,
+    names: tuple[str, str],
+    classes: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str]] | None:
+    """The ``client-classes`` of the primary's and the secondary's slices of a
+    pool, or ``None`` to leave the pool whole.
+
+    A pool's classes are alternatives in Kea, so a restricted pool cannot just
+    list both conditions: each server's slices get a class testing the
+    restriction AND the server. Those classes are added to ``classes``. ``member()`` can only name a
+    class Kea evaluates from the packet: one with a test, or a built-in. A
+    restriction to any other (assigned by a reservation, or not defined) stays
+    on the whole pool.
+    """
+    if not restriction:
+        first, second = ([f"HA_{n}", HA_REQUEST_CLASS] for n in names)
+        return first, second
+    if _split_by_hand(restriction, names, classes):
+        return None
+    own = classes.get(restriction)
+    testable = (
+        bool(own.get("test")) and not own.get("only-in-additional-list")
+        if own is not None
+        else restriction in _KEA_BUILTIN_CLASSES
+        or restriction.startswith("VENDOR_CLASS_")
+    )
+    if not testable or any("'" in n for n in (restriction, *names)):
+        _log.warning("kea_ha_pool_not_split", client_class=restriction)
+        return None
+    shares = []
+    for index, server in enumerate(names, start=1):
+        share = f"{HA_SHARE_CLASS_PREFIX}{index}_{restriction}"
+        classes.setdefault(
+            share,
+            {
+                "name": share,
+                "test": f"member('{restriction}') and "
+                f"(member('HA_{server}') or member('{HA_REQUEST_CLASS}'))",
+            },
+        )
+        shares.append([share])
+    return shares[0], shares[1]
+
+
+def _ha_pool_slices(
+    start: int, end: int, odd: int | None = None
+) -> list[tuple[int, int, int]]:
+    """``(first, last, server)`` runs covering ``start``-``end``, in address
+    order; server 0 is the primary (#6262).
+
+    The slice width is the smallest power of two that needs no more than
+    ``HA_MAX_SLICES`` of them: single addresses up to 16, 16 for a pool of 129
+    to 256, 4096 for a /16. Slices lie on multiples of the width, and the even
+    ones are the primary's, so moving a pool's start or end leaves the other
+    addresses with their server unless the pool grows or shrinks past a width
+    step. Where the ends leave one server more than one address ahead, the
+    difference is taken from the top of the pool, the part handed out last.
+    ``odd`` is the server that gets the one address over of an odd-sized pool,
+    by default ``_ha_odd_owner(start)``; a pool of one address is that address.
+    """
+    size = end - start + 1
+    width = 1 << max(0, (size - 1).bit_length() - (HA_MAX_SLICES.bit_length() - 1))
+    runs = []
+    low = start
+    while low <= end:
+        high = min(end, (low // width + 1) * width - 1)
+        runs.append((low, high, (low // width) % 2))
+        low = high + 1
+    counts = [sum(b - a + 1 for a, b, m in runs if m == server) for server in (0, 1)]
+    if odd is None:
+        odd = _ha_odd_owner(start)
+    wanted = [size // 2, size // 2]
+    wanted[odd] += size % 2
+    ahead = 0 if counts[0] > wanted[0] else 1
+    excess = counts[ahead] - wanted[ahead]
+    for i in range(len(runs) - 1, -1, -1):
+        low, high, server = runs[i]
+        if excess <= 0:
+            break
+        if server != ahead:
+            continue
+        moved = min(excess, high - low + 1)
+        kept = [(low, high - moved, server)] if high - moved >= low else []
+        runs[i : i + 1] = kept + [(high - moved + 1, high, 1 - server)]
+        excess -= moved
+    merged = [runs[0]]
+    for low, high, server in runs[1:]:
+        if merged[-1][2] == server:
+            merged[-1] = (merged[-1][0], high, server)
+        else:
+            merged.append((low, high, server))
+    return merged
+
+
+def _ha_odd_owner(number: int) -> int:
+    """0 (primary) or 1 by the parity of ``number``'s bits, not of ``number``:
+    with every second address excluded all that is left is even (or all odd),
+    and the bits still alternate."""
+    return number.bit_count() % 2
+
+
+def _ha_odd_owners(parts: list[tuple[int, int]]) -> dict[int, int]:
+    """For each odd-sized ``(start, end)`` part, keyed by its start, the server
+    that gets its one address over (#6410). A part of one address is that
+    address.
+
+    The single addresses of a block of ``HA_TURN_BLOCK`` take turns, and the
+    block's number says which server begins. A larger part goes by its first
+    address, so an odd-sized pool on its own is cut as before. Where that leaves
+    one server two or more addresses ahead over all of ``parts``, the topmost of
+    its odd addresses go to the other: parts of one address first, then larger
+    parts. The totals then differ by at most one. The order of ``parts`` does
+    not matter.
+    """
+    owners: dict[int, int] = {}
+    taken: dict[int, int] = {}
+    for start, end in sorted(parts):
+        if start == end:
+            block = start // HA_TURN_BLOCK
+            owners[start] = (_ha_odd_owner(block) + taken.get(block, 0)) % 2
+            taken[block] = taken.get(block, 0) + 1
+        elif (end - start) % 2 == 0:
+            owners[start] = _ha_odd_owner(start)
+    lead = sum(1 if server == 0 else -1 for server in owners.values())
+    ahead = 0 if lead > 0 else 1
+    movable = sorted((e > s, -s) for s, e in parts if owners.get(s) == ahead)
+    for _, negated in movable[: abs(lead) // 2]:
+        owners[-negated] = 1 - ahead
+    return owners
+
+
+def _pool_part(pool: dict[str, Any]) -> tuple[int, int]:
+    start, _, end = pool["pool"].partition("-")
+    return (
+        int(ipaddress.IPv4Address(start.strip())),
+        int(ipaddress.IPv4Address(end.strip())),
+    )
+
+
+def _split_pools_for_load_balancing(
+    subnets: list[dict[str, Any]],
+    rendered_classes: list[dict[str, Any]],
+    failover: Any,
+) -> None:
+    """Cut every dynamic ``subnet4`` pool into slices that belong to the primary
+    and the secondary in turn (#6262). Mutates both lists.
+
+    Both servers render the same slices, whichever of them this is. The pools
+    of a subnet with the same restriction are balanced together, since they
+    serve the same clients: excluded ranges cut one pool into many (#6410).
+    Where they hold one address between them, it cannot be cut and stays on
+    both. Hot standby has one active server and is left alone, as is DHCPv6,
+    which has no HA (#1238).
+    """
+    names = _ha_active_names(failover)
+    if names is None:
+        return
+    # Defined first: ``member()`` only accepts a class declared before it.
+    request = {"name": HA_REQUEST_CLASS, "test": "pkt4.msgtype == 3"}
+    classes = {HA_REQUEST_CLASS: request}
+    classes.update({c["name"]: c for c in rendered_classes})
+    split_any = False
+    for subnet in subnets:
+        groups: dict[str | None, list[tuple[int, int]]] = {}
+        for pool in subnet.get("pools") or []:
+            groups.setdefault(pool.get("client-class"), []).append(_pool_part(pool))
+        divided = {}
+        for restriction, parts in groups.items():
+            if sum(end - start + 1 for start, end in parts) < 2:
+                continue
+            shares = _share_classes(restriction, names, classes)
+            if shares is not None:
+                divided[restriction] = (shares, _ha_odd_owners(parts))
+        if not divided:
+            continue
+        split_any = True
+        pools: list[dict[str, Any]] = []
+        for pool in subnet["pools"]:
+            if pool.get("client-class") not in divided:
+                pools.append(pool)
+                continue
+            shares, odd = divided[pool.get("client-class")]
+            start, end = _pool_part(pool)
+            for low, high, server in _ha_pool_slices(start, end, odd.get(start)):
+                part = {k: v for k, v in pool.items() if k != "client-class"}
+                part["pool"] = (
+                    f"{ipaddress.IPv4Address(low)} - {ipaddress.IPv4Address(high)}"
+                )
+                part["client-classes"] = shares[server]
+                pools.append(part)
+        subnet["pools"] = pools
+    if split_any:
+        known = {c["name"] for c in rendered_classes}
+        rendered_classes.insert(0, request)
+        rendered_classes.extend(
+            c for n, c in classes.items() if n not in known and n != HA_REQUEST_CLASS
+        )
+
+
+#: #6330 — have kea-dhcp6 try again for a socket that did not open. It binds an
+#: interface's link-local address, which the kernel refuses while duplicate
+#: address detection runs (1-2 s after the link comes up, measured), and Kea
+#: by default tries once: a fresh container then answered no directly attached
+#: client until its next reload. Five tries 2 s apart. Kea retries on a timer,
+#: only for what is not open yet, and serves meanwhile; after the last try it
+#: logs DHCP6_OPEN_SOCKETS_FAILED and keeps running (``require-all`` stays off).
+_V6_SOCKET_RETRY = {
+    "service-sockets-max-retries": 5,
+    "service-sockets-retry-wait-time": 2000,
+}
+
+
 def _v6_interfaces(
     interfaces: list[str] | tuple[str, ...], unicast: list[tuple[str, str]] | None
 ) -> list[str]:
@@ -1397,6 +1921,7 @@ def render(
     v6_unicast: list[tuple[str, str]] | None = None,
     ha_tls_dir: str = DEFAULT_HA_TLS_DIR,
     extra_hooks: list[dict[str, str]] | None = None,
+    peer_cache: PeerCache | None = None,
 ) -> dict[str, Any]:
     """Render a ConfigBundle into a Kea config document.
 
@@ -1421,7 +1946,8 @@ def render(
     ``control_socket_v6`` / ``lease_file_v6`` default to the v4 paths with
     the ``4`` swapped for ``6`` (``kea4-ctrl-socket`` → ``kea6-ctrl-socket``,
     ``kea-leases4.csv`` → ``kea-leases6.csv``) so the v6 daemon never
-    collides with the v4 daemon's socket / lease store.
+    collides with the v4 daemon's socket / lease store. A lease file whose
+    name has no ``leases4`` gets ``-v6`` instead (:mod:`.lease_files`).
 
     ``v6_unicast`` is the host's bindable global IPv6 addresses
     (``v6_unicast.global_ipv6_addresses``). With v6 scopes present each one
@@ -1517,7 +2043,7 @@ def render(
     dhcp4["hooks-libraries"].extend(extra_hooks or [])
     failover = bundle.get("failover")
     if isinstance(failover, dict) and failover.get("peers"):
-        dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir))
+        dhcp4["hooks-libraries"].append(_ha_hook(failover, ha_tls_dir, peer_cache))
 
     opts = _options_from_mapping(bundle.get("global_options"))
     if opts:
@@ -1581,11 +2107,17 @@ def render(
         for p in (bundle.get("pxe_classes") or [])
         for cls in _pxe_classes(p, additional=pxe_scoped)
     ]
-    rendered_classes += [_phone_class(c) for c in (bundle.get("phone_classes") or [])]
+    # #6420: a phone profile without a match is scoped the same way.
+    phone_scoped = any("phone_class_names" in s for s in v4_scopes)
+    rendered_classes += [
+        cls
+        for p in (bundle.get("phone_classes") or [])
+        for cls in _phone_classes(p, scoped=phone_scoped)
+    ]
     # #700 — device policies last, matching the backend driver's order, so an
     # operator's own class of the same shape is evaluated first. Kea stops at
     # the first match, so this is precedence rather than presentation.
-    rendered_classes += [
+    policy_classes = [
         rc
         for rc in (
             _device_policy_class(c)
@@ -1593,6 +2125,7 @@ def render(
         )
         if rc is not None
     ]
+    rendered_classes += policy_classes
 
     # MAC blocklist — render as Kea's reserved ``DROP`` class. Any packet
     # whose hardware address matches the OR-ed expression is silently
@@ -1603,6 +2136,12 @@ def render(
     # dropped and enforces the blocklist too.
     drop_expr = _build_drop_expression(bundle.get("mac_blocks") or [])
     _add_mac_blocklist_class(rendered_classes, drop_expr, family="ipv4")
+
+    # #6262 — after every other class, so a pool's restriction is defined.
+    _split_pools_for_load_balancing(dhcp4["subnet4"], rendered_classes, failover)
+
+    # #6540 — after the split, so every slice of a pool is tagged.
+    rendered_classes += _apply_device_policy_precedence(dhcp4["subnet4"], policy_classes)
 
     if rendered_classes:
         dhcp4["client-classes"] = rendered_classes
@@ -1654,7 +2193,7 @@ def render(
     # shape. Mirrors the ``Dhcp6`` block in
     # ``backend/app/drivers/dhcp/kea.py``.
     ctrl6 = control_socket_v6 or control_socket.replace("kea4", "kea6")
-    lease6 = lease_file_v6 or lease_file.replace("leases4", "leases6")
+    lease6 = lease_file_v6 or derive_lease_file_v6(lease_file)
     # Idle skeleton binds nothing; an active v6 config binds the bundle's
     # interfaces just like Dhcp4, plus a unicast socket per global address
     # the agent found on the host (#1140) — ``"*"`` alone binds link-local
@@ -1663,7 +2202,11 @@ def render(
     # addresses are detected live rather than configured.
     v6_interfaces = _v6_interfaces(interfaces, v6_unicast) if v6_scopes else []
     dhcp6: dict[str, Any] = {
-        "interfaces-config": {"interfaces": v6_interfaces},
+        "interfaces-config": {
+            "interfaces": v6_interfaces,
+            # #6330 — the idle skeleton opens nothing, so has nothing to retry.
+            **(_V6_SOCKET_RETRY if v6_scopes else {}),
+        },
         # Match host reservations on DUID (v6-native, issue #368) then
         # hw-address. Mirrors the backend Dhcp6 block.
         "host-reservation-identifiers": ["duid", "hw-address"],

@@ -93,6 +93,12 @@ ExecStartPre=/bin/touch /var/lib/rancher/k3s/agent/images/.cache.json
 # appliance resumes no pulls. ``-``: a failure here never keeps k3s down;
 # firstboot's image check is the backstop.
 ExecStartPre=-/usr/local/bin/spatium-k3s-images clear-ingests
+# #5948 — an import or unpack cut off by k3s's exit also leaves a containerd
+# lease, which holds what it had written for 24 hours; a crash loop during the
+# first boot's import filled /var that way. No containerd is running here, so
+# every temporary lease it has is a dead process's: note the time and remove
+# them, from a transient unit, once the new containerd answers. Best effort.
+ExecStartPre=-/usr/local/bin/spatium-k3s-images drop-leases
 # #1215 — k3s re-applies every manifest each time it starts, which put the
 # first-boot certificate back over the api's in spatium-appliance-tls.
 # firstboot skips that manifest once the Secret exists, but only once k3s is
@@ -111,6 +117,17 @@ ExecStartPre=-/usr/local/bin/spatium-k3s-node-ip
 # resets that one-member etcd to the current address (never an HA control
 # plane's). ``-``: never keeps k3s down.
 ExecStartPre=-/usr/local/bin/spatium-etcd-peer-reset
+# #6514: a member that the cluster removed (k3s left its tombstone) joins as a
+# new one at this start, and gets a new pod subnet. A start of k3s is no reboot, so
+# flannel's file still names the old subnet, and a pod that starts before flannel
+# has written the new one gets an address that reaches nothing. The supervisor's
+# pod can be one of them, and the node's row then stays `joining`. With no file
+# those pods wait for flannel, as they do in a join (#277, spatium-cluster-join).
+# #6859: flannel's routes to the other nodes are still there too. One of them can
+# name the new subnet, and then no pod here gets an answer. So with a tombstone there
+# this removes the file and those routes, and without one nothing. ``-``: never keeps
+# k3s down.
+ExecStartPre=-/usr/local/bin/spatium-cluster-join new-subnet
 # #1976 — kubelet graceful node shutdown. KillMode=process (above) is right
 # for a k3s restart: the pods keep running while the kubelet is away. A node
 # shutdown is different: systemd then stopped every container at once while
@@ -126,6 +143,10 @@ ExecStartPre=-/usr/local/bin/spatium-etcd-peer-reset
 # then reboots the old way.
 ExecStartPre=-/usr/bin/install -d -m 0700 /var/lib/rancher/k3s/agent/etc/kubelet.conf.d
 ExecStartPre=-/usr/bin/install -m 0600 /usr/lib/spatiumddi/kubelet.conf.d/50-spatium-graceful-shutdown.conf /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/50-spatium-graceful-shutdown.conf
+# #6745: the same for a second drop-in, with which the node lists all of its
+# images in its status and not only the 50 biggest. ``-``: a failed copy never
+# keeps k3s down; the node then has the kubelet's own limit.
+ExecStartPre=-/usr/bin/install -m 0600 /usr/lib/spatiumddi/kubelet.conf.d/50-spatium-node-images.conf /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/50-spatium-node-images.conf
 # ``server`` boots an all-in-one node (control plane + agent). Single
 # node — no joining a cluster. All other flags live in /etc/rancher/
 # k3s/config.yaml so they're operator-editable without touching the

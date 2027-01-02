@@ -8,7 +8,8 @@ their previews) agree.
 
 Deliberately NOT carried (the result is a different subnet, not the same
 one): ``network`` / ``name`` / ``description`` / ``gateway`` (each service
-handles those), the utilisation counters, ``last_discovery_at``, the
+handles those), the utilisation counters, ``last_discovery_at`` and the
+``discovery_unfinished_*`` pair, the
 integration-owner foreign keys (a reconciler owns the row it mirrored, not
 its offspring), ``kubernetes_semantics`` with them, and the NetBox import
 provenance.

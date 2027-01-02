@@ -19,7 +19,8 @@ Parallels the Kubernetes reconciler. Notable differences:
   router does, so these subnets look "normal" in the UI.
 * **Default-network filtering.** Docker's default unconfigured
   ``bridge`` (172.17.0.0/16), ``host``, and ``none`` are skipped
-  unless ``include_default_networks=True`` on the host row.
+  unless ``include_default_networks=True`` on the host row. A skipped
+  network's container addresses are skipped with it (#7215).
 * **Swarm overlay networks.** Cluster-wide, not per-host. Skipped
   in this reconciler — see Phase-3 note in CLAUDE.md.
 * **Container mirroring is opt-in** via ``host.mirror_containers``
@@ -47,11 +48,14 @@ from app.services.docker.client import (
     DockerClient,
     DockerClientError,
 )
+from app.services.integration_blocks import add_private_blocks, nest_blocks
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
     owned_addresses_in_space,
@@ -63,44 +67,13 @@ from app.services.integration_ownership import (
     unowned_subnets_at,
 )
 from app.services.ipam.utilization import counts_toward_utilization
+from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
 # Docker-default networks we ignore by default. The first is the
 # unconfigured bridge every daemon ships with — usually noise in IPAM.
 _DEFAULT_SKIP_NAMES = {"bridge", "host", "none", "docker_gwbridge", "ingress"}
-
-# Private-address supernets we auto-create as top-level IPBlocks
-# when a mirrored network falls inside one but no enclosing block
-# exists yet. Keeps the IPAM tree tidy: a 172.20.0.0/16 bridge lands
-# under 172.16.0.0/12 instead of creating its own top-level wrapper.
-# Unowned (no FK) so they persist across integration removal and can
-# be shared between Docker + Kubernetes + manual allocations.
-# Covers RFC 1918 (10/8, 172.16/12, 192.168/16) plus RFC 6598 CGNAT
-# (100.64/10) — the latter isn't strictly RFC 1918 but shows up in
-# container networks often enough (Tailscale, k3s service CIDR on
-# some distros) that it deserves the same treatment.
-_PRIVATE_SUPERNETS = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-]
-
-
-def _private_supernet_of(cidr: str) -> str | None:
-    """Return the private-address supernet that strictly contains
-    ``cidr`` as a string, or ``None``. Only IPv4 ranges — IPv6 ULA
-    detection (fc00::/7) is a future extension.
-    """
-    net = _parse_net(cidr)
-    if net is None or not isinstance(net, ipaddress.IPv4Network):
-        return None
-    for parent in _PRIVATE_SUPERNETS:
-        if net.subnet_of(parent) and net.prefixlen > parent.prefixlen:  # type: ignore[arg-type]
-            return str(parent)
-    return None
-
 
 # Swarm overlay networks we always skip — they're cluster-wide, so
 # per-host mirroring creates duplicate IPAM entries on every node.
@@ -238,6 +211,11 @@ def _compute_desired(
     # don't strictly need this because ``subnet_for_address`` works
     # off the Subnet rows in the DB, but we use the gateway data to
     # seed gateway placeholder rows.
+    # The same pass says which container addresses are mirrored: only one
+    # inside a range of a mirrored network it is bound to (#7215). Matching
+    # by address too, not by name alone, leaves out what a stopped container
+    # still says about a network that was removed or made again.
+    mirrored: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
     for n in networks:
         if n.scope in _SWARM_SKIP_SCOPES:
             continue
@@ -247,6 +225,7 @@ def _compute_desired(
             parsed = _parse_net(cidr)
             if parsed is None:
                 continue
+            mirrored.setdefault(n.name, []).append(parsed)
             subnets.append(
                 _DesiredSubnet(
                     network=cidr,
@@ -257,7 +236,9 @@ def _compute_desired(
             )
 
     addresses: list[_DesiredAddress] = []
-    for c in containers:
+    # The first container at an address keeps it. A stopped one's fixed
+    # address may be in use by a running one meanwhile, so those go last.
+    for c in sorted(containers, key=lambda c: c.state.lower() not in ("running", "paused")):
         if c.state.lower() not in container_status_ok:
             continue
         if c.compose_project and c.compose_service:
@@ -265,7 +246,10 @@ def _compute_desired(
         else:
             hostname = c.name
         desc = f"{c.image} ({c.status})"
-        for _net_name, ip in c.ip_bindings:
+        for net_name, ip in c.ip_bindings:
+            addr = ipaddress.ip_address(ip)
+            if not any(addr in net for net in mirrored.get(net_name, ())):
+                continue
             addresses.append(
                 _DesiredAddress(
                     address=ip,
@@ -302,6 +286,20 @@ async def _apply_blocks_and_subnets(
     desired_subnets: list[_DesiredSubnet],
     summary: ReconcileSummary,
 ) -> None:
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "docker_host_id",
+        host.id,
+        host.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
+    desired_subnets = await claim_mirror_subnets(  # #6273
+        db, host.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == host.ipam_space_id)))
         .scalars()
@@ -310,26 +308,15 @@ async def _apply_blocks_and_subnets(
     blocks = list(block_rows)
     host_owned_wrappers = {str(b.network): b for b in blocks if b.docker_host_id == host.id}
 
-    # Ensure a private-address supernet exists for every desired CIDR
-    # that falls in a private range (RFC 1918 or RFC 6598 CGNAT).
-    # Auto-created unowned so the block survives host removal and can
-    # be shared with other integrations or manual allocations.
-    existing_networks = {str(b.network): b for b in blocks}
-    for d in desired_subnets:
-        supernet = _private_supernet_of(d.network)
-        if supernet is None or supernet in existing_networks:
-            continue
-        parent = IPBlock(
-            space_id=host.ipam_space_id,
-            network=supernet,
-            name=f"Private {supernet}",
-            description=f"Auto-created as the private-address parent for {d.network}",
-        )
-        db.add(parent)
-        await db.flush()
-        blocks.append(parent)
-        existing_networks[supernet] = parent
-        summary.blocks_created += 1
+    # Rule 9 of docs/features/INTEGRATIONS.md (#7324).
+    summary.blocks_created += await add_private_blocks(
+        db,
+        "docker_host_id",
+        host.id,
+        host.ipam_space_id,
+        blocks,
+        [d.network for d in desired_subnets],
+    )
 
     # #2577 — only subnets in the host's own space; anything it owns in
     # another (its old space, after a space change) is released first.
@@ -344,7 +331,7 @@ async def _apply_blocks_and_subnets(
     used_wrapper_cidrs: set[str] = set()
 
     for net_str, row in current_subnets.items():
-        if net_str not in desired_map:
+        if net_str not in desired_map and row.id not in plan.hold:
             # #1558 / #3532: a subnet carrying operator content (addresses,
             # a DHCP scope live or in Trash, tags, links …) is un-claimed,
             # not cascade-deleted with it; either way it is audited.
@@ -463,17 +450,19 @@ async def _apply_addresses(
         desired_map[d.address] = d
 
     # Phase 1 — claim pre-existing operator-owned rows at the desired
-    # addresses. See the matching block in services/proxmox/reconcile.py
-    # for the full rationale. Operator rows (no integration FK) are
-    # adopted with ``user_modified_at`` stamped so their values stay
-    # locked; rows owned by another integration are skipped + warned.
+    # addresses. ``claim_address`` decides what is locked (#6908); rows owned
+    # by another integration are skipped + warned.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, host.ipam_space_id, desired_addrs)
         for row in existing:
             if row.docker_host_id == host.id:
+                claimed_dirty |= await claim_address(
+                    db, row, "docker_host_id", host.id, desired_map, summary.warnings
+                )
                 continue
             if row.docker_host_id is not None:
                 summary.warnings.append(
@@ -485,9 +474,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.docker_host_id = host.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "docker_host_id", host.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -499,20 +488,12 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.docker_host_id == host.id}
+    dirty_subnets: set[Any] = {s.id for s in subnets if s.docker_host_id == host.id} | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Preserve operator-edited rows when the upstream
-                # disappears — release the FK rather than delete.
-                row.docker_host_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "docker_host_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:
@@ -680,6 +661,7 @@ async def reconcile_host(db: AsyncSession, host: DockerHost) -> ReconcileSummary
         )
     )
     await db.commit()
+    await nest_blocks(db, "docker_host_id", host.id, host.ipam_space_id)
     summary.ok = True
     logger.info(
         "docker_reconcile_ok",

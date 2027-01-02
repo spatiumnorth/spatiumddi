@@ -129,3 +129,12 @@ def test_a_failing_grub_set_default_is_still_not_a_commit(box) -> None:
     assert "slot NOT committed" in log
     assert "image-prune" not in calls
     assert "esp-sync" not in calls
+
+
+def test_an_incompletely_written_slot_is_never_committed(box) -> None:
+    """#6071 — picked in the GRUB menu by hand and it came up: still not the
+    default until an upgrade writes it completely."""
+    box.grubenv.write_text("saved_entry=slot_a\nspatium_incomplete_b=1\n", encoding="utf-8")
+    _log, calls, env = box(f'echo "saved_entry=$2" > "{box.grubenv}"')
+    assert "saved_entry=slot_a" in env
+    assert calls == ""

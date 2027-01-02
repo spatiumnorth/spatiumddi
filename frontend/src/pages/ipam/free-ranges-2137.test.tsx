@@ -91,12 +91,15 @@ function addr(id: string, address: string): IPAddress {
   } as IPAddress;
 }
 
-function show(network: string, over: Partial<Subnet> = {}, base = "10.1.0") {
+function show(
+  network: string,
+  over: Partial<Subnet> = {},
+  base = "10.1.0",
+  me: object = { is_superadmin: true, grants: [] },
+) {
   // The "click to allocate" hint is drawn only for a caller who may allocate
   // (#3883), so the rows under test need a writer.
-  answer("authApi", "myPermissions", () =>
-    Promise.resolve({ is_superadmin: true, grants: [] }),
-  );
+  answer("authApi", "myPermissions", () => Promise.resolve(me));
   answer("ipamApi", "listAddresses", () =>
     Promise.resolve([addr("a", `${base}.1`), addr("b", `${base}.200`)]),
   );
@@ -214,5 +217,32 @@ describe("default rule", () => {
     expect(
       resolveShowFreeRanges({ network: "10.0.0.0/24", show_free_ranges: null }),
     ).toBe(true);
+  });
+});
+
+describe("pools the reader cannot see (#6494)", () => {
+  const NOTE = /DHCP pools are not visible to your role/;
+
+  it("calls no range free to a reader without dhcp_scope read", async () => {
+    // An IPAM editor: subnets and addresses, nothing on DHCP.
+    show("10.1.0.0/24", {}, "10.1.0", {
+      is_superadmin: false,
+      grants: ["subnet", "ip_address"].map((resource_type) => ({
+        action: "admin",
+        resource_type,
+        resource_id: null,
+      })),
+    });
+    await screen.findByText("h-a");
+    expect(await screen.findByText(NOTE)).toBeTruthy();
+    expect(screen.getByText(/· 198 not allocated in IPAM/)).toBeTruthy();
+    expect(screen.queryByText(/· 198 free/)).toBeNull();
+  });
+
+  it("says free, and nothing else, to a reader of the pools", async () => {
+    show("10.1.0.0/24");
+    await screen.findByText("h-a");
+    expect(await screen.findByText(/· 198 free/)).toBeTruthy();
+    expect(screen.queryByText(NOTE)).toBeNull();
   });
 });

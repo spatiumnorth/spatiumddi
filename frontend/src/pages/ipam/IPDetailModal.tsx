@@ -58,6 +58,7 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useTenantRefusal } from "@/hooks/useTenantUser";
+import { TenantRefusedNote } from "@/components/tenant-refused";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { RpkiPill } from "@/components/network/bgp-route-table";
 import { FormError } from "@/components/ui/form-error";
@@ -180,7 +181,9 @@ export function IPDetailModal({
     useModalDialog(onClose);
   const dhcpOn = useModuleOn("core.dhcp");
   // #2100 — the NAT badge goes with the ``ipam.nat`` module.
-  const natOn = useModuleOn("ipam.nat");
+  // The NAT routes refuse every tenant user (#6027).
+  const natTenantRefusal = useTenantRefusal();
+  const natOn = useModuleOn("ipam.nat") && !natTenantRefusal;
   // #2135 — zones, the DNS linkage and the alias count are DNS state: hidden
   // while core.dns is off (the stored values are untouched).
   const dnsOn = useModuleOn("core.dns");
@@ -291,6 +294,7 @@ export function IPDetailModal({
               <SeenDot
                 lastSeenAt={addr.last_seen_at}
                 lastSeenMethod={addr.last_seen_method}
+                unknownReason={addr.seen_unknown_reason}
                 size="md"
               />
               {addr.role && (
@@ -327,10 +331,14 @@ export function IPDetailModal({
                 `status: ${addr.status}`,
                 addr.role ? `role: ${addr.role}` : null,
                 addr.description ? `description: ${addr.description}` : null,
-                addr.last_seen_at
-                  ? `last seen: ${addr.last_seen_at}` +
-                    (addr.last_seen_method ? ` (${addr.last_seen_method})` : "")
-                  : null,
+                addr.seen_unknown_reason
+                  ? `presence: unknown (${addr.seen_unknown_reason})`
+                  : addr.last_seen_at
+                    ? `last seen: ${addr.last_seen_at}` +
+                      (addr.last_seen_method
+                        ? ` (${addr.last_seen_method})`
+                        : "")
+                    : null,
                 `subnet_id: ${addr.subnet_id}`,
                 `ip_address_id: ${addr.id}`,
               ]
@@ -492,7 +500,14 @@ export function IPDetailModal({
             </Field>
             <Field label="Last seen">
               <span title={addr.last_seen_at ?? ""}>
-                {addr.last_seen_at ? (
+                {addr.seen_unknown_reason ? (
+                  <>
+                    Unknown
+                    <span className="block text-[11px] text-muted-foreground">
+                      {addr.seen_unknown_reason}
+                    </span>
+                  </>
+                ) : addr.last_seen_at ? (
                   <>
                     {fmtTs(addr.last_seen_at)}
                     {addr.last_seen_method && (
@@ -727,7 +742,7 @@ export function ReputationSection({ address }: { address: string }) {
   const q = useQuery({
     queryKey: ["dnsbl", "by-ip", bareIp],
     queryFn: () => dnsblApi.byIp(bareIp),
-    enabled: dnsblEnabled && isIPv4 && canReadDnsbl,
+    enabled: dnsblEnabled && isIPv4 && canReadDnsbl && !tenantRefusal,
     staleTime: 30_000,
   });
 
@@ -777,7 +792,9 @@ export function ReputationSection({ address }: { address: string }) {
         </p>
       )}
 
-      {q.error || !canReadDnsbl ? (
+      {tenantRefusal ? (
+        <TenantRefusedNote what="Blocklist status is" />
+      ) : q.error || !canReadDnsbl ? (
         <div className="rounded border border-dashed px-2 py-1.5 text-[11px] text-muted-foreground">
           {q.error ? (
             <ListReadError error={q.error} what="this IP's blocklist status" />
@@ -857,7 +874,10 @@ function CertsSection({ addressId }: { addressId: string }) {
   const { enabled } = useFeatureModules();
   // Read on 'tls_cert' (#2704): a user without it is not asked.
   const canRead = usePermissions().can("read", "tls_cert");
-  const certsEnabled = enabled("security.tls_certs") && canRead;
+  // /tls-certs refuses every tenant user: not "no certificates" (#6027).
+  const tenantRefusal = useTenantRefusal();
+  const certsEnabled =
+    enabled("security.tls_certs") && canRead && !tenantRefusal;
 
   const q = useQuery({
     queryKey: ["tls-certs", "by-ip", addressId],
@@ -866,6 +886,8 @@ function CertsSection({ addressId }: { addressId: string }) {
     staleTime: 30_000,
   });
 
+  if (tenantRefusal && enabled("security.tls_certs"))
+    return <TenantRefusedNote what="TLS certificates are" />;
   if (!certsEnabled) return null;
   const targets = q.data?.items ?? [];
   // Most IPs serve no monitored cert — hide the section entirely then.
@@ -883,7 +905,8 @@ function CertsSection({ addressId }: { addressId: string }) {
 
 function MulticastMembershipsSection({ addressId }: { addressId: string }) {
   const { enabled } = useFeatureModules();
-  const canRead = usePermissions().can("read", "multicast");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "multicast") && !tenantUser;
   const multicastEnabled = enabled("network.multicast") && canRead;
 
   const q = useQuery({
@@ -940,7 +963,8 @@ function BACnetDeviceSection({ addressId }: { addressId: string }) {
   // module list is still loading, so without it a hard page load fires
   // one request that 404s when the module is off.
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "bacnet_device");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "bacnet_device") && !tenantUser;
   const bacnetEnabled = ready && enabled("network.bacnet") && canRead;
 
   const q = useQuery({
@@ -1013,7 +1037,8 @@ function BACnetDeviceSection({ addressId }: { addressId: string }) {
 
 function DICOMAESection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "dicom_ae");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "dicom_ae") && !tenantUser;
   const dicomEnabled = ready && enabled("network.dicom") && canRead;
 
   const q = useQuery({
@@ -1124,7 +1149,8 @@ export function LoRaWANGatewaySection({ addressId }: { addressId: string }) {
 
 function OTDeviceSection({ addressId }: { addressId: string }) {
   const { enabled, ready } = useFeatureModules();
-  const canRead = usePermissions().can("read", "ot_device");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "ot_device") && !tenantUser;
   const otEnabled = ready && enabled("network.ot") && canRead;
 
   const q = useQuery({
@@ -1193,7 +1219,8 @@ function OTDeviceSection({ addressId }: { addressId: string }) {
  *  module is off or nothing in the active RIB covers the address. */
 function BgpRouteLookupSection({ address }: { address: string }) {
   const { enabled } = useFeatureModules();
-  const canRead = usePermissions().can("read", "bgp_lg_peer");
+  const tenantUser = useTenantRefusal() !== null;
+  const canRead = usePermissions().can("read", "bgp_lg_peer") && !tenantUser;
   const lgEnabled = enabled("network.looking_glass") && canRead;
 
   const q = useQuery({
@@ -1334,7 +1361,7 @@ export function DeviceProfileSection({
   const [sessionScan, setSessionScan] = useState<NmapScanRead | null>(null);
 
   const scanQuery = useQuery({
-    enabled: !!addr.last_profile_scan_id && canReadScans,
+    enabled: !!addr.last_profile_scan_id && canReadScans && !tenantRefusal,
     queryKey: ["nmap-scan", addr.last_profile_scan_id],
     queryFn: () => nmapApi.getScan(addr.last_profile_scan_id as string),
     staleTime: 30_000,
@@ -1409,7 +1436,7 @@ export function DeviceProfileSection({
   // nothing to read, so neither the query nor the panel is shown.
   const dhcpOn = useModuleOn("core.dhcp");
   const fingerprintQuery = useQuery({
-    enabled: !!addr.mac_address && dhcpOn,
+    enabled: !!addr.mac_address && dhcpOn && !tenantRefusal,
     queryKey: ["dhcp-fingerprint", addr.id],
     queryFn: async () => {
       try {
@@ -1506,6 +1533,10 @@ export function DeviceProfileSection({
         <FormError className="mb-2 rounded-md border border-destructive/40 bg-destructive/5 px-2 py-1 text-[11px] text-destructive">
           {error}
         </FormError>
+      )}
+
+      {tenantRefusal && !!addr.mac_address && dhcpOn && (
+        <TenantRefusedNote what="The DHCP fingerprint is" />
       )}
 
       {/* Passive layer — DHCP fingerprint via fingerbank. */}

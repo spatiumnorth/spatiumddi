@@ -1,10 +1,24 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, func
+from sqlalchemy import JSON, DateTime, ForeignKey, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from app.core.json_equality import json_equal
+
+
+def _json_compare_values(_type: JSON, x: object, y: object) -> bool:
+    return json_equal(x, y)
+
+
+# #6148 — the unit of work skips the UPDATE for a column whose type says the new
+# value equals the loaded one, and the default is ``==``, to which ``true`` and
+# ``1`` are one value. Set on ``JSON`` (``JSONB`` inherits it) so that every JSON
+# column of every model, today's and tomorrow's, is covered. It has to run before
+# the mappers are configured, which importing ``Base`` from here guarantees.
+JSON.compare_values = _json_compare_values  # type: ignore[method-assign]
 
 
 class Base(AsyncAttrs, DeclarativeBase):

@@ -185,10 +185,12 @@ async def test_view_addressed_transfer_carries_no_view_caveat(
 
 
 async def test_view_scoped_records_are_flagged(db_session: AsyncSession, monkeypatch: Any) -> None:
-    """Records pinned to a view aren't served to every client — say so."""
-    group, _server, zone = await _group_server_zone(
+    """Records pinned to a view aren't served to every client — say so, when
+    the transfer cannot be addressed to their view (#6024)."""
+    group, server, zone = await _group_server_zone(
         db_session, server_name="ns1", zone_name="partial.example.com."
     )
+    server.agent_id = None
     view = DNSView(group_id=group.id, name="internal", match_clients=["10.0.0.0/8"])
     db_session.add(view)
     await db_session.flush()
@@ -638,10 +640,12 @@ async def test_missing_view_scoped_record_is_not_behind(
     db_session: AsyncSession, monkeypatch: Any
 ) -> None:
     """An unviewed zone's view-scoped record is served to its view only, so a
-    transfer may not return it: that is no evidence the server is behind."""
+    transfer not addressed to that view may not return it: that is no evidence
+    the server is behind. (An addressed one is, #6024.)"""
     group, server, zone = await _group_server_zone(
         db_session, server_name="ns1", zone_name="scoped.example.com."
     )
+    server.agent_id = None
     view = DNSView(group_id=group.id, name="internal")
     db_session.add(view)
     await db_session.flush()

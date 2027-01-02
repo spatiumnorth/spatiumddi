@@ -44,7 +44,7 @@ async def _hist(db: AsyncSession, ip: IPAddress) -> IpMacHistory:
 @pytest.mark.asyncio
 async def test_record_mac_history_flags_randomized(db_session: AsyncSession) -> None:
     ip = await _ip(db_session)
-    await record_mac_history(db_session, ip.id, RANDOM_MAC)
+    await record_mac_history(db_session, ip.id, RANDOM_MAC, source="ipam")
     row = await _hist(db_session, ip)
     assert row.is_randomized is True
 
@@ -57,7 +57,7 @@ async def test_record_mac_history_classifies_allowlisted(db_session: AsyncSessio
     ip = await _ip(db_session)
     db_session.add(MACAllowlist(mac_address=GLOBAL_MAC))
     await db_session.flush()
-    await record_mac_history(db_session, ip.id, GLOBAL_MAC)
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="ipam")
     row = await _hist(db_session, ip)
     assert row.classification == "known"
     assert row.is_randomized is False
@@ -66,7 +66,7 @@ async def test_record_mac_history_classifies_allowlisted(db_session: AsyncSessio
 @pytest.mark.asyncio
 async def test_observation_heals_is_randomized(db_session: AsyncSession) -> None:
     ip = await _ip(db_session)
-    await record_mac_history(db_session, ip.id, RANDOM_MAC)
+    await record_mac_history(db_session, ip.id, RANDOM_MAC, source="ipam")
     await db_session.execute(
         update(IpMacHistory).where(IpMacHistory.ip_address_id == ip.id).values(is_randomized=False)
     )
@@ -79,13 +79,13 @@ async def test_observation_heals_is_randomized(db_session: AsyncSession) -> None
 @pytest.mark.asyncio
 async def test_conflict_keeps_acknowledged_classification(db_session: AsyncSession) -> None:
     ip = await _ip(db_session)
-    await record_mac_history(db_session, ip.id, GLOBAL_MAC)
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="ipam")
     await db_session.execute(
         update(IpMacHistory)
         .where(IpMacHistory.ip_address_id == ip.id)
         .values(classification="acknowledged")
     )
     await db_session.flush()
-    await record_mac_history(db_session, ip.id, GLOBAL_MAC)
+    await record_mac_history(db_session, ip.id, GLOBAL_MAC, source="ipam")
     await db_session.refresh(await _hist(db_session, ip))
     assert (await _hist(db_session, ip)).classification == "acknowledged"

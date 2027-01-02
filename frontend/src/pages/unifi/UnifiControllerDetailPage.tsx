@@ -23,6 +23,7 @@ import {
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 // Per-controller "what does the gateway see right now" page. Reads
 // the single-shot dashboard endpoint that joins subnets + vlans +
@@ -47,7 +48,7 @@ export function UnifiControllerDetailPage() {
     queryKey: ["unifi-dashboard", id],
     queryFn: () => unifiApi.getDashboard(id!),
     enabled: !!id,
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   const syncMut = useMutation({

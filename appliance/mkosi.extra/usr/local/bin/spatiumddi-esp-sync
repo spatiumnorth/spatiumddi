@@ -111,7 +111,7 @@ if [ "$CHECK_ONLY" = 1 ]; then
     # re-copied everything every time. ``-t`` preserves them; the
     # two-second window is because FAT stores mtimes at that resolution
     # and an exact compare would never match either.
-    drift=$(rsync -rtin --delete --modify-window=2 --no-perms --no-owner --no-group \
+    drift=$(rsync -rtin --checksum --delete --modify-window=2 --no-perms --no-owner --no-group \
         "$PRIMARY/" "$MNT/" 2>/dev/null | head -20 || true)
     if [ -n "$drift" ]; then
         echo "ESP drift:"
@@ -122,12 +122,15 @@ if [ "$CHECK_ONLY" = 1 ]; then
     exit 0
 fi
 
+# --checksum (#6071): grubenv is always 1024 bytes and FAT keeps mtimes to
+# 2 s, so a second write in quick succession looks unchanged by size + time
+# and would never reach ESP2. The ESP is small; reading it all is cheap.
 # -rt not -a: FAT carries no ownership or symlinks, so preserving those
 # is both impossible and a source of spurious "changed" results — but
 # TIMES must be preserved or the quick check has nothing to match on.
 # --delete so a file removed from the primary (an old kernel) does not
 # linger on the mirror and get booted.
-if rsync -rt --delete --modify-window=2 --no-perms --no-owner --no-group \
+if rsync -rt --checksum --delete --modify-window=2 --no-perms --no-owner --no-group \
         "$PRIMARY/" "$MNT/" 2>>"$LOG"; then
     sync
     log "ESP2 synced from $PRIMARY"

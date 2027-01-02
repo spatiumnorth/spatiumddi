@@ -98,7 +98,10 @@ describe("route detail and BMP pre-policy", () => {
     const get = detail([path("a", "pre_policy", [65002])]);
     await openRow(table);
     await vi.waitFor(() => expect(get).toHaveBeenCalled());
-    expect(get.mock.calls[0]).toEqual(["10.99.0.0/24", { pre_policy: asked }]);
+    expect(get.mock.calls[0]).toEqual([
+      "10.99.0.0/24",
+      { pre_policy: asked, withdrawn: false },
+    ]);
   });
 
   it("labels a pre-policy path and names no winner from it", async () => {

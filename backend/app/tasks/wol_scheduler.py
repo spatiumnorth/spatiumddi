@@ -45,12 +45,11 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.orm import selectinload
 
 from app.celery_app import celery_app
 from app.db import task_session
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.wol_schedule import (
     STATUS_FAILED,
     STATUS_IN_PROGRESS,
@@ -66,9 +65,14 @@ from app.models.wol_schedule import (
     WolSchedule,
 )
 from app.services.feature_modules import get_enabled_modules
+from app.services.time_bound_grants import load_user_with_grants
 from app.services.wol_scheduler.dispatch import dispatch_wol_targets
 from app.services.wol_scheduler.gating import gate_verdict, load_gate_calendar_events
-from app.services.wol_scheduler.resolver import WakeTarget, resolve_wol_targets
+from app.services.wol_scheduler.resolver import (
+    SKIP_NO_PERMISSION,
+    WakeTarget,
+    resolve_wol_targets,
+)
 from app.services.wol_scheduler.schedule import (
     InvalidCronExpression,
     InvalidTimezone,
@@ -204,6 +208,7 @@ def _write_audit(
     new_value: dict[str, Any],
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None = None,
     error_detail: str | None = None,
 ) -> None:
     """Append one append-only audit row for a fire (non-negotiable #4).
@@ -219,6 +224,7 @@ def _write_audit(
             resource_display=schedule.name,
             user_id=actor_id,
             user_display_name=actor_display,
+            auth_source=actor_source or "local",
             result=result_state,
             new_value=new_value,
             error_detail=error_detail,
@@ -227,22 +233,11 @@ def _write_audit(
 
 
 async def _load_owner(db: AsyncSession, schedule: WolSchedule) -> User | None:
-    """Load the schedule owner with groups → roles eager-loaded.
-
-    The resolver enforces the owner's readable-subnet scope (non-negotiable
-    #3) via the synchronous ``user_has_permission`` RBAC walk, which touches
-    ``user.groups`` / ``group.roles`` — those must be eager-loaded or the walk
-    raises on an async lazy load.
-    """
+    """The schedule owner, with what the resolver's permission walk reads
+    (groups, roles and live time-bound grants, #6875)."""
     if schedule.created_by_user_id is None:
         return None
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == schedule.created_by_user_id)
-        )
-    ).scalar_one_or_none()
+    return await load_user_with_grants(db, schedule.created_by_user_id)
 
 
 async def run_wol_schedule(
@@ -252,6 +247,7 @@ async def run_wol_schedule(
     trigger: str,
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None = None,
     apply_gate: bool,
     resolve_user: User | None = None,
 ) -> dict[str, Any]:
@@ -354,13 +350,14 @@ async def run_wol_schedule(
                     trigger=trigger,
                     actor_id=actor_id,
                     actor_display=actor_display,
+                    actor_source=actor_source,
                 )
 
         # ── 3. Resolve the target fleet against the owner's read scope ─────
         owner = resolve_user if resolve_user is not None else await _load_owner(db, schedule)
-        if owner is None:
-            # No user to scope against (never-owned or owner deleted) — cannot
-            # safely resolve, so nothing wakes. Recorded, not silently dropped.
+        if owner is None or not owner.is_active:
+            # No user to scope against (never-owned, or the owner is deleted or
+            # disabled), so nothing wakes. Recorded, not silently dropped.
             return await _finalise_skip(
                 db,
                 schedule,
@@ -369,6 +366,7 @@ async def run_wol_schedule(
                 trigger=trigger,
                 actor_id=actor_id,
                 actor_display=actor_display,
+                actor_source=actor_source,
                 error="schedule owner unavailable for permission scoping",
             )
 
@@ -392,15 +390,25 @@ async def run_wol_schedule(
             )
 
         if not resolved.wakes:
+            # A missing grant is its own reason (#6868): "empty target set"
+            # sends the reader back to the selector, which may well be right.
+            reason = SKIP_EMPTY_TARGET_SET
+            refusal = None
+            if resolved.missing_permission:
+                reason = SKIP_NO_PERMISSION
+                who = "The schedule's owner" if resolve_user is None else "The user who ran this"
+                refusal = f"{who} lacks '{resolved.missing_permission}', which waking a host takes."
             return await _finalise_skip(
                 db,
                 schedule,
                 run,
-                skip_reason=SKIP_EMPTY_TARGET_SET,
+                skip_reason=reason,
                 trigger=trigger,
                 actor_id=actor_id,
                 actor_display=actor_display,
+                actor_source=actor_source,
                 skipped_count=len(resolved.skipped),
+                error=refusal,
             )
 
         # ── 4. Dispatch — reuse the #533 send path via the dispatch loop ───
@@ -492,6 +500,7 @@ async def run_wol_schedule(
             },
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
         )
         # Snapshot the enqueue inputs BEFORE commit — ``expire_on_commit`` blanks
         # the ORM instances, and a post-commit attribute read would trip an async
@@ -544,6 +553,7 @@ async def run_wol_schedule(
             new_value={"trigger": trigger, "target_count": 0},
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
             error_detail=str(exc),
         )
         await db.commit()
@@ -574,11 +584,12 @@ async def _finalise_skip(
     trigger: str,
     actor_id: uuid.UUID | None,
     actor_display: str,
+    actor_source: str | None = None,
     skipped_count: int = 0,
     error: str | None = None,
 ) -> dict[str, Any]:
-    """Persist a run-level skip (gate / empty-target-set): stamp the run +
-    schedule mirror, re-stamp ``next_run_at``, audit, commit.
+    """Persist a run-level skip (gate, empty target set or missing grant):
+    stamp the run + schedule mirror, re-stamp ``next_run_at``, audit, commit.
 
     A gated occurrence is visible history — "skipped because holiday" is a real
     ``wol_run`` row, not a no-op — and ``next_run_at`` still advances.
@@ -612,6 +623,7 @@ async def _finalise_skip(
         },
         actor_id=actor_id,
         actor_display=actor_display,
+        actor_source=actor_source,
         error_detail=error,
     )
     await db.commit()
@@ -624,6 +636,7 @@ async def _finalise_skip(
         "sent": 0,
         "skipped": skipped_count,
         "failed": 0,
+        **({"error": error} if error else {}),
     }
 
 
@@ -633,6 +646,7 @@ async def run_schedule_now(
     trigger: str = "manual",
     actor_id: uuid.UUID | None = None,
     actor_display: str = "system",
+    actor_source: str | None = None,
     apply_gate: bool = False,
     resolve_user: User | None = None,
     db: AsyncSession | None = None,
@@ -661,6 +675,7 @@ async def run_schedule_now(
             trigger=trigger,
             actor_id=actor_id,
             actor_display=actor_display,
+            actor_source=actor_source,
             apply_gate=apply_gate,
             resolve_user=resolve_user,
         )

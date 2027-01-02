@@ -227,6 +227,15 @@ async def lookup_whois_domain(
                     "error": f"{source.upper()} lookup failed: {outcome.error}.",
                 }
             result = outcome.parsed
+    if result is None and await rdap_service_state(args.name) == "absent":
+        tld = args.name.strip().rstrip(".").rsplit(".", 1)[-1].lower()
+        return {
+            "name": args.name,
+            "error": (
+                f"IANA names no RDAP server for .{tld}, so registrar and expiry "
+                "are not available from here. Nothing is down."
+            ),
+        }
     if result is None:
         return {
             "name": args.name,

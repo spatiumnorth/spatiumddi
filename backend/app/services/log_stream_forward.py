@@ -48,7 +48,7 @@ from sqlalchemy import func, select, update
 from app.metrics import LOG_STREAM_DROPPED, LOG_STREAM_SENT
 from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
-from app.services import audit_forward, dispatch_db
+from app.services import audit_forward, dispatch_db, forward_status
 
 logger = structlog.get_logger(__name__)
 
@@ -395,6 +395,8 @@ async def _load_stream_targets() -> list[dict[str, Any]]:
     return [
         {
             "id": str(t.id),
+            "rev": t.modified_at,
+            "kind": t.kind,
             "name": t.name,
             "format": t.format,
             "host": t.host,
@@ -481,6 +483,7 @@ async def _deliver(tq: _TargetQueue, batch: list[dict[str, Any]]) -> None:
     counts: dict[str, int] = {}
     for event in batch:
         counts[event["stream"]] = counts.get(event["stream"], 0) + 1
+    reason = ""
     for attempt in range(1, SEND_ATTEMPTS + 1):
         try:
             await asyncio.wait_for(
@@ -488,6 +491,7 @@ async def _deliver(tq: _TargetQueue, batch: list[dict[str, Any]]) -> None:
                 timeout=SEND_TIMEOUT_S,
             )
         except Exception as exc:  # noqa: BLE001
+            reason = audit_forward._failure_reason(exc)  # noqa: SLF001
             logger.warning(
                 "log_stream_send_failed",
                 target=t.get("name"),
@@ -499,7 +503,9 @@ async def _deliver(tq: _TargetQueue, batch: list[dict[str, Any]]) -> None:
             continue
         for stream, n in counts.items():
             LOG_STREAM_SENT.labels(stream, t["name"]).inc(n)
+        forward_status.report(t, ok=True)
         return
+    forward_status.report(t, ok=False, error=reason)
     for stream, n in counts.items():
         _record_drop(tq, stream, n)
 

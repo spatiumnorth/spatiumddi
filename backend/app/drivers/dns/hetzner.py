@@ -48,20 +48,24 @@ returns ``ttl: null`` — surfaced as ``ttl=None`` on read, and on write the
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from app.drivers.dns._caa import caa_key, caa_presentation
+from app.drivers.dns._caa import caa_presentation
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
+    CloudDNSTTLNotSetError,
     CloudDNSZone,
+    joined_form,
     normalize_fqdn,
+    parse_txt_rdata,
+    rdata_key,
 )
+from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Hetzner Cloud API base. Pinned here (not configurable) — there is no
@@ -93,13 +97,14 @@ _HOSTNAME_TARGET_TYPES = {"CNAME", "NS", "PTR", "MX", "SRV"}
 # A single TXT character-string is at most 255 bytes (RFC 1035 §3.3).
 _TXT_CHUNK = 255
 
-_TXT_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
-
 
 class HetznerDNSDriver(CloudDNSDriverBase):
     """Agentless driver for Hetzner-hosted authoritative zones."""
 
     name = "hetzner"
+    honours_adopt_existing = True
+    joined_txt_on_read = True
+    zone_id_is_opaque = True
     # The Add-DNS-server modal renders + the probe requires only the token.
     credential_fields: tuple[str, ...] = ("api_token",)
 
@@ -307,12 +312,19 @@ class HetznerDNSDriver(CloudDNSDriverBase):
         )
 
     @staticmethod
-    def _txt_from_wire(value: str) -> str:
-        """Join a quoted TXT presentation value back into one plain string."""
-        parts = _TXT_STRING.findall(value or "")
-        if not parts:
+    def _wire_strings(value: str) -> list[bytes]:
+        """The character-strings of a held TXT value. A value without quotation
+        marks is one text, blanks and all."""
+        if value.strip().startswith('"'):
+            return parse_txt_rdata(value)
+        return [value.encode("utf-8")]
+
+    @classmethod
+    def _txt_from_wire(cls, value: str) -> str:
+        """The stored value for a held TXT value: its strings are kept (#7307)."""
+        if not value.strip().startswith('"'):
             return value
-        return "".join(re.sub(r"\\(.)", r"\1", p) for p in parts)
+        return txt_value(cls._wire_strings(value))
 
     @classmethod
     def _wire_value(cls, rec: RecordData) -> str:
@@ -399,6 +411,15 @@ class HetznerDNSDriver(CloudDNSDriverBase):
                 )
         return zones
 
+    async def zones_left_out(self, server: Any) -> list[str]:
+        """The secondary zones ``_list_zones`` passes over (#7577)."""
+        token = self._token(self._load_credentials(server))
+        async with self._client(token) as client:
+            zones = await self._paged(client, "/zones", "zones", _ZONES_PER_PAGE)
+        return [
+            normalize_fqdn(z["name"]) for z in zones if (z.get("mode") or "primary") != "primary"
+        ]
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:
@@ -475,9 +496,36 @@ class HetznerDNSDriver(CloudDNSDriverBase):
     ) -> None:
         if ttl is None or current.get("ttl") == ttl:
             return
-        await self._post_action(
-            client, f"{self._rrset_path(zone_fqdn, name, rtype)}/actions/change_ttl", {"ttl": ttl}
-        )
+        path = f"{self._rrset_path(zone_fqdn, name, rtype)}/actions/change_ttl"
+        try:
+            await self._post_action(client, path, {"ttl": ttl})
+        except Exception as exc:
+            # Every caller has written the values by now (#7300).
+            raise CloudDNSTTLNotSetError(exc) from exc
+
+    def _made_there(
+        self,
+        rtype: str,
+        deleted: RecordData,
+        desired: list[str],
+        current: dict[str, Any] | None,
+        zone_fqdn: str,
+    ) -> list[str]:
+        """The held values that are neither ``deleted`` nor in ``desired``.
+
+        A TXT value is ours too when only its split into strings differs: an
+        older release split it in another way, or read it as one.
+        """
+        ours = [self._wire_value(deleted), *desired]
+        keys = {rdata_key(rtype, v, zone_fqdn) for v in ours}
+        texts = {b"".join(self._wire_strings(v)) for v in ours} if rtype == "TXT" else set()
+        return [
+            self._read_value_cmp(rtype, v)
+            for r in (current or {}).get("records") or []
+            if isinstance(v := r.get("value"), str)
+            and rdata_key(rtype, v, zone_fqdn) not in keys
+            and (rtype != "TXT" or b"".join(self._wire_strings(v)) not in texts)
+        ]
 
     async def _apply_record(self, server: Any, creds: dict[str, Any], change: RecordChange) -> None:
         token = self._token(creds)
@@ -492,10 +540,27 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             # #783 — the complete desired set is known: converge the RRset
             # to exactly that in one write. Replaying the op is harmless.
             if change.rrset is not None:
-                desired = [self._wire_value(r) for r in change.rrset.as_records(rec)]
-                desired = list(dict.fromkeys(desired))  # API refuses duplicates
                 ttl = change.rrset.ttl if change.rrset.ttl is not None else rec.ttl
                 current = await self._get_rrset(client, zone_fqdn, name, rtype)
+                members = change.rrset.as_records(rec)
+                if rtype == "TXT":
+                    held_strings = [
+                        self._wire_strings(r.get("value") or "")
+                        for r in (current or {}).get("records") or []
+                    ]
+                    members = self._as_held(
+                        rec, members, held_strings, deleting=change.op == "delete"
+                    )
+                desired = [self._wire_value(r) for r in members]
+                # The API refuses a value twice, in any spelling.
+                desired = self._distinct_rdata(rtype, desired, zone_fqdn)
+                if change.op == "delete":
+                    # Only ours goes: a value made there by hand stays, as at
+                    # the other providers.
+                    kept = self._made_there(rtype, rec, desired, current, zone_fqdn)
+                    if kept and not desired:
+                        ttl = None  # the TTL of what is left is not ours to set
+                    desired += kept
                 if not desired:
                     if current is not None:
                         await self._delete_rrset(client, zone_fqdn, name, rtype)
@@ -521,18 +586,31 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             value = self._wire_value(rec)
             current = await self._get_rrset(client, zone_fqdn, name, rtype)
             values = [r.get("value") for r in (current or {}).get("records") or []]
-            # A held CAA value may be spelled differently from ours (a release
-            # before #2959 sent the stored value as typed, e.g. unquoted). It
-            # is the same record, and Hetzner identifies a record by its exact
-            # value, so match by CAA key and remove the HELD spelling.
-            held = value
-            if rtype == "CAA":
-                held = next(
-                    (v for v in values if isinstance(v, str) and caa_key(v) == caa_key(value)),
-                    value,
-                )
+            # A held value may be spelled differently from ours (#7328, and a
+            # CAA value a release before #2959 sent as typed). It is the same
+            # record, and Hetzner identifies a record by its exact value, so
+            # match by key and remove the HELD spelling.
+            key = rdata_key(rtype, value, zone_fqdn)
+            held = next(
+                (v for v in values if isinstance(v, str) and rdata_key(rtype, v, zone_fqdn) == key),
+                value,
+            )
 
             if change.op == "delete":
+                if held not in values and rtype == "TXT":
+                    # A value an older release stored joined (#7307): delete it
+                    # in the strings it is held in.
+                    mine = self._wire_strings(value)
+                    if joined_form(mine):
+                        text = b"".join(mine)
+                        held = next(
+                            (
+                                v
+                                for v in values
+                                if isinstance(v, str) and b"".join(self._wire_strings(v)) == text
+                            ),
+                            held,
+                        )
                 if current is None or held not in values:
                     return  # idempotent delete — nothing to remove
                 if values == [held]:
@@ -559,6 +637,13 @@ class HetznerDNSDriver(CloudDNSDriverBase):
             await self._set_ttl_if_needed(client, zone_fqdn, name, rtype, current, rec.ttl)
 
     # ── Zone writes ─────────────────────────────────────────────────────
+    async def _zone_is_there(self, client: httpx.AsyncClient, zone_fqdn: str) -> bool:
+        resp = await client.get(f"/zones/{self._zone_ref(zone_fqdn)}")
+        if self._status(resp) == 404:
+            return False
+        self._unwrap(resp)
+        return True
+
     async def _apply_zone(
         self,
         server: Any,
@@ -567,6 +652,7 @@ class HetznerDNSDriver(CloudDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
+        adopt_existing: bool = False,
     ) -> bool | None:
         token = self._token(creds)
         zone_fqdn = normalize_fqdn(getattr(zone, "name", ""))
@@ -578,10 +664,21 @@ class HetznerDNSDriver(CloudDNSDriverBase):
                     "/zones",
                     json={"name": zone_fqdn.rstrip("."), "mode": "primary"},
                 )
-                await self._wait_action(client, self._unwrap(resp))
+                try:
+                    body = self._unwrap(resp)
+                except CloudDNSError:
+                    # #7114 — refused: is the zone in this project already?
+                    if not await self._zone_is_there(client, zone_fqdn):
+                        raise
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    return self._take_existing_zone(server, zone_fqdn, live, adopt_existing)
+                await self._wait_action(client, body)
                 return True
 
             if op == "delete":
+                if await self._zone_is_there(client, zone_fqdn):
+                    live = await self._live_records(server, creds, zone_fqdn)
+                    self._refuse_unmanaged_delete(zone_fqdn, live, managed_records)
                 resp = await self._send(client, "delete", f"/zones/{self._zone_ref(zone_fqdn)}")
                 if self._status(resp) == 404:
                     return False

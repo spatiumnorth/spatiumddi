@@ -511,6 +511,7 @@ async def test_connection(
                 "connection_type": body.connection_type,
                 "endpoint": body.endpoint,
                 "client_key_pem": body.client_key_pem,
+                "ca_bundle_pem": body.ca_bundle_pem,
             },
             destination=("connection_type", "endpoint"),
             secrets={"client_key_pem": stored.client_key_encrypted},

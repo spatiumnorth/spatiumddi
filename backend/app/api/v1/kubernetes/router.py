@@ -46,6 +46,7 @@ from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
 from app.models.kubernetes import KubernetesCluster
 from app.services.dns.bundle_dirty import mark_integration_dns_released
+from app.services.dns.mirror_record_ops import queue_target_record_deletes
 from app.services.integration_ownership import release_integration_rows
 
 router = APIRouter(
@@ -680,6 +681,16 @@ async def delete_cluster(cluster_id: uuid.UUID, db: DB, user: SuperAdmin) -> Non
     c = await db.get(KubernetesCluster, cluster_id)
     if c is None:
         raise HTTPException(status_code=404, detail="Cluster not found")
+    # #2287 — hand back operator-made rows in mirrored subnets / blocks before
+    # the FK cascade can destroy them.
+    await release_integration_rows(
+        db, own_fk="kubernetes_cluster_id", target_id=c.id, user=user, target_name=c.name
+    )
+    # #7141 — queue the record deletes while the rows are still there.
+    await queue_target_record_deletes(db, own_fk="kubernetes_cluster_id", target_id=c.id)
+    # #2288 — the DNS rows cascade in the database; mark their groups' bundles dirty.
+    await mark_integration_dns_released(db, own_fk="kubernetes_cluster_id", target_id=c.id)
+    # Last: the audit chain lock comes after the zone rows (#3503).
     _audit(
         db,
         user=user,
@@ -687,13 +698,6 @@ async def delete_cluster(cluster_id: uuid.UUID, db: DB, user: SuperAdmin) -> Non
         cluster_id=c.id,
         cluster_name=c.name,
     )
-    # #2287 — hand back operator-made rows in mirrored subnets / blocks before
-    # the FK cascade can destroy them.
-    await release_integration_rows(
-        db, own_fk="kubernetes_cluster_id", target_id=c.id, user=user, target_name=c.name
-    )
-    # #2288 — the DNS rows cascade in the database; mark their groups' bundles dirty.
-    await mark_integration_dns_released(db, own_fk="kubernetes_cluster_id", target_id=c.id)
     await db.delete(c)
     await db.commit()
 
@@ -757,7 +761,11 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )
@@ -823,7 +831,11 @@ async def detect_cidrs(body: DetectCIDRsRequest, db: DB, _: SuperAdmin) -> Detec
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )

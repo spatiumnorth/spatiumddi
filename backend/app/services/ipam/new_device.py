@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -51,6 +51,12 @@ _KNOWN_FLEET_STATUSES: frozenset[str] = frozenset({"allocated", "reserved", "sta
 CLASSIFICATION_NEW = "new"
 CLASSIFICATION_ACKNOWLEDGED = "acknowledged"
 CLASSIFICATION_KNOWN = "known"
+
+# ``ip_mac_history.source`` values for a MAC an operator typed: an IPAM edit or
+# a reservation. The ``unifi`` / ``proxmox`` mirrors are neither typed nor one of
+# ``mac_history.OBSERVED_SOURCES``: nobody typed those, but SpatiumDDI did not
+# see them on the network either.
+TYPED_SOURCES = frozenset({"ipam", "dhcp_static"})
 
 # Well-known virtualisation / container OUIs seeded (disabled by default, the
 # operator enables what applies) so a hypervisor or Docker host spinning up VMs
@@ -174,6 +180,18 @@ async def classify_mac(
     return CLASSIFICATION_NEW
 
 
+def not_merely_typed() -> ColumnElement[bool]:
+    """Keep a MAC only typed on an address out of the ``new`` queue (#6037).
+
+    Nothing has seen it, so it is not a new device. ``known`` / ``acknowledged``
+    rows stay whatever their source: they are also the address's MAC history.
+    """
+    return or_(
+        IpMacHistory.classification != CLASSIFICATION_NEW,
+        IpMacHistory.source.not_in(TYPED_SOURCES),
+    )
+
+
 # ── Counts (shared by the REST summary endpoint + the MCP count tool) ───────
 
 
@@ -210,6 +228,7 @@ async def new_device_counts(db: AsyncSession) -> dict[str, int]:
             # Inner joins: an address always has a subnet, and a subnet in
             # the Trash takes its sightings out of the counts (#3492).
             .join(Subnet, Subnet.id == IPAddress.subnet_id)
+            .where(not_merely_typed())
         )
     ).one()
     allowlist = (await db.execute(select(func.count()).select_from(MACAllowlist))).scalar_one()

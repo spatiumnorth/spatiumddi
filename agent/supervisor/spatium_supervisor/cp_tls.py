@@ -23,6 +23,13 @@ The model:
   control plane's list of served certificates, signed by the appliance CA
   whose certificate it received at approval, over a connection to the NEW
   certificate, and re-pins only if the CA vouches for it.
+* **A control-plane node asks its own cluster (#7255).** The CA can be unable
+  to vouch: its key is unreadable, or it was regenerated or restored and this
+  supervisor still holds the old certificate, and the new one only arrives in
+  a heartbeat. A node of the control plane's cluster then takes the served
+  certificates from a ConfigMap read through its own Kubernetes API, a
+  channel it already trusts. A remote appliance has no such source: it keeps
+  refusing until somebody runs ``spatium-pair`` on it.
 * **Check the first-contact pin once approved.** Trust on first use is only
   as good as that first contact. Once the CA arrives, the supervisor checks
   that the certificate it pinned is one the CA vouches for, and says so
@@ -77,6 +84,9 @@ PIN_SET_ALGORITHM = "rsa-pss-sha256"
 #: rotation cannot be replayed afterwards to vouch for a retired certificate.
 PIN_SET_MAX_AGE = timedelta(days=1)
 _PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+#: Where the control plane's api publishes the certificates it serves, in the
+#: cluster it runs in (#7255). Name shared with the backend's ``tls_pins``.
+SERVED_CERTS_CONFIGMAP = "spatium-appliance-served-certs"
 _CONNECT_TIMEOUT_S = 10.0
 
 # The pin file is read by every proxy thread and written by the main loop.
@@ -415,7 +425,11 @@ def _verify_signed(
     if issued.tzinfo is None:
         issued = issued.replace(tzinfo=UTC)
     if abs((now or datetime.now(UTC)) - issued) > PIN_SET_MAX_AGE:
-        raise PinSetError(f"the signed list was issued at {issued.isoformat()}, too long ago")
+        raise PinSetError(
+            f"the signed list was issued at {issued.isoformat()}, more than a day from this "
+            f"appliance's clock ({(now or datetime.now(UTC)).isoformat()}). Check the clock on "
+            "this appliance and on the control plane before replacing any certificate"
+        )
     return vouched, pems
 
 
@@ -540,6 +554,75 @@ def refresh_pin_if_due(state_dir: Path, url: str, *, now: float | None = None) -
         )
 
 
+def _cluster_serves(fingerprint: str) -> bool:
+    """Whether this node's OWN cluster says the control plane serves the
+    certificate with ``fingerprint`` (#7255).
+
+    Only a node of the control plane's cluster is asked at all. The answer
+    comes from the local Kubernetes API, verified against the cluster's CA,
+    never from the server that presented the certificate. A copy older than
+    :data:`PIN_SET_MAX_AGE` is ignored, as an old signed list is.
+    """
+    from . import appliance_state, k8s_api
+
+    if not appliance_state.is_control_plane_member():
+        return False
+    data = k8s_api.read_configmap(SERVED_CERTS_CONFIGMAP)
+    if data is None:
+        return False
+    try:
+        issued = datetime.fromisoformat(data["issued_at"])
+        if issued.tzinfo is None:
+            issued = issued.replace(tzinfo=UTC)
+        if abs(datetime.now(UTC) - issued) > PIN_SET_MAX_AGE:
+            log.warning("supervisor.tls.cluster_certificates_stale", issued_at=data["issued_at"])
+            return False
+        return fingerprint in _pinned_fingerprints(data["served.pem"])
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def _adopt_from_cluster(state_dir: Path, presented: str, old: str | None) -> bool:
+    """Pin ``presented`` when this node's own cluster lists it. Caller holds
+    ``_lock``."""
+    new_fp = cert_sha256(presented)
+    if not _cluster_serves(new_fp):
+        return False
+    _save_pins(state_dir, presented)
+    log.info(
+        "supervisor.tls.repinned_from_cluster",
+        old=display_fingerprint(cert_sha256(old)) if old else None,
+        new=display_fingerprint(new_fp),
+        detail=(
+            "The appliance CA could not vouch for this certificate. This node's own "
+            "cluster lists it as the one the control plane serves."
+        ),
+    )
+    return True
+
+
+def _rejected_pin_reason(presented: str, now: datetime) -> str:
+    """Why the pinned certificate fails verification, so that a wrong clock is
+    not answered with a replaced certificate."""
+    cert = _certs(presented)[0]
+    start, end = cert.not_valid_before_utc, cert.not_valid_after_utc
+    clock = f"this appliance's clock says {now.isoformat(timespec='seconds')}"
+    if now < start:
+        return (
+            f"its validity starts {start.isoformat()} and {clock}: the clock is behind. Fix "
+            "the time (NTP) on this appliance; replacing the certificate does not help."
+        )
+    if now > end:
+        return (
+            f"it expired {end.isoformat()} and {clock}. If that time is right, renew or "
+            "replace it under Appliance -> Fleet -> Web UI Certificate; if not, fix the clock."
+        )
+    return (
+        f"it is inside its validity period and {clock}, so see the handshake error in the "
+        "line before this one."
+    )
+
+
 def try_repin(state_dir: Path, url: str) -> bool:
     """After a verification failure: adopt the new certificate if the CA
     vouches for it. Returns True when the pin changed."""
@@ -565,9 +648,8 @@ def try_repin(state_dir: Path, url: str) -> bool:
                 sha256=display_fingerprint(new_fp),
                 detail=(
                     "The control plane presents the pinned certificate, yet the "
-                    "handshake still fails verification: most likely it has "
-                    "expired. Renew or replace it under Appliance -> Fleet -> "
-                    "Web UI Certificate."
+                    "handshake still fails verification: "
+                    + _rejected_pin_reason(presented, datetime.now(UTC))
                 ),
             )
             return False
@@ -594,13 +676,22 @@ def try_repin(state_dir: Path, url: str) -> bool:
         try:
             vouched = _fetch_vouched(target, presented, ca_pem)
         except (PinSetError, httpx.HTTPError) as exc:
+            if _adopt_from_cluster(state_dir, presented, old):
+                return True
             log.error(
                 "supervisor.tls.repin_refused",
                 presented=display_fingerprint(new_fp),
                 reason=str(exc),
+                hint=(
+                    "If the appliance CA was regenerated, its key is unreadable, or the "
+                    "control plane was rebuilt, this appliance cannot verify the new "
+                    "certificate by itself: run spatium-pair on its console."
+                ),
             )
             return False
         if new_fp not in vouched:
+            if _adopt_from_cluster(state_dir, presented, old):
+                return True
             log.error(
                 "supervisor.tls.certificate_not_vouched",
                 presented=display_fingerprint(new_fp),

@@ -40,6 +40,7 @@ import { IPAddressPicker } from "@/components/IPAddressPicker";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 
 // DICOM AE Title registry (issue #723, part of #543). Registry only —
 // nothing on this page opens a DICOM association, and nothing here holds
@@ -303,6 +304,7 @@ export function DICOMPage() {
               <Pager
                 page={page}
                 total={total}
+                answered={aesQ.data !== undefined && !aesQ.isFetching}
                 pageSize={PAGE_SIZE}
                 onChange={setPage}
               />
@@ -901,7 +903,7 @@ const ACTION_CLS: Record<string, string> = {
   error: "text-destructive",
 };
 
-function ImportModal({ onClose }: { onClose: () => void }) {
+export function ImportModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const [csvText, setCsvText] = useState("");
   const [columnMap, setColumnMap] = useState<Record<string, string>>({
@@ -909,7 +911,6 @@ function ImportModal({ onClose }: { onClose: () => void }) {
   });
   const [overwrite, setOverwrite] = useState(false);
   const [error, setError] = useState("");
-  const [preview, setPreview] = useState<DICOMAEImportPreview | null>(null);
   const [committed, setCommitted] = useState<DICOMAEImportCommit | null>(null);
 
   const body = (): DICOMAEImportRequest => ({
@@ -920,21 +921,31 @@ function ImportModal({ onClose }: { onClose: () => void }) {
     overwrite_existing: overwrite,
   });
 
+  // #6913 — the preview lasts only while the request stays as it was.
+  const [preview, beginPreview] = usePreviewResult<
+    DICOMAEImportRequest,
+    DICOMAEImportPreview
+  >(body());
+
   const previewMut = useMutation({
-    mutationFn: () => dicomApi.importPreview(body()),
-    onSuccess: (res) => {
-      setPreview(res);
+    mutationFn: (
+      req: PreviewRequest<DICOMAEImportRequest, DICOMAEImportPreview>,
+    ) => dicomApi.importPreview(req.settings),
+    onSuccess: (res, req) => {
+      if (!req.accept(res)) return;
       setCommitted(null);
       setError("");
     },
-    onError: (e) => {
-      setPreview(null);
-      setError(formatApiError(e, "Preview failed"));
+    onError: (e, req) => {
+      if (req.current()) setError(formatApiError(e, "Preview failed"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () => dicomApi.importCommit(body()),
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return dicomApi.importCommit(preview.settings);
+    },
     onSuccess: (res) => {
       setCommitted(res);
       setError("");
@@ -943,134 +954,140 @@ function ImportModal({ onClose }: { onClose: () => void }) {
     onError: (e) => setError(formatApiError(e, "Import failed")),
   });
 
-  const rows = committed?.rows ?? preview?.rows ?? [];
+  const rows = committed?.rows ?? preview?.value.rows ?? [];
 
   return (
     <Modal title="Import DICOM AE table" onClose={onClose} wide>
       <div className="space-y-3">
-        <p className="text-xs text-muted-foreground">
-          Paste the estate&rsquo;s existing AE table. Rows key on the{" "}
-          <strong>AE Title</strong>, not the address — that is the identity
-          DICOM cares about. A blank address registers the title as a
-          reservation rather than failing; a <em>supplied</em> address IPAM does
-          not know is reported as a row error. Nothing is written until you
-          commit.
-        </p>
-
-        <Field label="CSV">
-          <textarea
-            className={`${inputCls} min-h-[140px] font-mono text-xs`}
-            value={csvText}
-            onChange={(e) => setCsvText(e.target.value)}
-            placeholder={"AE Title,IP,Port,Class\nCT1_RAD,10.30.0.5,104,CT"}
-          />
-        </Field>
-
-        <div>
-          <p className="mb-1 text-xs font-medium text-muted-foreground">
-            Column mapping — the header text in your file for each field
+        <fieldset disabled={commitMut.isPending} className="min-w-0 space-y-3">
+          <p className="text-xs text-muted-foreground">
+            Paste the estate&rsquo;s existing AE table. Rows key on the{" "}
+            <strong>AE Title</strong>, not the address — that is the identity
+            DICOM cares about. A blank address registers the title as a
+            reservation rather than failing; a <em>supplied</em> address IPAM
+            does not know is reported as a row error. Nothing is written until
+            you commit.
           </p>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-            {IMPORT_FIELDS.map((f) => (
-              <label key={f.key} className="block space-y-1 text-xs">
-                <span className="block text-muted-foreground">
-                  {f.label}
-                  {f.required ? " *" : ""}
-                </span>
-                <input
-                  className="w-full rounded-md border bg-background px-2 py-1 text-sm"
-                  value={columnMap[f.key] ?? ""}
-                  onChange={(e) =>
-                    setColumnMap((m) => ({ ...m, [f.key]: e.target.value }))
-                  }
-                  placeholder={f.required ? "required" : "leave blank to skip"}
-                />
-              </label>
-            ))}
+
+          <Field label="CSV">
+            <textarea
+              className={`${inputCls} min-h-[140px] font-mono text-xs`}
+              value={csvText}
+              onChange={(e) => setCsvText(e.target.value)}
+              placeholder={"AE Title,IP,Port,Class\nCT1_RAD,10.30.0.5,104,CT"}
+            />
+          </Field>
+
+          <div>
+            <p className="mb-1 text-xs font-medium text-muted-foreground">
+              Column mapping — the header text in your file for each field
+            </p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {IMPORT_FIELDS.map((f) => (
+                <label key={f.key} className="block space-y-1 text-xs">
+                  <span className="block text-muted-foreground">
+                    {f.label}
+                    {f.required ? " *" : ""}
+                  </span>
+                  <input
+                    className="w-full rounded-md border bg-background px-2 py-1 text-sm"
+                    value={columnMap[f.key] ?? ""}
+                    onChange={(e) =>
+                      setColumnMap((m) => ({ ...m, [f.key]: e.target.value }))
+                    }
+                    placeholder={
+                      f.required ? "required" : "leave blank to skip"
+                    }
+                  />
+                </label>
+              ))}
+            </div>
           </div>
-        </div>
 
-        <label className="flex cursor-pointer items-start gap-2 rounded-md border p-3 text-sm">
-          <input
-            type="checkbox"
-            checked={overwrite}
-            onChange={(e) => setOverwrite(e.target.checked)}
-            className="mt-0.5"
-          />
-          <span>
-            Overwrite existing AE Titles
-            <span className="block text-[11px] text-muted-foreground">
-              Off by default: an already-registered title is skipped. On, its
-              mapped fields are updated — columns your file doesn&rsquo;t have
-              are left alone, so a partial export can&rsquo;t blank them.
+          <label className="flex cursor-pointer items-start gap-2 rounded-md border p-3 text-sm">
+            <input
+              type="checkbox"
+              checked={overwrite}
+              onChange={(e) => setOverwrite(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              Overwrite existing AE Titles
+              <span className="block text-[11px] text-muted-foreground">
+                Off by default: an already-registered title is skipped. On, its
+                mapped fields are updated — columns your file doesn&rsquo;t have
+                are left alone, so a partial export can&rsquo;t blank them.
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
 
-        {(preview || committed) && (
-          <div className="rounded-md border">
-            <div className="flex flex-wrap gap-3 border-b px-3 py-2 text-xs">
-              {committed ? (
-                <>
-                  <span className={ACTION_CLS.create}>
-                    {committed.created} created
-                  </span>
-                  <span className={ACTION_CLS.update}>
-                    {committed.updated} updated
-                  </span>
-                  <span className={ACTION_CLS.skip}>
-                    {committed.skipped} skipped
-                  </span>
-                  <span className={ACTION_CLS.error}>
-                    {countNoun(committed.errors, "error")}
-                  </span>
-                </>
-              ) : (
-                preview && (
+          {(preview || committed) && (
+            <div className="rounded-md border">
+              <div className="flex flex-wrap gap-3 border-b px-3 py-2 text-xs">
+                {committed ? (
                   <>
                     <span className={ACTION_CLS.create}>
-                      {preview.create_count} to create
+                      {committed.created} created
                     </span>
                     <span className={ACTION_CLS.update}>
-                      {preview.update_count} to update
+                      {committed.updated} updated
                     </span>
                     <span className={ACTION_CLS.skip}>
-                      {preview.skip_count} to skip
+                      {committed.skipped} skipped
                     </span>
                     <span className={ACTION_CLS.error}>
-                      {countNoun(preview.error_count, "error")}
+                      {countNoun(committed.errors, "error")}
                     </span>
                   </>
-                )
-              )}
+                ) : (
+                  preview && (
+                    <>
+                      <span className={ACTION_CLS.create}>
+                        {preview.value.create_count} to create
+                      </span>
+                      <span className={ACTION_CLS.update}>
+                        {preview.value.update_count} to update
+                      </span>
+                      <span className={ACTION_CLS.skip}>
+                        {preview.value.skip_count} to skip
+                      </span>
+                      <span className={ACTION_CLS.error}>
+                        {countNoun(preview.value.error_count, "error")}
+                      </span>
+                    </>
+                  )
+                )}
+              </div>
+              <div className="max-h-56 overflow-auto">
+                <table className="w-full text-xs">
+                  <tbody>
+                    {rows.map((r) => (
+                      <tr key={r.line} className="border-b last:border-0">
+                        <td className="px-3 py-1 text-muted-foreground">
+                          {r.line}
+                        </td>
+                        <td className="px-3 py-1 font-mono">{r.ae_title}</td>
+                        <td className="px-3 py-1 font-mono text-muted-foreground">
+                          {r.address || "—"}
+                        </td>
+                        <td
+                          className={`px-3 py-1 ${ACTION_CLS[r.action] ?? ""}`}
+                        >
+                          {r.action}
+                        </td>
+                        <td className="px-3 py-1 text-muted-foreground">
+                          {r.reason}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-            <div className="max-h-56 overflow-auto">
-              <table className="w-full text-xs">
-                <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.line} className="border-b last:border-0">
-                      <td className="px-3 py-1 text-muted-foreground">
-                        {r.line}
-                      </td>
-                      <td className="px-3 py-1 font-mono">{r.ae_title}</td>
-                      <td className="px-3 py-1 font-mono text-muted-foreground">
-                        {r.address || "—"}
-                      </td>
-                      <td className={`px-3 py-1 ${ACTION_CLS[r.action] ?? ""}`}>
-                        {r.action}
-                      </td>
-                      <td className="px-3 py-1 text-muted-foreground">
-                        {r.reason}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
+          )}
 
-        {error && <FormError>{error}</FormError>}
+          {error && <FormError>{error}</FormError>}
+        </fieldset>
 
         <div className="flex justify-end gap-2 pt-2">
           <button
@@ -1082,8 +1099,11 @@ function ImportModal({ onClose }: { onClose: () => void }) {
           </button>
           <button
             type="button"
-            onClick={() => previewMut.mutate()}
-            disabled={!csvText.trim() || previewMut.isPending}
+            onClick={() => previewMut.mutate(beginPreview())}
+            // Off during an import: a late answer would replace its result (#6976).
+            disabled={
+              !csvText.trim() || previewMut.isPending || commitMut.isPending
+            }
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}

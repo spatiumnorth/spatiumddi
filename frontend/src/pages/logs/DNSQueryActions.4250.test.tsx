@@ -522,6 +522,117 @@ describe("Allow domain", () => {
     );
   });
 
+  // #7587: a press can fail half way, and Undo still answers for all of them.
+  const two = [
+    ["l-1", "First", "e-1"],
+    ["l-2", "Second", "e-2"],
+  ].map(([list_id, list_name, entry_id]) =>
+    hit({
+      list_id,
+      list_name,
+      entry_id,
+      entry_domain: "ads.tracker.example.com",
+      is_wildcard: false,
+      entry_source: "manual",
+    }),
+  );
+  const blockedBy = (...matches: unknown[]) => ({
+    ...none,
+    effective: matches.length ? "blocked" : "none",
+    matches,
+  });
+  const allowTwice = async () => {
+    show();
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("button", { name: /Allow domain…/ })
+          .getAttribute("aria-disabled"),
+      ).toBe("false"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Allow domain…/ }));
+    await screen.findByText("Allow domain", { selector: "h2" });
+    const press = () =>
+      act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: "Allow ads.tracker.example.com",
+          }),
+        );
+      });
+    await press();
+    return press;
+  };
+  const undo = () =>
+    act(async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    });
+  const putBackOn = () => api.addEntry.mock.calls.map((c) => c[0]);
+
+  it("Undo puts back what an earlier press removed", async () => {
+    api.match.mockResolvedValue(blockedBy(...two));
+    api.deleteEntry
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error("Network Error"));
+    api.match.mockResolvedValueOnce(blockedBy(...two));
+    api.match.mockResolvedValue(blockedBy(two[1]));
+    const press = await allowTwice();
+    await press();
+    await undo();
+    expect(putBackOn()).toEqual(["l-1", "l-2"]);
+  });
+
+  it("counts a delete whose answer was lost as its own", async () => {
+    api.match.mockResolvedValueOnce(blockedBy(two[0]));
+    api.match.mockResolvedValue(blockedBy());
+    api.deleteEntry.mockRejectedValueOnce(new Error("Network Error"));
+    const press = await allowTwice();
+    await press();
+    await undo();
+    expect(putBackOn()).toEqual(["l-1"]);
+  });
+
+  it("does not put back an entry somebody else removed", async () => {
+    api.match.mockResolvedValueOnce(blockedBy(...two));
+    api.match.mockResolvedValue(blockedBy());
+    api.deleteEntry
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce({ response: { status: 404, data: {} } });
+    const press = await allowTwice();
+    await press();
+    await undo();
+    expect(putBackOn()).toEqual(["l-1"]);
+  });
+
+  it("offers the Undo when the dialog is closed half way", async () => {
+    api.match.mockResolvedValue(blockedBy(...two));
+    api.deleteEntry
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error("Network Error"));
+    await allowTwice();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await undo();
+    expect(putBackOn()).toEqual(["l-1"]);
+  });
+
+  it("finishes an Undo that one list refused", async () => {
+    api.match.mockResolvedValue(blockedBy(...two));
+    api.addEntry
+      .mockRejectedValueOnce({
+        response: { status: 404, data: { detail: "Blocklist not found" } },
+      })
+      .mockResolvedValue({});
+    await allowTwice();
+    await undo();
+    // The list behind the refused one got its entry all the same.
+    expect(putBackOn()).toEqual(["l-1", "l-2"]);
+    expect(
+      screen.getByText(/Not put back on First: Blocklist not found/),
+    ).toBeTruthy();
+    await undo();
+    expect(putBackOn()).toEqual(["l-1", "l-2", "l-1"]);
+  });
+
   it("shows an exception-allowed name as allowed, with Block still on offer", async () => {
     api.match.mockResolvedValue({
       ...none,

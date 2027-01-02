@@ -20,12 +20,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.core.permissions import user_has_permission
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.report_schedule import ReportSchedule
 from app.services import audit_forward
 from app.services.reports_topn import (
@@ -34,6 +32,7 @@ from app.services.reports_topn import (
     compute_top_owners,
     compute_top_subnets,
 )
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -163,20 +162,9 @@ def render_text(
 async def _load_owner(db: AsyncSession, user_id: uuid.UUID | None) -> User | None:
     if user_id is None:
         return None
-    owner = (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
-    if owner is not None:
-        # Same grant set an interactive request sees (#65): an expired
-        # time-bound grant stops counting, a live one still does.
-        from app.api.deps import _load_time_bound_grants  # noqa: PLC0415
-
-        await _load_time_bound_grants(db, owner)
-    return owner
+    # Same grant set an interactive request sees (#65, #6875): an expired
+    # time-bound grant stops counting, a live one still does.
+    return await load_user_with_grants(db, user_id)
 
 
 async def execute_schedule(db: AsyncSession, sched: ReportSchedule) -> tuple[str, str | None]:

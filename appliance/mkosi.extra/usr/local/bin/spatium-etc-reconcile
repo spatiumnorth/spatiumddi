@@ -31,6 +31,9 @@ installer copied it across, in two steps:
   show the rule (see hide_live_sudoers_in_upper);
 - the normal run removes it from the merged /etc and drops live-config's
   /var markers (see remove_live_session_sudoers).
+
+And it gives the ``mdadm.conf`` of an already-installed mirror the
+``MAILADDR`` the array monitor needs (see ensure_mdadm_mailaddr).
 """
 
 from __future__ import annotations
@@ -54,6 +57,9 @@ LIVE_CONFIG_STATE = Path("/var/lib/live/config")
 # onto the target, and then into /usr/lib/etc.image — the overlay lower of
 # both slots.
 LIVE_SUDOERS_LINE = "user ALL=(ALL) NOPASSWD: ALL"
+
+# First line of the mdadm.conf spatium-install writes on a mirrored install.
+INSTALLER_MDADM_HEADER = "# Written by spatium-install"
 
 # System uid/gid range. Debian convention: 0-999 reserved for system
 # users; >= 1000 for regular accounts that the operator manages.
@@ -277,6 +283,31 @@ def remove_live_session_sudoers(etc: Path, live_config_state: Path) -> list[str]
     return removed
 
 
+def ensure_mdadm_mailaddr(etc: Path) -> bool:
+    """Add ``MAILADDR root`` to an installer-written mdadm.conf without one.
+
+    Installers before #6049 wrote neither MAILADDR nor PROGRAM, and
+    ``mdadm --monitor`` exits 1 without one, so the daily
+    mdmonitor-oneshot.service fails on every mirrored install. The file is
+    in the overlay upper, which a slot upgrade keeps, so only an edit here
+    reaches it. A file the installer did not write is the operator's own.
+    """
+    conf = etc / "mdadm" / "mdadm.conf"
+    if not conf.is_file():
+        return False
+    text = conf.read_text()
+    if not text.startswith(INSTALLER_MDADM_HEADER):
+        return False
+    keywords = {line.split()[0].upper() for line in text.splitlines() if line.split()}
+    if keywords & {"MAILADDR", "PROGRAM"}:
+        return False
+    with conf.open("a") as f:
+        if not text.endswith("\n"):
+            f.write("\n")
+        f.write("MAILADDR root\n")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         format="spatium-etc-reconcile: %(message)s",
@@ -330,6 +361,12 @@ def main(argv: list[str] | None = None) -> int:
         # Never fail the boot over this; the account merge above is what
         # the rest of sysinit depends on. The next boot tries again.
         logging.warning("could not remove live-session leftovers: %s", exc)
+
+    try:
+        if ensure_mdadm_mailaddr(ETC):
+            logging.info("added MAILADDR to mdadm.conf for the array monitor")
+    except (OSError, UnicodeDecodeError) as exc:
+        logging.warning("could not add MAILADDR to mdadm.conf: %s", exc)
     return 0
 
 

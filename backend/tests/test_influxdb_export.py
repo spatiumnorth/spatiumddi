@@ -98,6 +98,23 @@ def test_empty_tag_values_are_dropped() -> None:
     assert "b=x" in line
 
 
+@pytest.mark.parametrize(
+    ("name", "rendered"),
+    [
+        pytest.param("Branch\\", "m,a=Branch,z=1 v=1i 1", id="one-backslash"),
+        pytest.param("Branch\\\\\\", "m,a=Branch,z=1 v=1i 1", id="three-backslashes"),
+        pytest.param("\\", "m,z=1 v=1i 1", id="only-backslash"),
+        pytest.param("DOM\\user", "m,a=DOM\\user,z=1 v=1i 1", id="inner-backslash-kept"),
+        pytest.param("Branch\\\n", "m,a=Branch\\\\ ,z=1 v=1i 1", id="before-newline"),
+    ],
+)
+def test_a_tag_never_ends_in_a_backslash(name: str, rendered: str) -> None:
+    """#6685 — a trailing backslash escapes the separator after it, and
+    InfluxDB refuses the whole batch."""
+    point = Point(measurement="m", tags={"a": name, "z": "1"}, fields={"v": 1}, timestamp=1)
+    assert render_point(point) == rendered
+
+
 def test_newlines_cannot_terminate_a_point_early() -> None:
     line = render_point(
         Point(

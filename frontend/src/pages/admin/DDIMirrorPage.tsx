@@ -36,6 +36,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { secondsFieldError } from "@/lib/seconds";
+import { useTestResult } from "@/lib/testResult";
 
 /**
  * Configuration → Import → DDI mirror (#4729).
@@ -165,7 +166,7 @@ export function DDIMirrorPage() {
         </div>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-auto p-6">
+      <div className="flex-1 space-y-4 overflow-auto p-6 pb-24">
         <div className="rounded-lg border">
           {targets.length === 0 ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
@@ -814,30 +815,36 @@ function TargetModal({
     String(target?.sync_interval_seconds ?? 900),
   );
   const [error, setError] = useState("");
-  const [testResult, setTestResult] = useState<DDIMirrorTestResult | null>(
-    null,
-  );
 
   // A moved address or user needs the stored password entered again.
   const reask = useCredentialReask(
     { baseUrl, username },
     target && { baseUrl: target.base_url, username: target.username },
     () => setPassword(""),
+    target && {
+      stored: { verifyTls: target.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(target?.password_present);
 
+  const testBody = {
+    target_id: target?.id,
+    base_url: baseUrl || undefined,
+    api_version: apiVersion,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    username: username || undefined,
+    password: password || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<DDIMirrorTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      ddiMirrorApi.testConnection({
-        target_id: target?.id,
-        base_url: baseUrl || undefined,
-        api_version: apiVersion,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        username: username || undefined,
-        password: password || undefined,
-      }),
-    onSuccess: setTestResult,
+    mutationFn: () => ddiMirrorApi.testConnection(testBody),
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
         ok: false,
@@ -982,6 +989,7 @@ function TargetModal({
           </Field>
           <Field label="Password" hint={mustEnter ? reask.hint : undefined}>
             <input
+              autoComplete="new-password"
               type="password"
               className={inputCls}
               value={password}

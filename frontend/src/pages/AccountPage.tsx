@@ -84,7 +84,8 @@ function MfaPanel() {
   // #1241 / #1354 — starting an enrolment needs a step-up: a password
   // (local, or checked at the account's own LDAP / RADIUS / TACACS+
   // provider), a forced re-login at the OIDC / SAML IdP, or — only when the
-  // provider is gone or off — a recent sign-in.
+  // provider is gone — a recent sign-in. A provider that is turned off allows
+  // no enrolment at all.
   const needsPassword =
     status?.enrol_requires === "password" ||
     status?.enrol_requires === "provider_password";
@@ -107,7 +108,7 @@ function MfaPanel() {
   const reauthResult = params.get("mfa_reauth");
   const handled = useRef(false);
   const [reauthFailed, setReauthFailed] = useState<
-    "failed" | "no_password" | null
+    "failed" | "no_password" | "automatic" | null
   >(null);
   useEffect(() => {
     if (!reauthResult || handled.current || !status) return;
@@ -123,10 +124,13 @@ function MfaPanel() {
     if (reauthResult === "ok") enrollBegin.mutate(undefined);
     else
       setReauthFailed(
-        reauthResult === "no_password" ? "no_password" : "failed",
+        reauthResult === "no_password" || reauthResult === "automatic"
+          ? reauthResult
+          : "failed",
       );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reauthResult, status]);
+  const providerOff = status?.enrol_requires === "provider_disabled";
   const signInTooOld =
     status?.enrol_requires === "recent_sign_in" && !status.enrol_sign_in_recent;
   // With no status there is no way to know which step-up applies, so the
@@ -181,6 +185,14 @@ function MfaPanel() {
                 start within {status?.enrol_sign_in_window_minutes} minutes.
               </p>
             )}
+            {providerOff && (
+              <p className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                Two-factor authentication can't be set up while the sign-in
+                provider of your account
+                {providerName ? <strong> ({providerName})</strong> : null} is
+                turned off. Ask an administrator to turn it on again.
+              </p>
+            )}
             {needsReauth && (
               <p className="text-xs text-muted-foreground">
                 To set up two-factor authentication you will be sent to{" "}
@@ -199,7 +211,9 @@ function MfaPanel() {
               >
                 {reauthFailed === "no_password"
                   ? "Your identity provider could not sign you in again with a password, so two-factor setup was not started. Normal sign-in still works. Ask your administrator to allow password sign-in for this application at the identity provider, then try again."
-                  : "Re-authentication did not complete, so nothing was changed. Try again."}
+                  : reauthFailed === "automatic"
+                    ? "Your identity provider signed you in automatically, without asking you for anything, so two-factor setup was not started. Normal sign-in still works. Ask your administrator to require a password or another sign-in step for this application at the identity provider, then try again."
+                    : "Re-authentication did not complete, so nothing was changed. Try again."}
               </p>
             )}
             <button
@@ -214,7 +228,8 @@ function MfaPanel() {
                 !status ||
                 enrollBegin.isPending ||
                 reauth.isPending ||
-                signInTooOld
+                signInTooOld ||
+                providerOff
               }
               className="rounded-md bg-primary px-3 py-1.5 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >

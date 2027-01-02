@@ -290,6 +290,7 @@ async def test_no_escalation_while_the_web_ui_still_admits_you(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("host_change_confirmed")
 async def test_an_unrelated_ssh_edit_while_already_locked_out_does_not_escalate(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:
@@ -316,6 +317,7 @@ async def test_an_unrelated_ssh_edit_while_already_locked_out_does_not_escalate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("host_change_confirmed")
 async def test_turning_lockdown_off_never_escalates(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:

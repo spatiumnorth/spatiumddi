@@ -1,4 +1,3 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
@@ -30,6 +29,8 @@ import {
   type ConformityTargetKind,
   formatApiError,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -109,6 +110,7 @@ export function ConformityPage() {
     },
   });
 
+  const confirmDelete = useConfirmAction<ConformityPolicy>();
   const deletePolicyMut = useMutation({
     mutationFn: (id: string) => conformityApi.deletePolicy(id),
     onSuccess: () => {
@@ -125,17 +127,11 @@ export function ConformityPage() {
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
       setEditing(copy);
     },
-    onError: (e: unknown) => {
-      alert(formatApiError(e, "Clone failed"));
-    },
   });
 
   const exportPdfMut = useMutation({
     mutationFn: (framework: string | undefined) =>
       conformityApi.exportPdf(framework),
-    onError: (e: unknown) => {
-      alert(exportErrorMessage(e, "the conformity report"));
-    },
   });
 
   const policies = policiesQ.data ?? [];
@@ -186,6 +182,11 @@ export function ConformityPage() {
       </div>
 
       <div className="flex-1 overflow-auto p-6 space-y-6">
+        {exportPdfMut.error && (
+          <FormError className="text-sm">
+            {exportErrorMessage(exportPdfMut.error, "the conformity report")}
+          </FormError>
+        )}
         {/* Summary cards */}
         <SummaryRibbon
           summary={summary}
@@ -198,8 +199,8 @@ export function ConformityPage() {
         <section className="space-y-2">
           <h2 className="text-sm font-semibold">Policies</h2>
           <FormError className="text-sm">
-            {deletePolicyMut.error
-              ? formatApiError(deletePolicyMut.error, "Delete failed")
+            {cloneMut.error
+              ? formatApiError(cloneMut.error, "Clone failed")
               : null}
           </FormError>
           <div className="overflow-hidden rounded-lg border bg-card">
@@ -345,15 +346,7 @@ export function ConformityPage() {
                             title="Delete"
                             aria-label="Delete"
                             onClick={() => {
-                              deletePolicyMut.reset();
-                              if (
-                                confirm(
-                                  `Delete policy "${p.name}"? This removes the policy and every evaluation result it produced.`,
-                                )
-                              ) {
-                                armRemovalFocus();
-                                deletePolicyMut.mutate(p.id);
-                              }
+                              confirmDelete.ask(p);
                             }}
                             className="rounded p-1 hover:bg-accent text-destructive disabled:cursor-not-allowed disabled:opacity-50"
                             {...adminGate}
@@ -436,6 +429,24 @@ export function ConformityPage() {
           )}
         </FreshEdit>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete conformity policy"
+        message={`Delete policy "${confirmDelete.target?.name}"? This removes the policy and every evaluation result it produced.`}
+        confirmLabel={"Delete policy"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((p) => deletePolicyMut.mutateAsync(p.id))
+        }
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }

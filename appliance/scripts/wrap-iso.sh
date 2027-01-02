@@ -246,7 +246,10 @@ terminal_output console serial
 # service takes over tty1 (install wizard vs live banner).
 # cloud-init=disabled skips cloud-init in both modes since neither
 # has a NoCloud datasource attached.
-set common="boot=live components cloud-init=disabled console=tty0 console=ttyS0,115200n8"
+# noautologin (#6472): without it live-config's getty generator puts an
+# autologin as a live user "user" on tty1-tty6 and the serial console. This
+# image has no such account, so Alt+F2 never showed a prompt.
+set common="boot=live components noautologin cloud-init=disabled console=tty0 console=ttyS0,115200n8"
 
 # Quiet-console flags for the install + live entries: without these
 # the kernel + systemd spam type=1130/1131 audit records and unit

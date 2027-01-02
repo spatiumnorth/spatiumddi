@@ -39,6 +39,8 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
+import { uncoveredTitle } from "@/lib/driftTitle";
 
 // ── Page ─────────────────────────────────────────────────────────────
 
@@ -428,11 +430,7 @@ function DriftBadge({ firewall }: { firewall: FortinetFirewall }) {
   return (
     <span
       className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400"
-      title={
-        data.subnets_uncovered_cidrs.length > 0
-          ? `Uncovered: ${data.subnets_uncovered_cidrs.join(", ")}`
-          : undefined
-      }
+      title={uncoveredTitle(data)}
     >
       {data.objects_unlinked} unlinked · {data.subnets_uncovered} uncovered
     </span>
@@ -594,6 +592,11 @@ function FirewallModal({
     { host, port },
     firewall && { host: firewall.host, port: firewall.port },
     () => setApiToken(""),
+    firewall && {
+      stored: { verifyTls: firewall.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(firewall?.api_token_present);
   const [spaceId, setSpaceId] = useState(firewall?.ipam_space_id ?? "");
@@ -615,20 +618,21 @@ function FirewallModal({
   );
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<FortinetTestResult | null>(null);
+  const testBody = {
+    firewall_id: firewall?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    vdom: vdom || undefined,
+    api_token: apiToken || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<FortinetTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      fortinetApi.test({
-        firewall_id: firewall?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        vdom: vdom || undefined,
-        api_token: apiToken || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => fortinetApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

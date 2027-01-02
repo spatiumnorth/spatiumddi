@@ -1,4 +1,5 @@
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { Field } from "@/components/ui/field";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -38,6 +39,7 @@ import {
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { CredentialChip } from "@/components/CredentialChip";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // One-shot snippet operators can paste into the Tailscale admin
@@ -434,18 +436,17 @@ function TenantModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<TailscaleTestResult | null>(
-    null,
-  );
+  const testBody = {
+    tenant_id: tenant?.id,
+    tailnet: tailnet || undefined,
+    api_key: apiKey || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<TailscaleTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      tailscaleApi.testConnection({
-        tenant_id: tenant?.id,
-        tailnet: tailnet || undefined,
-        api_key: apiKey || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => tailscaleApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -458,6 +459,7 @@ function TenantModal({
 
   const saveMut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (editing) {
         const update: TailscaleTenantUpdate = {
           name,
@@ -596,6 +598,7 @@ function TenantModal({
           </Field>
           <Field label="API key">
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={apiKey}

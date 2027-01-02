@@ -15,7 +15,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
-from sqlalchemy import text as sa_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,14 +23,22 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._failover_schemas import ScopeServingResponse
 from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classes
 from app.api.v1.dhcp.pxe_profiles import refuse_if_pxe_pools_lose_class
+from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dhcp_group_channel
-from app.core.permissions import require_resource_permission
+from app.core.permissions import require_resource_permission, user_has_permission
 from app.core.update_nulls import audit_diff, snapshot
-from app.models.dhcp import DHCPPXEProfile, DHCPScope, DHCPServer, DHCPServerGroup
+from app.models.dhcp import (
+    DHCPPool,
+    DHCPPXEProfile,
+    DHCPScope,
+    DHCPServer,
+    DHCPServerGroup,
+)
 from app.models.ipam import Subnet
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteScopeArgs
 from app.services.approvals.gate import gate_or_execute
+from app.services.dhcp.kea_limits import cache_threshold_problem
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import (
     RAW_CODES_KEA,
@@ -41,6 +48,8 @@ from app.services.dhcp.option_validation import (
     validate_options,
 )
 from app.services.dhcp.radvd import validate_ra_interface
+from app.services.dhcp.scope_overlap import find_overlapping_active_scopes
+from app.services.dhcp.static_ipam import scope_alias_count
 from app.services.dhcp.windows_failover_report import scope_serving_report
 from app.services.dhcp.windows_writethrough import (
     WindowsPlacement,
@@ -243,7 +252,7 @@ def _validate_relay_addresses(v: list[str] | None) -> list[str]:
         if not addr:
             continue
         try:
-            normalized = str(ipaddress.ip_address(addr))
+            normalized = str(parse_address(addr))
         except ValueError as exc:
             raise ValueError(f"invalid relay address: {addr!r}") from exc
         if normalized not in seen:
@@ -301,6 +310,23 @@ def _placement(value: WindowsPlacementIn | None) -> WindowsPlacement | None:
     )
 
 
+class InitialPool(BaseModel):
+    """The first dynamic pool, made with the scope in one request (#6758)."""
+
+    name: str = "default"
+    start_ip: str
+    end_ip: str
+
+    @field_validator("start_ip", "end_ip")
+    @classmethod
+    def _ip_literal(cls, v: str) -> str:
+        try:
+            ipaddress.ip_address(v.strip())
+        except ValueError as exc:
+            raise ValueError(f"{v!r} is not a valid IP address") from exc
+        return v.strip()
+
+
 class ScopeCreate(BaseModel):
     model_config = {"extra": "ignore"}
 
@@ -351,6 +377,8 @@ class ScopeCreate(BaseModel):
     # #1110 — see ``WindowsPlacementIn``. Only consulted when no Windows
     # member holds the scope yet; an existing one stays where it is held.
     windows_placement: WindowsPlacementIn | None = None
+    # #6758 — the scope's first pool, stored in the same transaction.
+    initial_pool: InitialPool | None = None
 
     @model_validator(mode="after")
     def _field_aliases(self) -> ScopeCreate:
@@ -540,6 +568,9 @@ class ScopeResponse(BaseModel):
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     modified_at: datetime
+    # Set by a create with ``initial_pool`` only: IPAM addresses already in
+    # use inside that pool's range.
+    initial_pool_existing_ips: list[dict[str, str]] | None = None
 
 
 def _scope_to_response(scope: DHCPScope) -> ScopeResponse:
@@ -644,40 +675,26 @@ async def _assert_no_overlapping_group_cidr(
     operator can do there instead (#4363): name the live scope and say to
     deactivate or delete it first.
 
-    Raw SQL for the ``&&`` cidr operator (mirrors the IPAM overlap checks);
-    that bypasses the ORM soft-delete filter, hence the explicit
-    ``deleted_at IS NULL``.
+    The question itself is ``find_overlapping_active_scopes``, which Resize and
+    Merge ask too (#7270).
     """
-    res = await db.execute(
-        sa_text("""
-            SELECT s.network, sc.name, COALESCE(sp.name, '') FROM subnet s
-            JOIN dhcp_scope sc ON sc.subnet_id = s.id
-            LEFT JOIN ip_space sp ON sp.id = s.space_id
-            WHERE sc.group_id = CAST(:gid AS uuid)
-              AND sc.subnet_id != CAST(:sid AS uuid)
-              AND sc.is_active
-              AND sc.deleted_at IS NULL
-              AND s.network && CAST(:net AS cidr)
-              AND (CAST(:excl AS uuid) IS NULL OR sc.id != CAST(:excl AS uuid))
-            LIMIT 1
-            """),
-        {
-            "gid": str(group_id),
-            "sid": str(subnet.id),
-            "net": str(subnet.network),
-            "excl": str(exclude_scope_id) if exclude_scope_id else None,
-        },
+    hits = await find_overlapping_active_scopes(
+        db,
+        group_id,
+        str(subnet.network),
+        exclude_subnet_ids=[subnet.id],
+        exclude_scope_id=exclude_scope_id,
     )
-    row = res.first()
+    row = hits[0] if hits else None
     if row and restoring:
         # Not .capitalize(): it lower-cases the rest, scope name included.
-        live = f"Scope '{row[1]}'" if row[1] else "A scope"
-        space = f" (IP space '{row[2]}')" if row[2] else " (another IP space)"
+        live = f"Scope '{row.scope_name}'" if row.scope_name else "A scope"
+        space = f" (IP space '{row.space_name}')" if row.space_name else " (another IP space)"
         raise HTTPException(
             status_code=409,
             detail=(
                 f"{live}{space} in this DHCP server group now holds "
-                f"{row[0]}, which overlaps {subnet.network}; two scopes on one "
+                f"{row.network}, which overlaps {subnet.network}; two scopes on one "
                 f"prefix would make the server reject the whole config (#844). "
                 f"Deactivate or delete that scope, then restore this one."
             ),
@@ -687,7 +704,7 @@ async def _assert_no_overlapping_group_cidr(
             status_code=409,
             detail=(
                 f"An active scope in this DHCP server group already covers "
-                f"{row[0]}, which overlaps {subnet.network} (another IP "
+                f"{row.network}, which overlaps {subnet.network} (another IP "
                 f"space). Duplicate or overlapping prefixes on one Kea "
                 f"server reject the whole config at load, taking down DHCP "
                 f"for every scope in the group — use a separate DHCP server "
@@ -708,7 +725,8 @@ async def create_scope(
     user: CurrentUser,
     adopt_existing: bool = False,
 ) -> ScopeResponse:
-    """Create a scope.
+    """Create a scope, with its first pool when ``initial_pool`` is given.
+    Both are stored or neither is (#6758).
 
     ``adopt_existing`` (cloud/FortiGate members only, #865) opts in to
     overwriting a pre-existing provider DHCP object SpatiumDDI never created;
@@ -775,6 +793,18 @@ async def create_scope(
             ),
         )
     _validate_lease_times(body.lease_time, body.min_lease_time, body.max_lease_time)
+    if problem := cache_threshold_problem(body.lease_cache_threshold):
+        raise HTTPException(status_code=422, detail=problem)
+    pool_body = body.initial_pool
+    if pool_body is not None:
+        # The pool API's own rules, before anything is written.
+        from app.api.v1.dhcp.pools import _check_range_in_subnet  # noqa: PLC0415
+
+        if not user_has_permission(user, "write", "dhcp_pool"):
+            raise HTTPException(status_code=403, detail="Permission denied: write on dhcp_pool")
+        await _check_range_in_subnet(
+            db, DHCPScope(subnet_id=subnet_id), pool_body.start_ip, pool_body.end_ip
+        )
     _create_options = normalize_dhcp_options(
         body.options, raw_codes=await group_raw_codes(db, group_id)
     )
@@ -832,12 +862,23 @@ async def create_scope(
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        if "uq_dhcp_scope_group_kea_subnet_id" in str(exc.orig):
+            # #6867 — two creates picked one Kea subnet id at once.
+            raise HTTPException(
+                status_code=409,
+                detail="Another scope was being created in this group. Try again.",
+            ) from exc
         if "uq_dhcp_scope_group_subnet" not in str(exc.orig):
             raise
         raise HTTPException(
             status_code=409,
             detail="A scope for this group+subnet already exists",
         ) from exc
+    pool: DHCPPool | None = None
+    if pool_body is not None:
+        pool = DHCPPool(scope_id=scope.id, pool_type="dynamic", **pool_body.model_dump())
+        db.add(pool)
+        await db.flush()
     # Push to every Windows DHCP member of the group BEFORE commit so a
     # WinRM failure rolls the DB row back.
     await push_scope_upsert(
@@ -856,9 +897,27 @@ async def create_scope(
         resource_display=f"{grp.name}:{subnet.network}",
         new_value=body.model_dump(mode="json"),
     )
+    if pool is not None and pool_body is not None:
+        write_audit(
+            db,
+            user=user,
+            action="create",
+            resource_type="dhcp_pool",
+            resource_id=str(pool.id),
+            resource_display=f"{pool_body.start_ip}-{pool_body.end_ip}",
+            new_value=pool_body.model_dump(mode="json"),
+        )
     await db.commit()
     await db.refresh(scope)
-    return _scope_to_response(scope)
+    response = _scope_to_response(scope)
+    if pool_body is not None:
+        from app.api.v1.dhcp.pools import _existing_ips_in_range  # noqa: PLC0415
+
+        response.initial_pool_existing_ips = (
+            await _existing_ips_in_range(db, subnet_id, pool_body.start_ip, pool_body.end_ip)
+            or None
+        )
+    return response
 
 
 @router.get("/scopes/{scope_id}", response_model=ScopeResponse)
@@ -957,6 +1016,11 @@ async def update_scope(
             changes.get("min_lease_time", scope.min_lease_time),
             changes.get("max_lease_time", scope.max_lease_time),
         )
+    # #6543 — only a change: the edit dialog sends a stored 1 back on every Save.
+    if changes.get("lease_cache_threshold") != scope.lease_cache_threshold and (
+        problem := cache_threshold_problem(changes.get("lease_cache_threshold"))
+    ):
+        raise HTTPException(status_code=422, detail=problem)
     # Same alias resolution, same guarantee: the write model refuses a body
     # where the two names disagree, so preferring one can no longer shadow a
     # deliberate edit to the other (#774).
@@ -1087,9 +1151,23 @@ async def update_scope(
             unordered={"relay_addresses"},
         ),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(scope)
+    await db.commit()
     return _scope_to_response(scope)
+
+
+class ScopeDeletePreview(BaseModel):
+    # DNS aliases of the addresses the scope's reservations hold (#6135).
+    alias_count: int
+
+
+@router.get("/scopes/{scope_id}/delete-preview", response_model=ScopeDeletePreview)
+async def preview_delete_scope(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> ScopeDeletePreview:
+    if await db.get(DHCPScope, scope_id) is None:
+        raise HTTPException(status_code=404, detail="Scope not found")
+    return ScopeDeletePreview(alias_count=await scope_alias_count(db, [scope_id]))
 
 
 @router.delete("/scopes/{scope_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)

@@ -35,6 +35,8 @@ _NO_SERVE_STALE = "the Technitium agent does not apply serve-stale settings"
 UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     "dnstap": (None, "Technitium has no dnstap output"),
     "minimal_responses": (False, "Technitium has no minimal-responses setting"),
+    # #5976: Technitium sends no RFC 8145 key-tag queries at all.
+    "trust_anchor_telemetry": (False, "Technitium sends no trust-anchor telemetry"),
     "tcp_clients": (None, "Technitium has no TCP client limit setting"),
     "clients_per_query": (None, "Technitium has no clients-per-query setting"),
     "max_clients_per_query": (None, "Technitium has no clients-per-query setting"),

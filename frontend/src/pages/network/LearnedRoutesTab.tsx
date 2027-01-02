@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { lookingGlassApi } from "@/lib/api";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { BgpRouteMiniTable } from "@/components/network/bgp-route-table";
 
 /** "Learned Routes" tab on the ASN detail page (issue #566 Phase 3) —
@@ -21,7 +22,7 @@ export function LearnedRoutesTab({
   asnNumber: number;
   asnId: string;
 }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ["bgp-lg-routes-by-asn", asnId, asnNumber],
     queryFn: () =>
       lookingGlassApi.searchRoutes({
@@ -34,6 +35,14 @@ export function LearnedRoutesTab({
 
   if (isLoading) {
     return <p className="p-6 text-sm text-muted-foreground">Loading…</p>;
+  }
+  // #6799 — a refused read is said, not drawn as "no routes".
+  if (error && !data) {
+    return (
+      <p className="p-10 text-center text-sm">
+        <ListReadError error={error} what="BGP routes" />
+      </p>
+    );
   }
   const items = data?.items ?? [];
   if (items.length === 0) {

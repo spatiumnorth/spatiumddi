@@ -133,6 +133,17 @@ def _change(op: str, rec: RecordData, rrset: RRsetData | None = None) -> RecordC
     return RecordChange(op=op, zone_name="example.com.", record=rec, target_serial=0, rrset=rrset)
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _absent(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(HetznerDNSDriver, "_zone_is_there", _absent)
+
+
 # ── Auth + base URL ─────────────────────────────────────────────────────
 def test_client_uses_cloud_api_and_bearer_token() -> None:
     client = HetznerDNSDriver()._client("secret-token")
@@ -203,8 +214,8 @@ async def test_list_zone_records_expands_rrsets_and_unquotes_txt(
     assert RecordData("@", "MX", "10 mail.example.com.", None) in recs
     assert [r.value for r in recs if r.record_type == "A"] == ["192.0.2.1", "192.0.2.2"]
     assert all(r.name == "www" and r.ttl == 300 for r in recs if r.record_type == "A")
-    # Multi-string TXT is joined; escaped quotes are unescaped.
-    assert {r.value for r in recs if r.record_type == "TXT"} == {"v=spf1 -all", 'say "hi"'}
+    # Multi-string TXT keeps its strings (#7307); escaped quotes are unescaped.
+    assert {r.value for r in recs if r.record_type == "TXT"} == {'"v=spf1 " "-all"', 'say "hi"'}
 
 
 # ── Value rendering ─────────────────────────────────────────────────────
@@ -303,6 +314,84 @@ async def test_rrset_already_converged_writes_nothing(monkeypatch: pytest.Monkey
     )
 
     assert fake.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("rtype", "ours", "sibling", "held", "left"),
+    [
+        ("A", "192.0.2.21", None, ["192.0.2.21", "198.51.100.21"], ["198.51.100.21"]),
+        (
+            "A",
+            "192.0.2.21",
+            "192.0.2.22",
+            ["192.0.2.21", "192.0.2.22", "198.51.100.21"],
+            ["192.0.2.22", "198.51.100.21"],
+        ),
+        ("TXT", "Token=abc", None, ['"Token=abc"', '"token=abc"'], ['"token=abc"']),
+    ],
+    ids=["alone", "with-a-sibling", "txt-letter-case"],
+)
+async def test_rrset_delete_keeps_a_value_made_at_hetzner(
+    monkeypatch: pytest.MonkeyPatch,
+    rtype: str,
+    ours: str,
+    sibling: str | None,
+    held: list[str],
+    left: list[str],
+) -> None:
+    fake = _FakeClient(
+        {
+            "get": [_rrset("www", rtype, held, ttl=60)],
+            "post": [_FakeResponse(201, _action("set_rrset_records"))],
+        }
+    )
+    driver = _patch_client(monkeypatch, fake)
+    members = (RRsetMember(sibling),) if sibling else ()
+
+    await driver._apply_record(
+        _Server(),
+        _CREDS,
+        _change("delete", RecordData("www", rtype, ours), RRsetData(ttl=60, members=members)),
+    )
+
+    (write,) = fake.writes()
+    assert write["path"].endswith(f"/rrsets/www/{rtype}/actions/set_records")
+    assert write["json"] == {"records": [{"value": v} for v in left]}
+
+
+async def test_rrset_delete_leaves_alone_what_is_not_ours(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeClient({"get": [_rrset("www", "TXT", ['"token=abc"'], ttl=3600)]})
+    driver = _patch_client(monkeypatch, fake)
+
+    await driver._apply_record(
+        _Server(),
+        _CREDS,
+        _change("delete", RecordData("www", "TXT", "Token=abc"), RRsetData(ttl=300, members=())),
+    )
+
+    assert fake.writes() == []
+
+
+async def test_rrset_delete_takes_a_txt_value_an_older_release_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeClient(
+        {
+            "get": [_rrset("www", "TXT", ['"v=DKIM1; " "p=abc"'])],
+            "delete": [_FakeResponse(201, _action("delete_rrset"))],
+        }
+    )
+    driver = _patch_client(monkeypatch, fake)
+
+    await driver._apply_record(
+        _Server(),
+        _CREDS,
+        _change(
+            "delete", RecordData("www", "TXT", "v=DKIM1; p=abc"), RRsetData(ttl=300, members=())
+        ),
+    )
+
+    assert [c["method"] for c in fake.writes()] == ["delete"]
 
 
 async def test_rrset_empty_members_deletes_set(monkeypatch: pytest.MonkeyPatch) -> None:

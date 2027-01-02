@@ -30,6 +30,7 @@ import {
 } from "@/hooks/usePermissions";
 import { useStickyLocation } from "@/lib/stickyLocation";
 import { PoolModal } from "./PoolsView";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 /**
  * Top-level DNS Pools admin page (sidebar entry under DNS).
@@ -71,7 +72,7 @@ export function DNSPoolsPage() {
   } = useQuery({
     queryKey: ["dns-pools-all"],
     queryFn: () => dnsApi.listAllPools(),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   const pools = poolsData ?? [];
 
@@ -276,6 +277,14 @@ function PoolRow({
       <td className="px-3 py-2">
         <div className="flex items-center gap-1.5 text-xs">
           {healthIcon}
+          {pool.ttl_warning && (
+            <span title={pool.ttl_warning}>
+              <AlertCircle
+                className="h-3.5 w-3.5 text-amber-500"
+                aria-label={pool.ttl_warning}
+              />
+            </span>
+          )}
           <span>
             {pool.live_count}/{pool.member_count} live
             {pool.healthy_count !== pool.live_count && (

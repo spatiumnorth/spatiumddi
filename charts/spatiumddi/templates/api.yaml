@@ -21,7 +21,7 @@ spec:
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 6 }}
-  {{- include "spatiumddi.deploymentStrategy" (dict "mode" .Values.api.podAntiAffinity "replicas" .Values.api.replicas "root" $ "deployment" (printf "%s-api" (include "spatiumddi.fullname" .)) "container" "api") | nindent 2 }}
+  {{- include "spatiumddi.deploymentStrategy" (dict "mode" .Values.api.podAntiAffinity "replicas" .Values.api.replicas "cluster" $ "root" $ "deployment" (printf "%s-api" (include "spatiumddi.fullname" .)) "container" "api") | nindent 2 }}
   template:
     metadata:
       labels:
@@ -32,9 +32,19 @@ spec:
         {{- . | nindent 8 }}
         {{- end }}
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 8 }}
-      {{- with .Values.api.podAnnotations }}
+      {{- $agentKeys := include "spatiumddi.agentKeysChecksum" . }}
+      {{- $redisPassword := include "spatiumddi.redisPasswordChecksum" . }}
+      {{- if or $agentKeys $redisPassword .Values.api.podAnnotations }}
       annotations:
+        {{- with $agentKeys }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with $redisPassword }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.api.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       {{- include "spatiumddi.hostUsers" (dict "value" .Values.api.hostUsers "conflict" (.Values.api.applianceHostMounts.enabled) "workload" "api" "why" "the appliance host mounts are on, and the api WRITES the slot-upgrade triggers and maintenance flag into /var/lib/spatiumddi/release-state") | nindent 6 }}
@@ -164,6 +174,13 @@ spec:
           # liveness and 107 readiness misses in ~50 min on a node with idle
           # CPU, then a liveness kill of a busy, healthy process). See the
           # values file for the numbers and why each one is what it is.
+          #
+          # #6289 — neither probe below runs until the startup probe has
+          # passed once. Without it liveness counted the start itself, and a
+          # start slowed past its budget was killed every time.
+          {{- with (include "spatiumddi.apiStartupProbe" (.Values.api.probes | default dict)) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- with .Values.api.probes.liveness }}
           livenessProbe:
             httpGet:
@@ -281,8 +298,12 @@ spec:
             - name: run-udev
               mountPath: /run/udev
               readOnly: true
+            # #5972 — HostToContainer: on a mirrored node missing its first disk
+            # the ESP is mounted here after boot (#5713, or by hand), and under
+            # private propagation this pod would keep the empty directory.
             - name: boot-efi
               mountPath: /boot/efi-host
+              mountPropagation: HostToContainer
               readOnly: true
             {{- end }}
           {{- end }}

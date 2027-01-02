@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp.scopes import validate_dhcp_options
+from app.core.address_text import parse_network
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
@@ -22,11 +24,13 @@ from app.models.dhcp import DHCPClientClass, DHCPLease, DHCPPool, DHCPScope, DHC
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.class_refs import (
+    dangling_restrictions,
     generated_class_problem,
     is_builtin_or_generated,
     is_generated,
     known_class_names,
 )
+from app.services.dhcp.kea_limits import excluded_prefix_problem, pools_clash
 from app.services.dhcp.option_validation import normalize_options
 from app.services.dhcp.pool_expansion import suggest_pool_expansion
 from app.services.dhcp.pool_occupancy import (
@@ -161,6 +165,9 @@ class PoolResponse(BaseModel):
     delegated_length: int | None = None
     excluded_prefix: str | None = None
     existing_ips_in_range: list[dict[str, str]] | None = None
+    # #6740 — set by the list: ``class_restriction`` names a class the group
+    # does not have, so no client gets an address from the pool.
+    class_missing: bool | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -179,7 +186,11 @@ def _ip_int(ip_str: str) -> int:
 
 
 def _validate_pd(
-    pd_prefix: str | None, delegated_length: int | None, excluded_prefix: str | None
+    pd_prefix: str | None,
+    delegated_length: int | None,
+    excluded_prefix: str | None,
+    *,
+    check_excluded: bool = True,
 ) -> tuple[ipaddress.IPv6Network, str]:
     """Validate a DHCPv6 prefix-delegation pool (issue #368). Returns the
     parsed prefix network. 422 on any malformed input. Shared by create + update."""
@@ -189,7 +200,7 @@ def _validate_pd(
             detail="pd pools require pd_prefix and delegated_length",
         )
     try:
-        net = ipaddress.ip_network(pd_prefix, strict=False)
+        net = parse_network(pd_prefix)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"invalid pd_prefix: {exc}") from exc
     if not isinstance(net, ipaddress.IPv6Network):
@@ -205,7 +216,7 @@ def _validate_pd(
         )
     if excluded_prefix:
         try:
-            ex = ipaddress.ip_network(excluded_prefix, strict=False)
+            ex = parse_network(excluded_prefix)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"invalid excluded_prefix: {exc}") from exc
         if not isinstance(ex, ipaddress.IPv6Network) or not ex.subnet_of(net):
@@ -213,17 +224,11 @@ def _validate_pd(
                 status_code=422,
                 detail="excluded_prefix must be an IPv6 sub-prefix of pd_prefix",
             )
-        # RFC 6603: the excluded prefix is carved out of each delegated prefix,
-        # so it must be strictly longer than the delegated length — Kea rejects
-        # the config otherwise (#368 review).
-        if ex.prefixlen <= dl:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"excluded_prefix length {ex.prefixlen} must be greater than "
-                    f"delegated_length {dl}"
-                ),
-            )
+        # RFC 6603, as Kea reads it: longer than the delegated length (#368)
+        # and inside the first delegated prefix (#6542). ``check_excluded`` is
+        # off for an edit that leaves a stored prefix pool's values alone.
+        if check_excluded and (problem := excluded_prefix_problem(net, dl, ex)):
+            raise HTTPException(status_code=422, detail=problem)
     return net, str(net.network_address)
 
 
@@ -330,6 +335,7 @@ async def _check_pool_overlap(
     start: str,
     end: str,
     exclude_id: uuid.UUID | None = None,
+    pool_type: str = "dynamic",
 ) -> str | None:
     """Return an error message if the given range overlaps any existing pool in the scope."""
     new_start, new_end = _ip_int(start), _ip_int(end)
@@ -340,9 +346,15 @@ async def _check_pool_overlap(
         if exclude_id and p.id == exclude_id:
             continue
         # pd pools (#368) carry a prefix network address in start/end_ip as a
-        # NOT-NULL placeholder, not an address range — they never overlap an
-        # address pool, so skip them (also avoids comparing across families).
+        # NOT-NULL placeholder; what can meet an address pool is their prefix.
+        # Kea refuses that for a pool it is given, a dynamic one (#6542).
         if p.pool_type == "pd":
+            candidate = SimpleNamespace(pool_type=pool_type, start_ip=start, end_ip=end)
+            if pools_clash(candidate, p):
+                return (
+                    f"Range {start}–{end} overlaps prefix delegation pool "
+                    f"'{p.name or p.id}' ({p.pd_prefix})"
+                )
             continue
         ps, pe = _ip_int(str(p.start_ip)), _ip_int(str(p.end_ip))
         if new_start <= pe and new_end >= ps:
@@ -350,6 +362,28 @@ async def _check_pool_overlap(
                 f"Range {start}–{end} overlaps existing pool "
                 f"'{p.name or p.id}' ({p.start_ip}–{p.end_ip})"
             )
+    return None
+
+
+async def pd_overlap(
+    db: AsyncSession,
+    scope_id: uuid.UUID,
+    pd_prefix: str | None,
+    exclude_id: uuid.UUID | None = None,
+) -> str | None:
+    """Why Kea would refuse a delegation pool of ``pd_prefix`` beside the
+    scope's other delegation and address pools (#6542), else None."""
+    candidate = SimpleNamespace(pool_type="pd", pd_prefix=pd_prefix)
+    res = await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope_id))
+    for p in res.scalars().all():
+        if p.id == exclude_id or not pools_clash(candidate, p):
+            continue
+        what = (
+            f"prefix delegation pool '{p.name or p.id}' ({p.pd_prefix})"
+            if p.pool_type == "pd"
+            else f"address pool '{p.name or p.id}' ({p.start_ip}–{p.end_ip})"
+        )
+        return f"Delegatable prefix {pd_prefix} overlaps {what}"
     return None
 
 
@@ -402,9 +436,17 @@ async def _existing_ips_in_range(
 
 
 @router.get("/scopes/{scope_id}/pools", response_model=list[PoolResponse])
-async def list_pools(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> list[DHCPPool]:
+async def list_pools(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> list[PoolResponse]:
     res = await db.execute(select(DHCPPool).where(DHCPPool.scope_id == scope_id))
-    return list(res.scalars().all())
+    pools = [PoolResponse.model_validate(p, from_attributes=True) for p in res.scalars().all()]
+    missing: dict[str, str] = {}
+    if any(p.class_restriction for p in pools) and (scope := await db.get(DHCPScope, scope_id)):
+        restricted = [(str(p.id), p.class_restriction or "") for p in pools]
+        defined = await known_class_names(db, scope.group_id)
+        missing = dict(dangling_restrictions(restricted, defined))
+    for p in pools:
+        p.class_missing = str(p.id) in missing
+    return pools
 
 
 @router.post(
@@ -433,6 +475,8 @@ async def create_pool(
         # logic — validate the prefix + delegated length, then store the
         # prefix network address in start_ip/end_ip (NOT NULL placeholders).
         net, _start = _validate_pd(body.pd_prefix, body.delegated_length, body.excluded_prefix)
+        if clash := await pd_overlap(db, scope_id, body.pd_prefix):
+            raise HTTPException(status_code=409, detail=clash)
         values = body.model_dump()
         values["start_ip"] = str(net.network_address)
         values["end_ip"] = str(net.network_address)
@@ -456,7 +500,9 @@ async def create_pool(
     if not body.start_ip or not body.end_ip:
         raise HTTPException(status_code=422, detail="start_ip and end_ip are required")
     await _check_range_in_subnet(db, scope, body.start_ip, body.end_ip)
-    overlap = await _check_pool_overlap(db, scope_id, body.start_ip, body.end_ip)
+    overlap = await _check_pool_overlap(
+        db, scope_id, body.start_ip, body.end_ip, pool_type=body.pool_type
+    )
     if overlap:
         raise HTTPException(status_code=409, detail=overlap)
     pool = DHCPPool(scope_id=scope_id, **body.model_dump())
@@ -498,6 +544,7 @@ async def update_pool(
     # exclusion from Windows if it shifted.
     prev_start = str(pool.start_ip)
     prev_end = str(pool.end_ip)
+    prev_type = pool.pool_type
     new_start = body.start_ip or prev_start
     new_end = body.end_ip or prev_end
     effective_type = body.pool_type if body.pool_type is not None else pool.pool_type
@@ -505,14 +552,30 @@ async def update_pool(
         # Re-validate the (merged) pd fields so a bad edit can't silently make a
         # working pd pool unrenderable (#368). Re-sync start/end placeholders to
         # the (possibly new) prefix network address.
-        net, net_addr = _validate_pd(
-            body.pd_prefix if body.pd_prefix is not None else pool.pd_prefix,
-            body.delegated_length if body.delegated_length is not None else pool.delegated_length,
-            body.excluded_prefix if body.excluded_prefix is not None else pool.excluded_prefix,
+        sent = body.model_fields_set
+        prefix = body.pd_prefix if body.pd_prefix is not None else pool.pd_prefix
+        length = (
+            body.delegated_length if body.delegated_length is not None else pool.delegated_length
         )
+        excluded = body.excluded_prefix if "excluded_prefix" in sent else pool.excluded_prefix
+        # #6542 — hold the pool to Kea's rules only when what Kea is given
+        # changes, so renaming one an older release stored still saves.
+        moved = pool.pool_type != "pd" or (prefix, length, excluded) != (
+            pool.pd_prefix,
+            pool.delegated_length,
+            pool.excluded_prefix,
+        )
+        net, net_addr = _validate_pd(prefix, length, excluded, check_excluded=moved)
+        if moved and (clash := await pd_overlap(db, pool.scope_id, prefix, exclude_id=pool.id)):
+            raise HTTPException(status_code=409, detail=clash)
         pool.start_ip = net_addr  # type: ignore[assignment]
         pool.end_ip = net_addr  # type: ignore[assignment]
-    elif body.start_ip or body.end_ip or pool.pool_type == "pd":
+    elif (
+        body.start_ip
+        or body.end_ip
+        or pool.pool_type == "pd"
+        or (effective_type == "dynamic" and prev_type != "dynamic")
+    ):
         # Merged range (stored row under the patch). Only checked when the
         # range itself is edited, so renaming a pre-existing out-of-subnet
         # pool (an importer / Windows-pull row) is not blocked (#2500). A pd
@@ -524,7 +587,7 @@ async def update_pool(
         if parent is not None:
             await _check_range_in_subnet(db, parent, new_start, new_end)
         overlap = await _check_pool_overlap(
-            db, pool.scope_id, new_start, new_end, exclude_id=pool.id
+            db, pool.scope_id, new_start, new_end, exclude_id=pool.id, pool_type=effective_type
         )
         if overlap:
             raise HTTPException(status_code=409, detail=overlap)
@@ -560,7 +623,9 @@ async def update_pool(
     for k, v in changes.items():
         setattr(pool, k, v)
     await db.flush()
-    await push_pool_change(db, pool, action="update", prev_start=prev_start, prev_end=prev_end)
+    await push_pool_change(
+        db, pool, action="update", prev_start=prev_start, prev_end=prev_end, prev_type=prev_type
+    )
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
     write_audit(
@@ -572,8 +637,10 @@ async def update_pool(
         resource_display=f"{pool.start_ip}-{pool.end_ip}",
         **audit_diff(before, changes),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(pool)
+    await db.commit()
     resp = PoolResponse.model_validate(pool, from_attributes=True)
     # #4027 — same notice as create (#2445), when the edit moved the range or
     # made the pool dynamic; a rename of an unchanged range stays quiet.

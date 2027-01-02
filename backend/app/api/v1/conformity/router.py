@@ -31,6 +31,7 @@ from sqlalchemy import delete, desc, func, select
 
 from app.api.deps import DB, CurrentUser
 from app.core.content_disposition import content_disposition
+from app.core.json_equality import json_equal
 from app.core.permissions import user_has_permission
 from app.core.responses import PdfResponse
 from app.core.update_nulls import resolve_update_changes
@@ -308,6 +309,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "name": body.name,
@@ -360,6 +362,7 @@ async def clone_policy(
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "cloned_from": str(src.id),
@@ -417,7 +420,7 @@ async def update_policy(
     changed: dict[str, Any] = {}
     for key, value in payload.items():
         old = getattr(p, key)
-        if old != value:
+        if not json_equal(old, value):
             changed[key] = {"old": str(old)[:200], "new": str(value)[:200]}
             setattr(p, key, value)
     if "enabled" in changed and not p.enabled:
@@ -435,6 +438,7 @@ async def update_policy(
                 resource_display=p.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=list(changed),
                 new_value=changed,
@@ -469,6 +473,7 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )

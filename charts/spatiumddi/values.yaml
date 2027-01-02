@@ -182,6 +182,7 @@ api:
   # #1250 — PodDisruptionBudget so a node drain cannot evict every api pod at
   # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
   # one-pod workload, #3204); rendered only while more than one pod can run.
+  # 0 blocks node drains.
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
@@ -278,7 +279,22 @@ api:
   #     dependency and a dead process were indistinguishable to the
   #     kubelet — both read "context deadline exceeded" — and the 503 that
   #     names the failing check never arrived.
+  #
+  # #6289 — ``startup`` is what a start gets. A process on a node short of
+  # CPU took 132-144 s to start (measured), past liveness' 100-130 s, so
+  # the kubelet killed it at about the moment it was ready, again and again.
+  # Until the startup probe has passed once the kubelet runs neither
+  # liveness nor readiness; 5 s x 120 gives 10 minutes, and a process that
+  # hangs during its start is still restarted then. ``enabled: false``
+  # leaves it out (``startup: null`` does not: the template keeps these
+  # numbers for a values set that predates the key).
   probes:
+    startup:
+      enabled: true
+      initialDelaySeconds: 0
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 120
     liveness:
       initialDelaySeconds: 10
       periodSeconds: 30
@@ -546,9 +562,9 @@ slotImageMirror:
   # (e.g. ``limits: { memory: 2Gi }``); keep its limits at or above the
   # api's, which the Charts job's ``chart-slot-image-mirror.py`` enforces.
   resources: {}
-  # #1174 — empty: the mirror's liveness and readiness probes take
-  # ``api.probes`` (#1051), because they probe the same process. Keys set
-  # here are laid over the api's, e.g. ``liveness: { periodSeconds: 60 }``;
+  # #1174 — empty: the mirror's startup, liveness and readiness probes take
+  # ``api.probes`` (#1051, #6289), because they probe the same process. Keys
+  # set here are laid over the api's, e.g. ``liveness: { periodSeconds: 60 }``;
   # the Charts job refuses a timeout or a failure budget below the api's.
   probes: {}
   nodeSelector: {}
@@ -585,6 +601,7 @@ frontend:
   # #1250 — PodDisruptionBudget so a node drain cannot evict every frontend pod at
   # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
   # one-pod workload, #3204); rendered only while more than one pod can run.
+  # 0 blocks node drains.
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
@@ -708,6 +725,7 @@ worker:
   # #1250 — PodDisruptionBudget so a node drain cannot evict every worker pod at
   # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
   # one-pod workload, #3204); rendered only while more than one pod can run.
+  # 0 blocks node drains.
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
@@ -802,7 +820,8 @@ beat:
   # Beat is a singleton (see beat.yaml DECISION block). On a hard node
   # loss it must reschedule onto a surviving control-plane node quickly;
   # the chart emits unreachable/not-ready NoExecute tolerations with this
-  # tolerationSeconds so the gap is ~30s instead of the ~300s default.
+  # tolerationSeconds so the gap is ~30s instead of the ~300s default. 0
+  # evicts at once.
   fastRescheduleSeconds: 30
 
 # ── Init containers ──────────────────────────────────────────────────────────
@@ -829,8 +848,8 @@ migrate:
   enabled: true
   priorityClassName:  # #983 — unset inherits ``global.priorityClassName``; "" means no class
   backoffLimit: 3
-  # Garbage-collect each migrate Job this many seconds after completion.
-  # Without a TTL the cluster would slowly accumulate one completed Job
+  # Garbage-collect each migrate Job this many seconds after completion
+  # (0 deletes it at once). Without a TTL the cluster would slowly accumulate one completed Job
   # per Helm revision.
   ttlSecondsAfterFinished: 600
   # Annotations on the Job object (not its pod). For GitOps controllers that
@@ -995,13 +1014,14 @@ postgresql:
   affinity: {}
   # CNPG-specific topology (only used when ``kind: cnpg``).
   cnpg:
-    # Grant CREATEDB to the application role (#702). Restore-verification
-    # drills create a throwaway database, replay the newest backup archive
-    # into it, assert against the result, and drop it. The role initdb
-    # creates has no CREATEDB and superuser access is off, so drills cannot
-    # run at all without this. Applied via ``managed.roles`` so it also
-    # reaches clusters created before #702. Set false to withhold the
-    # privilege — drills then report a clear "role lacks CREATEDB" error.
+    # Grant CREATEDB and CREATEROLE to the application role (#702).
+    # Restore-verification drills create a throwaway database and a role
+    # that owns only that database, replay the newest backup archive as
+    # that role, assert against the result, and drop both. The role initdb
+    # creates has neither right and superuser access is off, so drills
+    # cannot run at all without them. Applied via ``managed.roles`` so it
+    # also reaches clusters that already exist. Set false to withhold both;
+    # drills then report why they cannot run.
     appRoleCreateDb: true
     # Make the application role a member of ``pg_monitor`` (#4610), the
     # read-only monitoring role. Without it Postgres hides every standby's
@@ -1331,8 +1351,16 @@ redis:
   aofLoadCorruptTailMaxBytes: 16777216
   auth:
     enabled: false               # internal cluster traffic; flip to true if shared
-    password: ""                 # empty → generated on first install when auth.enabled=true
-    existingSecret: ""           # external secret with key `redis-password`
+    password: ""                 # empty → generated on first install when auth.enabled=true.
+                                 # Another one restarts Redis, the api, worker and beat (#7123)
+    existingSecret: ""           # external secret with key `redis-password`. Restart the four by
+                                 # hand after it has changed, the chart does not see that
+    # #6907 — lets the appliance's supervisor read that one Secret (generated or
+    # yours). It asks the Sentinels which copy is the master, and with a password on
+    # Redis they want it too. The appliance's firstboot sets this; elsewhere there is
+    # no supervisor.
+    supervisorRBAC:
+      enabled: false
   persistence:
     enabled: true
     size: 2Gi
@@ -1365,9 +1393,33 @@ redis:
     # ``redis_sentinel_master`` setting (default ``mymaster``); the
     # chart wires the env var to this value.
     masterName: mymaster
-    # down-after / failover tuning (ms).
+    # How long the master may be silent before a Sentinel counts it as gone.
     downAfterMs: 5000
-    failoverTimeoutMs: 60000
+    # A Sentinel whose failover did not go through tries again after two
+    # times this. When the node with the master is lost, two Sentinels are
+    # left to choose another one, and now and then both begin in the same
+    # moment, each votes for itself, and nobody has a majority. With 20 s
+    # Redis has a master about 50 s after the loss then. Until 1.1.2 this
+    # was 60000, and it took two minutes or a multiple of that (#6941).
+    # Every pod adds a second per its number (redis-1 one, redis-2 two), so
+    # that the next vote is not split as well.
+    # A number of your own is kept by an upgrade, and the pods add their
+    # second to it: with 60000 they try again after 120, 122 and 124 s.
+    # Not lower than 10000: a Sentinel that gave its vote away begins a
+    # failover of its own after two times this, and the one it voted for
+    # can need 15 s. The copy that was chosen has to be the master within
+    # this time as well (one to two seconds).
+    failoverTimeoutMs: 20000
+    # How long a rolling restart waits after each new copy before it takes
+    # the next one (#6935). The Sentinel in a new copy starts 5 s after
+    # Redis, and hears within two more which copy is the master. The others
+    # can try the last address of a copy for 15 s before they look its name
+    # up again and find the new one.
+    # Without a wait all three copies are new in about 20 s. When another
+    # one was made the master in that time, no Sentinel is left that knows
+    # it, and Redis can end up with two masters.
+    # 0 turns the wait off.
+    minReadySeconds: 30
 
 # Used when redis.enabled=false.
 externalRedis:
@@ -1379,6 +1431,14 @@ externalRedis:
   password: ""
   existingSecret: ""
   existingSecretPasswordKey: "password"
+
+# Restart the api and worker when an agent key given as `value` below
+# (lookingGlass, dnsAgents, dhcpAgents) changes, so they read the new one. Off
+# by default: a changed key then needs a restart of both by hand. The appliance
+# sets it. A key from an `existingSecret` is not watched either way.
+# The in-cluster agent pods (dnsAgents / dhcpAgents) are not restarted by it:
+# restart them too after changing a key.
+restartOnAgentKeyChange: false
 
 # Looking-glass collector pre-shared key (LG_AGENT_KEY). The api reads it from
 # a Secret, like the DNS / DHCP agent keys below: `existingSecret` (key
@@ -1518,7 +1578,8 @@ dnsAgents:
     #     - { maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway }
     #   # PodDisruptionBudget for the entry, rendered only when replicas > 1.
     #   # maxUnavailable (default 1) or minAvailable; scoped to this entry's
-    #   # pods alone.
+    #   # pods alone. maxUnavailable: 0 allows no voluntary disruption, so a
+    #   # node drain waits on these pods until the budget is changed.
     #   podDisruptionBudget: { enabled: true, maxUnavailable: 1 }
     #   # Label the pods spatiumddi.org/agent-group=<group> so a Service of
     #   # your own can select one group's agents across entries.

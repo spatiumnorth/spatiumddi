@@ -99,7 +99,8 @@ def decode(token: str, secret: str, algorithms: list[str] | None = None) -> dict
             obj = jws.deserialize_compact(token, _key(secret), algorithms=algs)
         claims = json.loads(obj.payload.decode("utf-8"))
     except (JoseError, ValueError, TypeError, AttributeError) as exc:
-        raise JWTError(f"Invalid token: {exc}") from exc
+        # No label here: each caller that shows the reason adds its own (#7124).
+        raise JWTError(str(exc)) from exc
     if not isinstance(claims, dict):
         raise JWTError("Invalid claims string: must be a json object")
 

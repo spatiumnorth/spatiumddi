@@ -13,6 +13,16 @@ import {
   setMustChangePassword,
   subscribe,
 } from "@/lib/authToken";
+import { queryClient } from "@/lib/queryClient";
+
+// A sign-in starts with an empty query cache: the sign-out button does not
+// reload the page.
+function startSession(accessToken: string, mustChange: boolean): void {
+  queryClient.clear();
+  setAccessToken(accessToken);
+  setMustChangePassword(mustChange);
+  markBooted();
+}
 
 // SECURITY (#484 / #400 L1): the JWT access token lives ONLY in JS memory
 // (lib/authToken.ts), never localStorage — so an XSS foothold can't exfiltrate
@@ -93,9 +103,7 @@ export function useAuth() {
     async (username: string, password: string): Promise<LoginResponse> => {
       const resp = await authApi.login(username, password);
       if (!resp.mfa_required && resp.access_token) {
-        setAccessToken(resp.access_token);
-        setMustChangePassword(!!resp.force_password_change);
-        markBooted();
+        startSession(resp.access_token, !!resp.force_password_change);
       }
       return resp;
     },
@@ -112,9 +120,7 @@ export function useAuth() {
     ): Promise<LoginResponse> => {
       const resp = await authApi.loginMfa(mfa_token, body);
       if (resp.access_token) {
-        setAccessToken(resp.access_token);
-        setMustChangePassword(!!resp.force_password_change);
-        markBooted();
+        startSession(resp.access_token, !!resp.force_password_change);
       }
       return resp;
     },

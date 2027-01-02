@@ -111,6 +111,9 @@ class ParityReport:
     not_compared: int = 0
     differences: list[ParityDifference] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # A DHCP report that read the Windows server's own options too (#6987). A
+    # stored report without it compared the scope options only.
+    server_options_compared: bool = False
 
     @property
     def difference_count(self) -> int:
@@ -146,6 +149,7 @@ class ParityReport:
             "counts_by_class": self.counts_by_class(),
             "differences": [d.as_dict() for d in self.differences],
             "warnings": list(self.warnings),
+            "server_options_compared": self.server_options_compared,
         }
 
 
@@ -288,6 +292,8 @@ class TTLPreflightPlan:
     #: What the operator must do on the Windows side, which we deliberately
     #: do not do for them. See :mod:`app.services.cutover.preflight`.
     source_side_instructions: str = ""
+    #: The way back for it, kept apart so that one paste cannot run both.
+    source_side_restore_instructions: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -299,6 +305,7 @@ class TTLPreflightPlan:
             "unchanged": self.unchanged,
             "warnings": list(self.warnings),
             "source_side_instructions": self.source_side_instructions,
+            "source_side_restore_instructions": self.source_side_restore_instructions,
         }
 
 

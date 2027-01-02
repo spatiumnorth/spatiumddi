@@ -1,7 +1,7 @@
 import { certNoteForReader } from "./certNote";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { copyOrAlert } from "@/lib/clipboard";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import {
@@ -37,6 +37,7 @@ import {
   formatApiError,
   versionApi,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
@@ -109,7 +110,8 @@ export function CertificatesTab() {
   const { isSuperadmin } = usePermissions();
 
   // #3067 — what the store's routes check. Making a cert the Web UI cert
-  // (Activate, "Activate immediately", or an ACME issue that activates)
+  // (Activate, or "Use it as this appliance's Web UI certificate" on an
+  // upload, a signed-CSR paste or an ACME issue)
   // deploys it to nginx and stays on `admin` on `appliance`.
   const { can } = usePermissions();
   const applianceAdmin = can("admin", "appliance");
@@ -145,7 +147,7 @@ export function CertificatesTab() {
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <h2 className="flex items-center gap-2 text-base font-semibold">
             <ShieldCheck className="h-4 w-4 text-muted-foreground" />
@@ -157,7 +159,9 @@ export function CertificatesTab() {
               {writeGate.disabled
                 ? "A user with write permission on the TLS certificate store can upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."
                 : "Upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."}{" "}
-              Activating a certificate makes nginx serve it.
+              DNS server groups pick their DoT / DoH / DoQ certificate from here
+              too. Activating a certificate makes nginx serve it for this
+              console; adding one does not, unless you ask for it.
             </p>
           ) : (
             <p className="mt-1 text-xs text-muted-foreground">
@@ -177,7 +181,7 @@ export function CertificatesTab() {
             canWrite={!writeGate.disabled}
           />
         </div>
-        <div className="flex shrink-0 flex-wrap justify-end gap-2">
+        <div className="flex flex-wrap gap-2 sm:shrink-0 sm:justify-end">
           {acmeModuleOn && (
             <HeaderButton
               icon={ShieldCheck}
@@ -697,6 +701,40 @@ function Field({
 
 // ── Upload modal (4b.1) ─────────────────────────────────────────────
 
+/** #6426 — the one control that makes a new certificate the Web UI's, the same
+ *  in the three dialogs that add one. Off when a dialog opens: the store also
+ *  holds certificates for DNS server groups, and a console served with a
+ *  certificate for another name is refused by browsers. */
+function WebUiCertificateChoice({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const hintId = useId();
+  return (
+    <div>
+      <label className="flex items-center gap-2 text-sm">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          aria-describedby={hintId}
+          className="rounded border-input"
+        />
+        Use it as this appliance's Web UI certificate
+      </label>
+      <p id={hintId} className="ml-6 mt-0.5 text-[11px] text-muted-foreground">
+        nginx then serves it for this console instead of the current one. Tick
+        it only for a certificate that names the address you open the console
+        at, not for a DNS server group's DoT / DoH / DoQ certificate. You can
+        also activate a stored certificate later.
+      </p>
+    </div>
+  );
+}
+
 function UploadCertificateModal({
   canActivate,
   onClose,
@@ -712,7 +750,7 @@ function UploadCertificateModal({
   const [certPem, setCertPem] = useState("");
   const [keyPem, setKeyPem] = useState("");
   const [notes, setNotes] = useState("");
-  const [activate, setActivate] = useState(true);
+  const [activate, setActivate] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const upload = useMutation({
@@ -775,15 +813,7 @@ function UploadCertificateModal({
         />
 
         {canActivate && (
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={activate}
-              onChange={(e) => setActivate(e.target.checked)}
-              className="rounded border-input"
-            />
-            Activate immediately
-          </label>
+          <WebUiCertificateChoice checked={activate} onChange={setActivate} />
         )}
 
         {error && <ErrorBanner message={error} />}
@@ -1088,7 +1118,7 @@ function ImportSignedCertModal({
   onSuccess: () => void;
 }) {
   const [certPem, setCertPem] = useState("");
-  const [activate, setActivate] = useState(true);
+  const [activate, setActivate] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const importIt = useMutation({
@@ -1141,15 +1171,7 @@ function ImportSignedCertModal({
         />
 
         {canActivate && (
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={activate}
-              onChange={(e) => setActivate(e.target.checked)}
-              className="rounded border-input"
-            />
-            Activate immediately
-          </label>
+          <WebUiCertificateChoice checked={activate} onChange={setActivate} />
         )}
 
         {error && <ErrorBanner message={error} />}
@@ -1216,11 +1238,23 @@ function AcmeStatusBlock() {
   });
 
   const latest = data && data.length ? data[0] : null;
+  const live = !!latest && isLiveOrder(latest.status);
+
+  // The certificate an order issues lands in the list below, which does not
+  // poll: read it again when the order ends (#6106).
+  const qc = useQueryClient();
+  const wasLive = useRef(false);
+  useEffect(() => {
+    if (wasLive.current && !live) {
+      void qc.invalidateQueries({ queryKey: ["appliance", "tls"] });
+    }
+    wasLive.current = live;
+  }, [live, qc]);
+
   if (!latest) return null;
 
   const tone = ORDER_TONE[latest.status];
   const Icon = tone.icon;
-  const spinning = isLiveOrder(latest.status);
   const manual = latest.manual_challenges ?? [];
   const awaitingManual = latest.status === "processing" && manual.length > 0;
 
@@ -1233,7 +1267,7 @@ function AcmeStatusBlock() {
         <span
           className={`inline-flex items-center gap-1 font-medium ${tone.cls}`}
         >
-          <Icon className={`h-3.5 w-3.5 ${spinning ? "animate-spin" : ""}`} />
+          <Icon className={`h-3.5 w-3.5 ${live ? "animate-spin" : ""}`} />
           {tone.label}
         </span>
         <span className="font-mono text-muted-foreground">
@@ -1265,7 +1299,7 @@ function AcmeStatusBlock() {
           {latest.last_error}
         </p>
       )}
-      {spinning && !awaitingManual && (
+      {live && !awaitingManual && (
         <p className="mt-2 text-muted-foreground">
           Solving the
           {latest.challenge_type === "http-01" ? " HTTP-01" : " DNS-01"}{" "}
@@ -1379,8 +1413,8 @@ const ACME_CHALLENGE_OPTIONS: {
 
 /** Issue-via-Let's-Encrypt modal (Account / Challenge / Domains tabs).
  *
- * Saves/updates the install's single ACME account (PUT /account) then
- * creates an order (POST /issue) that the Celery task drives. The
+ * Creates an order (POST /issue, with the ACME account settings in the same
+ * request) that the Celery task drives. The
  * Account tab lets the operator point at the LE staging/production
  * directory + optional EAB; the Domains tab prefills the appliance
  * hostname + any control-plane host IPs.
@@ -1440,8 +1474,8 @@ function AcmeIssueModal({
   const [domainsTouched, setDomainsTouched] = useState(false);
   // dns-01 only — let an unmanaged domain be solved by a hand-added TXT.
   const [allowManual, setAllowManual] = useState(false);
-  // Per-domain dns-01 solvability preview (populated by the Check button).
-  const [preview, setPreview] = useState<ACMEDomainResolution[] | null>(null);
+  // #6426 — only on when asked for.
+  const [useForWebUi, setUseForWebUi] = useState(false);
 
   // Hydrate the account form once the existing row loads.
   const account = accountQuery.data ?? null;
@@ -1488,14 +1522,6 @@ function AcmeIssueModal({
     }
   }, [prefillDomains, domainsTouched]);
 
-  const saveAccount = useMutation({
-    mutationFn: applianceAcmeApi.setAccount,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["appliance", "acme", "account"] });
-    },
-    onError: (err) => setError(extractError(err)),
-  });
-
   const deregister = useMutation({
     mutationFn: applianceAcmeApi.deleteAccount,
     onSuccess: () => {
@@ -1507,13 +1533,10 @@ function AcmeIssueModal({
 
   const issue = useMutation({
     mutationFn: applianceAcmeApi.issue,
-    onSuccess: onIssued,
-    onError: (err) => setError(extractError(err)),
-  });
-
-  const previewMut = useMutation({
-    mutationFn: applianceAcmeApi.preview,
-    onSuccess: (rows) => setPreview(rows),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["appliance", "acme", "account"] });
+      onIssued();
+    },
     onError: (err) => setError(extractError(err)),
   });
 
@@ -1522,13 +1545,31 @@ function AcmeIssueModal({
     .map((d) => d.trim())
     .filter(Boolean);
 
-  const accountConfigured = account !== null;
+  // Per-domain dns-01 solvability preview (populated by the Check button).
+  // It lasts only while the domains and the challenge type stay as they were,
+  // so the table can't lie about a list the operator has since edited (#6913).
+  const [previewed, beginPreview] = usePreviewResult<
+    { domains: string[]; challengeType: string },
+    ACMEDomainResolution[]
+  >({ domains: domainList, challengeType });
+  const preview = previewed?.value ?? null;
 
-  // Drop a stale preview whenever the domains or challenge type change so
-  // the table can't lie about a list the operator has since edited.
-  useEffect(() => {
-    setPreview(null);
-  }, [domains, challengeType]);
+  const previewMut = useMutation({
+    mutationFn: (
+      req: PreviewRequest<
+        { domains: string[]; challengeType: string },
+        ACMEDomainResolution[]
+      >,
+    ) => applianceAcmeApi.preview(req.settings.domains),
+    onSuccess: (rows, req) => {
+      req.accept(rows);
+    },
+    onError: (err, req) => {
+      if (req.current()) setError(extractError(err));
+    },
+  });
+
+  const accountConfigured = account !== null;
 
   // dns-01 gating: if any previewed domain is unmanaged and the operator
   // hasn't opted into manual TXT, block submit until they do.
@@ -1537,7 +1578,7 @@ function AcmeIssueModal({
   const blockedOnUnmanaged =
     challengeType === "dns-01" && unmanagedDomains.length > 0 && !allowManual;
 
-  const submit = async () => {
+  const submit = () => {
     setError(null);
     const dir = directoryUrl.trim();
     if (!dir.toLowerCase().startsWith("https://")) {
@@ -1558,29 +1599,26 @@ function AcmeIssueModal({
       setTab("domains");
       return;
     }
-    try {
-      // Upsert the account first (idempotent), then create the order.
-      await saveAccount.mutateAsync({
+    // One request: a refused one leaves the ACME account as it was (#7582).
+    issue.mutate({
+      account: {
         directory_url: dir,
         email: email.trim() || null,
         eab_kid: eabKid.trim() || null,
         eab_hmac_b64: eabHmac.trim() || null,
-      });
-      await issue.mutateAsync({
-        domains: domainList,
-        challenge_type: challengeType,
-        // allow_manual only matters for dns-01; harmless to omit otherwise.
-        allow_manual: challengeType === "dns-01" ? allowManual : undefined,
-        // #3067 — activating takes over the Web UI certificate, which needs
-        // `admin` on `appliance`; off an appliance nothing serves it.
-        activate: canActivate,
-      });
-    } catch {
-      // onError handlers already surfaced the message.
-    }
+      },
+      domains: domainList,
+      challenge_type: challengeType,
+      // allow_manual only matters for dns-01; harmless to omit otherwise.
+      allow_manual: challengeType === "dns-01" ? allowManual : undefined,
+      // #3067 — activating takes over the Web UI certificate, which needs
+      // `admin` on `appliance`; off an appliance nothing serves it. #6426 —
+      // and only when the box says so.
+      activate: canActivate && useForWebUi,
+    });
   };
 
-  const busy = saveAccount.isPending || issue.isPending;
+  const busy = issue.isPending;
 
   return (
     <Modal title="Issue via Let's Encrypt" onClose={onClose} wide>
@@ -1590,11 +1628,13 @@ function AcmeIssueModal({
           proves domain control via DNS-01 (over SpatiumDDI-managed or
           cloud-hosted zones, with a manual-TXT fallback) or HTTP-01. When the
           order completes the issued cert is stored{" "}
-          {canActivate
-            ? "and activated automatically. The active cert, and any a DNS group serves for DoT / DoH, auto-renew ~30 days before they expire."
-            : isApplianceHost
-              ? "in the certificate store, ready to pick for DoT / DoH. It is not made the Web UI certificate: that needs admin permission on the appliance. A cert a DNS group serves auto-renews ~30 days before it expires."
-              : "in the certificate store, ready to pick for DoT / DoH. A cert a DNS group serves auto-renews ~30 days before it expires."}
+          {canActivate && useForWebUi
+            ? "and made this appliance's Web UI certificate. The Web UI certificate, and any a DNS group serves for DoT / DoH, auto-renew ~30 days before they expire."
+            : canActivate
+              ? "in the certificate store, ready to pick for DoT / DoH; the Web UI certificate stays as it is. The Web UI certificate, and any a DNS group serves for DoT / DoH, auto-renew ~30 days before they expire."
+              : isApplianceHost
+                ? "in the certificate store, ready to pick for DoT / DoH. It is not made the Web UI certificate: that needs admin permission on the appliance. A cert a DNS group serves auto-renews ~30 days before it expires."
+                : "in the certificate store, ready to pick for DoT / DoH. A cert a DNS group serves auto-renews ~30 days before it expires."}
         </p>
 
         <ModalTabs
@@ -1641,7 +1681,9 @@ function AcmeIssueModal({
                 className="mt-1.5 w-full rounded-md border bg-background px-2 py-1.5 font-mono text-xs"
               />
               <p className="mt-0.5 text-[10px] text-muted-foreground">
-                Use staging while testing — production has strict rate limits.
+                Use staging while testing — production has strict rate limits. A
+                request at another CA leaves the account as it is until the
+                certificate is issued.
               </p>
             </div>
 
@@ -1795,7 +1837,7 @@ function AcmeIssueModal({
                     type="button"
                     onClick={() => {
                       setError(null);
-                      previewMut.mutate(domainList);
+                      previewMut.mutate(beginPreview());
                     }}
                     disabled={domainList.length === 0 || previewMut.isPending}
                     className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
@@ -1898,6 +1940,13 @@ function AcmeIssueModal({
               </div>
             )}
           </div>
+        )}
+
+        {canActivate && (
+          <WebUiCertificateChoice
+            checked={useForWebUi}
+            onChange={setUseForWebUi}
+          />
         )}
 
         {error && <ErrorBanner message={error} />}

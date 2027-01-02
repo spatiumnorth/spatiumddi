@@ -4,8 +4,8 @@ on:
   # #3948 — ``release/X.Y.Z`` branches carry the next releases' work while
   # main is frozen for a release candidate; they merge into main before
   # their tag. A PR into one gets the same checks as a PR into main. A push
-  # to one always runs the full backend suite: ci-tested-on-pr-head.sh only
-  # recognises merges into main, and fails safe for anything else.
+  # to one skips the backend shards when its own merge queue just passed the
+  # full suite on that exact commit (ci-tested-on-pr-head.sh).
   push:
     branches: [main, "release/**"]
   pull_request:
@@ -105,6 +105,7 @@ jobs:
           # by ci-tested-on-pr-head.sh, which validates their shape.
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
+          BRANCH: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -221,6 +222,20 @@ jobs:
             echo "→ nothing the backend suite covers changed; shards will be skipped"
           fi
 
+      # Two PRs that pass on their own can break each other: one removes a
+      # name the other starts to use. ruff sees that in seconds, but the
+      # shards ran on for half an hour beside the failed lint job, eight times
+      # in one day. In the queue the shards wait for this job anyway, so check
+      # here: a failure skips them and ``Backend — Tests`` reports red. Not on a
+      # PR, whose author wants the test results as well.
+      - name: ruff check (merge queue only, before the shards)
+        if: github.event_name == 'merge_group' && steps.detect.outputs.backend == 'true'
+        working-directory: backend
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/pip" install --quiet "$(grep -E '^ruff==' requirements.txt | cut -d' ' -f1)"
+          "$RUNNER_TEMP/ruff/bin/ruff" check app tests
+
       # #1020 — WHICH backend tests can this change set affect? Reads the
       # test-impact map the most recent successful full main run (a push that
       # ran the shards, the daily schedule, or a dispatch — #2429) built from
@@ -327,6 +342,18 @@ jobs:
       - name: Migration-shape linter
         working-directory: ${{ github.workspace }}
         run: python3 scripts/lint_migrations.py
+
+      # A database that a release brought up to date stands at that release's
+      # last migration, and Alembic takes everything before it here as done.
+      # So the migrations before it must be the ones the release had, or an
+      # upgrade from it skips some without a word (#7423). One ``*`` per
+      # refspec is all git takes; a pattern no tag matches is fine.
+      - name: Upgrades from a release run every migration
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --quiet --depth=1 --no-tags origin \
+            'refs/tags/1.*:refs/tags/1.*' 'refs/tags/2.*:refs/tags/2.*'
+          python3 scripts/release_schema_heads.py --order
 
       # #975 — every version pin Dependabot cannot see (Helm's five copies,
       # chart values.yaml, Dockerfile ARGs, the appliance bake arrays, CI
@@ -468,6 +495,7 @@ jobs:
     # dumps carry `SET transaction_timeout`, which a 16 server refuses on
     # replay. Pinned to 26.04 so every shard runs on one image.
     runs-on: ubuntu-26.04
+    timeout-minutes: 80  # the slowest job takes under an hour
     # #813 — skipped when the PR touches nothing the suite covers. The
     # aggregator below stays green in that case, so no required check
     # notices. ``changes`` failing leaves this skipped too, and the
@@ -602,9 +630,11 @@ jobs:
             pull_request | merge_group) ;;
             *) extra=(--cov=app --cov-context=test --cov-report=) ;;
           esac
+          # A stuck test fails by name after 15 minutes. Without --timeout the
+          # shard hangs in silence and holds the merge queue for 3 hours.
           rc=0
           python -m pytest "$@" -n auto --splits 12 --group ${{ matrix.shard }} \
-            --store-durations --clean-durations "${extra[@]}" || rc=$?
+            --timeout=900 --store-durations --clean-durations "${extra[@]}" || rc=$?
           # A narrowed run can leave this shard's slice empty; pytest reports
           # that as exit 5, which is not a failure of anything.
           if [ "$rc" -eq 5 ]; then echo "no tests in this shard's slice"; exit 0; fi
@@ -831,13 +861,14 @@ jobs:
   frontend-lint:
     name: Frontend — Lint & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     defaults:
       run:
         working-directory: frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.2"
           # #1022 — both frontend jobs install from the same lockfile; without
@@ -888,7 +919,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.2"
           # #1022 — both frontend jobs install from the same lockfile; without
@@ -919,6 +950,7 @@ jobs:
   agent-test-shard:
     name: Agent — Tests (${{ matrix.agent }})
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     strategy:
       fail-fast: false
       matrix:
@@ -961,9 +993,9 @@ jobs:
   # regress silently.
   #
   # Deliberately hermetic: no root, no block devices, no Docker, no database.
-  # The only runtime dependency beyond pytest is PyYAML, which
-  # ``spatium-preseed-parse`` imports (the appliance image ships
-  # python3-yaml). Whole suite is ~10 s.
+  # The runtime dependencies beyond pytest are PyYAML, which
+  # ``spatium-preseed-parse`` imports, and rich, which the console's frame
+  # tests render with (the appliance image ships both). Whole suite is ~10 s.
   #
   # Like the agent job above, this runs *tests only* — appliance scripts are
   # not under ruff/black (Backend Lint scopes to ``backend/``), and the two
@@ -972,6 +1004,7 @@ jobs:
   appliance-test:
     name: Appliance — Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -980,7 +1013,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install pytest pyyaml
+        # rich: the console's frame tests render the real dashboard (#6738).
+        run: pip install pytest pyyaml rich
 
       - name: Run tests
         run: python -m pytest appliance/tests -q
@@ -1029,6 +1063,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/kubeconform-schemas
           key: kubeconform-schemas-v0.8.0-k8s-1.36.0-${{ hashFiles('.github/scripts/charts-render-check.sh') }}
+          # A merge-queue run may read only the caches of its own ref and of main,
+          # and main's script has another hash than a release branch's.
+          restore-keys: kubeconform-schemas-v0.8.0-k8s-1.36.0-
 
       - name: Lint, render and validate both charts
         env:

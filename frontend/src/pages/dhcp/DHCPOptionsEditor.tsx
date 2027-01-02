@@ -341,9 +341,14 @@ function CustomOptionRow({
 export function DHCPOptionsEditor({
   value,
   onChange,
+  subnetDomain,
 }: {
   value: DHCPOption[];
   onChange: (next: DHCPOption[]) => void;
+  /** A scope's editor: what its clients get from the subnet while the field
+   *  is empty (#7218). DHCPv4 takes it as option 15, DHCPv6 as the search
+   *  list, unless the scope sets a domain name itself. */
+  subnetDomain?: { name: string; v6: boolean };
 }) {
   const byCode = useMemo(() => {
     const m = new Map<number, DHCPOption>();
@@ -399,17 +404,33 @@ export function DHCPOptionsEditor({
       {STANDARD_OPTIONS.map((def) => {
         const current = byCode.get(def.code);
         const rendered = joinList(current?.value);
+        const fromSubnet =
+          subnetDomain &&
+          (subnetDomain.v6
+            ? def.code === 119 && !joinList(byCode.get(15)?.value)
+            : def.code === 15)
+            ? subnetDomain.name
+            : "";
         return (
           <div key={def.code}>
-            <Field label={def.label} hint={def.hint}>
+            <Field
+              label={def.label}
+              hint={
+                fromSubnet
+                  ? `Left empty, clients get the subnet's domain name, ${fromSubnet}.`
+                  : def.hint
+              }
+            >
               <input
                 className={inputCls}
                 placeholder={
-                  def.kind === "ip-list"
-                    ? "e.g. 10.0.0.1, 10.0.0.2"
-                    : def.kind === "string"
-                      ? ""
-                      : "e.g. 10.0.0.1"
+                  fromSubnet
+                    ? `From the subnet: ${fromSubnet}`
+                    : def.kind === "ip-list"
+                      ? "e.g. 10.0.0.1, 10.0.0.2"
+                      : def.kind === "string"
+                        ? ""
+                        : "e.g. 10.0.0.1"
                 }
                 defaultValue={rendered}
                 onBlur={(e) => setStandard(def, e.target.value)}

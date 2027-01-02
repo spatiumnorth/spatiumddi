@@ -497,7 +497,7 @@ function ContainersPanel() {
     queryKey: ["container-stats", prefix, includeStopped],
     queryFn: () =>
       containersApi.stats({ prefix, include_stopped: includeStopped }),
-    refetchInterval: 5_000,
+    refetchInterval: pollUnlessRefused(5_000),
     // No operator-facing Docker socket on the k3s appliance — don't poll it;
     // we point at Appliance → Pods instead (below). Also skipped once the
     // backends probe says there is no docker socket (#3761).

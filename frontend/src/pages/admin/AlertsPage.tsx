@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { useSinglePress } from "@/hooks/useSinglePress";
 import { FreshEdit } from "@/components/FreshEdit";
 import { cloneElement, isValidElement, useId, useState } from "react";
 import {
@@ -26,9 +27,11 @@ import {
   type AlertRuleUpdate,
   type AlertSeverity,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { errMsg } from "@/pages/dhcp/_shared";
 import { AskAIButton } from "@/components/copilot/AskAIButton";
 import {
@@ -37,6 +40,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -267,8 +271,8 @@ export function RuleEditorModal({
         )}
         {catalogue.isError && (
           <FormError>
-            Could not load the rule types
-            {existing ? "; its parameters cannot be edited here." : "."}
+            <ListReadError error={catalogue.error} what="the rule types" />
+            {existing ? " Its parameters cannot be edited here." : ""}
           </FormError>
         )}
         {existing && types && !spec && (
@@ -472,6 +476,7 @@ function paramSummary(r: AlertRule, spec?: AlertRuleTypeSpec): string {
 const EVENTS_PAGE_SIZE = 100;
 
 export function AlertsPage() {
+  const singlePress = useSinglePress();
   // #1341 — every write on this page takes a superadmin (its handlers
   // take SuperAdmin), so a read-only user is offered none of them.
   const superadminGate = permissionGate(
@@ -514,7 +519,7 @@ export function AlertsPage() {
       const loaded = all.reduce((n, p) => n + p.items.length, 0);
       return last.items.length > 0 && loaded < last.total ? loaded : undefined;
     },
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
   const events = (eventsQuery.data?.pages ?? []).flatMap((p) => p.items);
   const eventsTotal =
@@ -528,6 +533,7 @@ export function AlertsPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alert-rules"] }),
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
   const del = useMutation({
     mutationFn: (id: string) => alertsApi.deleteRule(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["alert-rules"] }),
@@ -698,10 +704,12 @@ export function AlertsPage() {
                         />
                         {!ev.resolved_at && (
                           <button
-                            onClick={() => {
-                              armRemovalFocus();
-                              resolve.mutate(ev.id);
-                            }}
+                            onClick={(click) =>
+                              singlePress(click, () => {
+                                armRemovalFocus();
+                                resolve.mutate(ev.id);
+                              })
+                            }
                             className="rounded border px-2 py-0.5 text-[11px] hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                             {...superadminGate}
                           >
@@ -740,9 +748,6 @@ export function AlertsPage() {
               {rulesError ? "not loaded" : `${rules.length} total`}
             </span>
           </div>
-          <FormError className="px-4 py-2 text-sm">
-            {del.error ? formatApiError(del.error, "Delete failed") : null}
-          </FormError>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="text-xs uppercase tracking-wider text-muted-foreground">
@@ -876,11 +881,7 @@ export function AlertsPage() {
                         </button>
                         <button
                           onClick={() => {
-                            del.reset();
-                            if (confirm(`Delete rule "${r.name}"?`)) {
-                              armRemovalFocus();
-                              del.mutate(r.id);
-                            }
+                            confirmDelete.ask(r);
                           }}
                           title="Delete"
                           aria-label="Delete"
@@ -919,6 +920,22 @@ export function AlertsPage() {
             )}
           </FreshEdit>
         )}
+        <ConfirmModal
+          open={confirmDelete.open}
+          title="Delete alert rule"
+          message={`Delete rule "${confirmDelete.target?.name}"?`}
+          confirmLabel={"Delete rule"}
+          tone="destructive"
+          autoFocusCancel
+          loading={confirmDelete.loading}
+          error={
+            confirmDelete.error
+              ? formatApiError(confirmDelete.error, "Delete failed")
+              : null
+          }
+          onConfirm={() => confirmDelete.run((r) => del.mutateAsync(r.id))}
+          onClose={confirmDelete.close}
+        />
       </div>
     </div>
   );

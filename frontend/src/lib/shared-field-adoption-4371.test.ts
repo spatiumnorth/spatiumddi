@@ -37,7 +37,8 @@ function files(dir: string): string[] {
   );
 }
 
-const CONTROLS = new Set(["input", "select", "textarea"]);
+// ListInput (#6586) draws one input and passes its props on to it.
+const CONTROLS = new Set(["input", "select", "textarea", "ListInput"]);
 
 /** Line numbers of every `<label>` in a TSX source that names no control: it
  *  has no `htmlFor`, wraps no input / select / textarea and no `{children}`

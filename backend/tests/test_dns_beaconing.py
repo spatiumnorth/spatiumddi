@@ -16,6 +16,7 @@ test exists to make that trade-off explicit rather than accidental.
 from __future__ import annotations
 
 import random
+import tracemalloc
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -26,6 +27,7 @@ from app.models.dns_threat import DNSClientWindow
 from app.services.dns_threat.aggregate import aggregate_window, floor_hour
 from app.services.dns_threat.beaconing import (
     MIN_SAMPLES,
+    BeaconScan,
     coefficient_of_variation,
     score_beaconing,
 )
@@ -124,6 +126,21 @@ def test_evidence_is_capped() -> None:
     periodic lookup a busy host makes."""
     timings = {f"beacon{i}.example.com": _stamps(60, 20, seed=i) for i in range(12)}
     assert len(score_beaconing(timings).candidates_json()) <= 5
+
+
+def test_a_name_asked_for_all_the_time_does_not_fill_the_memory() -> None:
+    """A name that repeats too fast to be a beacon needs no times kept: one
+    client can ask for it a million times in an hour (#6978)."""
+    scan = BeaconScan()
+    tracemalloc.start()
+    try:
+        for i in range(200_000):
+            scan.add("api.example.com", _BASE + timedelta(milliseconds=17 * i))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000, f"{peak / 1e6:.1f} MB for the times of one name"
+    assert scan.verdict().score == 0.0
 
 
 def test_non_fqdn_names_are_not_beacons() -> None:

@@ -58,11 +58,12 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import canonical_record_fields
 from app.models.dns import DNSRecord, DNSView, DNSZone
 from app.services.dns.cname_conflict import NameRow, refused_by_cname_rule
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
 from app.services.integration_ownership import ACME_RECORD_TAG
-from app.services.ipam_io.export import sanitize_cell, unescape_cell
+from app.services.ipam_io.export import sanitize_cell, unescape_cell, xlsx_text
 
 RECORD_COLUMNS: list[str] = [
     "id",
@@ -168,16 +169,19 @@ def record_rows(records: Iterable[DNSRecord], view_names: dict[uuid.UUID, str]) 
     """One export row per record, sorted by name then type then value."""
     rows: list[dict[str, Any]] = []
     for r in sorted(records, key=lambda x: (x.name.lower(), x.record_type, x.value)):
+        # #6854 — a row stored before #6797 may hold its numbers in the value;
+        # they are exported in their own columns, where an edit is applied.
+        fields = canonical_record_fields(r.record_type, r.value, r.priority, r.weight, r.port)
         rows.append(
             {
                 "id": str(r.id),
                 "name": r.name,
                 "type": r.record_type,
                 "ttl": r.ttl,
-                "value": r.value,
-                "priority": r.priority,
-                "weight": r.weight,
-                "port": r.port,
+                "value": fields.value,
+                "priority": fields.priority,
+                "weight": fields.weight,
+                "port": fields.port,
                 "view": view_names.get(r.view_id) if r.view_id else None,
                 "comment": record_comment(r),
                 "managed": managed_by(r),
@@ -219,7 +223,7 @@ def to_xlsx(rows: list[dict[str, Any]]) -> bytes:
     ws.title = SHEET_TITLE
     ws.append(RECORD_COLUMNS)
     for row in rows:
-        ws.append([sanitize_cell(row.get(k)) for k in RECORD_COLUMNS])
+        ws.append([xlsx_text(sanitize_cell(row.get(k))) for k in RECORD_COLUMNS])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
@@ -490,6 +494,7 @@ RowValidator = Callable[[SheetRow, uuid.UUID | None, DNSRecord | None], "Candida
 
 
 def _key(view_id: uuid.UUID | None, name: str, rtype: str, value: str) -> tuple[Any, ...]:
+    value = canonical_record_fields(rtype, value).value
     return (view_id, name.strip().lower(), rtype.upper(), value.strip())
 
 
@@ -497,10 +502,19 @@ def changed_fields(c: Candidate, r: DNSRecord) -> list[str]:
     out: list[str] = []
     if c.name.lower() != (r.name or "").lower():
         out.append("name")
-    if c.value.strip() != (r.value or "").strip():
+    # #6749 / #6797 — a row stored before values were normalised reads back
+    # unchanged.
+    stored = canonical_record_fields(r.record_type, r.value or "", r.priority, r.weight, r.port)
+    if c.value.strip() != stored.value.strip():
         out.append("value")
-    for f in ("ttl", "priority", "weight", "port", "view_id"):
-        if getattr(c, f) != getattr(r, f):
+    for f, was in (
+        ("ttl", r.ttl),
+        ("priority", stored.priority),
+        ("weight", stored.weight),
+        ("port", stored.port),
+        ("view_id", r.view_id),
+    ):
+        if getattr(c, f) != was:
             out.append(f)
     if (c.comment or None) != record_comment(r):
         out.append("comment")

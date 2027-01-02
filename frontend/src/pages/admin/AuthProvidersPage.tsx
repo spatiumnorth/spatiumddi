@@ -1,8 +1,12 @@
 import { useMemo, useRef, useState } from "react";
+import { ListInput } from "@/components/ui/list-input";
+import { putBack } from "@/lib/putBack";
 import { Link } from "react-router-dom";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTestResult } from "@/lib/testResult";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { destinationText } from "@/lib/secretDestination";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   authProvidersApi,
@@ -11,6 +15,7 @@ import {
   type AuthProvider,
   type AuthProviderUpdate,
   type AuthProviderType,
+  type StepUp,
   type AuthGroupMapping,
   type AuthGroupMappingCreate,
   type AuthGroupMappingUpdate,
@@ -33,9 +38,10 @@ import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { cn } from "@/lib/utils";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { StepUpSection } from "@/components/StepUpSection";
-import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
+import { isStepUpRequired, signInRiskMessage, stepUpBody } from "@/lib/stepup";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 
 const TYPE_LABELS: Record<AuthProviderType, string> = {
   ldap: "LDAP / Active Directory",
@@ -51,60 +57,6 @@ const TYPE_BADGE: Record<AuthProviderType, string> = {
   saml: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
   radius: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
   tacacs: "bg-rose-500/15 text-rose-700 dark:text-rose-400",
-};
-
-// JSON scaffolds — still used for OIDC/SAML (structured forms arrive with
-// Waves A.3 / A.4) and as the default for new LDAP providers before the user
-// switches to the structured form.
-const CONFIG_EXAMPLES: Record<AuthProviderType, string> = {
-  ldap: `{
-  "host": "ldap.example.com",
-  "port": 636,
-  "use_ssl": true,
-  "start_tls": false,
-  "bind_dn": "CN=spatium-svc,OU=ServiceAccounts,DC=example,DC=com",
-  "user_base_dn": "OU=Users,DC=example,DC=com",
-  "user_filter": "(&(objectClass=user)(sAMAccountName={username}))",
-  "group_base_dn": "OU=Groups,DC=example,DC=com",
-  "attr_username": "sAMAccountName",
-  "attr_email": "mail",
-  "attr_display_name": "displayName",
-  "attr_member_of": "memberOf"
-}`,
-  oidc: `{
-  "discovery_url": "https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration",
-  "client_id": "00000000-0000-0000-0000-000000000000",
-  "scopes": ["openid", "profile", "email", "groups"],
-  "claim_username": "preferred_username",
-  "claim_email": "email",
-  "claim_display_name": "name",
-  "claim_groups": "groups"
-}`,
-  saml: `{
-  "idp_metadata_url": "https://idp.example.com/metadata.xml",
-  "idp_entity_id": "https://idp.example.com/",
-  "idp_sso_url": "https://idp.example.com/sso",
-  "idp_x509_cert": "-----BEGIN CERTIFICATE-----\\n...\\n-----END CERTIFICATE-----",
-  "sp_entity_id": "https://ddi.example.com/saml",
-  "attr_username": "NameID",
-  "attr_email": "email",
-  "attr_display_name": "displayName",
-  "attr_groups": "groups"
-}`,
-  radius: `{
-  "server": "radius.example.com",
-  "port": 1812,
-  "timeout": 5,
-  "retries": 3,
-  "nas_identifier": "spatiumddi",
-  "attr_groups": "Filter-Id"
-}`,
-  tacacs: `{
-  "server": "tacacs.example.com",
-  "port": 49,
-  "timeout": 5,
-  "attr_groups": "priv-lvl"
-}`,
 };
 
 const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
@@ -125,9 +77,11 @@ const SECRETS_EXAMPLES: Record<AuthProviderType, string> = {
 }`,
 };
 
+// No ``port``: the structured form spreads these under the stored config, and
+// without one sign-in takes 389 or 636 by ``use_ssl`` (#6301). The box shows
+// that; the config gets a port only when somebody types one.
 const LDAP_DEFAULTS = {
   host: "",
-  port: 636,
   backup_hosts: "",
   use_ssl: true,
   start_tls: false,
@@ -187,7 +141,83 @@ const TACACS_DEFAULTS = {
   attr_groups: "priv-lvl",
 };
 
+// What each type's form starts with, and the settings it has. LDAP's port has
+// a box and no starting value.
+const TYPE_DEFAULTS: Record<AuthProviderType, Record<string, unknown>> = {
+  ldap: LDAP_DEFAULTS,
+  oidc: OIDC_DEFAULTS,
+  saml: SAML_DEFAULTS,
+  radius: RADIUS_DEFAULTS,
+  tacacs: TACACS_DEFAULTS,
+};
+
+const settingsOf = (type: AuthProviderType) => [
+  ...new Set([
+    ...Object.keys(TYPE_DEFAULTS[type]),
+    ...(type === "ldap" ? ["port"] : []),
+  ]),
+];
+
+/**
+ * The config of a new provider whose type changes (#6771). The new type starts
+ * as it always does, plus what the operator typed into a setting it also has.
+ * ``typed`` collects those across changes, so that going back to a type finds
+ * them again; a value left at its type's start is not one of them.
+ */
+function configForType(
+  from: AuthProviderType,
+  to: AuthProviderType,
+  configJson: string,
+  typed: Record<string, unknown>,
+): string {
+  const current: Record<string, unknown> = JSON.parse(configJson || "{}");
+  for (const key of settingsOf(from)) {
+    const value = current[key];
+    if (
+      value === undefined ||
+      JSON.stringify(value) === JSON.stringify(TYPE_DEFAULTS[from][key])
+    )
+      delete typed[key];
+    else typed[key] = value;
+  }
+  const next = { ...TYPE_DEFAULTS[to] };
+  for (const key of settingsOf(to)) if (key in typed) next[key] = typed[key];
+  return JSON.stringify(next, null, 2);
+}
+
 type ModalMode = "create" | "edit";
+
+// A number setting of a password provider. An emptied box stays empty while it
+// has the focus, so that a new number can be typed; the config then has no
+// value for it, which sign-in reads as the default (#6302). It never writes 0
+// for an empty box: the API refuses that.
+function ConfigNumberInput({
+  id,
+  value,
+  className,
+  onChange,
+}: {
+  id: string;
+  value: unknown;
+  className: string;
+  onChange: (value: number | undefined) => void;
+}) {
+  const [cleared, setCleared] = useState(false);
+  return (
+    <input
+      id={id}
+      type="number"
+      value={cleared ? "" : String(value ?? "")}
+      onChange={(e) => {
+        const typed = e.target.value;
+        setCleared(!typed);
+        onChange(typed ? Number(typed) : undefined);
+      }}
+      onBlur={() => setCleared(false)}
+      className={className}
+    />
+  );
+}
 
 // The config keys that decide where a provider's stored secret is sent (#4135).
 const SECRET_DESTINATION_KEYS = [
@@ -198,7 +228,23 @@ const SECRET_DESTINATION_KEYS = [
   "discovery_url",
 ];
 
-function destinationOf(configJson: string): Record<string, unknown> | null {
+// The port sign-in uses when the config carries none, per type, as the API
+// reads it. LDAP's depends on ``use_ssl`` (absent means on).
+function secretPortOf(
+  type: AuthProviderType,
+  cfg: Record<string, unknown>,
+): unknown {
+  const ssl = cfg.use_ssl === undefined || !!cfg.use_ssl;
+  const fallback = { ldap: ssl ? 636 : 389, radius: 1812, tacacs: 49 }[
+    type as "ldap" | "radius" | "tacacs"
+  ];
+  return fallback === undefined ? "" : (cfg.port ?? fallback);
+}
+
+function destinationOf(
+  configJson: string,
+  type: AuthProviderType,
+): Record<string, unknown> | null {
   let cfg: Record<string, unknown>;
   try {
     cfg = JSON.parse(configJson || "{}") ?? {};
@@ -206,12 +252,29 @@ function destinationOf(configJson: string): Record<string, unknown> | null {
     return null; // mid-edit invalid JSON
   }
   // The structured fields write the backup lists as newline-joined text where
-  // the stored config holds arrays; compare them the same way.
-  const text = (v: unknown) =>
-    Array.isArray(v) ? v.join("\n") : String(v ?? "").trim();
-  return Object.fromEntries(
-    SECRET_DESTINATION_KEYS.map((k) => [k, text(cfg[k])]),
-  );
+  // the stored config may hold arrays or nothing.
+  return {
+    ...Object.fromEntries(
+      SECRET_DESTINATION_KEYS.map((k) => [k, destinationText(k, cfg[k])]),
+    ),
+    port: String(secretPortOf(type, cfg) ?? "").trim(),
+  };
+}
+
+/** An LDAP config's TLS settings, as the API compares them. */
+function ldapTlsOf(configJson: string) {
+  let cfg: Record<string, unknown>;
+  try {
+    cfg = JSON.parse(configJson || "{}") ?? {};
+  } catch {
+    return null;
+  }
+  return {
+    // Absent means on; an explicit null is off, as the API reads it.
+    useTls: cfg.use_ssl === undefined || !!cfg.use_ssl || !!cfg.start_tls,
+    verifyTls: !cfg.tls_insecure,
+    caPath: String(cfg.tls_ca_cert_file ?? "").trim(),
+  };
 }
 
 interface ProviderForm {
@@ -224,6 +287,8 @@ interface ProviderForm {
   config_json: string;
   secrets_json: string;
   secrets_dirty: boolean;
+  // The "Clear stored secret" checkbox: the only way an edit removes a secret.
+  clear_secrets: boolean;
   // Password-input value for LDAP; empty means "don't replace stored secret".
   bind_password: string;
   // Password-input value for OIDC; same semantics as bind_password.
@@ -247,6 +312,7 @@ function emptyForm(): ProviderForm {
     config_json: JSON.stringify(LDAP_DEFAULTS, null, 2),
     secrets_json: SECRETS_EXAMPLES.ldap,
     secrets_dirty: false,
+    clear_secrets: false,
     bind_password: "",
     oidc_client_secret: "",
     saml_sp_private_key: "",
@@ -255,10 +321,57 @@ function emptyForm(): ProviderForm {
   };
 }
 
+// Why the server asks for a step-up. A password-type provider may be asked
+// about for another provider's superadmins: it is handed what they type.
+/** An edit without its step-up, to tell a repeated save from a changed one. */
+function riskKey(body: AuthProviderUpdate & StepUp): string {
+  return JSON.stringify({
+    ...body,
+    stepup_password: undefined,
+    stepup_totp_code: undefined,
+  });
+}
+
+function stepUpReason(type: AuthProviderType): string {
+  return type === "oidc" || type === "saml"
+    ? "This provider decides who signs in as a superadmin, and this change alters who that can be. Confirm it's you to save it."
+    : "Password providers are tried in order, and each one tried is handed what was typed at sign-in, which here can be a superadmin's password. This change affects who signs in as a superadmin or who is handed that password. Confirm it's you to save it.";
+}
+
+// The one secret each provider type has: the form field that holds it, the key
+// the API stores it under, and what the dialog calls it.
+const SECRET_FIELD = {
+  ldap: {
+    field: "bind_password",
+    key: "bind_password",
+    label: "service bind password",
+  },
+  oidc: {
+    field: "oidc_client_secret",
+    key: "client_secret",
+    label: "client secret",
+  },
+  saml: {
+    field: "saml_sp_private_key",
+    key: "sp_private_key",
+    label: "SP private key",
+  },
+  radius: {
+    field: "radius_secret",
+    key: "secret",
+    label: "RADIUS shared secret",
+  },
+  tacacs: {
+    field: "tacacs_secret",
+    key: "secret",
+    label: "TACACS+ shared secret",
+  },
+} as const;
+
 // Build the payload for the dry-run `/auth-providers/test` endpoint from
 // the live form state. Only the secret for the selected provider type is
-// included; empty secrets are sent as an empty dict so the backend's probe
-// fails fast with "missing secret" rather than bouncing off a Fernet error.
+// included. An empty dict means "the stored one" where `provider_id` goes
+// along, and otherwise makes the probe answer that the secret is missing.
 function buildDryRunPayload(form: ProviderForm): {
   type: AuthProviderType;
   config: Record<string, unknown>;
@@ -283,6 +396,15 @@ function buildDryRunPayload(form: ProviderForm): {
     secrets.secret = form.tacacs_secret;
   }
   return { type: form.type, config, secrets };
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text || "{}");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ── LDAP structured form ──────────────────────────────────────────────────────
@@ -310,8 +432,7 @@ function LdapConfigFields({
       return { ...LDAP_DEFAULTS };
     }
   }, [form.config_json]);
-
-  function setCfg(patch: Partial<typeof LDAP_DEFAULTS>) {
+  function setCfg(patch: Partial<typeof LDAP_DEFAULTS> & { port?: number }) {
     const next = { ...cfg, ...patch };
     setForm((prev) => ({
       ...prev,
@@ -341,11 +462,10 @@ function LdapConfigFields({
           <label htmlFor="auth-providers-port" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port"
-            type="number"
-            value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            value={secretPortOf("ldap", cfg)}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -569,9 +689,11 @@ function OidcConfigFields({
   const input =
     "mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm";
 
-  const scopesText = Array.isArray(cfg.scopes)
-    ? cfg.scopes.join(" ")
-    : String(cfg.scopes ?? "");
+  const scopes: string[] = Array.isArray(cfg.scopes)
+    ? cfg.scopes
+    : String(cfg.scopes ?? "")
+        .split(/\s+/)
+        .filter(Boolean);
 
   return (
     <div className="space-y-3">
@@ -587,8 +709,8 @@ function OidcConfigFields({
           className={cn(input, "font-mono text-xs")}
         />
         <p className="mt-1 text-xs text-muted-foreground">
-          The IdP's OIDC metadata URL. Fetched at provider save + cached for one
-          hour.
+          The IdP's OIDC metadata URL. Sign-in caches it for one hour; the Test
+          button fetches it each time.
         </p>
       </div>
 
@@ -612,17 +734,12 @@ function OidcConfigFields({
         >
           Scopes (space-separated)
         </label>
-        <input
+        <ListInput
           id="auth-providers-scopes-space-separated"
-          value={scopesText}
-          onChange={(e) =>
-            setCfg({
-              scopes: e.target.value
-                .split(/\s+/)
-                .map((s) => s.trim())
-                .filter(Boolean),
-            })
-          }
+          value={scopes}
+          separator={/\s+/}
+          joinWith=" "
+          onChange={(list) => setCfg({ scopes: list })}
           placeholder="openid profile email groups"
           className={cn(input, "font-mono text-xs")}
         />
@@ -1028,11 +1145,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-auth-port" className={label}>
             Auth port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-auth-port"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1060,11 +1176,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-timeout-seconds" className={label}>
             Timeout (seconds)
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-timeout-seconds"
-            type="number"
             value={cfg.timeout}
-            onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+            onChange={(timeout) => setCfg({ timeout })}
             className={input}
           />
         </div>
@@ -1072,11 +1187,10 @@ function RadiusConfigFields({
           <label htmlFor="auth-providers-retries" className={label}>
             Retries
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-retries"
-            type="number"
             value={cfg.retries}
-            onChange={(e) => setCfg({ retries: Number(e.target.value) || 0 })}
+            onChange={(retries) => setCfg({ retries })}
             className={input}
           />
         </div>
@@ -1199,11 +1313,10 @@ function TacacsConfigFields({
           <label htmlFor="auth-providers-port-2" className={label}>
             Port
           </label>
-          <input
+          <ConfigNumberInput
             id="auth-providers-port-2"
-            type="number"
             value={cfg.port}
-            onChange={(e) => setCfg({ port: Number(e.target.value) || 0 })}
+            onChange={(port) => setCfg({ port })}
             className={input}
           />
         </div>
@@ -1230,11 +1343,10 @@ function TacacsConfigFields({
         <label htmlFor="auth-providers-timeout-seconds-2" className={label}>
           Timeout (seconds)
         </label>
-        <input
+        <ConfigNumberInput
           id="auth-providers-timeout-seconds-2"
-          type="number"
           value={cfg.timeout}
-          onChange={(e) => setCfg({ timeout: Number(e.target.value) || 0 })}
+          onChange={(timeout) => setCfg({ timeout })}
           className={input}
         />
       </div>
@@ -1271,49 +1383,47 @@ function TacacsConfigFields({
 
 // ── Test connection panel (works in both create and edit mode) ──────────────
 //
-// In edit mode we call `POST /auth-providers/{id}/test` with the stored,
-// already-encrypted secrets. In create mode (or when the form has dirty
-// secrets that haven't been saved yet) we call the dry-run endpoint
-// `POST /auth-providers/test` with the current form's plaintext config +
-// secrets — nothing is persisted.
-//
-// The dry-run version is what lets admins iterate on LDAP TLS settings,
-// bind DN, backup hosts, etc. without polluting the database with broken
-// provider rows.
+// The test is about what the dialog shows (#6414): the form's config and
+// secret go to `POST /auth-providers/test`, and nothing is persisted. In edit
+// mode `provider_id` goes along, so that a secret field left blank means the
+// stored secret, which the server uses only at the address it was entered for,
+// and so that the answer and the audit row are about that provider.
 
 type DryRunTestPayload = {
   type: AuthProviderType;
   config: Record<string, unknown>;
   secrets: Record<string, unknown>;
+  provider_id?: string;
+  clear_secrets?: boolean;
 };
 
 function TestConnectionPanel({
-  providerId,
   providerType,
-  dryRunPayload,
+  payload,
+  configError,
 }: {
-  providerId?: string;
   providerType: AuthProviderType;
-  /** If provided, the panel always uses the dry-run endpoint with this
-   * snapshot of the form (overrides `providerId`). Pass this from create
-   * mode, or from edit mode when secrets are dirty. */
-  dryRunPayload?: () => DryRunTestPayload;
+  /** The settings as the form holds them now. */
+  payload: DryRunTestPayload;
+  /** Why the form cannot be tested, if it cannot. */
+  configError?: string;
 }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [result, setResult] = useState<AuthProviderTestResult | null>(null);
+  // The answer goes away when anything it was about changes (#6390).
+  const [result, setResult, startTest] = useTestResult<AuthProviderTestResult>({
+    ...payload,
+    configError,
+    username,
+    password,
+  });
   const [showUser, setShowUser] = useState(false);
   const mut = useMutation({
-    mutationFn: (body: { username?: string; password?: string }) => {
-      if (dryRunPayload) {
-        const snapshot = dryRunPayload();
-        return authProvidersApi.testUnsaved({ ...snapshot, ...body });
-      }
-      if (providerId) {
-        return authProvidersApi.test(providerId, body);
-      }
-      throw new Error("no providerId and no dryRunPayload — cannot test");
+    mutationFn: async (body: { username?: string; password?: string }) => {
+      if (configError) throw new Error(configError);
+      return authProvidersApi.testUnsaved({ ...payload, ...body });
     },
+    onMutate: startTest,
     onSuccess: (r) => setResult(r),
     onError: (err: Error & { response?: { data?: { detail?: string } } }) =>
       setResult({
@@ -1324,11 +1434,9 @@ function TestConnectionPanel({
   });
 
   function testService() {
-    setResult(null);
     mut.mutate({});
   }
   function testUser() {
-    setResult(null);
     mut.mutate({ username, password });
   }
 
@@ -1398,6 +1506,7 @@ function TestConnectionPanel({
             </label>
             <input
               id="auth-providers-password-optional"
+              autoComplete="new-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -1490,6 +1599,13 @@ function MappingsSection({ providerId }: { providerId: string }) {
     setStepTotp("");
   }
 
+  // An edit the server will only take with the risk acknowledged (#7375).
+  const [pendingRisk, setPendingRisk] = useState<{
+    message: string;
+    mappingId: string;
+    body: AuthGroupMappingUpdate;
+  } | null>(null);
+
   function failed(err: unknown, retry: NonNullable<typeof pendingStepUp>) {
     if (isStepUpRequired(err)) {
       setPendingStepUp(retry);
@@ -1502,17 +1618,24 @@ function MappingsSection({ providerId }: { providerId: string }) {
   const createMut = useMutation({
     mutationFn: (body: AuthGroupMappingCreate) =>
       authProvidersApi.createMapping(providerId, body),
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setDraftExternal("");
+      setDraftGroupId("");
+    },
     onSuccess: () => {
       qc.invalidateQueries({
         queryKey: ["auth-providers", providerId, "mappings"],
       });
       qc.invalidateQueries({ queryKey: ["auth-providers"] });
-      setDraftExternal("");
-      setDraftGroupId("");
       setError(null);
       clearStepUp();
     },
-    onError: (err, body) => failed(err, { kind: "create", body }),
+    onError: (err, body) => {
+      setDraftExternal(putBack(body.external_group));
+      setDraftGroupId(putBack(body.internal_group_id));
+      failed(err, { kind: "create", body });
+    },
   });
   const updateMut = useMutation({
     mutationFn: ({
@@ -1530,12 +1653,19 @@ function MappingsSection({ providerId }: { providerId: string }) {
       setError(null);
       clearStepUp();
     },
-    onError: (err, vars) =>
+    onError: (err, vars) => {
+      const message = signInRiskMessage(err);
+      if (message) {
+        setPendingRisk({ message, ...vars });
+        setError(null);
+        return;
+      }
       failed(err, {
         kind: "update",
         mappingId: vars.mappingId,
         body: vars.body,
-      }),
+      });
+    },
   });
 
   function confirmStepUp() {
@@ -1734,6 +1864,11 @@ function MappingsSection({ providerId }: { providerId: string }) {
             <input
               id="auth-providers-external-group-dn"
               value={draftExternal}
+              data-unadded={
+                draftExternal.trim()
+                  ? `The mapping for “${draftExternal.trim()}” is not added yet. Press Add beside it, or clear the box.`
+                  : undefined
+              }
               onChange={(e) => setDraftExternal(e.target.value)}
               placeholder="CN=DDI Admins,OU=Groups,DC=example,DC=com"
               className="mt-1 w-full rounded-md border bg-background px-2 py-1 font-mono text-xs"
@@ -1810,6 +1945,22 @@ function MappingsSection({ providerId }: { providerId: string }) {
         <FormError className="text-xs text-destructive">{error}</FormError>
       )}
       <ConfirmModal
+        open={pendingRisk !== null}
+        title="Save this mapping anyway?"
+        message={pendingRisk?.message ?? ""}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        onConfirm={() => {
+          if (!pendingRisk) return;
+          updateMut.mutate({
+            mappingId: pendingRisk.mappingId,
+            body: { ...pendingRisk.body, acknowledge_sign_in_risk: true },
+          });
+          setPendingRisk(null);
+        }}
+        onClose={() => setPendingRisk(null)}
+      />
+      <ConfirmModal
         open={confirmDeleteId !== null}
         title="Delete mapping"
         message="Delete this mapping?"
@@ -1843,17 +1994,21 @@ function ProviderModal({
   onSave,
   saving,
   error,
+  needsStepUp,
 }: {
   mode: ModalMode;
   initial: ProviderForm;
   initialProvider: AuthProvider | null;
   onClose: () => void;
-  onSave: (form: ProviderForm) => void;
+  onSave: (form: ProviderForm, stepUp?: StepUp) => void;
   saving: boolean;
   error?: string;
+  needsStepUp: boolean;
 }) {
   const [form, setForm] = useState<ProviderForm>(initial);
   const [jsonError, setJsonError] = useState<string>("");
+  const [stepPassword, setStepPassword] = useState("");
+  const [stepTotp, setStepTotp] = useState("");
 
   function set<K extends keyof ProviderForm>(key: K, value: ProviderForm[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -1864,71 +2019,81 @@ function ProviderModal({
   // Invalid JSON while typing keeps the last valid destination, so a stray
   // brace does not read as "moved".
   const lastDestination = useRef<Record<string, unknown>>({});
-  const parsedDestination = destinationOf(form.config_json);
+  const parsedDestination = destinationOf(form.config_json, form.type);
   if (parsedDestination) lastDestination.current = parsedDestination;
+  const storedTls =
+    mode === "edit" && form.type === "ldap"
+      ? ldapTlsOf(initial.config_json)
+      : null;
+  const lastTls = useRef<ReturnType<typeof ldapTlsOf>>(null);
+  const parsedTls = ldapTlsOf(form.config_json);
+  if (parsedTls) lastTls.current = parsedTls;
+  const formTls = lastTls.current;
   const reask = useCredentialReask(
     lastDestination.current,
-    mode === "edit" ? destinationOf(initial.config_json) : null,
+    mode === "edit" ? destinationOf(initial.config_json, initial.type) : null,
     (moved) =>
       setForm((prev) => ({
         ...prev,
         secrets_dirty: moved,
+        clear_secrets: false,
         bind_password: "",
         oidc_client_secret: "",
         saml_sp_private_key: "",
         radius_secret: "",
         tacacs_secret: "",
       })),
+    storedTls &&
+      formTls && {
+        stored: storedTls,
+        useTls: formTls.useTls,
+        verifyTls: formTls.verifyTls,
+        // Removing the CA path counts as a change, like replacing it.
+        caBundle:
+          formTls.caPath === storedTls.caPath
+            ? ""
+            : formTls.caPath || "(removed)",
+      },
   );
   const askSecret = reask.asks(initialProvider?.has_secrets);
-  const enteredSecret =
-    form.type === "ldap"
-      ? form.bind_password
-      : form.type === "oidc"
-        ? form.oidc_client_secret
-        : form.type === "saml"
-          ? form.saml_sp_private_key
-          : form.type === "radius"
-            ? form.radius_secret
-            : form.tacacs_secret;
-  const mustEnterSecret = askSecret && !enteredSecret.trim();
+  const enteredSecret = form[SECRET_FIELD[form.type].field];
+  const mustEnterSecret =
+    askSecret && !form.clear_secrets && !enteredSecret.trim();
+  const hasStoredSecret = mode === "edit" && !!initialProvider?.has_secrets;
+  const storedPlaceholder =
+    hasStoredSecret && !askSecret ? "(stored — leave blank to keep)" : null;
 
+  function setClearSecrets(clear: boolean) {
+    // The box disables the field, so nothing typed there is left to send.
+    setForm((prev) => ({
+      ...prev,
+      clear_secrets: clear,
+      bind_password: "",
+      oidc_client_secret: "",
+      saml_sp_private_key: "",
+      radius_secret: "",
+      tacacs_secret: "",
+    }));
+    setJsonError("");
+  }
+
+  const typedSettings = useRef<Record<string, unknown>>({});
+
+  // Add only: the type of a saved provider cannot change.
   function handleTypeChange(newType: AuthProviderType) {
-    // Swap the scaffolds for the new type if the user hasn't meaningfully
-    // edited them. Structured-form defaults (LDAP_DEFAULTS, OIDC_DEFAULTS,
-    // …) count as "example" too so switching away from them does the right
-    // thing.
-    const ldapStructured = JSON.stringify(LDAP_DEFAULTS, null, 2);
-    const oidcStructured = JSON.stringify(OIDC_DEFAULTS, null, 2);
-    const samlStructured = JSON.stringify(SAML_DEFAULTS, null, 2);
-    const radiusStructured = JSON.stringify(RADIUS_DEFAULTS, null, 2);
-    const tacacsStructured = JSON.stringify(TACACS_DEFAULTS, null, 2);
-    const unchangedConfigs = [
-      ldapStructured,
-      oidcStructured,
-      samlStructured,
-      radiusStructured,
-      tacacsStructured,
-      ...Object.values(CONFIG_EXAMPLES),
-    ];
-    const configIsExample = unchangedConfigs.includes(form.config_json);
+    const configJson = configForType(
+      form.type,
+      newType,
+      form.config_json,
+      typedSettings.current,
+    );
     const secretsIsExample = Object.values(SECRETS_EXAMPLES).includes(
       form.secrets_json,
     );
-    const newConfig =
-      newType === "ldap"
-        ? ldapStructured
-        : newType === "oidc"
-          ? oidcStructured
-          : newType === "saml"
-            ? samlStructured
-            : newType === "radius"
-              ? radiusStructured
-              : tacacsStructured;
     setForm((prev) => ({
       ...prev,
       type: newType,
-      config_json: configIsExample ? newConfig : prev.config_json,
+      config_json: configJson,
       secrets_json: secretsIsExample
         ? SECRETS_EXAMPLES[newType]
         : prev.secrets_json,
@@ -1939,6 +2104,15 @@ function ProviderModal({
       tacacs_secret: newType === "tacacs" ? prev.tacacs_secret : "",
     }));
   }
+
+  // A new provider that is off, or a redirect one, is handed no password, so a
+  // prompt the server raised before that no longer applies.
+  const askStepUp =
+    needsStepUp &&
+    !(
+      mode === "create" &&
+      (!form.is_enabled || form.type === "oidc" || form.type === "saml")
+    );
 
   function handleSubmit() {
     if (mustEnterSecret) {
@@ -1951,8 +2125,14 @@ function ProviderModal({
       setJsonError("Connection config is not valid JSON.");
       return;
     }
+    // A mapping typed and not added would be dropped (#6919).
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setJsonError(unfinished);
+      return;
+    }
     setJsonError("");
-    onSave(form);
+    onSave(form, askStepUp ? stepUpBody(stepPassword, stepTotp) : undefined);
   }
 
   const typeHint = null;
@@ -2106,6 +2286,7 @@ function ProviderModal({
               {mode === "edit" &&
                 initialProvider?.has_secrets &&
                 !form.secrets_dirty &&
+                !form.clear_secrets &&
                 !askSecret && (
                   <button
                     onClick={() => set("secrets_dirty", true)}
@@ -2116,18 +2297,21 @@ function ProviderModal({
                 )}
             </div>
 
-            {askSecret && (
-              <p className="mb-2 text-xs text-muted-foreground">{reask.hint}</p>
+            {askSecret && !form.clear_secrets && (
+              <p className="mb-2 text-xs text-muted-foreground">
+                {reask.hint} Or clear the stored secret below.
+              </p>
             )}
             {mode === "edit" &&
             initialProvider?.has_secrets &&
             !form.secrets_dirty &&
             !askSecret ? (
-              <div className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">
-                <ShieldCheck className="mr-1 inline h-3 w-3" /> Secrets are
-                stored. They will be left untouched unless you click
-                &ldquo;Replace&rdquo;.
-              </div>
+              !form.clear_secrets && (
+                <div className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">
+                  <ShieldCheck className="mr-1 inline h-3 w-3" /> Secrets are
+                  stored. They are kept unless you replace or clear them.
+                </div>
+              )
             ) : form.type === "ldap" ? (
               <div>
                 <label
@@ -2138,6 +2322,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-service-bind-password"
+                  autoComplete="new-password"
                   type="password"
                   value={form.bind_password}
                   required={askSecret}
@@ -2145,7 +2330,8 @@ function ProviderModal({
                     set("bind_password", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
@@ -2159,6 +2345,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-client-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.oidc_client_secret}
                   required={askSecret}
@@ -2166,7 +2353,8 @@ function ProviderModal({
                     set("oidc_client_secret", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
@@ -2188,7 +2376,11 @@ function ProviderModal({
                     set("secrets_dirty", true);
                   }}
                   rows={4}
-                  placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+                  disabled={form.clear_secrets}
+                  placeholder={
+                    storedPlaceholder ??
+                    "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+                  }
                   className="mt-1 w-full rounded-md border bg-background px-3 py-2 font-mono text-xs"
                 />
               </div>
@@ -2202,6 +2394,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-radius-shared-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.radius_secret}
                   required={askSecret}
@@ -2209,7 +2402,8 @@ function ProviderModal({
                     set("radius_secret", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
@@ -2223,6 +2417,7 @@ function ProviderModal({
                 </label>
                 <input
                   id="auth-providers-tacacs-shared-secret"
+                  autoComplete="new-password"
                   type="password"
                   value={form.tacacs_secret}
                   required={askSecret}
@@ -2230,24 +2425,50 @@ function ProviderModal({
                     set("tacacs_secret", e.target.value);
                     set("secrets_dirty", true);
                   }}
-                  placeholder="••••••••"
+                  disabled={form.clear_secrets}
+                  placeholder={storedPlaceholder ?? "••••••••"}
                   className="mt-1 w-full rounded-md border bg-background px-3 py-1.5 text-sm"
                 />
               </div>
             )}
+            {hasStoredSecret && (
+              <label className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={form.clear_secrets}
+                  onChange={(e) => setClearSecrets(e.target.checked)}
+                />
+                Clear stored secret
+              </label>
+            )}
+            {form.clear_secrets && (
+              <p role="alert" className="mt-1 text-xs text-destructive">
+                Saving removes the stored {SECRET_FIELD[form.type].label}.
+                Sign-in and connection tests that need it will fail until you
+                enter a new one.
+              </p>
+            )}
           </div>
 
-          {/* Test connection — all provider types, both create and edit.
-              In create mode (or edit mode with dirty secrets) we pass a
-              dryRunPayload so the backend uses the unsaved form state. */}
+          {/* Test connection — all provider types, both create and edit, and
+              always about the form as it is now. "Clear stored secret" tests
+              without one, as saving would leave it. */}
           <div className="border-t pt-4">
             <TestConnectionPanel
-              providerId={mode === "edit" ? initialProvider?.id : undefined}
               providerType={form.type}
-              dryRunPayload={
-                mode === "create" || form.secrets_dirty
-                  ? () => buildDryRunPayload(form)
-                  : undefined
+              payload={{
+                ...buildDryRunPayload(form),
+                ...(mode === "edit" && initialProvider
+                  ? {
+                      provider_id: initialProvider.id,
+                      clear_secrets: form.clear_secrets,
+                    }
+                  : {}),
+              }}
+              configError={
+                isJson(form.config_json)
+                  ? undefined
+                  : "Connection config is not valid JSON."
               }
             />
           </div>
@@ -2257,6 +2478,16 @@ function ProviderModal({
             <div className="border-t pt-4">
               <MappingsSection providerId={initialProvider.id} />
             </div>
+          )}
+
+          {askStepUp && (
+            <StepUpSection
+              reason={stepUpReason(form.type)}
+              password={stepPassword}
+              onPassword={setStepPassword}
+              totp={stepTotp}
+              onTotp={setStepTotp}
+            />
           )}
 
           {(jsonError || error) && (
@@ -2275,10 +2506,19 @@ function ProviderModal({
           </button>
           <button
             onClick={handleSubmit}
-            disabled={saving || !form.name.trim() || mustEnterSecret}
+            disabled={
+              saving ||
+              !form.name.trim() ||
+              mustEnterSecret ||
+              (askStepUp && !stepPassword && !stepTotp)
+            }
             className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
-            {saving ? "Saving…" : "Save"}
+            {saving
+              ? "Saving…"
+              : form.clear_secrets
+                ? "Save and clear secret"
+                : "Save"}
           </button>
         </div>
       </div>
@@ -2308,6 +2548,8 @@ export function AuthProvidersPage() {
   const [editing, setEditing] = useState<AuthProvider | null>(null);
   const [initialForm, setInitialForm] = useState<ProviderForm>(emptyForm());
   const [mutateError, setMutateError] = useState<string>("");
+  // Shown once the server says the edit changes who can be a superadmin.
+  const [needsStepUp, setNeedsStepUp] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<AuthProvider | null>(null);
 
   const createMut = useMutation({
@@ -2319,9 +2561,23 @@ export function AuthProvidersPage() {
       setMutateError("");
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
+  const [riskyUpdate, setRiskyUpdate] = useState<{
+    message: string;
+    id: string;
+    body: AuthProviderUpdate;
+  } | null>(null);
+  // The edit the operator chose to save anyway. Saving the same edit again
+  // (with the step-up the server asked for next) does not ask twice; a
+  // changed one does.
+  const [acceptedRisk, setAcceptedRisk] = useState<string | null>(null);
   const updateMut = useMutation({
     mutationFn: ({
       id,
@@ -2336,7 +2592,21 @@ export function AuthProvidersPage() {
       setEditing(null);
       setMutateError("");
     },
-    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+    onError: (
+      err: Error & { response?: { data?: { detail?: string } } },
+      vars,
+    ) => {
+      const message = signInRiskMessage(err);
+      if (message) {
+        setRiskyUpdate({ message, ...vars });
+        setMutateError("");
+        return;
+      }
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setMutateError("");
+        return;
+      }
       setMutateError(formatApiError(err));
     },
   });
@@ -2378,6 +2648,7 @@ export function AuthProvidersPage() {
       config_json: configJson,
       secrets_json: SECRETS_EXAMPLES[p.type],
       secrets_dirty: false,
+      clear_secrets: false,
       bind_password: "",
       oidc_client_secret: "",
       saml_sp_private_key: "",
@@ -2390,6 +2661,7 @@ export function AuthProvidersPage() {
     setEditing(null);
     setInitialForm(emptyForm());
     setMutateError("");
+    setNeedsStepUp(false);
     setModalMode("create");
   }
 
@@ -2410,55 +2682,20 @@ export function AuthProvidersPage() {
       return;
     }
     setEditing(p);
+    setNeedsStepUp(false);
+    setAcceptedRisk(null);
     setInitialForm(initialFormFromProvider(p));
     setModalMode("edit");
   }
 
-  function handleSave(form: ProviderForm) {
+  function handleSave(form: ProviderForm, stepUp?: StepUp) {
     const config = JSON.parse(form.config_json || "{}");
-    let secrets: Record<string, unknown> | null | undefined;
-    if (form.type === "ldap") {
-      if (form.secrets_dirty && form.bind_password) {
-        secrets = { bind_password: form.bind_password };
-      } else if (form.secrets_dirty && !form.bind_password) {
-        secrets = {}; // clear stored secret
-      } else {
-        secrets = undefined; // leave untouched
-      }
-    } else if (form.type === "oidc") {
-      if (form.secrets_dirty && form.oidc_client_secret) {
-        secrets = { client_secret: form.oidc_client_secret };
-      } else if (form.secrets_dirty && !form.oidc_client_secret) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    } else if (form.type === "saml") {
-      if (form.secrets_dirty && form.saml_sp_private_key) {
-        secrets = { sp_private_key: form.saml_sp_private_key };
-      } else if (form.secrets_dirty && !form.saml_sp_private_key) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    } else if (form.type === "radius") {
-      if (form.secrets_dirty && form.radius_secret) {
-        secrets = { secret: form.radius_secret };
-      } else if (form.secrets_dirty && !form.radius_secret) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    } else {
-      // tacacs
-      if (form.secrets_dirty && form.tacacs_secret) {
-        secrets = { secret: form.tacacs_secret };
-      } else if (form.secrets_dirty && !form.tacacs_secret) {
-        secrets = {};
-      } else {
-        secrets = undefined;
-      }
-    }
+    // A blank field leaves `secrets` out, which keeps the stored one; only the
+    // "Clear stored secret" box sends the empty dict that removes it (#6083).
+    const { field, key } = SECRET_FIELD[form.type];
+    let secrets: Record<string, unknown> | undefined;
+    if (form.clear_secrets) secrets = {};
+    else if (form[field].trim()) secrets = { [key]: form[field] };
 
     if (modalMode === "create") {
       createMut.mutate({
@@ -2469,7 +2706,8 @@ export function AuthProvidersPage() {
         auto_create_users: form.auto_create_users,
         auto_update_users: form.auto_update_users,
         config,
-        secrets: secrets === undefined ? null : secrets,
+        secrets: secrets ?? null,
+        ...stepUp,
       });
     } else if (editing) {
       // Send only what the operator changed against what the dialog read
@@ -2502,7 +2740,16 @@ export function AuthProvidersPage() {
         setEditing(null);
         return;
       }
-      updateMut.mutate({ id: editing.id, body });
+      updateMut.mutate({
+        id: editing.id,
+        body: {
+          ...body,
+          ...stepUp,
+          ...(acceptedRisk === riskKey(body) && {
+            acknowledge_sign_in_risk: true,
+          }),
+        },
+      });
     }
   }
 
@@ -2639,6 +2886,7 @@ export function AuthProvidersPage() {
           onSave={handleSave}
           saving={createMut.isPending || updateMut.isPending}
           error={mutateError}
+          needsStepUp={needsStepUp}
         />
       )}
       {mutateError && !modalMode && (
@@ -2646,6 +2894,23 @@ export function AuthProvidersPage() {
           {mutateError}
         </FormError>
       )}
+      <ConfirmModal
+        open={riskyUpdate !== null}
+        title="Save this provider anyway?"
+        message={riskyUpdate?.message ?? ""}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        onConfirm={() => {
+          if (!riskyUpdate) return;
+          setAcceptedRisk(riskKey(riskyUpdate.body));
+          updateMut.mutate({
+            id: riskyUpdate.id,
+            body: { ...riskyUpdate.body, acknowledge_sign_in_risk: true },
+          });
+          setRiskyUpdate(null);
+        }}
+        onClose={() => setRiskyUpdate(null)}
+      />
       <ConfirmModal
         open={confirmDelete !== null}
         title="Delete auth provider"

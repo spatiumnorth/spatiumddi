@@ -176,8 +176,8 @@ def save_appliance_id(state_dir: Path, appliance_id: uuid.UUID) -> None:
 
 
 def clear_appliance_id(state_dir: Path) -> None:
-    """Drop the cached appliance_id. Used by the revoked re-register
-    path, which re-bootstraps from a fresh pairing code."""
+    """Drop the cached appliance_id. The revoked re-register path does not:
+    it overwrites the id once a new registration is accepted (#6738)."""
     path = _identity_dir(state_dir) / APPLIANCE_ID_FILENAME
     path.unlink(missing_ok=True)
 

@@ -93,7 +93,7 @@ const CATEGORY_HINTS: Record<ClusterUpgradeFailureCategory, string> = {
   preflight_fail:
     "Re-run preflight to see which check failed; resolve before retrying.",
   drain_stuck:
-    "Check PodDisruptionBudgets + per-pod status; once unblocked, abort + plan a fresh run.",
+    "Check PodDisruptionBudgets + per-pod status, or k3s on the control-plane nodes if the error names the API server; once unblocked, abort + plan a fresh run.",
   cordon_fail:
     "RBAC issue. Verify api.upgradeOrchestratorRBAC.enabled=true in chart values.",
   cnpg_primary_stuck:

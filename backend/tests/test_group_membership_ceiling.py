@@ -36,11 +36,15 @@ def _budget(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _blocked(_user_id: object) -> bool:
         return False
 
-    async def _record(_user_id: object) -> None:
+    async def _claim(_user_id: object) -> str:
+        return "claim"
+
+    async def _settle(_user_id: object, _claim_id: str, *, wrong: bool) -> None:
         return None
 
     monkeypatch.setattr(stepup, "stepup_password_blocked", _blocked)
-    monkeypatch.setattr(stepup, "record_stepup_password_failure", _record)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
 
 
 def _name(prefix: str) -> str:
@@ -605,7 +609,7 @@ async def test_last_superadmin_check_holds_a_lock_until_commit(
     )
 
     await _user(db_session, superadmin=True)
-    assert await leaves_no_active_superadmin(db_session, lambda m: None) is False
+    assert await leaves_no_active_superadmin(db_session, lambda m: None) is None
 
     probe = "SELECT pg_try_advisory_xact_lock(:k)"
     async with AsyncSession(db_session.bind) as other:

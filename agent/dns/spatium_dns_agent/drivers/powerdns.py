@@ -47,6 +47,7 @@ import dns.rdatatype
 import httpx
 import structlog
 
+from ..dns_form import dns_form_target
 from ..secure_io import harden_mode, write_private
 from ._process import (
     find_running_daemon,
@@ -205,7 +206,8 @@ def _record_content(rec: dict[str, Any], zone: str | None = None) -> str:
     spelling — and a refused rrset refuses the whole PATCH carrying it.
     """
     rtype = rec["type"].upper()
-    value = rec.get("value") or ""
+    # #6749 — a target stored before the control plane normalised it.
+    value = dns_form_target(rtype, rec.get("value") or "")
     if rtype == "TXT":
         return _quote_txt(value)
     if rtype == "CAA":
@@ -796,8 +798,13 @@ def _pdns_masters(entries: Any) -> list[str]:
                 continue
             port = int(port_s)
         try:
+            if "%" in host:
+                # pdns takes no zone index, and ``ipaddress`` takes any text
+                # after the ``%``.
+                raise ValueError(host)
             addr = ipaddress.ip_address(host)
         except ValueError:
+            log.warning("powerdns_server_entry_dropped", entry=text[:80])
             continue
         if port is None:
             out.append(str(addr))
@@ -895,6 +902,8 @@ def _axfr_grants(
                 dropped.append(token)
             continue
         try:
+            if "%" in token:
+                raise ValueError(token)
             cidrs.append(str(ipaddress.ip_network(token, strict=False)))
         except ValueError:
             dropped.append(token)
@@ -2088,7 +2097,7 @@ class PowerDNSDriver(DriverBase):
                 )
                 resp = client.patch(url, headers=headers, json={"rrsets": [desired, *soa_rrsets]})
                 if resp.status_code < 400 and soa_rrsets and notify:
-                    self._send_notify(client, headers, zone)
+                    self._notify_later(zone)
             if resp.status_code >= 400:
                 self._forget_reached(zone)
                 raise RuntimeError(
@@ -2192,7 +2201,7 @@ class PowerDNSDriver(DriverBase):
             body = {"rrsets": [rrset, *soa_rrsets]}
             resp = client.patch(url, headers=headers, json=body)
             if resp.status_code < 400 and soa_rrsets and notify:
-                self._send_notify(client, headers, zone)
+                self._notify_later(zone)
             if resp.status_code >= 400:
                 self._forget_reached(zone)
                 raise RuntimeError(
@@ -3313,6 +3322,21 @@ class PowerDNSDriver(DriverBase):
                             headers=headers,
                             json={"rrsets": rrsets},
                         )
+                        if resp.status_code in _RRSET_REFUSAL_STATUSES and zone_payload.get(
+                            "update_acl"
+                        ):
+                            # Not swept (above), so a name of the bundle may
+                            # hold what cannot stand beside its record. That
+                            # goes in the same change (#7319).
+                            displaced = self._displaced_rrsets(client, headers, zone_name, rrsets)
+                            if displaced:
+                                deleted = len(displaced)
+                                rrsets = [*displaced, *rrsets]
+                                resp = client.patch(
+                                    f"{_PDNS_API_BASE}/zones/{zone_name}",
+                                    headers=headers,
+                                    json={"rrsets": rrsets},
+                                )
                         soa_landed = True
                         if resp.status_code in _RRSET_REFUSAL_STATUSES:
                             # PowerDNS applies a PATCH as one transaction, so
@@ -3340,7 +3364,7 @@ class PowerDNSDriver(DriverBase):
                             and soa_landed
                             and _kind_category(desired_kind) == "primary"
                         ):
-                            self._send_notify(client, headers, zone_name)
+                            self._notify_later(zone_name)
 
                 # Dynamic-update (RFC 2136) ACL metadata (issue #641).
                 failures.extend(
@@ -3487,26 +3511,56 @@ class PowerDNSDriver(DriverBase):
             return f"read SOA: HTTP {resp.status_code} {_pdns_error(resp)}", None
         return None, doc
 
-    def _send_notify(self, client: httpx.Client, headers: dict[str, str], zone: str) -> None:
-        """Queue a NOTIFY now (#1967). PowerDNS sends one on its own cycle
-        (``xfr-cycle-interval``, 60 s) once ``primary=yes``; this makes a
-        change reach a secondary in seconds. Best-effort: the cycle is the
-        safety net."""
-        try:
-            resp = client.put(f"{_PDNS_API_BASE}/zones/{zone}/notify", headers=headers)
-            if resp.status_code >= 400:
-                log.info(
-                    "powerdns_notify_not_queued",
-                    zone=zone,
-                    status=resp.status_code,
-                    body=resp.text[:200],
-                )
-        except httpx.HTTPError as exc:
-            log.info("powerdns_notify_failed", zone=zone, error=str(exc))
+    def _notify_later(self, zone: str) -> None:
+        """Note a zone with a new serial for :meth:`send_due_notifies`."""
+        due = getattr(self, "_notify_due", None)
+        if due is None:
+            due = self._notify_due = {}
+        due[zone] = None  # once, in the order written
+
+    def send_due_notifies(self) -> None:
+        """Queue the NOTIFYs of what was written since the last call (#1967).
+        PowerDNS sends them on its own cycle (``xfr-cycle-interval``, 60 s) once
+        ``primary=yes``; this makes a change reach a secondary in seconds.
+        Best-effort: the cycle is the safety net.
+
+        PowerDNS answers only when it has looked up the zone's name servers.
+        Without a resolver that answers, that took the whole limit for each
+        zone, one after the other within the full write (#7319). So the sync
+        loop asks once everything is written and reported, and all the zones
+        share one limit: what it does not reach is left to the cycle."""
+        due = list(getattr(self, "_notify_due", None) or ())
+        self._notify_due = {}
+        if not due:
+            return
+        headers = {
+            "X-API-Key": self._load_or_generate_api_key(),
+            "Content-Type": "application/json",
+        }
+        deadline = time.monotonic() + _PDNS_API_TIMEOUT
+        with httpx.Client(timeout=_PDNS_API_TIMEOUT) as client:
+            for sent, zone in enumerate(due):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    log.info("powerdns_notify_left_to_its_cycle", zones=len(due) - sent)
+                    return
+                try:
+                    resp = client.put(
+                        f"{_PDNS_API_BASE}/zones/{zone}/notify", headers=headers, timeout=left
+                    )
+                    if resp.status_code >= 400:
+                        log.info(
+                            "powerdns_notify_not_queued",
+                            zone=zone,
+                            status=resp.status_code,
+                            body=resp.text[:200],
+                        )
+                except httpx.HTTPError as exc:
+                    log.info("powerdns_notify_failed", zone=zone, error=str(exc))
 
     def _request_axfr(self, client: httpx.Client, headers: dict[str, str], zone: str) -> None:
         """Ask a secondary to transfer now rather than at its next refresh
-        cycle (#1967). Best-effort, like ``_send_notify``."""
+        cycle (#1967). Best-effort, like ``send_due_notifies``."""
         try:
             resp = client.put(f"{_PDNS_API_BASE}/zones/{zone}/axfr-retrieve", headers=headers)
             if resp.status_code >= 400:
@@ -3529,6 +3583,41 @@ class PowerDNSDriver(DriverBase):
         when PowerDNS already served a higher serial the zone moved on from
         THAT one (#1968), and the control plane learns it from the report."""
         return getattr(self, "_op_reached", {}).get(zone_name.rstrip(".").lower())
+
+    def _displaced_rrsets(
+        self,
+        client: httpx.Client,
+        headers: dict[str, str],
+        zone_name: str,
+        rrsets: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """``DELETE`` changes for what PowerDNS holds at a name of ``rrsets``
+        and cannot keep beside its record: an alias, or anything at all where
+        the bundle has an alias (#7319).
+
+        A zone that RFC 2136 clients write to is not swept, so a name that was
+        an address and is an alias in the bundle kept its address, and
+        PowerDNS refused the alias for as long as it did. The bundle wins, as
+        it does on BIND9 (``_carried_records``). In a zone that cannot be read
+        nothing gives way, and the refusal stands."""
+        try:
+            resp = client.get(f"{_PDNS_API_BASE}/zones/{zone_name}", headers=headers)
+            current = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("powerdns_zone_read_failed", zone=zone_name, error=str(exc))
+            return []
+        if not isinstance(current, dict):
+            log.warning("powerdns_zone_read_failed", zone=zone_name, status=resp.status_code)
+            return []
+        sent: dict[str, set[str]] = {}
+        for rs in rrsets:
+            sent.setdefault(str(rs["name"]).lower(), set()).add(str(rs["type"]).upper())
+        return [
+            held
+            for held in _absent_rrsets(zone_name, rrsets, current)
+            if (types := sent.get(held["name"].lower()))
+            and (held["type"] == "CNAME" or "CNAME" in types)
+        ]
 
     def _apply_rrsets_singly(
         self,

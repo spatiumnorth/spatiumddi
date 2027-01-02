@@ -41,6 +41,7 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, CLOUD_SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Provider metadata ───────────────────────────────────────────────
 
@@ -491,7 +492,6 @@ function EndpointModal({
 
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
-  const [testResult, setTestResult] = useState<CloudTestResult | null>(null);
 
   const credsStored = editing && endpoint?.credentials_present;
   const credPlaceholder = credsStored
@@ -529,16 +529,19 @@ function EndpointModal({
     return {};
   }
 
+  const testBody = {
+    endpoint_id: endpoint?.id,
+    provider,
+    credentials: buildCredentials(),
+    provider_config: buildProviderConfig(),
+    regions: parseCsv(regions),
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<CloudTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      cloudApi.testConnection({
-        endpoint_id: endpoint?.id,
-        provider,
-        credentials: buildCredentials(),
-        provider_config: buildProviderConfig(),
-        regions: parseCsv(regions),
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => cloudApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -647,7 +650,6 @@ function EndpointModal({
             value={provider}
             onChange={(e) => {
               setProvider(e.target.value as CloudProvider);
-              setTestResult(null);
             }}
             disabled={editing}
           >
@@ -737,7 +739,7 @@ function EndpointModal({
                   value={awsSecretAccessKey}
                   onChange={(e) => setAwsSecretAccessKey(e.target.value)}
                   placeholder={credPlaceholder}
-                  autoComplete="off"
+                  autoComplete="new-password"
                   required={!editing}
                 />
               </Field>
@@ -775,7 +777,7 @@ function EndpointModal({
                   value={azClientSecret}
                   onChange={(e) => setAzClientSecret(e.target.value)}
                   placeholder={credPlaceholder}
-                  autoComplete="off"
+                  autoComplete="new-password"
                   required={!editing}
                 />
               </Field>

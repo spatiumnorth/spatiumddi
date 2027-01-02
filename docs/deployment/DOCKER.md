@@ -5,6 +5,9 @@
 > diagrams, sizing tips, and a "you have X → start with
 > topology Y" picker.
 
+> **No internet on the host?** See [`AIRGAP.md`](AIRGAP.md) for loading the
+> images from a tar and for what to turn off.
+
 ## Prerequisites
 
 - Docker Engine 25+ and Docker Compose v2.20+
@@ -23,10 +26,13 @@
 | 8077 | Frontend (nginx) | HTTP | Host-published default; configurable via `HTTP_PORT` env var (container listens on 80) |
 | 443 | Frontend (nginx) | HTTPS | When TLS is configured (see §5) |
 | 8000 | API (uvicorn) | HTTP | Published on `127.0.0.1` only by default (`API_BIND`, `API_PORT`); browsers and remote agents use the frontend |
+| 1053 | `dns-bind9` (profile `dns-bind9`) | UDP + TCP | Host port for the bundled BIND9. `DNS_HOST_PORT` changes it (see the 5353 note in §10) |
+| 5453 | `dns-powerdns` (profile `dns-powerdns`) | UDP + TCP | Host port for the bundled PowerDNS |
+| 6053 | `dns-technitium` (profile `dns-technitium`) | UDP + TCP | Host port for the bundled Technitium |
 | 5432 | PostgreSQL | TCP | Internal only — never expose externally |
 | 6379 | Redis | TCP | Internal only — never expose externally |
 
-All services communicate on the `spatiumddi` Docker bridge network. Only the frontend and API ports are published to the host.
+All services communicate on the `spatiumddi` Docker bridge network. Only the frontend and API ports are published to the host, plus the DNS and DHCP ports of whichever service profiles you turn on (see §2, *Running the built-in DNS and DHCP containers*).
 
 ---
 
@@ -62,6 +68,50 @@ The API automatically creates a default admin user on first startup if no users 
 
 Access the UI at `http://your-host-or-ip:8077/` (or `http://localhost:8077/` if running locally). The host port is set by `HTTP_PORT` (default `8077`).
 
+
+### Running the built-in DNS and DHCP containers
+
+The managed-service containers ship under Compose profiles; opt in when you want them:
+
+```bash
+docker compose --profile dns-bind9 up -d                 # BIND9 (default)
+docker compose --profile dns-powerdns up -d              # PowerDNS (issue #127)
+docker compose --profile dns-technitium up -d            # Technitium (issue #746)
+docker compose --profile dns-bind9 --profile dhcp up -d  # BIND9 + DHCP
+```
+
+`--profile dns` still works as a back-compat alias for `dns-bind9`. Pick the DNS driver that matches the server group on the control plane: every driver-specific feature (PowerDNS ALIAS / LUA, Technitium DoQ and encrypted-HTTPS/QUIC forwarding, BIND9 views and RPZ) gates on every server in the group running that driver.
+
+Or set `COMPOSE_PROFILES=dns-bind9,dhcp` in your `.env`, and a plain `docker compose up -d` enables both. The DNS container needs `DNS_AGENT_KEY` in `.env` (`openssl rand -hex 32`), and the DHCP container needs `DHCP_AGENT_KEY` the same way: while it is empty the API answers every DHCP agent registration with 503 "DHCP_AGENT_KEY is not configured on the control plane".
+
+That starts `dns-bind9` bound to host port `1053` (udp + tcp), `dns-powerdns` on `5453`, or `dns-technitium` on `6053`. The agent registers with the control plane automatically using `DNS_AGENT_KEY` and appears in the UI under **DNS → Server Groups**.
+
+> **Upgrading from a release that used port 5353?** The DNS host port default changed from `5353` to `1053` in release `2026.05.11-1`, because 5353 is the well-known mDNS port and collides with avahi (default-on in Ubuntu desktop, Fedora and most lab distros). Either point your clients at the new port (`dig -p 1053 …`), or keep the old behaviour with `DNS_HOST_PORT=5353` in your `.env` and recreate the container.
+
+Create a zone and a record in the UI, then verify with `dig`:
+
+```bash
+dig @127.0.0.1 -p 1053 <your-record>.<your-zone> A +short
+dig @127.0.0.1 -p 1053 -x <your-ip> +short    # reverse (PTR)
+```
+
+Record changes reach BIND9 over RFC 2136, typically in under a second and with no daemon restart. Zone, ACL and view changes trigger a config reload.
+
+**Production**: point the agent at your real control plane, expose `53/udp` and `53/tcp`, and run one container per DNS server you want in the group. All servers in a group share the same TSIG key for dynamic updates. DoT / DoH on Compose uses the `docker-compose.dns-encrypted.yml` overlay; see [DNS.md §20.2.1](../features/DNS.md).
+
+### Seeding demo data
+
+To populate a fresh install with a representative dataset (a DNS group with zones and records, a DHCP scope and pool, ASNs and BGP peerings, VRFs, IP space with blocks, subnets and about 30 IPs, SNMP-stubbed network devices, VLANs, domains, custom fields, IPAM templates, alert rules, and a few shared AI prompts), run the seeder. It is useful for screenshots, demos, or trying the AI Copilot:
+
+```bash
+python3 scripts/seed_demo.py http://localhost:8000 admin <your-password>
+```
+
+- **Idempotent.** Re-running the seed swallows 409s and PATCHes existing rows, so foreign-key pointers converge as new entities are added in later releases.
+- **Failures are loud.** Any other refused request is printed as it happens and listed again at the end, and the script then exits 2 instead of reporting `Seed complete`.
+- **Out of scope**: AI providers (secrets), webhooks (per-deployment URLs), audit-forward targets and API tokens. Those need real credentials from you.
+- The Codespaces demo runs this seeder for you; see [Getting Started](../GETTING_STARTED.md#try-the-demo-github-codespaces).
+
 ---
 
 ## 3. Environment Variables
@@ -90,32 +140,17 @@ Access the UI at `http://your-host-or-ip:8077/` (or `http://localhost:8077/` if 
 
 ## 4. Resetting the Admin Password (CLI)
 
-If the admin password is lost, reset it directly against the database inside the API container:
+If no superadmin can sign in, recover an account from inside the API container:
 
 ```bash
-docker compose exec api python - <<'EOF'
-from app.core.security import hash_password
-import asyncio
-from sqlalchemy import update
-from app.db import AsyncSessionLocal
-from app.models.auth import User
-
-async def reset():
-    async with AsyncSessionLocal() as db:
-        await db.execute(
-            update(User)
-            .where(User.username == "admin")
-            .values(
-                hashed_password=hash_password("NewPassword123!"),
-                force_password_change=True,
-            )
-        )
-        await db.commit()
-        print("Password reset OK")
-
-asyncio.run(reset())
-EOF
+# in a terminal: asks for the new password
+docker compose exec api python -m app.core.recover_admin --username admin
+# without a terminal: -T, and have the password generated and printed once
+docker compose exec -T api python -m app.core.recover_admin --username admin --generate-password
 ```
+
+What it changes, the other options and the refusals are in
+[Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ---
 
@@ -223,11 +258,11 @@ The repo's `k8s/ha/postgres-docker-compose.yaml` is **not a working HA path**. L
 
 ## 7. Redis High Availability (Docker Compose)
 
-The default single Redis container uses `maxmemory-policy allkeys-lru` for Celery task queues. For HA:
+The default single Redis container uses `maxmemory-policy allkeys-lru` for Celery task queues. For HA, run Redis with Sentinel yourself, on three hosts:
 
-- Use Redis Sentinel (3 nodes) — see `k8s/ha/redis-sentinel.yaml` for the manifest pattern
-- Or use Valkey Cluster (3+ nodes) for horizontal scale
-- Update `REDIS_URL`, `CELERY_BROKER_URL`, and `CELERY_RESULT_BACKEND` to point at the Sentinel/cluster endpoint
+- `k8s/ha/redis-sentinel.yaml` is the pattern for Redis' and Sentinel's own settings, and for what a copy does before it starts: it asks the Sentinels which copy is the master. Take that over too. A copy that starts as the master again, because it was the master before, is a second one after a failover, and what is written to it is lost (#6981). The script in the manifest expects the names that Kubernetes gives the pods.
+- Give `api`, `worker` and `beat` `sentinel://` URLs in `REDIS_URL`, `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND`, in an override file: `docker-compose.yml` sets all three itself. `k8s/base/api.yaml` shows what they look like. Name every Sentinel in each of the three. `REDIS_URL` takes them in one URL, with commas. The two Celery settings want a whole URL for each Sentinel, joined with `;`, and each with the password and the database. With one name in them, background jobs are not sent while that Sentinel does not answer (#7103).
+- Redis and Valkey in cluster mode do not work. SpatiumDDI connects to one master.
 
 ---
 
@@ -235,7 +270,7 @@ The default single Redis container uses `maxmemory-policy allkeys-lru` for Celer
 
 > **A dead client cannot block the migration (#3932).** The bundled Postgres starts with TCP keepalives of 60 s / 10 s / 6 (a vanished peer's session is dropped in about two minutes) and `idle_in_transaction_session_timeout=1h` as a backstop for a stuck live client. `migrate` sets a `MIGRATION_LOCK_TIMEOUT_SECONDS` (30) `lock_timeout`; after each timed-out wait it logs `migration waiting on lock held by pid N`, ends `idle in transaction` sessions of the app's role that it is waiting on (`pg_blocking_pids`) and that have been idle over `MIGRATION_STALE_IDLE_TXN_SECONDS` (default 300), and retries, without limit unless `MIGRATION_LOCK_RETRIES` is set, so a migration behind a running backup still waits it out. Changing the `command` recreates the `postgres` container once on the first `docker compose up` after upgrading; an external database needs the same settings applied by its operator.
 
-> **Take a backup before upgrading.** Sign in as a superadmin → **System Admin → Backup → Manual → Build + download**, supply a passphrase you'll remember (or pick a configured destination's **Run now** button). The archive is the single rollback artifact if the upgrade goes sideways. See §9 below for the full backup / restore surface.
+> **Take a backup before upgrading.** Sign in as a superadmin → **System Admin → Backup → Manual → Build + download**, supply a passphrase you'll remember (or pick a configured destination's **Run now** button). The archive is what brings you back if the upgrade goes wrong: see [Going back to the release before](#going-back-to-the-release-before), and §9 for the full backup / restore surface.
 
 ```bash
 # Refresh docker-compose.yml and .env.example for any new fields
@@ -259,10 +294,77 @@ are active. If you enable the DNS / DHCP / Looking Glass containers through
 them with `--profile` on the command line instead, pass the same `--profile`
 flags to both `pull` and `up -d`, or those containers keep running the old
 images against the newly migrated control plane.
-To upgrade to a specific release rather than the newest, set
-`SPATIUMDDI_VERSION` in `.env` first; see the README's *Upgrading* section.
 
-If you skipped the backup and need to roll back: every restore takes a `pre-restore-{ts}.zip` safety dump under `/var/lib/spatiumddi/backups/` automatically (passphrase is the literal string `pre-restore-safety`). That gets you back to wherever the last restore landed — but it does **not** cover an upgrade you ran without a restore in between, so the build-and-download nudge above is the durable hedge.
+If you skipped the backup and need to roll back: every restore takes a `pre-restore-{ts}.zip` safety dump under `/var/lib/spatiumddi/backups/` automatically (passphrase is the literal string `pre-restore-safety`). That gets you back to wherever the last restore landed — but it does **not** cover an upgrade you ran without a restore in between, so take the backup above. Since 1.0.2 the migrate step also writes a snapshot before it changes the database; [Going back to the release before](#going-back-to-the-release-before) uses it.
+
+### Versions: track latest, or pin a release
+
+Every component (api, worker, beat, frontend, dns-bind9, dhcp-kea) ships at the same tag. Releases up to the bridge are CalVer (`YYYY.MM.DD-N`); from 1.0.0 they are SemVer (`MAJOR.MINOR.PATCH`), and every SemVer release is newer than every CalVer one. The image tag is controlled by `SPATIUMDDI_VERSION` in your `.env`.
+
+> **Reaching 1.0.0 from a CalVer release.** Upgrade to the bridge, the last CalVer release, first. The code that decides whether a version is newer runs in the version you upgrade *from*, and only the bridge and later know that `1.0.0` comes after `2026.x`: an older install is never offered 1.0.0, and its upgrade preflight refuses it. The 1.0.0 release notes name the bridge; see also [Upgrading to 1.0.0](APPLIANCE.md#upgrading-to-100).
+
+**Track latest** is the default: your `.env` ships with `SPATIUMDDI_VERSION=latest`, and the four commands above are the whole upgrade.
+
+**Pin a release** for production, where you want it reproducible with no surprise upgrades:
+
+```bash
+# In your .env:
+SPATIUMDDI_VERSION=1.0.2
+
+# Then:
+docker compose pull
+docker compose run --rm migrate
+docker compose up -d
+```
+
+Bump the pinned version when you are ready to upgrade and re-run the same three commands. Always change it in `.env`: a version written only in front of the command (`SPATIUMDDI_VERSION=... docker compose up -d`) is forgotten, and the next plain `docker compose up -d` puts the old release back over the newer database. The API, the console, DNS and DHCP then stay down until `.env` names the newer release and you run `docker compose up -d` again.
+
+> Pin with the current `docker-compose.yml`: it pulls from `ghcr.io/spatiumnorth/`, where every release tag is published. A copy taken from a release tag up to and including `2026.09.04-1`, or from a checkout older than the organization move (#1100), names `ghcr.io/spatiumddi/` instead, which now answers `denied`. `git pull` first, or change `ghcr.io/spatiumddi/` to `ghcr.io/spatiumnorth/` in your copy.
+
+### Notes
+
+- **Backups.** Besides the Build + download button above, you can pick a configured remote destination's **Run now**. Ten destination kinds ship (local volume, S3, SCP, Azure Blob, SMB, FTP, GCS, WebDAV, NFS, HTTPS PUT), plus selective per-section restore, cross-install secret rewrap and an alembic upgrade on restore. See §9 and [SYSTEM_ADMIN.md](../features/SYSTEM_ADMIN.md).
+- **`docker compose run --rm migrate`** runs alembic against your current schema and is safe to run on every upgrade: it exits as a no-op when there are no new migrations.
+- **Migrations only go forward.** Setting an older version alone does not work once a release has changed the database: the migrate step refuses, and the API, DNS and DHCP containers are not started. See [Going back to the release before](#going-back-to-the-release-before).
+- **Read the CHANGELOG.** The entry for your target version carries any release-specific upgrade notes (for example, operators on Kea HA must read theirs before upgrading).
+- **The sidebar shows the running version** in the bottom-left corner and an `update available` badge when a newer GitHub release exists. The version probe runs hourly.
+
+
+### Going back to the release before
+
+This puts back the database as it was before the upgrade, on the same host with the same `.env`. **Every change made since then is lost.** The "put the snapshot back" call that the migrate step's message names works on the appliance only.
+
+```bash
+# 1. The snapshot that the migrate step wrote before the upgrade. Or use the
+#    archive you downloaded; it holds the same file, database.dump.
+#    Step 3 needs unzip on this host: check that now (unzip -v).
+docker compose cp api:/var/lib/spatiumddi/backups/pre-upgrade ./pre-upgrade
+ls -l ./pre-upgrade            # stop here if the archive you need is not listed
+
+# 2. Stop everything. Then set SPATIUMDDI_VERSION in .env to the release you
+#    came from (a number such as 1.1.0, not "latest").
+docker compose stop
+
+# 3. Replace the database with an empty one and load the snapshot into it.
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -U spatiumddi -d postgres -v ON_ERROR_STOP=1 \
+  -c 'DROP DATABASE spatiumddi WITH (FORCE)' \
+  -c 'CREATE DATABASE spatiumddi TEMPLATE template0'
+unzip -p ./pre-upgrade/<ARCHIVE>.zip database.dump \
+  | docker compose exec -T postgres pg_restore --exit-on-error --no-owner --no-acl \
+      -U spatiumddi -d spatiumddi
+
+# 4. Start the old release. Add your --profile flags if you use them.
+docker compose up -d
+
+# 5. When you can sign in to the console again, wait a minute, then restart the
+#    DNS servers you run here (dns-bind9, dns-powerdns, dns-technitium).
+docker compose restart dns-bind9
+```
+
+Do not leave out step 5. A DNS server keeps its last records in a volume of its own, so until that restart it answers the records from after the upgrade, although the console shows the zone as synced. Restarted too early it starts from those records again, which is why the minute matters. DNS servers on other hosts need the same restart there.
+
+If you have only set the version back and everything is down, nothing is lost: name the newer release in `.env` again and run `docker compose up -d`.
 
 ### Moving stored credentials onto a dedicated key
 
@@ -277,6 +379,8 @@ The `SECRET_KEY`-derived fallback is never removed, so a missed value still decr
 ### Rotating `SECRET_KEY`
 
 Needed when an install has been running on the `.env.example` placeholder or another weak key: from #1222 the api refuses to start on one, and an upgrade stops there with an error pointing here. It is also how you rotate a key you suspect has leaked.
+
+Rotating it also means backup retention no longer recognises the archives written under the old key, so it keeps them: [delete them by hand](../features/SYSTEM_ADMIN.md#which-archives-retention-deletes).
 
 `SECRET_KEY` does two jobs. It signs session tokens, which simply stop verifying, so everyone signs in again. And unless `CREDENTIAL_ENCRYPTION_KEY` is set, it is the source of the key every stored credential is encrypted with (LDAP binds, integration tokens, AI provider keys, TSIG secrets, backup-target passwords). Those have to be re-encrypted for the new key before the api uses them, or they all become unreadable:
 
@@ -358,19 +462,40 @@ Upgrading from a compose file that had this volume commented out (every release 
 
 ### Out-of-band PostgreSQL dump (fallback only)
 
-The in-app backup is the supported path — it captures the encrypted master key, the alembic head, and every Fernet-encrypted column in a single zip. A bare `pg_dump` of the postgres container does **not** capture the master key (which lives in the api container's env), so cross-install restores from a raw dump need the operator to manually copy `SECRET_KEY` to the destination. Use the in-app backup unless you specifically need a SQL dump for a migration script.
+The in-app backup is the supported path — it captures the encrypted master key, the alembic head, and every Fernet-encrypted column in a single zip. A bare `pg_dump` of the postgres container does **not** capture the master key (which lives in the api container's env), so cross-install restores from a raw dump need the operator to manually copy `SECRET_KEY` (and `CREDENTIAL_ENCRYPTION_KEY`, if it is set) to the destination. Use the in-app backup unless you specifically need a SQL dump for a migration script.
 
 ```bash
 # Out-of-band dump — diagnostic / migration-script use only
 docker compose exec -T postgres pg_dump -U spatiumddi spatiumddi | gzip > postgres-only-$(date +%Y%m%d).sql.gz
-
-# Restore the SQL dump
-gunzip -c postgres-only-YYYYMMDD.sql.gz | docker compose exec -T postgres psql -U spatiumddi spatiumddi
 ```
+
+The dump can only be loaded into an **empty** database. Loaded into the running one it brings no changed or deleted row back, and sign-ins fail afterwards. So these commands replace the database; every change made since the dump is lost:
+
+```bash
+docker compose stop
+# Only if you upgraded since the dump: set SPATIUMDDI_VERSION in .env back to
+# the release the dump was made on.
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -U spatiumddi -d postgres -v ON_ERROR_STOP=1 \
+  -c 'DROP DATABASE spatiumddi WITH (FORCE)' \
+  -c 'CREATE DATABASE spatiumddi TEMPLATE template0'
+gunzip -c postgres-only-YYYYMMDD.sql.gz \
+  | docker compose exec -T postgres psql -q -U spatiumddi -v ON_ERROR_STOP=1 spatiumddi
+docker compose up -d       # add your --profile flags if you use them
+
+# When you can sign in to the console again, wait a minute, then restart the
+# DNS servers you run here (dns-bind9, dns-powerdns, dns-technitium). Until
+# then they answer the records from after the dump.
+docker compose restart dns-bind9
+```
+
+DNS servers on other hosts need the same restart there.
 
 ### Redis backup
 
 The Compose Redis runs **without AOF persistence** (`redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru`): at most Redis's default periodic RDB snapshots land in the `redis_data` volume, so a Redis restart can lose queued Celery tasks and cached state. That is by design: there's no operator-facing data in Redis — Celery task scratch, session cache, ETag-poll bookkeeping, throttle counters — so a Redis backup is not needed. Cached state is rebuilt and periodic tasks fire again on the next beat tick; a one-off task that was queued but not yet run when Redis restarted (a manual backup run, an ACME order, a scan) is lost and has to be started again. (The Helm chart does run Redis with `--appendonly yes`.)
+
+The Celery worker stays up through a Redis restart or a Sentinel switch, and the tasks it is running go on, without a second copy starting. A task it had taken from the queue but not yet started can wait up to one hour (Celery's redelivery timeout for Redis) before it runs, if Redis was unreachable at that moment (a restart, a lost Sentinel master). So can a task whose worker is killed after it lost Redis.
 
 ---
 

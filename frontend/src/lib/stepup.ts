@@ -21,3 +21,17 @@ export function isStepUpRequired(err: unknown): boolean {
     String(response.headers?.["x-stepup-required"] ?? "") === "true"
   );
 }
+
+/**
+ * The server's question before saving an auth provider edit that, if wrong,
+ * would leave no superadmin able to sign in (#7375): a 409 with
+ * ``code: "sign_in_risk"``. Returns its text, else null.
+ */
+export function signInRiskMessage(err: unknown): string | null {
+  const detail = (
+    err as {
+      response?: { data?: { detail?: { code?: unknown; message?: unknown } } };
+    }
+  )?.response?.data?.detail;
+  return detail?.code === "sign_in_risk" ? String(detail.message) : null;
+}

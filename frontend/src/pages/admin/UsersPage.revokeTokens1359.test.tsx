@@ -155,7 +155,7 @@ describe("Users, what Reset password says about API tokens (#5950)", () => {
   it("says tokens are refused until the user changes the password, before and after the save", async () => {
     superadmin = true;
     renderPage();
-    fireEvent.click((await screen.findAllByTitle("Reset password"))[0]);
+    fireEvent.click((await screen.findAllByLabelText("Reset password"))[0]);
     const help = await screen.findByText(/leaves API tokens in place/);
     expect(help.textContent).toMatch(/refused \(403\) until the user sets a/);
     expect(help.textContent).not.toMatch(/tokens working/);

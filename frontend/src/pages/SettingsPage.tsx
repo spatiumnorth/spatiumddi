@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { ListInput } from "@/components/ui/list-input";
+import { useInRouterContext, useLocation } from "react-router-dom";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -10,7 +12,7 @@ import {
   type PlatformSettings,
   versionApi,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import {
   AlertCircle,
   ArrowRight,
@@ -33,6 +35,7 @@ import { AgentBootstrapKeysSection } from "@/components/AgentBootstrapKeysSectio
 import { BrandLogo } from "@/components/BrandLogo";
 import { usePublicSettings } from "@/hooks/usePublicSettings";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { PERMISSIONS_UNREADABLE, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -110,7 +113,7 @@ function Field({
     });
   });
   return (
-    <div className="flex items-center justify-between gap-8 py-3">
+    <div className="flex flex-col gap-2 py-3 md:flex-row md:items-center md:justify-between md:gap-8">
       <div>
         <div id={labelId} className="text-sm font-medium">
           {label}
@@ -119,10 +122,22 @@ function Field({
           <div className="text-xs text-muted-foreground">{description}</div>
         )}
       </div>
-      <div ref={controlsRef} className="flex-shrink-0">
+      <div
+        ref={controlsRef}
+        className="flex-shrink-0 max-md:max-w-full max-md:[&_input]:max-w-full max-md:[&_select]:max-w-full"
+      >
         {children}
       </div>
     </div>
+  );
+}
+
+/** Under the text box of a banner that is on and has nothing to show (#6592). */
+function BannerNeedsText({ children }: { children: React.ReactNode }) {
+  return (
+    <p role="status" className="text-xs text-amber-600 dark:text-amber-400">
+      {children}
+    </p>
   );
 }
 
@@ -847,7 +862,7 @@ function DeviceProfilingSection({
           <div className="flex items-center gap-2">
             <input
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
               spellCheck={false}
               value={draft ?? ""}
               onChange={(e) => set("fingerbank_api_key", e.target.value)}
@@ -1236,7 +1251,7 @@ const SECTIONS: SectionDef[] = [
     group: "DNS",
     module: "core.dns",
     description:
-      "Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire (Windows DNS today). AXFR imports out-of-band edits; any DB-only records get pushed back via RFC 2136. Additive only — never deletes.",
+      "Catches drift between SpatiumDDI's DNS DB and the authoritative server's wire (Windows DNS today). AXFR imports out-of-band edits; any DB-only records get pushed back (RFC 2136, or WinRM for a server with credentials). Additive only — never deletes.",
     keywords: [
       "dns",
       "server",
@@ -1295,7 +1310,7 @@ const SECTIONS: SectionDef[] = [
     title: "DHCP Lease Sync",
     group: "DHCP",
     description:
-      "Poll agentless DHCP servers (e.g. Windows DHCP, FortiGate) for active leases and mirror them into DHCP + IPAM. Additive only; expiry is handled by the existing lease cleanup sweep.",
+      "Mirrors the active leases of agentless DHCP servers (e.g. Windows DHCP, FortiGate) into DHCP + IPAM. It also removes: a lease the server no longer lists goes, with the IPAM address made from it and that address's DNS records. For a Windows server, pools and reservations that are not on the server go too, in every scope that matches a subnet.",
     keywords: [
       "dhcp",
       "lease",
@@ -1304,7 +1319,8 @@ const SECTIONS: SectionDef[] = [
       "poll",
       "ipam",
       "mirror",
-      "additive",
+      "delete",
+      "remove",
       "auto",
     ],
   },
@@ -1312,6 +1328,7 @@ const SECTIONS: SectionDef[] = [
   // ── Network ──────────────────────────────────────────────────────────
   {
     id: "network-asn",
+    module: "network.asn",
     title: "ASN Refresh",
     group: "Network",
     description:
@@ -1331,6 +1348,7 @@ const SECTIONS: SectionDef[] = [
   },
   {
     id: "network-domains",
+    module: "network.domains",
     title: "Domain Refresh",
     group: "Network",
     description:
@@ -1339,6 +1357,7 @@ const SECTIONS: SectionDef[] = [
   },
   {
     id: "network-vrf",
+    module: "network.vrf",
     title: "VRF Validation",
     group: "Network",
     description:
@@ -1380,6 +1399,7 @@ const SECTIONS: SectionDef[] = [
   // ── AI ────────────────────────────────────────────────────────────────
   {
     id: "ai-digest",
+    module: "ai.copilot",
     title: "Operator Daily Digest",
     group: "AI",
     description:
@@ -1401,6 +1421,18 @@ const SECTIONS: SectionDef[] = [
   // the integration's only switch (#2196): ``GET /settings`` reports each
   // ``integration_*_enabled`` from it, and the reconcilers gate on it.
 ];
+
+/** Opens the section a link names (``/settings?section=audit-forward``).
+ *  Keyed on the navigation, so the same link works a second time. */
+function SectionFromUrl({ onSection }: { onSection: (id: SectionId) => void }) {
+  const { key, search } = useLocation();
+  useEffect(() => {
+    const wanted = new URLSearchParams(search).get("section");
+    const section = SECTIONS.find((s) => s.id === wanted);
+    if (section) onSection(section.id);
+  }, [key, search, onSection]);
+  return null;
+}
 
 export function SettingsPage() {
   const qc = useQueryClient();
@@ -1427,7 +1459,10 @@ export function SettingsPage() {
     queryFn: settingsApi.get,
   });
 
+  // Refused to every tenant user, and each refusal is an audit row (#6316).
+  const tenantUser = useTenantUser();
   const { data: defaults } = useQuery({
+    enabled: !tenantUser,
     queryKey: ["settings-defaults"],
     queryFn: settingsApi.getDefaults,
     staleTime: Infinity,
@@ -1436,6 +1471,7 @@ export function SettingsPage() {
   const [form, setForm] = useState<Partial<PlatformSettings>>({});
   const [saved, setSaved] = useState(false);
   const [activeId, setActiveId] = useState<SectionId>("branding");
+  const inRouter = useInRouterContext();
   // Shares the sidebar's ["version"] query so the Updates section shows the
   // stored result of the last release check without a second request.
   const { data: versionInfo } = useQuery({
@@ -1451,6 +1487,11 @@ export function SettingsPage() {
   const visibleSections = SECTIONS.filter(
     (s) => !s.module || (modulesReady && moduleEnabled(s.module)),
   );
+  const active = visibleSections.find((s) => s.id === activeId) ?? SECTIONS[0];
+  // #6063: below md the section list folds away behind a button above the
+  // content, and a pick moves focus to the section's heading.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const fold = useFoldingPane(active.title, headingRef);
   useEffect(() => {
     // The open section vanished (module switched off): fall back to the first.
     if (!visibleSections.some((s) => s.id === activeId))
@@ -1566,8 +1607,9 @@ export function SettingsPage() {
     if (!defaults) return true;
     for (const k of SECTION_FIELDS[activeId]) {
       if (!(k in defaults)) continue;
-      const current = values[k];
+      // A list that was never set reads as null: it is the empty list (#6594).
       const def = defaults[k];
+      const current = values[k] ?? (Array.isArray(def) ? [] : values[k]);
       if (Array.isArray(def) && Array.isArray(current)) {
         if (
           def.length !== current.length ||
@@ -1638,109 +1680,124 @@ export function SettingsPage() {
       )
     : visibleSections;
 
-  const active = visibleSections.find((s) => s.id === activeId) ?? SECTIONS[0];
   const inputCls =
     "rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60";
 
+  function openSection(id: SectionId) {
+    setActiveId(id);
+    fold.pick();
+  }
+
+  function sectionButton(s: SectionDef) {
+    return (
+      <button
+        key={s.id}
+        aria-current={activeId === s.id ? "page" : undefined}
+        onClick={() => openSection(s.id)}
+        className={cn(
+          "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
+          activeId === s.id && "bg-accent font-medium",
+        )}
+      >
+        {s.title}
+      </button>
+    );
+  }
+
+  const intro = (
+    <div className="border-b px-4 py-3">
+      <h1 className="text-sm font-semibold">Settings</h1>
+      <p className="text-xs text-muted-foreground">
+        {isSuperadmin
+          ? "Configure SpatiumDDI."
+          : canWrite
+            ? "You can edit the settings delegated to your role; the rest need a superadmin."
+            : permsFailed
+              ? `View-only — ${PERMISSIONS_UNREADABLE}`
+              : unanswered
+                ? unanswered
+                : "View-only — you need write access on settings to edit."}
+      </p>
+    </div>
+  );
+
+  const sectionList = (
+    <>
+      <div className="border-b p-3">
+        <div className="relative">
+          <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter…"
+            className="w-full rounded-md border bg-background pl-7 pr-2 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+          />
+        </div>
+      </div>
+      <nav className="p-2">
+        {filteredSections.length === 0 && (
+          <p className="px-2 py-3 text-xs text-muted-foreground italic">
+            No sections match.
+          </p>
+        )}
+        {/* When filtering we drop the group headers so results read as a
+            single flat list; otherwise render grouped with separators. */}
+        {q
+          ? filteredSections.map(sectionButton)
+          : GROUP_ORDER.map((group, idx) => {
+              // Each group keeps its declared order — the grouping
+              // is intentional (e.g. IPAM Import/Export reads
+              // naturally grouped, not alphabetized).
+              const entries = visibleSections.filter((s) => s.group === group);
+              if (entries.length === 0) return null;
+              return (
+                <div
+                  key={group}
+                  className={cn(idx > 0 && "mt-3 border-t pt-3")}
+                >
+                  <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+                    {group}
+                  </p>
+                  {entries.map(sectionButton)}
+                </div>
+              );
+            })}
+      </nav>
+    </>
+  );
+
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex h-full overflow-hidden max-md:flex-col">
+      {inRouter && <SectionFromUrl onSection={setActiveId} />}
       {/* ── Sidebar ── */}
       <ResizablePane
+        fold={fold}
+        foldName="Section"
+        header={intro}
         storageKey="settings"
         defaultWidth={256}
         label="Resize settings sections"
         as="aside"
         className="border-r bg-card overflow-y-auto"
       >
-        <div className="border-b px-4 py-3">
-          <h1 className="text-sm font-semibold">Settings</h1>
-          <p className="text-xs text-muted-foreground">
-            {isSuperadmin
-              ? "Configure SpatiumDDI."
-              : canWrite
-                ? "You can edit the settings delegated to your role; the rest need a superadmin."
-                : permsFailed
-                  ? `View-only — ${PERMISSIONS_UNREADABLE}`
-                  : unanswered
-                    ? unanswered
-                    : "View-only — you need write access on settings to edit."}
-          </p>
-        </div>
-        <div className="border-b p-3">
-          <div className="relative">
-            <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter…"
-              className="w-full rounded-md border bg-background pl-7 pr-2 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
-            />
-          </div>
-        </div>
-        <nav className="p-2">
-          {filteredSections.length === 0 && (
-            <p className="px-2 py-3 text-xs text-muted-foreground italic">
-              No sections match.
-            </p>
-          )}
-          {/* When filtering we drop the group headers so results read as a
-              single flat list; otherwise render grouped with separators. */}
-          {q
-            ? filteredSections.map((s) => (
-                <button
-                  key={s.id}
-                  aria-current={activeId === s.id ? "page" : undefined}
-                  onClick={() => setActiveId(s.id)}
-                  className={cn(
-                    "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
-                    activeId === s.id && "bg-accent font-medium",
-                  )}
-                >
-                  {s.title}
-                </button>
-              ))
-            : GROUP_ORDER.map((group, idx) => {
-                // Each group keeps its declared order — the grouping
-                // is intentional (e.g. IPAM Import/Export reads
-                // naturally grouped, not alphabetized).
-                const entries = visibleSections.filter(
-                  (s) => s.group === group,
-                );
-                if (entries.length === 0) return null;
-                return (
-                  <div
-                    key={group}
-                    className={cn(idx > 0 && "mt-3 border-t pt-3")}
-                  >
-                    <p className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
-                      {group}
-                    </p>
-                    {entries.map((s) => (
-                      <button
-                        key={s.id}
-                        aria-current={activeId === s.id ? "page" : undefined}
-                        onClick={() => setActiveId(s.id)}
-                        className={cn(
-                          "block w-full rounded-md px-3 py-1.5 text-left text-sm hover:bg-accent",
-                          activeId === s.id && "bg-accent font-medium",
-                        )}
-                      >
-                        {s.title}
-                      </button>
-                    ))}
-                  </div>
-                );
-              })}
-        </nav>
+        {sectionList}
       </ResizablePane>
 
       {/* ── Main pane ── */}
-      <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-2xl space-y-5 p-8">
-          <div className="flex items-start justify-between gap-4">
+      <main
+        className={cn("min-w-0 flex-1 overflow-y-auto", fold.detailClassName)}
+      >
+        <div className="mx-auto max-w-2xl space-y-5 p-4 md:p-8">
+          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between md:gap-4">
             <div>
-              <h2 className="text-lg font-semibold">{active.title}</h2>
+              <h2
+                ref={headingRef}
+                tabIndex={-1}
+                className="text-lg font-semibold focus:outline-none"
+              >
+                {active.title}
+              </h2>
               <p className="text-sm text-muted-foreground">
                 {active.description}
               </p>
@@ -1750,6 +1807,7 @@ export function SettingsPage() {
                 <button
                   onClick={handleReset}
                   disabled={
+                    mutation.isPending ||
                     !defaults ||
                     sectionIsDefault() ||
                     !SECTION_FIELDS[activeId].every((k) => canEdit(k))
@@ -1788,7 +1846,11 @@ export function SettingsPage() {
             </FormError>
           )}
 
-          <div className="rounded-lg border bg-card divide-y px-5">
+          {/* #6914: off while a Save runs, which then empties the form. */}
+          <fieldset
+            disabled={mutation.isPending}
+            className="min-w-0 rounded-lg border bg-card divide-y px-4 md:px-5"
+          >
             {activeId === "branding" && (
               <>
                 <Field
@@ -1815,6 +1877,17 @@ export function SettingsPage() {
                     disabled={!isSuperadmin}
                     className={cn(inputCls, "w-72")}
                   />
+                  {/* #6587: a value saved before this was checked. */}
+                  {data?.app_base_url &&
+                    !/^https?:\/\/[^\s/?#]+[^\s?#]*$/i.test(
+                      data.app_base_url,
+                    ) &&
+                    form.app_base_url === undefined && (
+                      <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                        The stored value is not a full http:// or https://
+                        address, so links built from it do not work.
+                      </p>
+                    )}
                 </Field>
 
                 {/* ── Logo (#886) ──────────────────────────────────── */}
@@ -1889,14 +1962,26 @@ export function SettingsPage() {
                   label="Banner text"
                   description="Plain text; line breaks are preserved."
                 >
-                  <textarea
-                    value={values.login_banner_text ?? ""}
-                    onChange={(e) => set("login_banner_text", e.target.value)}
-                    rows={4}
-                    maxLength={8000}
-                    disabled={!isSuperadmin || !values.login_banner_enabled}
-                    className={cn(inputCls, "w-72 font-mono text-xs")}
-                  />
+                  <div className="flex w-72 max-w-full flex-col gap-1">
+                    <textarea
+                      value={values.login_banner_text ?? ""}
+                      onChange={(e) => set("login_banner_text", e.target.value)}
+                      rows={4}
+                      maxLength={8000}
+                      disabled={!isSuperadmin || !values.login_banner_enabled}
+                      className={cn(inputCls, "w-full font-mono text-xs")}
+                    />
+                    {values.login_banner_enabled &&
+                      !values.login_banner_text?.trim() && (
+                        <BannerNeedsText>
+                          A banner needs a text. With this box empty the sign-in
+                          page shows no banner
+                          {values.login_banner_require_ack &&
+                            " and asks for no acknowledgement"}
+                          .
+                        </BannerNeedsText>
+                      )}
+                  </div>
                 </Field>
                 <Field
                   label="Require acknowledgement"
@@ -1921,14 +2006,23 @@ export function SettingsPage() {
                   />
                 </Field>
                 <Field label="Banner text">
-                  <input
-                    value={values.env_banner_text ?? ""}
-                    onChange={(e) => set("env_banner_text", e.target.value)}
-                    placeholder="DEVELOPMENT — not production"
-                    maxLength={200}
-                    disabled={!isSuperadmin || !values.env_banner_enabled}
-                    className={cn(inputCls, "w-72")}
-                  />
+                  <div className="flex w-72 max-w-full flex-col gap-1">
+                    <input
+                      value={values.env_banner_text ?? ""}
+                      onChange={(e) => set("env_banner_text", e.target.value)}
+                      placeholder="DEVELOPMENT — not production"
+                      maxLength={200}
+                      disabled={!isSuperadmin || !values.env_banner_enabled}
+                      className={cn(inputCls, "w-full")}
+                    />
+                    {values.env_banner_enabled &&
+                      !values.env_banner_text?.trim() && (
+                        <BannerNeedsText>
+                          A banner needs a text. With this box empty no strip is
+                          shown.
+                        </BannerNeedsText>
+                      )}
+                  </div>
                 </Field>
                 <Field
                   label="Position"
@@ -2198,18 +2292,9 @@ export function SettingsPage() {
                   label="Resolvers"
                   description="Comma-separated resolver IPs to query for PTR records. Leave blank to use the worker's system resolvers."
                 >
-                  <input
-                    type="text"
-                    value={(values.reverse_dns_resolvers ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "reverse_dns_resolvers",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.reverse_dns_resolvers ?? []}
+                    onChange={(list) => set("reverse_dns_resolvers", list)}
                     placeholder="10.0.0.53, 1.1.1.1 (blank = system)"
                     disabled={!isSuperadmin || !values.reverse_dns_enabled}
                     className={inputCls}
@@ -2282,7 +2367,7 @@ export function SettingsPage() {
               <>
                 <Field
                   label="Enable Server Sync"
-                  description="Periodically reconcile each zone with its primary authoritative server in both directions. AXFR imports records on the wire but not in SpatiumDDI; any DB record not on the wire is pushed back via RFC 2136. Additive only — never deletes on either side. Only fires against drivers that support AXFR pull (Windows DNS today)."
+                  description="Periodically reconcile each zone with its primary authoritative server in both directions. AXFR imports records on the wire but not in SpatiumDDI; any DB record not on the wire is pushed back (RFC 2136, or WinRM for a server with credentials). Additive only — never deletes on either side. Only fires against drivers that support AXFR pull (Windows DNS today)."
                 >
                   <Toggle
                     checked={!!values.dns_pull_from_server_enabled}
@@ -2292,7 +2377,7 @@ export function SettingsPage() {
                 </Field>
                 <Field
                   label="Sync Interval"
-                  description="How often the sync job runs. AXFR + potential RFC 2136 updates are heavier than a simple API poll — 30 minutes is a reasonable default for a lab; lower it if you expect frequent out-of-band edits in Windows DNS Manager."
+                  description="How often the sync job runs. Zone reads and record writes are heavier than a simple API poll — 30 minutes is a reasonable default for a lab; lower it if you expect frequent out-of-band edits in Windows DNS Manager."
                 >
                   <div className="flex items-center gap-2">
                     <input
@@ -2333,7 +2418,7 @@ export function SettingsPage() {
               <>
                 <Field
                   label="Enable Lease Sync"
-                  description="Periodically poll agentless DHCP servers (e.g. Windows DHCP, FortiGate) and upsert their active leases into SpatiumDDI. Each lease also mirrors into IPAM as an auto-from-lease row when the IP lives in a known subnet. Expiry is handled by the existing lease-cleanup sweep, not here."
+                  description="Periodically poll agentless DHCP servers (e.g. Windows DHCP, FortiGate) and upsert their active leases into SpatiumDDI. Each lease also mirrors into IPAM as an auto-from-lease row when the IP lives in a known subnet. Leases the server no longer lists are removed, and so are a Windows scope's pools and reservations that are not on the server, with a reservation's address and DNS records. Expiry is handled by the existing lease-cleanup sweep, not here."
                 >
                   <Toggle
                     checked={!!values.dhcp_pull_leases_enabled}
@@ -2446,18 +2531,9 @@ export function SettingsPage() {
                   label="Default DNS Servers"
                   description="Comma-separated IPs. Pre-filled as option 6 on new scopes."
                 >
-                  <input
-                    type="text"
-                    value={(values.dhcp_default_dns_servers ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "dhcp_default_dns_servers",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.dhcp_default_dns_servers ?? []}
+                    onChange={(list) => set("dhcp_default_dns_servers", list)}
                     placeholder="10.0.0.53, 10.0.0.54"
                     disabled={!isSuperadmin}
                     className={inputCls}
@@ -2482,18 +2558,9 @@ export function SettingsPage() {
                   label="Default Domain Search List"
                   description="DHCP option 119 — comma-separated search suffixes."
                 >
-                  <input
-                    type="text"
-                    value={(values.dhcp_default_domain_search ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "dhcp_default_domain_search",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.dhcp_default_domain_search ?? []}
+                    onChange={(list) => set("dhcp_default_domain_search", list)}
                     placeholder="corp.example.com, example.com"
                     disabled={!canEdit("dhcp_default_domain_search")}
                     className={inputCls}
@@ -2503,18 +2570,9 @@ export function SettingsPage() {
                   label="Default NTP Servers"
                   description="DHCP option 42 — comma-separated NTP server IPs."
                 >
-                  <input
-                    type="text"
-                    value={(values.dhcp_default_ntp_servers ?? []).join(", ")}
-                    onChange={(e) =>
-                      set(
-                        "dhcp_default_ntp_servers",
-                        e.target.value
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      )
-                    }
+                  <ListInput
+                    value={values.dhcp_default_ntp_servers ?? []}
+                    onChange={(list) => set("dhcp_default_ntp_servers", list)}
                     placeholder="10.0.0.10, 10.0.0.11"
                     disabled={!isSuperadmin}
                     className={inputCls}
@@ -3112,7 +3170,7 @@ export function SettingsPage() {
                 </Field>
               </>
             )}
-          </div>
+          </fieldset>
         </div>
       </main>
     </div>

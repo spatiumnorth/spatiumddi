@@ -29,17 +29,20 @@ import {
 } from "lucide-react";
 import {
   ipamApi,
-  dnsApi,
-  dhcpApi,
   type PlanNode,
   type PlanValidationConflict,
   formatDialogError,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { newNodeId } from "@/lib/uuid";
 import { suggestChildCidr } from "@/lib/plan-suggest";
 import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { useTenantUser } from "@/hooks/useTenantUser";
+import { useServerGroupLists } from "@/hooks/useServerGroupLists";
+import { MissingGroupOption } from "@/components/MissingGroupOption";
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { apiErrorStatus } from "@/lib/refusal";
@@ -474,6 +477,7 @@ export function SubnetPlannerEditorPage() {
           )}
         </div>
       </div>
+      <WarningNotes notes={applyMut.data?.warnings} className="m-4" />
       {showApplyConfirm && tree && (
         <ApplyConfirmModal
           tree={tree}
@@ -762,20 +766,14 @@ export function PropertiesPanel({
   // invalidations refresh these pickers without a full reload.
   // #2135 — DNS server groups only exist while core.dns is on.
   const dnsOn = useModuleOn("core.dns");
-  const { data: dnsGroups = [] } = useQuery({
-    queryKey: ["dns-groups"],
-    queryFn: () => dnsApi.listGroups(),
-    staleTime: 5 * 60 * 1000,
-    enabled: dnsOn,
-  });
+  // The server group lists refuse every tenant user.
+  const tenantUser = useTenantUser();
   // #2130 — DHCP server groups only exist while core.dhcp is on.
   const dhcpOn = useModuleOn("core.dhcp");
-  const { data: dhcpGroups = [] } = useQuery({
-    queryKey: ["dhcp-groups"],
-    queryFn: () => dhcpApi.listGroups(),
-    staleTime: 5 * 60 * 1000,
-    enabled: dhcpOn,
-  });
+  // Neither list is asked without the right to read it (#6389).
+  const { dnsGroupsQ, dhcpGroupsQ } = useServerGroupLists(dnsOn, dhcpOn);
+  const dnsGroups = dnsGroupsQ.data ?? [];
+  const dhcpGroups = dhcpGroupsQ.data ?? [];
 
   const isSubnet = node.kind === "subnet";
   const cannotChangeKind =
@@ -865,40 +863,62 @@ export function PropertiesPanel({
         </p>
         {dnsOn && (
           <Field label="DNS server group">
-            <select
-              value={node.dns_group_id ?? ""}
-              onChange={(e) =>
-                onChange({ dns_group_id: e.target.value || null })
-              }
-              disabled={readOnly}
-              className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
-            >
-              <option value="">— inherit —</option>
-              {dnsGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {tenantUser ? (
+              <TenantRefusedSelect
+                linked={!!node.dns_group_id}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              />
+            ) : (
+              <select
+                value={node.dns_group_id ?? ""}
+                onChange={(e) =>
+                  onChange({ dns_group_id: e.target.value || null })
+                }
+                disabled={readOnly}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              >
+                <option value="">— inherit —</option>
+                <MissingGroupOption
+                  groupId={node.dns_group_id}
+                  list={dnsGroupsQ}
+                />
+                {dnsGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </Field>
         )}
         {dhcpOn && (
           <Field label="DHCP server group">
-            <select
-              value={node.dhcp_server_group_id ?? ""}
-              onChange={(e) =>
-                onChange({ dhcp_server_group_id: e.target.value || null })
-              }
-              disabled={readOnly}
-              className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
-            >
-              <option value="">— inherit —</option>
-              {dhcpGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {tenantUser ? (
+              <TenantRefusedSelect
+                linked={!!node.dhcp_server_group_id}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              />
+            ) : (
+              <select
+                value={node.dhcp_server_group_id ?? ""}
+                onChange={(e) =>
+                  onChange({ dhcp_server_group_id: e.target.value || null })
+                }
+                disabled={readOnly}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              >
+                <option value="">— inherit —</option>
+                <MissingGroupOption
+                  groupId={node.dhcp_server_group_id}
+                  list={dhcpGroupsQ}
+                />
+                {dhcpGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </Field>
         )}
         {isSubnet && (

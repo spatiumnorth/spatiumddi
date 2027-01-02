@@ -5,6 +5,7 @@ import { authApi, type PublicAuthProvider } from "@/lib/api";
 import {
   clearRestoreInFlight,
   hasRestoreInFlight,
+  restoreClearedPasswords,
 } from "@/lib/restoreInFlight";
 import { KeyRound, ShieldCheck } from "lucide-react";
 
@@ -101,6 +102,7 @@ export function LoginPage() {
 
   const [step, setStep] = useState<Step>({ kind: "password" });
   const [restoreApplied] = useState(hasRestoreInFlight);
+  const [passwordsCleared] = useState(restoreClearedPasswords);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState(initialError);
@@ -248,9 +250,20 @@ export function LoginPage() {
               role="status"
               className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
             >
-              Restore applied. A restore signs everyone out; sign in again, then
-              open Backup &amp; Restore to see the outcome and the pre-restore
-              safety dump path.
+              {passwordsCleared ? (
+                <>
+                  Restore applied. The archive was made with Exclude secrets, so
+                  every local password was cleared: reset one by hand before you
+                  sign in (docs/TROUBLESHOOTING.md, Resetting the admin
+                  password).
+                </>
+              ) : (
+                <>
+                  Restore applied. A restore signs everyone out; sign in again,
+                  then open Backup &amp; Restore to see the outcome and the
+                  pre-restore safety dump path.
+                </>
+              )}
             </div>
           )}
 

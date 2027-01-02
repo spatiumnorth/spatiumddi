@@ -14,6 +14,7 @@ behaviour exactly.
 """
 
 import os
+import uuid
 from collections.abc import AsyncGenerator, Iterator
 from urllib.parse import urlsplit, urlunsplit
 
@@ -107,6 +108,7 @@ from app.main import app  # noqa: E402
 # those (#1222). test_secret_key_hardening.py turns this back off to prove it.
 _security.ACCEPT_ACCESS_TOKENS_WITHOUT_SESSION = True
 from app.models.base import Base  # noqa: E402
+from tests._db_reset import empty_database, stop_autovacuum  # noqa: E402
 
 # NullPool: open a fresh asyncpg connection on every checkout and drop it on
 # release. The default QueuePool keeps connections bound to the loop they
@@ -150,6 +152,7 @@ async def create_test_schema() -> AsyncGenerator[None, None]:
         await conn.execute(text("DROP SCHEMA public CASCADE"))
         await conn.execute(text("CREATE SCHEMA public"))
         await conn.run_sync(Base.metadata.create_all)
+        await stop_autovacuum(conn)
     yield
     # No session-teardown drop. The setup above already wipes any prior
     # schema, so a teardown ``DROP SCHEMA … CASCADE`` is purely cosmetic —
@@ -408,22 +411,17 @@ async def _drain_after_commit_dispatch() -> None:
 
 @pytest_asyncio.fixture(autouse=True)
 async def _isolate_db() -> AsyncGenerator[None, None]:
-    """Truncate every table after each test so state doesn't leak.
+    """Empty every table after each test so state doesn't leak.
 
     ``db_session`` alone isn't enough: HTTP tests go through FastAPI
     handlers that commit via the dependency-overridden session, so
-    rolling back the fixture's session doesn't undo the inserts. A
-    TRUNCATE … CASCADE on all mapped tables keeps the schema intact
-    (much cheaper than drop_all + create_all) and is loop-safe because
-    NullPool gives us a fresh connection.
+    rolling back the fixture's session doesn't undo the inserts. See
+    ``tests/_db_reset.py`` for how, and why it is not a plain TRUNCATE.
+    Loop-safe because NullPool gives us a fresh connection.
     """
     yield
     await _drain_after_commit_dispatch()
-    tables = ", ".join(f'"{t.name}"' for t in reversed(Base.metadata.sorted_tables))
-    if not tables:
-        return
-    async with _test_engine.begin() as conn:
-        await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    await empty_database(_test_engine)
 
 
 @pytest_asyncio.fixture
@@ -458,6 +456,119 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 _RESTORE_LOCK_PATH = os.path.join(
     os.environ.get("TMPDIR", "/tmp"), "spatiumddi-test-restore-replay.lock"
 )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _patient_throttle_redis() -> Iterator[None]:
+    """The login, password and tool limits give Redis 2 s to connect and go on
+    without it when that is missed. A loaded CI runner misses it now and then:
+    the attempt is not counted and the test sees the wrong status. Waiting
+    longer changes nothing for a Redis that answers. A test that swaps the
+    client for its own still does."""
+    import importlib
+    from typing import Any
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("app.core.auth_throttle", "app.services.nettools.throttle"):
+            module = importlib.import_module(name)
+            make = module.make_async_redis
+
+            def _patient(url: str, *, _make: Any = make, **kwargs: Any) -> Any:
+                return _make(url, **{**kwargs, "socket_connect_timeout": 20})
+
+            patch.setattr(module, "make_async_redis", _patient)
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _patient_refusal_audit() -> Iterator[None]:
+    """A refused agent credential is answered after 1 s even when its audit row
+    is still being written. The app writes it in a session of its own; here
+    every session is the test's, so on a loaded CI runner the test then used
+    the session while the row was being committed. A test that sets the wait
+    itself still does."""
+    from app.core import denial_audit
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(denial_audit, "AGENT_REFUSAL_WRITE_WAIT_S", 60.0)
+        yield
+
+
+@pytest.fixture
+def stepup_budget(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Stand in for the Redis-backed step-up budget; holds the counted
+    (wrong) attempts."""
+    import app.api.stepup as stepup
+
+    failures: list[object] = []
+
+    async def _blocked(_user_id: object) -> bool:
+        return False
+
+    async def _claim(user_id: object) -> str:
+        failures.append(user_id)
+        return "claim"
+
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        if not wrong:
+            failures.remove(user_id)
+
+    monkeypatch.setattr(stepup, "stepup_password_blocked", _blocked)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
+    return failures
+
+
+@pytest.fixture
+def backup_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the backup routes' operator step-up, for tests of what those
+    routes do once it has passed. The step-up itself is covered by
+    ``test_backup_confirmation.py``."""
+    import importlib
+
+    # The package's own ``router`` attribute shadows the submodule of that name.
+    router = importlib.import_module("app.api.v1.backup.router")
+    targets = importlib.import_module("app.api.v1.backup.targets")
+
+    async def _passed(*_args: object, **_kwargs: object) -> str:
+        return "password"
+
+    monkeypatch.setattr(router, "require_operator_stepup", _passed)
+    monkeypatch.setattr(targets, "require_operator_stepup", _passed)
+
+
+@pytest.fixture
+def host_change_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer the settings route's step-up for host settings, for tests of what
+    the save does once it has passed. The step-up itself is covered by
+    ``test_host_settings_confirmation.py``."""
+    import importlib
+
+    router = importlib.import_module("app.api.v1.settings.router")
+
+    async def _passed(*_args: object, **_kwargs: object) -> str:
+        return "password"
+
+    monkeypatch.setattr(router, "require_operator_stepup", _passed)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_sweep_budget() -> Iterator[None]:
+    """The discovery sweep's neighbour budget lives in Redis and outlasts a
+    test; give each one its own, in memory (#6123). The dispatcher's list of
+    outstanding sweeps likewise gets its own keys.
+
+    Not the ``monkeypatch`` fixture: asking for it here would set it up before
+    the database fixtures, and so undo a test's own patches (of the event
+    loop's ``getaddrinfo``, say) only after their teardown has used them."""
+    from app.services.ipam import sweep_budget, sweep_queue
+
+    budget = sweep_budget.LocalBudget()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sweep_queue, "PREFIX", f"test:ipam-sweep:{uuid.uuid4().hex}:")
+        patch.setattr(sweep_budget, "get_budget", lambda: budget)
+        patch.setattr(sweep_budget, "_local", sweep_budget.LocalBudget())
+        yield
 
 
 @pytest.fixture(autouse=True)

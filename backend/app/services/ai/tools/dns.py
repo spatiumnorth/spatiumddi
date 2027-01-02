@@ -33,17 +33,24 @@ from app.models.dns import (
 )
 from app.services.agents.memory_status import fresh_memory_status
 from app.services.agents.version_skew import VersionSkew, dns_server_skew
+from app.services.ai.address_args import ResolverList
 from app.services.ai.operations_writes import (
     AddDnsTrustAnchorArgs,
     DeleteDnsTrustAnchorArgs,
     SetZoneUpdateAclArgs,
     UpdateDnsGroupOptionsArgs,
 )
-from app.services.ai.tools.base import register_tool
+from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_zone, token_zone_ids
+from app.services.ai.uuid_args import OptionalUuidArg
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
 from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
+from app.services.dns.pool_publish import (
+    group_drivers,
+    member_publish_errors,
+    pool_ttl_warning,
+)
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns.zone_apex import served_apex_for_zones
 from app.services.dns.zone_statistics import zone_statistics_series
@@ -54,7 +61,7 @@ _ZONE_NAME_SCOPES = frozenset({"public", "reserved", "undelegated", "reverse"})
 
 
 class ListZonesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DNS server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DNS server group UUID.")
     kind: str | None = Field(
         default=None,
         description="Filter by zone kind: 'forward' or 'reverse'.",
@@ -108,8 +115,9 @@ def _missing_read(user: User, *types: str) -> dict[str, Any] | None:
 
     A tool's ``permission`` declaration is any-of, so a tool whose REST twin
     needs several DNS types (#3073: the zone export needs ``dns_zone`` and
-    ``dns_record``, drift also ``dns_group`` for its per-server rows) declares
-    one and checks the rest here, with the same function the REST gate uses.
+    ``dns_record``, drift also ``dns_group`` for its per-server rows, the
+    update ACL and the secondaries' health ``dns_zone`` and ``dns_group``)
+    declares one and checks the rest here, with the same function the REST gate uses.
     """
     # Lazy: ``app.core.permissions`` must not load on the tool-registry
     # import path (see ``tool_permission_allows``).
@@ -236,7 +244,7 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
 
 
 class QueryRecordsArgs(BaseModel):
-    zone_id: str | None = Field(default=None, description="Filter by zone UUID.")
+    zone_id: OptionalUuidArg = Field(default=None, description="Filter by zone UUID.")
     record_type: str | None = Field(
         default=None,
         description=(
@@ -553,6 +561,9 @@ async def find_dns_secondary_health(
 ) -> list[dict[str, Any]]:
     from app.services.dns.secondary_health import load_health  # noqa: PLC0415
 
+    # As both REST routes: a row names the zone and one of the group's servers.
+    if (denied := _missing_read(user, "dns_zone", "dns_group")) is not None:
+        return [denied]
     try:
         zone_id = uuid.UUID(args.zone_id) if args.zone_id else None
         server_id = uuid.UUID(args.server_id) if args.server_id else None
@@ -621,10 +632,14 @@ class FindZoneTransfersArgs(BaseModel):
 )
 async def find_zone_transfers(
     db: AsyncSession, user: User, args: FindZoneTransfersArgs
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | dict[str, Any]:
     from datetime import UTC, datetime, timedelta  # noqa: PLC0415
 
     from app.models.dns_zone_transfer import DNSZoneTransferEvent as Ev  # noqa: PLC0415
+
+    # The REST twin needs the server group too: its rows name the server.
+    if (denied := _missing_read(user, "dns_zone", "dns_group")) is not None:
+        return denied
 
     conds = [Ev.ts >= datetime.now(UTC) - timedelta(hours=args.hours)]
     try:
@@ -859,6 +874,10 @@ async def preview_dns_zone_move(
         "dnssec_unsupported_drivers": plan.dnssec_unsupported_drivers,
         "acl_names_lost": plan.acl_names_lost,
         "key_names_lost": plan.key_names_lost,
+        # #7392 — names only. ``keys_differ`` need an acknowledgement;
+        # ``keys_copyable`` can travel with the move (``copy_tsig_keys``).
+        "keys_differ": plan.keys_differ,
+        "keys_copyable": plan.keys_copyable,
         "technitium_api_refusal": plan.technitium_api_refusal,
         "tsig_algorithm_refusal": plan.tsig_algorithm_refusal,
         "forward_transport_refusal": plan.forward_transport_refusal,
@@ -909,7 +928,7 @@ class ForwardDnsArgs(BaseModel):
             "operator explicitly wants every record at the name."
         ),
     )
-    servers: list[str] | None = Field(
+    servers: ResolverList | None = Field(
         default=None,
         description=(
             "Optional resolver IPs (e.g. ['10.0.0.53']). Defaults to "
@@ -996,7 +1015,7 @@ class ReverseDnsArgs(BaseModel):
         ...,
         description="IPv4 or IPv6 address. Built into the appropriate ``in-addr.arpa`` / ``ip6.arpa`` query.",
     )
-    servers: list[str] | None = Field(
+    servers: ResolverList | None = Field(
         default=None,
         description="Optional resolver IPs (see ``forward_dns``).",
     )
@@ -1004,11 +1023,13 @@ class ReverseDnsArgs(BaseModel):
     @field_validator("address")
     @classmethod
     def valid_addr(cls, v: str) -> str:
+        # A ``%zone`` has no reverse name.
+        address = v.strip().split("%", 1)[0]
         try:
-            ipaddress.ip_address(v.strip())
+            ipaddress.ip_address(address)
         except ValueError as exc:
             raise ValueError("Invalid IP address") from exc
-        return v.strip()
+        return address
 
 
 @register_tool(
@@ -1090,8 +1111,8 @@ class ListDNSRecordsArgs(BaseModel):
         default=None,
         description="Substring match on the right-hand-side value (target IP / FQDN / TXT).",
     )
-    zone_id: str | None = Field(default=None, description="Restrict to one zone by UUID.")
-    group_id: str | None = Field(
+    zone_id: OptionalUuidArg = Field(default=None, description="Restrict to one zone by UUID.")
+    group_id: OptionalUuidArg = Field(
         default=None,
         description="Restrict to zones under one DNS server group by UUID.",
     )
@@ -1414,7 +1435,8 @@ class FindBlocklistMatchesArgs(BaseModel):
     description=(
         "Which DNS blocking lists cover one domain name, and is it blocked? "
         "Looks at the name and each parent suffix: an exact entry covers only "
-        "itself, a wildcard entry covers its subdomains too, and an exception "
+        "itself, a wildcard entry covers its subdomains too, a *.name entry the "
+        "subdomains and not the name, and an exception "
         "carves a name out when it is at least as specific as the entry. "
         "Returns effective (blocked / allowed / none, over the lists applied to "
         "group_id / view_id), the matching entries (list, entry domain, wildcard, "
@@ -1459,8 +1481,8 @@ class ListDNSPoolsArgs(BaseModel):
         default=None,
         description="Substring match on pool name or record_name.",
     )
-    zone_id: str | None = Field(default=None, description="Restrict to one zone by UUID.")
-    group_id: str | None = Field(
+    zone_id: OptionalUuidArg = Field(default=None, description="Restrict to one zone by UUID.")
+    group_id: OptionalUuidArg = Field(
         default=None, description="Restrict to one DNS server group by UUID."
     )
     enabled: bool | None = Field(default=None, description="Filter by ``enabled`` flag.")
@@ -1478,7 +1500,9 @@ class ListDNSPoolsArgs(BaseModel):
         "and the per-member breakdown (address / weight / enabled / "
         "last_check_state / last_check_error, plus the geo-steering "
         "serving scope: serving_cidrs + site_id — empty/null means the "
-        "member is a default target served to everyone). Use for 'is "
+        "member is a default target served to everyone). publish_error "
+        "is set when the DNS provider refused the address, so it is not "
+        "served even if healthy. Use for 'is "
         "the www pool healthy?', 'which member of the api pool is "
         "down?', 'what's the TTL on the gslb pool?', or 'which datacenter "
         "does the eu client get for www?'."
@@ -1511,6 +1535,9 @@ async def list_dns_pools(
         stmt = stmt.where(DNSPool.enabled.is_(args.enabled))
     stmt = stmt.order_by(DNSPool.name.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().unique().all()
+    # #7074 — a member a provider refused is not served, whatever its check says.
+    errors = await member_publish_errors(db, list(rows))
+    drivers = {gid: await group_drivers(db, gid) for gid in {p.group_id for p in rows}}
     return [
         {
             "id": str(p.id),
@@ -1521,6 +1548,7 @@ async def list_dns_pools(
             "record_name": p.record_name,
             "record_type": p.record_type,
             "ttl": p.ttl,
+            "ttl_warning": pool_ttl_warning(drivers[p.group_id], p.ttl),
             "enabled": p.enabled,
             "hc_type": p.hc_type,
             "hc_target_port": p.hc_target_port,
@@ -1536,6 +1564,7 @@ async def list_dns_pools(
                     "last_check_state": m.last_check_state,
                     "last_check_at": (m.last_check_at.isoformat() if m.last_check_at else None),
                     "last_check_error": m.last_check_error,
+                    "publish_error": errors.get(m.id),
                     # Geo / topology-aware steering scope (issue #530).
                     "serving_cidrs": list(m.serving_cidrs or []),
                     "site_id": str(m.site_id) if m.site_id else None,
@@ -1552,7 +1581,7 @@ async def list_dns_pools(
 
 class ListDNSViewsArgs(BaseModel):
     search: str | None = Field(default=None, description="Substring match on view name.")
-    group_id: str | None = Field(
+    group_id: OptionalUuidArg = Field(
         default=None, description="Restrict to one DNS server group by UUID."
     )
     limit: int = Field(default=50, ge=1, le=500)
@@ -1915,7 +1944,7 @@ async def list_dnssec_policies(
 
 
 class FindDNSQueryStatsArgs(BaseModel):
-    server_id: str | None = Field(
+    server_id: OptionalUuidArg = Field(
         default=None,
         description="Filter to one DNS server UUID. Omit for every server.",
     )
@@ -2186,6 +2215,18 @@ async def find_zone_update_acls(
         "zone_id": str(zone.id),
         "name": zone.name,
         "dynamic_update_enabled": zone.dynamic_update_enabled,
+        **(
+            {
+                "windows_note": (
+                    "dynamic_update_enabled is what SpatiumDDI was asked, not what the "
+                    "Windows DNS server does: with it false the server may still accept "
+                    "updates from its domain. The zone's Dynamic Updates dialog shows "
+                    "the server's own setting."
+                )
+            }
+            if "windows_dns" in driver_names
+            else {}
+        ),
         "driver_names": driver_names,
         "caps": {
             "supports_ip_acl": caps.supports_ip_acl,
@@ -2218,7 +2259,7 @@ async def find_zone_update_acls(
         "(issue #641) — a full ordered replace of who may send DDNS "
         "updates (by TSIG key id or source IP/CIDR), optionally flipping "
         "``dynamic_update_enabled``. Preview/apply: the model proposes, "
-        "the operator clicks Apply. Security-sensitive (authorizes "
+        "the operator clicks Approve. Security-sensitive (authorizes "
         "third-party writers to a zone), so this is disabled by default."
     ),
     args_model=SetZoneUpdateAclArgs,
@@ -2245,7 +2286,8 @@ class FindDnsGroupOptionsArgs(BaseModel):
     description=(
         "Return a DNS server group's options (#4429), the same answer as the "
         "REST ``GET /dns/groups/{id}/options``: forwarders and forward policy, "
-        "recursion, DNSSEC validation mode, the query / transfer / notify ACLs "
+        "recursion, DNSSEC validation mode, trust-anchor telemetry, the query / "
+        "transfer / notify ACLs "
         "(allow-query, allow-query-cache, allow-transfer, allow-notify, "
         "also-notify, blackhole, allow-update-forwarding), query logging, RRL, encrypted transports, "
         "and its trust anchors, plus warnings for stored values a server in "
@@ -2331,7 +2373,7 @@ async def find_dns_trust_anchors(
         "transports. Only the fields you set change; list a nullable field in "
         "``clear`` to return it to its default. It goes through the same "
         "per-driver refusals as the REST PUT. Preview/apply: the model "
-        "proposes, the operator clicks Apply. Group-wide and superadmin-only, "
+        "proposes, the operator clicks Approve. Group-wide and superadmin-only, "
         "so this is disabled by default."
     ),
     args_model=UpdateDnsGroupOptionsArgs,
@@ -2356,7 +2398,7 @@ async def propose_update_dns_group_options(
     description=(
         "Propose adding a DNSSEC trust anchor to a BIND9 DNS server group "
         "(#4429). The root zone must be an initial-key anchor. Preview/apply: "
-        "the model proposes, the operator clicks Apply. A trust anchor decides "
+        "the model proposes, the operator clicks Approve. A trust anchor decides "
         "what the group's resolvers validate against and is superadmin-only, "
         "so this is disabled by default."
     ),
@@ -2381,7 +2423,7 @@ async def propose_add_dns_trust_anchor(
         "Propose deleting a DNSSEC trust anchor from a DNS server group "
         "(#4429), by the anchor id ``find_dns_trust_anchors`` returns. Refused "
         "for the last anchor of a group validating with ``yes``. Preview/apply: "
-        "the model proposes, the operator clicks Apply. Superadmin-only, so "
+        "the model proposes, the operator clicks Approve. Superadmin-only, so "
         "this is disabled by default."
     ),
     args_model=DeleteDnsTrustAnchorArgs,
@@ -2421,7 +2463,9 @@ class FindDNSEncryptedTransportsArgs(BaseModel):
         "forward zone carries its own (see list_dns_zones, #2121). Use this to "
         "answer 'is encrypted DNS on?', 'what port is DoH on?', 'are we "
         "still forwarding in cleartext?', or 'why isn't DoT working?'. "
-        "Read-only; never returns certificate or key material."
+        "Read-only; never returns certificate or key material. The "
+        "certificate's name needs read on the certificate store, else "
+        "``withheld``."
     ),
     args_model=FindDNSEncryptedTransportsArgs,
     category="dns",
@@ -2436,6 +2480,10 @@ async def find_dns_encrypted_transports(
     # many groups exist, on the LLM's synchronous request path. Only the
     # name + a usability flag are selected: the row also carries an
     # encrypted private key, and an LLM surface has no business paging it.
+    # The gate is read on DNS groups; a certificate's name needs the read the
+    # certificate store's own routes take.
+    names_certs = tool_permission_allows(user, ("read", ("certificate_store", "appliance")))
+
     stmt = (
         select(
             DNSServerOptions,
@@ -2495,7 +2543,7 @@ async def find_dns_encrypted_transports(
                 # Stored flag AND a driver that can serve it; False on a
                 # BIND9 / PowerDNS group carrying a stale doq_enabled.
                 "doq_wanted": doq_wanted,
-                "tls_certificate_name": cert_name,
+                "tls_certificate_name": cert_name if names_certs else None,
                 "tls_certificate_usable": cert_usable,
                 # The honest answer to "is it actually serving?" — the agent
                 # renderers skip a listener whose cert is missing rather than
@@ -2511,6 +2559,7 @@ async def find_dns_encrypted_transports(
     return {
         "groups": groups,
         "count": len(groups),
+        **({} if names_certs else {"withheld": ["certificate_store"]}),
         "summary": {
             "groups_serving_encrypted": sum(1 for g in groups if g["listeners_effective"]),
             "groups_forwarding_encrypted": sum(1 for g in groups if g["upstream_encrypted"]),
@@ -2669,9 +2718,11 @@ async def list_blocklist_templates(
 
 
 class FindScheduledDnsChangesArgs(BaseModel):
-    zone_id: str | None = Field(default=None, description="Restrict to one zone (UUID).")
-    group_id: str | None = Field(default=None, description="Restrict to one server group (UUID).")
-    record_id: str | None = Field(
+    zone_id: OptionalUuidArg = Field(default=None, description="Restrict to one zone (UUID).")
+    group_id: OptionalUuidArg = Field(
+        default=None, description="Restrict to one server group (UUID)."
+    )
+    record_id: OptionalUuidArg = Field(
         default=None, description="Only changes aimed at this record (UUID)."
     )
     state: str | None = Field(

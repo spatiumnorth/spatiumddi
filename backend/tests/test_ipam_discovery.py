@@ -276,7 +276,7 @@ async def test_duplicate_queued_during_sweep_skips_repeat_sweep(
 
     sweeps: list[str] = []
 
-    async def fake_sweep(network: str) -> SweepResult:
+    async def fake_sweep(network: str, **_kwargs: object) -> SweepResult:
         sweeps.append(network)
         return SweepResult(ping_alive={"192.0.2.9"}, arp={})
 

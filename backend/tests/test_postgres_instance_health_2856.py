@@ -333,6 +333,33 @@ async def test_alert_opens_after_threshold_escalates_and_resolves(
     assert clock.data == {}
 
 
+async def test_a_lost_clock_keeps_the_open_events_age(
+    db_session: AsyncSession, monkeypatch
+) -> None:
+    """#6124 — the open message follows the latest reading, so a Redis restart
+    must not rewrite it as "for 0 min (since now)"."""
+    _patch_kube(monkeypatch, _three(), wanted=3, ready=3)
+    clock = _Clock()
+    _alert_env(monkeypatch, {PG3: "streaming"}, clock)
+    rule = _rule()
+    db_session.add(rule)
+    await db_session.commit()
+    clock.data[PG2] = datetime.now(UTC) - timedelta(minutes=6)
+    await alerts_svc.evaluate_all(db_session)
+    [event] = await _events(db_session, rule)
+    fired_at = datetime.now(UTC) - timedelta(minutes=20)
+    event.fired_at = fired_at
+    await db_session.commit()
+
+    clock.data = {}
+    await alerts_svc.evaluate_all(db_session)
+
+    [event] = await _events(db_session, rule)
+    assert f"for 20 min (since {fired_at.isoformat()})" in event.message
+    assert event.severity == "critical"
+    assert clock.data[PG2] == fired_at
+
+
 async def test_not_ready_uses_the_pods_own_transition_time(
     db_session: AsyncSession, monkeypatch
 ) -> None:

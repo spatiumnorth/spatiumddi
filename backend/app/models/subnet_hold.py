@@ -8,7 +8,8 @@ holding until an operator releases or converts it, so space never frees
 itself silently (the ``subnet_hold_expiring`` alert surfaces it).
 
 ``block_id`` is informational (the block the CIDR sits in when it was
-created) and ``SET NULL`` on block delete; ``space_id`` cascades.
+created, repointed when a block move takes the hold to another space) and
+``SET NULL`` on block delete; ``space_id`` cascades.
 """
 
 from __future__ import annotations

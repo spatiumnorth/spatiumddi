@@ -132,6 +132,7 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
     """Agentless driver for an operator's own Technitium DNS Server."""
 
     name = "technitium_api"
+    zone_create_tells_ours = True
     # Rendered by the Add-DNS-server modal and required by the probe.
     # ``verify_tls`` is a checkbox with a default, not a required field.
     credential_fields: tuple[str, ...] = ("api_url", "api_token")
@@ -595,6 +596,18 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
     # ── Zone writes ─────────────────────────────────────────────────────
 
     honours_adopt_existing = True
+
+    async def existing_zone_refusal(self, server: Any, zone_name: str) -> str | None:
+        """The adoption check of a zone create, on its own (#7266)."""
+        creds = self._load_credentials(server)
+        api_url, token, verify = self._creds(creds)
+        bare = normalize_fqdn(zone_name).rstrip(".")
+        async with self._client(api_url, token, verify) as client:
+            try:
+                await self._refuse_unsafe_adoption(client, creds, bare)
+            except CloudDNSConflictError as exc:
+                return str(exc)
+        return None
 
     async def _apply_zone(
         self,

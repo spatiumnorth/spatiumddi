@@ -126,6 +126,18 @@ async def _auto_from_lease_ip_ids(db: Any, subnet_id: Any) -> set[Any]:
     return set(rows.scalars().all())
 
 
+async def _declined_lease_ids(db: Any, subnet_id: Any) -> set[str]:
+    """IDs of the declined leases of a subnet's scopes, as a mirror names one."""
+    from app.models.dhcp import DHCPLease, DHCPScope  # noqa: PLC0415
+
+    res = await db.execute(
+        select(DHCPLease.id)
+        .join(DHCPScope, DHCPScope.id == DHCPLease.scope_id)
+        .where(DHCPScope.subnet_id == subnet_id, DHCPLease.state == "declined")
+    )
+    return {str(lease_id) for lease_id in res.scalars().all()}
+
+
 async def _reapply_ddns_for_active_leases(
     db: Any, subnet: Subnet, *, locked_ids: set[Any] | None = None
 ) -> tuple[int, list[str]]:
@@ -155,6 +167,7 @@ async def _reapply_ddns_for_active_leases(
             )
         )
     ordered = sorted(locked_ids)
+    declined = await _declined_lease_ids(db, subnet.id)
     rows: list[IPAddress] = []
     for i in range(0, len(ordered), 1000):
         res = await db.execute(
@@ -170,6 +183,8 @@ async def _reapply_ddns_for_active_leases(
     fired = 0
     errors: list[str] = []
     for row in rows:
+        if row.dhcp_lease_id in declined:
+            continue  # #6096: held for a declined lease, which has no name
         try:
             if await apply_ddns_for_lease(
                 db, subnet=subnet, ipam_row=row, client_hostname=row.hostname or None
@@ -708,9 +723,10 @@ async def _reconcile_subnet_records(db: Any, subnet_ids: list[Any]) -> tuple[int
             )
             continue
         # A freed address (a reservation deleted while the zone sat in the
-        # Trash keeps its row, status "available", and its old name) is not one
-        # the restore publishes: #3186 took its record out of the zone's batch
-        # on purpose, and this must not put it back.
+        # Trash keeps its row, status "available"; one freed before #6134 keeps
+        # its old name too) is not one the restore publishes: #3186 took its
+        # record out of the zone's batch on purpose, and this must not put it
+        # back.
         create_ids = [i for u in units for i in u.create_ip_ids]
         if create_ids:
             freed = set(

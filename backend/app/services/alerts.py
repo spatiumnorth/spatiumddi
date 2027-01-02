@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, distinct, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -101,11 +101,17 @@ from app.services.bgp.hijack_monitor import (
     expected_origin_set,
     severity_for_rpki,
 )
+from app.services.dhcp.server_removal import REMOVAL_QUIET_FOR as DHCP_REMOVAL_QUIET_FOR
+from app.services.dhcp.stats import lease_identity
+from app.services.dns.server_removal import REMOVAL_QUIET_FOR
 from app.services.domain_refresh import manual_refresh_only
 
 # Aliased so it does not land in this module as a ``RULE_TYPE_*`` name:
 # ``cluster_upgrade_failed`` is owned by the upgrade orchestrator and is
 # deliberately not in ``RULE_TYPES`` (operators cannot create one).
+from app.services.ipam.mac_history import OBSERVED_SOURCES
+from app.services.ipam.new_device import TYPED_SOURCES
+from app.services.ipam.renewal_blind import holds_blind_lease, seen_only_by_blind_lease
 from app.services.upgrades.alerts import (
     RULE_TYPE_CLUSTER_UPGRADE_FAILED as _CLUSTER_UPGRADE_FAILED,
 )
@@ -597,9 +603,9 @@ RULE_TYPE_DNS_RATE_LIMIT_DROPPING = "dns_rate_limit_dropping"
 # #2889 — it also fires on ``queue_evicted``: DHCPv4 requests Kea read and
 # then evicted from its full multi-threading packet queue during a burst.
 # That is the same failure one stage later (a worker that cannot keep up
-# instead of a receive thread), it is never deliberate either, and no other
-# counter records it — ``socket_drop`` is before Kea reads, and
-# ``receive_drop`` is counted by the worker, after the queue.
+# instead of a receive thread), and it is never deliberate either. Kea 3.2.1
+# counts it in ``pkt4-receive-drop`` too, which the agent takes out of
+# ``receive_drop`` before shipping (#6297), so it is counted once.
 RULE_TYPE_DHCP_PACKETS_DROPPED = "dhcp_packets_dropped"
 
 # Issue #4737 — one client MAC sending DHCPDISCOVERs at a rate no real client
@@ -624,6 +630,8 @@ RULE_TYPE_DHCP_DISCOVER_FLOOD = "dhcp_discover_flood"
 # observations through the same report the group's Windows failover panel
 # shows, so the alarm and the panel cannot disagree.
 RULE_TYPE_DHCP_SCOPE_UNCOORDINATED = "dhcp_scope_uncoordinated"
+# #7219 — how long a Kea HA pair must serve apart before the rule says so.
+_DHCP_PAIR_ALONE_GRACE = timedelta(minutes=5)
 
 # Issue #2899 — a DHCP server group in ``direct`` socket mode (Kea raw
 # sockets) behind the MetalLB DHCP relay VIP. kube-proxy keeps about one relay
@@ -692,7 +700,7 @@ RULE_TYPE_DNSSEC_MULTI_SIGNER = "dnssec_multi_signer"
 #     ago (default 90). The gap stale_ip_count deliberately leaves (allocated-only).
 #   * unknown_mac_in_static_range — a 'reserved'/'static_dhcp' row whose
 #     ip_mac_history holds a recently-observed (≤ threshold_days, default 7) MAC
-#     differing from the recorded one — a squat.
+#     differing from the recorded one — a squat. Typed MACs don't count (#6037).
 RULE_TYPE_IP_FREE_BUT_RESPONDING = "ip_free_but_responding"
 RULE_TYPE_STALE_RESERVATION = "stale_reservation"
 RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE = "unknown_mac_in_static_range"
@@ -738,7 +746,7 @@ _ROGUE_RA_RECENCY_DAYS = 1
 
 # New-device (arpwatch) detection — issue #459. Subject = ip_mac_observation
 # (composite ``ip_id:mac``). Fires on ip_mac_history rows classified ``new``
-# (a MAC never seen before, not allowlisted, not on the known fleet) observed
+# and not merely typed on the address (a MAC never seen before, not allowlisted, not on the known fleet) observed
 # within ``threshold_days`` (default 7). Locally-administered (randomised) MACs
 # are excluded by default to avoid a reconnection storm — set the rule's
 # ``classification`` to ``"all"`` to include them. Auto-resolves once the MAC is
@@ -1054,8 +1062,8 @@ _COMPLIANCE_CHANGE_AUTO_RESOLVE_HOURS = 24
 
 # Cap the audit-row scan per pass — guards against a runaway backfill
 # if a rule sat disabled for a long time then got flipped on. The
-# watermark advances by however many rows we processed, so the next
-# tick picks up where this one left off.
+# watermark stops at the last row of a full batch, so the next tick
+# picks up where this one left off.
 _COMPLIANCE_CHANGE_SCAN_LIMIT = 1000
 
 # Rule ids already warned about for a missing/unknown classification
@@ -1182,9 +1190,12 @@ def _pct_resolve_floor(threshold: float) -> float:
 # off before the peak/current composition (the note is state, not a reading)
 # and appends it to the stored message, so the event says it is held and the
 # figure it resolves under. A pass that no longer holds the subject drops it.
+# The second note is for an event that nobody can check at the moment (#7121).
 _HELD_MARK = "\ue002"
 _HELD_NOTE_RE = re.compile(
-    r"held open: under the rule's threshold but not yet below [0-9.e+-]+%; resolves below that"
+    r"held open(?:"
+    r": under the rule's threshold but not yet below [0-9.e+-]+%; resolves below that"
+    r"| until something newer than [0-9: -]+ UTC is scored)"
 )
 
 
@@ -1206,22 +1217,48 @@ def _split_held(marked: str) -> tuple[str, str]:
     return marked, ""
 
 
-async def _open_subject_ids(db: AsyncSession, rule: AlertRule) -> set[str]:
-    """``subject_id`` of every unresolved event of ``rule`` (conformity
-    events excluded, as ``evaluate_all`` ignores them)."""
+# ── Subject evaluation ─────────────────────────────────────────────────────
+
+
+async def _open_event_texts(db: AsyncSession, rule: AlertRule) -> dict[str, list[str]]:
+    """``subject_id`` → the stored texts of its unresolved event of ``rule``
+    (conformity events excluded, as ``evaluate_all`` ignores them): the message
+    and, for an event opened before #6350 / #6356, the peak beside it."""
     from app.models.alerts import AlertEvent  # noqa: PLC0415
 
-    rows = await db.execute(
-        select(AlertEvent.subject_id).where(
-            AlertEvent.rule_id == rule.id,
-            AlertEvent.resolved_at.is_(None),
-            AlertEvent.subject_type != "conformity",
+    events = (
+        await db.execute(
+            select(AlertEvent).where(
+                AlertEvent.rule_id == rule.id,
+                AlertEvent.resolved_at.is_(None),
+                AlertEvent.subject_type != "conformity",
+            )
         )
-    )
-    return {r[0] for r in rows.all()}
+    ).scalars()
+    return {
+        ev.subject_id: [ev.message, str((ev.last_observed_value or {}).get("peak_message") or "")]
+        for ev in events
+    }
 
 
-# ── Subject evaluation ─────────────────────────────────────────────────────
+# What can follow a level rule's sentence in a stored message: nothing, or the
+# held note. A pattern ending in this cannot be matched by a subnet or pool
+# name, which is printed ahead of the sentence (#6356).
+_SENTENCE_END = f"(?: — {_HELD_NOTE_RE.pattern})?$"
+
+
+def _worst_reading[N: float](
+    texts: list[str], pattern: str, now: N, pick: Callable[[list[N]], N] = max
+) -> N:
+    """The worst value an open event has read, this pass's ``now`` included.
+
+    For the rules whose message follows the latest reading and names the worst
+    beside it (#6350, #6356). ``pattern`` matches that sentence in a stored
+    message, its groups being the reading and the worst already named, so the
+    message is the only record needed. ``pick`` is ``min`` where lower is
+    worse; values are read back as the type of ``now``."""
+    seen = [n for t in texts for m in re.finditer(pattern, t) for n in m.groups() if n]
+    return pick([now, *map(type(now), seen)])
 
 
 async def _matching_subnet_subjects(
@@ -1231,7 +1268,7 @@ async def _matching_subnet_subjects(
 ) -> list[tuple[str, str, str]]:
     """Return [(subject_id, display, message), ...] for a subnet_utilization rule."""
     threshold = rule.threshold_percent if rule.threshold_percent is not None else 90
-    open_ids = await _open_subject_ids(db, rule)
+    open_texts = await _open_event_texts(db, rule)
     floor = _pct_resolve_floor(float(threshold))
     res = await db.execute(select(Subnet).where(Subnet.utilization_percent >= floor))
     subnets = list(res.scalars().all())
@@ -1240,11 +1277,20 @@ async def _matching_subnet_subjects(
         if not _include_subnet(s, settings):
             continue
         pct = float(s.utilization_percent)
-        if pct < threshold and str(s.id) not in open_ids:
+        if pct < threshold and str(s.id) not in open_texts:
             continue  # inside the resolve margin, but nothing open to hold (#2778)
         display = f"{s.network}" + (f" — {s.name}" if s.name else "")
+        now_pct = float(f"{pct:.1f}")  # as printed, so it compares with the stored worst
+        worst = _worst_reading(
+            open_texts.get(str(s.id), []),
+            r"utilisation (\d+\.\d)%(?:, (\d+\.\d)% at its worst)? \(threshold [0-9.]+%\)"
+            r" — \d+/\d+ IPs allocated" + _SENTENCE_END,
+            now_pct,
+        )
+        at_worst = f", {worst:.1f}% at its worst" if worst > now_pct else ""
         message = (
-            f"Subnet {display} utilisation {pct:.1f}% (threshold {_thr(threshold)}%) — "
+            f"Subnet {display} utilisation {pct:.1f}%{at_worst} "
+            f"(threshold {_thr(threshold)}%) — "
             f"{s.allocated_ips}/{s.total_ips} IPs allocated"
         )
         if pct < threshold:
@@ -1273,10 +1319,10 @@ async def _matching_voice_lease_count_below_subjects(
     if not voice_subnets:
         return []
 
-    # Count active leases per voice subnet. ``DHCPLease`` carries
-    # ``ip_address`` (INET) + ``state`` — we count rows whose IP is
-    # inside the subnet CIDR and state == 'active'. PostgreSQL's
-    # ``<<`` (contained-by-network) is the natural operator.
+    open_texts = await _open_event_texts(db, rule)
+    # Count active leases per voice subnet: those whose IP is inside the
+    # subnet CIDR (PostgreSQL's ``<<``) and whose state is 'active'. Each
+    # lease once, not each row (#7248) — see ``lease_identity``.
     matches: list[tuple[str, str, str]] = []
     for s in voice_subnets:
         cidr = str(s.network) if s.network else None
@@ -1288,7 +1334,9 @@ async def _matching_voice_lease_count_below_subjects(
         # picks VARCHAR and Postgres rejects the operator.
         count = (
             await db.execute(
-                select(func.count(DHCPLease.id))
+                select(func.count(distinct(lease_identity())))
+                .select_from(DHCPLease)
+                .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
                 .where(DHCPLease.state == "active")
                 .where(text("ip_address << CAST(:c AS cidr)").bindparams(c=cidr))
             )
@@ -1296,8 +1344,17 @@ async def _matching_voice_lease_count_below_subjects(
         if int(count or 0) >= threshold:
             continue
         display = f"{s.network}" + (f" — {s.name}" if s.name else "")
+        leases = int(count or 0)
+        worst = _worst_reading(
+            open_texts.get(str(s.id), []),
+            r"has (\d+) active lease\(s\)(?:, (\d+) at its lowest)? \(threshold \d+\)"
+            r" — possible mass-disconnect event$",
+            leases,
+            min,
+        )
+        at_worst = f", {worst} at its lowest" if worst < leases else ""
         message = (
-            f"Voice subnet {display} has {int(count or 0)} active lease(s) "
+            f"Voice subnet {display} has {leases} active lease(s){at_worst} "
             f"(threshold {_thr(threshold)}) — possible mass-disconnect event"
         )
         matches.append((str(s.id), display, message))
@@ -1310,6 +1367,10 @@ async def _matching_dhcp_pool_exhaustion_subjects(
 ) -> list[tuple[str, str, str]]:
     """Dynamic DHCP pools that have hit ``threshold_percent`` occupancy OR
     dropped below ``min_free_addresses`` free addresses (issue #339).
+
+    While an event is open the message gives the current numbers and names the
+    worst ones beside them (#6356). A threshold or floor the pool was once past
+    stays in the message after the reading has come back, so its worst is kept.
 
     Occupancy is live, from active ``DHCPLease`` rows inside the pool range
     (see :func:`app.services.dhcp.pool_occupancy.compute_pool_occupancy_batch`),
@@ -1340,7 +1401,14 @@ async def _matching_dhcp_pool_exhaustion_subjects(
 
     # One batched lease query for all pools rather than one per pool (N+1).
     occ_by_pool = await compute_pool_occupancy_batch(db, pools)
-    open_ids = await _open_subject_ids(db, rule)
+    open_texts = await _open_event_texts(db, rule)
+    # The end of the sentence, after the reasons.
+    leased = r"; \d+/\d+ addresses leased" + _SENTENCE_END
+    floor_reason = r"(\d+) free(?:, (\d+) at its lowest)? \(floor \d+\)"
+    pct_reason = (
+        r"(\d+\.\d)% occupied(?:, (\d+\.\d)% at its worst)? \(threshold [0-9.]+%\)"
+        r"(?:, \d+ free(?:, \d+ at its lowest)? \(floor \d+\))?"
+    )
 
     matches: list[tuple[str, str, str]] = []
     for pool in pools:
@@ -1351,7 +1419,7 @@ async def _matching_dhcp_pool_exhaustion_subjects(
             pct_threshold is not None
             and occ.percent < pct_threshold
             # Open event: hold until the margin below the threshold (#2778).
-            and str(pool.id) in open_ids
+            and str(pool.id) in open_texts
             and occ.percent >= _pct_resolve_floor(pct_threshold)
         )
         over_pct = pct_threshold is not None and (occ.percent >= pct_threshold or held_pct)
@@ -1361,11 +1429,21 @@ async def _matching_dhcp_pool_exhaustion_subjects(
         scope_name = scope_names.get(pool.scope_id) or ""
         pool_label = pool.name or f"{pool.start_ip}–{pool.end_ip}"
         display = pool_label + (f" ({scope_name})" if scope_name else "")
+        texts = open_texts.get(str(pool.id), [])
         reasons = []
-        if over_pct:
-            reasons.append(f"{occ.percent:.1f}% occupied (threshold {_thr(pct_threshold)}%)")
-        if under_free:
-            reasons.append(f"{occ.free} free (floor {_thr(min_free)})")
+        if pct_threshold is not None:
+            now_pct = float(f"{occ.percent:.1f}")
+            worst_pct = _worst_reading(texts, pct_reason + leased, now_pct)
+            if over_pct or worst_pct >= pct_threshold:
+                at_worst = f", {worst_pct:.1f}% at its worst" if worst_pct > now_pct else ""
+                reasons.append(
+                    f"{occ.percent:.1f}% occupied{at_worst} (threshold {_thr(pct_threshold)}%)"
+                )
+        if min_free is not None:
+            worst_free = _worst_reading(texts, floor_reason + leased, occ.free, min)
+            if under_free or worst_free < min_free:
+                at_worst = f", {worst_free} at its lowest" if worst_free < occ.free else ""
+                reasons.append(f"{occ.free} free{at_worst} (floor {_thr(min_free)})")
         message = (
             f"DHCP pool {display} — {', '.join(reasons)}; "
             f"{occ.assigned}/{occ.total} addresses leased"
@@ -1408,12 +1486,23 @@ async def _matching_stale_ip_count_subjects(
     subnets = list(
         (await db.execute(select(Subnet).where(Subnet.id.in_(over.keys())))).scalars().all()
     )
+    open_texts = await _open_event_texts(db, rule)
     matches: list[tuple[str, str, str]] = []
     for s in subnets:
         n = over[s.id]
         display = f"{s.network}" + (f" — {s.name}" if s.name else "")
+        # A count taken over another number of days is not comparable, so
+        # after an edit of it the worst starts again.
+        worst = _worst_reading(
+            open_texts.get(str(s.id), []),
+            r"has (\d+) stale allocated IP\(s\)(?:, (\d+) at its worst,)? not seen on the "
+            rf"wire in {stale_days}\+ days \(threshold \d+\) — review for deprecation "
+            r"from the Stale-IP report$",
+            n,
+        )
+        at_worst = f", {worst} at its worst," if worst > n else ""
         message = (
-            f"Subnet {display} has {n} stale allocated IP(s) not seen on the "
+            f"Subnet {display} has {n} stale allocated IP(s){at_worst} not seen on the "
             f"wire in {_thr(stale_days)}+ days (threshold {_thr(threshold)}) — review for "
             f"deprecation from the Stale-IP report"
         )
@@ -1437,6 +1526,9 @@ async def _matching_ip_free_but_responding_subjects(
                     IPAddress.status == "available",
                     IPAddress.last_seen_at.is_not(None),
                     IPAddress.last_seen_at >= cutoff,
+                    # #6155 — a lease that shows no renewals being listed
+                    # is not the host answering.
+                    ~func.coalesce(seen_only_by_blind_lease(), False),
                 )
                 .limit(_IP_HYGIENE_MAX_EVENTS)
             )
@@ -1475,6 +1567,8 @@ async def _matching_stale_reservation_subjects(
                     IPAddress.status.in_(("reserved", "static_dhcp")),
                     IPAddress.last_seen_at.is_not(None),
                     IPAddress.last_seen_at < cutoff,
+                    # #6155 — unseen is not gone when renewals cannot be seen.
+                    ~holds_blind_lease(),
                 )
                 .limit(_IP_HYGIENE_MAX_EVENTS)
             )
@@ -1503,10 +1597,13 @@ async def _matching_unknown_mac_in_static_range_subjects(
     """``reserved`` / ``static_dhcp`` IPs whose ip_mac_history holds a recently
     observed MAC differing from the recorded one (issue #369, case 3) — a squat.
 
-    The discovery sweep + SNMP poll log every observed MAC into ip_mac_history
-    (see services.ipam.discovery.record_mac_observation); operator-set
-    ``mac_address`` is never overwritten, so a differing recent history row is
-    a genuine "someone else is answering on this IP" signal.
+    The discovery sweep, SNMP poll, DHCP leases and L2 sniff log every observed
+    MAC into ip_mac_history (see
+    services.ipam.discovery.record_mac_observation); operator-set
+    ``mac_address`` is never overwritten, so a differing recent *sighting* is a
+    genuine "someone else is answering on this IP" signal. The table also holds
+    MACs typed on the address (#6037), which ``source`` tells apart. Rows written
+    before the source was recorded all say ``sweep``.
     """
     days = rule.threshold_days if rule.threshold_days is not None else _SQUAT_RECENCY_DAYS
     cutoff = datetime.now(UTC) - timedelta(days=max(1, days))
@@ -1519,6 +1616,8 @@ async def _matching_unknown_mac_in_static_range_subjects(
                 IPAddress.status.in_(("reserved", "static_dhcp")),
                 IPAddress.mac_address.is_not(None),
                 IpMacHistory.mac_address != IPAddress.mac_address,
+                # A MAC typed on the address never answered (#6037).
+                IpMacHistory.source.in_(OBSERVED_SOURCES),
                 IpMacHistory.last_seen >= cutoff,
             )
             .limit(_IP_HYGIENE_MAX_EVENTS)
@@ -1718,6 +1817,15 @@ def _fmt_utc(dt: datetime | None) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def _resolved_by_hand() -> ColumnElement[bool]:
+    """Events an operator resolved whose subject has matched ever since (#2498)."""
+    return and_(
+        AlertEvent.resolved_at.is_not(None),
+        AlertEvent.last_observed_value["resolved_by"].astext == MANUAL_RESOLVED_BY,
+        AlertEvent.last_observed_value["manual_cleared"].astext.is_(None),
+    )
+
+
 async def _open_event_severities(db: AsyncSession, rule: AlertRule) -> dict[str, str]:
     """Open events of ``rule`` keyed by subject_id, for matchers that
     hold an event standing while their subject is in an undecided state."""
@@ -1874,6 +1982,68 @@ async def _matching_backup_stale_subjects(
     return matches
 
 
+def _held_until_scored(
+    matcher: Callable[[AsyncSession, AlertRule], Awaitable[list[tuple[str, str, str]]]],
+) -> Callable[[AsyncSession, AlertRule], Awaitable[list[tuple[str, str, str]]]]:
+    """Let a DNS threat rule keep the open events it cannot judge (#7121).
+
+    An hour that nobody scored has no row. So these rules also find nothing
+    when the rollup stands still, when query logging is off or when the DNS
+    server is gone, and an event would resolve after ``_DNS_TUNNEL_WINDOW``
+    although the client may go on. Until the scores are up to date again, its
+    subject stays a match. The rule goes on opening events for what was scored,
+    which raising :class:`AlertDataUnavailable` would stop.
+
+    The same holds for an event that was resolved by hand: it is listed so that
+    ``evaluate_all`` does not take the client for gone and open a second one.
+    A muted client is not held, because somebody has looked at it. Neither is
+    anything once the last scored hour was pruned.
+    """
+
+    @functools.wraps(matcher)
+    async def wrapped(db: AsyncSession, rule: AlertRule) -> list[tuple[str, str, str]]:
+        from app.models.dns_threat_mute import DNSThreatMute  # noqa: PLC0415
+        from app.services.dns_threat.aggregate import (  # noqa: PLC0415
+            is_up_to_date,
+            newest_scored_hour,
+        )
+
+        # Read before the matcher does. The rollup fills a gap from the oldest
+        # hour to the newest, so when this one is up to date the matcher sees
+        # them all.
+        scored_until = await newest_scored_hour(db)
+        matches = await matcher(db, rule)
+        if scored_until is None or is_up_to_date(scored_until):
+            return matches
+
+        muted = select(DNSThreatMute.client_ip).where(
+            or_(DNSThreatMute.muted_until.is_(None), DNSThreatMute.muted_until > datetime.now(UTC))
+        )
+        judged = {sid for sid, _, _ in matches}
+        judged |= {str(ip) for ip in (await db.scalars(muted)).all()}
+        events = await db.scalars(
+            select(AlertEvent).where(
+                AlertEvent.rule_id == rule.id,
+                or_(AlertEvent.resolved_at.is_(None), _resolved_by_hand()),
+            )
+        )
+        note = (
+            f"{_HELD_MARK}held open until something newer than {_fmt_utc(scored_until)} is scored"
+        )
+        return matches + [
+            (
+                ev.subject_id,
+                ev.subject_display,
+                f"{(ev.last_observed_value or {}).get('peak_message') or ev.message}{note}",
+            )
+            for ev in events
+            if ev.subject_id not in judged
+        ]
+
+    return wrapped
+
+
+@_held_until_scored
 async def _matching_dns_tunneling_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -1985,6 +2155,7 @@ async def _matching_dns_tunneling_subjects(
     return matches
 
 
+@_held_until_scored
 async def _matching_dns_beaconing_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -2050,6 +2221,7 @@ async def _matching_dns_beaconing_subjects(
     return matches
 
 
+@_held_until_scored
 async def _matching_dns_dga_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -2254,7 +2426,7 @@ async def _matching_new_mac_seen_subjects(
     rule: AlertRule,
 ) -> list[tuple[str, str, str]]:
     """ip_mac_history rows classified ``new`` + first seen within the recency
-    window (issue #459) — a MAC never seen before, not allowlisted, not on the
+    window, leaving out MACs only typed on an address (#6037) (issue #459) — a MAC never seen before, not allowlisted, not on the
     known fleet. One event per ``(ip, mac)`` pair so two MACs on one IP both
     surface. Auto-resolves once acknowledged / allowlisted (reclassified) or the
     sighting ages out of the window.
@@ -2269,6 +2441,7 @@ async def _matching_new_mac_seen_subjects(
     conds = [
         IpMacHistory.classification == "new",
         IpMacHistory.first_seen >= cutoff,
+        IpMacHistory.source.not_in(TYPED_SOURCES),
     ]
     if not include_randomized:
         conds.append(IpMacHistory.is_randomized.is_(False))
@@ -2342,6 +2515,7 @@ async def _matching_dns_nxdomain_spike_subjects(
     if not rows:
         return []
     names = await _dns_server_names(db, [r.server_id for r in rows])
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DNS_ANOMALY_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for r in rows:
@@ -2353,9 +2527,16 @@ async def _matching_dns_nxdomain_spike_subjects(
         if ratio < ratio_threshold:
             continue
         name = names.get(r.server_id) or str(r.server_id)
+        worst = _worst_reading(
+            open_texts.get(str(r.server_id), []),
+            r"(\d+) NXDOMAIN responses \(\d+% of \d+ queries\) in the last \d+ min"
+            r"(?:, (\d+) at its worst)?",
+            nx,
+        )
+        at_worst = f", {worst} at its worst" if worst > nx else ""
         message = (
             f"DNS server {name} — {nx} NXDOMAIN responses ({ratio:.0f}% of {q} "
-            f"queries) in the last {win_min} min (threshold {_thr(ratio_threshold)}% / "
+            f"queries) in the last {win_min} min{at_worst} (threshold {_thr(ratio_threshold)}% / "
             f"floor {_thr(min_count)}). Possible DGA beacon, broken client, or "
             f"mistyped-search-domain storm."
         )
@@ -2398,6 +2579,7 @@ async def _matching_dns_query_rate_spike_subjects(
         return []
     prev = await _sums(prev_since, cur_since)
     names = await _dns_server_names(db, list(cur.keys()))
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DNS_ANOMALY_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for sid, q_cur in cur.items():
@@ -2410,15 +2592,21 @@ async def _matching_dns_query_rate_spike_subjects(
         if q_cur < threshold_val:
             continue
         name = names.get(sid) or str(sid)
+        worst = _worst_reading(
+            open_texts.get(str(sid), []),
+            r"(\d+) queries in the last \d+ min(?: \((\d+) at its worst\))?",
+            q_cur,
+        )
+        at_worst = f" ({worst} at its worst)" if worst > q_cur else ""
         if q_prev > 0:
             message = (
                 f"DNS server {name} — query-rate spike: {q_cur} queries in the "
-                f"last {win_min} min vs {q_prev} in the prior {win_min} min "
+                f"last {win_min} min{at_worst} vs {q_prev} in the prior {win_min} min "
                 f"(+{(q_cur / q_prev - 1) * 100:.0f}%, threshold +{_thr(pct)}%)."
             )
         else:
             message = (
-                f"DNS server {name} — {q_cur} queries in the last {win_min} min "
+                f"DNS server {name} — {q_cur} queries in the last {win_min} min{at_worst} "
                 f"from a cold prior window (floor {_thr(floor)})."
             )
         matches.append((str(sid), name, message))
@@ -2452,13 +2640,20 @@ async def _matching_dns_rate_limit_dropping_subjects(
     if not hits:
         return []
     names = await _dns_server_names(db, list(hits.keys()))
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DNS_ANOMALY_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for sid, (dropped, slipped) in hits.items():
         name = names.get(sid) or str(sid)
+        worst = _worst_reading(
+            open_texts.get(str(sid), []),
+            r"dropped (\d+) responses in the last \d+ min|, (\d+) dropped at its worst",
+            dropped,
+        )
+        at_worst = f", {worst} dropped at its worst" if worst > dropped else ""
         message = (
             f"DNS server {name} — Response Rate Limiting dropped {dropped} "
-            f"responses in the last {win_min} min ({slipped} slipped/truncated); "
+            f"responses in the last {win_min} min ({slipped} slipped/truncated){at_worst}; "
             f"the server is shedding a query flood (floor {_thr(floor)}). Investigate a "
             "possible amplification attempt or misbehaving client."
         )
@@ -2500,6 +2695,7 @@ async def _matching_dhcp_discover_flood_subjects(
         else _DHCP_DISCOVER_PER_MIN_DEFAULT
     )
     relay_macs = rule.min_free_addresses
+    open_texts = await _open_event_texts(db, rule)
     matches: list[tuple[str, str, str]] = []
     for reading in await discover_rates.list_readings(db):
         rate = reading.rate
@@ -2510,12 +2706,20 @@ async def _matching_dhcp_discover_flood_subjects(
         if rate.kind == discover_rates.KIND_MAC:
             if reading.per_minute < per_min:
                 continue
+            sid = f"mac:{server.id}:{rate.subject}"
+            per_now = round(reading.per_minute)
+            worst = _worst_reading(
+                open_texts.get(sid, []),
+                r"\((\d+)/min(?:, (\d+) at its worst)?, threshold",
+                per_now,
+            )
+            at_worst = f", {worst} at its worst" if worst > per_now else ""
             matches.append(
                 (
-                    f"mac:{server.id}:{rate.subject}",
+                    sid,
                     f"{rate.subject} — {where}",
                     f"Client {rate.subject} sent {rate.discovers} DHCPDISCOVERs in "
-                    f"{rate.window_seconds} s ({reading.per_minute:.0f}/min, threshold "
+                    f"{rate.window_seconds} s ({per_now}/min{at_worst}, threshold "
                     f"{_thr(per_min)}/min) to {where}. A real client stops once it is "
                     "offered an address; a device that does not, or one rotating its MAC, "
                     "drains the pool.",
@@ -2524,12 +2728,20 @@ async def _matching_dhcp_discover_flood_subjects(
         elif rate.kind == discover_rates.KIND_RELAY and relay_macs is not None:
             if (rate.distinct_macs or 0) < relay_macs:
                 continue
+            sid = f"relay:{server.id}:{rate.subject}"
+            macs = rate.distinct_macs or 0
+            worst = _worst_reading(
+                open_texts.get(sid, []),
+                r"for (\d+) distinct client MACs(?:, (\d+) at its worst,)? in",
+                macs,
+            )
+            at_worst = f", {worst} at its worst," if worst > macs else ""
             matches.append(
                 (
-                    f"relay:{server.id}:{rate.subject}",
+                    sid,
                     f"relay {rate.subject} — {where}",
                     f"Relay {rate.subject} forwarded DHCPDISCOVERs for {rate.distinct_macs} "
-                    f"distinct client MACs in {rate.window_seconds} s ({rate.discovers} "
+                    f"distinct client MACs{at_worst} in {rate.window_seconds} s ({rate.discovers} "
                     f"DISCOVERs, threshold {_thr(relay_macs)} MACs) to {where}. Many "
                     "MACs from one port is the signature of a MAC-rotating flood.",
                 )
@@ -2547,10 +2759,12 @@ async def _matching_dhcp_packets_dropped_subjects(
     Kea's receive buffer was full, so Kea never read them, and requests Kea
     read and then evicted from its full packet queue before its worker got
     to them. Both are loss nobody asked for, which is why a floor of one
-    packet is reasonable. ``queue_evicted`` is derived by the agent from
-    three counters (see ``spatium_dhcp_agent.intake``), reporting only an
-    eviction a second sample has confirmed, so a backlog merely in flight
-    at one read does not fire it.
+    packet is reasonable. ``queue_evicted`` is Kea's ``pkt4-queue-full``
+    where it has one, which also counts requests over Kea's parked-packet
+    limit (an HA pair with a stalled partner). On a Kea without it, the agent derives it from three
+    counters (see ``spatium_dhcp_agent.intake``), reporting only an eviction
+    a second sample has confirmed, so a backlog merely in flight at one read
+    does not fire it.
 
     **``receive_drop`` is deliberately not part of the test**, though the
     message reports it when present. Kea's ``pkt4-receive-drop`` counts
@@ -2572,7 +2786,9 @@ async def _matching_dhcp_packets_dropped_subjects(
     ``receive_drop`` always arrives from a #980 agent, so a combined test
     would read an unmeasurable server as measured-and-clean.
 
-    Open-while-true: auto-resolves once a window passes with no loss.
+    Open-while-true: auto-resolves once a window passes with less loss than
+    the floor. While open the message gives the current window's numbers and,
+    when an earlier pass read more, the worst loss beside them (#6350).
     """
     floor = (
         rule.min_free_addresses
@@ -2621,16 +2837,25 @@ async def _matching_dhcp_packets_dropped_subjects(
     ).all()
     names: dict[uuid.UUID, str] = {row[0]: row[1] for row in name_rows}
 
+    open_texts = await _open_event_texts(db, rule)
     win_min = int(_DHCP_PACKET_LOSS_WINDOW.total_seconds() // 60)
     matches: list[tuple[str, str, str]] = []
     for sid, (sock, evicted, recv, disc) in hits.items():
         name = names.get(sid) or str(sid)
+        lost = sock + evicted
+        worst = _worst_reading(
+            open_texts.get(str(sid), []),
+            r"lost (\d+) packet\(s\) in the last \d+ min(?:, (\d+) at its worst)?",
+            lost,
+        )
+        at_worst = f", {worst} at its worst" if worst > lost else ""
         if not evicted:
             # Kernel drops only — the #980 message, byte for byte, so a server
             # whose evictions are unmeasured (NULL) or measured at zero reads
             # exactly as it did before #2889.
             message = (
-                f"DHCP server {name} lost {sock} packet(s) in the last {win_min} min: "
+                f"DHCP server {name} lost {sock} packet(s) in the last {win_min} "
+                f"min{at_worst}: "
                 "the kernel discarded them because the server's receive buffer was "
                 "full, so it never read them. Usually means the node is short of "
                 f"CPU. It answered {disc} DISCOVER(s) over the same window, so every "
@@ -2644,17 +2869,22 @@ async def _matching_dhcp_packets_dropped_subjects(
                     f"{sock} discarded by the kernel because the server's receive "
                     "buffer was full, so it never read them"
                 )
+            # #6297 — ``pkt4-queue-full`` also counts Kea's parked-packet
+            # limit, which an HA pair reaches when its partner stalls, so the
+            # message must not name the queue and the CPU as the only cause.
             parts.append(
                 f"{evicted} read and then evicted from the server's full packet "
-                "queue during a burst, before its worker reached them"
+                "queue during a burst, before its worker reached them (on an HA "
+                "pair this can also be requests thrown away because too many were "
+                "already waiting for the partner to take a lease update)"
             )
             message = (
-                f"DHCP server {name} lost {sock + evicted} packet(s) in the last "
-                f"{win_min} min: {'; '.join(parts)}. Usually means the node is short "
-                f"of CPU for the load's bursts. It answered {disc} DISCOVER(s) over "
-                "the same window, so every server-side counter reads healthy — the "
-                "loss is upstream of them and costs each affected client a full "
-                "retransmit round."
+                f"DHCP server {name} lost {lost} packet(s) in the last "
+                f"{win_min} min{at_worst}: {'; '.join(parts)}. Usually means the node is short "
+                "of CPU for the load's bursts, or that an HA partner is slow to "
+                f"answer. It answered {disc} DISCOVER(s) over "
+                "the same window, so the server looks healthy by its other checks, "
+                "while each affected client pays a full retransmit round."
             )
         if recv:
             # Reported, never alerted on: this number legitimately includes
@@ -3079,7 +3309,12 @@ async def _matching_server_subjects(
     if server_type in ("dns", "any"):
         res = await db.execute(
             select(DNSServer).where(
-                or_(DNSServer.status == "unreachable", DNSServer.status == "error")
+                or_(DNSServer.status == "unreachable", DNSServer.status == "error"),
+                # A server that is being removed (#4173) has its agent refused.
+                or_(
+                    DNSServer.removing_at.is_(None),
+                    DNSServer.removing_at < datetime.now(UTC) - REMOVAL_QUIET_FOR,
+                ),
             )
         )
         for s in res.scalars().all():
@@ -3090,13 +3325,21 @@ async def _matching_server_subjects(
     if server_type in ("dhcp", "any"):
         res = await db.execute(
             select(DHCPServer).where(
-                or_(DHCPServer.status == "unreachable", DHCPServer.status == "error")
+                or_(
+                    and_(
+                        DHCPServer.removing_at.is_(None),
+                        or_(DHCPServer.status == "unreachable", DHCPServer.status == "error"),
+                    ),
+                    # Nothing checks a server that is being removed (#6977). One
+                    # that still is after this long never gets to the end of it.
+                    DHCPServer.removing_at < datetime.now(UTC) - DHCP_REMOVAL_QUIET_FOR,
+                )
             )
         )
         for s in res.scalars().all():
-            display = f"DHCP {s.name}"
-            message = f"DHCP server {s.name} is {s.status}"
-            matches.append((f"dhcp:{s.id}", display, message))
+            name = s.removing_name or s.name
+            state = "still being removed" if s.removing_at is not None else s.status
+            matches.append((f"dhcp:{s.id}", f"DHCP {name}", f"DHCP server {name} is {state}"))
 
     return matches
 
@@ -3109,25 +3352,30 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
-# #4720 — rules whose message is a running total plus a timestamp. The
-# peak-and-now suffix reads as "[now: 480 / 22]" there (the diff is the
-# changed digits), so the open event's message follows the current reading
-# instead. Severity escalation and delivery are unaffected. #4934 — the same
-# holds for every expiry countdown ("expires in N day(s)", a date): a closer
-# date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
-# #43's capacity forecast is a countdown too, re-projected every day.
-_MESSAGE_FOLLOWS_READING_RULES = frozenset(
+# #6124 — the rules whose open event keeps the message it fired (or last
+# escalated) with and appends "[latest reading: ...]" (#2839, #6364; see
+# ``_latest_reading``): the DNS threat rules, whose
+# message is the evidence of the finding, and the appliance disk and storage
+# rules. Every other rule's open message follows the latest reading. Such a
+# message can hold a time, an elapsed age, a running total or an identifier,
+# and the suffix joins the digits that changed with no words
+# ("[now: 58.986019]", #4720, #4934). Following is the default so a new rule
+# cannot do that by omission; a rule added here must not print a time in its
+# message (test_alert_message_follows_reading_6124). Text only: delivery is by
+# severity and dedup / closing by subject. A rule that judges a level or a
+# count and follows the reading names the worst value in words
+# (``_worst_reading``, #6350, #6356), so it is not here either.
+_PEAK_READING_RULES = frozenset(
     {
-        RULE_TYPE_LOG_FORWARD_DROPPING,
-        RULE_TYPE_DECOM_EXPIRING,
-        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
-        RULE_TYPE_DOMAIN_EXPIRING,
-        RULE_TYPE_TLS_CERT_EXPIRING,
-        RULE_TYPE_CIRCUIT_TERM_EXPIRING,
-        RULE_TYPE_SERVICE_TERM_EXPIRING,
-        RULE_TYPE_K3S_API_CERT_EXPIRING,
-        RULE_TYPE_SECRET_EXPIRING,
-        RULE_TYPE_RPKI_ROA_EXPIRING,
+        RULE_TYPE_DNS_TUNNELING,
+        RULE_TYPE_DNS_BEACONING,
+        RULE_TYPE_DNS_DGA,
+        # Also: what these print while a reading is missing ("can no longer be
+        # read") names no finding, so the finding has to stay beside it.
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
     }
 )
 
@@ -3137,10 +3385,58 @@ def _message_numbers(message: str) -> tuple[str, list[str]]:
     return _NUM_RE.sub("#", message), _NUM_RE.findall(message)
 
 
-def _compose_peak_and_now(peak: str, current: str) -> str:
+# #6364 — the DNS threat and appliance disk / storage rules add their latest
+# reading in words, not as the bare numbers that changed. Per DNS rule: the part
+# of the matcher's message that holds the reading, and how to say it.
+_DNS_READINGS: dict[str, tuple[str, str]] = {
+    RULE_TYPE_DNS_TUNNELING: (
+        r"scored (\d+)/100 for tunneling behaviour across (\d+) hourly window\(s\) "
+        r"\((\d+) queries\)(, concentrated on \S+?)?\. ",
+        "score {0}/100 across {1} hourly window(s), {2} queries{3}",
+    ),
+    # The detail up to " — " is the reading; the rest is advice.
+    RULE_TYPE_DNS_BEACONING: (
+        r"periodic callback behaviour \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+    RULE_TYPE_DNS_DGA: (
+        r"algorithmically-generated domain names \((\d+)/100\)\. (.*?)(?: — |$)",
+        "score {0}/100, {1}",
+    ),
+}
+
+_APPLIANCE_READING_RULES = frozenset(
+    {
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+    }
+)
+
+
+def _latest_reading(rule_type: str, peak: str, current: str) -> str | None:
+    """``current`` as words to put after ``peak``, or None for a rule that adds
+    only the changed numbers."""
+    if rule_type in _DNS_READINGS:
+        pattern, words = _DNS_READINGS[rule_type]
+        found = re.search(pattern, current)
+        return words.format(*(g or "" for g in found.groups())) if found else current
+    if rule_type in _APPLIANCE_READING_RULES:
+        # Each finding is a sentence of its own that names what its numbers
+        # are, so the sentences that changed are the reading.
+        changed = [s for s in re.split(r"(?<=\.) ", current) if s not in peak]
+        return " ".join(changed) or current
+    return None
+
+
+def _compose_peak_and_now(peak: str, current: str, rule_type: str = "") -> str:
     """The message of an open event whose reading has moved off its peak (#2839)."""
     if current == peak:
         return peak
+    words = _latest_reading(rule_type, peak, current)
+    if words is not None:
+        return f"{peak} [latest reading: {words.rstrip('.')}]"
     cur_skel, cur_nums = _message_numbers(current)
     peak_skel, peak_nums = _message_numbers(peak)
     if cur_skel == peak_skel and len(cur_nums) == len(peak_nums):
@@ -3538,7 +3834,9 @@ async def _evaluate_tls_cert_transition_rule(
             prior_value = None
 
         label = t.display_name or t.host
-        if prior_event is None:
+        # No prior value: never seen, or the target was pointed elsewhere
+        # since (``forget_endpoint``, #7023).
+        if prior_value is None:
             if current_value is None:
                 continue
             db.add(
@@ -3678,10 +3976,9 @@ async def _evaluate_domain_transition_rule(
     for d in rows:
         subject_id = str(d.id)
         current_value = getattr(d, field_name)
-        # #6190 — ``dnssec_signed`` defaults to False, so before any registry
-        # has answered it is not an observation: a baseline of it would turn
-        # the first answer for a signed name into a "change".
-        if field_name == "dnssec_signed" and d.data_source is None:
+        # #6255 — NULL dnssec_signed is "no registry has answered": neither a
+        # baseline nor, against an earlier value, a change.
+        if field_name == "dnssec_signed" and current_value is None:
             continue
         # Bool / nullable string both serialise into JSON cleanly.
         if open_by_subject.get(subject_id) is not None:
@@ -4357,7 +4654,7 @@ def _from_node_suffix(probe: dict[str, Any]) -> str:
 
 
 async def _matching_node_pressure_subjects(
-    db: AsyncSession,  # noqa: ARG001
+    db: AsyncSession,
     rule: AlertRule,
 ) -> list[tuple[str, str, str, str | None]]:
     """``node_pressure`` — cluster nodes whose PSI shows sustained stalling.
@@ -4371,6 +4668,9 @@ async def _matching_node_pressure_subjects(
     feature off — reports nothing, and firing on that would alarm every node
     in the fleet on upgrade day while saying something false. It is the same
     rule the #882 matcher follows for an agent that has never reported.
+
+    While an event is open the message gives the current stalls and names the
+    worst ones beside them (#6356).
 
     Runs in a worker thread: ``get_cluster_health`` is synchronous and does
     one HTTPS round trip per node, which would otherwise stall the event
@@ -4389,34 +4689,54 @@ async def _matching_node_pressure_subjects(
     # says: ``some >= 0`` matches every node that reports PSI at all, which is
     # a legitimate (if loud) way to ask "tell me about any stalling".
     threshold = float(rule.threshold_percent if rule.threshold_percent is not None else 50)
+    open_texts = await _open_event_texts(db, rule)
     matches: list[tuple[str, str, str, str | None]] = []
     for node in snap.get("nodes") or []:
         name = node.get("name")
         if not name:
             continue
+        texts = open_texts.get(str(name), [])
         reasons: list[str] = []
         severity: str | None = None
 
+        # A stall the open event has named stays named once it is back under
+        # its line, so its worst is kept (#6356).
         mem_full = _psi_avg300(node.get("psi_memory"), "full")
-        if mem_full is not None and mem_full >= _NODE_PRESSURE_FULL_CRITICAL_PCT:
-            reasons.append(
-                f"memory full-stall {mem_full:.1f}% of the last 5 min "
-                "(every runnable task blocked)"
-            )
-            severity = "critical"
+        if mem_full is not None:
+            said, worst = _stall_words(texts, "memory full-stall", mem_full)
+            if mem_full >= _NODE_PRESSURE_FULL_CRITICAL_PCT:
+                reasons.append(f"{said} (every runnable task blocked)")
+                severity = "critical"
+            elif worst >= _NODE_PRESSURE_FULL_CRITICAL_PCT:
+                reasons.append(f"{said} (every runnable task blocked)")
 
         for label, key in (("CPU", "psi_cpu"), ("memory", "psi_memory")):
             some = _psi_avg300(node.get(key), "some")
-            if some is not None and some >= threshold:
-                reasons.append(
-                    f"{label} stall {some:.1f}% of the last 5 min "
-                    f"(threshold {_thr(threshold, '.0f')}%)"
-                )
+            if some is None:
+                continue
+            said, worst = _stall_words(texts, f"{label} stall", some)
+            if some >= threshold:
                 severity = severity or "warning"
+            elif worst < threshold:
+                continue
+            reasons.append(f"{said} (threshold {_thr(threshold, '.0f')}%)")
 
-        if reasons:
+        # ``severity`` is set only by a stall over its line now.
+        if severity:
             matches.append((str(name), str(name), "; ".join(reasons), severity))
     return matches
+
+
+def _stall_words(texts: list[str], label: str, now: float) -> tuple[str, float]:
+    """``("<label> X% of the last 5 min[, Y% at its worst]", worst)``."""
+    now_pct = float(f"{now:.1f}")
+    worst = _worst_reading(
+        texts,
+        rf"{label} (\d+\.\d)% of the last 5 min(?:, (\d+\.\d)% at its worst)?",
+        now_pct,
+    )
+    at_worst = f", {worst:.1f}% at its worst" if worst > now_pct else ""
+    return f"{label} {now:.1f}% of the last 5 min{at_worst}", worst
 
 
 def _psi_avg300(psi: Any, kind: str) -> float | None:
@@ -4854,13 +5174,15 @@ async def _matching_dns_agent_duplicate_instance_subjects(
             continue
         where = f" from {row.duplicate_agent_ip}" if row.duplicate_agent_ip else ""
         message = (
-            f"Two DNS agent processes are polling as server '{row.name}' at once. "
-            f"Only the most recent one is served; the other{where} is refused and "
-            "keeps answering from its last cached configuration, so record changes "
-            "never reach it. Usually a cloned VM or a copied agent state directory "
-            "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. Auto-resolves ten "
-            "minutes after the other agent stops polling."
+            f"A second DNS agent is claiming server '{row.name}'. Only one is "
+            f"served; the other{where} is refused. A cloned VM or a copied agent "
+            "state directory keeps the same agent_id: the refused agent answers from "
+            "its last cached configuration, so record changes never reach it; stop "
+            "it, or clear its state directory so it registers as a server of its "
+            "own. A second machine given the same server name gets no configuration "
+            "at all: give it a name of its own, and clear its agent state directory "
+            "if it has run as this server before. Auto-resolves ten minutes after "
+            "the refused agent stops asking."
         )
         matches.append((f"dns_server:{row.id}", f"{row.name} (DNS)", message, None))
     return matches
@@ -4898,13 +5220,15 @@ async def _matching_dhcp_agent_duplicate_instance_subjects(
             continue
         where = f" from {row.duplicate_agent_ip}" if row.duplicate_agent_ip else ""
         message = (
-            f"Two DHCP agent processes are polling as server '{row.name}' at once. "
-            f"Only the most recent one is served; the other{where} is refused and "
-            "keeps answering from its last cached configuration, so scope changes "
-            "never reach it. Usually a cloned VM or a copied agent state directory "
-            "that kept the same agent_id: stop the extra agent, or clear its state "
-            "directory so it registers as a server of its own. Auto-resolves ten "
-            "minutes after the other agent stops polling."
+            f"A second DHCP agent is claiming server '{row.name}'. Only one is "
+            f"served; the other{where} is refused. A cloned VM or a copied agent "
+            "state directory keeps the same agent_id: the refused agent answers from "
+            "its last cached configuration, so scope changes never reach it; stop "
+            "it, or clear its state directory so it registers as a server of its "
+            "own. A second machine given the same server name gets no configuration "
+            "at all: give it a name of its own, and clear its agent state directory "
+            "if it has run as this server before. Auto-resolves ten minutes after "
+            "the refused agent stops asking."
         )
         matches.append((f"dhcp_server:{row.id}", f"{row.name} (DHCP)", message, None))
     return matches
@@ -4918,7 +5242,10 @@ async def _matching_dnssec_multi_signer_subjects(
     agent DNS server (#1762). Critical: it is an outage for validating
     resolvers, not an early warning. Auto-resolves when the zone is unsigned
     or the group is back to one server."""
-    from app.services.dns.dnssec_signers import multi_signer_zones  # noqa: PLC0415
+    from app.services.dns.dnssec_signers import (  # noqa: PLC0415
+        UNSIGN_ORDER,
+        multi_signer_zones,
+    )
 
     matches: list[tuple[str, str, str, str | None]] = []
     for zone, n in await multi_signer_zones(db):
@@ -4932,7 +5259,7 @@ async def _matching_dnssec_multi_signer_subjects(
                     f"published at the parent matches at most one of them, so validating "
                     f"resolvers that reach another server get SERVFAIL. Keep one server in "
                     f"the group (delete or move the others; disabling a server does not "
-                    f"stop it serving the zone), or unsign the zone."
+                    f"stop it serving the zone), or unsign the zone. {UNSIGN_ORDER}"
                 ),
                 "critical",
             )
@@ -4942,7 +5269,8 @@ async def _matching_dnssec_multi_signer_subjects(
 
 async def _matching_dhcp_scope_uncoordinated_subjects(
     db: AsyncSession,
-    rule: AlertRule,  # noqa: ARG001
+    rule: AlertRule,
+    now: datetime | None = None,
 ) -> list[tuple[str, str, str, str | None]]:
     """``dhcp_scope_uncoordinated`` — every scope the group failover report
     (#1110) marks ``uncoordinated``, in every group with a Windows member.
@@ -4951,6 +5279,9 @@ async def _matching_dhcp_scope_uncoordinated_subjects(
     deliberately not a match: it is a read failure the panel already shows,
     and paging on it would page on every denied read. Auto-resolves when the
     poll next reads the scope in a relationship, or on one server only.
+
+    Kea groups are added by the two matches below: ``standalone`` (#2969) and
+    an HA-mode pair that does not work (#7219).
     """
     from app.models.dhcp import DHCPServer, DHCPServerGroup  # noqa: PLC0415
     from app.services.dhcp.windows_failover_report import (  # noqa: PLC0415
@@ -4989,6 +5320,7 @@ async def _matching_dhcp_scope_uncoordinated_subjects(
                 )
             )
     matches.extend(await _standalone_kea_group_matches(db))
+    matches.extend(await _unpaired_kea_group_matches(db, rule, now or datetime.now(UTC)))
     return matches
 
 
@@ -5005,7 +5337,8 @@ async def _standalone_kea_group_matches(
     failover report above already reports each of its scopes uncoordinated
     (a mixed group is, #1110), and a second, group-level event for the same
     fault would page twice. An inactive scope is not rendered into any
-    bundle, so it is not served and does not count."""
+    bundle, so it is not served and does not count. A paused server (#182)
+    is not counted: the operator is working on it."""
     from app.models.dhcp import DHCPScope, DHCPServer, DHCPServerGroup  # noqa: PLC0415
 
     kea_count = func.count(DHCPServer.id)
@@ -5024,6 +5357,7 @@ async def _standalone_kea_group_matches(
             .where(
                 DHCPServerGroup.mode == "standalone",
                 DHCPServer.driver == "kea",
+                DHCPServer.maintenance_mode.is_(False),
                 ~has_windows,
             )
             .group_by(DHCPServerGroup.id, DHCPServerGroup.name)
@@ -5046,11 +5380,162 @@ async def _standalone_kea_group_matches(
                 f"DHCP server group '{name}' is standalone but has {n} Kea servers "
                 "serving the same scopes with no coordination: each can hand the "
                 "same address to a different client. Set the group mode to "
-                "hot-standby or load-balancing, or keep one Kea server in it.",
+                "hot-standby or load-balancing and an HA Peer URL on each server, "
+                "or keep one Kea server in it.",
                 "critical",
             )
         )
     return out
+
+
+def _kea_serves_alone(server: Any, now: datetime) -> bool:
+    """#7219 — whether an HA participant is known to hand out addresses without
+    its partner. Either its Kea says ``partner-down``, or its agent refused the
+    configuration and reports no HA state, so what it still runs has no failover.
+    A report older than ``PARTNER_REPORT_MAX_AGE`` says nothing: a server that
+    is switched off keeps its last ``ha_state``."""
+    from app.services.agents.config_apply import STATUS_REVERTED  # noqa: PLC0415
+    from app.services.dhcp.config_bundle import PARTNER_REPORT_MAX_AGE  # noqa: PLC0415
+
+    def _fresh(at: datetime | None) -> bool:
+        return at is not None and now - at <= PARTNER_REPORT_MAX_AGE
+
+    if _fresh(server.ha_last_heartbeat_at):
+        return server.ha_state == "partner-down"
+    return server.config_apply_status == STATUS_REVERTED and _fresh(server.agent_last_seen)
+
+
+async def _unpaired_kea_group_matches(
+    db: AsyncSession,
+    rule: AlertRule | None,
+    now: datetime,
+) -> list[tuple[str, str, str, str | None]]:
+    """#7219 — a hot-standby / load-balancing group whose Kea servers serve the
+    same scopes on their own: no failover renders (``kea_ha_members``, the rule
+    the config bundle follows), or both partners serve alone
+    (``_kea_serves_alone``). One partner in ``partner-down`` while the other is
+    off or paused is a plain failover, not a match.
+
+    It must hold for ``_DHCP_PAIR_ALONE_GRACE`` before it matches, so a restart
+    or a pair being set up stays quiet. The start of that wait is kept in Redis;
+    an event that is already open does not wait again.
+    """
+    from app.models.dhcp import (  # noqa: PLC0415
+        HA_MODES,
+        DHCPScope,
+        DHCPServer,
+        DHCPServerGroup,
+    )
+    from app.services.dhcp.ha_members import kea_ha_members  # noqa: PLC0415
+
+    groups = (
+        (await db.execute(select(DHCPServerGroup).order_by(DHCPServerGroup.name))).scalars().all()
+    )
+    # subject id -> (group name, message), or None where the pair is fine or the
+    # group is no pair: that forgets its wait, so a group made a pair again
+    # waits anew.
+    found: dict[str, tuple[str, str] | None] = {}
+    for group in groups:
+        subject = f"{group.id}:ha-alone"
+        found[subject] = None
+        if group.mode not in HA_MODES:
+            continue
+        servers = list(
+            (await db.execute(select(DHCPServer).where(DHCPServer.server_group_id == group.id)))
+            .scalars()
+            .all()
+        )
+        kea = [s for s in servers if s.driver == "kea"]
+        # A group with a Windows member is the failover report's (#1110).
+        if len(kea) < 2 or any(s.driver == "windows_dhcp" for s in servers):
+            continue
+        has_scope = await db.scalar(
+            select(DHCPScope.id)
+            .where(DHCPScope.group_id == group.id, DHCPScope.is_active.is_(True))
+            .limit(1)
+        )
+        if has_scope is None:
+            continue
+        pair = kea_ha_members(group.mode, kea).participants[:2]
+        if not pair:
+            active = [s for s in kea if not s.maintenance_mode]
+            if len(active) < 2:
+                continue
+            missing = ", ".join(sorted(s.name for s in active if not s.ha_peer_url))
+            found[subject] = (
+                group.name,
+                f"DHCP server group '{group.name}' is {group.mode} but has no failover: "
+                f"no HA Peer URL on {missing}. Its {len(active)} Kea servers serve the "
+                "same scopes on their own, and each can hand the same address to a "
+                "different client. Set an HA Peer URL on each server, or keep one Kea "
+                "server in the group.",
+            )
+        elif all(not s.maintenance_mode and _kea_serves_alone(s, now) for s in pair):
+            names = " and ".join(f"'{s.name}'" for s in pair)
+            found[subject] = (
+                group.name,
+                f"DHCP server group '{group.name}' is {group.mode}, but {names} are both "
+                "serving without each other (partner-down, or running an old "
+                "configuration after refusing the failover one), and each can hand the "
+                "same address to a different client. Check that each can reach the "
+                "other's HA Peer URL, and each server's configuration status.",
+            )
+
+    if not found:
+        return []
+    open_subjects: set[str] = set()
+    if rule is not None:
+        open_subjects = set(
+            (
+                await db.execute(
+                    select(AlertEvent.subject_id).where(
+                        AlertEvent.rule_id == rule.id,
+                        AlertEvent.resolved_at.is_(None),
+                        AlertEvent.subject_id.in_(list(found)),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    waited = await _held_for_dhcp_pair_grace(
+        {subject: hit is not None for subject, hit in found.items()}, now
+    )
+    return [
+        (subject, f"{hit[0]} (failover)", hit[1], "critical")
+        for subject, hit in found.items()
+        if hit is not None and (subject in waited or subject in open_subjects)
+    ]
+
+
+async def _held_for_dhcp_pair_grace(holding: dict[str, bool], now: datetime) -> set[str]:
+    """The subjects that have held for ``_DHCP_PAIR_ALONE_GRACE``. Redis keeps
+    when each was first seen; one that no longer holds is forgotten. Without
+    Redis nothing new has waited long enough."""
+    from redis.exceptions import RedisError  # noqa: PLC0415
+
+    from app.config import settings  # noqa: PLC0415
+    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+
+    held: set[str] = set()
+    client = make_async_redis(settings.redis_url, decode_responses=True)
+    try:
+        for subject, holds in holding.items():
+            key = f"spatium:alerts:dhcp-pair:{subject}"
+            if not holds:
+                await client.delete(key)
+                continue
+            await client.set(key, now.isoformat(), nx=True)
+            since = await client.get(key)
+            # Outlives a few missed passes, not a condition nobody looks at.
+            await client.expire(key, _DHCP_PAIR_ALONE_GRACE * 3)
+            if since and now - datetime.fromisoformat(since) >= _DHCP_PAIR_ALONE_GRACE:
+                held.add(subject)
+    except (RedisError, OSError) as exc:
+        logger.warning("alert_dhcp_pair_wait_unavailable", error=str(exc))
+    finally:
+        await client.aclose()
+    return held
 
 
 async def _matching_dhcp_relay_vip_direct_socket_subjects(
@@ -5611,8 +6096,8 @@ async def _matching_postgres_instance_subjects(
     rule: AlertRule,
     now: datetime,
 ) -> list[tuple[str, str, str, str]]:
-    """``postgres_instance_unhealthy`` — CNPG instances not Ready, or standbys
-    not streaming from the primary, for at least
+    """``postgres_instance_unhealthy`` — CNPG instances not Ready or kept aside
+    (#6609), or standbys not streaming from the primary, for at least
     :data:`_POSTGRES_INSTANCE_WARN_AFTER` (#2856).
 
     Reads the same snapshot the Cluster screen renders and runs the same
@@ -5630,7 +6115,13 @@ async def _matching_postgres_instance_subjects(
     The duration clock lives in Redis (``postgres_instances``), per instance:
     a pod's own Ready transition time is used when it is earlier, and an
     instance with an open event keeps matching even if the clock was lost,
-    so a Redis restart cannot resolve and re-open an event.
+    so a Redis restart cannot resolve and re-open an event. It then counts
+    from no later than the event's ``fired_at``.
+
+    A second copy on one node (#6609) stays until somebody has looked, so it
+    is said at once. Its event is its own: the instance's "is not Ready" can
+    have been open, or resolved by hand, for weeks before the supervisor told
+    what it is.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5657,44 +6148,60 @@ async def _matching_postgres_instance_subjects(
     except Exception as exc:  # noqa: BLE001 - an unreadable clock is "unknown"
         raise AlertDataUnavailable(f"postgres instance clock unreadable: {exc}") from exc
 
-    open_ids = set(
-        (
+    open_since: dict[str, datetime] = {
+        subject_id: fired_at
+        for subject_id, fired_at in (
             await db.execute(
-                select(AlertEvent.subject_id).where(
+                select(AlertEvent.subject_id, AlertEvent.fired_at).where(
                     AlertEvent.rule_id == rule.id,
                     AlertEvent.resolved_at.is_(None),
                 )
             )
-        )
-        .scalars()
-        .all()
-    )
+        ).all()
+    }
 
     new_clocks: dict[str, datetime] = {}
     out: list[tuple[str, str, str, str]] = []
     for f in findings:
         name = f["instance"]
-        since = clocks.get(name, now)
+        second = f["kind"] == pgi.KIND_SECOND_COPY
+        subject = f"{name}/second-copy" if second else name[:128]
+        since = clocks.get(subject, now)
         if f.get("since"):
             try:
                 since = min(since, pgi.parse_ts(f["since"]))
             except (TypeError, ValueError):
                 pass  # an unparseable kube timestamp just leaves our own clock
-        new_clocks[name] = since
+        # An open event is a floor on the age: without it a lost clock would
+        # rewrite the event's message as "for 0 min (since now)" (#6124).
+        fired_at = open_since.get(subject)
+        if fired_at is not None:
+            since = min(since, fired_at)
+        new_clocks[subject] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and name not in open_ids:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None and not second:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
-        node = f.get("node") or "an unknown node"
+        no_node = f["kind"] == pgi.KIND_NO_NODE
+        node = f.get("node") or ("no node" if no_node else "an unknown node")
+        on = "" if no_node else f" on node {node}"
         minutes = max(0, int(held.total_seconds() // 60))
+        how_long = f"since {since.isoformat()}"
+        if minutes:
+            how_long = f"for {minutes} min ({how_long})"
+        row_says = "The database row on Cluster → Overview shows the same finding."
+        if f.get("advice"):
+            what_now = f"{f['advice']} {row_says}"
+        else:
+            what_now = (
+                f"{row_says} A standby that is not replicating leaves the cluster one failure "
+                "from losing writes."
+            )
         out.append(
             (
-                name[:128],
+                subject,
                 f"{name} ({node})",
-                f"PostgreSQL instance {name} on node {node} {f['detail']}, for "
-                f"{minutes} min (since {since.isoformat()}). The database row on "
-                "Cluster → Overview shows the same finding. A standby that is not "
-                "replicating leaves the cluster one failure from losing writes.",
+                f"PostgreSQL instance {name}{on} {f['detail']}, {how_long}. {what_now}",
                 sev,
             )
         )
@@ -6642,6 +7149,40 @@ async def _resolve_compliance_subnet(
     return None
 
 
+async def _compliance_cursor(db: AsyncSession, rule: AlertRule) -> int:
+    """The ``audit_log.seq`` the rule has read up to (#6409).
+
+    ``last_scanned_audit_seq`` counts only while the row it names is still
+    there with the time in ``last_scanned_audit_at``: the two are written
+    together. Otherwise it is worked out from the time, which is the case for
+    a rule last evaluated by an earlier release (no ``seq``, or one that
+    release has since left behind) and after ``audit_log`` or ``alert_rule``
+    was restored or emptied, where ``seq`` starts over or comes from another
+    log.
+    """
+    cursor = rule.last_scanned_audit_seq
+    if cursor == 0:
+        return 0
+    if cursor is not None:
+        stamp = (
+            await db.execute(select(AuditLog.timestamp).where(AuditLog.seq == cursor))
+        ).scalar()
+        if stamp is not None and stamp == rule.last_scanned_audit_at:
+            return cursor
+    # ``seq + 0`` keeps the planner on the time: for a plain ``min(seq)`` it
+    # walks the ``seq`` index from the oldest row until one is late enough.
+    first_unread = (
+        await db.execute(
+            select(func.min(AuditLog.seq + 0)).where(
+                AuditLog.timestamp > rule.last_scanned_audit_at
+            )
+        )
+    ).scalar()
+    if first_unread is not None:
+        return first_unread - 1
+    return (await db.execute(select(func.max(AuditLog.seq)))).scalar() or 0
+
+
 async def _evaluate_compliance_change_rule(
     db: AsyncSession,
     rule: AlertRule,
@@ -6653,10 +7194,15 @@ async def _evaluate_compliance_change_rule(
 
     State model:
 
-    * ``rule.last_scanned_audit_at`` is the high-water mark. NULL on
-      a fresh rule means "never scanned" — we stamp it to ``now()``
-      on the first pass so historical rows don't retro-fire when an
-      operator first enables the rule.
+    * ``rule.last_scanned_audit_seq`` is the high-water mark: the
+      ``audit_log.seq`` read up to. ``seq`` is drawn under the audit
+      chain's lock, which a writer holds until it commits, so rows become
+      visible in ``seq`` order and none can appear behind the mark. Their
+      ``timestamp`` has no such order (#6409).
+    * ``rule.last_scanned_audit_at`` is NULL on a fresh rule, meaning
+      "never scanned": the first pass marks the newest row as read, so
+      historical rows don't retro-fire when an operator first enables the
+      rule.
     * Each audit row that matches opens one ``AlertEvent`` keyed by
       the audit row's UUID, so re-running the evaluator is idempotent.
     * Open events auto-resolve after
@@ -6711,23 +7257,33 @@ async def _evaluate_compliance_change_rule(
             ev.resolved_at = now
             resolved += 1
 
-    # Watermark — first run baselines to ``now`` and exits without
-    # firing on history.
+    # Read before the scan and used as its upper bound: everything up to it
+    # is committed, so the mark can move there when the scan finds nothing.
+    newest = (
+        await db.execute(
+            select(AuditLog.seq, AuditLog.timestamp).order_by(AuditLog.seq.desc()).limit(1)
+        )
+    ).first()
+    newest_seq, newest_at = (newest.seq, newest.timestamp) if newest else (0, now)
+
+    # First run baselines to the newest row and exits without firing on
+    # history.
     if rule.last_scanned_audit_at is None:
-        rule.last_scanned_audit_at = now
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = newest_at
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
-    watermark = rule.last_scanned_audit_at
+    cursor = await _compliance_cursor(db, rule)
 
     audit_rows = (
         (
             await db.execute(
                 select(AuditLog)
-                .where(AuditLog.timestamp > watermark)
+                .where(AuditLog.seq > cursor, AuditLog.seq <= newest_seq)
                 .where(AuditLog.action.in_(actions))
                 .where(AuditLog.resource_type.in_(_COMPLIANCE_RESOURCE_TYPES))
                 .where(AuditLog.result == "success")
-                .order_by(AuditLog.timestamp)
+                .order_by(AuditLog.seq)
                 .limit(_COMPLIANCE_CHANGE_SCAN_LIMIT)
             )
         )
@@ -6735,26 +7291,38 @@ async def _evaluate_compliance_change_rule(
         .all()
     )
 
+    # A full batch stops at its last row; anything less has read everything.
+    # The time written is that row's own: ``_compliance_cursor`` checks it,
+    # the API shows it, and an earlier release reads on from it.
+    if len(audit_rows) == _COMPLIANCE_CHANGE_SCAN_LIMIT:
+        rule.last_scanned_audit_seq = audit_rows[-1].seq
+        rule.last_scanned_audit_at = audit_rows[-1].timestamp
+    else:
+        rule.last_scanned_audit_seq = newest_seq
+        rule.last_scanned_audit_at = newest_at
+
     if not audit_rows:
         return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
     label = _CLASSIFICATION_LABEL.get(classification, classification)
 
-    # Index existing events for this rule keyed by audit row UUID so
-    # repeated passes don't double-fire. Compliance events use the
-    # audit row's UUID as the subject_id, so the open-event index is
-    # also the dedup index.
-    existing_event_subjects = {
-        ev.subject_id
-        for ev in (await db.execute(select(AlertEvent).where(AlertEvent.rule_id == rule.id)))
+    # Compliance events use the audit row's UUID as the subject_id, so a row
+    # read a second time (the first pass after an upgrade) doesn't fire
+    # again, resolved events included.
+    existing_event_subjects = set(
+        (
+            await db.execute(
+                select(AlertEvent.subject_id).where(
+                    AlertEvent.rule_id == rule.id,
+                    AlertEvent.subject_id.in_([str(row.id) for row in audit_rows]),
+                )
+            )
+        )
         .scalars()
         .all()
-    }
+    )
 
-    last_seen_ts = watermark
     for row in audit_rows:
-        last_seen_ts = row.timestamp
-
         if str(row.id) in existing_event_subjects:
             continue
 
@@ -6821,11 +7389,6 @@ async def _evaluate_compliance_change_rule(
             delivered_webhook += 1
         if dm:
             delivered_smtp += 1
-
-    # Advance watermark past the last row we examined regardless of
-    # whether it matched — we don't want to re-scan the same window
-    # next pass.
-    rule.last_scanned_audit_at = last_seen_ts
 
     return opened, resolved, delivered_syslog, delivered_webhook, delivered_smtp
 
@@ -7282,7 +7845,9 @@ async def seed_postgres_instance_alert_rule() -> None:
                 description=(
                     "Fires when an instance of the appliance's PostgreSQL cluster "
                     "has not been Ready, or a standby has not been streaming WAL "
-                    "from the primary, for 5 minutes; critical after 15. CNPG "
+                    "from the primary, for 5 minutes; critical after 15. At once "
+                    "for a copy that was set aside because its node has another "
+                    "one. CNPG "
                     "counts a standby that is up but not replicating as healthy, "
                     "so this reads the primary's own list of standbys "
                     "(pg_stat_replication). Names the instance and its node. "
@@ -7573,9 +8138,9 @@ _DHCP_SCOPE_UNCOORDINATED_RULE_NAME = "DHCP scope served uncoordinated"
 async def seed_dhcp_scope_uncoordinated_alert_rule() -> None:
     """Seed the #1110 rule, ENABLED by default.
 
-    Silent on every install without a Windows DHCP server, and on one with a
-    single Windows server per group; it only speaks when two servers already
-    hand out the same addresses. That is the outage, not an early warning,
+    Silent on every install with one server per group and on a working pair; it
+    only speaks when two servers already hand out, or can hand out, the same
+    addresses. That is the outage, not an early warning,
     and nothing else says it: both servers report the scope healthy. Keyed on
     ``name``; an operator who disables or renames it is never overridden.
     """
@@ -7595,10 +8160,11 @@ async def seed_dhcp_scope_uncoordinated_alert_rule() -> None:
                     "Fires for each DHCP scope that two or more servers serve without "
                     "coordinating: Windows DHCP servers holding it with no failover "
                     "relationship covering it, over overlapping ranges, or a Windows "
-                    "server holding a scope a Kea server in the same group also serves. "
+                    "server holding a scope a Kea server in the same group also serves; "
+                    "or two Kea servers of one group with no working failover. "
                     "Each server can hand the same address to a different client, while "
                     "both report the scope healthy. Resolves when the scope is put in a "
-                    "failover relationship or left on one server only."
+                    "failover relationship that works or left on one server only."
                 ),
                 rule_type=RULE_TYPE_DHCP_SCOPE_UNCOORDINATED,
                 severity="critical",
@@ -8028,12 +8594,12 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
     non-zero ``socket_drop`` is not an inference from a threshold, it is the
     kernel saying it threw a packet away.
 
-    #2889 added ``queue_evicted``, which IS an inference: arrivals less
-    the two counters that account for them. It joins the test anyway because
-    it is the same loss one stage later and nothing else reports it, and the
-    agent reports only an eviction a second sample has confirmed, so a backlog
-    in flight at one read does not reach this rule. Its residual false
-    positives are documented in ``docs/features/DHCP.md``.
+    #2889 added ``queue_evicted``, the same loss one stage later. Kea 3.2.1
+    counts it itself (#6297). On a Kea that does not, it IS an inference:
+    arrivals less the two counters that account for them, reported only once
+    a second sample has confirmed it, so a backlog in flight at one read does
+    not reach this rule. Its residual false positives are documented in
+    ``docs/features/DHCP.md``.
 
     "Cannot false-fire" is only true because the evaluator never reads
     ``receive_drop``. Counting ``receive_drop`` as well would make a
@@ -8072,7 +8638,9 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
                     "Fires when the kernel discarded DHCP packets before the server "
                     "could read them — its receive buffer filled, usually because the "
                     "node is short of CPU — or when the server read DHCPv4 requests and "
-                    "then evicted them from its full packet queue during a burst. "
+                    "then evicted them from its full packet queue during a burst, "
+                    "or, on an HA pair, dropped them while too many waited for the "
+                    "partner. "
                     "Invisible to every other signal: the server "
                     "stays reachable and healthy and answers 100% of what reaches it, "
                     "while clients wait out retransmit rounds. Does NOT fire on packets "
@@ -9912,7 +10480,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 # node a replica sits on is already in the message.
                 subject_type = "cluster"
             elif rule.rule_type == RULE_TYPE_DHCP_SCOPE_UNCOORDINATED:
-                uncoordinated = await _matching_dhcp_scope_uncoordinated_subjects(db, rule)
+                uncoordinated = await _matching_dhcp_scope_uncoordinated_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in uncoordinated]
                 # A scope held on Windows need not have a SpatiumDDI row, so the
                 # subject is "<group id>:<cidr>", not a dhcp_scope id.
@@ -10186,10 +10754,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                     await db.execute(
                         select(AlertEvent).where(
                             AlertEvent.rule_id == rule.id,
-                            AlertEvent.resolved_at.is_not(None),
-                            AlertEvent.last_observed_value["resolved_by"].astext
-                            == MANUAL_RESOLVED_BY,
-                            AlertEvent.last_observed_value["manual_cleared"].astext.is_(None),
+                            _resolved_by_hand(),
                         )
                     )
                 )
@@ -10244,11 +10809,12 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         existing.severity = new_severity
                         # The peak stays clean; the stored (and delivered)
                         # message still says the subject is held (#3542).
-                        existing.message = f"{message} — {held}" if held else message
-                        existing.last_observed_value = {
-                            **(existing.last_observed_value or {}),
-                            "peak_message": message,
-                        }
+                        if message:  # empty: a hold, nothing new to say
+                            existing.message = f"{message} — {held}" if held else message
+                            existing.last_observed_value = {
+                                **(existing.last_observed_value or {}),
+                                "peak_message": message,
+                            }
                         ds, dw, dm = await _deliver_or_defer(rule, existing, targets)
                         # OR-in: a channel that delivered on open should
                         # stay flagged even if a later escalation skips it.
@@ -10261,7 +10827,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                             delivered_webhook += 1
                         if dm:
                             delivered_smtp += 1
-                    else:
+                    elif message:
+                        # An empty message is a hold (a backup run in progress):
+                        # the event keeps the text it has.
+                        #
                         # #2839 — severity did not rise, but the reading may
                         # have moved. The peak is the message stored when the
                         # event fired or last escalated (severity is the only
@@ -10274,11 +10843,11 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         # #3233 — a threshold edit leaves the open event alone,
                         # so restate the threshold in the peak first.
                         peak = _restate_edited_thresholds(peak, message, threshold_idx)
-                        if rule.rule_type in _MESSAGE_FOLLOWS_READING_RULES:
-                            # #4720 — a running total has no "peak" worth
-                            # keeping; the open event just shows the latest.
+                        if rule.rule_type not in _PEAK_READING_RULES:
+                            # #4720 / #6124 — no "peak" worth keeping; the
+                            # open event just shows the latest.
                             peak = message
-                        composed = _compose_peak_and_now(peak, message)
+                        composed = _compose_peak_and_now(peak, message, rule.rule_type)
                         if held:
                             composed = f"{composed} — {held}"
                         if composed != existing.message or lov.get("peak_message") != peak:

@@ -3,7 +3,7 @@ import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dhcpApi, type DHCPPool, type DHCPScope } from "@/lib/api";
-import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { Modal, Field, Btns, inputCls, errMsg, isGone } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
 
 type CreatePoolModalProps = {
@@ -55,6 +55,9 @@ function PoolModalForm({
   const [classRestriction, setClassRestriction] = useState(
     pool?.class_restriction ?? "",
   );
+  // #6740 — the server says which stored restriction names no class at all.
+  const classMissing =
+    !!pool?.class_missing && classRestriction === pool.class_restriction;
   // DHCPv6 prefix delegation (#368) — only offered on v6 scopes.
   const isV6 = scope.address_family === "ipv6";
   const isPd = poolType === "pd";
@@ -146,7 +149,11 @@ function PoolModalForm({
         onClose();
       }
     },
-    onError: (e) => setError(errMsg(e, "Failed to save pool")),
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
+      setError(errMsg(e, "Failed to save pool"));
+    },
   });
 
   return (
@@ -219,7 +226,10 @@ function PoolModalForm({
                   required={isPd}
                 />
               </Field>
-              <Field label="Excluded prefix (optional CIDR)">
+              <Field
+                label="Excluded prefix (optional CIDR)"
+                hint="A part of the first delegated prefix, for the link to the customer (RFC 6603). It is not a range kept back from the pool."
+              >
                 <input
                   className={inputCls}
                   value={excludedPrefix}
@@ -229,7 +239,18 @@ function PoolModalForm({
               </Field>
             </>
           )}
-          <Field label="Restrict to Client Class">
+          <Field
+            label="Restrict to Client Class"
+            hint={
+              classMissing && (
+                <span className="text-amber-700 dark:text-amber-400">
+                  This group has no class named {classRestriction}, so no client
+                  gets an address from this pool. Create the class, or pick
+                  another.
+                </span>
+              )
+            }
+          >
             <select
               className={inputCls}
               value={classRestriction}
@@ -258,7 +279,10 @@ function PoolModalForm({
                   (p) => p.class_name === classRestriction,
                 ) && (
                   <option value={classRestriction}>
-                    {classRestriction} (built-in or generated class)
+                    {classRestriction}{" "}
+                    {classMissing
+                      ? "(no such class in this group)"
+                      : "(built-in or generated class)"}
                   </option>
                 )}
             </select>

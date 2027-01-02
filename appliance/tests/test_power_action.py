@@ -395,7 +395,8 @@ def _console(state: Path, boot_id: Path, run) -> dict:
     class _Sub:
         @staticmethod
         def run(argv, **kw):
-            return run(argv)
+            # #6073 — the cancel reads systemctl's exit status.
+            return run(argv) or subprocess.CompletedProcess(argv, 0, "", "")
 
     class _Time:
         @staticmethod

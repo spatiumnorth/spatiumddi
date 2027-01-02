@@ -493,10 +493,16 @@ async def post_resume(run_id: uuid.UUID, current_user: CurrentUser, db: DB) -> U
         )
     except orchestrator.OrchestratorError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-    # Re-enqueue the orchestrator celery task to pick up from progress.
+    # Re-enqueue the orchestrator celery task to pick up from progress. The run
+    # is ``running`` by now, so a send that fails is no reason to ask for a second
+    # Resume, which would get a 409: the sweep goes on with a run that has no
+    # drive (#1713, #7150).
     from app.tasks.upgrade_orchestrator import drive_upgrade_run  # noqa: PLC0415
 
-    await dispatch(drive_upgrade_run, str(run.id))
+    try:
+        await dispatch(drive_upgrade_run, str(run.id))
+    except Exception as exc:  # noqa: BLE001 — whatever the broker raises
+        logger.warning("upgrade_run_resume_enqueue_failed", run_id=str(run.id), error=str(exc))
     return _row_to_schema(run)
 
 

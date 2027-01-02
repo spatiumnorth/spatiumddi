@@ -11,8 +11,10 @@ Design rules the commit path enforces:
    and ``≤ 30`` for v4 / ``≤ 126`` for v6 (we don't split into PtP /31s
    or /127s automatically — operators who want that should make the
    subnet themselves).
-2. **Same address family.** Output children inherit the parent's family.
-3. **Children inherit the parent's metadata.** ``vlan_id`` /
+2. **A bounded number of children.** At most ``MAX_SPLIT_CHILDREN``,
+   refused before any list of them is made.
+3. **Same address family.** Output children inherit the parent's family.
+4. **Children inherit the parent's metadata.** ``vlan_id`` /
    ``vxlan_id`` / ``vlan_ref_id`` / ``custom_fields`` / ``tags`` /
    DDNS / DHCP / DNS group settings / ``router_zone_id`` / ``status``,
    plus the compliance / discovery / ownership settings in
@@ -20,22 +22,22 @@ Design rules the commit path enforces:
    scope, internet-facing, role, do-not-probe, kind, customer, site …).
    ``name`` / ``description`` are not inherited — children get an
    empty name (operator can rename).
-4. **Default-named placeholder rows are recreated at child boundaries.**
+5. **Default-named placeholder rows are recreated at child boundaries.**
    The ``network`` / ``broadcast`` rows that ``POST /ipam/subnets``
    normally inserts are deleted on the parent and re-emitted on each
    child. Renamed / DNS-bearing rows survive verbatim and get
    reattached to whichever child contains the IP — operator intent
    wins (e.g. an ``anycast-vip`` row at the old broadcast).
-5. **DHCP scopes attach cleanly.** A scope on the parent subnet may
+6. **DHCP scopes attach cleanly.** A scope on the parent subnet may
    either be wholly contained in exactly one child (great — re-bind)
    or straddle a child boundary. The latter is a conflict; we don't
    silently slice a scope into two. Pools / exclusions / statics
    follow the scope they belong to (and their boundaries are checked
    against the child boundaries before commit).
-6. **DNS zone bindings carry over.** ``SubnetDomain`` rows on the
+7. **DNS zone bindings carry over.** ``SubnetDomain`` rows on the
    parent are duplicated onto each child so each child keeps the
    same primary + additional zones.
-7. **Parent is deleted last.** All child rows must commit before the
+8. **Parent is deleted last.** All child rows must commit before the
    parent's ``ondelete=RESTRICT`` references go away.
 
 This module is reused by the ``/subnets/{subnet_id}/split/preview`` and
@@ -46,9 +48,11 @@ split" operator action.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import uuid
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -78,7 +82,11 @@ from app.services.ipam.subnet_dependents import (
     load_dependents,
     split_warnings,
 )
-from app.services.ipam.subnet_placeholders import registry_referenced_ip_ids
+from app.services.ipam.subnet_placeholders import (
+    address_delete_audit,
+    registry_referenced_ip_ids,
+)
+from app.services.lock_order import lock_subnet_allocation
 
 logger = structlog.get_logger(__name__)
 
@@ -91,6 +99,23 @@ _LOCK_NS_SPLIT = 0x49504D33  # "IPM3"
 
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+# The most subnets one split makes (#7444). The list of them, the preview's
+# rows and the commit all grow with this number, and the commit writes each
+# child under the audit-chain lock, which every other write waits for.
+# Measured on empty IPv6 subnets (6-core x86, Postgres beside it):
+#   children   preview            commit    answer of the preview
+#     1,024    0.1 s              5 s       0.2 MB
+#     4,096    0.2 s              20 s      0.9 MB
+#    65,536    1.8 s              -         14 MB
+# A million was enough to get the API killed for its memory. The web server
+# gives a request 60 s and an appliance is slower than that machine, so the
+# limit is 1,024 (a /16 into /26, an IPv6 /48 into /58), which is also what one
+# bulk allocation takes.
+MAX_SPLIT_CHILDREN = 1024
+# How many address rows are read, sorted or written before the event loop gets
+# its turn.
+_CHUNK = 1000
 
 
 @dataclass
@@ -153,6 +178,12 @@ def _parse_cidr(value: str, *, label: str) -> IPNetwork:
         raise SplitError(f"Invalid CIDR for {label}: {value}", status_code=422) from exc
 
 
+def longest_split_prefix(parent: IPNetwork) -> int:
+    """The longest new prefix length Split accepts for ``parent``."""
+    deepest = 30 if parent.version == 4 else 126
+    return min(deepest, parent.prefixlen + MAX_SPLIT_CHILDREN.bit_length() - 1)
+
+
 def _validate_split(parent: IPNetwork, new_prefix: int) -> None:
     if new_prefix <= parent.prefixlen:
         raise SplitError(
@@ -173,9 +204,20 @@ def _validate_split(parent: IPNetwork, new_prefix: int) -> None:
                 "new_prefix_length must be ≤ 126 for IPv6.",
                 status_code=422,
             )
+    # Counted, not listed: a /64 into /126 is 2^62 of them (#7444).
+    count = 1 << (new_prefix - parent.prefixlen)
+    if count > MAX_SPLIT_CHILDREN:
+        raise SplitError(
+            f"Splitting a /{parent.prefixlen} into /{new_prefix} parts would make "
+            f"too many subnets: {count:,}. One split makes at most "
+            f"{MAX_SPLIT_CHILDREN:,}. The longest new prefix length for this subnet is "
+            f"/{longest_split_prefix(parent)}.",
+            status_code=422,
+        )
 
 
 def _children_of(parent: IPNetwork, new_prefix: int) -> list[IPNetwork]:
+    """Every child, in address order. Only after ``_validate_split``."""
     return list(parent.subnets(new_prefix=new_prefix))
 
 
@@ -198,11 +240,46 @@ def _is_default_placeholder(row: IPAddress) -> bool:
     return True
 
 
-def _ip_in(child: IPNetwork, addr_str: str) -> bool:
+def _child_index(parent: IPNetwork, new_prefix: int, addr_str: str) -> int | None:
+    """Which child holds the address, by arithmetic: the children are all one
+    size and adjacent, so no child has to be tried (#7166). None for an
+    address outside the parent, or that is not an address."""
     try:
-        return ipaddress.ip_address(addr_str) in child
+        addr = ipaddress.ip_address(addr_str)
     except ValueError:
-        return False
+        return None
+    offset = int(addr) - int(parent.network_address)
+    if addr.version != parent.version or not 0 <= offset < parent.num_addresses:
+        return None
+    return offset >> (parent.max_prefixlen - new_prefix)
+
+
+def _home_child(parent: IPNetwork, new_prefix: int, addresses: Iterable[str]) -> int | None:
+    """The one child that holds every one of ``addresses``, or None."""
+    found = {_child_index(parent, new_prefix, a) for a in addresses}
+    return found.pop() if len(found) == 1 else None
+
+
+def _scope_addresses(pools: list[DHCPPool], statics: list[DHCPStaticAssignment]) -> list[str]:
+    """What a child has to hold for a scope to fit into it."""
+    out = [str(a) for p in pools for a in (p.start_ip, p.end_ip)]
+    out.extend(str(s.ip_address) for s in statics)
+    return out
+
+
+async def _load_addresses(db: AsyncSession, subnet_id: uuid.UUID) -> list[IPAddress]:
+    """The subnet's address rows, read in chunks: building tens of thousands
+    of them in one go holds the event loop for seconds."""
+    result = await db.stream_scalars(
+        select(IPAddress)
+        .where(IPAddress.subnet_id == subnet_id)
+        .execution_options(yield_per=_CHUNK)
+    )
+    rows: list[IPAddress] = []
+    async for chunk in result.partitions():
+        rows.extend(chunk)
+        await asyncio.sleep(0)
+    return rows
 
 
 def _advisory_lock_key(resource_id: uuid.UUID) -> tuple[int, int]:
@@ -230,6 +307,8 @@ async def preview_subnet_split(
     db: AsyncSession,
     subnet: Subnet,
     new_prefix_length: int,
+    *,
+    name_wake_schedules: bool = False,
 ) -> SubnetSplitPreview:
     """Pure read; safe to call from GET-style flows.
 
@@ -270,11 +349,7 @@ async def preview_subnet_split(
     )
 
     # Load all the rows on the parent we need to bucket.
-    addr_rows = (
-        (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
-        .scalars()
-        .all()
-    )
+    addr_rows = await _load_addresses(db, subnet.id)
     domain_rows = (
         (await db.execute(select(SubnetDomain).where(SubnetDomain.subnet_id == subnet.id)))
         .scalars()
@@ -314,91 +389,68 @@ async def preview_subnet_split(
         for s in static_rows:
             statics_by_scope.setdefault(s.scope_id, []).append(s)
 
-    # Per-child counters.
-    children_preview: list[SplitChildPreview] = []
-    for child in children_nets:
-        alloc_count = 0
-        default_named = 0
-        renamed = 0
-        dns_record_count = 0
-        for row in addr_rows:
-            if not _ip_in(child, str(row.address)):
-                continue
-            alloc_count += 1
-            if row.status in ("network", "broadcast"):
-                if _is_default_placeholder(row):
-                    default_named += 1
-                else:
-                    renamed += 1
-            if row.dns_record_id is not None and row.status not in (
-                "network",
-                "broadcast",
-            ):
-                dns_record_count += 1
+    # Per-child counters, filled in one pass over the rows (#7166).
+    children_preview = [
+        SplitChildPreview(
+            cidr=str(child),
+            allocations_count=0,
+            placeholders_default_named=0,
+            placeholders_renamed=0,
+            dhcp_scope_id=None,
+            dhcp_pool_count=0,
+            dhcp_static_count=0,
+            dns_record_count=0,
+        )
+        for child in children_nets
+    ]
+    for n, row in enumerate(addr_rows, start=1):
+        if n % _CHUNK == 0:
+            await asyncio.sleep(0)
+        index = _child_index(parent, new_prefix_length, str(row.address))
+        if index is None:
+            continue
+        counts = children_preview[index]
+        counts.allocations_count += 1
+        if row.status in ("network", "broadcast"):
+            if _is_default_placeholder(row):
+                counts.placeholders_default_named += 1
+            else:
+                counts.placeholders_renamed += 1
+        elif row.dns_record_id is not None:
+            counts.dns_record_count += 1
 
-        # DHCP scope binding: which scope (if any) fits cleanly into
-        # this child? A scope is bound by its subnet (the parent here);
-        # we attribute each scope to the child that contains the
-        # parent's network range. Since scopes themselves don't carry
-        # a CIDR — they inherit the parent subnet's range — the
-        # check is on the pool / static boundaries.
-        bound_scope_id: uuid.UUID | None = None
-        bound_pool_count = 0
-        bound_static_count = 0
+    # DHCP scope binding: which scope (if any) fits cleanly into each child?
+    # A scope is bound by its subnet (the parent here); scopes don't carry a
+    # CIDR of their own, so the check is on the pool / static boundaries: a
+    # scope fits the child that holds every pool start/end and static IP.
+    homes = {
+        scope.id: _home_child(
+            parent,
+            new_prefix_length,
+            _scope_addresses(pools_by_scope.get(scope.id, []), statics_by_scope.get(scope.id, [])),
+        )
+        for scope in scope_rows
+    }
+    for index, counts in enumerate(children_preview):
         for scope in scope_rows:
             scope_pools = pools_by_scope.get(scope.id, [])
             scope_statics = statics_by_scope.get(scope.id, [])
             if not scope_pools and not scope_statics:
-                # Empty scope — bind to the first child arbitrarily? No:
-                # an empty scope has no opinion, so we bind it to the
-                # child containing the parent network address. This
-                # keeps the operator's "I have a scope that points at
+                # An empty scope has no opinion, so we bind it to the
+                # child containing the parent network address (the first).
+                # This keeps the operator's "I have a scope that points at
                 # this subnet" choice intact.
-                if (
-                    parent.network_address in child  # type: ignore[operator]
-                    and bound_scope_id is None
-                ):
-                    bound_scope_id = scope.id
+                if index == 0 and counts.dhcp_scope_id is None:
+                    counts.dhcp_scope_id = scope.id
                 continue
-            # A scope fits this child iff every pool start/end and every
-            # static IP lives inside this child's range.
-            fits = True
-            for p in scope_pools:
-                if not (_ip_in(child, str(p.start_ip)) and _ip_in(child, str(p.end_ip))):
-                    fits = False
-                    break
-            if fits:
-                for s in scope_statics:
-                    if not _ip_in(child, str(s.ip_address)):
-                        fits = False
-                        break
-            if fits:
-                if bound_scope_id is not None:
-                    # Multiple scopes fit this child cleanly. Allowed —
-                    # the API only stores one scope-per-(group,subnet),
-                    # and after split each child gets the scopes that
-                    # fit it. We just count both, but only one
-                    # ``dhcp_scope_id`` is surfaced (this is a preview
-                    # quirk — operators rarely have >1 scope per
-                    # subnet).
-                    pass
-                else:
-                    bound_scope_id = scope.id
-                bound_pool_count += len(scope_pools)
-                bound_static_count += len(scope_statics)
-
-        children_preview.append(
-            SplitChildPreview(
-                cidr=str(child),
-                allocations_count=alloc_count,
-                placeholders_default_named=default_named,
-                placeholders_renamed=renamed,
-                dhcp_scope_id=bound_scope_id,
-                dhcp_pool_count=bound_pool_count,
-                dhcp_static_count=bound_static_count,
-                dns_record_count=dns_record_count,
-            )
-        )
+            if homes[scope.id] == index:
+                # More than one scope may fit a child; each is counted, but
+                # only the first ``dhcp_scope_id`` is surfaced (a preview
+                # quirk — operators rarely have >1 scope per subnet).
+                if counts.dhcp_scope_id is None:
+                    counts.dhcp_scope_id = scope.id
+                counts.dhcp_pool_count += len(scope_pools)
+                counts.dhcp_static_count += len(scope_statics)
 
     # A scope in the Trash on the parent is not re-bound (the soft-delete
     # filter hides it above), so the parent's delete would take it by the
@@ -492,11 +544,10 @@ async def preview_subnet_split(
     # FK is to scope, not subnet, and the scope rebinds), but operators
     # should know.
     if scope_rows:
+        # An HA pair reports each lease once per member (#6889).
         active_leases = (
             await db.scalar(
-                select(func.count())
-                .select_from(DHCPLease)
-                .where(
+                select(func.count(func.distinct(DHCPLease.ip_address))).where(
                     DHCPLease.scope_id.in_([s.id for s in scope_rows]),
                     DHCPLease.state == "active",
                 )
@@ -522,7 +573,13 @@ async def preview_subnet_split(
             "and additional zones."
         )
 
-    warnings.extend(split_warnings(await load_dependents(db, [subnet.id]), list(children_nets)))
+    warnings.extend(
+        split_warnings(
+            await load_dependents(db, [subnet.id]),
+            list(children_nets),
+            name_schedules=name_wake_schedules,
+        )
+    )
 
     return SubnetSplitPreview(
         parent_cidr=str(parent),
@@ -569,6 +626,8 @@ async def commit_subnet_split(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6334: a bulk allocate in the subnet commits first, so its rows move too.
+    await lock_subnet_allocation(db, subnet.id)
 
     parent = _parse_cidr(str(subnet.network), label="subnet")
     _validate_split(parent, new_prefix_length)
@@ -623,18 +682,15 @@ async def commit_subnet_split(
     # construction time — the IPAM utilities at the end of the
     # transaction recompute them once IPAddress rows are migrated.
     new_children: list[Subnet] = []
+    gateway_child = (
+        _child_index(parent, new_prefix_length, str(subnet.gateway)) if subnet.gateway else None
+    )
     is_v6_parent = isinstance(parent, ipaddress.IPv6Network)
-    for cnet in children_nets:
+    for index, cnet in enumerate(children_nets):
         # Gateway: only carry the parent's gateway onto the child that
         # contains it (otherwise the gateway field is null on the new
         # children — operators can set per-child gateways later).
-        gw_str: str | None = None
-        if subnet.gateway:
-            try:
-                if ipaddress.ip_address(str(subnet.gateway)) in cnet:
-                    gw_str = str(subnet.gateway)
-            except ValueError:
-                gw_str = None
+        gw_str = str(subnet.gateway) if index == gateway_child else None
 
         # total_ips for the child — same semantics as
         # ``_total_ips`` in the resize service.
@@ -662,11 +718,7 @@ async def commit_subnet_split(
     # Migrate IP rows. Default-named placeholders at the parent's
     # boundaries get deleted (we'll recreate them per-child); renamed
     # rows go to whichever child contains the IP.
-    addr_rows = (
-        (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
-        .scalars()
-        .all()
-    )
+    addr_rows = await _load_addresses(db, subnet.id)
     parent_boundary_ips = boundary_addresses(parent)
 
     # A boundary row a registry record (E911 binding, device) is keyed to is the
@@ -676,30 +728,31 @@ async def commit_subnet_split(
     )
 
     deleted_default_count = 0
+    removed_address_audits: list[Any] = []  # #6149, added with the parent's delete
     moved_count = 0
-    for row in addr_rows:
+    for n, row in enumerate(addr_rows, start=1):
+        # Flushed as we go, so no flush has to write every row in one turn.
+        if n % _CHUNK == 0:
+            await db.flush()
+            await asyncio.sleep(0)
         addr_str = str(row.address)
         if (
             addr_str in parent_boundary_ips
             and row.id not in registry_kept
             and _is_default_placeholder(row)
         ):
+            removed_address_audits.append(address_delete_audit(current_user, row))
             await db.delete(row)
             deleted_default_count += 1
             continue
-        # Find the containing child.
-        new_subnet_id: uuid.UUID | None = None
-        for cnet, child in zip(children_nets, new_children, strict=True):
-            if _ip_in(cnet, addr_str):
-                new_subnet_id = child.id
-                break
-        if new_subnet_id is None:
+        index = _child_index(parent, new_prefix_length, addr_str)
+        if index is None:
             # Shouldn't happen: every IP in the parent is contained by
             # exactly one child. If we get here something has gone wrong;
             # leave the row as-is (parent delete will then fail loudly,
             # rather than silently orphan a row).
             continue
-        row.subnet_id = new_subnet_id
+        row.subnet_id = new_children[index].id
         moved_count += 1
     await db.flush()
 
@@ -739,34 +792,12 @@ async def commit_subnet_split(
             .scalars()
             .all()
         )
-        target_child_id: uuid.UUID | None = None
-        for cnet, child in zip(children_nets, new_children, strict=True):
-            fits = True
-            for p in scope_pools:
-                if not (_ip_in(cnet, str(p.start_ip)) and _ip_in(cnet, str(p.end_ip))):
-                    fits = False
-                    break
-            if fits:
-                for s in scope_statics:
-                    if not _ip_in(cnet, str(s.ip_address)):
-                        fits = False
-                        break
-            if fits and (scope_pools or scope_statics):
-                target_child_id = child.id
-                break
-        if target_child_id is None:
-            # Empty scope — attach to the child containing the parent's
-            # network address. (Mirrors preview behaviour.)
-            for cnet, child in zip(children_nets, new_children, strict=True):
-                if parent.network_address in cnet:  # type: ignore[operator]
-                    target_child_id = child.id
-                    break
-        if target_child_id is None:
-            # Defensive: re-running preview should have surfaced this as
-            # a conflict already and aborted commit. If we get here, the
-            # safe move is to keep the scope attached to the parent and
-            # let the parent-delete fail loudly.
-            continue
+        home = _home_child(
+            parent, new_prefix_length, _scope_addresses(list(scope_pools), list(scope_statics))
+        )
+        # An empty scope goes to the child containing the parent's network
+        # address, the first (mirrors preview behaviour).
+        target_child_id = new_children[home or 0].id
         scope.subnet_id = target_child_id
         affected_groups.add(scope.group_id)
     await db.flush()
@@ -834,6 +865,7 @@ async def commit_subnet_split(
     # row that should survive has to be carried above.
     await db.delete(subnet)
     await db.flush()
+    db.add_all(removed_address_audits)
 
     summary = [
         f"Split {canonical_parent} into {len(new_children)} /{new_prefix_length} child(ren)",

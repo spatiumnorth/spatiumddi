@@ -141,7 +141,10 @@ async def _run_pull() -> dict[str, Any]:
                 return {"status": "skipped", "reason": "already_claimed"}
             await db.commit()
 
-            servers = list((await db.execute(select(DHCPServer))).scalars().all())
+            # Not one that is being removed (#6977): its leases are on their way out.
+            servers = list(
+                await db.scalars(select(DHCPServer).where(DHCPServer.removing_at.is_(None)))
+            )
 
             servers_busy = 0
             total_server_leases = 0
@@ -160,6 +163,7 @@ async def _run_pull() -> dict[str, Any]:
             total_pools_removed = 0
             total_statics_removed = 0
             total_scopes_deferred = 0
+            addresses_kept: list[str] = []  # #6025 — named in the audit row
             errors: list[str] = []
             # #1110 — persistent conditions (uncoordinated scopes, drifted
             # failover partners, denied failover reads). Carried in the audit
@@ -245,6 +249,7 @@ async def _run_pull() -> dict[str, Any]:
                 total_pools_removed += result.pools_removed
                 total_statics_removed += result.statics_removed
                 total_scopes_deferred += result.scopes_deferred
+                addresses_kept.extend(result.addresses_kept)
                 wake_group_ids.update(result.dns_wake_group_ids)
                 touched_subnet_ids.update(result.touched_subnet_ids)
                 errors.extend(f"{server.name}: {e}" for e in result.errors)
@@ -297,6 +302,7 @@ async def _run_pull() -> dict[str, Any]:
                             "pools_removed": total_pools_removed,
                             "statics_removed": total_statics_removed,
                             "scopes_deferred": total_scopes_deferred,
+                            "addresses_kept": addresses_kept[:100],
                             "errors": errors[:20],
                             "warnings": warnings[:20],
                         },

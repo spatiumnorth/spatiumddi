@@ -15,6 +15,7 @@
  */
 
 import { countNoun, pluralize } from "@/lib/count-noun";
+import { WORK_GOES_ON, workGoesOn } from "@/lib/long-write";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -47,8 +48,10 @@ import {
   ipamApi,
   type Subnet,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { zoneKindForName } from "@/lib/dnsNames";
 import { useZoneLabeler } from "@/hooks/useZoneLabeler";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import {
   expandTemplate,
   hostLabelError,
@@ -207,9 +210,6 @@ export function BulkAllocateModal({
     ];
   }, [subnet.network, v6]);
 
-  const [phase, setPhase] = useState<"form" | "previewed" | "committed">(
-    "form",
-  );
   const [rangeStart, setRangeStart] = useState(defaultStart);
   const [rangeEnd, setRangeEnd] = useState(defaultEnd);
   const [hostnameTemplate, setHostnameTemplate] = useState("host-{n}");
@@ -226,13 +226,12 @@ export function BulkAllocateModal({
   const [onCollision, setOnCollision] = useState<"skip" | "abort">("skip");
 
   const [serverError, setServerError] = useState<string | null>(null);
-  const [previewData, setPreviewData] =
-    useState<BulkAllocatePreviewResponse | null>(null);
   const [commitData, setCommitData] =
     useState<BulkAllocateCommitResponse | null>(null);
 
   // Pull effective DNS so we can populate the zone dropdown with just the
   // zones that actually apply to this subnet (mirrors AddAddressModal).
+  const tenantUser = useTenantUser();
   const {
     data: effectiveDns,
     isFetching: effectiveFetching,
@@ -240,6 +239,8 @@ export function BulkAllocateModal({
   } = useQuery({
     queryKey: ["effective-dns-subnet", subnet.id],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnet.id),
+    // The DNS reads refuse every tenant user.
+    enabled: !tenantUser,
     // Always re-read on open: Edit Subnet can have moved the primary zone
     // since the last read (#3078).
     staleTime: 0,
@@ -372,30 +373,53 @@ export function BulkAllocateModal({
     on_collision: onCollision,
   });
 
+  // #6913 — the preview lasts only while the request stays as it was, so a
+  // late answer, or a zone that is re-picked after it, returns to the form.
+  const [preview, beginPreview, dropPreview] = usePreviewResult<
+    BulkAllocateRequest,
+    BulkAllocatePreviewResponse
+  >(buildBody());
+  const previewData = preview?.value ?? null;
+  const phase = commitData ? "committed" : preview ? "previewed" : "form";
+
   const previewMut = useMutation({
-    mutationFn: () => ipamApi.bulkAllocatePreview(subnet.id, buildBody()),
-    onSuccess: (data) => {
-      setPreviewData(data);
-      setPhase("previewed");
-      setServerError(null);
+    mutationFn: (
+      req: PreviewRequest<BulkAllocateRequest, BulkAllocatePreviewResponse>,
+    ) => ipamApi.bulkAllocatePreview(subnet.id, req.settings),
+    onSuccess: (data, req) => {
+      if (req.accept(data)) setServerError(null);
     },
-    onError: (err) => setServerError(formatApiError(err)),
+    onError: (err, req) => {
+      if (req.current()) setServerError(formatApiError(err));
+    },
   });
 
+  const refreshLists = () => {
+    qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
+    qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["blocks"] });
+    qc.invalidateQueries({ queryKey: ["dns-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-zones"] });
+  };
+  // #6334 — after a 504 the allocation is still running: no second run.
+  const [stillRunning, setStillRunning] = useState(false);
+
   const commitMut = useMutation({
-    mutationFn: () => ipamApi.bulkAllocateCommit(subnet.id, buildBody()),
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return ipamApi.bulkAllocateCommit(subnet.id, preview.settings);
+    },
     onSuccess: (data) => {
       setCommitData(data);
-      setPhase("committed");
       setServerError(null);
-      qc.invalidateQueries({ queryKey: ["addresses", subnet.id] });
-      qc.invalidateQueries({ queryKey: ["subnets"] });
-      qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["dns-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      refreshLists();
       onCommitted?.();
     },
-    onError: (err) => setServerError(formatApiError(err)),
+    onError: (err) => {
+      const running = workGoesOn(err, refreshLists);
+      setStillRunning(running);
+      setServerError(running ? WORK_GOES_ON : formatApiError(err));
+    },
   });
 
   const formInvalid =
@@ -423,7 +447,7 @@ export function BulkAllocateModal({
               ? "Waiting for the subnet's DNS zones to load"
               : undefined
           }
-          onClick={() => previewMut.mutate()}
+          onClick={() => previewMut.mutate(beginPreview())}
           className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {previewMut.isPending ? (
@@ -438,10 +462,7 @@ export function BulkAllocateModal({
       <>
         <button
           type="button"
-          onClick={() => {
-            setPhase("form");
-            setPreviewData(null);
-          }}
+          onClick={dropPreview}
           className="rounded border px-3 py-1.5 text-sm hover:bg-accent"
         >
           Back to edit
@@ -450,6 +471,7 @@ export function BulkAllocateModal({
           type="button"
           disabled={
             commitMut.isPending ||
+            stillRunning ||
             !previewData ||
             previewData.will_create === 0 ||
             (onCollision === "abort" &&
@@ -660,7 +682,11 @@ export function BulkAllocateModal({
               {createDnsRecords &&
                 availableZones.length === 0 &&
                 zonesSettled &&
-                (effectiveDns?.dns_zone_id ? (
+                (tenantUser ? (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    DNS zones are not available to tenant users.
+                  </p>
+                ) : effectiveDns?.dns_zone_id ? (
                   // #3903: the zone list wants a read this caller may lack,
                   // while the subnet's own effective DNS names the zone.
                   <p className="mt-1 text-xs text-muted-foreground">

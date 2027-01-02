@@ -15,6 +15,7 @@ import json
 from typing import Any
 
 import pytest
+from kombu.exceptions import OperationalError as BrokerOperationalError
 from sqlalchemy.exc import InterfaceError, PendingRollbackError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -86,6 +87,7 @@ def _closed_interface_error() -> InterfaceError:
         TimeoutError("t"),
         ConnectionRefusedError(111, "Connection refused"),
         PendingRollbackError(_INVALIDATED),
+        BrokerOperationalError("Error 111 connecting to redis:6379. Connection refused."),
     ],
 )
 def test_classifier_accepts(exc: BaseException) -> None:

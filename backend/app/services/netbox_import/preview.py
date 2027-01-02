@@ -135,7 +135,7 @@ async def preview_netbox_import(
     """
     # local import so this module imports cleanly without the commit
     # half loaded (mirrors the dns_import wrapper boundary).
-    from .commit import detect_conflicts
+    from .commit import detect_conflicts, tenant_name_warnings, tenant_target_warning
 
     filters = filters or {}
     vrf_filter = filters.get("vrf_id")
@@ -256,6 +256,7 @@ async def preview_netbox_import(
                 description="NetBox global routing table + aggregates",
             )
         )
+        warnings.extend(await tenant_name_warnings(db, [s.name for s in spaces]))
     else:
         # single-space strategy: the committer reuses target_space_id; no
         # synthetic ImportedSpace rows. We still need a placeholder name
@@ -265,6 +266,8 @@ async def preview_netbox_import(
             warnings.append(
                 "space_strategy='single' requires target_space_id; the commit will reject this plan."
             )
+        elif warning := await tenant_target_warning(db, target_space_id):
+            warnings.append(warning)
 
     def _space_for(vrf_brief: Any) -> str | None:
         """Resolve a prefix/address's space name from its VRF brief."""

@@ -56,7 +56,7 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -68,11 +68,17 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.ipam import CustomFieldDefinition, IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ownership import Customer, Site
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
+from app.services.integration_ownership import owning_integration
 from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.ipam.resize import _total_ips
+from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 from .canonical import (
     ConflictAction,
@@ -331,18 +337,6 @@ async def _find_vrf(db: AsyncSession, name: str, rd: str | None) -> VRF | None:
     return (await db.execute(select(VRF).where(VRF.name == name).limit(1))).scalars().first()
 
 
-async def _find_space(db: AsyncSession, name: str) -> IPSpace | None:
-    return (
-        (
-            await db.execute(
-                select(IPSpace).where(IPSpace.name == name, IPSpace.deleted_at.is_(None)).limit(1)
-            )
-        )
-        .scalars()
-        .first()
-    )
-
-
 async def _find_block(db: AsyncSession, space_id: uuid.UUID, cidr: str) -> IPBlock | None:
     return (
         (
@@ -413,13 +407,48 @@ async def _resolve_target_space(
             return None
         return await db.get(IPSpace, target_space_id)
     if space_name:
-        return await _find_space(db, space_name)
+        return await find_space_by_name(db, space_name)
     return None
 
 
 # --------------------------------------------------------------------------- #
 # detect_conflicts — per-entity collision report.
 # --------------------------------------------------------------------------- #
+
+
+async def tenant_target_warning(db: AsyncSession, target_space_id: uuid.UUID) -> str | None:
+    """The preview's warning for a single target space that a tenant owns."""
+    space = await db.get(IPSpace, target_space_id)
+    if space is None or space.tenant_id is None:
+        return None
+    tenant = await db.get(Tenant, space.tenant_id)
+    owner = tenant.name if tenant else str(space.tenant_id)
+    return (
+        f"Target IP space {space.name!r} belongs to tenant {owner!r}: "
+        "its users will see everything imported into it."
+    )
+
+
+async def tenant_name_warnings(db: AsyncSession, names: list[str]) -> list[str]:
+    """The preview's warnings for space names (one per VRF / section) that a
+    tenant's space holds too. The import does not use that space, so rows it
+    already holds are imported again; the operator needs to hear that before
+    the commit."""
+    if session_scope(db) is not None:
+        return []  # a tenant user's name lookup does find the tenant's space
+    rows = await db.execute(
+        select(IPSpace.name, Tenant.name)
+        .join(Tenant, Tenant.id == IPSpace.tenant_id)
+        .where(IPSpace.name.in_(names), IPSpace.deleted_at.is_(None))
+        .order_by(IPSpace.name, Tenant.name)
+    )
+    return [
+        f"Tenant {owner!r} has an IP space named {name!r}. This import does not write "
+        "into it: it uses (or makes) the install-wide space of that name, so rows the tenant's "
+        "space already holds are imported again. To import into the tenant's space, pick "
+        "it as the single target space."
+        for name, owner in rows.all()
+    ]
 
 
 async def detect_conflicts(
@@ -500,7 +529,7 @@ async def detect_conflicts(
 
     # Spaces — UNIQUE name (only synthesised under per_vrf).
     for sp in preview.spaces:
-        existing_space = await _find_space(db, sp.name)
+        existing_space = await find_space_by_name(db, sp.name)
         if existing_space is not None:
             out.append(
                 EntityConflict(
@@ -686,6 +715,7 @@ def _audit(
     resource_display: str,
     netbox_id: int | None,
     extra: dict[str, Any] | None = None,
+    changed: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> None:
     new_value: dict[str, Any] = {"import_source": _src()}
     if netbox_id is not None:
@@ -694,6 +724,12 @@ def _audit(
         new_value[f"{_src()}_id"] = netbox_id
     if extra:
         new_value.update(extra)
+    old_value: dict[str, Any] | None = None
+    changed_fields: list[str] | None = None
+    if changed is not None:
+        old_value, values = changed
+        new_value.update(values)
+        changed_fields = sorted(values)
     db.add(
         AuditLog(
             user_id=actor.id,
@@ -704,9 +740,99 @@ def _audit(
             resource_id=resource_id,
             resource_display=resource_display[:500],
             result="success",
+            old_value=old_value,
             new_value=new_value,
+            changed_fields=changed_fields,
         )
     )
+
+
+# --------------------------------------------------------------------------- #
+# Overwrite of an existing block / subnet.
+# --------------------------------------------------------------------------- #
+
+
+# ``ip_block.name`` / ``subnet.name`` are String(255); both sources build the
+# name from a description that can be longer (phpIPAM's is free text).
+_NAME_MAX = IPBlock.__table__.c.name.type.length  # type: ignore[attr-defined]
+
+
+def _fit_name[Named: (ImportedBlock, ImportedSubnet)](
+    imported: Named, cidr: str, warnings: list[str]
+) -> Named:
+    """``imported`` with its name cut to the column, saying so in ``warnings``.
+
+    The full text is still stored as the description.
+    """
+    if len(imported.name or "") <= _NAME_MAX:
+        return imported
+    warnings.append(
+        f"{cidr}: the name is longer than {_NAME_MAX} characters and was shortened; "
+        "the description keeps the whole text."
+    )
+    return replace(imported, name=imported.name[:_NAME_MAX])
+
+
+def _owned_skip(kind: str, key: str, row: IPBlock | Subnet) -> CommitEntityResult | None:
+    """The ledger row for an overwrite of a block or subnet an integration owns.
+
+    Its reconciler writes it, so the import leaves it as it is. An address is
+    not skipped: an overwrite locks it against the sync (#6870).
+    """
+    owner = owning_integration(row)
+    if owner is None:
+        return None
+    return CommitEntityResult(
+        kind=kind,
+        key=key,
+        action_taken="skipped",
+        entity_id=str(row.id),
+        error=f"the {owner} integration manages it; not overwritten",
+    )
+
+
+def _source_values(
+    existing: IPBlock | Subnet,
+    imported: ImportedBlock | ImportedSubnet,
+    *,
+    cidr: str,
+    customer_id: uuid.UUID | None,
+    site_id: uuid.UUID | None,
+) -> dict[str, Any]:
+    """What the source carries for a block or subnet that already exists (#6431).
+
+    A field the source leaves empty is absent, so the row keeps its own value.
+    Both sources build the name from the description; a block with none is
+    named after its CIDR, which is not a name to put over an operator's.
+    """
+    values: dict[str, Any] = {}
+    if imported.name and imported.name != cidr:
+        values["name"] = imported.name
+    if imported.description:
+        values["description"] = imported.description
+    if customer_id is not None:
+        values["customer_id"] = customer_id
+    if site_id is not None:
+        values["site_id"] = site_id
+    if imported.custom_fields:
+        values["custom_fields"] = {**(existing.custom_fields or {}), **imported.custom_fields}
+    if imported.tags:
+        values["tags"] = {**(existing.tags or {}), **imported.tags}
+    return values
+
+
+def _apply(row: IPBlock | Subnet, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Set the values that differ; return ``(old, new)`` of those for the audit row."""
+    old: dict[str, Any] = {}
+    new: dict[str, Any] = {}
+    for name, value in values.items():
+        current = getattr(row, name)
+        if current == value:
+            continue
+        old[name] = str(current) if isinstance(current, uuid.UUID) else current
+        new[name] = str(value) if isinstance(value, uuid.UUID) else value
+        setattr(row, name, value)
+    return old, new
 
 
 # --------------------------------------------------------------------------- #
@@ -990,7 +1116,7 @@ async def _commit_space(
     customer_id: uuid.UUID | None,
 ) -> tuple[CommitEntityResult, uuid.UUID]:
     key = _space_key(imported.name)
-    existing = await _find_space(db, imported.name)
+    existing = await find_space_by_name(db, imported.name)
     if existing is not None:
         # Reuse an existing space — never trample it. Link the VRF /
         # customer only if the existing row has none, and only stamp
@@ -1213,6 +1339,10 @@ async def _commit_block(
         )
 
     existing = await _find_block(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_block(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1221,10 +1351,15 @@ async def _commit_block(
                 ),
                 existing.id,
             )
+        owned = _owned_skip("ip_block", key, existing)
+        if owned is not None:
+            return owned, existing.id
+        changed = _apply(
+            existing,
+            _source_values(existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id),
+        )
         existing.import_source = _src()
         existing.imported_at = now
-        if imported.custom_fields:
-            existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
         _audit(
             db,
             actor=actor,
@@ -1233,6 +1368,7 @@ async def _commit_block(
             resource_id=str(existing.id),
             resource_display=cidr,
             netbox_id=imported.netbox_id,
+            changed=changed,
         )
         await db.commit()
         return (
@@ -1387,6 +1523,10 @@ async def _commit_subnet(
         )
 
     existing = await _find_subnet(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_subnet(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1396,12 +1536,25 @@ async def _commit_subnet(
                 existing.id,
                 [],
             )
+        owned = _owned_skip("subnet", key, existing)
+        if owned is not None:
+            return owned, existing.id, []
+        values = _source_values(
+            existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id
+        )
+        # phpIPAM has no subnet status: its "active" is only the default for a
+        # new row, and must not replace one set here.
+        if _src() == "netbox" and imported.status:
+            values["status"] = imported.status
+        if imported.subnet_role:
+            values["subnet_role"] = imported.subnet_role
+        # A VLAN already linked here stays.
+        if vlan_id is not None and existing.vlan_ref_id is None:
+            values["vlan_ref_id"] = vlan_id
+            values["vlan_id"] = imported.vlan_vid  # the tag goes with the row (#6533)
+        changed = _apply(existing, values)
         existing.import_source = _src()
         existing.imported_at = now
-        if imported.custom_fields:
-            existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
-        if vlan_id is not None and existing.vlan_ref_id is None:
-            existing.vlan_ref_id = vlan_id
         _audit(
             db,
             actor=actor,
@@ -1410,6 +1563,7 @@ async def _commit_subnet(
             resource_id=str(existing.id),
             resource_display=cidr,
             netbox_id=imported.netbox_id,
+            changed=changed,
         )
         await db.commit()
         return (
@@ -1438,11 +1592,11 @@ async def _commit_subnet(
             )
         )
 
-    total = net.num_addresses
     row = Subnet(
         space_id=space_id,
         block_id=block_id,
         vlan_ref_id=vlan_id,
+        vlan_id=imported.vlan_vid if vlan_id is not None else None,
         network=cidr,
         name=imported.name or "",
         description=imported.description or "",
@@ -1451,7 +1605,7 @@ async def _commit_subnet(
         subnet_role=imported.subnet_role,
         customer_id=customer_id,
         site_id=site_id,
-        total_ips=min(total, 2**63 - 1),
+        total_ips=_total_ips(net),
         allocated_ips=0,
         utilization_percent=0.0,
         custom_fields=dict(imported.custom_fields or {}),
@@ -1534,6 +1688,7 @@ async def _commit_address(
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
             )
+        before_edit = edit_snapshot(existing)
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role
         # Fold a NetBox device/dns name to a valid LDH host name (#597) — a
@@ -1552,6 +1707,7 @@ async def _commit_address(
             existing.mac_address = _clean_mac(imported.mac_address)
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
+        stamp_operator_edit(existing, before_edit)  # #6870
         existing.import_source = _src()
         existing.imported_at = now
         _audit(
@@ -1862,6 +2018,8 @@ async def _commit_import(
     sorted_blocks = sorted(preview.blocks, key=_block_sort_key)
     for b in sorted_blocks:
         key = _block_key(b.space_name, _key_cidr(b.network))
+        shortened: list[str] = []
+        b = _fit_name(b, _key_cidr(b.network), shortened)
         space_id = _space_id_for(b.space_name)
         if space_id is None:
             res = CommitEntityResult(
@@ -1891,11 +2049,15 @@ async def _commit_import(
                 kind="ip_block", key=key, action_taken="failed", error=str(exc)
             )
         result.entities.append(res)
+        if res.action_taken in ("created", "overwrote"):
+            result.warnings.extend(shortened)
 
     # ── 7. Subnets largest-prefix-first ───────────────────────────────
     sorted_subnets = sorted(preview.subnets, key=_subnet_sort_key)
     for sub in sorted_subnets:
         key = _subnet_key(sub.space_name, _key_cidr(sub.network))
+        shortened = []
+        sub = _fit_name(sub, _key_cidr(sub.network), shortened)
         space_id = _space_id_for(sub.space_name)
         if space_id is None:
             res = CommitEntityResult(
@@ -1928,6 +2090,8 @@ async def _commit_import(
         except Exception as exc:  # noqa: BLE001
             res = CommitEntityResult(kind="subnet", key=key, action_taken="failed", error=str(exc))
         result.entities.append(res)
+        if res.action_taken in ("created", "overwrote"):
+            result.warnings.extend(shortened)
 
     # ── 8. IPAddresses (most-specific subnet) ─────────────────────────
     for a in preview.addresses:

@@ -12,7 +12,7 @@ Contract (mirrors the blocklist reconciler):
 * Transient failure (``httpx.HTTPError`` / ``socket.gaierror`` / CalDAV network
   or auth error) → persist ``last_sync_status='error'`` + ``last_sync_error``
   then **re-raise** so the Celery task's ``autoretry_for`` backs off.
-* Permanent failure (parse / shape error) → persist the same error state but
+* Permanent failure (parse / shape error, or a refused address) → persist the same error state but
   **swallow** (retrying a malformed feed won't help).
 * Success → ``last_sync_status='success'``, ``last_sync_error=None``,
   ``last_synced_at=now``, ``event_count`` recomputed.
@@ -35,9 +35,18 @@ import structlog
 from sqlalchemy import select
 
 from app.core.crypto import decrypt_str
+from app.core.safe_fetch import FetchFailedError, describe_fetch_error
 from app.models.wol_schedule import WolCalendar, WolCalendarEvent, WolSchedule
+from app.services.forward_secrets import (
+    MASKED_ADDRESS_MESSAGE,
+    is_masked_address,
+    redact,
+    secret_url_in_flight,
+    url_display,
+)
 from app.services.wol_scheduler.calendar import (
     DEFAULT_HORIZON_DAYS,
+    CalendarFetchRefused,
     ParsedEvent,
     fetch_caldav_events,
     fetch_ical_url,
@@ -159,27 +168,71 @@ async def sync_calendar(
     )
     today = horizon_anchor(tz_names, now or datetime.now(UTC))
 
+    if is_masked_address(calendar.url):
+        calendar.last_sync_status = "error"
+        calendar.last_sync_error = MASKED_ADDRESS_MESSAGE
+        calendar.last_synced_at = datetime.now(UTC)
+        await db.commit()
+        return {
+            "status": "error",
+            "added": 0,
+            "removed": 0,
+            "total": 0,
+            "error": MASKED_ADDRESS_MESSAGE,
+        }
+
+    # The address can carry its credential in the path or query, so no log
+    # line or re-raised error may quote it: an httpx request line, an HTTP
+    # client's error text and a redirect hop all would.
+    shown_url = url_display(calendar.url)
     try:
-        parsed = await _load_events_for_calendar(calendar, horizon_days=horizon_days, today=today)
+        with secret_url_in_flight(calendar.url):
+            parsed = await _load_events_for_calendar(
+                calendar, horizon_days=horizon_days, today=today
+            )
     except _TRANSIENT as exc:
         # Never surface the raw fetch exception — an httpx error echoes the
         # target URL/status and an SSRF'd body could leak through the
-        # API-visible column. Keep the detail in server-side logs only.
+        # API-visible column. The log and the caller get the status or the
+        # kind of failure only.
         calendar.last_sync_status = "error"
         calendar.last_sync_error = "feed fetch failed"
         calendar.last_synced_at = datetime.now(UTC)
         await db.commit()
-        logger.warning("wol_calendar_fetch_failed", calendar_id=str(calendar.id), error=str(exc))
-        raise
+        description = describe_fetch_error(exc)
+        logger.warning(
+            "wol_calendar_fetch_failed",
+            calendar_id=str(calendar.id),
+            feed=shown_url,
+            error_type=type(exc).__name__,
+            error=description,
+        )
+        # Re-raised for the caller's retry: the Celery task and the sweep log
+        # what they catch, so it is a new error that names no address.
+        raise FetchFailedError(
+            f"feed fetch failed: {description}", description=description
+        ) from None
     except Exception as exc:  # noqa: BLE001 — parse / shape / decrypt: don't retry
         # icalendar's ValueError echoes the offending feed line verbatim, so a
         # non-iCal body (e.g. an SSRF'd creds JSON) would leak through the
         # API-visible column. Store a generic message; keep detail server-side.
+        # A refused address was never fetched, so it is not a parse failure.
+        message = (
+            str(exc) if isinstance(exc, CalendarFetchRefused) else "feed is not valid iCalendar"
+        )
         calendar.last_sync_status = "error"
-        calendar.last_sync_error = "feed is not valid iCalendar"
+        calendar.last_sync_error = message
         calendar.last_synced_at = datetime.now(UTC)
         await db.commit()
-        logger.warning("wol_calendar_parse_failed", calendar_id=str(calendar.id), error=str(exc))
+        # A parse error's text is our own or icalendar's; any other library
+        # error may quote an address it was redirected to, so name its type only.
+        logger.warning(
+            "wol_calendar_parse_failed",
+            calendar_id=str(calendar.id),
+            feed=shown_url,
+            error_type=type(exc).__name__,
+            error=redact(str(exc), calendar.url) if isinstance(exc, ValueError) else "",
+        )
         # Return the SAME generic message as the persisted column — the raw
         # exception (icalendar echoes the offending feed line, an SSRF'd body,
         # etc.) is logged server-side above and must never reach the caller via
@@ -189,7 +242,7 @@ async def sync_calendar(
             "added": 0,
             "removed": 0,
             "total": 0,
-            "error": "feed is not valid iCalendar",
+            "error": message,
         }
 
     # Dedupe parsed events by natural key (recurrence can repeat a UID; a feed
