@@ -96,6 +96,11 @@ app Secret as `metrics-token`, or any API token (#1159). The
 upstream host + port come from values; the cluster DNS resolver is
 auto-detected from `/etc/resolv.conf` at container start. Defaults
 work out of the box (`{{ fullname }}-api` on `api.service.port`).
+nginx reaches that Service by its cluster address, which Kubernetes
+puts into the pod's environment, so a cluster DNS copy that goes away
+with its node cannot hold a request up
+([#7661](https://github.com/spatiumnorth/spatiumddi/issues/7661)). A
+host in another namespace or outside the cluster is looked up by name.
 
 Override only for non-default topologies — separate namespace, custom
 api Service name, pinned external resolver:
@@ -361,7 +366,7 @@ them:
 | `api.serviceControlRBAC.enabled` | `false` | Grants the api ServiceAccount `list` + `patch` on Deployments / StatefulSets / DaemonSets, and `delete` on pods (Cluster → Pods Restart, #4232). Needs `serviceAccount.enabled` |
 | `frontend.replicas` | `2` |  |
 | `frontend.service.type` / `.port` | `ClusterIP` / `80` |  |
-| `frontend.apiUpstream.host` | `""` (→ `{{ fullname }}-api`) | nginx-proxy target Service name |
+| `frontend.apiUpstream.host` | `""` (→ `{{ fullname }}-api`) | nginx-proxy target Service name. For a Service of the release's own namespace nginx uses the cluster address and no DNS (#7661) |
 | `frontend.apiUpstream.port` | `0` (→ `api.service.port`) | nginx-proxy target port |
 | `frontend.nginxLocalResolvers` | `""` (auto-detect) | DNS resolver IPs for nginx |
 | `worker.replicas` | `2` |  |

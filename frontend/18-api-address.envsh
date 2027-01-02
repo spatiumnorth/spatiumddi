@@ -1,0 +1,76 @@
+#!/bin/sh
+# Reach the api Service by its cluster address, not by its name, where
+# Kubernetes gives the address (spatiumddi #7661).
+#
+# nginx looks the name in API_UPSTREAM_HOST up again every 10 s while requests
+# come in. Each worker does that over one UDP socket, and the kernel keeps a
+# socket on the cluster DNS copy that got its first packet. After a restart
+# that is often another node's copy, because nginx starts within seconds of the
+# node's own one. When that other node then leaves or dies, every request waits
+# up to 30 s for an answer nobody sends, on a node that is fine.
+#
+# A Service keeps its cluster address for as long as it exists, and Kubernetes
+# puts it into the environment of every container in the Service's namespace:
+# <SERVICE>_SERVICE_HOST. So when API_UPSTREAM_HOST is the full name of a
+# Service of this pod's own namespace, <service>.<namespace>.svc.<cluster
+# domain>, the address takes its place in the config, and nginx has nothing to
+# look up. The chart and k8s/base both give that name, so neither has to know
+# about this, and an older chart is served the same way.
+#
+# Any other host stays as it is:
+#
+# * Docker Compose: ``api`` gets another address with each new container.
+# * A Service of another namespace or cluster. This namespace may have one of
+#   the same name, and the variable would be that one's. Hence the exact
+#   comparison with the first search domain in /etc/resolv.conf, which the
+#   kubelet sets to the pod's own <namespace>.svc.<cluster domain>.
+# * No variable, or no address in it: the Service links are off
+#   (enableServiceLinks: false), the Service is headless, or it was made after
+#   this container.
+# * An IPv6 address in a container that cannot route to one (17-ipv6.envsh). The
+#   lookup of the name asks for an IPv4 address there.
+#
+# A Service that is deleted and made again has another address. Then
+# 41-api-address-watch.sh gives nginx the name back.
+
+set -eu
+
+_spatium_api_name="${API_UPSTREAM_HOST:-}"
+_spatium_api_name="${_spatium_api_name%.}"
+_spatium_api_service="${_spatium_api_name%%.*}"
+case "$_spatium_api_service" in
+    ''|*[!a-z0-9-]*) return 0 ;;
+esac
+
+# The path is overridable only so the tests can feed it a fixture.
+_spatium_pod_domain=$(awk '$1 == "search" { print $2; exit }' \
+    "${SPATIUM_RESOLV_CONF_PATH:-/etc/resolv.conf}" 2>/dev/null) || return 0
+case "$_spatium_pod_domain" in
+    ?*.svc.?*) ;;
+    *) return 0 ;;
+esac
+if [ "$_spatium_api_name" != "$_spatium_api_service.${_spatium_pod_domain%.}" ]; then
+    return 0
+fi
+
+_spatium_api_var=$(printf '%s' "$_spatium_api_service" | tr 'a-z-' 'A-Z_')_SERVICE_HOST
+_spatium_api_address=$(printenv "$_spatium_api_var") || return 0
+# It goes into the nginx config, so only what an address can contain.
+case "$_spatium_api_address" in
+    *[!0-9a-fA-F:.]*) return 0 ;;
+    *:*)
+        if [ -n "${SPATIUM_RESOLVER_IPV6:-}" ]; then return 0; fi
+        API_UPSTREAM_HOST="[$_spatium_api_address]"
+        ;;
+    *.*.*.*) API_UPSTREAM_HOST="$_spatium_api_address" ;;
+    *) return 0 ;;
+esac
+
+# For 41-api-address-watch.sh.
+SPATIUM_API_NAME="$_spatium_api_name"
+SPATIUM_API_ADDRESS="$_spatium_api_address"
+export API_UPSTREAM_HOST SPATIUM_API_NAME SPATIUM_API_ADDRESS
+
+if [ -z "${NGINX_ENTRYPOINT_QUIET_LOGS:-}" ]; then
+    echo "18-api-address.envsh: nginx reaches the api at $API_UPSTREAM_HOST, the address of $SPATIUM_API_NAME"
+fi

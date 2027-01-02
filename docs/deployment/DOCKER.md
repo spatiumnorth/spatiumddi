@@ -214,7 +214,10 @@ frontend container. Do not mount a file over
 every start from `/etc/nginx/templates/default.conf.template`
 (substituting `API_UPSTREAM_HOST`, `API_UPSTREAM_PORT`,
 `NGINX_LOCAL_RESOLVERS` and the trusted-proxy blocks), so a mounted file is
-overwritten.
+overwritten. Under Compose `API_UPSTREAM_HOST` stays the name `api`, which nginx
+looks up again every 10 seconds, because a re-created container has another
+address; only in Kubernetes does the entrypoint put the Service's cluster
+address there ([#7661](https://github.com/spatiumnorth/spatiumddi/issues/7661)).
 
 Start from the repository's `frontend/default.conf.template` (or the TLS
 variant in `charts/spatiumddi/templates/frontend-tls-config.yaml`, which

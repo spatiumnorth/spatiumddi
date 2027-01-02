@@ -142,6 +142,10 @@ spec:
             # hostNetwork pods (the appliance frontend toggle) — nginx
             # logs ``Host not found`` on every /api/ request. Use the
             # FQDN so resolution works in both cases.
+            # #7661: the image's 18-api-address.envsh replaces this name with
+            # the Service's cluster address, so nginx needs no DNS to reach the
+            # api. It takes the address from the Service links Kubernetes gives
+            # the pod: never set enableServiceLinks: false on it.
             - name: API_UPSTREAM_HOST
               value: {{ .Values.frontend.apiUpstream.host | default (printf "%s-api.%s.svc.cluster.local" (include "spatiumddi.fullname" .) .Release.Namespace) | quote }}
             - name: API_UPSTREAM_PORT

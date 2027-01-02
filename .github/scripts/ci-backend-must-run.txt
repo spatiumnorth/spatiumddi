@@ -194,6 +194,12 @@ frontend/16-trusted-proxies.envsh
 frontend/14-http-port.envsh
 # test_frontend_ipv6_2308.py (#2308) executes the IPv6 renderer the same templates use.
 frontend/17-ipv6.envsh
+# test_frontend_api_address_7661.py (#7661) executes the script that puts the api
+# Service's address into the same templates and the watcher that takes it out
+# again, and checks that both images copy them in.
+frontend/18-api-address.envsh
+frontend/41-api-address-watch.sh
+frontend/Dockerfile.ubi
 charts/spatiumddi/templates/frontend-tls-config.yaml
 
 # test_ipam_bulk_allocate_template_vectors_2071.py (#2071) runs the server's
