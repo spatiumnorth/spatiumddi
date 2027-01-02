@@ -3596,12 +3596,33 @@ def _read_owned(
 
 
 def _restage_owned(live_file: Path, staged_file: Path) -> None:
-    """Stage the live zone's ``.owned`` beside ``staged_file``, or none: for a
-    staged file that is the live copy, not a render."""
-    if _owned_sidecar(live_file).is_file():
-        _copy_new_inode(_owned_sidecar(live_file), _owned_sidecar(staged_file))
-    else:
-        _owned_sidecar(staged_file).unlink(missing_ok=True)
+    """Stage the live zone's ``.owned`` and ``.listed`` beside ``staged_file``,
+    or none: for a staged file that is the live copy, not a render."""
+    for sidecar in (_owned_sidecar, _listed_sidecar):
+        if sidecar(live_file).is_file():
+            _copy_new_inode(sidecar(live_file), sidecar(staged_file))
+        else:
+            sidecar(staged_file).unlink(missing_ok=True)
+
+
+# The values the render listed for each learned RRset (#7658), beside the zone
+# file. Under views record ops are retired at render, so an operator's edit or
+# delete of a learned record reaches named by the render alone; a list that
+# changed since the previous render is how it is told from a client's change.
+_LISTED_SUFFIX = ".listed"
+
+
+def _listed_sidecar(zone_file: Path) -> Path:
+    return zone_file.with_name(zone_file.name + _LISTED_SUFFIX)
+
+
+def _read_listed(zone_file: Path) -> dict[str, list[tuple[str, str]]]:
+    """What the render of ``zone_file`` listed, empty when nothing is known."""
+    try:
+        data = json.loads(_listed_sidecar(zone_file).read_text())
+        return {key: [(str(t), str(r)) for t, r in rrs] for key, rrs in data.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
 
 
 def _owned_from_render(zone_file: Path, origin: str) -> set[str] | None:
@@ -3997,12 +4018,20 @@ def _client_holds_newer(
     held: list[tuple[str, str]],
     listed: list[tuple[str, str]],
     seen: _RRsetHistory | None,
+    previous: list[tuple[str, str]] | None = None,
 ) -> bool | None:
     """Whether named's copy of a learned RRset is the newer one (#7658).
 
     ``held`` is what named holds, ``listed`` what the bundle renders, ``seen``
     this agent's read-back history (newest first; None when nothing can be
     told). None: the two agree and there is nothing to decide.
+
+    ``previous`` is what the previous render listed, given for a zone in a
+    view only, where an operator's edit or delete arrives by no record op.
+    A named that still holds it has seen no client change, so the bundle wins;
+    a named that differs from it and from the last read-back was changed by a
+    client, which wins; otherwise the bundle wins if it lists something else
+    than before (an edit, a delete, a peer's value) and named if it does not.
 
     named wins when it differs from the last read-back (a client changed it),
     when the bundle lists a set named served earlier (the bundle lags), when
@@ -4023,6 +4052,12 @@ def _client_holds_newer(
 
     if exact(held) == exact(listed):
         return None
+    if previous:
+        if exact(held) == exact(previous):
+            return False
+        if seen and seen[0] and exact(held) != exact(seen[0]):
+            return True
+        return exact(listed) == exact(previous)
     if seen is None or not seen or values(held) == values(listed):
         return True
     if exact(held) != exact(seen[0]):
@@ -5367,7 +5402,12 @@ class Bind9Driver(DriverBase):
         label = _zone_label(zone, view)
         # Whatever the write got as far as: a zone file without its sidecar
         # would be read as a render it is not.
-        for staged in (path, _rpz_sidecar(path), _owned_sidecar(path)):
+        for staged in (
+            path,
+            _rpz_sidecar(path),
+            _owned_sidecar(path),
+            _listed_sidecar(path),
+        ):
             _discard(staged, label)
         reason = reason or _file_name_refusal(zone)
         log.warning("bind9_zone_file_name_too_long", zone=label, reason=reason)
@@ -5498,6 +5538,10 @@ class Bind9Driver(DriverBase):
             owned = sorted(_rendered_rrset_keys(lines, origin))
             _write_durable(
                 _owned_sidecar(path), "".join(f"+{k}\n" for k in owned).encode()
+            )
+            _write_durable(
+                _listed_sidecar(path),
+                json.dumps(_line_rrsets(lines, origin, mirrors)).encode(),
             )
         return apex.notes + timer_notes
 
@@ -6036,10 +6080,12 @@ class Bind9Driver(DriverBase):
                         _restage_owned(last_good, new_dir / rel)
                     else:
                         _discard(_owned_sidecar(new_dir / rel), label)
+                        _discard(_listed_sidecar(new_dir / rel), label)
                 else:
                     _discard(new_dir / rel, label)
                     _discard(staged_sidecar, label)
                     _discard(_owned_sidecar(new_dir / rel), label)
+                    _discard(_listed_sidecar(new_dir / rel), label)
             except OSError as exc:
                 log.warning(
                     "bind9_hold_back_cleanup_failed",
@@ -7083,7 +7129,13 @@ class Bind9Driver(DriverBase):
         )
         staged_keys -= withdrawn
         newer = self._newer_in_named(
-            staged, zname, seen_view, state, staged_keys, origin
+            staged,
+            zname,
+            seen_view,
+            state,
+            staged_keys,
+            origin,
+            previous=_read_listed(live) if view is not None else {},
         )
         staged_keys -= newer
         if owned is not None:
@@ -7216,12 +7268,15 @@ class Bind9Driver(DriverBase):
         state: _NamedZoneState,
         staged_keys: set[str],
         origin: str,
+        previous: dict[str, list[tuple[str, str]]],
     ) -> set[str]:
         """The ingest-mirror RRsets of the render whose copy in named is newer
         (#7658), to be taken whole from named: values and TTL.
 
         The mirror row is what an ingest sweep last read, so a client that
-        changed the value since had it replaced by the older one. Logs the
+        changed the value since had it replaced by the older one. ``previous``
+        is what the previous render listed, for a zone in a view only
+        (:func:`_client_holds_newer`). Logs the
         RRsets where the render does replace what named holds.
         """
         mirrors = ((self._learned_rrsets or {}).get(str(staged)) or set()) & staged_keys
@@ -7235,7 +7290,7 @@ class Bind9Driver(DriverBase):
         for key in sorted(mirrors & held.keys() & listed.keys()):
             history = None if seen is None else seen.get(key, ([[]], 0))[0]
             verdict = _client_holds_newer(
-                key, origin, held[key], listed[key], history
+                key, origin, held[key], listed[key], history, previous.get(key)
             )
             if verdict:
                 newer.add(key)

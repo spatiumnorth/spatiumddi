@@ -8,6 +8,7 @@ bundle lists, which is the one an ingest sweep last read. Driven through
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -220,7 +221,10 @@ def test_each_view_is_judged_by_its_own_read_back(
             "records": [{"name": "dc01", "type": "A", "value": V3, "ttl": 300, "learned": True}],
         },
     ]
-    driver.render(bundle)
+    # b's last render listed what its named holds; the peer's value is new.
+    before = copy.deepcopy(bundle)
+    before["zones"][1]["records"][0]["value"] = V2
+    driver.render(before)
     live = driver.state_dir / "rendered"
     (driver.state_dir / "rendered.new").rename(live)
     for v in names:

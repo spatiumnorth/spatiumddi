@@ -3559,10 +3559,31 @@ named and the bundle agree there is nothing to decide. Otherwise:
 | Is what the last sweep read, and the bundle lists something named never served (another server of the group learned it, or an operator changed it) | the bundle's (`bind9_learned_values_replaced`) |
 | Cannot be compared: no values file (the first start after an upgrade, or a view without a transfer key), one that cannot be read, or one older than `<zone>.keys` (an older agent ran since) | named's |
 
-Taking named's copy when nothing can be told loses no operator change: an edit
-or delete also reaches named as a record op, applied after the render. A peer's
-newer value that arrives in the same state is corrected by the control plane at
-the next report (above). A record the control plane manages is not `learned`
+**Without views**, taking named's copy when nothing can be told loses no
+operator change: an edit or delete also reaches named as a record op, applied
+after the render, and the control plane corrects a peer's newer value that
+arrives in the same state at the next report (above).
+
+**Under views** record ops are retired at render, so the render is the only way
+an edit, a delete or a peer's value reaches named, and an edited row still ships
+`learned`. Each render therefore notes what it listed for its learned RRsets in
+a `<zone>.db.listed` file beside the zone file, and for an RRset the previous
+render listed the agent goes by that instead of the table above:
+
+| named's copy | The render takes |
+|---|---|
+| Is what the previous render listed (no client change) | the bundle's |
+| Differs from that and from the last read-back (a client changed it) | named's |
+| Differs from the previous render, is what the last read-back saw or cannot be compared, and the bundle lists what it listed before | named's |
+| The same, and the bundle lists something else (an edit, a value or TTL, also back to an earlier one; one of several values deleted; a peer's value) | the bundle's |
+
+So an operator's edit loses only to a client change made since the previous
+render. The read-back and the control plane's list lagging behind a client need
+no time limit: the bundle then lists what it listed before. The exception is a
+bundle more than one sweep (180 s) old that brings a value the client has
+already replaced. A record deleted whole goes as before, by `.owned`. The first
+render by an agent that has no `.listed` file (the first start after an upgrade,
+from the cached bundle) follows the table above and writes it. A record the control plane manages is not `learned`
 and keeps "the render wins".
 
 A learned RRset named no longer holds at all, and is known to have held, is
