@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers.llm.base import ChatChunk, ToolCall
 from app.models.ai import AIChatMessage, AIProvider
 from app.models.auth import Group, Role, User
-from app.services.ai import chat as chat_mod
+from app.services.ai import tool_loop
 from app.services.ai.chat import ChatOrchestrator
 
 _UNGRANTED = "list_roles"  # superadmin only, on by default
@@ -69,7 +69,7 @@ async def _ask(db: AsyncSession, monkeypatch: pytest.MonkeyPatch, tool: str) -> 
     db.add(provider)
     await db.commit()
     model = _Model(tool)
-    monkeypatch.setattr(chat_mod, "get_driver", lambda _p: model)
+    monkeypatch.setattr(tool_loop, "get_driver", lambda _p: model)
     orchestrator = ChatOrchestrator(db, user)
     session = await orchestrator.get_or_create_session(
         session_id=None, provider=provider, model="m"

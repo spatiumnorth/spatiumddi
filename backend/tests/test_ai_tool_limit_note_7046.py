@@ -21,7 +21,7 @@ from app.models.auth import Group, Role, User
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.system_upgrade import SystemUpgradeRun
-from app.services.ai import chat as chat_mod
+from app.services.ai import tool_loop
 from app.services.ai.chat import ChatOrchestrator
 from app.services.ai.tools import REGISTRY, Tool, ToolRegistry
 from app.services.ai.tools.base import LIMIT_FIELDS, count_rows, limit_field
@@ -302,7 +302,7 @@ async def _read_in_the_chat(
 ) -> Any:
     """What the model of the in-app chat reads for a call, which is what is stored too."""
     model = _Model(ToolCall("call_1", name, json.dumps(asked)))
-    monkeypatch.setattr(chat_mod, "get_driver", lambda _provider: model)
+    monkeypatch.setattr(tool_loop, "get_driver", lambda _provider: model)
     provider = AIProvider(
         name=f"p-{uuid.uuid4().hex[:6]}", kind="openai_compat", default_model="m", is_enabled=True
     )

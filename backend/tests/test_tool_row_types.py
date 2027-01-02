@@ -94,6 +94,7 @@ _BY_TYPE: dict[tuple[str, ...], str] = {
     ("settings",): "PlatformSettings",
     ("audit_log",): "AuditLog",
     ("alert",): "AlertEvent AlertRule",
+    ("ai_finding",): "AIFinding AIWatchRun",
     ("conformity",): "ConformityPolicy ConformityResult",
     ("tls_cert",): (
         "TLSCertTarget TLSCertProbe CTWatchDomain CTWatchCertificate CTWatchAllowedIssuer"

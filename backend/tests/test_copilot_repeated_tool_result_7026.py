@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers.llm.base import ChatChunk, ToolCall
 from app.models.ai import AIProvider
 from app.models.auth import User
-from app.services.ai import chat as chat_mod
+from app.services.ai import tool_loop
 from app.services.ai.chat import ChatOrchestrator
 
 
@@ -48,7 +48,7 @@ async def test_the_repeated_calls_result_names_its_call(
     await db_session.commit()
     await db_session.refresh(user, ["groups"])
     model = _RepeatingModel()
-    monkeypatch.setattr(chat_mod, "get_driver", lambda _p: model)
+    monkeypatch.setattr(tool_loop, "get_driver", lambda _p: model)
     orchestrator = ChatOrchestrator(db_session, user)
     session = await orchestrator.get_or_create_session(
         session_id=None, provider=provider, model="m"
