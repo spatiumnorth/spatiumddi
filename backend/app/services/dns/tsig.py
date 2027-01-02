@@ -7,9 +7,11 @@ VIP. So every read-the-live-zone path (drift #61, sync-with-servers) has
 to sign, and this module is the one place that decides *with which key*.
 
 The choice has to agree with what the agent granted, or the transfer is
-REFUSED just as surely as an unsigned one. Both agent drivers grant every
-key in ``bundle["tsig_keys"]``, and ``build_agent_bundle`` builds that list
-as ``[group legacy key] + [operator DNSTSIGKey rows, sorted by name]``.
+REFUSED just as surely as an unsigned one. Both agent drivers grant the key
+the bundle names as ``transfer_key_name`` (the group's own, or the first of
+the list when the group has none) and any key an ``allow-transfer`` names;
+``build_agent_bundle`` builds ``tsig_keys`` as
+``[group legacy key] + [operator DNSTSIGKey rows, sorted by name]``.
 Picking the head of that same list keeps the two ends in agreement by
 construction, and prefers the legacy group key — which exists on every
 agent-managed group without operator action, so drift works out of the box

@@ -181,3 +181,16 @@ def test_technitium_bundle_without_the_field_grants_every_key() -> None:
     del bundle["transfer_key_name"]
     payload = _zone_options_payload("Primary", bundle, _zone())
     assert payload["zoneTransferTsigKeyNames"] == _ALL
+
+
+@pytest.mark.parametrize("where", ["group", "zone"])
+def test_technitium_acl_without_entries_keeps_the_signing_key(where: str) -> None:
+    """An ACL with no entries admits nobody, as one of exclusions only does
+    (#7662): the control plane's own signed transfer must still be let in."""
+    allow = ["empty"] if where == "zone" else None
+    bundle = _bundle(None if where == "zone" else ["empty"])
+    bundle["acls"] = [{"name": "empty", "entries": []}]
+    zone = _zone() if allow is None else _zone(allow_transfer=allow)
+    payload = _zone_options_payload("Primary", bundle, zone)
+    assert payload["zoneTransfer"] == "Allow"
+    assert payload["zoneTransferTsigKeyNames"] == [_SIGNER]

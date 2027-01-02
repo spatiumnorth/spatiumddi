@@ -94,7 +94,8 @@ def _render_record(zone: ZoneData, r: RecordData) -> str:
 
 
 def _allow_transfer_items(allow_transfer: Any, tsig_keys: Any) -> list[str]:
-    """Address-match-list items for ``allow-transfer`` (issue #734).
+    """Address-match-list items for ``allow-transfer`` (issue #734), as the
+    preview renderer shows them.
 
     Every group TSIG key is granted, then the operator's own ACL entries.
     A literal ``none`` is dropped when anything else is present (as an
@@ -106,9 +107,9 @@ def _allow_transfer_items(allow_transfer: Any, tsig_keys: Any) -> list[str]:
     would lock the control plane out of every zone on a stock install and
     leave the drift report exactly as broken as before.
 
-    Mirrors ``_render_allow_transfer`` in the agent's BIND9 renderer. The
-    two live in separate packages, so — like ``_render_update_clause``
-    above — the logic is duplicated on purpose; keep them in step.
+    The agent's ``_render_allow_transfer`` does not do this: it grants the
+    control plane's own key and the keys the list names, so a preview shows
+    more keys than the served configuration holds.
     """
     items: list[str] = []
     seen: set[str] = set()
